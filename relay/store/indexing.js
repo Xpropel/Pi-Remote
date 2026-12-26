@@ -1410,6 +1410,8 @@ const indexingMethods = {
         if (this._budget.limit && this._budget.resident + this._budget.warm >= this._budget.limit) break;
         if (this.rooms.has(spec.id) || this._prewarmed.has(spec.id) || this._indexJobs.has(spec.id)) continue;
         try {
+          const pinned = this._roomDirs.get(spec.id);
+          if (pinned && spec.dir && spec.dir !== pinned) continue;
           const layout = this._layoutIn(spec.id, spec.dir || this._roomDir(spec.id));
           if (!layout.exists || layout.total < this.prewarmMinBytes) continue;
           const base = this._probeBase(spec.id, layout, { quiet: true });

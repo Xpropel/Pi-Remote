@@ -62,8 +62,11 @@ function ensureParent(file) {
 // failure before replacement from uncertainty after the directory entry
 // has changed. Errors contain no serialized data.
 function writeMetadata(file, value, progress) {
+  return writeText(file, JSON.stringify(value) + "\n", progress);
+}
+
+function writeText(file, body, progress) {
   const tmp = file + "." + randomUUID() + ".tmp";
-  const body = JSON.stringify(value) + "\n";
   ensureParent(file);
   try {
     fs.writeFileSync(tmp, body, { mode: 0o600, flag: "wx" });
@@ -101,4 +104,4 @@ function removedEntries(entries, isDeleted) {
   return removed;
 }
 
-module.exports = { readMetadata, writeMetadata, sameRevision, syncParent, ensureParent, removedEntries };
+module.exports = { readMetadata, writeMetadata, writeText, sameRevision, syncParent, ensureParent, removedEntries };

@@ -3,7 +3,7 @@
  *
  * Design book §4 four groups: Default model / Providers / Context compaction / New session.
  * Read side uses existing read-only commands (Appendix A):
- *   get_settings         default model / default thinking level / hideThinkingBlock / modelThinkingLevels / compaction.*
+ *   profile.read         default model / default thinking level / hideThinkingBlock / modelThinkingLevels / compaction.*
  *   get_provider_auth    provider list and login state (no secrets)
  *   get_available_models models per provider + auth-available list (Model.baseUrl provides endpoint)
  *   get_state            autoCompactionEnabled
@@ -66,7 +66,7 @@ function nonNegativeNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null
 }
 
-/** get_settings returns either { settings } or a bare settings object; accept both. */
+/** profile.read returns either { settings } or a bare settings object; accept both. */
 export function settingsRecordOf(value: unknown): Record<string, unknown> {
   const outer = asRecord(value)
   if (!outer) return {}

@@ -1,0 +1,234 @@
+"use strict";
+// Local-only transports exercise the real Bash/PowerShell launchers,
+// archive, staging and recovery without a network login or system changes.
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const { tmpdir } = require("node:os");
+const { join, dirname, resolve } = require("node:path");
+const { spawnSync } = require("node:child_process");
+const { randomUUID } = require("node:crypto");
+
+const root = resolve(__dirname, "..");
+const manifest = fs.readFileSync(join(root, "deploy/relay-files.txt"), "utf8").trim().split(/\r?\n/);
+const linux = process.platform === "linux";
+const powershell = linux &&
+  spawnSync("pwsh", ["-NoProfile", "-Command", "exit 0"], { stdio: "ignore" }).status === 0;
+
+function lab(t) {
+  const dir = fs.mkdtempSync(join(tmpdir(), "relay transaction-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const app = join(dir, "app"), home = join(dir, "home"), bin = join(dir, "bin"), source = join(dir, "local");
+  const unit = join(dir, "pi-remote.service");
+  const calls = join(dir, "calls");
+  const canary = randomUUID();
+  const write = (file, text, mode = 0o600) => {
+    fs.mkdirSync(dirname(file), { recursive: true });
+    fs.writeFileSync(file, text, { mode });
+  };
+  const tool = (name, program) => write(join(bin, name), "#!/bin/bash\nset -eu\n" + program + "\n", 0o755);
+  const read = file => fs.readFileSync(file, "utf8");
+  for (const file of ["deploy/relay-files.txt", "deploy/pi-remote.service", "deploy/lib/relay-release.sh",
+    "deploy/deploy-relay.ps1", "deploy/deploy-relay.sh", ...manifest.map(f => "relay/" + f)]) {
+    write(join(source, file), fs.readFileSync(join(root, file)));
+  }
+  write(join(source, "relay/config.json"), canary);
+  write(join(source, "relay/extra.js"), canary);
+  write(join(source, ".env"), canary);
+  write(join(source, "deploy/known_hosts"), "");
+  fs.mkdirSync(home);
+  fs.cpSync(join(root, "node_modules/ws"), join(app, "node_modules/ws"), { recursive: true });
+  write(join(app, "package.json"), '{"type":"commonjs"}\n');
+  write(join(app, "relay/server.js"), "previous");
+  write(join(app, "relay/api/obsolete.js"), "previous");
+  write(join(app, "relay/config.json"), JSON.stringify({ serverName: "existing" }));
+  write(join(app, "data/accounts/sentinel"), "unrelated");
+  write(join(app, "logs/sentinel"), "log");
+  write(join(dir, "private.env"), "PI_REMOTE_LOCAL_TOKEN=" + canary + "\nPI_REMOTE_VIEWER_TOKEN=" + randomUUID() + "\n");
+  write(unit, "[Service]\nDescription=previous\n");
+  write(calls, "");
+  tool("ssh", `
+while [ "$1" = -o ]; do shift 2; done
+[ "$1" = relaybox ]
+shift
+printf 'ssh %s\\n' "$*" >>"$CALLS"
+export HOME="$REMOTE_HOME"
+exec bash -c "$*"`);
+  tool("scp", `
+archive=\${@: -2:1}
+dest=\${!#}
+[ "\${dest%%:*}" = relaybox ]
+echo scp >>"$CALLS"
+cp "$archive" "$REMOTE_HOME/\${dest#*:}"
+if [ "\${FAULT:-}" = upload ]; then printf bad >>"$REMOTE_HOME/\${dest#*:}"; fi`);
+  tool("id", 'case "\${1:-}" in -u|-g) echo 1000;; *) echo pi-remote;; esac');
+  tool("chown", 'exit 0');
+  tool("sleep", 'exit 0');
+  tool("systemctl", `
+echo "systemctl $*" >>"$CALLS"
+case "$1" in
+  is-active) echo active ;;
+  restart)
+    if grep -qx previous "$PI_REMOTE_APP_DIR/relay/server.js"; then
+      printf '{"ok":true,"proto":4}' >"$HEALTH"
+    elif [ "\${FAULT:-}" = restart ]; then exit 1
+    elif [ "\${FAULT:-}" = verify ]; then printf '{"ok":true,"proto":4}' >"$HEALTH"
+    else
+      cd "$PI_REMOTE_APP_DIR"
+      "$PI_REMOTE_SERVICE_NODE" "$PROBE"
+    fi
+    ;;
+esac`);
+  tool("curl", 'cat "$HEALTH"');
+  // Exercise both actual listeners in the newly installed tree using
+  // separate ephemeral data and ports, and save its real health reply.
+  write(join(dir, "probe.cjs"), `
+const { randomUUID } = require("node:crypto");
+const { join } = require("node:path");
+const { writeFileSync } = require("node:fs");
+const { startRelay } = require(join(process.cwd(), "relay/server.js"));
+(async () => {
+  const relay = await startRelay({ localPort: 0, viewerPort: 0, localHost: "127.0.0.1", viewerHost: "127.0.0.1",
+    accountId: "admin", localToken: randomUUID(), viewerToken: randomUUID(), quiet: true, exitOnListenError: false,
+    accountsDir: join(__dirname, "isolated/accounts"), dataDir: join(__dirname, "isolated/rooms") });
+  try {
+    const health = await fetch("http://127.0.0.1:" + relay.viewerPort + "/healthz");
+    if (!health.ok || !relay.localPort) throw new Error("Staged service did not start");
+    writeFileSync(process.env.HEALTH, await health.text());
+  } finally { await relay.close(); }
+})().catch(error => { console.error(error); process.exitCode = 1; });`);
+  const run = (ps, opts = {}) => {
+    const script = join(source, "deploy/deploy-relay." + (ps ? "ps1" : "sh"));
+    const result = spawnSync(ps ? "pwsh" : "/bin/bash", ps ?
+      ["-NoProfile", "-NonInteractive", "-File", script, "-Server", "relaybox", ...(opts.rollback ? ["-Rollback"] : [])] :
+      [script, "--server", "relaybox", ...(opts.rollback ? ["--rollback"] : [])], {
+      cwd: dir, encoding: "utf8", timeout: 20000, env: {
+        HOME: dir, PATH: bin + ":" + process.env.PATH, LANG: "C.UTF-8", REMOTE_HOME: home, CALLS: calls,
+        PI_REMOTE_APP_DIR: app, PI_REMOTE_UNIT_FILE: unit, PI_REMOTE_ENV_FILE: join(dir, "private.env"),
+        PI_REMOTE_DROPIN_FILE: join(dir, "no-dropin"), PI_REMOTE_SERVICE_NODE: process.execPath,
+        HEALTH: join(dir, "health"), PROBE: join(dir, "probe.cjs"), FAULT: opts.fault || "",
+      },
+    });
+    if (result.error) throw result.error;
+    const output = result.stdout + result.stderr;
+    assert.ok(!output.includes(canary), "service credentials or an unlisted source leaked into diagnostics");
+    assert.equal(read(join(app, "data/accounts/sentinel")), "unrelated");
+    assert.equal(read(join(app, "logs/sentinel")), "log");
+    assert.equal(fs.readdirSync(home).filter(x => x.endsWith(".tgz")).length, 0, output);
+    return { status: result.status, output };
+  };
+  function original() {
+    assert.equal(read(join(app, "relay/server.js")), "previous");
+    assert.equal(read(join(app, "relay/config.json")), JSON.stringify({ serverName: "existing" }));
+    assert.equal(read(unit), "[Service]\nDescription=previous\n");
+  }
+  return { run, read, source, app, home, calls, unit, original };
+}
+
+test("the deployment manifest accounts for every executable source file and no local settings", () => {
+  const check = spawnSync(process.execPath, ["scripts/relay-files.mjs", "--check"], { cwd: root, encoding: "utf8" });
+  assert.equal(check.status, 0, check.stderr);
+  assert.ok(manifest.includes("api/contract.mjs") && manifest.includes("store/codec.js"));
+  assert.ok(!manifest.includes("config.json"));
+  assert.equal(new Set(manifest).size, manifest.length);
+});
+
+for (const ps of [false, true]) {
+  const name = ps ? "PowerShell" : "Bash";
+  test(name + " installs a clean runnable relay and recovers the prior unit and code", { skip: ps ? !powershell : !linux }, t => {
+    const h = lab(t);
+    const r = h.run(ps);
+    assert.equal(r.status, 0, r.output);
+    assert.match(r.output, /OK checksum_and_runtime/);
+    assert.match(r.output, /OK healthz_proto=5/);
+    assert.match(r.output, /DONE/);
+    assert.equal(h.read(h.calls).match(/^scp$/gm)?.length, 1);
+    assert.equal(h.read(join(h.app, "relay/config.json")), JSON.stringify({ serverName: "existing" }));
+    assert.equal(fs.statSync(join(h.app, "relay/config.json")).mode & 0o777, 0o640);
+    assert.equal(fs.statSync(join(h.app, "relay.prev")).mode & 0o077, 0);
+    for (const file of manifest) {
+      assert.equal(h.read(join(h.app, "relay", file)), h.read(join(h.source, "relay", file)), file);
+    }
+    for (const file of ["extra.js", ".env", "api/obsolete.js"]) assert.equal(fs.existsSync(join(h.app, "relay", file)), false);
+    const previous = h.run(ps, { rollback: true });
+    assert.equal(previous.status, 0, previous.output);
+    h.original();
+  });
+}
+
+
+test("incomplete, mispackaged and corrupted releases leave the current service untouched", { skip: !linux }, t => {
+  const h = lab(t);
+  const entry = join(h.source, "relay/api/models.js");
+  const code = h.read(entry);
+  const badUpload = h.run(false, { fault: "upload" });
+  assert.notEqual(badUpload.status, 0);
+  assert.match(badUpload.output, /checksum_mismatch/);
+  h.original();
+  fs.writeFileSync(entry, "throw Error('fixture cannot load')");
+  const broken = h.run(false);
+  assert.notEqual(broken.status, 0);
+  assert.match(broken.output, /release_load_failed/);
+  assert.ok(!broken.output.includes("fixture cannot load"));
+  assert.ok(!h.read(h.calls).includes("systemctl"));
+  h.original();
+  fs.writeFileSync(h.calls, "");
+  for (const bad of ["../.env", "api/nested.json", "/etc/config", "api/models.js", "-P.js"]) {
+    const list = join(h.source, "deploy/relay-files.txt");
+    fs.writeFileSync(list, [...manifest, bad].join("\n") + "\n");
+    assert.notEqual(h.run(false).status, 0);
+    assert.equal(h.read(h.calls), "");
+    fs.writeFileSync(list, manifest.join("\n") + "\n");
+  }
+  fs.unlinkSync(entry);
+  assert.notEqual(h.run(false).status, 0);
+  assert.equal(h.read(h.calls), "");
+  fs.writeFileSync(entry, code);
+  h.original();
+});
+
+for (const fault of ["restart", "verify"]) {
+  test("a " + fault + " failure restores code and systemd unit before returning failure", { skip: !linux }, t => {
+    const h = lab(t);
+    for (const ps of powershell ? [false, true] : [false]) {
+      fs.writeFileSync(h.calls, "");
+      const r = h.run(ps, { fault });
+      assert.notEqual(r.status, 0, r.output);
+      assert.match(r.output, /Automatically rolled back/);
+      assert.doesNotMatch(r.output, /DONE/);
+      assert.equal(h.read(h.calls).match(/^systemctl restart pi-remote.service$/gm)?.length, 2);
+      assert.equal(fs.existsSync(join(h.app, "relay.cur")), false);
+      assert.equal(fs.existsSync(join(h.app, "relay.prev")), false);
+      assert.equal(fs.statSync(join(h.app, "relay.failed")).mode & 0o077, 0);
+      h.original();
+    }
+  });
+}
+
+test("concurrent installs cannot change a running deployment or rotate its rollback copy", { skip: !linux }, t => {
+  const h = lab(t);
+  const entry = join(h.source, "deploy/lib/relay-release.sh");
+  const before = h.read(entry);
+  // Hold the real directory lock around a second independent invocation.
+  const lock = spawnSync("flock", [h.app, "bash", entry, "rollback"], {
+    cwd: h.app, encoding: "utf8", env: { ...process.env, PI_REMOTE_APP_DIR: h.app,
+      PI_REMOTE_UNIT_FILE: h.unit, PI_REMOTE_ENV_FILE: join(h.home, "none"), PI_REMOTE_DROPIN_FILE: join(h.home, "absent") },
+  });
+  assert.equal(lock.status, 1);
+  assert.match(lock.stderr, /deploy_in_progress/);
+  h.original();
+  assert.equal(h.read(entry), before);
+});
+
+test("a server unit with embedded credentials is rejected before uploading", { skip: !linux }, t => {
+  const h = lab(t);
+  const bad = randomUUID();
+  fs.writeFileSync(h.unit, "Environment=\"PI_REMOTE_ADMIN_TOKEN=" + bad + "\"\n");
+  for (const ps of powershell ? [false, true] : [false]) {
+    const r = h.run(ps);
+    assert.notEqual(r.status, 0);
+    assert.match(r.output, /unit_contains_token/);
+    assert.ok(!r.output.includes(bad));
+    assert.doesNotMatch(h.read(h.calls), /^scp/m);
+  }
+});

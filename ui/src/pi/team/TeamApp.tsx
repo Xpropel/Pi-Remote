@@ -1,18 +1,24 @@
 import { useEffect, useRef, useState } from "react"
-import { ArrowLeft, ChevronRight, Folder, LockKeyhole, LogOut, UsersRound } from "lucide-react"
-import { PiLayerProvider, PiMark, PiRoot } from "@/components/pi/shared"
+import { ArrowLeft, ChevronRight, ClipboardCheck, Folder, LockKeyhole, LogOut, MonitorSmartphone, UsersRound } from "lucide-react"
+import { PiLayerProvider } from "@/components/pi/shared/layers"
+import { PiMark } from "@/components/pi/shared/PiMark"
+import { PiRoot } from "@/components/pi/shared/PiRoot"
 import { t } from "@/i18n/index"
 import { attachAndroidAppListeners } from "@/platform/android"
 import { useReducedMotion } from "../hooks/useReducedMotion"
 import { usePiDevice } from "../hooks/usePiDevice"
+import { useFormFactor } from "../tablet/useFormFactor"
 import { usePiTheme } from "../hooks/usePiTheme"
 import { LEGACY_THEME_KEY, PI_PREFS_KEY, piThemePrefOf } from "../model/prefs"
 import { describe, has, type Self, type SessionRef, TeamClient, TeamError } from "./api"
+import { LoadFailure } from "./ModeGate"
+import { preloadAllowed } from "./mode"
 import { roleLabel } from "./labels"
+import { usePager } from "./Pager"
+import { SignedInDevices } from "./SignedInDevices"
 import { TeamLogin } from "./TeamLogin"
-import { Administration } from "./Administration"
-import { ProjectView } from "./ProjectView"
 import { useTeamChannel, useTeamData } from "./useTeam"
+import { Administration } from "./Administration"
 import "./team.css"
 
 function themePreference() {
@@ -21,6 +27,7 @@ function themePreference() {
 }
 
 export default function TeamApp() {
+  useFormFactor()
   const device = usePiDevice()
   const reduced = useReducedMotion()
   const theme = usePiTheme(themePreference())
@@ -59,40 +66,59 @@ export default function TeamApp() {
 }
 
 function Workspace({ client, signOut, phone }: { client: TeamClient; signOut: () => void; phone: boolean }) {
-  const [projectId, setProject] = useState("")
+  const [selected, setProject] = useState<{ id: string; revision: number; inbox: boolean }>()
+  const [reviewsOnly, filterReviews] = useState(false)
   const [thread, setThread] = useState<SessionRef>()
   const [admin, manage] = useState(false)
+  const [devices, showDevices] = useState(false)
   const [lastSelf, setLastSelf] = useState<Self>()
-  const channel = useTeamChannel(client, projectId, thread?.id ?? "", admin, revoked => {
-    // Immediately hide only the withdrawn projects. Keep unrelated work
-    // and the administrator's one-time replacement ticket mounted.
-    setLastSelf(old => old && { ...old, projects: old.projects.filter(p => !revoked.includes(p.id)) })
-    if (revoked.includes(projectId)) {
-      setProject("")
+  const pager = usePager()
+  const projectId = selected?.id ?? ""
+  const drop = (id: string) => {
+    client.drafts.prune(project => project !== id)
+    if (id === projectId) {
+      setProject(undefined)
       setThread(undefined)
     }
+  }
+  const channel = useTeamChannel(client, projectId, thread?.id ?? "", admin, devices, drop, id => {
+    if (thread?.id === id) setThread(undefined)
   })
-  const selfState = useTeamData<Self>(client, channel.connected ? "self" : "", channel.policy, self => {
-    const previous = new Map(lastSelf?.projects.map(p => [p.id, p.revision]))
-    const current = self.projects.filter(p => !previous.has(p.id) || previous.get(p.id) === p.revision)
-    setLastSelf(self)
-    const writable = new Set(current.filter(p => has(p.bits, "prompt")).map(p => p.id))
-    client.drafts.prune(id => writable.has(id))
-    if (projectId && !current.some(p => p.id === projectId)) {
-      setProject("")
-      setThread(undefined)
-    }
-  }, channel.connection + channel.access)
-  // Keep the active workspace and partial stream mounted during transient disconnects.
-  // Auth failures (4001 / unauthorized) unmount Workspace via sign-out.
+  const selfState = useTeamData(client, channel.connected ? client.resource("me", {}) : undefined,
+    channel.connection, { onData: setLastSelf, connection: channel.connection })
   const data = selfState.data ?? lastSelf
-  const error = selfState.error
-  const project = data?.projects.find(p => p.id === projectId)
   const managing = data?.member.role === "admin" && admin
+  const projectQuery = { ...pager.query, ...(reviewsOnly ? { reviews: "pending" as const } : {}) }
+  const home = useTeamData(client, channel.projectReady && !managing && !selected ?
+    client.resource("projects", {}, projectQuery) : undefined, channel.home, { onData: pager.received })
+  const details = useTeamData(client, channel.projectReady && projectId ?
+    client.resource("project", { projectId }) : undefined, channel.project, {
+      onData: ({ project }) => {
+        client.drafts.prune((id, _thread, revision) => id !== project.id ||
+          (revision === project.revision && has(project.bits, "prompt")))
+        if (selected?.revision !== project.revision) drop(project.id)
+      },
+      onMissing: () => drop(projectId),
+    })
+  // Prepare project and Markdown code only after an authenticated grant
+  // is visible. Login and membership administration need neither.
+  const [projectModule, setModule] = useState<typeof import("./ProjectView")>()
+  const [failed, fail] = useState(false)
+  const needProject = !!selected || ((home.data?.total ?? 0) > 0 && preloadAllowed())
+  useEffect(() => {
+    if (!needProject || projectModule) return
+    let active = true
+    void import("./ProjectView").then(module => { if (active) setModule(module) })
+      .catch(() => { if (active) fail(true) })
+    return () => { active = false }
+  }, [needProject, projectModule])
+  const ProjectView = projectModule?.ProjectView
+  const project = details.data?.project
+  const error = selfState.error || details.error || home.error
   const backRef = useRef<() => boolean>(() => false)
   const back = () => {
     if (phone && thread) setThread(undefined)
-    else { manage(false); setProject(""); setThread(undefined) }
+    else { manage(false); setProject(undefined); setThread(undefined) }
   }
   useEffect(() => {
     backRef.current = () => {
@@ -111,13 +137,16 @@ function Workspace({ client, signOut, phone }: { client: TeamClient; signOut: ()
   return (
     <section className="pt-shell">
       <header className="pt-header">
-        {project || managing ? <button className="pt-icon" aria-label={t("Back")} onClick={back}><ArrowLeft size={20} /></button> : <PiMark size={28} />}
+        {selected || managing ? <button className="pt-icon" aria-label={t("Back")} onClick={back}><ArrowLeft size={20} /></button> : <PiMark size={28} />}
         <div className="pt-identity">
           <strong><span className="pt-badge">{t("Team")}</span>{data && <><bdi>{data.team.name}</bdi> · <bdi>{data.member.name}</bdi></>}</strong>
           <small>{data && <>{roleLabel(data.member.role)} · </>}{new URL(client.origin).host}</small>
         </div>
+        {data && <button type="button" className="pt-icon" aria-label={t("Signed-in devices")}
+          title={t("Signed-in devices")} onClick={() => showDevices(true)}><MonitorSmartphone size={18} /></button>}
         <button className="pt-link" onClick={signOut}><LogOut size={16} />{t("Sign out")}</button>
       </header>
+      {devices && <SignedInDevices client={client} channel={channel} close={() => showDevices(false)} />}
       {data && (channel.disconnected || error) && (
         <div className="pt-banner" role="alert">
           <span>{error || t("Connection lost. Reconnecting to your team…")}</span>
@@ -134,39 +163,51 @@ function Workspace({ client, signOut, phone }: { client: TeamClient; signOut: ()
           ) : t("Connecting…")}
         </div>
       ) : managing ? <Administration client={client} self={data} channel={channel} />
-        : project ? <ProjectView key={project.id} client={client} project={project} channel={channel} thread={thread} select={setThread} phone={phone} />
-          : (
+        : project && ProjectView ? <ProjectView key={project.id + project.revision} client={client} project={project} files={details.data!.files}
+            inbox={!!selected?.inbox} clearInbox={() => setProject(item => item && { ...item, inbox: false })}
+            channel={channel} thread={thread} select={setThread} phone={phone} />
+          : selected ? <div className="pt-empty">{error ? null : failed ? <LoadFailure /> : t("Loading…")}</div> : (
             <main className="pt-scroll">
               <div className="pt-body pt-home">
-                <div className="pt-row">
-                  <h1>{t("Shared projects")}</h1>
-                  <span className="pt-count">{data.projects.length}</span>
+                <div className="pt-row pt-projects-head">
+                  <h1>{t("Shared projects")} <span aria-hidden className="pt-count">{home.data?.total ?? "…"}</span></h1>
+                  {data.member.role === "admin" && (
+                    <button className="pt-link" title={t("Invitations, permissions, devices and activity")} onClick={() => manage(true)}>
+                      <UsersRound size={17} />{t("Manage members")}
+                    </button>
+                  )}
                 </div>
-                {data.projects.length ? (
+                {(reviewsOnly || !!home.data?.reviews) && (
+                  <button className="pt-review-filter" type="button" aria-pressed={reviewsOnly} onClick={() => {
+                    pager.reset()
+                    filterReviews(!reviewsOnly)
+                  }}>
+                    <ClipboardCheck size={18} />{t("Reviews")}
+                    <span className="pt-count">{home.data?.reviews ?? "…"}</span>
+                  </button>
+                )}
+                {pager.search(t("Search projects"))}
+                {pager.controls(home.data?.page, false)}
+                {!home.data ? !home.error && <p>{t("Loading…")}</p> : home.data.items.length ? (
                   <div className="pt-card">
-                    {data.projects.map(p => (
-                      <button key={p.id} className="pt-item" onClick={() => setProject(p.id)}>
+                    {home.data.items.map(p => (
+                      <button key={p.id} className="pt-item" onClick={() => setProject({
+                        id: p.id, revision: p.revision, inbox: reviewsOnly,
+                      })}>
                         <span className="pt-symbol"><Folder size={20} /></span>
                         <span><strong><bdi>{p.name}</bdi></strong><small><bdi>{p.device}</bdi> · {p.online ? t("Online") : t("Offline")}</small></span>
-                        <small>{has(p.bits, "prompt") ? t("Can send") : t("Read only")}</small>
+                        {p.reviews ? <small className="pt-awaiting">{t("Reviews")} · {p.reviews}</small>
+                          : <small>{has(p.bits, "prompt") ? t("Can send") : t("Read only")}</small>}
                         <ChevronRight size={16} aria-hidden />
                       </button>
                     ))}
                   </div>
-                ) : (
+                ) : pager.filter ? <p>{t("No matching results")}</p>
+                  : reviewsOnly ? <p>{t("No reviews pending")}</p> : (
                   <div className="pt-card pt-empty">
                     <span className="pt-symbol"><LockKeyhole size={20} /></span>
                     <strong>{t("No shared projects yet")}</strong>
                     <p>{t("An administrator can grant project access. A device owner can grant initial access during enrollment.")}</p>
-                  </div>
-                )}
-                {data.member.role === "admin" && (
-                  <div className="pt-card">
-                    <button className="pt-item" onClick={() => manage(true)}>
-                      <span className="pt-symbol"><UsersRound size={20} /></span>
-                      <span><strong>{t("Manage members")}</strong><small>{t("Invitations, permissions, devices and activity")}</small></span>
-                      <ChevronRight size={17} />
-                    </button>
                   </div>
                 )}
               </div>

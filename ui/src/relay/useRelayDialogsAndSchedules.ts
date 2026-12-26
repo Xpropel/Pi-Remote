@@ -4,7 +4,8 @@
  */
 import { useCallback, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from "react"
 import type { DialogAnswer, DialogAnswerResult, DialogCard, DialogReceipt } from "@/chat/composer/promptModel"
-import type { SendRelayQuery } from "./relayQueries.ts"
+import { expectedSession, sameTarget, type SessionTarget } from "./sessionTarget.ts"
+import type { SendRelayAction } from "./relayActions.ts"
 import { RelayError, errorCode } from "./devices.ts"
 import { hasCap, type ServerInfo } from "./protocol.ts"
 import { dialogAnswerFrame } from "./dialogCrypto.ts"
@@ -19,7 +20,7 @@ import { t } from "../i18n/index.ts"
 
 export interface UseRelayDialogsAndSchedulesArgs {
   roomRef: MutableRefObject<string>
-  targetOf: (room: string) => { deviceId: string; accountId: string; clearedAt?: number } | null
+  targetOf: (room: string) => SessionTarget | null
   serverRef: MutableRefObject<ServerInfo>
   wsRef: MutableRefObject<WebSocket | null>
   dialogsRef: MutableRefObject<DialogCard[]>
@@ -27,7 +28,7 @@ export interface UseRelayDialogsAndSchedulesArgs {
   setSchedulesByRoom: Dispatch<SetStateAction<Record<string, ScheduleEntry[]>>>
   setDialogReceipts: Dispatch<SetStateAction<DialogReceipt[]>>
   awaitRoomKey: (roomId: string, park: boolean) => Promise<CryptoKey | null>
-  sendQuery: SendRelayQuery
+  sendAction: SendRelayAction
   pushNotice: (input: { level: "error" | "warning" | "info"; title: string }) => unknown
 }
 
@@ -42,7 +43,7 @@ export function useRelayDialogsAndSchedules(args: UseRelayDialogsAndSchedulesArg
     setSchedulesByRoom,
     setDialogReceipts,
     awaitRoomKey,
-    sendQuery,
+    sendAction,
     pushNotice,
   } = args
 
@@ -66,6 +67,8 @@ export function useRelayDialogsAndSchedules(args: UseRelayDialogsAndSchedulesArg
       }
       const run = async (): Promise<DialogAnswerResult> => {
         const socket = wsRef.current
+        const target = targetOf(room)
+        if (!target) return "gone"
         const card = room === roomRef.current ? dialogsRef.current.find((item) => item.dialogId === dialogId) : undefined
         const sealed = card?.sealed === true
         let sealKey: CryptoKey | null = null
@@ -75,7 +78,8 @@ export function useRelayDialogsAndSchedules(args: UseRelayDialogsAndSchedulesArg
         }
         const frame = await dialogAnswerFrame({ room, dialogId, answer, sealed, sealKey })
         if (!frame || wsRef.current !== socket) return fail()
-        return sendQuery(frame).then(
+        if (!sameTarget(target, targetOf(room))) return "gone"
+        return sendAction({ ...frame, ...expectedSession(target) }).then(
           () => "ok" as const,
           (error: unknown) => {
             if (errorCode(error) === "result_unknown") {
@@ -92,7 +96,7 @@ export function useRelayDialogsAndSchedules(args: UseRelayDialogsAndSchedulesArg
       }
       return run()
     },
-    [awaitRoomKey, dialogsRef, pushNotice, roomRef, sendQuery, wsRef],
+    [awaitRoomKey, dialogsRef, pushNotice, roomRef, sendAction, targetOf, wsRef],
   )
 
   const sendDialogAnswer = useCallback(
@@ -107,7 +111,7 @@ export function useRelayDialogsAndSchedules(args: UseRelayDialogsAndSchedulesArg
         if (seenIn !== roomRef.current || !hasCap(serverRef.current, "inbox.read")) return
         // A passive read receipt can be retried on the next focus. Do not
         // interrupt the conversation if the link drops during page changes.
-        void sendQuery({ type: "inbox_dismiss", key, expectedAt, seenIn }).catch(() => {})
+        void sendAction({ type: "inbox_dismiss", key, expectedAt, seenIn }).catch(() => {})
         return
       }
       const report = (error?: unknown) => {
@@ -117,14 +121,14 @@ export function useRelayDialogsAndSchedules(args: UseRelayDialogsAndSchedulesArg
       const ws = wsRef.current
       if (!ws || ws.readyState !== WebSocket.OPEN) return report()
       if (hasCap(serverRef.current, "inbox.dismiss")) {
-        void sendQuery({ type: "inbox_dismiss", key, expectedAt }).catch(report)
+        void sendAction({ type: "inbox_dismiss", key, expectedAt }).catch(report)
         return
       }
       try {
         ws.send(JSON.stringify({ type: "inbox_dismiss", key }))
       } catch { report() }
     },
-    [sendQuery, serverRef, wsRef, pushNotice, roomRef],
+    [sendAction, serverRef, wsRef, pushNotice, roomRef],
   )
 
   // Keep an ambiguous result with its form. Never replay a creation against
@@ -143,7 +147,8 @@ export function useRelayDialogsAndSchedules(args: UseRelayDialogsAndSchedulesArg
       if (prior === false || (prior && !supported)) throw unknown()
       try {
         const target = targetOf(room)
-        const msg = await sendQuery({ ...input, type: "schedule_create", roomId: room, expectedDeviceId: target?.deviceId, expectedAccountId: target?.accountId, expectedClearedAt: target ? target.clearedAt || 0 : undefined })
+        if (!target) throw new RelayError("no_room", t("Target session changed; operation was not executed"))
+        const msg = await sendAction({ ...input, type: "schedule_create", roomId: room, ...expectedSession(target) })
         const [entry] = parseScheduleEntries([msg.data])
         if (!entry || entry.roomId !== room) throw unknown()
         uncertain.current.delete(input)
@@ -155,24 +160,24 @@ export function useRelayDialogsAndSchedules(args: UseRelayDialogsAndSchedulesArg
         throw new RelayError("result_unknown", t("Creation unconfirmed. Retry with the same settings to check this schedule."))
       }
     },
-    [roomRef, sendQuery, serverRef, targetOf],
+    [roomRef, sendAction, serverRef, targetOf],
   )
 
   const cancelSchedule = useCallback(
-    (scheduleId: string): Promise<void> => sendQuery({ type: "schedule_cancel", scheduleId }).then(() => undefined),
-    [sendQuery],
+    (scheduleId: string): Promise<void> => sendAction({ type: "schedule_cancel", scheduleId }).then(() => undefined),
+    [sendAction],
   )
 
   const fetchScheduleText = useCallback(
     (scheduleId: string): Promise<string | null> =>
-      sendQuery({ type: "schedule_text", scheduleId }).then(
+      sendAction({ type: "schedule_text", scheduleId }).then(
         (msg) => {
           const body = parseScheduleTextData(msg.data)
           return body?.id === scheduleId ? body.text : null
         },
         () => null,
       ),
-    [sendQuery],
+    [sendAction],
   )
 
   const dismissDialogReceipt = useCallback(

@@ -28,6 +28,7 @@ export const MANIFEST = [
   "constants.ts",
   "diagnostic-log.ts",
   "diagnostic-text.ts",
+  "read-file.ts",
   "diag.ts",
   "auto-online.ts",
   "file-prefetch.ts",
@@ -38,7 +39,6 @@ export const MANIFEST = [
   "config-providers.ts",
   "config-io.ts",
   "config-bridge.ts",
-  "usage-scanner.ts",
   "pty-shell.ts",
   "bridge-dialog.ts",
   "bridge-crypto.ts",
@@ -376,9 +376,16 @@ function main() {
     .replace(/^import .* from "\.\/config-providers";\n/m, "")
     .replace(/^import \* as (\w+) from ("node:\w+");$/gm, "const $1 = require($2);")
     .replace(/^export function /gm, "function ");
+  const reader = fs.readFileSync(path.join(SRC_DIR, "read-file.ts"), "utf8").replace(/\r\n/g, "\n")
+    .replace('import { RemoteError } from "./constants";', 'class FileReadError extends Error {\n  constructor(code, message) { super(message); this.code = code; }\n}')
+    .replace(/^import \* as (\w+) from ("node:\w+");$/gm, "const $1 = require($2);")
+    .replace(/^export (function|const) /gm, "$1 ")
+    .replace(/\bRemoteError\b/g, "FileReadError");
   const copies = [
+    [path.join(ROOT, "deploy/lib/read-file.cjs"), "// Generated from extension/src/read-file.ts. Run npm run build:extension.\n" +
+      '"use strict";\n' + reader + "\nmodule.exports = { FILE_MAX_BYTES, FileReadError, mimeForFile, resolveFileInRoot, readFileInRoot, previewReply, sessionFileStamp, sessionContentTag, sessionFileRevision };\n"],
     [path.join(ROOT, "deploy/lib/config-io.cjs"), "// Generated from extension/src/config-io.ts and config-providers.ts. Run npm run build:extension.\n" +
-      '"use strict";\n' + providerCode + "\n" + configIo + "\nmodule.exports = { readProfileDocument, editProfileFiles, saveProfileProvider, profileKeyInfo, checkProfileRename, profileDiscoveryAccess, fetchProfileList, profileRuntimeOverrides, checkRuntimePatch, profileDirectories };\n"],
+      '"use strict";\n' + providerCode + "\n" + configIo + "\nmodule.exports = { readProfileDocument, editProfileFiles, checkProfileShape, profileRuntimeOverrides, checkRuntimePatch, profileDirectories, sessionProjectKey, pinnedSessionProjects };\n"],
     [path.join(ROOT, "ui/src/relay/diagnosticText.ts"), banner + source],
     [path.join(ROOT, "deploy/lib/diagnostic-text.cjs"), banner + '"use strict";\n' +
       source.replace("export function redactDiagnosticText", "function redactDiagnosticText") +

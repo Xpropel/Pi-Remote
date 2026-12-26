@@ -267,6 +267,7 @@ test("identity ready state: re-register and forget actions are offered alongside
 test("inbox surface: desktop and phone route the inbox view and feed the sidebar row", () => {
   assert.match(read("ui/src/pi/containers/DesktopApp.tsx"), /<InboxContainer/)
   assert.match(read("ui/src/pi/containers/PhoneApp.tsx"), /<MobileInboxPage/)
-  assert.match(read("ui/src/pi/containers/CursorUnifiedSidebar.tsx"), /inboxCount/)
-  assert.match(read("ui/src/pi/mobile/useMobileSidebarData.ts"), /inboxCount/)
+  assert.match(read("ui/src/pi/containers/CursorUnifiedSidebar.tsx"), /useSessionSidebar/)
+  assert.match(read("ui/src/pi/mobile/useMobileSidebarData.ts"), /useSessionSidebar/)
+  assert.match(read("ui/src/pi/hooks/useSessionSidebar.ts"), /inboxCount: inbox\.length/)
 })

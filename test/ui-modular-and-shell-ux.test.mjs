@@ -8,14 +8,12 @@ import { decryptCtText, sealCtText, UNDECRYPTABLE_LABEL, UNDECRYPTABLE_TEXT } fr
 import {
   acceptPendingFiles,
   acceptPendingImages,
-  applySessionRenameToList,
   buildListedSession,
   capGrowingSet,
   clearConnectivity,
   clearNoticeCode,
   cwdLabel,
   filterSessionsMapByDeleted,
-  forkedSessionRow,
   hasNoticeCode,
   headerLine,
   isRecord,
@@ -25,7 +23,6 @@ import {
   resolveLazySessionWithCache,
   resultText,
   roomGroups,
-  sessionFileRow,
   upsertSortedSessionRow,
 } from "../ui/src/relay/relayHelpers.ts"
 import {
@@ -45,7 +42,6 @@ import {
   parseKeyMismatchFps,
   parsePairCreateReply,
   parseRemovedTurnKeys,
-  parseRenameFileReply,
   parseSwitchCommandReply,
   patchRoomOffline,
   patchRoomWaiting,
@@ -108,16 +104,6 @@ describe("relayHelpers pure utilities", () => {
     assert.match(lostMessageFor("navigate_tree"), /current branch/)
     assert.match(lostMessageFor("prompt"), /message may have been delivered/)
 
-    const row = sessionFileRow({ id: "s1", path: "/p/s1.jsonl", name: "alpha", cwd: "/p", updatedAt: 100 })
-    assert.equal(row?.id, "s1")
-    assert.equal(row?.name, "alpha")
-    assert.equal(sessionFileRow({ id: "", path: "/p" }), null)
-
-    const forked = forkedSessionRow({ deviceId: "d1", session: { id: "s2", path: "/p/s2.jsonl", cwd: "/p", name: "branch" } })
-    assert.equal(forked?.id, "s2")
-    assert.equal(forked?.deviceId, "d1")
-    assert.equal(forked?.title, "branch")
-
     assert.equal(isRecord({ a: 1 }), true)
     assert.equal(isRecord([]), false)
     assert.equal(isRecord(null), false)
@@ -138,10 +124,6 @@ describe("relayHelpers pure utilities", () => {
 
     const filtered = filterSessionsMapByDeleted({ d1: sorted }, new Map([["b", Date.now() + 60_000]]), "d1")
     assert.deepEqual(filtered.d1.map((x) => x.id), ["a"])
-
-    const renamed = applySessionRenameToList(sorted, "a", "/a", "renamed", "darwin", 999)
-    assert.equal(renamed.find((x) => x.id === "a")?.name, "renamed")
-    assert.equal(renamed.find((x) => x.id === "a")?.updatedAt, 999)
 
     const built = buildListedSession({ id: "a" }, sorted[1])
     assert.equal(built.path, "/a")
@@ -309,7 +291,6 @@ describe("relayFrameParsers pure frame normalizers", () => {
       nextRoomId: "r2",
     })
     assert.equal(parseSwitchCommandReply({ cancelled: true })?.cancelled, true)
-    assert.equal(parseRenameFileReply({ name: "new-name", id: "s1" }, "fallback").actual, "new-name")
     assert.equal(parsePairCreateReply({ code: "123456", expiresAt: 5000 })?.code, "123456")
     assert.equal(extractStreamErrorDetail({ errorMessage: "rate limited" }), "rate limited")
     assert.equal(normalizeExtNotifyLevel("error"), "error")
@@ -486,7 +467,9 @@ describe("Modularization, export parity, E2EE shell wiring, and Vite 8 polish", 
       "./relaySocketHelpers",
       "./useRelayCrypto",
       "./useRelayShellCrypto",
-      "./useRelayUsage",
+      "./data/queryClient.ts",
+      "./data/sessionLibrary.ts",
+      "./relayActions.ts",
       "./useRelayTranscriptBatch",
       "./useRelaySwitchSync",
       "./useRelayDialogsAndSchedules",
@@ -514,7 +497,6 @@ describe("Modularization, export parity, E2EE shell wiring, and Vite 8 polish", 
       "Relay",
       "composerGate",
       "cwdLabel",
-      "forkedSessionRow",
       "headerLine",
       "roomGroups",
       "rosterActive",

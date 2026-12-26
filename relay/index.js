@@ -9,19 +9,19 @@
  *                                                   atomically compacted past threshold keeping active tokens + recent revocations)
  *   data/accounts/<accountId>/viewers.jsonl         viewer roster (encryption foundation phase 0: read/write only,
  *                                                   preserving public key fields like signPub/boxPub verbatim)
- *   data/accounts/<accountId>/sessions/<deviceId>.jsonl
+ *   data/accounts/<accountId>/sessions/<deviceId>.sqlite
  *
- * Writes append; reads merge by id (newer updatedAt wins when both exist; ties/missing fall back to later row).
- * Merged maps are cached per file. Cold session maps are reloaded on demand. Writes are write-through
- * (append to disk first, then update cache). Migration merges must use the same write-through path so later compaction
- * never rewrites from a stale cache. Stop the relay before manual edits. Cached rows are shared; treat as read-only.
- * full reconciliation: upsert present rows, clear active on missing rows, tombstone removed rows. Truncated frames skip clearing missing rows.
+ * The metadata catalog performs transactional upserts and scoped removals.
+ * The smaller account and credential rosters are write-through JSONL maps.
+ * Stop the relay before any offline repair.
  */
+const { Catalogs } = require("./catalogStore");
+const { nextPolicy, validate: validatePolicy } = require("./sessionAccess");
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 
-const { ensureParent, syncParent } = require("./metadata");
+const { ensureParent, syncParent, writeText, sameRevision } = require("./metadata");
 
 const DEFAULT_ACCOUNT = "admin";
 
@@ -33,26 +33,35 @@ function safeKey(id) {
   return sanitized + "-" + hash;
 }
 
-function readMapWithMeta(file) {
+// Only the process holding the account-directory lease may replace a
+// roster. A dangling link must not become an endless open/create loop.
+function rosterInfo(file) {
+  const info = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!info) return null;
+  if (!info.isFile() || info.nlink !== 1) {
+    throw Object.assign(new Error("Expected a private roster file"), {
+      code: info.isDirectory() ? "EISDIR" : "roster_file",
+    });
+  }
+  return info;
+}
+
+function readMap(file) {
   const map = new Map();
   let text = "";
   try {
+    rosterInfo(file);
     text = fs.readFileSync(file, "utf8");
   } catch (readError) {
-    if (readError && readError.code === "ENOENT") return { map, needsCompact: false };
+    if (readError && readError.code === "ENOENT") return map;
     throw readError;
   }
-  const seen = new Set();
-  let needsCompact = false;
   for (const line of text.split("\n")) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     try {
       const record = JSON.parse(trimmed);
       if (record && typeof record.id === "string" && record.id) {
-        if (seen.has(record.id)) needsCompact = true;
-        seen.add(record.id);
-        if (record.deleted && !isMinimalTombstone(record)) needsCompact = true;
         // Prefer newer updatedAt for the same id: migrations or manual edits can leave newer rows before older ones;
         // ties or missing timestamps still follow append order (later wins).
         const previous = map.get(record.id);
@@ -62,15 +71,10 @@ function readMapWithMeta(file) {
         map.set(record.id, record);
       }
     } catch {
-      needsCompact = true;
       /* Skip corrupted lines so one bad line doesn't block subsequent updates */
     }
   }
-  return { map, needsCompact };
-}
-
-function readMap(file) {
-  return readMapWithMeta(file).map;
+  return map;
 }
 
 // Open with "r+" (creating via "wx+" when absent) so reads, positional writes,
@@ -78,17 +82,18 @@ function readMap(file) {
 // across both POSIX and Windows (avoiding O_APPEND ftruncate failures and
 // mixed path-level appendFileSync/statSync calls).
 function openForAppendRw(file) {
-  for (;;) {
-    try {
-      return fs.openSync(file, "r+", 0o600);
-    } catch (error) {
-      if (error.code !== "ENOENT") throw error;
-      try {
-        return fs.openSync(file, "wx+", 0o600);
-      } catch (createError) {
-        if (createError.code !== "EEXIST") throw createError;
-      }
+  const before = rosterInfo(file);
+  const fd = fs.openSync(file, before ? "r+" : "wx+", 0o600);
+  try {
+    const opened = fs.fstatSync(fd);
+    if ((before && !sameRevision(before, opened)) || !sameRevision(opened, rosterInfo(file))) {
+      throw new Error("Roster changed while opening");
     }
+    if (process.platform !== "win32" && (opened.mode & 0o077)) fs.fchmodSync(fd, 0o600);
+    return fd;
+  } catch (error) {
+    fs.closeSync(fd);
+    throw error;
   }
 }
 
@@ -145,45 +150,6 @@ function appendRows(file, rows, invalidate, companion) {
   }
 }
 
-/** fsync critical small files (token issuance/revocation must survive power loss so revocations don't revert). Warns on failure. */
-function fsyncFile(file) {
-  let fd;
-  try {
-    fd = fs.openSync(file, "r+");
-    fs.fsyncSync(fd);
-    return true;
-  } catch (fsyncError) {
-    console.warn("[index] fsync failed (data may reside only in page cache):", file, fsyncError.message);
-    return false;
-  } finally {
-    if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
-  }
-}
-
-const dirFsyncWarned = new Set();
-
-/** fsync directory: rename directory entries don't flush with file fsync, so power loss could resurrect
- *  deleted session rows. Platforms without directory fsync warn once and degrade to best-effort. */
-function fsyncDir(directoryPath, strict = false) {
-  let fd;
-  try {
-    fd = fs.openSync(directoryPath, "r");
-    fs.fsyncSync(fd);
-    return true;
-  } catch (dirFsyncError) {
-    const unsupported = ["EINVAL", "ENOTSUP", "ENOSYS", "EISDIR"].includes(dirFsyncError.code) ||
-      (process.platform === "win32" && ["EPERM", "EACCES"].includes(dirFsyncError.code));
-    if (strict && !unsupported) throw dirFsyncError;
-    if (!dirFsyncWarned.has(directoryPath)) {
-      dirFsyncWarned.add(directoryPath);
-      console.warn("[index] directory fsync failed (directory durability degraded to best-effort):", directoryPath, dirFsyncError.message);
-    }
-    return false;
-  } finally {
-    if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
-  }
-}
-
 /**
  * Rewrite the merged map once appends accumulate, avoiding unbounded growth and slow full scans.
  * Old tombstones are dropped during compaction after the retention window (readers merge by id).
@@ -191,7 +157,6 @@ function fsyncDir(directoryPath, strict = false) {
 const COMPACT_MIN_BYTES = 256 * 1024;
 const COMPACT_TOMBSTONE_KEEP_MS = 7 * 24 * 3600 * 1000;
 const COMPACT_MIN_INTERVAL_MS = 60 * 1000;
-const HOT_SESSION_FILES = 64;
 
 // Queued one-shot full-file rewrites (deduped by file). Write paths only enqueue; stringify/write/rename/fsync
 // run after the current message turn so a 256KB+ rewrite never blocks synchronous token/roster writes.
@@ -222,57 +187,16 @@ const TOKEN_COMPACT_MIN_BYTES = 256 * 1024;
 const TOKEN_COMPACT_MIN_INTERVAL_MS = 60 * 1000;
 const TOKEN_REVOKED_KEEP_MS = 30 * 24 * 3600 * 1000;
 
-/** Atomically rewrite a file from a map (tmp + fsync + rename + parent dir fsync), ignoring size thresholds.
- *  Shared by _compactIfLarge, token compaction, and forgetSession (P9 B). Cleans up temp file on failure. */
-function rewriteFromMap(file, map, strict = false) {
+// Roster snapshots and credential maintenance share the same private,
+// exclusive temp file, exact length check and metadata durability rules.
+function rewriteFromMap(file, map, progress = {}) {
   const rows = [...map.values()];
-  const body = rows.length ? rows.map((row) => JSON.stringify(row)).join("\n") + "\n" : "";
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const temporaryFile = file + ".tmp";
-  try {
-    fs.writeFileSync(temporaryFile, body, { mode: 0o600 });
-    try { fs.chmodSync(temporaryFile, 0o600); } catch {}
-    // Flush temp file contents before rename so power loss never leaves an empty/truncated target (L-3).
-    if (!fsyncFile(temporaryFile)) throw new Error("temp file fsync failed");
-    fs.renameSync(temporaryFile, file);
-  } catch (writeError) {
-    try { fs.unlinkSync(temporaryFile); } catch {}
-    throw writeError;
-  }
-  // fsync the parent dir after rename so power loss can't resurrect the pre-forgetSession file.
-  fsyncDir(path.dirname(file), strict);
-  return rows.length;
-}
-
-/** Minimal tombstone shape (P2-3): exactly {kind, id, deleted, updatedAt}, with no session name/path fields. */
-function isMinimalTombstone(row) {
-  if (!row || row.deleted !== true || row.kind !== "session") return false;
-  const keys = Object.keys(row);
-  if (keys.length !== 4) return false;
-  return keys.every((key) => key === "kind" || key === "id" || key === "deleted" || key === "updatedAt");
-}
-
-/** Check whether candidatePath is under root (for P9 B deviceScope reconciliation), normalized by device platform.
- *  Lazy-requires devices.js to break the circular dependency (devices imports index). */
-function pathUnderRoot(root, candidatePath, platform, coverage) {
-  if (typeof root !== "string" || typeof candidatePath !== "string" || !root || !candidatePath) return false;
-  let normPath;
-  try {
-    ({ normPath } = require("./devices"));
-  } catch {
-    return false;
-  }
-  const normalizedRoot = normPath(root, platform);
-  const normalizedCandidate = normPath(candidatePath, platform);
-  if (!normalizedRoot || !normalizedCandidate) return false;
-  if (normalizedCandidate === normalizedRoot) return coverage === undefined;
-  const prefix = normalizedRoot.endsWith("/") ? normalizedRoot : normalizedRoot + "/";
-  if (!normalizedCandidate.startsWith(prefix)) return false;
-  if (coverage === undefined) return true; // original single-root protocol
-  const pieces = normalizedCandidate.slice(prefix.length).split("/");
-  if (!normalizedCandidate.endsWith(".jsonl") || pieces.some(piece => !piece || piece === "." || piece === "..")) return false;
-  return (pieces.length === 1 && (coverage === "flat" || coverage === "both")) ||
-    (pieces.length === 2 && (coverage === "tree" || coverage === "both"));
+  const body = rows.length ? rows.map(row => JSON.stringify(row)).join("\n") + "\n" : "";
+  const prior = rosterInfo(file);
+  progress.verifyCurrent = () => {
+    if (!sameRevision(prior, rosterInfo(file))) throw new Error("Roster changed before replacement");
+  };
+  writeText(file, body, progress);
 }
 
 /** Legacy disk key (before safeKey added the hash suffix): sanitize and truncate to 64 chars. Used for migration. */
@@ -292,39 +216,17 @@ function sameJson(left, right) {
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
-/**
- * Crypto Phase 3: validate a manifest row's sealed preview envelope
- * (firstMessageEnc, an ACK-level { enc:1, ct } for an <=80-char preview).
- * Returns a normalized { enc:1, ct } copy, or null when the value is absent
- * or malformed -- malformed values are dropped, never stored, so a buggy or
- * hostile frame cannot park an arbitrary blob in an index row. The ct bound
- * is generous for a sealed short preview but far below the archive cap.
- */
-const FIRST_MESSAGE_ENC_CT_MAX = 8192;
-function cleanFirstMessageEnc(value) {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  if (value.enc !== 1 || typeof value.ct !== "string" || !value.ct) return null;
-  if (value.ct.length > FIRST_MESSAGE_ENC_CT_MAX) return null;
-  return { enc: 1, ct: value.ct };
-}
-
 class AccountIndex {
   /**
    * @param {string} accountsDir index root directory (contains index.jsonl and <accountId>/)
    */
   constructor(accountsDir) {
     this.dir = accountsDir;
-    /** @type {Map<string, number>} latest accepted manifest updatedAt per device */
-    this.lastManifestAt = new Map();
+    this.catalogs = new Catalogs();
     /** @type {Map<string, Map<string, object>>} accountId -> (token hash -> row); memory-resident, write-through */
     this.tokenCache = new Map();
     /** @type {Map<string, Map<string, object>>} file path -> (id -> merged row) */
     this.fileCache = new Map();
-    this.hotSessions = new Set();
-    // Only live session maps own a sorted view. A replacement, eviction
-    // or failed append also invalidates the order and its page cursors.
-    this.sessionViews = new WeakMap();
-    this.needsCompact = new Set();
     this.lastCompactAt = new Map();
     this.lastTokenCompactAt = new Map();
     fs.mkdirSync(this.dir, { recursive: true });
@@ -335,37 +237,18 @@ class AccountIndex {
   // handing off the directory. Retain no rosters in closed instances.
   release() {
     this.fileCache.clear();
-    this.hotSessions.clear();
-    this.needsCompact.clear();
+    this.catalogs.close();
     this.tokenCache.clear();
-    this.lastManifestAt.clear();
     this.lastCompactAt.clear();
     this.lastTokenCompactAt.clear();
-    const prefix = this.dir + path.sep;
-    for (const dir of dirFsyncWarned) if (dir === this.dir || dir.startsWith(prefix)) dirFsyncWarned.delete(dir);
   }
 
   /** Cached merged map for a file. Non-ENOENT read errors propagate without caching. */
   _map(file) {
     let map = this.fileCache.get(file);
     if (!map) {
-      const loaded = readMapWithMeta(file);
-      map = loaded.map;
+      map = readMap(file);
       this.fileCache.set(file, map);
-      if (loaded.needsCompact) this.needsCompact.add(file);
-      else this.needsCompact.delete(file);
-    }
-    // Only evict session indexes. Live credentials and the per-device
-    // ordering fence have separate lifetimes. A cache miss is bounded
-    // just like a hit, including probes for devices without a manifest.
-    if (path.basename(path.dirname(file)) === "sessions") {
-      this.hotSessions.delete(file);
-      this.hotSessions.add(file);
-      if (this.hotSessions.size > HOT_SESSION_FILES) {
-        const oldest = this.hotSessions.values().next().value;
-        this.hotSessions.delete(oldest);
-        this.fileCache.delete(oldest);
-      }
     }
     return map;
   }
@@ -376,12 +259,8 @@ class AccountIndex {
     if (rows.length) {
       appendRows(file, rows, () => {
         this.fileCache.delete(file);
-        this.hotSessions.delete(file);
-        this.needsCompact.delete(file);
       });
-      this.sessionViews.delete(map);
       for (const row of rows) map.set(row.id, row);
-      this.needsCompact.add(file);
     }
     this._compactIfLarge(file);
   }
@@ -393,9 +272,13 @@ class AccountIndex {
     const map = this._map(file);
     const next = new Map(map);
     next.set(row.id, row);
-    rewriteFromMap(file, next);
-    this.needsCompact.delete(file);
-    map.set(row.id, row);
+    const progress = {};
+    try { rewriteFromMap(file, next, progress); }
+    finally {
+      // If the directory sync fails after rename, the new file is
+      // already visible. Never reuse a cache of the pre-rename grants.
+      if (progress.installed) map.set(row.id, row);
+    }
   }
 
   /** Compaction is post-append housekeeping; failures must never report the write as failed (audit relay mid-14).
@@ -416,7 +299,6 @@ class AccountIndex {
         keep.set(id, r);
       }
       rewriteFromMap(file, keep);
-      this.needsCompact.delete(file);
     });
   }
 
@@ -426,7 +308,6 @@ class AccountIndex {
     for (const file of this.fileCache.keys()) {
       if (file.startsWith(prefix)) {
         this.fileCache.delete(file);
-        this.hotSessions.delete(file);
       }
     }
   }
@@ -573,10 +454,6 @@ class AccountIndex {
     return id;
   }
 
-  _key(accountId, deviceId) {
-    return safeKey(this._accountId(accountId)) + "\0" + safeKey(deviceId);
-  }
-
   _accountDir(accountId) {
     const id = this._accountId(accountId);
     const to = path.join(this.dir, safeKey(id));
@@ -596,7 +473,7 @@ class AccountIndex {
   }
 
   _sessionsFile(accountId, deviceId) {
-    return path.join(this._accountDir(accountId), "sessions", safeKey(deviceId) + ".jsonl");
+    return path.join(this._accountDir(accountId), "sessions", safeKey(deviceId) + ".sqlite");
   }
 
   touchAccount(accountId, now = Date.now()) {
@@ -659,6 +536,10 @@ class AccountIndex {
       firstSeenAt,
       updatedAt,
     };
+    // Only device registration (or co-located personal setup) sets
+    // sessionAccess. Key operations and live rooms preserve this grant.
+    if (device.sessionAccess !== undefined) row.sessionPolicy = nextPolicy(prev.sessionPolicy, device);
+    else if (prev.sessionPolicy) row.sessionPolicy = validatePolicy(prev.sessionPolicy);
     // Crypto foundation (phase 0): preserve device public key roster fields keys{sign{alg,pub,addedAt,revokedAt?}, box{alg,pub}}
     // and prevKeyFps[] verbatim. Explicit input wins, otherwise inherit previous row so ordinary upserts never wipe keys.
     // Omit both fields when neither side has them to keep legacy rows byte-identical.
@@ -669,7 +550,8 @@ class AccountIndex {
     const pairRef = device.pairRef === undefined ? prev.pairRef : device.pairRef;
     if (typeof pairRef === "string" && pairRef) row.pairRef = pairRef;
     if (!sameJson(prev, row)) {
-      if (device.keys != null || device.pairRef !== undefined || (row.pairedAt && !prev.pairedAt)) this._commitRoster(file, row);
+      if (device.keys != null || device.pairRef !== undefined || (row.pairedAt && !prev.pairedAt) ||
+          row.sessionPolicy !== prev.sessionPolicy) this._commitRoster(file, row);
       else this._append(file, [row]);
     }
     return { ok: true, stale: false, row };
@@ -746,7 +628,9 @@ class AccountIndex {
     map = new Map();
     let text = "";
     try {
-      text = fs.readFileSync(this._tokensFile(id), "utf8");
+      const file = this._tokensFile(id);
+      rosterInfo(file);
+      text = fs.readFileSync(file, "utf8");
     } catch (readError) {
       if (!readError || readError.code !== "ENOENT") throw readError;
     }
@@ -802,24 +686,12 @@ class AccountIndex {
         if (row.revokedAt && now - num(row.revokedAt, now) > TOKEN_REVOKED_KEEP_MS) continue;
         rows.push(row);
       }
-      const body = rows.length ? rows.map((row) => JSON.stringify(row)).join("\n") + "\n" : "";
-      const temporaryFile = file + ".tmp";
-      try {
-        fs.writeFileSync(temporaryFile, body, { encoding: "utf8", mode: 0o600 });
-        if (!fsyncFile(temporaryFile)) throw new Error("temp file fsync failed");
-        fs.renameSync(temporaryFile, file);
-        // fsync parent dir after rename so power loss cannot restore the old larger token file.
-        fsyncDir(path.dirname(file));
-      } catch (compactError) {
-        console.warn("[index] token file compaction failed (original file kept):", compactError.message);
-        try { fs.unlinkSync(temporaryFile); } catch {}
-        return false;
-      }
+      rewriteFromMap(file, rows);
       // Drop discarded old revocations from cache so memory matches disk
       const kept = new Set(rows.map((row) => row.hash));
       for (const hash of [...map.keys()]) if (!kept.has(hash)) map.delete(hash);
       return true;
-    });
+    }, "[index] token file compaction failed (original file kept):");
   }
 
   /** All token rows for an account (including revoked): {kind, deviceId, hash, createdAt, revokedAt?} */
@@ -853,316 +725,68 @@ class AccountIndex {
     return { revoked: rows.length - 1 };
   }
 
-  _sessionFrom(previousRow, sourceRow, { deleted, updatedAt }) {
-    const previous = previousRow || {};
-    const active = deleted ? false : (sourceRow.active == null ? !!previous.active : !!sourceRow.active);
-    // Crypto Phase 3: the preview has two mutually exclusive forms -- a
-    // plaintext firstMessage string, or a sealed firstMessageEnc envelope
-    // ({ enc:1, ct }, firstMessage nulled by the producer). They are kept
-    // in sync as a pair: a valid envelope supersedes and CLEARS any stored
-    // plaintext (a sealed session must not keep serving its old plaintext
-    // preview), a fresh plaintext string clears a stale envelope, and a
-    // frame carrying neither keeps the stored pair. An explicit
-    // firstMessageEnc:null retracts the envelope on its own.
-    // The envelope is accepted in the dedicated field, or (defensively)
-    // inside firstMessage itself, the form the web parsers read.
-    const srcEnc = cleanFirstMessageEnc(sourceRow.firstMessageEnc) || cleanFirstMessageEnc(sourceRow.firstMessage);
-    let firstMessage;
-    let firstMessageEnc = null;
-    if (srcEnc) {
-      firstMessageEnc = srcEnc;
-      firstMessage = "";
-    } else if (typeof sourceRow.firstMessage === "string") {
-      firstMessage = sourceRow.firstMessage;
-    } else {
-      firstMessage = previous.firstMessage || "";
-      firstMessageEnc = sourceRow.firstMessageEnc === null ? null : (previous.firstMessageEnc || null);
+  hasProjectRestrictions(accountId) {
+    for (const row of this._map(this._devicesFile(accountId)).values()) {
+      if (row.sessionPolicy && validatePolicy(row.sessionPolicy).fenced) return true;
     }
-    const cleanLastModel = (raw) => {
-      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-      const modelId = typeof raw.modelId === "string" ? raw.modelId.trim().slice(0, 200) : typeof raw.id === "string" ? raw.id.trim().slice(0, 200) : "";
-      if (!modelId) return null;
-      const provider = typeof raw.provider === "string" ? raw.provider.trim().slice(0, 100) : "";
-      const name = typeof raw.name === "string" ? raw.name.trim().slice(0, 200) : "";
-      return { ...(provider ? { provider } : {}), modelId, ...(name ? { name } : {}) };
-    };
-    const cleanThinking = (raw) => (typeof raw === "string" ? raw.trim().slice(0, 32) : "");
-    const lastModel = sourceRow.lastModel === undefined
-      ? cleanLastModel(previous.lastModel)
-      : cleanLastModel(sourceRow.lastModel);
-    const lastThinkingLevel = sourceRow.lastThinkingLevel === undefined
-      ? cleanThinking(previous.lastThinkingLevel)
-      : cleanThinking(sourceRow.lastThinkingLevel);
-    const row = {
-      kind: "session",
-      id: String(sourceRow.id),
-      path: sourceRow.path != null ? String(sourceRow.path) : (previous.path || ""),
-      // null or "" clears the session name; undefined inherits the previous name.
-      name: sourceRow.name === null || sourceRow.name === "" ? "" : (sourceRow.name != null ? String(sourceRow.name) : (previous.name || "")),
-      cwd: sourceRow.cwd != null ? String(sourceRow.cwd) : (previous.cwd || ""),
-      firstMessage,
-      // fork lineage (R3-3 item 3): same rule as name (round 3 review C-4) --
-      // string sets new value (empty -> null), explicit null clears it, undefined inherits previous row.
-      parentSession: sourceRow.parentSession === undefined
-        ? (previous.parentSession != null ? previous.parentSession : null)
-        : (sourceRow.parentSession ? String(sourceRow.parentSession) : null),
-      messageCount: sourceRow.messageCount == null ? num(previous.messageCount, 0) : num(sourceRow.messageCount, 0),
-      sizeBytes: sourceRow.sizeBytes == null ? num(previous.sizeBytes, 0) : num(sourceRow.sizeBytes, 0),
-      createdAt: sourceRow.createdAt == null ? num(previous.createdAt, 0) : num(sourceRow.createdAt, 0),
-      updatedAt,
-      active,
-      deleted: !!deleted,
-    };
-    // The same Pi id can return from Trash. Only the relay owns this
-    // generation marker. Never take it from device or viewer metadata.
-    const clearedAt = previous.deleted ? Math.trunc(previous.updatedAt) : previous.clearedAt;
-    if (Number.isSafeInteger(clearedAt) && clearedAt > 0) row.clearedAt = clearedAt;
-    if (lastModel) row.lastModel = lastModel;
-    if (lastThinkingLevel) row.lastThinkingLevel = lastThinkingLevel;
-    // Plaintext rows keep their exact legacy shape: the envelope field is
-    // only materialized while a sealed preview is actually stored.
-    if (firstMessageEnc) row.firstMessageEnc = firstMessageEnc;
-    return row;
+    return false;
   }
 
-  /**
-   * @param {string} accountId
-   * @param {string} deviceId
-   * @param {{full?:boolean, updatedAt?:number, sessions?:object[], removed?:string[], truncated?:boolean}} manifest
-   * @param {number} [nowAt]
-   * @param {{root:string, platform?:string}|null} [deviceScope] supplied only on full frames from attach (P9 B)
-   * @returns {{ok:boolean, reason?:string, stale?:boolean, written?:number, skipped?:number, tombstoned?:string[]}}
-   */
-  applyManifest(accountId, deviceId, manifest, nowAt = Date.now(), deviceScope = null) {
+  sessionPolicy(accountId, deviceId) {
+    if (typeof deviceId !== "string" || !deviceId.trim()) return null;
+    const file = this._devicesFile(accountId);
+    if (!this.fileCache.has(file) && !rosterInfo(file)) return null;
+    const policy = this._map(file).get(deviceId.trim())?.sessionPolicy;
+    return policy == null ? null : validatePolicy(policy);
+  }
+
+  sessionCatalog(accountId, deviceId, create = false) {
+    const account = this._accountId(accountId);
+    const policy = this.sessionPolicy(account, deviceId);
+    const store = this.catalogs.open(this._sessionsFile(account, deviceId), account, deviceId, create);
+    return store.bind ? store.bind(policy) : store;
+  }
+
+  applyManifest(accountId, deviceId, manifest, now = Date.now(), scope = null) {
     const account = typeof accountId === "string" ? accountId.trim() : "";
     const device = typeof deviceId === "string" ? deviceId.trim() : "";
     if (!account || !device) return { ok: false, reason: "missing_id" };
-    if (!manifest || !Array.isArray(manifest.sessions)) return { ok: false, reason: "bad_sessions" };
-
-    // Clamp untrusted client updatedAt to server now so future dates can't stall subsequent manifests as manifest_stale.
-    const frameAt = Math.min(num(manifest.updatedAt, 0), nowAt);
-    const memKey = this._key(account, device);
-    const prevFrameAt = Math.min(this.lastManifestAt.get(memKey) || 0, nowAt);
-    if (frameAt < prevFrameAt) return { ok: false, stale: true, reason: "manifest_stale" };
-
-    const file = this._sessionsFile(account, device);
-    // Reconcile on a copy so cache stays untouched until disk append succeeds
-    const map = new Map(this._map(file));
-    const full = manifest.full === true;
-    // A malformed or duplicate row is not evidence of absence. Keep
-    // valid upserts but disable all implicit removals for this scan.
-    const reported = new Set();
-    const truncated = manifest.truncated === true || (full && manifest.sessions.some(row => {
-      if (!row || typeof row.id !== "string" || !row.id.trim() || reported.has(row.id)) return true;
-      reported.add(row.id);
-      return false;
-    }));
-    const removed = Array.isArray(manifest.removed) ? manifest.removed : [];
-    // deviceScope (P9 B): sent only on full non-truncated attach manifests. Rows under root missing from this frame
-    // are tombstoned (mirroring deletions/moves on the device); rows outside root are left untouched.
-    const scope = deviceScope || (manifest.deviceScope && typeof manifest.deviceScope === "object" ? manifest.deviceScope : null);
-    const scopeRoot = full && !truncated && scope && typeof scope.root === "string" ? scope.root : "";
-    const scopePlatform = scope && typeof scope.platform === "string" ? scope.platform : "";
-    const lines = [];
-    let libraryChanged = false;
-    const restoredIds = [];
-    const tombstoned = [];
-    let skipped = 0;
-    const seen = reported;
-
-    const take = (id, row, prev) => {
-      const prevAt = num(prev && prev.updatedAt, 0);
-      if (prev && row.updatedAt < prevAt) {
-        skipped += 1;
-        return;
-      }
-      if (!sameJson(prev || {}, row)) {
-        lines.push(row);
-        // Refresh file actions and titles on peers without reloading the
-        // library for every size, timestamp or streaming count update.
-        if (!row.deleted && (!prev || prev.deleted || prev.path !== row.path || prev.name !== row.name ||
-            prev.cwd !== row.cwd || prev.parentSession !== row.parentSession ||
-            prev.firstMessage !== row.firstMessage || !!prev.firstMessageEnc !== !!row.firstMessageEnc ||
-            prev.lastThinkingLevel !== row.lastThinkingLevel || !sameJson(prev.lastModel, row.lastModel))) libraryChanged = true;
-      }
-      map.set(id, row);
-    };
-
-    for (const reportedSession of manifest.sessions) {
-      if (!reportedSession || typeof reportedSession.id !== "string" || !reportedSession.id.trim()) {
-        skipped += 1;
-        continue;
-      }
-      const id = reportedSession.id;
-      seen.add(id);
-      const prev = map.get(id);
-      const rowAt = Math.min(num(reportedSession.updatedAt, frameAt || nowAt), nowAt);
-      const row = this._sessionFrom(prev, reportedSession, { deleted: false, updatedAt: rowAt });
-      if (prev?.deleted) {
-        // A late partial manifest can have a newer clock than a confirmed
-        // deletion. Require the device to report an actual file discovery
-        // under its session root or an active room to reclaim its own row.
-        const restored = !!(scopeRoot && pathUnderRoot(scopeRoot, row.path, scopePlatform));
-        if (manifest.allowRestore && !manifest.allowRestore(row, restored)) {
-          skipped += 1;
-          continue;
-        }
-        if (restored || manifest.allowRestore) row.updatedAt = Math.max(row.updatedAt, num(prev.updatedAt, 0) + 1);
-      }
-      take(id, row, prev);
-      if (prev?.deleted && map.get(id) === row) restoredIds.push(id);
-    }
-
-    for (const raw of removed) {
-      if (typeof raw !== "string" || !raw) continue;
-      const id = raw;
-      seen.add(id);
-      const prev = map.get(id);
-      if (prev && prev.deleted) continue;
-      if (manifest.canRemove && !manifest.canRemove(id)) continue;
-      // Use frame timestamp for tombstones; drop if existing row is newer
-      if (prev && frameAt < num(prev.updatedAt, 0)) {
-        skipped += 1;
-        continue;
-      }
-      // P2-3: write a minimal tombstone without carrying over name/firstMessage/path/cwd.
-      const row = { kind: "session", id, deleted: true, updatedAt: frameAt || nowAt };
-      take(id, row, prev);
-      tombstoned.push(id);
-    }
-
-    if (full && !truncated) {
-      // P9 B: deviceScope reconciliation runs first -- tombstone missing non-deleted rows under root.
-      // Leave rows outside root or without a path untouched.
-      if (scopeRoot) {
-        for (const [id, prev] of map) {
-          if (seen.has(id) || !prev || prev.deleted) continue;
-          if (manifest.canRemove && !manifest.canRemove(id)) continue;
-          if (!pathUnderRoot(scopeRoot, prev.path, scopePlatform, scope?.coverage)) continue;
-          if (frameAt < num(prev.updatedAt, 0)) {
-            skipped += 1;
-            continue;
-          }
-          const row = { kind: "session", id, deleted: true, updatedAt: frameAt || nowAt };
-          if (sameJson(prev, row)) continue;
-          lines.push(row);
-          map.set(id, row);
-          tombstoned.push(id);
-        }
-      }
-      for (const [id, prev] of map) {
-        if (seen.has(id) || !prev || prev.deleted || !prev.active) continue;
-        if (frameAt < num(prev.updatedAt, 0)) {
-          skipped += 1;
-          continue;
-        }
-        // Clear active only while preserving the session's own updatedAt so the next full frame can reactivate it.
-        const row = this._sessionFrom(prev, prev, { deleted: false, updatedAt: num(prev.updatedAt, 0) });
-        row.active = false;
-        if (!sameJson(prev, row)) {
-          lines.push(row);
-          map.set(id, row);
-        }
-      }
-    }
-
+    if (!Array.isArray(manifest?.sessions)) return { ok: false, reason: "bad_sessions" };
     try {
-      // Host removals must be recoverable before even the first index
-      // append. Otherwise a crash here leaves a tombstone that suppresses
-      // the next discovery, and the older body is never collected.
-      if (tombstoned.length && manifest.beforeRemove?.(tombstoned) === false) {
-        return { ok: false, reason: "cleanup_unavailable" };
-      }
-      this._append(file, lines);
-    } catch (appendError) {
-      return { ok: false, reason: "write_failed", error: appendError.message };
+      return this.sessionCatalog(account, device, true).observe(manifest, now, scope);
+    } catch (error) {
+      return { ok: false, reason: "write_failed", cause: error.code || "io" };
     }
-    if (frameAt >= prevFrameAt) this.lastManifestAt.set(memKey, frameAt);
-    const restored = restoredIds.filter(id => !map.get(id)?.deleted);
-    return { ok: true, stale: false, written: lines.length, skipped, tombstoned, ...(libraryChanged ? { libraryChanged } : {}), ...(restored.length ? { restored } : {}) };
   }
 
-  /**
-   * Remove old rows for a session, leaving only a minimal tombstone {kind,id,deleted,updatedAt} (P9 B)
-   * with no name, preview, path, or cwd. Atomically rewrites + fsyncs the file. Idempotent.
-   */
-  forgetSession(accountId, deviceId, sessionId, at = Date.now()) {
-    return this.forgetSessions(accountId, deviceId, [sessionId], at);
+  forgetSession(accountId, deviceId, id, at = Date.now()) {
+    return this.forgetSessions(accountId, deviceId, [id], at);
   }
 
-  /** Compact the device index once per removal batch, including same-millisecond
-   * tombstones appended by applyManifest: older rows may still contain previews. */
-  forgetSessions(accountId, deviceId, sessionIds, at = Date.now()) {
-    const account = typeof accountId === "string" ? accountId.trim() : "";
-    const device = typeof deviceId === "string" ? deviceId.trim() : "";
-    if (!account || !device || !Array.isArray(sessionIds) || !sessionIds.length) return false;
-    const file = this._sessionsFile(account, device);
-    const current = this._map(file);
-    const timestamp = num(at, Date.now());
-    const needsCompact = this.needsCompact.has(file);
-    let map;
-    for (const raw of sessionIds) {
-      const id = typeof raw === "string" ? raw.trim() : "";
-      if (!id) return false;
-      const prev = current.get(id);
-      const prevAt = num(prev && prev.updatedAt, 0);
-      if (isMinimalTombstone(prev) && (prevAt > timestamp || (prevAt === timestamp && !needsCompact))) continue;
-      if (!map) map = new Map(current);
-      map.set(id, { kind: "session", id, deleted: true, updatedAt: Math.max(timestamp, prevAt) });
-    }
-    if (!map) return true;
-    try {
-      rewriteFromMap(file, map, true);
-    } catch (tombstoneError) {
-      console.warn("[index] failed to persist session tombstones:", tombstoneError.message);
-      return false;
-    }
-    this.needsCompact.delete(file);
-    this.fileCache.set(file, map);
-    return true;
+  forgetSessions(accountId, deviceId, ids, at = Date.now()) {
+    if (!accountId || !deviceId || !Array.isArray(ids) || !ids.length) return false;
+    try { return this.sessionCatalog(accountId, deviceId, true).forget(ids, at); }
+    catch { return false; }
   }
 
-  getSession(accountId, deviceId, sessionId) {
-    if (typeof sessionId !== "string" || !sessionId) return null;
-    return this._map(this._sessionsFile(accountId, deviceId)).get(sessionId) || null;
+  getSession(accountId, deviceId, id) {
+    if (typeof id !== "string" || !id) return null;
+    return this.sessionCatalog(accountId, deviceId).read(id);
   }
 
-  /**
-   * Tombstones are excluded. truncated = total non-deleted rows exceeds limit.
-   * @returns {{sessions: object[], truncated: boolean, total: number}}
-   */
   listSessions(accountId, deviceId, { limit = 200 } = {}) {
-    const cap = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Number(limit) : 200;
-    const all = this.orderedSessions(accountId, deviceId);
-    return { sessions: all.slice(0, cap), truncated: all.length > cap, total: all.length };
+    const cap = Number.isSafeInteger(limit) && limit > 0 ? limit : 200;
+    const store = this.sessionCatalog(accountId, deviceId);
+    return { sessions: store.page(0, cap), truncated: store.total > cap, total: store.total };
   }
 
-  _sessionView(map) {
-    let view = this.sessionViews.get(map);
-    if (!view) {
-      view = { revision: Symbol() };
-      this.sessionViews.set(map, view);
-    }
-    return view;
-  }
-
-  /** An incomplete scan must never replace a newer manifest from a
-   * different socket, even if their timestamps share a millisecond. */
   sessionRevision(accountId, deviceId) {
-    return this._sessionView(this._map(this._sessionsFile(accountId, deviceId))).revision;
+    return this.sessionCatalog(accountId, deviceId).revision;
   }
 
-  /** Shared immutable ordering. Rows are replaced, never edited in place. */
   orderedSessions(accountId, deviceId) {
-    const map = this._map(this._sessionsFile(accountId, deviceId));
-    const view = this._sessionView(map);
-    if (!view.rows) {
-      const all = [...map.values()].filter(row => row?.kind === "session" && !row.deleted);
-      all.sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0) ||
-        a.id.localeCompare(b.id) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-      view.rows = Object.freeze(all);
-    }
-    return view.rows;
+    const store = this.sessionCatalog(accountId, deviceId);
+    return store.page(0, store.total);
   }
 }
 

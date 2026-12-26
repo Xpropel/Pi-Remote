@@ -1,11 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from "react"
 import { mergeModelMeta, modelMetaFrom, type ModelMeta } from "@/chat/composerTools"
-import {
-  SETTINGS_OVERLAY_STORAGE_KEY,
-  settingsOverlayAppliedOf,
-  settingsOverlayBookOf,
-  settingsOverlayTargetKey,
-} from "@/pi/settings/pages/settingsWrite"
+import type { ComputerModels, AvailableChoices } from "./data/computerModels.ts"
+import type { ComputerProfiles } from "./data/computerProfiles.ts"
 import { roomDeviceId, type Device, type RoomInfo, type SessionEntry } from "./devices"
 import {
   extractDeviceModelSnapshot,
@@ -20,7 +16,7 @@ import {
   type SessionModelSource,
 } from "./lazySession"
 import { createRoomReplyOrder, type CurrentField } from "./roomReplies"
-import { safeStore } from "./relayHelpers"
+import type { SessionLibrary } from "./data/sessionLibrary.ts"
 import type { ArchiveSession } from "./sessionArchive"
 import type { AgentMessage } from "./transcript"
 
@@ -40,18 +36,19 @@ export interface UseRelayModelSyncDeps {
   archivesRef: MutableRefObject<Map<string, ArchiveSession>>
   archiveTick: number
   sessionsByDevice: Record<string, SessionEntry[]>
-  sessionsByDeviceRef: MutableRefObject<Record<string, SessionEntry[]>>
+  library: SessionLibrary
+  profiles: ComputerProfiles
   thinkingLevelRef: MutableRefObject<string>
   setModel: Dispatch<SetStateAction<string>>
   setModelMeta: Dispatch<SetStateAction<ModelMeta>>
   setThinkingLevel: Dispatch<SetStateAction<string>>
-  runDeviceCommandRef: MutableRefObject<(deviceId: string, command: string, args?: Record<string, unknown>) => Promise<unknown>>
+  models: ComputerModels
 }
 
 /**
  * Per-conversation model & thinking-level hydration:
  * - Restores an existing conversation's last-used model from its archive/manifest or live state;
- * - Falls back to the device's configured default model (settings.json / live overlay) when a
+ * - Falls back to the computer’s current default model when a
  *   conversation has no prior model or its previous provider is no longer available;
  * - Keeps `modelSourceRef` precedence (`live` > `staged` > `archive` > `default` > `none`) so
  *   delayed archives or device catalog reads never clobber live/explicit selections.
@@ -73,12 +70,13 @@ export function useRelayModelSync(deps: UseRelayModelSyncDeps) {
     archivesRef,
     archiveTick,
     sessionsByDevice,
-    sessionsByDeviceRef,
+    library,
+    profiles,
     thinkingLevelRef,
     setModel,
     setModelMeta,
     setThinkingLevel,
-    runDeviceCommandRef,
+    models,
   } = deps
 
   const [replyOrder] = useState(createRoomReplyOrder)
@@ -90,9 +88,10 @@ export function useRelayModelSync(deps: UseRelayModelSyncDeps) {
   const hydrateRef = useRef<() => void>(() => {})
 
   const recordDeviceModels = useCallback(
-    (deviceId: string, data: unknown) => {
+    (deviceId: string, data: AvailableChoices) => {
       if (!deviceId) return
       const snap = extractDeviceModelSnapshot(data)
+      if (data.partial) snap.available = []
       lazyCatalogRef.current = { deviceId, items: snap.catalog }
       catalogRetryAt.current.delete(deviceId)
       catalogLoadedAt.current.set(deviceId, Date.now())
@@ -100,27 +99,6 @@ export function useRelayModelSync(deps: UseRelayModelSyncDeps) {
     },
     [lazyCatalogRef],
   )
-
-  const readOverlayDefaultFor = useCallback((deviceId: string | null, activeRoomId?: string | null) => {
-    const book = settingsOverlayBookOf(safeStore.get(SETTINGS_OVERLAY_STORAGE_KEY))
-    const primaryTarget = settingsOverlayTargetKey({ deviceId, roomId: activeRoomId || null })
-    const primary = primaryTarget ? settingsOverlayAppliedOf(book, primaryTarget) : {}
-    const deviceTarget = deviceId ? settingsOverlayTargetKey({ deviceId, roomId: null }) : ""
-    const fallback = deviceTarget && deviceTarget !== primaryTarget ? settingsOverlayAppliedOf(book, deviceTarget) : {}
-    const pickStr = (key: "defaultProvider" | "defaultModel" | "defaultThinkingLevel") => {
-      const a = primary[key]
-      if (typeof a === "string" && a.trim()) return a.trim()
-      const b = fallback[key]
-      return typeof b === "string" && b.trim() ? b.trim() : ""
-    }
-    const provider = pickStr("defaultProvider")
-    const modelId = pickStr("defaultModel")
-    const thinkingLevel = pickStr("defaultThinkingLevel") || null
-    return {
-      model: provider && modelId ? ({ provider, modelId } as SessionModelCandidate) : null,
-      thinkingLevel,
-    }
-  }, [])
 
   const applyResolvedModel = useCallback(
     (resolved: ResolvedSessionModel) => {
@@ -158,9 +136,12 @@ export function useRelayModelSync(deps: UseRelayModelSyncDeps) {
       rowHint?: { lastModel?: SessionModelCandidate; lastThinkingLevel?: string } | null,
     ): ResolvedSessionModel => {
       const archive = deviceId ? archivesRef.current.get(`${deviceId}\n${sessionId}`) : undefined
-      const known = deviceId ? (sessionsByDeviceRef.current[deviceId] ?? []).find((s) => s.id === sessionId) : undefined
+      const known = deviceId ? (library.snapshot().sessionsByDevice[deviceId] ?? []).find((s) => s.id === sessionId) : undefined
       const cached = deviceId ? deviceModelsRef.current.get(deviceId) : undefined
-      const overlay = readOverlayDefaultFor(deviceId, roomRef.current || sessionId)
+      const profile = deviceId ? profiles.current(deviceId) : undefined
+      const configured = profile?.defaultModel && profile.defaultProvider
+        ? { provider: profile.defaultProvider, modelId: profile.defaultModel }
+        : null
       return resolveInitialSessionModel({
         sessionId,
         staged: lazyPendingModelRef.current,
@@ -168,13 +149,13 @@ export function useRelayModelSync(deps: UseRelayModelSyncDeps) {
         archiveThinking: archive?.lastThinkingLevel ?? null,
         rowModel: parseSessionModel(rowHint?.lastModel ?? known?.lastModel),
         rowThinking: rowHint?.lastThinkingLevel ?? known?.lastThinkingLevel ?? null,
-        defaultModel: overlay.model ?? cached?.defaultModel ?? null,
-        defaultThinking: overlay.thinkingLevel ?? "",
+        defaultModel: configured ?? cached?.defaultModel ?? null,
+        defaultThinking: profile?.defaultThinkingLevel ?? "",
         catalog: cached?.catalog,
         available: cached?.available,
       })
     },
-    [archivesRef, lazyPendingModelRef, readOverlayDefaultFor, roomRef, sessionsByDeviceRef],
+    [archivesRef, lazyPendingModelRef, profiles, library],
   )
 
   const ensureDeviceModels = useCallback(
@@ -187,7 +168,7 @@ export function useRelayModelSync(deps: UseRelayModelSyncDeps) {
       // An explicit request from the model menu bypasses this path.
       const age = Date.now() - (catalogLoadedAt.current.get(deviceId) ?? 0)
       if (deviceModelsRef.current.has(deviceId) && age >= 0 && age < 60_000) return
-      const pending = runDeviceCommandRef.current(deviceId, "get_available_models", { availableOnly: true })
+      const pending = models.available(deviceId, { background: true })
         .then((data) => {
           if (deviceModelsInFlightRef.current.get(deviceId) !== pending) return null
           recordDeviceModels(deviceId, data)
@@ -207,7 +188,7 @@ export function useRelayModelSync(deps: UseRelayModelSyncDeps) {
         })
       deviceModelsInFlightRef.current.set(deviceId, pending)
     },
-    [authedRef, devicesRef, recordDeviceModels, runDeviceCommandRef],
+    [authedRef, devicesRef, recordDeviceModels, models],
   )
 
   const seedSessionModel = useCallback(
@@ -282,22 +263,20 @@ export function useRelayModelSync(deps: UseRelayModelSyncDeps) {
     hydrateActiveSessionModel()
   }, [archiveTick, sessionsByDevice, lazySession, roomId, authed, devices, hydrateActiveSessionModel, lazyCatalogRef])
 
-  useEffect(() => {
-    const onOverlayChange = () => {
-      if (modelSourceRef.current === "none" || modelSourceRef.current === "default") {
-        hydrateActiveSessionModel()
-      }
-    }
-    const onStorage = (event: StorageEvent) => {
-      if (event.key === null || event.key === SETTINGS_OVERLAY_STORAGE_KEY) onOverlayChange()
-    }
-    window.addEventListener("pi-settings-overlay-change", onOverlayChange)
-    window.addEventListener("storage", onStorage)
-    return () => {
-      window.removeEventListener("pi-settings-overlay-change", onOverlayChange)
-      window.removeEventListener("storage", onStorage)
-    }
-  }, [hydrateActiveSessionModel])
+  useEffect(() => models.observe(deviceId => {
+    deviceModelsInFlightRef.current.delete(deviceId)
+    deviceModelsRef.current.delete(deviceId)
+    catalogRetryAt.current.delete(deviceId)
+    catalogLoadedAt.current.delete(deviceId)
+    if (lazyCatalogRef.current?.deviceId === deviceId) lazyCatalogRef.current = null
+  }), [models, lazyCatalogRef])
+
+  useEffect(() => profiles.observeDefaults(deviceId => {
+    if (modelSourceRef.current !== "none" && modelSourceRef.current !== "default") return
+    const active = lazySessionRef.current?.deviceId ||
+      roomsRef.current.find(room => room.id === roomRef.current)?.deviceId || selectedDeviceRef.current
+    if (active === deviceId) hydrateActiveSessionModel()
+  }), [profiles, hydrateActiveSessionModel, lazySessionRef, roomRef, roomsRef, selectedDeviceRef])
 
   const applyThinkingEvent = useCallback(
     (level: unknown) => {
@@ -349,11 +328,7 @@ export function useRelayModelSync(deps: UseRelayModelSyncDeps) {
   const applyCommandModelResult = useCallback(
     (command: string, data: unknown, effectiveRoomId: string, current: CurrentField) => {
       if (!data || typeof data !== "object") return
-      if (command === "get_available_models" && current("catalog", roomRef.current)) {
-        const targetRoom = roomsRef.current.find((room) => room.id === effectiveRoomId)
-        const targetDevice = (targetRoom ? roomDeviceId(targetRoom) : null) ?? selectedDeviceRef.current
-        if (targetDevice) recordDeviceModels(targetDevice, data)
-      } else if (command === "set_model" && current("model", roomRef.current)) {
+      if (command === "set_model" && current("model", roomRef.current)) {
         const meta = modelMetaFrom((data as { model?: unknown }).model)
         if (meta) {
           modelSourceRef.current = "live"
@@ -391,7 +366,7 @@ export function useRelayModelSync(deps: UseRelayModelSyncDeps) {
         }
       }
     },
-    [ensureDeviceModels, lazyPendingModelRef, recordDeviceModels, roomRef, roomsRef, selectedDeviceRef, setModel, setModelMeta, setThinkingLevel, thinkingLevelRef],
+    [ensureDeviceModels, lazyPendingModelRef, roomRef, roomsRef, selectedDeviceRef, setModel, setModelMeta, setThinkingLevel, thinkingLevelRef],
   )
 
   return {

@@ -131,8 +131,9 @@ describe("session-library.cjs and extension Fork / context isolation", () => {
 
       const bridge = new ext.Bridge()
       bridge.ctx = { sessionManager: { getSessionDir: () => projA } }
-      assert.equal(fs.realpathSync(bridge.jailInactiveSessionPath(fileB)), fs.realpathSync(fileB))
-      assert.throws(() => bridge.jailInactiveSessionPath(outside), /out of bounds|outside/i)
+      assert.equal(bridge.jailInactiveSessionPath, undefined)
+      assert.throws(() => bridge.jailSessionPath(fileB), /out of bounds|outside/i)
+      assert.throws(() => bridge.jailSessionPath(outside), /out of bounds|outside/i)
 
       const extSrc = read("extension/pi-remote-sync.ts")
       assert.match(extSrc, /getBranch/)
@@ -145,11 +146,13 @@ describe("session-library.cjs and extension Fork / context isolation", () => {
 })
 
 describe("frontend cold/hot Fork, floating bar CSS, schedule tray, and speech recognition lang", () => {
-  test("DialogsContainer targetSessionOf returns cold path for selected lazySession", () => {
+  test("active forks use the room and inactive forks keep the clicked source and requested entry", () => {
     const dialogs = read("ui/src/pi/containers/DialogsContainer.tsx")
-    assert.match(dialogs, /if \(lazy && lazy\.id === relay\.roomId\)/)
+    assert.doesNotMatch(dialogs, /Object\.values\(relay\.sessionsByDevice\)/)
     assert.match(dialogs, /relay\.runCommand\("fork", \{ entryId, position: "before" \}\)/)
-    assert.match(dialogs, /forkedSessionRow\(data\)/)
+    const files = read("ui/src/pi/containers/SessionActionDialog.tsx")
+    assert.match(files, /relay\.forkSessionFile\(ref, point\)/)
+    assert.doesNotMatch(files, /relay\.forkSessionFile\(.*path/)
   })
 
   test("forkTurnOf ignores queued/sending; forkEntryIdForTurn is not misled by empty preview or leading whitespace", () => {

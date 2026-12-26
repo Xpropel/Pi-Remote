@@ -1,47 +1,22 @@
 "use strict";
-/**
- * Crypto Phase 3 follow-up -- sealed session archives and sealed manifest
- * previews crossing the relay (design 4.1: session firstMessage previews
- * and sessionArchive bodies are body content and travel ACK-sealed; the
- * relay only forwards/caches ciphertext):
- *   - sanitizeArchive passes a sealed archive through untouched (no
- *     String() coercion of the envelope firstMessage, no per-message
- *     filtering of the empty outside array), while plaintext archives keep
- *     the exact legacy sanitize shape;
- *   - the size cap applies to the sealed JSON as a whole: oversize is
- *     rejected (and evicts a stale cached copy), never truncated;
- *   - a sealed archive survives store + broadcast + replay byte-identical
- *     through a live relay, and a consumer-side decrypt (a faithful Node
- *     port of useRelay.decryptAndStoreArchive) recovers the body;
- *   - manifest rows carrying firstMessageEnc are stored by the account
- *     index as a plaintext/envelope pair (never both, never a stale
- *     plaintext next to a fresh envelope) and are served to viewers folded
- *     into firstMessage, the form the web session parser reads.
- * Sealed fixtures are built with the real attach producer
- * (deploy/attach.cjs archiveWireBody) and opened with raw node:crypto
- * only, so a shape or layout drift on either side fails here.
- */
+// Test the exact bytes emitted by the computer and recovered on the
+// other side of a real session selection. The relay admits whole bodies,
+// keeps bounded serialized copies and never decrypts sealed content.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const WebSocket = require("ws");
-const { startRelay } = require("../relay/server.js");
-const { AccountIndex, safeKey } = require("../relay/index.js");
-const { sanitizeArchive, storeSessionArchive, ARCHIVE_MAX_BYTES } = require("../relay/sessionArchive.js");
+const { AccountIndex } = require("../relay/index.js");
+const { sanitizeArchive, ArchiveCache, ARCHIVE_MAX_BYTES } = require("../relay/sessionArchive.js");
+const { publisher } = require("./helpers/catalog.cjs");
 const attach = require("../deploy/attach.cjs");
-
-const LOCAL_TOKEN = "lt-archive";
-const VIEWER_TOKEN = "vt-archive";
-const ADMIN_TOKEN = "at-archive";
 
 const ACK = Buffer.from("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", "hex");
 const FIRST = "FIRST-MARKER the sealed archive preview";
 const BODY = "BODY-MARKER the sealed archive body text";
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const tmpDir = () => fs.mkdtempSync(path.join(os.tmpdir(), "pi-crypto3a-"));
 
 /** Independent open of the pinned ACK envelope layout (nonce12 || ct || tag16). */
@@ -80,7 +55,7 @@ function sampleArchive() {
 const sealedSample = () => attach.archiveWireBody(sampleArchive(), ACK);
 
 /* ------------------------------------------------------------------ */
-/* sanitizeArchive: sealed passthrough vs plaintext legacy shape       */
+/* sanitizeArchive: sealed and plaintext archives       */
 /* ------------------------------------------------------------------ */
 
 test("stage3-archive sanitize: a sealed archive passes through untouched", () => {
@@ -94,7 +69,7 @@ test("stage3-archive sanitize: a sealed archive passes through untouched", () =>
   assert.equal(typeof out.firstMessage, "object", "the envelope is not String()-coerced");
   assert.equal(out.firstMessage.enc, 1);
   assert.equal(openAckText(ACK, out.firstMessage.ct), FIRST);
-  // Idempotent: the broadcast path re-sanitizes the cached body.
+  // Admission of the cached bytes is idempotent.
   assert.equal(JSON.stringify(sanitizeArchive(out)), JSON.stringify(sealed));
 });
 
@@ -111,33 +86,23 @@ test("stage3-archive sanitize: sealed validation -- bad id, missing messages, ov
 test("stage3-archive store: oversize sealed re-push evicts the stale cached copy", () => {
   const dev = { id: "d1" };
   const sealed = sealedSample();
-  assert.equal(storeSessionArchive(dev, sealed), sealed);
-  assert.equal(dev.archives.get(sealed.id), sealed);
+  const cache = new ArchiveCache();
+  assert.ok(cache.put(dev, sealed, "v1", true));
+  assert.deepEqual(cache.get(dev, sealed.id, "v1", true), sealed);
   const big = { ...sealed, ct: Buffer.alloc(ARCHIVE_MAX_BYTES, 3).toString("base64") };
-  assert.equal(storeSessionArchive(dev, big), null);
+  assert.equal(cache.put(dev, big, "v2", true), false);
   assert.equal(dev.archives.has(sealed.id), false, "the stale sealed copy is evicted, same as plaintext oversize");
 });
 
-test("stage3-archive sanitize: plaintext archives keep the legacy shape byte for byte", () => {
-  const out = sanitizeArchive({
-    id: "plain-1",
-    cwd: "/w",
-    name: "n",
-    firstMessage: "hello",
-    messageCount: 5,
-    messages: [
-      { id: "a", role: "user", text: "hi", timestamp: 1 },
-      { id: "b", role: "assistant", text: "   " },
-      { id: "c", role: "system", text: "drop me" },
-      { id: "d", role: "assistant", text: "x".repeat(9000) },
-    ],
-  });
-  assert.deepEqual(Object.keys(out), ["id", "cwd", "name", "firstMessage", "messageCount", "truncated", "omitted", "messages"]);
-  assert.equal(out.firstMessage, "hello");
-  assert.equal(out.messageCount, 5);
-  assert.equal(out.messages.length, 2, "blank and non-chat messages are dropped");
-  assert.equal(out.messages[1].text.length, 8000, "long texts are still sliced");
-  assert.equal(out.enc, undefined);
+test("plaintext preview admission preserves valid bytes and rejects ambiguous private fields", () => {
+  const wire = attach.archiveWireBody(sampleArchive(), null);
+  assert.equal(wire.path, undefined);
+  assert.equal(wire.enc, undefined);
+  assert.deepEqual(sanitizeArchive(wire), wire);
+  for (const extra of [
+    { path: "/private" }, { secret: "not for display" }, { ct: "cipher" },
+    { messages: [{ id: "a", role: "system", text: "internal" }] },
+  ]) assert.equal(sanitizeArchive({ ...wire, ...extra }), null);
 });
 
 /* ------------------------------------------------------------------ */
@@ -160,12 +125,18 @@ test("stage3-archive index: a sealed manifest row is stored as an envelope-only 
   const row = idx.getSession("admin", "dev-1", "s1");
   assert.equal(row.firstMessage, "", "no plaintext preview is stored next to the envelope");
   assert.deepEqual(row.firstMessageEnc, env);
-  const file = path.join(dir, safeKey("admin"), "sessions", safeKey("dev-1") + ".jsonl");
-  assert.ok(fs.readFileSync(file, "utf8").includes('"firstMessageEnc"'), "the envelope persists in the sessions file");
+  const file = idx._sessionsFile("admin", "dev-1");
+  idx.release();
+  assert.ok(fs.readFileSync(file).includes('"firstMessageEnc"'));
+  const restored = new AccountIndex(dir);
+  assert.deepEqual(restored.getSession("admin", "dev-1", "s1").firstMessageEnc, env);
+  restored.release();
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("stage3-archive index: plaintext and sealed previews replace each other, never coexist", () => {
+test("stage3-archive index: plaintext and sealed previews replace each other, never coexist", t => {
   const idx = new AccountIndex(tmpDir());
+  t.after(() => { idx.release(); fs.rmSync(idx.dir, { recursive: true, force: true }); });
   const base = { id: "s2", path: "/s/s2.jsonl", cwd: "/w", name: "", messageCount: 1, sizeBytes: 1, createdAt: 1 };
   manifestWith(idx, [{ ...base, firstMessage: "plain preview", updatedAt: 1000 }], 2000);
   let row = idx.getSession("admin", "dev-1", "s2");
@@ -177,11 +148,14 @@ test("stage3-archive index: plaintext and sealed previews replace each other, ne
   assert.equal(row.firstMessage, "", "sealing clears the stored plaintext preview");
   assert.deepEqual(row.firstMessageEnc, { enc: 1, ct: "RU5W" });
 
-  // An incremental frame carrying neither preview field keeps the pair.
+  // No plaintext should remain in a row, a search term or a free page.
+  assert.equal(fs.readFileSync(idx._sessionsFile("admin", "dev-1")).includes("plain preview"), false);
+  // Every observation is authoritative. Locking a computer can withdraw
+  // the preview even when its file revision did not change.
   manifestWith(idx, [{ id: "s2", messageCount: 9, updatedAt: 3000 }], 4000);
   row = idx.getSession("admin", "dev-1", "s2");
   assert.equal(row.messageCount, 9);
-  assert.deepEqual(row.firstMessageEnc, { enc: 1, ct: "RU5W" });
+  assert.equal(row.firstMessageEnc, undefined);
   assert.equal(row.firstMessage, "");
 
   manifestWith(idx, [{ ...base, firstMessage: "back to plain", updatedAt: 4000 }], 5000);
@@ -190,8 +164,9 @@ test("stage3-archive index: plaintext and sealed previews replace each other, ne
   assert.equal(row.firstMessageEnc, undefined, "a fresh plaintext preview clears the stale envelope");
 });
 
-test("stage3-archive index: malformed envelopes are dropped; the envelope-in-firstMessage dialect is accepted", () => {
+test("stage3-archive index: disk import distinguishes malformed and sealed preview values", t => {
   const idx = new AccountIndex(tmpDir());
+  t.after(() => { idx.release(); fs.rmSync(idx.dir, { recursive: true, force: true }); });
   const base = { id: "s3", path: "/s/s3.jsonl", cwd: "/w", name: "", messageCount: 1, sizeBytes: 1, createdAt: 1 };
   for (const bad of [{ enc: 2, ct: "RU5W" }, { enc: 1, ct: 42 }, { enc: 1, ct: "" }, { enc: 1, ct: "x".repeat(9000) }, "sealed?", [1, 2]]) {
     manifestWith(idx, [{ ...base, firstMessage: "keep me", firstMessageEnc: bad, updatedAt: 1000 }], 2000);
@@ -206,90 +181,31 @@ test("stage3-archive index: malformed envelopes are dropped; the envelope-in-fir
 });
 
 /* ------------------------------------------------------------------ */
-/* Live relay: store + broadcast + replay, consumer decrypt            */
+/* End-to-end catalog and selection tests                            */
 /* ------------------------------------------------------------------ */
 
-async function boot(overrides = {}) {
-  const dir = tmpDir();
-  const relay = await startRelay({
-    localPort: 0,
-    viewerPort: 0,
-    dataDir: dir,
-    quiet: true,
-    exitOnListenError: false,
-    localToken: LOCAL_TOKEN,
-    viewerToken: VIEWER_TOKEN,
-    adminToken: ADMIN_TOKEN,
-    perMessageDeflate: false,
-    persistTranscripts: true,
-    flushIntervalMs: 10,
-    ...overrides,
-  });
-  relay.__dir = dir;
-  return relay;
-}
-
-function client(port) {
-  const ws = new WebSocket(`ws://127.0.0.1:${port}/`);
-  const frames = [];
-  const waiters = [];
-  ws.on("error", () => {});
-  ws.on("message", (data) => {
-    let msg;
-    try { msg = JSON.parse(data.toString("utf8")); } catch { msg = { __raw: data.toString("utf8") }; }
-    frames.push(msg);
-    for (const w of [...waiters]) {
-      if (!w.pred(msg)) continue;
-      msg.__taken = true;
-      waiters.splice(waiters.indexOf(w), 1);
-      clearTimeout(w.timer);
-      w.resolve(msg);
-      break;
-    }
-  });
-  const api = {
-    ws,
-    frames,
-    opened: new Promise((resolve, reject) => { ws.once("open", resolve); ws.once("error", reject); }),
-    send(obj) { ws.send(JSON.stringify(obj)); },
-    wait(pred, ms = 5000, what = "frame") {
-      const hit = frames.find((f) => !f.__taken && pred(f));
-      if (hit) { hit.__taken = true; return Promise.resolve(hit); }
-      return new Promise((resolve, reject) => {
-        const w = { pred, resolve, timer: setTimeout(() => {
-          waiters.splice(waiters.indexOf(w), 1);
-          reject(new Error(`timeout waiting for ${what}; got: ${frames.map((f) => f.__raw || f.type).join(",")}`));
-        }, ms) };
-        w.timer.unref();
-        waiters.push(w);
-      });
-    },
-    type(type, extra = () => true, ms) { return api.wait((f) => f.type === type && extra(f), ms, type); },
-    close() { try { ws.terminate(); } catch {} },
-  };
-  return api;
-}
-
-async function attachWindow(relay, device) {
-  const w = client(relay.localPort);
-  await w.opened;
-  w.send({
-    type: "auth", role: "local", token: LOCAL_TOKEN, proto: 4, caps: [],
-    client: { kind: "attach", version: "4.0.0", platform: device.platform || "linux" },
-  });
-  await w.type("auth_result");
-  w.send({ type: "device_register", device });
-  await w.wait((f) => f.type === "room_list", 3000, "device window room_list");
-  return w;
-}
-
-async function tokenViewer(relay, caps = []) {
-  const v = client(relay.viewerPort);
-  await v.opened;
-  v.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 4, caps });
-  const res = await v.type("auth_result");
-  assert.equal(res.ok, true, JSON.stringify(res));
-  return v;
+async function live(t, sealed) {
+  const { openDataRelay } = await import("./helpers/data-relay.mjs");
+  const { relay, connect, close } = await openDataRelay();
+  t.after(close);
+  const deviceId = "dev-archive";
+  const computer = await connect([], "local");
+  computer.send({ type: "device_register", device: {
+    sessionAccess: "all",
+    id: deviceId, name: "Linux", platform: "linux", requiresSealedContent: sealed,
+  } });
+  const row = { ...attach.manifestWireRow(sampleArchive(), sealed ? ACK : null), fileRevision: "exact-revision" };
+  await publisher(computer, deviceId).publish([row], { full: true, root: "/sess" });
+  const params = { deviceId, sessionId: row.id };
+  const select = viewer => viewer.call("sessions.preview", params, "read");
+  async function receive(viewer, session) {
+    const read = await computer.next(f => f.type === "session_preview");
+    assert.equal(read.sessionId, row.id);
+    assert.equal(read.fileRevision, row.fileRevision);
+    computer.send({ type: "session_archive", deviceId, previewId: read.previewId, fileRevision: read.fileRevision, session });
+    return (await viewer.next(f => f.type === "update" && f.op === "sessions.preview" && f.id === "read")).data;
+  }
+  return { relay, row, deviceId, select, receive, connect, computer };
 }
 
 /**
@@ -309,87 +225,55 @@ function consumerDecrypt(session, ack) {
   return { messages, firstMessage };
 }
 
-test("stage3-archive ws: a sealed archive survives store + broadcast + replay byte-identical and decrypts", async (t) => {
-  const relay = await boot();
-  t.after(() => relay.close());
-  const DEV = "dev-arch-ws";
-  const win = await attachWindow(relay, { id: DEV, name: "Linux", platform: "linux", projects: [] });
-  t.after(() => win.close());
-  const v1 = await tokenViewer(relay, ["crypto.content"]);
-  t.after(() => v1.close());
-
+test("sealed previews cross the relay byte-identically only after selection, including cache hits", async t => {
+  const { relay, select, receive, connect, deviceId, computer } = await live(t, true);
+  const v1 = await connect(["crypto.content"]);
   const sealed = sealedSample();
-  const sentJson = JSON.stringify(sealed);
-  win.send({ type: "session_archive", deviceId: DEV, session: sealed });
-
-  const live = await v1.type("session_archive", (f) => f.session && f.session.id === sealed.id);
-  assert.equal(JSON.stringify(live.session), sentJson, "the broadcast body is byte-identical to what the device sent");
-  assert.ok(!JSON.stringify(live).includes("MARKER"), "no corpus plaintext crosses the relay");
-
-  const cached = relay.devices.get(DEV).archives.get(sealed.id);
-  assert.ok(cached, "the sealed archive is cached");
-  assert.equal(JSON.stringify(cached), sentJson, "the cached body is byte-identical");
-
-  const opened = consumerDecrypt(live.session, ACK);
-  assert.deepEqual(opened.messages.map((m) => m.text), [FIRST, BODY]);
+  const sent = JSON.stringify(sealed);
+  assert.equal((await select(v1)).state, "loading");
+  const ready = await receive(v1, sealed);
+  assert.equal(JSON.stringify(ready.session), sent);
+  assert.ok(!JSON.stringify(ready).includes("MARKER"));
+  assert.equal(relay.devices.get(deviceId).archives.get(sealed.id).body, sent);
+  const opened = consumerDecrypt(ready.session, ACK);
+  assert.deepEqual(opened.messages.map(m => m.text), [FIRST, BODY]);
   assert.equal(opened.firstMessage, FIRST);
-
-  // A viewer that arrives later is served the same sealed body by replay.
-  const v2 = await tokenViewer(relay, ["crypto.content"]);
-  t.after(() => v2.close());
-  const replayed = await v2.type("session_archive", (f) => f.session && f.session.id === sealed.id);
-  assert.equal(JSON.stringify(replayed.session), sentJson, "the replayed body is byte-identical");
+  const v2 = await connect(["crypto.content"]);
+  await v2.call("roster.get");
+  assert.ok(!JSON.stringify([v2.auth, v2.messages]).includes(sealed.ct));
+  const replay = await select(v2);
+  assert.equal(JSON.stringify(replay.session), sent);
+  assert.equal(computer.messages.some(f => f.type === "session_preview"), false);
 });
 
-test("stage3-archive ws: a plaintext archive still arrives in the legacy sanitized shape", async (t) => {
-  const relay = await boot();
-  t.after(() => relay.close());
-  const DEV = "dev-arch-plain";
-  const win = await attachWindow(relay, { id: DEV, name: "Linux", platform: "linux", projects: [] });
-  t.after(() => win.close());
-  const v1 = await tokenViewer(relay);
-  t.after(() => v1.close());
-  win.send({
-    type: "session_archive", deviceId: DEV,
-    session: {
-      id: "plain-ws", cwd: "/w", name: "P", firstMessage: "hi", messageCount: 2, path: "/secret/local.jsonl",
-      messages: [
-        { id: "a", role: "user", text: "hi", timestamp: 1 },
-        { id: "b", role: "assistant", text: "there", timestamp: 2 },
-      ],
-    },
-  });
-  const live = await v1.type("session_archive", (f) => f.session && f.session.id === "plain-ws");
-  assert.equal(live.session.firstMessage, "hi");
-  assert.equal(live.session.messages.length, 2);
-  assert.equal(live.session.path, undefined, "local-only fields are still stripped");
-  assert.equal(live.session.enc, undefined);
+test("a computer response containing local-only fields is rejected and can be retried", async t => {
+  const { select, receive, connect } = await live(t, false);
+  const viewer = await connect();
+  assert.equal((await select(viewer)).state, "loading");
+  const plain = attach.archiveWireBody(sampleArchive(), null);
+  const invalid = await receive(viewer, { ...plain, path: "/secret/local.jsonl" });
+  assert.equal(invalid.code, "invalid_response");
+  assert.ok(!JSON.stringify(invalid).includes("secret"));
+  viewer.send({ type: "cancel", op: "sessions.preview", id: "read" });
+  assert.equal((await select(viewer)).state, "loading");
+  const ready = await receive(viewer, plain);
+  assert.deepEqual(ready.session, plain);
+  assert.equal(ready.session.messages.length, 2);
+  assert.equal(ready.session.path, undefined);
 });
 
-test("stage3-archive ws: a sealed manifest row reaches get_sessions folded as an envelope firstMessage", async (t) => {
-  const relay = await boot();
-  t.after(() => relay.close());
-  const DEV = "dev-arch-manifest";
-  const win = await attachWindow(relay, { id: DEV, name: "Linux", platform: "linux", projects: [] });
-  t.after(() => win.close());
-  const row = attach.manifestWireRow(sampleArchive(), ACK);
-  assert.equal(row.firstMessage, null);
-  win.send({
-    type: "session_manifest", deviceId: DEV, full: true, scope: "device", root: "/sess",
-    updatedAt: Date.now(), sessions: [row],
-  });
-  await win.wait((f) => f.type === "room_list", 3000, "room_list after manifest");
-
-  const stored = relay.index.getSession("admin", DEV, row.id);
+test("a sealed observation reaches sessions.list as an envelope and stays outside literal search", async t => {
+  const { relay, row, deviceId, connect } = await live(t, true);
+  const stored = relay.index.getSession("admin", deviceId, row.id);
   assert.equal(stored.firstMessage, "");
   assert.deepEqual(stored.firstMessageEnc, row.firstMessageEnc);
   assert.equal(openAckText(ACK, stored.firstMessageEnc.ct), FIRST);
-
-  const v = await tokenViewer(relay);
-  t.after(() => v.close());
-  v.send({ type: "get_sessions", id: "g1", deviceId: DEV });
-  const list = await v.type("session_list", (f) => f.id === "g1");
-  assert.equal(list.sessions.length, 1);
-  assert.deepEqual(list.sessions[0].firstMessage, row.firstMessageEnc, "the envelope is served inside firstMessage, the form the web parser reads");
-  assert.equal(openAckText(ACK, list.sessions[0].firstMessage.ct), FIRST);
+  const viewer = await connect(["crypto.content"]);
+  const page = await viewer.call("sessions.list", { deviceId });
+  assert.equal(page.sessions.length, 1);
+  assert.deepEqual(page.sessions[0].firstMessage, row.firstMessageEnc);
+  assert.equal(openAckText(ACK, page.sessions[0].firstMessage.ct), FIRST);
+  for (const query of [FIRST, stored.firstMessageEnc.ct.slice(0, 20)]) {
+    assert.deepEqual((await viewer.call("sessions.search", { deviceId, query })).sessions, []);
+  }
 });

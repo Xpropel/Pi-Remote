@@ -18,7 +18,7 @@ const attach = require("../deploy/attach.cjs");
 
 const REPO = path.join(__dirname, "..");
 const ADMIN_TOKEN = "test-admin-token-tmux-3a7d";
-const DEPLOY_LIB_FILES = fs.readdirSync(path.join(REPO, "deploy", "lib")).filter((f) => f.endsWith(".cjs") || f === "launch-values.sh").map((f) => "deploy/lib/" + f);
+const DEPLOY_LIB_FILES = fs.readdirSync(path.join(REPO, "deploy", "lib")).filter((f) => f.endsWith(".cjs") || f.endsWith(".mjs") || f === "launch-values.sh").map((f) => "deploy/lib/" + f);
 const KIT_FILES = [
   "relay/dirLock.js",
   "relay/util.js",
@@ -32,7 +32,7 @@ const KIT_FILES = [
   "deploy/linux/device.sh",
   "deploy/linux/supervise-attach.sh",
   "extension/pi-remote-sync.ts",
-  "protocol/v4.json",
+  "protocol/v5.json",
   "package.json",
   ".env.example",
 ];
@@ -157,14 +157,15 @@ async function relayWithViewer(t, root) {
   });
   const ws = new WebSocket(`ws://127.0.0.1:${relay.viewerPort}/`);
   const frames = [];
-  ws.on("message", (d) => frames.push(JSON.parse(String(d))));
+  const project = require("./helpers/observe-roster.cjs").observeRoster();
+  ws.on("message", (d) => frames.push(project(JSON.parse(String(d)))));
   await new Promise((r) => ws.once("open", r));
   t.after(async () => {
     ws.close();
     await relay.close();
   });
   const take = (pred, what, ms) => until(() => frames.find(pred), ms, what);
-  ws.send(JSON.stringify({ type: "auth", role: "viewer", token: "vt", proto: 4, caps: ["err.v4", "msg.cid", "device.token"] }));
+  ws.send(JSON.stringify({ type: "auth", role: "viewer", token: "vt", proto: 5, caps: ["err.v5", "msg.cid", "device.token"] }));
   await take((f) => f.type === "auth_result" && f.ok, "viewer auth");
   return { relay, frames, take, send: (o) => ws.send(JSON.stringify(o)) };
 }
@@ -237,7 +238,7 @@ test("device.sh full flow (real tmux + in-process relay): init -> pair -> up -> 
   const up = await box.device(["up", "--max-hours", "1"], viewerEnv);
   assert.equal(up.code, 0, up.stdout + up.stderr);
   assert.match(up.stdout, /Attach window opened \(tmux session pi-remote-attach\)/);
-  const listed = await take((f) => f.type === "room_list" && (f.devices || []).some((d) => d.id === env.PI_REMOTE_DEVICE_ID && d.online), "device online");
+  const listed = await take((f) => f.type === "roster" && (f.devices || []).some((d) => d.id === env.PI_REMOTE_DEVICE_ID && d.online), "device online");
   const dev = listed.devices.find((d) => d.id === env.PI_REMOTE_DEVICE_ID);
   // After identity key stage 1, pair registers the public key and invalidates the device token row
   // (design §3.4). The active identity itself now qualifies as paired, without a device token.
@@ -258,7 +259,7 @@ test("device.sh full flow (real tmux + in-process relay): init -> pair -> up -> 
   assert.match(sessions.stdout, /pi-we_ird_x-[a-z0-9]+ .*we ird \$x .*running/);
   const status = await box.device(["status"], viewerEnv);
   assert.match(status.stdout, /Attach window is running \(tmux session pi-remote-attach\)/);
-  assert.match(status.stdout, /Relay: ws:\/\/127\.0\.0\.1:\d+ \| proto 4 \| .* \| online devices 1/);
+  assert.match(status.stdout, /Relay: ws:\/\/127\.0\.0\.1:\d+ \| proto 5 \| .* \| online devices 1/);
   assert.match(status.stdout, /Cloud Host \(.*\) \| paired/);
 
   const again = await box.device(["up"], viewerEnv);
@@ -269,7 +270,7 @@ test("device.sh full flow (real tmux + in-process relay): init -> pair -> up -> 
   const down = await box.device(["down"]);
   assert.equal(down.code, 0, down.stdout + down.stderr);
   assert.equal(fs.existsSync(path.join(box.home, ".pi", "agent", "remote-attach.json")), false, "state file removed when window closes");
-  await take((f) => f.type === "room_list" && (f.devices || []).some((d) => d.id === env.PI_REMOTE_DEVICE_ID && !d.online), "device offline");
+  await take((f) => f.type === "roster" && (f.devices || []).some((d) => d.id === env.PI_REMOTE_DEVICE_ID && !d.online), "device offline");
   const left = tmuxPanes();
   assert.equal(left.some((p) => p.name === "pi-remote-attach"), false);
   assert.ok(left.some((p) => /^pi-we_ird_x-/.test(p.name) && !p.dead), "already launched pi stays running after window closes");

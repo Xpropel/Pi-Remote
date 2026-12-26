@@ -61,6 +61,37 @@ function nextFrame(ws, pred, timeoutMs = 4000) {
   });
 }
 
+async function profileWrite(relay, viewer, requireAdmin) {
+  const computer = await openWs(`ws://127.0.0.1:${relay.localPort}`);
+  try {
+    computer.send(JSON.stringify({ type: "auth", role: "local", proto: 5, token: LOCAL_TOKEN, caps: [] }));
+    assert.ok((await nextFrame(computer, m => m.type === "auth_result")).ok);
+    const deviceId = "profile-host";
+    computer.send(JSON.stringify({ type: "device_register",
+      device: { sessionAccess: "all", id: deviceId, platform: "linux", name: "Profile computer" } }));
+    await nextFrame(computer, m => m.type === "room_list");
+    const patch = { hideThinkingBlock: true };
+    const intent = { type: "mutation", id: "save", op: "profile.update", idempotencyKey: "profile-settings-retry",
+      params: { deviceId, ifRevision: "1".repeat(32), patch } };
+    if (requireAdmin) {
+      viewer.send(JSON.stringify(intent));
+      const denied = await nextFrame(viewer, f => f.type === "result" && f.id === intent.id);
+      assert.equal(denied.error.code, "admin_required");
+      intent.adminToken = ADMIN_TOKEN;
+    }
+    const incoming = nextFrame(computer, m => m.type === "profile_update");
+    viewer.send(JSON.stringify(intent));
+    const forwarded = await incoming;
+    assert.deepEqual(forwarded, { ...intent.params, type: "profile_update", requestId: forwarded.requestId });
+    assert.ok(!JSON.stringify(forwarded).includes(ADMIN_TOKEN));
+    const completed = nextFrame(viewer, m => m.type === "result" && m.id === intent.id);
+    computer.send(JSON.stringify({ type: "profile_result", requestId: forwarded.requestId, deviceId, ok: true,
+      data: { deviceId, revision: "2".repeat(32), workspace: null, projectOverride: null, applied: patch,
+        settings: { ...patch, piRemote: { launcher: "hidden", idleTimeoutMinutes: 0 } }, restartRequired: false } }));
+    assert.equal((await completed).ok, true);
+  } finally { computer.terminate(); }
+}
+
 test("relay config keeps convenient personal defaults and supports tailscale mode + explicit overrides", () => {
   assert.equal(DEFAULT_CONFIG.deploymentMode, "direct");
   assert.equal(DEFAULT_CONFIG.viewerHost, "0.0.0.0");
@@ -145,6 +176,7 @@ test("relay enforces optional admin gates, remote execution toggles, and STT adm
   const dataDir = tmpDir("pi-srv-relay-");
   const accountsDir = tmpDir("pi-srv-acct-");
   const relay = await startRelay({
+    localHost: "127.0.0.1", viewerHost: "127.0.0.1",
     localPort: 0,
     viewerPort: 0,
     dataDir,
@@ -202,7 +234,7 @@ test("relay enforces optional admin gates, remote execution toggles, and STT adm
     // Connect a fake local room and a viewer.
     localWs = await openWs(`ws://127.0.0.1:${relay.localPort}`);
     localWs.send(JSON.stringify({
-      type: "auth", role: "local", token: LOCAL_TOKEN, proto: 4, caps: ["err.v4"],
+      type: "auth", role: "local", token: LOCAL_TOKEN, proto: 5, caps: ["err.v5"],
       client: { kind: "extension", version: "4.0.0", platform: "macos" },
     }));
     assert.equal((await nextFrame(localWs, (m) => m.type === "auth_result")).ok, true);
@@ -213,7 +245,7 @@ test("relay enforces optional admin gates, remote execution toggles, and STT adm
     await nextFrame(localWs, (m) => m.type === "room_registered");
 
     viewerWs = await openWs(`ws://127.0.0.1:${relay.viewerPort}`);
-    viewerWs.send(JSON.stringify({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 4, caps: ["err.v4"] }));
+    viewerWs.send(JSON.stringify({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 5, caps: ["err.v5"] }));
     assert.equal((await nextFrame(viewerWs, (m) => m.type === "auth_result")).ok, true);
 
     // bash and shell_open/input/resize are blocked centrally.
@@ -227,22 +259,7 @@ test("relay enforces optional admin gates, remote execution toggles, and STT adm
     assert.equal(shellAck.ok, false);
     assert.equal(shellAck.code, "unsupported");
 
-    // Admin-gated room command fails without adminToken, succeeds with adminToken, and strips adminToken before forwarding.
-    viewerWs.send(JSON.stringify({ type: "command", id: "a1", room: "room-1", command: "settings_set", args: { key: "x", value: 1 } }));
-    const deniedAck = await nextFrame(viewerWs, (m) => m.type === "ack" && m.id === "a1");
-    assert.equal(deniedAck.ok, false);
-    assert.equal(deniedAck.code, "admin_required");
-
-    const forwardedPromise = nextFrame(localWs, (m) => m.type === "command" && m.command === "settings_set");
-    viewerWs.send(JSON.stringify({
-      type: "command", id: "a2", room: "room-1", command: "settings_set",
-      args: { key: "x", value: 1 }, adminToken: ADMIN_TOKEN,
-    }));
-    const forwarded = await forwardedPromise;
-    assert.equal(Object.hasOwn(forwarded, "adminToken"), false, "adminToken must never be forwarded to host");
-    localWs.send(JSON.stringify({ type: "command_result", id: forwarded.id, room: "room-1", ok: true, data: { saved: true } }));
-    const okAck = await nextFrame(viewerWs, (m) => m.type === "ack" && m.id === "a2");
-    assert.equal(okAck.ok, true);
+    await profileWrite(relay, viewerWs, true);
 
     // shell_close stays allowed even when allowRemoteShell=false so stale sessions can close.
     const closePromise = nextFrame(localWs, (m) => m.type === "command" && m.command === "shell_close");
@@ -258,10 +275,11 @@ test("relay enforces optional admin gates, remote execution toggles, and STT adm
   }
 });
 
-test("relay default personal mode allows settings_set and STT PUT with viewerToken alone", async () => {
+test("relay default personal mode allows profile.update and STT PUT with viewerToken alone", async () => {
   const dataDir = tmpDir("pi-srv-def-");
   const accountsDir = tmpDir("pi-srv-def-acct-");
   const relay = await startRelay({
+    localHost: "127.0.0.1", viewerHost: "127.0.0.1",
     localPort: 0,
     viewerPort: 0,
     dataDir,
@@ -284,7 +302,7 @@ test("relay default personal mode allows settings_set and STT PUT with viewerTok
 
     localWs = await openWs(`ws://127.0.0.1:${relay.localPort}`);
     localWs.send(JSON.stringify({
-      type: "auth", role: "local", token: LOCAL_TOKEN, proto: 4, caps: ["err.v4"],
+      type: "auth", role: "local", token: LOCAL_TOKEN, proto: 5, caps: ["err.v5"],
       client: { kind: "extension", version: "4.0.0", platform: "macos" },
     }));
     assert.equal((await nextFrame(localWs, (m) => m.type === "auth_result")).ok, true);
@@ -295,13 +313,10 @@ test("relay default personal mode allows settings_set and STT PUT with viewerTok
     await nextFrame(localWs, (m) => m.type === "room_registered");
 
     viewerWs = await openWs(`ws://127.0.0.1:${relay.viewerPort}`);
-    viewerWs.send(JSON.stringify({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 4, caps: ["err.v4"] }));
+    viewerWs.send(JSON.stringify({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 5, caps: ["err.v5"] }));
     assert.equal((await nextFrame(viewerWs, (m) => m.type === "auth_result")).ok, true);
 
-    const forwardedPromise = nextFrame(localWs, (m) => m.type === "command" && m.command === "settings_set");
-    viewerWs.send(JSON.stringify({ type: "command", id: "p1", room: "room-1", command: "settings_set", args: { key: "k", value: "v" } }));
-    const forwarded = await forwardedPromise;
-    assert.equal(forwarded.command, "settings_set");
+    await profileWrite(relay, viewerWs, false);
   } finally {
     localWs?.close();
     viewerWs?.close();
@@ -315,7 +330,7 @@ test("team config defaults, file loading, env precedence, and optional requireAd
   assert.equal(DEFAULT_TEAM_CONFIG.deploymentMode, "direct");
   assert.equal(DEFAULT_TEAM_CONFIG.host, "127.0.0.1");
   assert.equal(DEFAULT_TEAM_CONFIG.port, 8443);
-  assert.equal(DEFAULT_TEAM_CONFIG.requireAdminProof, false);
+  assert.equal(DEFAULT_TEAM_CONFIG.requireAdminProof, true);
   assert.equal(DEFAULT_TEAM_CONFIG.securityHeaders, true);
 
   const dir = tmpDir("pi-team-cfg-");
@@ -337,18 +352,17 @@ test("team config defaults, file loading, env precedence, and optional requireAd
     fs.rmSync(dir, { recursive: true, force: true });
   }
 
-  // requireAdminProof=false (default): omitted proof succeeds, wrong proof still rejected with 403.
+  // An explicit opt-out permits omitted proof. Supplied proof still has to match.
   const relaxed = await startTeamFixture(t, undefined, { requireAdminProof: false });
-  const version1 = (await relaxed.owner.call("members")).version;
-  await relaxed.owner.call("invites", { version: version1, name: "NoProofOK" }, 200);
-  const version2 = (await relaxed.owner.call("members")).version;
-  await relaxed.owner.call("invites", { version: version2, proof: "wrong", name: "BadProof" }, 403);
+  const version1 = (await relaxed.owner.call("admin/members")).version;
+  await relaxed.owner.call("admin/invitations", { version: version1, name: "NoProofOK" }, 200);
+  const version2 = (await relaxed.owner.call("admin/members")).version;
+  await relaxed.owner.call("admin/invitations", { version: version2, proof: "wrong", name: "BadProof" }, 403);
 
-  // requireAdminProof=true: omitted proof rejected with 403.
-  const strict = await startTeamFixture(t, undefined, { requireAdminProof: true });
-  const version3 = (await strict.owner.call("members")).version;
-  await strict.owner.call("invites", { version: version3, name: "NeedsProof" }, 403);
-  await strict.owner.call("invites", { ...await strict.owner.guard(), name: "HasProof" }, 200);
+  const strict = await startTeamFixture(t);
+  const version3 = (await strict.owner.call("admin/members")).version;
+  await strict.owner.call("admin/invitations", { version: version3, name: "NeedsProof" }, 403);
+  await strict.owner.call("admin/invitations", { ...await strict.owner.guard(), name: "HasProof" }, 200);
 });
 
 test("setup buildLocalRelayConfig defaults to loopback, gates remote exec on --lan, and supports the tailscale preset", () => {
@@ -535,7 +549,7 @@ test("personal diagnostics reports Tailscale status without leaking hostnames or
   }
 });
 
-test("second-review fixes: STT headers, IPv6 serve URL, tailscale empty host, team relative TLS & removeThread, stale adminToken retry, setup flag validation", async (t) => {
+test("second-review fixes: STT headers, IPv6 serve URL, tailscale empty host, team relative TLS & removeThread, credential isolation, setup flag validation", async (t) => {
   const ts = require("../relay/tailscale.js");
   const ipv6Serve = ts.parseTailscaleServeStatus({
     Web: {
@@ -577,22 +591,23 @@ test("second-review fixes: STT headers, IPv6 serve URL, tailscale empty host, te
     fs.rmSync(teamDir, { recursive: true, force: true });
   }
 
-  // Team removeThread respects requireAdminProof.
+  // Thread deletion checks the acting member's key by default.
   const relaxed = await startTeamFixture(t, undefined, { requireAdminProof: false });
   const projR = await relaxed.project("Laptop-R");
-  const threadR = await relaxed.owner.call(`projects/${projR.id}/sessions`, { title: "DelOK" });
-  await relaxed.owner.call(`sessions/${threadR.id}`, {}, 200, "DELETE");
+  const threadR = await relaxed.owner.start(projR.id, { title: "DelOK" });
+  await relaxed.owner.remove(threadR.id, { proof: undefined });
 
-  const strict = await startTeamFixture(t, undefined, { requireAdminProof: true });
+  const strict = await startTeamFixture(t);
   const projS = await strict.project("Laptop-S");
-  const threadS = await strict.owner.call(`projects/${projS.id}/sessions`, { title: "DelStrict" });
-  await strict.owner.call(`sessions/${threadS.id}`, {}, 403, "DELETE");
-  await strict.owner.call(`sessions/${threadS.id}`, { proof: strict.owner.key }, 200, "DELETE");
+  const threadS = await strict.owner.start(projS.id, { title: "DelStrict" });
+  await strict.owner.remove(threadS.id, { proof: undefined }, 403);
+  await strict.owner.remove(threadS.id);
 
   // STT security headers on OPTIONS / GET / error responses.
   const dataDir = tmpDir("pi-stt-hdr-");
   const accountsDir = tmpDir("pi-stt-hdr-a-");
   const relay = await startRelay({
+    localHost: "127.0.0.1", viewerHost: "127.0.0.1",
     localPort: 0, viewerPort: 0, dataDir, accountsDir, quiet: true, exitOnListenError: false,
     localToken: LOCAL_TOKEN, viewerToken: VIEWER_TOKEN, adminToken: ADMIN_TOKEN,
     requireAdminForStt: true,
@@ -618,6 +633,7 @@ test("second-review fixes: STT headers, IPv6 serve URL, tailscale empty host, te
   const noSecData = tmpDir("pi-stt-nosec-");
   const noSecAcct = tmpDir("pi-stt-nosec-a-");
   const noSecRelay = await startRelay({
+    localHost: "127.0.0.1", viewerHost: "127.0.0.1",
     localPort: 0, viewerPort: 0, dataDir: noSecData, accountsDir: noSecAcct, quiet: true, exitOnListenError: false,
     localToken: LOCAL_TOKEN, viewerToken: VIEWER_TOKEN, adminToken: ADMIN_TOKEN,
     requireAdminForStt: true, securityHeaders: false,
@@ -643,10 +659,10 @@ test("second-review fixes: STT headers, IPv6 serve URL, tailscale empty host, te
     fs.rmSync(noSecAcct, { recursive: true, force: true });
   }
 
-  // UI STT stale adminToken retries once with viewer token.
+  // A failed administrative write cannot be retried under another identity.
   const clientStt = await import("../ui/src/relay/stt.ts");
   const seenAuth = [];
-  const res = await clientStt.saveSttConfig({
+  await assert.rejects(clientStt.saveSttConfig({
     relayUrl: "http://127.0.0.1:7002",
     token: VIEWER_TOKEN,
     adminToken: "stale-admin-token-0123456789",
@@ -659,9 +675,8 @@ test("second-review fixes: STT headers, IPv6 serve URL, tailscale empty host, te
       }
       return new Response(JSON.stringify({ ok: true, configured: false, activeProviderId: "dashscope", providers: [], protocols: [] }), { status: 200 });
     },
-  });
-  assert.equal(res.activeProviderId, "dashscope");
-  assert.deepEqual(seenAuth, [`Bearer stale-admin-token-0123456789`, `Bearer ${VIEWER_TOKEN}`]);
+  }), /auth_required/);
+  assert.deepEqual(seenAuth, [`Bearer stale-admin-token-0123456789`]);
 
   // setup.cjs rejects --public-url followed by another flag.
   const { main: setupMain } = require("../deploy/setup.cjs");

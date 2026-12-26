@@ -1,73 +1,58 @@
-import { useCallback, type MutableRefObject } from "react"
-import { RelayError, devicePlatformOf, roomDeviceId, samePath, type SessionEntry } from "./devices.ts"
-import { applySessionRenameToList, sessionFileRow } from "./relayHelpers.ts"
-import { parseRenameFileReply } from "./relayFrameParsers.ts"
-import type { UseRelaySessionOpsArgs } from "./useRelaySessionOps.ts"
-import { t } from "../i18n/index.ts"
+import { useCallback, useMemo, type RefObject } from "react"
+import type { QueryClient } from "./data/queryClient.ts"
+import type { SessionLibrary } from "./data/sessionLibrary.ts"
+import { SessionFiles, type FileAccess, type ForkPoint, type SessionReference } from "./data/sessionFiles.ts"
+import type { LazySelection } from "./lazySession.ts"
+import type { SessionEntry } from "./devices.ts"
+import { buildListedSession, upsertSortedSessionRow } from "./relayHelpers.ts"
 
-type FileCommands = Pick<UseRelaySessionOpsArgs, "devicesRef" | "setRooms" | "setSessionsByDevice"> & {
-  requireFileDevice: () => string
-  runDeviceCommand: (deviceId: string, command: string, args?: Record<string, unknown>) => Promise<unknown>
-  upsertSessionRow: (deviceId: string, row: SessionEntry | null) => void
-  refreshSessionsSoon: (deviceId: string) => void
-  sessionsByDeviceRef: MutableRefObject<Record<string, SessionEntry[]>>
+type FileCommands = {
+  dataClient: QueryClient
+  access: (ref: SessionReference) => FileAccess
+  library: SessionLibrary
+  lazySessionRef: RefObject<LazySelection | null>
+  setLazySelection: (selection: LazySelection) => void
 }
 
-export function useRelayFileCommands({
-  devicesRef, setRooms, setSessionsByDevice, sessionsByDeviceRef,
-  requireFileDevice, runDeviceCommand, upsertSessionRow, refreshSessionsSoon,
-}: FileCommands) {
-  const targetFile = useCallback((deviceId: string, sessionPath: string) => {
-    const platform = devicePlatformOf(devicesRef.current, deviceId)
-    const row = sessionsByDeviceRef.current[deviceId]?.find(item => samePath(item.path, sessionPath, platform))
-    return row ? { sessionPath, sessionId: row.id, expectedClearedAt: row.clearedAt || 0 } : { sessionPath }
-  }, [devicesRef, sessionsByDeviceRef])
+/** Apply receipts to the matching version only. Reconciliation comes from
+ * the catalog, never a filename or the device selected when a reply lands. */
+export function useRelayFileCommands({ dataClient, access, library, lazySessionRef, setLazySelection }: FileCommands) {
+  const files = useMemo(() => new SessionFiles(dataClient, access, id => library.schedule(id)), [dataClient, access, library])
 
-  /** Rename unloaded session: appends session_info directly to target .jsonl without loading. */
-  const renameSessionFile = useCallback(async (sessionPath: string, name: string) => {
-    const target = typeof sessionPath === "string" ? sessionPath.trim() : ""
-    const next = typeof name === "string" ? name.trim() : ""
-    if (!target) throw new RelayError("bad_args", t("Missing session path"))
-    if (!next) throw new RelayError("bad_args", t("Session name cannot be empty"))
-    const deviceId = requireFileDevice()
-    const data = await runDeviceCommand(deviceId, "rename_session_file", { ...targetFile(deviceId, target), name: next })
-    const { actual, changedId, row } = parseRenameFileReply(data, next)
-    if (row) upsertSessionRow(deviceId, { ...row, name: actual })
-    else {
-      setSessionsByDevice((prev) => {
-        const list = prev[deviceId]
-        if (!list) return prev
-        const platform = devicePlatformOf(devicesRef.current, deviceId)
-        return { ...prev, [deviceId]: applySessionRenameToList(list, changedId, target, actual, platform, Date.now()) }
-      })
+  const renameSessionFile = useCallback(async (target: SessionReference, name: string) => {
+    const { current } = access(target)
+    const data = await files.rename(target, name)
+    if (!current()) return
+    const same = (row: SessionEntry | LazySelection) => row.id === target.sessionId &&
+      (row.clearedAt ?? 0) === target.clearedAt && row.fileRevision === target.fileRevision
+    const selected = lazySessionRef.current
+    if (selected?.deviceId === target.deviceId && same(selected)) {
+      setLazySelection({ ...selected, title: data.name, fileRevision: data.fileRevision })
     }
-    setRooms((list) => list.map((room) => (room.id === changedId && roomDeviceId(room) === deviceId ? { ...room, label: actual, name: actual } : room)))
-    refreshSessionsSoon(deviceId)
+    library.patch(target.deviceId, rows => rows.map(row =>
+      same(row) ? { ...row, name: data.name, fileRevision: data.fileRevision } : row))
+  }, [files, access, library, lazySessionRef, setLazySelection])
+
+  const forkSessionFile = useCallback(async (target: SessionReference, point?: ForkPoint) => {
+    const { current } = access(target)
+    const { session, deviceId } = await files.fork(target, point)
+    const row: SessionEntry = {
+      ...session, name: session.name ?? "", firstMessage: "", active: false, online: false,
+    }
+    if (current() && !library.isRemoved(deviceId, row.id)) {
+      library.patch(deviceId, rows => rows.some(item => item.id === row.id) ? rows : upsertSortedSessionRow(rows, row))
+    }
+    return { ...buildListedSession(row, row), deviceId, accessRevision: target.accessRevision }
+  }, [files, access, library])
+
+  const deleteSession = useCallback(async (target: SessionReference, requireTrash: boolean) => {
+    const { current } = access(target)
+    const data = await files.delete(target, requireTrash)
+    // Local history and drafts are cleared only by sessions.check, even
+    // when the deletion receipt beats that update.
+    if (current() && !library.isRemoved(target.deviceId, target.sessionId)) library.schedule(target.deviceId)
     return data
-  }, [targetFile, refreshSessionsSoon, requireFileDevice, runDeviceCommand, upsertSessionRow, devicesRef, setRooms, setSessionsByDevice])
+  }, [files, access, library])
 
-  /** Export unloaded session: reads target file directly and returns full JSONL/text (extension reports explicit error if over limit). */
-  const exportSessionFile = useCallback(async (sessionPath: string, format: "text" | "jsonl" = "text") => {
-    const target = typeof sessionPath === "string" ? sessionPath.trim() : ""
-    if (!target) throw new RelayError("bad_args", t("Missing session path"))
-    const deviceId = requireFileDevice()
-    return runDeviceCommand(deviceId, "export_session_file", { ...targetFile(deviceId, target), format })
-  }, [targetFile, requireFileDevice, runDeviceCommand])
-
-  /** Cold fork: opens target file headlessly on device and writes a new session without starting pi. */
-  const forkSessionFile = useCallback(async (sessionPath: string, options?: { entryId?: string; position?: "at" | "before" }) => {
-    const target = typeof sessionPath === "string" ? sessionPath.trim() : ""
-    if (!target) throw new RelayError("bad_args", t("Missing session path"))
-    const deviceId = requireFileDevice()
-    const data =
-      options && (options.entryId || options.position)
-        ? await runDeviceCommand(deviceId, "fork_session_file", { ...targetFile(deviceId, target), ...options })
-        : await runDeviceCommand(deviceId, "fork_session_file", { ...targetFile(deviceId, target) })
-    const rec = data && typeof data === "object" && !Array.isArray(data) ? (data as Record<string, unknown>) : {}
-    upsertSessionRow(deviceId, sessionFileRow(rec.session))
-    refreshSessionsSoon(deviceId)
-    return data
-  }, [targetFile, refreshSessionsSoon, requireFileDevice, runDeviceCommand, upsertSessionRow])
-
-  return { renameSessionFile, exportSessionFile, forkSessionFile }
+  return { renameSessionFile, exportSessionFile: files.export, refreshSessionFile: files.lookup, forkSessionFile, deleteSession }
 }

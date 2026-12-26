@@ -263,6 +263,14 @@ export class RoomKeyCache {
     return pending
   }
 
+  forget(rooms: ReadonlySet<string>) {
+    for (const cache of [this.entries, this.candidateEntries]) {
+      for (const key of cache.keys()) {
+        if (rooms.has(key.slice(0, key.indexOf("\n")))) cache.delete(key)
+      }
+    }
+  }
+
   clear(): void {
     this.entries.clear()
     this.candidateEntries.clear()

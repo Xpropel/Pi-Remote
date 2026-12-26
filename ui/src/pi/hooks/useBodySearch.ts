@@ -1,184 +1,146 @@
-import { useEffect, useRef, useState } from "react"
-import { errorCode, mergeDeviceSessions, type Device, type ListedSession, type RoomInfo, type SessionEntry } from "../../relay/devices.ts"
+import { historyRevision } from "../../relay/data/sessionAccess.ts"
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react"
 import {
-  BODY_SEARCH_QUERY_MIN,
-  bodySearchErrorText,
-  bodySearchPageOf,
-  bodySearchPartialText,
-  bodySearchTruncatedText,
-  type BodySearchPage,
-} from "../../shell/searchModel.ts"
+  errorCode, mergeDeviceSessions, roomDeviceId, samePath, type Device, type ListedSession, type RoomInfo, type SessionEntry,
+} from "../../relay/devices.ts"
+import { appendContentPage, type ContentMatches, type ContentRequest } from "../../relay/data/contentSearch.ts"
+import type { Relay } from "../../relay/useRelay.ts"
+import { BODY_SEARCH_QUERY_MIN, BODY_SEARCH_QUERY_MAX, bodySearchErrorText, contentCoverage } from "../../shell/searchModel.ts"
 import { paletteBodyHitsOf, type PiPaletteBodyHit } from "../model/palette.ts"
-import { openSessionRow, type PiDeviceListedSession } from "../model/sidebarSource.ts"
-import { t, tpl } from "../../i18n/index.ts"
+import { openSessionRow } from "../model/sidebarSource.ts"
+import type { PiSidebarSearchBody } from "../sidebar/types.ts"
+import { t } from "../../i18n/index.ts"
 
-/**
- * Body search for the live search surfaces (command palettes, sidebar search
- * overlay, phone search page) -- A-3. The pipeline itself (extension-side
- * scan of the session files on the device, relay fan-out + merge in
- * relay/bodySearch.ts) always existed, but no shipped surface invoked it:
- * every live surface filtered titles locally, so a word that only occurs in
- * a conversation body read as "does not exist".
- *
- * Scope, kept honest by construction: the search runs on the SELECTED device
- * only (relay.searchSessionBodies), over that device's plaintext session
- * files. Encrypted rooms never contribute: the relay answers their targets
- * with an explicit encrypted marker, which the merge layer surfaces as
- * partial/error text -- ciphertext is never searched anywhere.
- *
- * Trigger discipline: one run per settled query (debounce), never per
- * keystroke; the extension additionally caps files / bytes / time per run.
- * A result is keyed by (query, deviceId) -- changing either discards it, so
- * one device's hits are never shown under another device's name.
- */
-
-/** Quiet period after the last query change before the device scan fires. */
-export const BODY_SEARCH_DEBOUNCE_MS = 600
-
-/** The slice of the relay object the body-search surfaces need. */
-export interface BodySearchRelay {
-  searchSessionBodies: (query: string) => Promise<unknown>
-  selectedDeviceId: string | null
-  selectedDevice?: { name?: string } | null
-}
-
+type BodySearchRelay = Pick<Relay,
+  "searchSessionBodies" | "selectedDeviceId" | "selectedDevice" | "settingsSession" | "sidebarOwner" | "sessionPages" |
+  "authed" | "browserOnline" | "sealedSearch">
+type Scope = { accessRevision: string; query: string; deviceId: string; owner: string; read: (request: ContentRequest) => Promise<ContentMatches> }
 export type BodySearchUiState =
-  | { phase: "idle" }
-  | { phase: "searching"; query: string }
-  | { phase: "done"; query: string; page: BodySearchPage }
-  | { phase: "error"; query: string; text: string }
+  | { phase: "idle" | "ready"; page?: undefined }
+  | { phase: "unavailable"; text: string; page?: undefined }
+  | { phase: "searching"; page?: ContentMatches }
+  | { phase: "done"; page: ContentMatches }
+  | { phase: "error"; text: string; restart: boolean; page?: ContentMatches }
 
 export interface BodySearch {
+  accessRevision?: string
   deviceId: string | null
   deviceName: string
+  platform?: string
   state: BodySearchUiState
+  run: () => void
 }
 
+/** No effect starts a device scan. The same action can start, cancel,
+ * retry, or advance a page. Scope changes synchronously detach old hits
+ * before the next computer, login or query is shown. */
 export function useBodySearch(relay: BodySearchRelay, query: string, active: boolean): BodySearch {
   const deviceId = relay.selectedDeviceId
-  const deviceName = relay.selectedDevice?.name ?? ""
-  const trimmed = query.trim()
-  const usable = active && deviceId != null && trimmed.length >= BODY_SEARCH_QUERY_MIN
-  const [result, setResult] = useState<{ query: string; deviceId: string | null; state: BodySearchUiState } | null>(null)
-  const ticket = useRef(0)
+  const device = relay.selectedDevice
+  const term = query.trim()
+  const read = relay.searchSessionBodies
+  const owner = JSON.stringify([relay.sidebarOwner?.relayId, relay.sidebarOwner?.accountId, relay.settingsSession?.id,
+    relay.sealedSearch, deviceId && relay.sessionPages[deviceId]?.searchVersion])
+  const accessRevision = historyRevision(device)
+  const available = !!(accessRevision && relay.authed && relay.browserOnline && device?.online && !device.roomOnly)
+  const long = term.length > BODY_SEARCH_QUERY_MAX
+  const usable = active && !!deviceId && term.length >= BODY_SEARCH_QUERY_MIN
+  const scope = useMemo<Scope | null>(() => deviceId && usable && accessRevision && available && !long
+    ? { query: term, accessRevision, deviceId, owner, read } : null, [term, deviceId, accessRevision, owner, read, available, long, usable])
+  const [last, setLast] = useState<{ scope: Scope; state: BodySearchUiState }>()
+  const current = useRef<Scope | null>(null)
+  const pending = useRef<AbortController | null>(null)
+  const state: BodySearchUiState = useMemo(() => {
+    if (!usable) return { phase: "idle" }
+    if (long) return { phase: "unavailable", text: t("Use 2 to 100 characters to search messages.") }
+    if (!available) return { phase: "unavailable", text: bodySearchErrorText("offline", "") }
+    return last?.scope === scope ? last.state : { phase: "ready" }
+  }, [usable, long, available, last, scope])
 
-  useEffect(() => {
-    if (!usable) return
-    const mine = ++ticket.current
-    const timer = setTimeout(() => {
-      setResult({ query: trimmed, deviceId, state: { phase: "searching", query: trimmed } })
-      relay.searchSessionBodies(trimmed).then(
-        (data) => {
-          if (ticket.current !== mine) return
-          const page = bodySearchPageOf(data)
-          setResult({
-            query: trimmed,
-            deviceId,
-            state: page
-              ? { phase: "done", query: trimmed, page }
-              : { phase: "error", query: trimmed, text: t("Unexpected response format for message search. Please try again") },
-          })
-        },
-        (error) => {
-          if (ticket.current !== mine) return
-          setResult({
-            query: trimmed,
-            deviceId,
-            state: { phase: "error", query: trimmed, text: bodySearchErrorText(errorCode(error), error instanceof Error ? error.message : "") },
-          })
-        },
-      )
-    }, BODY_SEARCH_DEBOUNCE_MS)
+  useLayoutEffect(() => {
+    current.current = scope
     return () => {
-      clearTimeout(timer)
-      // Invalidate the in-flight run for the previous key: its late reply
-      // must not land under the new query / device.
-      ticket.current++
+      current.current = null
+      pending.current?.abort()
+      pending.current = null
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [usable, trimmed, deviceId])
+  }, [scope])
 
-  const state: BodySearchUiState =
-    usable && result && result.query === trimmed && result.deviceId === deviceId ? result.state : usable ? { phase: "searching", query: trimmed } : { phase: "idle" }
-  return { deviceId, deviceName, state }
+  const run = useCallback(async () => {
+    if (!scope || current.current !== scope) return
+    if (state.phase === "searching") {
+      pending.current?.abort()
+      pending.current = null
+      setLast({ scope, state: state.page ? { phase: "done", page: state.page } : { phase: "ready" } })
+      return
+    }
+    if (pending.current || (state.phase === "done" && !state.page.nextCursor)) return
+    const operation = pending.current = new AbortController()
+    const before = state.phase === "error" && state.restart ? undefined : state.page
+    const cursor = before?.nextCursor
+    setLast({ scope, state: { phase: "searching", page: before } })
+    try {
+      const result = await scope.read({
+        deviceId: scope.deviceId, accessRevision: scope.accessRevision, query: scope.query, ...(cursor && { cursor }), signal: operation.signal,
+      })
+      if (operation.signal.aborted || current.current !== scope) return
+      setLast({ scope, state: { phase: "done", page: appendContentPage(before, result) } })
+    } catch (error) {
+      if (operation.signal.aborted || current.current !== scope) return
+      const code = errorCode(error)
+      const text = bodySearchErrorText(code, error instanceof Error ? error.message : "")
+      setLast({ scope, state: { phase: "error", page: before, text, restart: code === "stale_cursor" } })
+    } finally {
+      if (pending.current === operation) pending.current = null
+    }
+  }, [scope, state])
+
+  return useMemo(() => ({ deviceId, accessRevision, deviceName: device?.name ?? "", platform: device?.platform, state, run }),
+    [deviceId, accessRevision, device?.name, device?.platform, state, run])
 }
 
-/**
- * The status line for a finished body search: not-found (or "already listed
- * above" when every hit is also a title match), partial-result and truncated
- * notes, composed with the searchModel honest texts. Null when a done search
- * has hits and nothing caveated to say. Lives here (not in the surfaces) so
- * variant shells, which may not import @/shell, share the exact wording.
- */
-export function bodySearchNoteOf(state: BodySearchUiState, shownHitCount: number): string | null {
-  if (state.phase !== "done") return null
+export function bodySearchNoteOf(state: BodySearchUiState, shown: number, filtered = false): string | undefined {
+  if (state.phase === "unavailable") return state.text
+  const page = state.page
   const notes: string[] = []
-  if (shownHitCount === 0) notes.push(state.page.results.length ? t("Sessions with body matches are listed above") : tpl`No “${state.query}” found in the message body`)
-  const partial = bodySearchPartialText(state.page)
-  if (partial) notes.push(partial)
-  if (state.page.truncated) notes.push(bodySearchTruncatedText(state.page))
-  return notes.length ? notes.join(t("; ")) : null
-}
-
-/** One display-ready body hit for the sidebar search overlay. */
-export interface SidebarBodyBlockHit {
-  id: string
-  label: string
-  snippet: string
-  matchCount: number
-}
-
-/**
- * The sidebar overlay's body block (the PiSidebarSearchBody shape, kept
- * structural so this module stays below the sidebar contract): the host
- * hands it down as data.search.body and the shared overlay renders it.
- */
-export interface SidebarBodyBlock {
-  deviceName: string
-  phase: "searching" | "done" | "error"
-  hits: SidebarBodyBlockHit[]
-  /** Status line: searching / error / partial / truncated / not found. */
-  note?: string
-}
-
-/** Palette-shaped body hits for a finished search (title-matched sessions excluded); [] in every other phase. */
-function paletteHitsOf(search: BodySearch, titleMatched: readonly { id: string; path?: string }[]): PiPaletteBodyHit[] {
-  const { state, deviceId, deviceName } = search
-  if (state.phase !== "done" || deviceId == null) return []
-  return paletteBodyHitsOf(state.page, { id: deviceId, name: deviceName }, titleMatched)
-}
-
-/**
- * Assemble the sidebar overlay's body block from a body-search state.
- * Shared by every sidebar container so the block (group header device,
- * hit rows, honest status line) cannot drift between surfaces -- containers
- * that assembled their search data by hand shipped without it before.
- * `titleMatched` is the caller's own title-match exclusion list (the
- * sessions its local results already show), as { id, path } pairs.
- */
-export function sidebarBodyBlockOf(search: BodySearch, titleMatched: readonly { id: string; path?: string }[]): SidebarBodyBlock | undefined {
-  const { state, deviceId, deviceName } = search
-  if (state.phase === "idle" || deviceId == null) return undefined
-  if (state.phase === "searching") {
-    return { deviceName, phase: "searching", hits: [], note: deviceName ? tpl`Searching the body on ${deviceName}…` : t("Searching the body…") }
+  if (state.phase === "searching") notes.push(t("Searching messages…"))
+  if (state.phase === "error") notes.push(state.text)
+  if (page) {
+    if (state.phase === "done" && !shown) {
+      if (filtered || page.filtered) notes.push(t("Some matches are hidden by your session filters."))
+      else if (page.results.length) notes.push(t("Sessions with body matches are listed above"))
+      else if (!page.truncated) notes.push(t("No messages matched."))
+    }
+    notes.push(contentCoverage(page))
   }
-  if (state.phase === "error") return { deviceName, phase: "error", hits: [], note: state.text }
-  const hits = paletteHitsOf(search, titleMatched)
+  return notes.length ? notes.join(" · ") : undefined
+}
+
+type Listed = { id: string; path?: string; deviceId?: string }
+
+export function bodyResults(
+  search: BodySearch, titleMatched: readonly Listed[],
+  visible: (hit: PiPaletteBodyHit) => boolean = () => true,
+): { body?: PiSidebarSearchBody; hits: PiPaletteBodyHit[] } {
+  const { state, deviceId, deviceName, platform } = search
+  if (state.phase === "idle" || !deviceId) return { hits: [] }
+  const matches = state.page ? paletteBodyHitsOf(state.page, { id: deviceId, name: deviceName, platform, accessRevision: search.accessRevision }, titleMatched) : []
+  const hits = matches.filter(visible)
+  const action = state.phase === "ready" ? t("Search messages")
+    : state.phase === "searching" ? t("Cancel search")
+    : state.phase === "error" ? state.restart ? t("Search again") : t("Retry")
+    : state.phase === "done" && state.page.nextCursor ? t("Search more files") : undefined
   return {
-    deviceName,
-    phase: "done",
-    hits: hits.map((hit) => ({ id: hit.id, label: hit.title, snippet: hit.snippet, matchCount: hit.matchCount })),
-    note: bodySearchNoteOf(state, hits.length) ?? undefined,
+    hits,
+    body: {
+      deviceName, phase: state.phase, action,
+      hits: hits.map(hit => ({ id: hit.id, label: hit.title, snippet: hit.snippet, matchCount: hit.matchCount })),
+      note: bodySearchNoteOf(state, hits.length, matches.length !== hits.length),
+    },
   }
 }
 
-/** Resolve a sidebar body hit back to its palette hit (for opening); null outside the done phase or for a stale id. */
-export function bodyHitOf(search: BodySearch, titleMatched: readonly { id: string; path?: string }[], hitId: string): PiPaletteBodyHit | null {
-  return paletteHitsOf(search, titleMatched).find((hit) => hit.id === hitId) ?? null
-}
-
-/** The slice of the relay object needed to open a body hit. */
-export interface BodyHitOpenRelay {
+interface BodyHitOpenRelay {
   roomId: string
   selectedDeviceId: string | null
   devices: readonly Device[]
@@ -187,42 +149,25 @@ export interface BodyHitOpenRelay {
   selectDevice: (id: string) => void
   selectRoom: (id: string) => void
   selectListedSession: (row: ListedSession) => void
+  notify: (text: string, tone: "warn") => void
 }
 
-/**
- * Open a body-search hit through the same path as a listed session row
- * (openSessionRow): a hit already in the device's session list opens as that
- * row (merged with the canonical mergeDeviceSessions, so title / openable /
- * enc semantics match the sidebar rows); a hit outside the listed window
- * (the list is capped) opens as a row synthesized from the search reply,
- * exactly like the sidebar search does.
- */
-export function openBodySearchHit(relay: BodyHitOpenRelay, hit: { id: string; title: string; session: string; cwd: string; mtime: number; deviceId: string }, onOpened: () => void): void {
-  const norm = (path: string) => path.replace(/\\/g, "/")
-  const device = relay.devices.find((d) => d.id === hit.deviceId)
-  const merged = device ? mergeDeviceSessions(device, [...relay.rooms], [...(relay.sessionsByDevice[hit.deviceId] ?? [])]) : []
-  const listed = merged.find((x) => x.id === hit.id || (!!x.path && norm(x.path) === norm(hit.session)))
-  if (listed) {
-    const row: PiDeviceListedSession = { ...listed, deviceId: hit.deviceId }
-    openSessionRow(relay, row, onOpened)
+/** Bind a body match to its exact computer and generation, including hits
+ * outside the ordinary sidebar window. A path alone is never identity. */
+export function openBodySearchHit(relay: BodyHitOpenRelay, hit: PiPaletteBodyHit, onOpened: () => void) {
+  const device = relay.devices.find(d => d.id === hit.deviceId)
+  if (!device || device.id !== relay.selectedDeviceId || historyRevision(device) !== hit.accessRevision) return
+  const merged = mergeDeviceSessions(device, [...relay.rooms], [...(relay.sessionsByDevice[hit.deviceId] ?? [])])
+  const listed = merged.find(x => x.id === hit.id)
+  if (listed && ((listed.clearedAt ?? 0) !== hit.clearedAt ||
+      (listed.path && !samePath(listed.path, hit.session, device.platform)) ||
+      (listed.fileRevision && listed.fileRevision !== hit.fileRevision))) {
+    relay.notify(t("The session list changed. Start the message search again."), "warn")
     return
   }
-  const online = relay.rooms.some((r) => r.id === hit.id && r.online)
-  openSessionRow(
-    relay,
-    {
-      id: hit.id,
-      title: hit.title,
-      path: hit.session,
-      cwd: hit.cwd,
-      online,
-      busy: false,
-      viewers: 0,
-      messageCount: 0,
-      updatedAt: hit.mtime,
-      openable: online,
-      deviceId: hit.deviceId,
-    },
-    onOpened,
-  )
+  const online = relay.rooms.some(room => room.id === hit.id && roomDeviceId(room) === device.id && room.online)
+  openSessionRow(relay, {
+    title: hit.title, cwd: hit.cwd, online, busy: false, viewers: 0, messageCount: 0, updatedAt: hit.mtime, openable: online,
+    ...listed, id: hit.id, path: hit.session, deviceId: device.id, accessRevision: hit.accessRevision, clearedAt: hit.clearedAt, fileRevision: hit.fileRevision,
+  }, onOpened)
 }

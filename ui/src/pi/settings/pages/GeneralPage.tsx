@@ -4,7 +4,7 @@
  * Status breakdown:
  *   ○ Local prefs (start view / persistent search / language / send key / auto-scroll / auto-archive / two voice options)
  *     write immediately to local storage and update UI;
- *   ● Interjection delivery / follow-up delivery / auto-resize images: device-side pi settings written to global settings.json via settings_set;
+ *   ● Interjection delivery / follow-up delivery / auto-resize images: device-side pi settings written to global settings.json via profile.update;
  *     requires restarting pi to apply, success toast includes reloadHint;
  *   ● Connection status / server URL / diagnostics / re-pair: backed by live relay.
  *   ◌ No reserved items on this page.
@@ -142,7 +142,7 @@ export function GeneralPage() {
   // with an identity, the pending behavior above stays exactly as-is.
   const identityRequired = switchDisplayStateOf(relay.switchSyncView, relay.viewerIdentity) === "identity-required"
   const document = useSettingsDocument(relay)
-  const writer = useSettingsWriter(relay)
+  const writer = useSettingsWriter(relay, document)
   const connected = relay.authed && relay.browserOnline
   const connectionText = connected ? tpl`Connected · ${serverDisplayName(relay.serverName, hostname(relay.relayUrl))}` : relay.browserOnline ? t("Not connected") : t("Browser offline")
   const dictationKeys = prefs.dictationShortcut.split(/\s+\+\s+/).filter(Boolean)
@@ -396,7 +396,7 @@ export function GeneralPage() {
         relay={relay}
         document={document}
         platform={relay.selectedDevice?.platform ?? null}
-        notify={act.notify}
+        writer={writer}
       />
 
       <GeneralRestartGroup relay={relay} notify={act.notify} onOpenDevices={() => setPage("devices")} />

@@ -31,8 +31,11 @@ const PROSE = [
   // Unordered: 4px solid dot centered at text left edge -11, aligned to first line
   "[:where(&)_ul>li]:before:absolute [:where(&)_ul>li]:before:left-[-13px] [:where(&)_ul>li]:before:top-[calc(var(--cw-leading-base)/2_-_1.5px)] [:where(&)_ul>li]:before:size-(--cw-space-1) [:where(&)_ul>li]:before:rounded-full [:where(&)_ul>li]:before:bg-current",
   // Ordered: marker right-aligned at text left edge -8 (gap reads --cw-prose-ol-gap, default --cw-space-2; #23 uses 4.8, kit-requests ch5 #14)
-  "[:where(&)_ol]:[counter-reset:cw-ol] [:where(&)_ol>li]:[counter-increment:cw-ol]",
-  "[:where(&)_ol>li]:before:absolute [:where(&)_ol>li]:before:top-0 [:where(&)_ol>li]:before:right-[calc(100%_+_var(--cw-prose-ol-gap,var(--cw-space-2)))] [:where(&)_ol>li]:before:content-[counter(cw-ol)'.']",
+  // Counter(list-item) preserves Markdown start numbers. Reserve space in
+  // digits and keep the period attached even inside overflow-wrap:anywhere.
+  "[:where(&)_ol:has(>li:nth-child(10))]:pl-[calc(3ch_+_var(--cw-prose-ol-gap,var(--cw-space-2)))]",
+  "[:where(&)_ol:is([start],:has(>li:nth-child(100)))]:pl-[calc(4ch_+_var(--cw-prose-ol-gap,var(--cw-space-2)))]",
+  "[:where(&)_ol>li]:before:absolute [:where(&)_ol>li]:before:top-0 [:where(&)_ol>li]:before:whitespace-nowrap [:where(&)_ol>li]:before:right-[calc(100%_+_var(--cw-prose-ol-gap,var(--cw-space-2)))] [:where(&)_ol>li]:before:content-[counter(list-item)'.']",
   // Ordered list "heading items": <li data-marker="heading"> (bold, larger marker as in #12 "1. frontend/app/lib/...")
   "[:where(&)_ol>li[data-marker=heading]]:before:font-(--cw-weight-semibold) [:where(&)_ol>li[data-marker=heading]]:before:text-(length:--cw-text-lg)",
   // Chips inside headings scale with the heading (#1 "what `main` already follows")

@@ -1,59 +1,84 @@
 "use strict";
 
 const { WebSocket, WebSocketServer } = require("ws");
-const { check, exact, TeamError, permits } = require("./access");
-const { RESPONSE_BYTES } = require("./jobs");
+const { check, TeamError, permits } = require("./access");
+const { limits, VERSION } = require("./protocol/models.mjs");
+const {
+  viewerHello, workerHello, viewerAuth, workerAuth, viewerReady, workerReady, subscribe,
+  viewerEvent, workerEvent, workerProgress, progressData, progressRecipient, claim, result,
+} = require("./protocol/events.mjs");
 
-function send(socket, payload) {
+// Accommodate a full JSON-escaped reply. Backpressure applies to the bytes
+// about to be queued as well as the existing backlog, independently per peer.
+const BACKLOG = 1536 * 1024;
+const FIRST_PREVIEW_MS = 8;
+const PREVIEW_MS = 25;
+const HANDSHAKE_MS = 15_000;
+
+function send(socket, schema, frame) {
   if (socket.readyState !== WebSocket.OPEN) return false;
-  if (socket.bufferedAmount > 1024 * 1024) {
+  if (!schema.is(frame)) { socket.close(1011); return false; }
+  return sendText(socket, JSON.stringify(frame));
+}
+
+function sendText(socket, data, tail) {
+  if (socket.readyState !== WebSocket.OPEN) return false;
+  if (socket.bufferedAmount + Buffer.byteLength(data) + (tail?.length ?? 0) > BACKLOG) {
     socket.terminate();
     return false;
   }
-  socket.send(JSON.stringify(payload));
-  return true;
+  try { socket.send(tail ? Buffer.concat([data, tail]) : data, { binary: false }); return true; }
+  catch { socket.terminate(); return false; }
 }
 
-function projectIds(store, actor) {
-  return new Set(store.self(actor).projects.map(p => p.id));
+function event(viewer, frame) {
+  return send(viewer.socket, viewerEvent, { ...frame, seq: ++viewer.seq });
 }
 
-// Recheck a single grant on every delivery. A cached project list is only
-// a prefilter, and never sufficient authority to send a private event.
-function grant(store, actor, project) {
-  return store.db.one(`SELECT g.bits FROM grants g JOIN projects p ON p.id=g.project
-    WHERE g.member=? AND g.project=? AND p.active=1 AND p.host_hash IS NOT NULL`, actor.id, project)?.bits;
+function retire(turn) {
+  if (!turn) return;
+  clearTimeout(turn.timer);
+  turn.buffer = null;
 }
 
-// Credentials are accepted only in the first frame. Never put them in a URL
-// or a subprotocol. Keep the credential digest for subsequent checks.
+function preview(turn, requested) {
+  let offset = requested?.taskId === turn.taskId ? requested.offset : 0;
+  // A client may have lost the local prefix or supplied a byte inside a
+  // multi-byte character. A fresh prefix is preferable to corrupt text.
+  if (offset > turn.bytes || (offset < turn.bytes && (turn.buffer[offset] & 0xc0) === 0x80)) offset = 0;
+  return { taskId: turn.taskId, offset, text: turn.buffer?.toString("utf8", offset, turn.bytes) ?? "" };
+}
+
 class TeamLive {
   constructor(store, limiter) {
     this.store = store;
     this.limiter = limiter;
     this.hosts = new Map();
     this.viewers = new Set();
-    this.wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: RESPONSE_BYTES * 6 + 1024 });
+    this.interruptions = new Map();
+    const options = { noServer: true, perMessageDeflate: false };
+    this.events = new WebSocketServer({ ...options, maxPayload: 2048 });
+    this.workers = new WebSocketServer({ ...options, maxPayload: limits.responseBytes * 6 + 1024 });
     this.heartbeat = setInterval(() => this.ping(), 25_000);
     this.tick = setInterval(() => {
       try {
-        const expired = new Map();
-        for (const { project, member } of this.store.expire()) {
-          if (!expired.has(project)) expired.set(project, new Set());
-          expired.get(project).add(member);
-        }
-        for (const [id, members] of expired) this.refresh(id, "tasks", undefined, { members, review: true });
+        const { invitations, missed } = store.expire();
+        if (invitations || missed.length) this.admin("directory");
+        this.affected(missed);
+        for (const project of this.interruptions.keys()) this.recoverTurn(project);
         this.pump();
       } catch { this.disconnectAll(); }
     }, 1000);
   }
 
-  online(id) { return this.hosts.get(id)?.socket.readyState === WebSocket.OPEN; }
+  online(id) { return !this.interruptions.has(id) && this.hosts.get(id)?.socket.readyState === WebSocket.OPEN; }
 
   accept(req, socket, head, worker) {
-    const addr = this.limiter.address ? this.limiter.address(req) : req.socket.remoteAddress;
-    if (this.wss.clients.size >= 256 || this.limiter.blocked("ws", addr)) return socket.destroy();
-    this.wss.handleUpgrade(req, socket, head, ws => {
+    const addr = this.limiter.address(req);
+    if (this.workers.clients.size + this.events.clients.size >= 256 || this.limiter.blocked("ws", addr)) {
+      return socket.destroy();
+    }
+    (worker ? this.workers : this.events).handleUpgrade(req, socket, head, ws => {
       let peer;
       ws.isAlive = true;
       ws.on("pong", () => { ws.isAlive = true; });
@@ -63,251 +88,449 @@ class TeamLive {
         clearTimeout(timer);
         if (!peer) return;
         if (worker) this.detach(peer);
-        else this.viewers.delete(peer);
+        else {
+          this.viewers.delete(peer);
+          try { this.presenceChanged(peer); } catch { this.disconnectAll(); }
+        }
       });
       ws.on("message", (raw, binary) => {
         if (ws.readyState !== WebSocket.OPEN || this.closed) return;
         try {
-          check(!binary && (worker && peer || raw.length < 1024));
+          check(!binary && (peer || raw.length <= 1024));
           const frame = JSON.parse(raw.toString());
           if (!peer) {
             check(!this.limiter.blocked("ws", addr));
-            exact(frame, worker ? ["type", "token", "instance"] : ["type", "token"]);
-            check(frame.type === "auth");
-            if (worker) {
-              const host = this.store.host(frame.token);
-              const instance = frame.instance;
-              check(instance === undefined || (typeof instance === "string" && /^[a-f0-9]{32}$/.test(instance)));
-              const old = this.hosts.get(host.id);
-              if (old) {
-                if (!instance || old.instance !== instance || old.host.revision !== host.revision) return ws.close(4009);
-                // The worker waits for its previous turn to stop before redialing.
-                // Retire the half-open peer before giving its replacement work.
-                this.detach(old);
-                old.socket.terminate();
-              }
-              peer = { socket: ws, host, instance, offer: null, job: null };
-              this.hosts.set(host.id, peer);
-              send(ws, { type: "ready", project: host.id, revision: host.revision, stopReason: true });
-              this.refresh(host.id, "presence");
-            } else {
-              const actor = this.store.session(frame.token);
-              check(actor);
-              peer = { socket: ws, hash: actor.hash, admin: actor.role === "admin", projects: projectIds(this.store, actor) };
-              this.viewers.add(peer);
-              send(ws, { type: "ready" });
-            }
+            peer = worker ? this.attachWorker(ws, frame) : this.attachViewer(ws, frame);
             clearTimeout(timer);
-          } else if (worker) {
-            this.receive(peer, frame);
-          } else {
-            exact(frame, ["type", "thread"]);
-            check(frame.type === "watch");
-            const actor = this.actor(peer);
-            if (!actor) return;
-            if (frame.thread !== null) {
-              check(typeof frame.thread === "string");
-              try { this.store.thread(actor, frame.thread); }
-              catch (error) {
-                if (error.code !== "missing") throw error;
-                // A phone can reconnect after another member deleted its
-                // open thread. Clear the stale subscription without looping.
-                peer.thread = null;
-                send(ws, { type: "refresh" });
-                return;
-              }
-            }
-            peer.thread = frame.thread;
-          }
-        } catch {
+            if (peer && !worker) this.presenceChanged(peer);
+          } else if (worker) this.receive(peer, frame);
+          else this.watch(peer, frame);
+        } catch (err) {
           if (!peer) this.limiter.fail("ws", addr);
-          ws.close(peer ? 4002 : 4001);
+          const protocol = err instanceof TeamError || err instanceof SyntaxError;
+          ws.close(protocol ? (peer ? 4002 : 4001) : 1011);
         }
       });
-      send(ws, { type: "hello", mode: "team", id: this.store.id, ...(worker ? { hostResume: true } : {}) });
+      send(ws, worker ? workerHello : viewerHello, {
+        type: "hello", channel: worker ? "worker" : "viewer", mode: "team", version: VERSION, teamId: this.store.id,
+      });
     });
   }
 
-  actor(viewer) {
-    const actor = this.store.lookup(viewer.hash);
-    if (!actor) viewer.socket.close(4001);
-    return actor;
+  attachWorker(socket, frame) {
+    check(workerAuth.is(frame));
+    const host = this.store.host(frame.token);
+    const old = this.hosts.get(host.id);
+    if (old) {
+      if (old.instanceId !== frame.instanceId || old.host.revision !== host.revision) {
+        socket.close(4009);
+        return;
+      }
+      this.detach(old);
+      old.socket.terminate();
+    }
+    const peer = { socket, host, instanceId: frame.instanceId, offer: null, turn: null };
+    this.hosts.set(host.id, peer);
+    send(socket, workerReady, { type: "ready", projectId: host.id, projectRevision: host.revision });
+    this.metadata(host.id);
+    this.pump(host.id);
+    return peer;
   }
 
-  // Authorities can change while a phone is connected. Recompute before
-  // delivery, including when the most recent change removed the last grant.
-  policy(affected = []) {
-    for (const peer of this.viewers) {
-      const actor = this.actor(peer);
-      if (!actor) continue;
-      const projects = projectIds(this.store, actor);
-      const changed = projects.size !== peer.projects.size || [...projects].some(id => !peer.projects.has(id));
-      const revoked = changed ? [...peer.projects].filter(id => !projects.has(id)) : [];
-      peer.projects = projects;
-      if (changed) send(peer.socket, { type: "policy", revoked });
-      else {
-        if (actor.role === "admin") send(peer.socket, { type: "policy", scope: "admin" });
-        for (const project of affected) {
-          if (projects.has(project)) send(peer.socket, { type: "refresh", project, scope: "project" });
+  attachViewer(socket, frame) {
+    check(viewerAuth.is(frame));
+    const actor = this.store.session(frame.token);
+    check(actor);
+    const peer = {
+      socket, hash: actor.hash, member: actor.id, project: null, thread: null, administration: false,
+      cursor: null, watchId: 0, seq: 0,
+    };
+    this.viewers.add(peer);
+    send(socket, viewerReady, { type: "ready", seq: 0 });
+    return peer;
+  }
+
+  watch(peer, frame) {
+    check(subscribe.is(frame) && frame.watchId > peer.watchId);
+    const { watchId, projectId, threadId, administration, devices = false, resume } = frame;
+    const actor = this.store.lookup(peer.hash);
+    if (!actor) return peer.socket.close(4001);
+    check((!administration || (!projectId && actor.role === "admin")) && (!threadId || projectId) && (!resume || threadId));
+    Object.assign(peer, { watchId, administration, devices, project: null, thread: null, cursor: null });
+    let available = true, current = null;
+    try {
+      if (projectId) {
+        this.store.project(actor, projectId);
+        peer.project = projectId;
+      }
+      if (threadId) {
+        const { project } = this.store.thread(actor, threadId);
+        check(project.id === projectId, "missing", 404);
+        peer.thread = threadId;
+        const host = this.hosts.get(projectId);
+        const turn = host?.turn;
+        if (turn && this.online(projectId) && turn.thread === threadId && !turn.stopping && this.store.running(host.host, turn.taskId)) {
+          current = preview(turn, resume);
+          peer.cursor = { taskId: turn.taskId, offset: turn.bytes };
         }
       }
+    } catch (err) {
+      if (err.code !== "missing") throw err;
+      available = false;
     }
-    this.pump();
+    event(peer, { type: "subscribed", watchId, projectId, threadId, available, preview: current });
   }
 
-  refresh(project, scope, thread, audience) {
+  // Subscriptions are only a prefilter. Resolve every current login and
+  // project grant in one indexed query immediately before a synchronous fanout.
+  deliver(project, interested, publish) {
+    const viewers = [];
     for (const peer of this.viewers) {
-      if (!peer.projects.has(project) && !peer.admin) continue;
-      const actor = this.actor(peer);
-      if (!actor) continue;
-      const bits = grant(this.store, actor, project);
-      const tasks = !audience || audience.member === actor.id || audience.members?.has(actor.id) ||
-        Boolean(audience.review && permits(bits, "approve"));
-      if (permits(bits, "view") && (scope !== "tasks" || tasks)) {
-        send(peer.socket, { type: "refresh", project, scope, thread, tasks: scope === "messages" ? tasks : undefined });
-      } else if (actor.role === "admin") {
-        // Roster counters may change without giving administrators access
-        // to any project, thread or prompt.
-        send(peer.socket, { type: "refresh", scope: "admin" });
-      }
+      if (peer.socket.readyState === WebSocket.OPEN && interested(peer)) viewers.push(peer);
+    }
+    if (!viewers.length) return;
+    const hashes = JSON.stringify([...new Set(viewers.map(peer => peer.hash))]);
+    const access = new Map(this.store.db.all(
+      "SELECT l.hash,m.id,m.role,CASE WHEN p.id IS NULL THEN 0 ELSE g.bits END AS bits " +
+      "FROM json_each(?) keys JOIN logins l ON l.hash=keys.value JOIN members m ON m.id=l.member " +
+      "LEFT JOIN grants g ON g.member=m.id AND g.project=? " +
+      "LEFT JOIN projects p ON p.id=g.project AND p.active=1 AND p.host_hash IS NOT NULL " +
+      "WHERE m.active=1 AND m.revision=l.revision AND m.key_hash IS NOT NULL",
+      hashes, project,
+    ).map(row => [row.hash, row]));
+    for (const viewer of viewers) {
+      const actor = access.get(viewer.hash);
+      if (!actor) viewer.socket.close(4001);
+      else publish(viewer, actor);
     }
   }
 
-  delta(job, text, offset) {
-    for (const peer of this.viewers) {
-      if (peer.thread !== job.thread || !peer.projects.has(job.project)) continue;
-      const actor = this.actor(peer);
-      if (actor && permits(grant(this.store, actor, job.project), "view")) {
-        send(peer.socket, { type: "delta", thread: job.thread, id: job.id, offset, text });
-      }
+  admin(resource) {
+    this.deliver(null, peer => peer.administration, (peer, actor) => {
+      if (actor.role === "admin") event(peer, { type: "change", resource });
+    });
+  }
+
+  connectedLogins(member) {
+    const hashes = new Set();
+    for (const viewer of this.viewers) {
+      if (viewer.member === member && viewer.socket.readyState === WebSocket.OPEN) hashes.add(viewer.hash);
     }
+    return hashes;
+  }
+
+  presenceChanged(peer) {
+    if (this.closed) return;
+    let interested = false;
+    for (const viewer of this.viewers) {
+      if (viewer === peer || viewer.member !== peer.member) continue;
+      // A single login can have several tabs. Only its first arrival or
+      // last departure changes what the other signed-in devices see.
+      if (viewer.hash === peer.hash) return;
+      if (viewer.devices) interested = true;
+    }
+    // Explicit sign-outs and resets already notified the other sessions.
+    if (!interested || !this.store.lookup(peer.hash)) return;
+    this.deliver(null, item => item.member === peer.member && item.hash !== peer.hash && item.devices,
+      item => event(item, { type: "change", resource: "logins" }));
+  }
+
+  sessionsChanged(member, activated = false) {
+    this.deliver(null, peer => peer.member === member, peer => event(peer, { type: "change", resource: "logins" }));
+    this.admin(activated ? "directory" : "audit");
+  }
+
+  coverageChanged(member, projects) {
+    if (!projects?.size) return;
+    const watched = new Set();
+    for (const peer of this.viewers) if (projects.has(peer.project)) watched.add(peer.project);
+    for (const projectId of watched) {
+      // With two other reviewers, every author still has someone available.
+      // With just one, only that person cannot approve their own work.
+      const others = this.store.otherReviewers(projectId, member);
+      if (others.length >= 2) continue;
+      this.deliver(projectId, peer => peer.project === projectId && peer.member !== member &&
+        (!others.length || others[0].member === peer.member), (peer, actor) => {
+        if (permits(actor.bits, "prompt")) event(peer, { type: "change", resource: "project", projectId });
+      });
+    }
+  }
+
+  memberChanged(member, { affected, clearedOwners, reviewCoverage }) {
+    this.deliver(null, peer => peer.member === member, () => {});
+    this.admin("directory");
+    for (const project of clearedOwners) this.metadata(project, false);
+    this.coverageChanged(member, reviewCoverage);
+    this.affected(affected);
+    for (const project of new Set(affected.map(job => job.project))) this.pump(project);
+  }
+
+  affected(jobs) {
+    const byProject = new Map();
+    for (const row of jobs) {
+      let group = byProject.get(row.project);
+      if (!group) {
+        group = { members: new Set(), review: false };
+        byProject.set(row.project, group);
+      }
+      group.members.add(row.member);
+      if (row.state === "approval") group.review = true;
+      if (row.state === "running") group.thread = row.thread;
+    }
+    for (const [project, audience] of byProject) {
+      this.change(project, audience.thread ? "messages" : "tasks", audience, false);
+    }
+  }
+
+  projectChanged(projectId, { revoked, granted }) {
+    this.pump(projectId);
+    this.deliver(projectId, peer => revoked?.has(peer.member) || granted === peer.member, (peer, actor) => {
+      const lost = !!revoked?.has(actor.id);
+      if (!lost && !permits(actor.bits, "view")) return;
+      if (lost && peer.project === projectId) {
+        peer.project = peer.thread = peer.cursor = null;
+      }
+      event(peer, { type: "access", projectId, revoked: lost });
+    });
+    this.admin("directory");
+  }
+
+  metadata(projectId, admin = true) {
+    this.deliver(projectId, peer => !peer.administration && (!peer.project || peer.project === projectId), (peer, actor) => {
+      if (!permits(actor.bits, "view")) return;
+      event(peer, peer.project ? { type: "change", resource: "project", projectId } : { type: "change", resource: "projects" });
+    });
+    if (admin) this.admin("directory");
+  }
+
+  change(projectId, resource, audience = {}, admin = true) {
+    const home = peer => audience.review && peer.watchId && !peer.project && !peer.administration;
+    this.deliver(projectId, peer => peer.project === projectId || resource === "removed" || home(peer), (peer, actor) => {
+      if (!permits(actor.bits, "view")) return;
+      if (home(peer) && resource !== "removed") {
+        // A reviewer on the home screen needs only a fresh count. A pending
+        // request never notifies its own author as a review candidate.
+        if (actor.id !== audience.member && permits(actor.bits, "approve")) event(peer, { type: "change", resource: "projects" });
+        return;
+      }
+      const tasks = audience.member === actor.id || !!audience.members?.has(actor.id) ||
+        Boolean(audience.review && permits(actor.bits, "approve"));
+      if (resource === "tasks" && !tasks) return;
+      const frame = { type: "change", resource, projectId };
+      if (resource === "messages" || resource === "removed") {
+        frame.threadId = audience.thread;
+        frame.tasks = tasks;
+      }
+      if (resource === "removed" && peer.thread === audience.thread) peer.thread = peer.cursor = null;
+      event(peer, frame);
+    });
+    if (admin) this.admin(resource === "threads" ? "audit" : "directory");
+  }
+
+  // Keep at most one UTF-8 preview per running worker, never per viewer.
+  // A final reply is the only generated text persisted to SQLite.
+  progress(peer, frame) {
+    const { turn } = peer;
+    if (turn.stopping) return;
+    const bytes = typeof frame.text === "string" ? Buffer.byteLength(frame.text) : 0;
+    let error;
+    if (turn.bytes + bytes > limits.responseBytes) error = "response_too_large";
+    else if (!workerProgress.is(frame) || frame.offset !== turn.bytes) error = "invalid_progress";
+    if (error) {
+      const failed = this.store.finish(peer.host, turn.taskId, {
+        state: "failed", issue: error === "invalid_progress" ? "invalid_result" : error,
+      });
+      this.abort(peer, error);
+      if (failed) this.change(peer.host.id, "messages", turn);
+      return;
+    }
+    turn.buffer ??= Buffer.alloc(limits.responseBytes);
+    turn.buffer.write(frame.text, turn.bytes);
+    turn.bytes += bytes;
+    turn.timer ??= setTimeout(() => {
+      try { this.flush(peer, turn); }
+      catch { peer.socket.close(1011); }
+    }, turn.bytes === bytes ? FIRST_PREVIEW_MS : PREVIEW_MS);
+  }
+
+  flush(peer, turn) {
+    clearTimeout(turn.timer);
+    turn.timer = null;
+    if (this.closed || peer.turn !== turn || turn.stopping ||
+      peer.socket.readyState !== WebSocket.OPEN || this.hosts.get(peer.host.id) !== peer) return;
+    if (!this.store.running(peer.host, turn.taskId)) return this.abort(peer, "stopped");
+    const projectId = peer.host.id;
+    // Validate and encode a shared suffix once even if every subscriber has
+    // a different sequence. Keep at most one offset within the batch. The
+    // authorization check below still runs for every viewer on every flush.
+    let part, shared;
+    this.deliver(projectId, viewer => viewer.project === projectId && viewer.thread === turn.thread, (viewer, actor) => {
+      if (!permits(actor.bits, "view")) return;
+      const offset = viewer.cursor?.taskId === turn.taskId ? viewer.cursor.offset : 0;
+      if (part?.offset !== offset) {
+        part = preview(turn, viewer.cursor);
+        shared = undefined;
+      }
+      if (!part.text) return;
+      if (part.text.length < 2048 || this.viewers.size === 1) {
+        event(viewer, { type: "progress", watchId: viewer.watchId, projectId, threadId: turn.thread, ...part });
+      } else {
+        if (!shared) {
+          const data = { type: "progress", projectId, threadId: turn.thread, ...part };
+          if (!progressData.is(data)) return viewer.socket.close(1011);
+          shared = Buffer.from(JSON.stringify(data).slice(0, -1) + ",");
+        }
+        const recipient = { seq: ++viewer.seq, watchId: viewer.watchId };
+        if (!progressRecipient.is(recipient)) return viewer.socket.close(1011);
+        // Join two JSON objects at their outer braces. JSON.stringify
+        // escapes *all* values, including model-supplied text, before joining.
+        sendText(viewer.socket, shared, Buffer.from(JSON.stringify(recipient).slice(1)));
+      }
+      viewer.cursor = { taskId: turn.taskId, offset: turn.bytes };
+    });
   }
 
   receive(peer, frame) {
-    const { host, socket } = peer;
-    let thread = peer.thread;
-    let member = peer.member;
+    const { host, socket, turn } = peer;
     if (this.hosts.get(host.id) !== peer) return;
-    check(this.store.validHost(host));
     if (frame.type === "claim") {
-      exact(frame, ["type","id"]);
-      check(peer.offer && frame.id === peer.offer);
+      check(claim.is(frame) && peer.offer && frame.taskId === peer.offer);
       peer.offer = null;
-      // No await between final transactional authorization and delivery.
-      const payload = this.store.dispatch(host, frame.id);
+      const outcome = {};
+      // No await between the final transactional authorization and delivery.
+      const payload = this.store.dispatch(host, frame.taskId, outcome);
       if (payload) {
-        thread = peer.thread = payload.thread;
-        member = peer.member = this.store.db.one("SELECT member FROM jobs WHERE id=?", frame.id).member;
-        peer.job = frame.id;
-        peer.bytes = 0;
-        peer.stopping = null;
-        peer.failedTurn = null;
-        send(socket, { type: "run", ...payload });
+        peer.turn = { taskId: frame.taskId, thread: payload.threadId, member: outcome.member, bytes: 0 };
+        send(socket, workerEvent, { type: "run", ...payload });
+        this.change(host.id, "messages", peer.turn);
       } else {
-        send(socket, { type: "skip", id: frame.id });
+        send(socket, workerEvent, { type: "skip", taskId: frame.taskId });
+        if (outcome.changedJob) this.change(host.id, "tasks", outcome.changedJob);
       }
-    } else {
-      check(peer.job && frame.id === peer.job);
-      if (frame.type === "delta") {
-        exact(frame, ["type","id","text"]);
-        check(typeof frame.text === "string" && frame.text);
-        if (peer.failedTurn) return;
-        const offset = peer.bytes;
-        const nextBytes = offset + Buffer.byteLength(frame.text);
-        if (nextBytes > RESPONSE_BYTES) {
-          peer.failedTurn = "response_too_large";
-          peer.stopping = Date.now();
-          try { this.store.finish(host, peer.job, "failed"); } catch { /* already closed out */ }
-          send(socket, { type: "abort", id: peer.job, reason: "response_too_large" });
-          this.refresh(host.id, "messages", thread, { member });
-          return;
-        }
-        peer.bytes = nextBytes;
-        const job = this.store.running(host, peer.job);
-        if (job) this.delta(job, frame.text, offset);
-        return;
-      }
-      exact(frame, ["type","id","state","text","stopReason"]);
-      check(frame.type === "result");
-      if (!peer.failedTurn) {
-        try {
-          this.store.finish(host, peer.job, frame.state, frame.text, frame.stopReason);
-        } catch (err) {
-          if (!(err instanceof TeamError)) throw err;
-          try { this.store.finish(host, peer.job, "failed"); } catch { /* already closed out */ }
-          send(socket, { type: "turn_error", id: peer.job, error: err.code });
-        }
-      }
-      peer.job = null;
-      peer.thread = null;
-      peer.member = null;
-      peer.bytes = 0;
-      peer.stopping = null;
-      peer.failedTurn = null;
+      return this.pump(host.id);
     }
-    this.refresh(host.id, thread ? "messages" : "tasks", thread, member ? { member } : undefined);
-    this.pump();
+    check(turn && frame.taskId === turn.taskId);
+    if (frame.type === "progress") return this.progress(peer, frame);
+    check(frame.type === "result");
+    let disposition = "discarded", error = turn.error;
+    if (!turn.stopping) {
+      const valid = result.is(frame);
+      if (turn.timer && valid && frame.state === "done") this.flush(peer, turn);
+      if (!valid) error = "invalid_result";
+      else if (frame.state === "done" && !frame.text.trim()) error = "bad_message";
+      const changed = this.store.finish(host, turn.taskId, error ? { state: "failed", issue: "invalid_result" } : frame);
+      if (changed) {
+        disposition = error ? "failed" : "committed";
+        this.change(host.id, "messages", turn);
+      }
+    } else if (error) disposition = "failed";
+    retire(turn);
+    peer.turn = null;
+    send(socket, workerEvent, { type: "settled", taskId: turn.taskId, disposition, error });
+    this.pump(host.id);
   }
 
-  pump() {
-    for (const peer of this.hosts.values()) {
-      const { socket, host, job } = peer;
-      if (socket.readyState !== WebSocket.OPEN) continue;
-      if (!this.store.validHost(host)) { socket.close(4001); continue; }
-      if (job) {
-        if (!peer.stopping && !this.store.running(host, job)) {
-          peer.stopping = Date.now();
-          send(socket, { type: "abort", id: job });
-        }
-      } else if (!peer.offer) {
-        const item = this.store.candidate(host);
-        if (item) {
-          peer.offer = item.id;
-          peer.sent = Date.now();
-          send(socket, { type: "offer", id: item.id, revision: host.revision });
-        }
-      }
-      // Only the handshakes are bounded. Long Pi runs have no deadline.
-      if ((peer.offer && Date.now() - peer.sent > 15_000) || (peer.stopping && Date.now() - peer.stopping > 15_000)) socket.terminate();
+  abort(peer, reason) {
+    const { turn } = peer;
+    if (turn.stopping) return;
+    turn.stopping = Date.now();
+    if (reason !== "stopped") turn.error = reason;
+    retire(turn);
+    send(peer.socket, workerEvent, { type: "abort", taskId: turn.taskId, reason });
+  }
+
+  pump(project) {
+    if (project) {
+      const peer = this.hosts.get(project);
+      if (peer) this.advance(peer);
+    } else {
+      for (const peer of this.hosts.values()) this.advance(peer);
     }
+  }
+
+  advance(peer) {
+    const { socket, host, turn } = peer;
+    if (socket.readyState !== WebSocket.OPEN) return;
+    if (!this.store.validHost(host)) {
+      retire(turn);
+      socket.close(4001);
+      return;
+    }
+    if (this.interruptions.has(host.id)) return;
+    if (turn) {
+      if (!turn.stopping && !this.store.running(host, turn.taskId)) this.abort(peer, "stopped");
+    } else if (!peer.offer) {
+      const item = this.store.candidate(host);
+      if (item) {
+        peer.offer = item.id;
+        peer.sent = Date.now();
+        send(socket, workerEvent, { type: "offer", taskId: item.id, projectRevision: host.revision });
+      }
+    }
+    // Only handshakes are timed. A healthy running model has no deadline.
+    if ((peer.offer && Date.now() - peer.sent > HANDSHAKE_MS) ||
+        (turn?.stopping && Date.now() - turn.stopping > HANDSHAKE_MS)) socket.terminate();
   }
 
   detach(peer) {
+    retire(peer.turn);
     if (this.closed || this.hosts.get(peer.host.id) !== peer) return;
     this.hosts.delete(peer.host.id);
     try {
-      if (peer.job && this.store.finish(peer.host, peer.job, "interrupted")) {
-        this.refresh(peer.host.id, "messages", peer.thread, { member: peer.member });
+      if (peer.turn) {
+        const { taskId, thread, member } = peer.turn;
+        this.interruptions.set(peer.host.id, { host: peer.host, taskId, thread, member });
+        this.recoverTurn(peer.host.id);
       }
-      this.refresh(peer.host.id, "presence");
+      this.metadata(peer.host.id);
     } catch { this.disconnectAll(); }
+  }
+
+  // A temporary SQLite or audit failure can roll back both the worker's
+  // result and the disconnect transition. Keep only the IDs needed to retry
+  // marking it interrupted. Never re-run the prompt or offer the next one
+  // while an unresolved dispatch still occupies the project.
+  recoverTurn(project) {
+    const item = this.interruptions.get(project);
+    let changed;
+    try {
+      changed = this.store.finish(item.host, item.taskId, { state: "interrupted", issue: "worker_disconnected" });
+    } catch { return; }
+    this.interruptions.delete(project);
+    if (changed) this.change(project, "messages", item);
+    if (this.online(project)) this.metadata(project);
+  }
+
+  *connections() {
+    yield* this.events.clients;
+    yield* this.workers.clients;
   }
 
   ping() {
     try {
-      for (const peer of this.viewers) {
-        if (this.actor(peer)) send(peer.socket, { type: "pulse" });
+      this.deliver(null, () => true, peer => event(peer, { type: "pulse" }));
+      for (const socket of this.connections()) {
+        if (!socket.isAlive) socket.terminate();
+        else if (socket.readyState === WebSocket.OPEN) {
+          socket.isAlive = false;
+          socket.ping();
+        }
       }
-    } catch { this.disconnectAll(); return; }
-    for (const ws of this.wss.clients) {
-      if (!ws.isAlive) ws.terminate();
-      else if (ws.readyState === WebSocket.OPEN) {
-        ws.isAlive = false;
-        ws.ping();
-      }
-    }
+    } catch { this.disconnectAll(); }
   }
 
   disconnectAll() {
-    for (const socket of this.wss.clients) socket.terminate();
+    for (const socket of this.connections()) socket.terminate();
   }
 
   close() {
     this.closed = true;
     clearInterval(this.tick);
     clearInterval(this.heartbeat);
+    for (const peer of this.hosts.values()) retire(peer.turn);
     this.disconnectAll();
-    this.wss.close();
+    this.events.close();
+    this.workers.close();
   }
 }
 

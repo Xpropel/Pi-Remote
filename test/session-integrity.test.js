@@ -8,7 +8,8 @@ const { SessionCleanup } = require("../relay/sessionCleanup.js");
 const { AccountIndex } = require("../relay/index.js");
 const { RoomStore } = require("../relay/store.js");
 const { purgeSessions } = require("../relay/purge.js");
-const { requestPreview, acceptPreview, refreshPreviews, sanitizeArchive, ARCHIVE_MAX_BYTES } = require("../relay/sessionArchive.js");
+const { acceptPreview, stopPreview } = require("../relay/previewRequests.js");
+const { requestPreview, ArchiveCache, refreshPreviews, sanitizeArchive, ARCHIVE_MAX_BYTES } = require("../relay/sessionArchive.js");
 const { locateForRemoval, deleteLikePi, archiveWireBody } = require("../deploy/lib/attach-launch.cjs");
 const library = require("../deploy/session-library.cjs");
 
@@ -73,13 +74,16 @@ test("failed unlink withholds confirmation, clears timers and invalidates old co
     files.push(p);
   }
   index.applyManifest(accountId, deviceId, { full: true, updatedAt: 1, sessions: [entry(id, "Old report")] });
-  const archives = new Map([[id, { id }]]);
-  const devices = new Map([[deviceId, { archives }]]);
+  const archiveCache = new ArchiveCache();
+  const device = {}, other = {};
+  for (const d of [device, other]) assert.ok(archiveCache.put(d, { id, messages: [] }, "v1"));
+  const devices = new Map([[deviceId, device], ["another", other]]);
   const frames = [];
   const socket = { readyState: 1, bufferedAmount: 0, send: raw => frames.push(JSON.parse(raw)), _state: { caps: new Set(["session.purge"]), accountId } };
   let stopped = 0;
   const rooms = {
-    peek: () => null, cleanup: new SessionCleanup(cfg, accountId), viewers: new Set([socket]), broadcastRoomList() {},
+    sessionPolicy: () => ({ revision: "a".repeat(32) }),
+    archiveCache, peek: () => null, cleanup: new SessionCleanup(cfg, accountId), viewers: new Set([socket]), broadcastRoomList() {},
     purgeSessionState() { stopped++; return true; },
   };
   const original = fs.unlinkSync;
@@ -91,7 +95,8 @@ test("failed unlink withholds confirmation, clears timers and invalidates old co
   assert.deepEqual(purgeSessions(purge), []);
   assert.equal(stopped, 1);
   assert.equal(frames.length, 0);
-  assert.ok(!archives.has(id));
+  assert.ok(!device.archives.has(id));
+  assert.ok(other.archives.has(id));
   fail.mock.restore();
   rooms.cleanup = new SessionCleanup(cfg, accountId);
   assert.ok(rooms.cleanup.holdsRoom(id));
@@ -99,10 +104,11 @@ test("failed unlink withholds confirmation, clears timers and invalidates old co
   assert.ok(!rooms.cleanup.holdsRoom(id));
   assert.ok(!fs.existsSync(files[0]));
   assert.ok(fs.existsSync(files[1]));
-  assert.deepEqual(frames, [{ type: "session_removed", deviceId, ids: [id] }]);
+  assert.deepEqual(frames, [{ type: "update", op: "sessions.check", data: { deviceId, accessRevision: "a".repeat(32), removed: [id], restored: [], pending: [] } }]);
   const row = index.getSession(accountId, deviceId, id);
   assert.ok(row.deleted);
-  assert.equal(fs.readFileSync(index._sessionsFile(accountId, deviceId), "utf8").includes("Old report"), false);
+  assert.equal(fs.readFileSync(index._sessionsFile(accountId, deviceId)).includes("Old report"), false);
+  index.release();
   await store.close();
 });
 
@@ -112,41 +118,56 @@ test("verified restore persists its origin across scans and a new account index"
   const account = "admin", device = "pc";
   const now = Date.now();
   const original = { ...entry("x", "Original"), updatedAt: 10 };
-  const report = (meta, when) => idx.applyManifest(account, device, {
-    full: true, sessions: [original], updatedAt: when, allowRestore: (_row, discovered) => discovered, ...meta,
-  }, now, { root: "/sessions", platform: "linux" });
-  report({}, now - 5);
-  report({ sessions: [] }, now - 4);
-  report({ truncated: true }, now - 3);
-  report({ full: false, sessions: [{ ...original, updatedAt: now }] }, now - 2);
+  const report = (meta, when, verified = true) => idx.applyManifest(account, device, {
+    full: true, sessions: [original], updatedAt: when, allowRestore: () => verified, ...meta,
+  }, when, { root: "/sessions", platform: "linux", coverage: "tree" });
+  assert.ok(report({}, now - 5).ok);
+  assert.deepEqual(report({ sessions: [] }, now - 4).tombstoned, ["x"]);
+  assert.equal(report({ truncated: true }, now - 3, false).reason, "restore_unavailable");
+  assert.equal(report({ full: false, sessions: [{ ...original, updatedAt: now }] }, now - 2, false).reason,
+    "restore_unavailable", "a more recent timestamp does not authorize restoration");
   assert.equal(idx.getSession(account, device, "x").deleted, true);
   assert.deepEqual(report({}, now - 1).restored, ["x"]);
   report({ sessions: [{ ...original, updatedAt: now, clearedAt: 1 }] }, now);
-  assert.equal(new AccountIndex(root).getSession(account, device, "x").clearedAt, now - 4);
+  idx.release();
+  const fresh = new AccountIndex(root);
+  assert.equal(fresh.getSession(account, device, "x").clearedAt, now - 4);
+  fresh.release();
 });
 
 test("one host read serves multiple active selections and ignores invalidated completions", () => {
   const frames = [];
   const conn = {
-    readyState: 1, bufferedAmount: 0, _state: { caps: new Set(["session.preview"]) },
+    _deviceId: "pc", readyState: 1, bufferedAmount: 0, _state: { caps: new Set(["session.preview"]) },
     send(raw) { frames.push(JSON.parse(raw)); },
   };
-  const index = { getSession: () => entry("x", "Old report") };
-  const viewers = [0, 1].map(() => ({ _state: { caps: new Set(["session.preview"]), accountId: "admin" } }));
+  const row = { ...entry("x", "Old report"), fileRevision: "v1" };
+  const index = { getSession: () => row };
+  const viewers = [0, 1].map(() => ({
+    _state: { caps: new Set(["session.preview"]), accountId: "admin" },
+    readyState: 1, bufferedAmount: 0, results: [], send(raw) { this.results.push(JSON.parse(raw)); },
+  }));
   const device = { id: "pc", conn, online: true, accountId: "admin" };
   const devices = new Map([[device.id, device]]);
-  const rooms = { viewers: new Set(viewers) };
-  const input = { deviceId: "pc", sessionId: "x" };
+  const rooms = { viewers: new Set(viewers), archiveCache: new ArchiveCache() };
+  const input = { id: "p1", params: { deviceId: "pc", sessionId: "x" } };
   for (const v of viewers) requestPreview(v, input, { devices, rooms, index, accountId: "admin", config: {} });
   assert.equal(frames.length, 1);
-  refreshPreviews(device, rooms, [{ id: "x" }], {});
-  assert.equal(frames.length, 2);
+  row.fileRevision = "v2";
+  refreshPreviews(device, rooms, [row], {}, index);
+  assert.equal(frames.length, 3);
+  assert.equal(frames[1].type, "session_preview_cancel");
+  assert.equal(frames[1].previewId, frames[0].previewId);
   assert.equal(acceptPreview(conn, "x", frames[0]), false);
-  assert.equal(acceptPreview(conn, "x", frames[1]), true);
-  assert.equal(acceptPreview(conn, "x", frames[1]), false);
-  for (const v of viewers) requestPreview(v, {}, { devices, rooms, index, accountId: "admin", config: {} });
-  refreshPreviews(device, rooms, [{ id: "x" }], {});
-  assert.equal(frames.length, 2);
+  assert.equal(acceptPreview(conn, "x", frames[2]), true);
+  assert.equal(acceptPreview(conn, "x", frames[2]), false);
+  for (const v of viewers) {
+    assert.deepEqual(v.results.map(x => x.type), ["result", "update"]);
+    stopPreview(v, rooms, devices);
+  }
+  row.fileRevision = "v3";
+  refreshPreviews(device, rooms, [row], {}, index);
+  assert.equal(frames.length, 3);
 });
 
 function piFile(root, name = "a", id = "project_notes") {

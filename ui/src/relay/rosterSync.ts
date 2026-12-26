@@ -1,122 +1,194 @@
-/** One decoder per socket. The retained rows are the server's wire
- * projection, before local hides, drafts, decryption and React state. */
-type Frame = Record<string, unknown>
-type Rows = Map<string, Frame>
-type Roster = { revision: number; rooms: Rows; devices: Rows; inbox?: Rows; cleanupPending?: boolean }
+/** One roster per authenticated connection. Keep wire rows intact before
+ * local hides, message decryption, attention tracking or optimistic edits. */
+import { isRosterData, isUpdateFrame, type RosterData, type RosterUpdate } from "./data/contract.generated.ts"
+import type { Query } from "./data/queryClient.ts"
+import type { WithdrawHistory } from "./data/sessionAccess.ts"
 
-function record(value: unknown): value is Frame {
-  return !!value && typeof value === "object" && !Array.isArray(value)
-}
+type Patch<T> = { upsert: T[]; removed: string[]; order?: string[] }
 
-function revision(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value > 0
-}
-
-function indexRows(input: unknown, key: string): Rows | undefined {
-  if (!Array.isArray(input)) return
-  const result: Rows = new Map()
-  for (const item of input) {
-    if (!record(item)) return
-    const id = item[key]
-    if (typeof id !== "string" || !id || result.has(id)) return
-    result.set(id, item)
+function patch<T>(rows: T[], changes: Patch<T> | undefined, key: (row: T) => string): T[] | null {
+  if (!changes) return rows
+  const next = new Map(rows.map(row => [key(row), row]))
+  const touched = new Set<string>()
+  for (const id of changes.removed) {
+    if (!next.delete(id)) return null
+    touched.add(id)
   }
-  return result
-}
-
-function patchRows(current: Rows | undefined, patch: unknown, key: string): Rows | undefined {
-  if (patch === undefined) return current
-  if (!current || !record(patch) || !Array.isArray(patch.removed)) return
-  const upsert = indexRows(patch.upsert, key)
-  if (!upsert) return
-  const next = new Map(current)
-  for (const id of patch.removed) {
-    if (typeof id !== "string" || upsert.has(id) || !next.delete(id)) return
+  for (const row of changes.upsert) {
+    const id = key(row)
+    if (touched.has(id)) return null
+    touched.add(id)
+    next.set(id, row)
   }
-  for (const [id, row] of upsert) next.set(id, row)
-  if (patch.order === undefined) return next
-  if (!Array.isArray(patch.order) || patch.order.length !== next.size) return
-  const ordered: Rows = new Map()
-  for (const id of patch.order) {
-    if (typeof id !== "string" || ordered.has(id)) return
+  if (!changes.order) return [...next.values()]
+  if (changes.order.length !== next.size) return null
+  const ordered: T[] = []
+  for (const id of changes.order) {
     const row = next.get(id)
-    if (!row) return
-    ordered.set(id, row)
+    if (row === undefined) return null
+    ordered.push(row)
+    next.delete(id)
   }
   return ordered
 }
 
-function decode(msg: Frame, prior?: Roster): Roster | undefined {
-  if (!revision(msg.rosterRev)) return
-  if (prior && (msg.baseRev !== prior.revision || msg.rosterRev <= prior.revision)) return
-  const read = (name: "rooms" | "devices" | "inbox", key: string) =>
-    prior ? patchRows(prior[name], msg[name], key) : indexRows(msg[name], key)
-  const rooms = read("rooms", "id")
-  const devices = read("devices", "id")
-  const inbox = read("inbox", "key")
-  if (!rooms || !devices || (!inbox && (prior?.inbox || msg.inbox !== undefined))) return
-  const cleanupPending = msg.cleanupPending === undefined ? prior?.cleanupPending : msg.cleanupPending
-  if (cleanupPending !== undefined && typeof cleanupPending !== "boolean") return
-  return { revision: msg.rosterRev, rooms, devices, inbox, cleanupPending }
+export function validRoster(data: unknown, accountId: string): data is RosterData {
+  if (!isRosterData(data)) return false
+  const { rooms, devices, inbox } = data
+  return rooms.every(row => row.accountId === accountId) &&
+    devices.every(row => !("accountId" in row) || row.accountId === accountId) &&
+    new Set(rooms.map(row => row.id)).size === rooms.length &&
+    new Set(devices.map(row => row.id)).size === devices.length &&
+    new Set(inbox.map(row => row.key)).size === inbox.length
 }
 
-const SYNC_ID = "roster_sync"
-export function createRosterSync(requestFull: (id: string) => void) {
-  let base: Roster | undefined
-  let waiting = false
-  let retries = 0
-  let timer: ReturnType<typeof setTimeout> | undefined
-  function reset() {
-    clearTimeout(timer)
-    timer = undefined
-    waiting = false
-    retries = 0
+/** Every collection refers to the same base. A bad order or unknown
+ * removal rolls back the entire update. Unchanged arrays retain identity. */
+export function applyRosterUpdate(base: RosterData, update: RosterUpdate): RosterData | null {
+  if (update.kind === "snapshot") {
+    const { kind: _kind, ...roster } = update
+    return roster
   }
-  function resync() {
-    base = undefined
-    if (!waiting) {
-      waiting = true
-      requestFull(SYNC_ID)
-    }
-    return null
+  if (base.transportLimited || update.baseRev !== base.rosterRev || update.rosterRev <= base.rosterRev) return null
+  const rooms = patch(base.rooms, update.rooms, row => row.id)
+  const devices = patch(base.devices, update.devices, row => row.id)
+  const inbox = patch(base.inbox, update.inbox, row => row.key)
+  if (!rooms || !devices || !inbox) return null
+  return {
+    rosterRev: update.rosterRev, rooms, devices, inbox,
+    cleanupPending: update.cleanupPending ?? base.cleanupPending,
   }
-  function receive(msg: Frame): Frame | null {
-    if (msg.type === "error" && msg.id === SYNC_ID && waiting) {
-      if (msg.code === "rate_limited" && typeof msg.retryAfterMs === "number" &&
-          Number.isSafeInteger(msg.retryAfterMs) && msg.retryAfterMs > 0 && msg.retryAfterMs <= 2000 && retries < 2) {
-        if (!timer) {
-          retries++
-          timer = setTimeout(() => {
-            timer = undefined
-            requestFull(SYNC_ID)
-          }, msg.retryAfterMs + 10)
-        }
-        return null
-      }
-      reset()
-      return msg
+}
+
+/** Exactly one full read repairs a missing base. A missing reply also
+ * has a deadline. Repeated failures retire this connection so that later
+ * updates cannot be silently ignored forever. */
+export class RosterSync {
+  private readonly query: Query
+  private readonly apply: (roster: RosterData) => void
+  private readonly stalled: () => void
+  private accountId = ""
+  private base?: RosterData
+  private request?: AbortController
+  private retry?: ReturnType<typeof setTimeout>
+  private attempts = 0
+  private latest = 0
+  private readonly denied = new Map<string, string | undefined>()
+
+  constructor(query: Query, apply: (roster: RosterData) => void, stalled: () => void) {
+    this.query = query
+    this.apply = apply
+    this.stalled = stalled
+  }
+
+  seed(roster: RosterData, accountId: string) {
+    this.dispose()
+    this.accountId = accountId
+    this.base = roster
+    this.latest = roster.rosterRev
+  }
+
+  receive(frame: Record<string, unknown>) {
+    if (!this.base) return false
+    if (frame.type === "pong") {
+      if (typeof frame.rosterRev === "number" && Number.isSafeInteger(frame.rosterRev) &&
+          frame.rosterRev > this.base.rosterRev) this.refresh()
+      return false
     }
-    if (msg.type === "auth_result" || msg.type === "room_list") {
-      // A legacy or transport-limited roster is independently usable,
-      // but it cannot serve as the base for a versioned delta.
-      base = msg.transportLimited === true ? undefined : decode(msg)
-      if (!base && msg.rosterRev !== undefined && msg.type === "room_list" && msg.transportLimited !== true) return resync()
-      reset()
-      return msg
+    if (frame.type !== "update" || frame.op !== "roster") return false
+    if (!isUpdateFrame(frame) || frame.op !== "roster") {
+      this.refresh()
+      return true
     }
-    if (msg.type !== "room_delta") return msg
-    if (!base || waiting) return resync()
-    const next = decode(msg, base)
-    if (!next) return resync()
-    // Commit the entire frame or none of it. Reuse the existing full
-    // roster handler, including subscription and notification recovery.
-    base = next
+    const update = frame.data
+    if (update.rosterRev <= this.base.rosterRev) return true
+    this.latest = Math.max(this.latest, update.rosterRev)
+    const next = applyRosterUpdate(this.base, update)
+    if (!next || !this.commit(next)) this.refresh()
+    return true
+  }
+
+  /**
+   * A denied in-flight request can be the first evidence of a policy
+   * change. Hide the affected data immediately, even if the subsequent
+   * roster push is delayed or lost. Keep the exact base for delta repair.
+   */
+  readonly withdraw: WithdrawHistory = (deviceId, revision) => {
+    const base = this.base
+    if (!base || this.denied.has(deviceId)) return
+    const device = base.devices.find(device => device.id === deviceId)
+    if (device?.accessRevision !== revision || (!device && !base.rooms.some(r => r.deviceId === deviceId))) return
+    this.denied.set(deviceId, revision)
+    this.apply(this.visible(base))
+    this.refresh()
+  }
+
+  private visible(value: RosterData) {
+    if (!this.denied.size) return value
+    const blocked = this.denied
+    const hiddenRooms = new Set(value.rooms.filter(room => blocked.has(room.deviceId)).map(room => room.id))
     return {
-      type: "room_list", rosterRev: next.revision,
-      rooms: [...next.rooms.values()], devices: [...next.devices.values()],
-      ...(next.inbox ? { inbox: [...next.inbox.values()] } : {}),
-      ...(next.cleanupPending !== undefined ? { cleanupPending: next.cleanupPending } : {}),
+      ...value,
+      // Preserve the selected computer without exposing the old project
+      // list, history revision or a stale active-room shortcut.
+      devices: value.devices.map(device => blocked.has(device.id)
+        ? { id: device.id, name: device.name, online: false } : device),
+      rooms: value.rooms.filter(room => !blocked.has(room.deviceId)),
+      inbox: value.inbox.filter(entry =>
+        !("deviceId" in entry && typeof entry.deviceId === "string" && blocked.has(entry.deviceId)) &&
+        !("roomId" in entry && typeof entry.roomId === "string" && hiddenRooms.has(entry.roomId))),
     }
   }
-  return Object.assign(receive, { dispose: reset })
+
+  private commit(next: RosterData) {
+    if (!this.base || next.rosterRev < this.latest || !validRoster(next, this.accountId)) return false
+    this.cancel()
+    this.latest = next.rosterRev
+    this.base = next
+    for (const [deviceId, revision] of this.denied) {
+      const device = next.devices.find(row => row.id === deviceId)
+      if (device?.accessRevision && device.accessRevision !== revision) this.denied.delete(deviceId)
+      else if (!device && !next.rooms.some(room => room.deviceId === deviceId) && !next.transportLimited) this.denied.delete(deviceId)
+    }
+    this.apply(this.visible(next))
+    return true
+  }
+
+  readonly refresh = () => {
+    if (!this.base || this.request || this.retry !== undefined) return
+    const request = new AbortController()
+    this.request = request
+    const failed = () => {
+      if (this.request !== request) return
+      this.request = undefined
+      if (++this.attempts >= 3) {
+        this.dispose()
+        this.stalled()
+        return
+      }
+      this.retry = setTimeout(() => {
+        this.retry = undefined
+        this.refresh()
+      }, this.attempts === 1 ? 300 : 1200)
+    }
+    void this.query("roster.get", {}, { signal: request.signal }).then(roster => {
+      if (this.request === request && !this.commit(roster)) failed()
+    }, failed)
+  }
+
+  private cancel() {
+    clearTimeout(this.retry)
+    this.retry = undefined
+    this.request?.abort()
+    this.request = undefined
+    this.attempts = 0
+  }
+
+  readonly dispose = () => {
+    this.cancel()
+    this.base = undefined
+    this.accountId = ""
+    this.latest = 0
+    this.denied.clear()
+  }
 }

@@ -92,7 +92,7 @@ export function PaneContainer(props: PiContainerProps) {
   )
   const [mdPreviewState, setMdPreviewState] = useState<{ key: string | null; preview: boolean }>({ key: null, preview: false })
   const mdPreview = mdPreviewState.key === ui.file ? mdPreviewState.preview : false
-  const file = useFileView(relay.getFile, view === "file" ? requestPath : null, relay.roomId)
+  const file = useFileView(relay.getFile, view === "file" ? requestPath : null, relay.draftKey)
 
   let body: ReactNode = null
   let subHeader: ReactNode = undefined

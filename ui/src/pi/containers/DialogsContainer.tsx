@@ -18,11 +18,10 @@ import { FORK_APPEND_HINT, FORK_BACKFILL_COPY, mergeForkDraft } from "@/chat/sla
 import { noteSlashCommandUsed } from "@/chat/slashUsage"
 import { DEFAULT_TREE_JUMP_MODE, filterTree, flattenTree, treeJumpArgs, type TreeFilterMode, type TreeJumpMode } from "@/chat/treeFlatten"
 import {
-  bytesLabel,
   exportViewOf,
-  fileBaseName,
   forkMessagesOf,
   INSPECT_PAGES,
+  mcpRuntimeOf,
   jsonTextOf,
   sameToolSet,
   sessionStateRowsOf,
@@ -37,12 +36,13 @@ import {
   usageStatsOf,
 } from "@/pi/model/dialogsData"
 import { compactionNumbersOf, compactionResultText } from "@/relay/compactionResult"
-import { forkedSessionRow } from "@/relay/useRelay"
-import { commandErrorText, copyToClipboard, currentSessionTitle, useRelayCommand } from "./cShared"
+import { currentSessionIntent, selectedRow } from "../model/sessionActions.ts"
+import { useSettingsDocument } from "../settings/pages/settingsWriteHooks.ts"
+import { commandErrorText, copyToClipboard, currentSessionTitle, downloadText, useRelayCommand } from "./cShared"
 import { DisplayOptionsOverlay } from "./DisplayOptionsContainer"
 import { HostDiagContainer } from "./HostDiagContainer"
 import { closePiDialog, PI_UI_IDS, piDialogOf, piLayoutOf, type PiContainerProps, type Relay } from "./types"
-import { t, tpl, getLanguage } from "../../i18n/index.ts"
+import { t, tpl } from "../../i18n/index.ts"
 
 /**
  * Dialog family (plan §7.3 dialog-usage, P5.5, lane c): usage / lastCompaction / runCommand / renameSessionFile / exportSessionFile / forkSessionFile;
@@ -88,37 +88,17 @@ function sessionBlockedReason(relay: Relay): string | null {
   return t("This device is not connected. Try again later")
 }
 
-/** Target session referenced by dialog arg: current session, or another unloaded session opened from session menu (with file path for cold ops) */
-function targetSessionOf(relay: Relay, arg: string | undefined): { current: boolean; path: string | null; title: string | null } {
-  if (!arg || arg === relay.roomId) {
-    const lazy = relay.lazySession
-    if (lazy && lazy.id === relay.roomId) {
-      const preferred = lazy.deviceId ? relay.sessionsByDevice[lazy.deviceId] : undefined
-      const hit =
-        preferred?.find((s) => s.id === lazy.id) ??
-        Object.values(relay.sessionsByDevice)
-          .flatMap((list) => list)
-          .find((s) => s.id === lazy.id)
-      return {
-        current: false,
-        path: hit?.path || lazy.path || null,
-        title: hit?.name || hit?.firstMessage || lazy.firstMessage || currentSessionTitle(relay),
-      }
-    }
-    return { current: true, path: null, title: currentSessionTitle(relay) }
-  }
-  for (const list of Object.values(relay.sessionsByDevice)) {
-    const hit = list.find((s) => s.id === arg)
-    if (hit) return { current: false, path: hit.path || null, title: hit.name || hit.firstMessage || null }
-  }
-  return { current: false, path: null, title: null }
-}
-
+/** Active-room dialogs never fall back to a file with a matching ID. */
 function useDialogShell(props: PiContainerProps) {
   const open = piDialogOf(props)
+  const { relay } = props
+  const current = open?.session
+    ? open.session.live && currentSessionIntent(relay, open.session)
+    : !open?.arg || open.arg === relay.roomId
+  const title = open?.session?.row.title ?? (current ? currentSessionTitle(relay) : selectedRow(relay, open?.arg)?.title)
   return {
     viewport: piLayoutOf(props.variant),
-    target: targetSessionOf(props.relay, open?.arg),
+    target: { current, title },
     close: () => closePiDialog(props),
     onOpenChange: (next: boolean) => {
       if (!next) closePiDialog(props)
@@ -216,8 +196,7 @@ function CompactContainer(props: PiContainerProps) {
 function ForkContainer(props: PiContainerProps) {
   const { relay } = props
   const shell = useDialogShell(props)
-  const cold = !shell.target.current && !!shell.target.path
-  const list = useRelayCommand(relay.runCommand, !cold && sessionReady(relay) ? "get_fork_messages" : null, undefined, relay.roomId)
+  const list = useRelayCommand(relay.runCommand, shell.target.current && sessionReady(relay) ? "get_fork_messages" : null, undefined, relay.roomId)
   const [pending, setPending] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const pick = (entryId: string) => {
@@ -253,42 +232,19 @@ function ForkContainer(props: PiContainerProps) {
       },
     )
   }
-  const coldFork = () => {
-    const path = shell.target.path
-    if (!path || pending) return
-    const selection = relay.captureDraft()
-    setPending("cold")
-    setError(null)
-    relay.forkSessionFile(path).then(
-      (data) => {
-        if (!selection.active()) { setPending(null); return }
-        noteSlashCommandUsed("/fork")
-        const forked = forkedSessionRow(data)
-        if (forked) relay.selectListedSession(forked)
-        relay.notify(t("Branched into a new session"))
-        shell.close()
-      },
-      (err: unknown) => {
-        setPending(null)
-        setError(tpl`Branching failed: ${commandErrorText(err)}`)
-      },
-    )
-  }
-  const blocked = cold ? null : shell.target.current ? sessionBlockedReason(relay) : t("You can only branch from a message in an open session")
+  const blocked = shell.target.current ? sessionBlockedReason(relay) : t("You can only branch from a message in an open session")
   return (
     <PiForkDialog
       viewport={shell.viewport}
       subtitle={shell.target.title}
-      mode={cold ? "cold" : "pick"}
+      mode="pick"
       messages={forkMessagesOf(list.data)}
       phase={blocked ? "error" : list.phase === "idle" ? "loading" : list.phase}
       loadError={blocked ?? list.error}
       onRetry={blocked ? undefined : list.reload}
       pendingId={pending}
-      file={shell.target.path ? fileBaseName(shell.target.path) : undefined}
       error={error}
       onPick={pick}
-      onColdFork={coldFork}
       onOpenChange={shell.onOpenChange}
     />
   )
@@ -351,52 +307,25 @@ function TreeContainer(props: PiContainerProps) {
   )
 }
 
-/** Trigger browser text download (delay revoking object URL because synchronous revoke breaks downloads in some browsers) */
-function downloadText(text: string, filename: string, mime: string) {
-  const blob = new Blob([text], { type: `${mime};charset=utf-8` })
-  const url = URL.createObjectURL(blob)
-  const link = document.createElement("a")
-  link.href = url
-  link.download = filename
-  document.body.appendChild(link)
-  link.click()
-  link.remove()
-  window.setTimeout(() => URL.revokeObjectURL(url), 10_000)
-}
-
-/** Export (G12): export_session for active session; export_session_file directly for unloaded sessions (text / JSONL, <= 512KB per call) */
+/** Live sessions can export the current text transcript. */
 function ExportContainer(props: PiContainerProps) {
   const { relay } = props
   const shell = useDialogShell(props)
-  const path = shell.target.path
-  const cold = !shell.target.current && !!path
-  const [format, setFormat] = useState<"text" | "jsonl">("text")
-  const active = useRelayCommand(relay.runCommand, !cold && shell.target.current && sessionReady(relay) ? "export_session" : null, undefined, relay.roomId)
-  const exportFile = relay.exportSessionFile
-  const coldRun = useMemo(() => (cold && path ? (command: string) => exportFile(path, command === "export_jsonl" ? "jsonl" : "text") : null), [cold, path, exportFile])
-  const file = useRelayCommand(coldRun ?? relay.runCommand, coldRun ? (format === "jsonl" ? "export_jsonl" : "export_text") : null, undefined, `${path}|${format}`)
-  const res = cold ? file : active
+  const blocked = shell.target.current ? sessionBlockedReason(relay) : t("Open this session first")
+  const res = useRelayCommand(relay.runCommand, blocked ? null : "export_session", undefined, relay.roomId)
   const view = exportViewOf(res.data)
-  const blocked = cold ? null : shell.target.current ? sessionBlockedReason(relay) : t("This session has no file path, so it can't be exported")
-  const ext = cold && format === "jsonl" ? "jsonl" : "txt"
-  const base = path ? fileBaseName(path).replace(/\.jsonl$/i, "") : "session"
   return (
     <PiExportDialog
       viewport={shell.viewport}
       subtitle={shell.target.title}
-      cold={cold}
-      format={format}
-      onFormatChange={setFormat}
       text={view.text}
       truncated={view.truncated}
       chars={view.chars}
-      sizeNote={cold && view.text ? tpl`${format === "jsonl" ? t("Full JSONL") : t("Convert using this file's active branch")}, ${bytesLabel(view.bytes ?? 0)} / ${view.text.length.toLocaleString(getLanguage())} characters total` : null}
-      ext={ext}
       phase={blocked ? "error" : res.phase === "idle" ? "loading" : res.phase}
       loadError={blocked ?? res.error}
       onRetry={blocked ? undefined : res.reload}
       onCopy={() => void copyToClipboard(view.text).then((ok) => relay.notify(ok ? t("Copied") : t("Copy failed. Please select the text manually"), ok ? "warn" : "bad"))}
-      onDownload={() => downloadText(view.text, `${base}.${ext}`, ext === "jsonl" ? "application/x-ndjson" : "text/plain")}
+      onDownload={() => downloadText(view.text, "session.txt", "text/plain")}
       onOpenChange={shell.onOpenChange}
     />
   )
@@ -406,8 +335,8 @@ function ExportContainer(props: PiContainerProps) {
 function HostSettingsContainer(props: PiContainerProps) {
   const { relay } = props
   const shell = useDialogShell(props)
-  const blocked = sessionBlockedReason(relay)
-  const res = useRelayCommand(relay.runCommand, blocked ? null : "get_settings", undefined, relay.roomId)
+  const res = useSettingsDocument(relay)
+  const blocked = res.phase === "idle" ? t("Device must be online") : null
   const shown = jsonTextOf(settingsOf(res.data))
   return (
     <PiHostSettingsDialog
@@ -520,7 +449,8 @@ function InspectContainer(props: PiContainerProps) {
   const page = INSPECT_PAGES.find((p) => p.id === active) ?? INSPECT_PAGES[0]!
   const blocked = sessionBlockedReason(relay)
   const res = useRelayCommand(relay.runCommand, blocked ? null : page.command, page.args, `${relay.roomId}|${page.id}`)
-  const shown = jsonTextOf(res.data)
+  const mcp = page.id === "mcp"
+  const shown = jsonTextOf(mcp ? mcpRuntimeOf(res.data, relay.roomId) : res.data)
   return (
     <PiInspectDialog
       viewport={shell.viewport}
@@ -528,7 +458,7 @@ function InspectContainer(props: PiContainerProps) {
       pages={INSPECT_PAGES}
       active={active}
       onActiveChange={setActive}
-      note={page.id === "flags" ? t("Extension flags can only be read by name; if no name is specified, this is empty, and unregistered names are null.") : null}
+      note={mcp ? t("This session reports registered tools. Saved servers may differ.") : page.id === "flags" ? t("Extension flags can only be read by name; if no name is specified, this is empty, and unregistered names are null.") : null}
       json={res.phase === "ready" ? shown.text : ""}
       clipped={shown.clipped}
       phase={blocked ? "error" : res.phase === "idle" ? "loading" : res.phase}
@@ -555,10 +485,12 @@ function DialogBody(props: PiContainerProps) {
     case PI_UI_IDS.compact:
       return <CompactContainer key={key} {...props} />
     case PI_UI_IDS.fork:
+      if (open.session && !open.session.live) return null
       return <ForkContainer key={key} {...props} />
     case PI_UI_IDS.tree:
       return <TreeContainer key={key} {...props} />
     case PI_UI_IDS.export:
+      if (open.session && !open.session.live) return null
       return <ExportContainer key={key} {...props} />
     case PI_UI_IDS.hostSettings:
       return <HostSettingsContainer key={key} {...props} />

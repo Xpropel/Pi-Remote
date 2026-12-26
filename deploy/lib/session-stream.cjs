@@ -23,6 +23,30 @@ function check(fd, stat) {
   }
 }
 
+// Open exactly the regular file whose revision was observed. In particular
+// never block on a FIFO swapped in between a path check and a read.
+function open(file, stat) {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
+  try { check(fd, stat); }
+  catch (e) { fs.closeSync(fd); throw e; }
+  return fd;
+}
+
+function* contents(file, stat, strict = false) {
+  const fd = open(file, stat);
+  try {
+    const bytes = Buffer.allocUnsafe(stat.size);
+    for (let offset = 0; offset < stat.size;) {
+      const n = fs.readSync(fd, bytes, offset, Math.min(CHUNK, stat.size - offset), offset);
+      if (!n) throw new Error("Session changed during read");
+      offset += n;
+      if (offset < stat.size) yield;
+    }
+    check(fd, stat);
+    return new TextDecoder("utf-8", { fatal: strict, ignoreBOM: true }).decode(bytes);
+  } finally { fs.closeSync(fd); }
+}
+
 function readEntry(fd, meta) {
   if (!meta?.[position]) return meta;
   const { offset, length } = meta[position];
@@ -44,7 +68,7 @@ function* scan(file, stat, { strict, textOf, clipPreview, perMessage }) {
   let header, leafId = null, name = "", lineNo = 0;
   const consume = (bytes, offset) => {
     lineNo++;
-    const raw = bytes.toString("utf8").trim();
+    const raw = (strict ? new TextDecoder("utf-8", { fatal: true }).decode(bytes) : bytes.toString("utf8")).trim();
     if (!raw) return;
     let value;
     try { value = JSON.parse(raw); } catch { /* Report line number only. */ }
@@ -88,9 +112,8 @@ function* scan(file, stat, { strict, textOf, clipPreview, perMessage }) {
     entries.push(entry);
   };
   let carry = [], span = 0, start = 0, last = 0;
-  const fd = fs.openSync(file, "r");
+  const fd = open(file, stat);
   try {
-    check(fd, stat);
     for (let pos = 0; pos < stat.size;) {
       const data = Buffer.allocUnsafe(Math.min(CHUNK, stat.size - pos));
       const n = fs.readSync(fd, data, 0, data.length, pos);
@@ -142,4 +165,4 @@ async function collectAsync(iterator, current = () => true) {
   } finally { iterator.return(); }
 }
 
-module.exports = { LARGE, sameVersion, check, readEntry, scan, collect, collectAsync };
+module.exports = { LARGE, sameVersion, check, open, contents, readEntry, scan, collect, collectAsync };

@@ -1,14 +1,6 @@
-/**
- * Mobile settings · Usage activity (compact mobile edition).
- *
- * Data source: `useUsageActivity` -> relay `usage_get` / `usage_snapshot` (usage.activity.v1),
- * never fabricated locally; empty / offline / legacy / timeout show honest empty states.
- *
- * Metric / view follow local settings prefs.
- * Heatmap shows the last 26 weeks (design spec mobile section);
- * provider quota card has no data source -> design placeholder.
- */
-import { useMemo, useState } from "react"
+/** Daily aggregates and freshness use the same source as desktop settings. */
+import { useMemo } from "react"
+import { usageStatus } from "../../../usage/activityStatus.ts"
 import {
   addDaysToDayKey,
   formatCount,
@@ -52,15 +44,6 @@ const RANGE_OPTIONS = [
 
 const ACTIVITY_LABEL: Record<string, string> = { tokens: t("Token activity"), messages: t("Message activity"), sessions: t("Session activity") }
 const WEEKDAY_LABEL = [t("Sunday"), t("Monday"), t("Tuesday"), t("Wednesday"), t("Thursday"), t("Friday"), t("Saturday")]
-
-const REASON_COPY: Record<string, { title: string; body: string }> = {
-  unsupported: { title: t("Usage activity data unavailable"), body: t("The current pi extension / relay version doesn't support usage activity data. Upgrade to view it.") },
-  no_data: { title: t("No usage activity yet"), body: t("Your usage activity will appear here once you start chatting with pi.") },
-  device_offline: { title: t("Device offline; no data to display"), body: t("The device is currently offline, and no cached data is available. It will update automatically when the connection is restored.") },
-  timeout: { title: t("Read timed out"), body: t("Timed out reading local usage data. Please try again later.") },
-  stale: { title: t("Data may not be up to date"), body: t("Showing relay cached data. It will update automatically when the device reconnects.") },
-  invalid: { title: t("Failed to read usage activity data"), body: t("The aggregated data reported by the device failed validation and was not displayed.") },
-}
 
 function metricValueOf(day: UsageDay, metric: string): number {
   if (metric === "messages") return day.messages.user
@@ -190,11 +173,12 @@ function UsageSparkline({ days, todayKey, metric }: { days: readonly UsageDay[];
 export function UsagePage() {
   const { p, prefs, act } = useSettings()
   const relay = p.relay
-  const usage = useUsageActivity(relay, { deviceId: relay.selectedDeviceId ?? relay.selectedDevice?.id ?? undefined })
+  const deviceId = relay.selectedDeviceId ?? relay.selectedDevice?.id
+  const usage = useUsageActivity(relay, { deviceId })
+  const status = usageStatus(usage, deviceId, settingsDeviceOfflineOf(relay))
   const snapshot = usage.snapshot
   const metric = prefs.usageMetric
   const range = prefs.usageRange
-  const [retrying, setRetrying] = useState(false)
   const todayKey = snapshot ? usageTodayDayKey(snapshot) : usageTodayDayKey(null)
   const quotaSummary = monthlyQuotaSummaryOf(snapshot, todayKey, prefs.monthlyTokenBudget)
   const totals = snapshot?.summary.totals
@@ -208,19 +192,6 @@ export function UsagePage() {
   const topModels = models.slice(0, 3)
   const otherTokens = models.slice(3).reduce((sum, row) => sum + row.tokens, 0)
   const cumulative = snapshot ? sumDays(snapshot.days, metric) : 0
-  const reason = usage.reason ? REASON_COPY[usage.reason] : null
-  // When device is offline or showing relay cache, mark cached state and lock segments so stale data isn't mistaken for live.
-  const deviceOffline = settingsDeviceOfflineOf(relay)
-  const offlineCache = deviceOffline || usage.stale || usage.reason === "device_offline"
-  const offlineText = deviceOffline
-    ? t("Device offline; showing the last cached data (may not be up to date). Metrics / view options are locked and will update automatically when the connection is restored.")
-    : t("Data may not be up to date (relay cache); metrics / view options are locked and will update automatically when the device reconnects.")
-
-  const retry = () => {
-    setRetrying(true)
-    usage.refresh()
-    window.setTimeout(() => setRetrying(false), 600)
-  }
 
   return (
     <MobilePageBody page="usage">
@@ -229,21 +200,23 @@ export function UsagePage() {
           label={t("Metric")}
           value={metric}
           options={METRIC_OPTIONS}
-          disabled={offlineCache}
           onChange={(value) => act.setPref("usageMetric", value)}
         />
         <MobileSegmented
           label={t("View")}
           value={range}
           options={RANGE_OPTIONS}
-          disabled={offlineCache}
           onChange={(value) => act.setPref("usageRange", value)}
         />
       </MobileCard>
-      {offlineCache ? <MobileNote>{offlineText}</MobileNote> : null}
+      {status.warning ? <MobileNote>{status.warning}</MobileNote> : null}
 
       {snapshot ? (
         <>
+          <MobileCard>
+            <MobileActionRow title={status.refreshLabel} description={status.coverage}
+              disabled={!status.canRefresh} onClick={usage.refresh} />
+          </MobileCard>
           <div className="sm-stats sm-stats--bento">
             <div className="sm-stat sm-stat--hero">
               <div className="sm-stat-head">
@@ -323,6 +296,7 @@ export function UsagePage() {
                   }))}
                   onChange={(value) => act.setPref("monthlyTokenBudget", Number(value))}
                 />
+                {quotaSummary.topProviders.length > 0 ? <div className="sm-models-title">{t("Provider share · last 30 days")}</div> : null}
                 {quotaSummary.topProviders.map((row) => (
                   <div className="sm-model-row" key={row.provider}>
                     <span className="sm-model-name">{row.provider}</span>
@@ -457,17 +431,15 @@ export function UsagePage() {
         <MobileGroup stacked>
           <MobileCard>
             <MobileEmpty
-              title={usage.loading ? t("Reading usage activity…") : reason?.title ?? t("Reading usage activity…")}
-              body={usage.loading ? t("Aggregating from pi session records on the device. Please wait.") : reason?.body ?? t("Aggregated from pi session records on the device.")}
+              title={usage.loading ? t("Reading usage activity…") : status.unavailable.title}
+              body={usage.loading ? t("Aggregating from pi session records on the device. Please wait.") : status.unavailable.body}
             />
-            {!usage.loading ? (
-              <MobileActionRow title={retrying ? t("Retrying…") : t("Read again")} onClick={retry} />
-            ) : null}
+            {status.canRefresh ? <MobileActionRow title={t("Read again")} onClick={usage.refresh} /> : null}
           </MobileCard>
         </MobileGroup>
       )}
 
-      {usage.error && !usage.loading ? <MobileNote>{t("Reading tips:")}{usage.error}</MobileNote> : null}
+      {status.detail && !usage.loading ? <MobileNote>{t("Reading tips:")}{status.detail}</MobileNote> : null}
     </MobilePageBody>
   )
 }

@@ -19,7 +19,6 @@ interface LoginRecord {
   id: string
   url: string
   viewer?: string
-  admin?: string
 }
 
 function read(storage: StorageLike | null, key: string): string {
@@ -38,15 +37,31 @@ function parseRecord(raw: string): LoginRecord | null {
     const rec = JSON.parse(raw)
     if (!rec || typeof rec.url !== "string" || !rec.url || typeof rec.id !== "string" || !rec.id) return null
     if (rec.viewer !== undefined && typeof rec.viewer !== "string") return null
-    if (rec.admin !== undefined && typeof rec.admin !== "string") return null
-    return rec
+    return { id: rec.id, url: rec.url, ...(rec.viewer && { viewer: rec.viewer }) }
   } catch { return null }
+}
+
+/** Remove only the obsolete administrator field. Preserve the viewer's
+ * actual login, remembered endpoint and any other local metadata. If
+ * storage is read-only the in-memory parser still ignores that field. */
+function retireSavedAdmin(storage: StorageLike | null) {
+  if (!storage) return
+  remove(storage, ADMIN_TOKEN_STORAGE_KEY)
+  try {
+    const raw = storage.getItem(LOGIN_KEY)
+    if (!raw || !parseRecord(raw)) return
+    const record = JSON.parse(raw)
+    if (!Object.hasOwn(record, "admin")) return
+    delete record.admin
+    if (storage.getItem(LOGIN_KEY) === raw) storage.setItem(LOGIN_KEY, JSON.stringify(record))
+  } catch { /* restricted storage */ }
 }
 
 /** One instance per tab. The selected URL only changes at an explicit sign-in. */
 export class LoginSession {
   private storage: StorageLike | null
   private record: LoginRecord
+  private temporaryAdmin = ""
   private legacy = false
   private entryChecked = false
   private pending = false
@@ -55,6 +70,7 @@ export class LoginSession {
 
   constructor(storage: StorageLike | null, defaultUrl: string, landing?: { url: string; join: boolean }) {
     this.storage = storage
+    retireSavedAdmin(storage)
     const active = readActiveRelayUrl(storage)
     const oldToken = read(storage, LEGACY_VIEWER_KEY)
     const oldMatch = active && oldToken && loadSavedServers(storage).some(p => p.url === active && p.token === oldToken)
@@ -81,7 +97,7 @@ export class LoginSession {
     const profiles = loadSavedServers(storage)
     if (active && !profiles.some(p => p.url === url && p.token === viewer)) return
     if (!active && profiles.some(p => p.url !== url && p.token === viewer)) return
-    this.record = { id: newCid(), url, viewer, admin: read(storage, ADMIN_TOKEN_STORAGE_KEY) }
+    this.record = { id: newCid(), url, viewer }
     this.legacy = this.pending = true
   }
 
@@ -94,7 +110,7 @@ export class LoginSession {
 
   get id() { return this.record.id }
   get viewer() { return this.record.viewer && !hasTeamCredential(this.record.viewer) ? this.record.viewer : "" }
-  get admin() { return this.record.admin && !hasTeamCredential(this.record.admin) ? this.record.admin : "" }
+  get admin() { return this.temporaryAdmin }
   get url() { return this.record.url }
 
   private ownsLogin(): boolean {
@@ -118,6 +134,7 @@ export class LoginSession {
 
   /** Start a new sign-in with a credential-free marker, never the input value. */
   begin(custom: string, url: string) {
+    this.temporaryAdmin = ""
     this.custom = custom
     this.record = { id: newCid(), url }
     this.pending = true
@@ -142,9 +159,7 @@ export class LoginSession {
 
   setAdmin(secret: string) {
     if (hasTeamCredential(secret)) return
-    this.record = { ...this.record, admin: secret || undefined }
-    if (!this.viewer || this.pending || !this.ownsLogin()) return
-    this.write(this.record)
+    this.temporaryAdmin = secret.trim()
   }
 
   /** A stale tab may forget its own profile, never another tab's login. */
@@ -169,6 +184,7 @@ export class LoginSession {
   }
 
   detach() {
+    this.temporaryAdmin = ""
     this.entryChecked = this.pending = this.legacy = false
     this.record = { id: newCid(), url: this.url }
   }

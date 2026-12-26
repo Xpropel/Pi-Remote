@@ -36,7 +36,7 @@ export function capDialogOptions(value: any): { options: string[]; optionsTotal?
   return out;
 }
 
-/** Convert dialog args -> dialog_open frame (observation form). Field rules: protocol/v4.json dialog.observe. */
+/** Convert dialog args -> dialog_open frame (observation form). Field rules: protocol/v5.json dialog.observe. */
 export function buildDialogOpen(kind: string, args: any[], dialogId: string, startedAt: number): any {
   const ev: any = { type: "dialog_open", dialogId, kind, startedAt };
   const title = dialogText(args[0], PROTOCOL.limits.dialogTitleMax);

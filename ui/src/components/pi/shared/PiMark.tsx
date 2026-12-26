@@ -1,6 +1,6 @@
 import type { ReactNode } from "react"
 import { cn } from "@/lib/utils"
-import { GhostIconButton, type GhostIconButtonProps } from "@/components/kit"
+import { GhostIconButton, type GhostIconButtonProps } from "@/components/kit/controls/GhostIconButton"
 import { LaptopMinimal, Monitor, Server, type IconComponent } from "@/components/kit/icons"
 
 export interface PiMarkProps {

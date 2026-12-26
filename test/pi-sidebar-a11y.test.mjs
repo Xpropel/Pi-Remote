@@ -97,12 +97,10 @@ test("D-3 stored row time: desktop and mobile sidebars switch between storedTime
     "pi/containers/CursorUnifiedSidebar.tsx",
     "pi/mobile/useMobileSidebarData.ts",
   ]
-  for (const path of shells) {
-    const source = await readRoot(path)
-    assert.equal(source.includes("storedTimeLabel"), true, path)
-    assert.equal(source.includes("fullTimeLabel"), true, path)
-    assert.equal(source.includes("dateTimeLabel:"), true, path)
-  }
+  for (const path of shells) assert.match(await readRoot(path), /useSessionSidebar/)
+  const source = await readRoot("pi/hooks/useSessionSidebar.ts")
+  assert.match(source, /storedTimeLabel.*relativeTimeLabel/)
+  assert.match(source, /dateTimeLabel: fullTimeLabel/)
 })
 
 test("D-3 group reachability: truncated groups render More N / Collapse and hosts wire toggleExpanded", async () => {

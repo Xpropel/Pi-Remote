@@ -2,15 +2,14 @@
 // ask_user tool): the pure state machine behind useRelay's push
 // discipline, plus the ext_status switches normalization in promptModel.
 // Pins the ownership rules: adopt device reports, push only explicit
-// local changes, never push on connect, legacy fallback for bridges
-// that cannot report.
+// local changes and never push on connect or missing reports.
 import test from "node:test"
 import assert from "node:assert/strict"
 
 const sync = await import("../ui/src/pi/model/switchSync.ts")
 const { extStatusAfterEvent, extStatusSwitchesOf } = await import("../ui/src/chat/composer/promptModel.ts")
 
-test("switchSync: pending mode never pushes (awaits device report or legacy bridge detection)", () => {
+test("switchSync: pending mode never pushes (awaits device report or a complete report)", () => {
   const entry = sync.switchSyncEntryInit()
   assert.equal(sync.switchSyncShouldPush(entry, "false"), false)
   assert.equal(sync.switchSyncShouldPush(entry, "true"), false)
@@ -34,37 +33,35 @@ test("switchSync: subsequent device changes (other client / restart reset) are r
   assert.equal(sync.switchSyncShouldPush(r2.entry, "true|high-risk"), true, "stale local value pushes as user change")
 })
 
-test("switchSync: snapshot without switches means legacy bridge -> legacy mode pushes on join/change", () => {
+test("switchSync: a missing report never authorizes sending local values", () => {
   const r = sync.switchSyncOnReport(sync.switchSyncEntryInit(), null)
-  assert.equal(r.entry.mode, "legacy")
-  assert.equal(r.adopt, null, "legacy bridge provides no truth to adopt")
-  assert.equal(sync.switchSyncShouldPush(r.entry, "false|high-risk"), true, "legacy: push on join (matches previous behavior)")
-  const after = sync.switchSyncAfterPush(r.entry, "false|high-risk")
-  assert.equal(sync.switchSyncShouldPush(after, "false|high-risk"), false, "same value does not resend")
-  assert.equal(sync.switchSyncShouldPush(after, "true|high-risk"), true, "change pushes")
+  assert.equal(r.entry.mode, "pending")
+  assert.equal(r.adopt, null)
+  assert.equal(sync.switchSyncShouldPush(r.entry, "false|high-risk"), false)
+  assert.equal(sync.switchSyncAfterPush(r.entry, "false|high-risk"), r.entry)
+  assert.equal(sync.switchSyncShouldPush(r.entry, "true|high-risk"), false)
 })
 
-test("switchSync: legacy upgrades to device upon report; device never downgrades on missing field", () => {
-  const legacy = sync.switchSyncOnReport(sync.switchSyncEntryInit(), null).entry
-  const up = sync.switchSyncOnReport(legacy, "true|all-non-readonly")
+test("switchSync: only a complete report establishes the baseline, and an unrelated event cannot clear it", () => {
+  const pending = sync.switchSyncOnReport(sync.switchSyncEntryInit(), null).entry
+  const up = sync.switchSyncOnReport(pending, "true|all-non-readonly")
   assert.equal(up.entry.mode, "device")
   assert.equal(up.adopt, "true|all-non-readonly")
-  const noDowngrade = sync.switchSyncOnReport(up.entry, null)
-  assert.equal(noDowngrade.entry.mode, "device", "one snapshot missing fields does not downgrade device mode to legacy")
-  assert.equal(noDowngrade.adopt, null)
-  assert.equal(sync.switchSyncShouldPush(noDowngrade.entry, "true|all-non-readonly"), false)
+  const unchanged = sync.switchSyncOnReport(up.entry, null)
+  assert.equal(unchanged.entry, up.entry)
+  assert.equal(unchanged.adopt, null)
+  assert.equal(sync.switchSyncShouldPush(unchanged.entry, "true|all-non-readonly"), false)
 })
 
-test("switchSync: single boolean toggle (ask_user) adopts device truth, pushes only divergence, legacy pushes on join", () => {
+test("switchSync: single boolean toggle (ask_user) adopts device truth, pushes only divergence", () => {
   const r1 = sync.switchSyncOnReport(sync.switchSyncEntryInit(), "true")
   assert.equal(r1.adopt, "true", "device truth written back to local prefs")
   assert.equal(sync.switchSyncShouldPush(r1.entry, "true"), false, "matches device: no push on connect/join")
   assert.equal(sync.switchSyncShouldPush(r1.entry, "false"), true, "explicit disable: push")
   const after = sync.switchSyncAfterPush(r1.entry, "false")
   assert.equal(sync.switchSyncShouldPush(after, "false"), false, "successful push sets new baseline")
-  const legacy = sync.switchSyncOnReport(sync.switchSyncEntryInit(), null)
-  assert.equal(legacy.entry.mode, "legacy")
-  assert.equal(sync.switchSyncShouldPush(legacy.entry, "true"), true, "legacy bridge: push on join verbatim")
+  const missing = sync.switchSyncOnReport(sync.switchSyncEntryInit(), null)
+  assert.equal(sync.switchSyncShouldPush(missing.entry, "true"), false)
 })
 
 test("extStatusSwitchesOf: normalizes valid block; missing/invalid values return null", () => {
@@ -131,7 +128,7 @@ test("switchSync C1/C2 sequence: two fresh viewers joining OFF device never push
   assert.equal(settled.entry.sent, "true|high-risk", "baseline flips ON after device confirmation")
 })
 
-test("switchSyncViewFromEntries: pending/legacy have no device truth; device shows report; in-flight keeps device value", () => {
+test("switchSyncViewFromEntries: pending has no device truth; device shows report; in-flight keeps device value", () => {
   const pending = sync.switchSyncViewFromEntries(undefined, undefined, undefined)
   assert.equal(pending.mode, "pending")
   assert.equal(pending.approvalGateEnabled, null)
@@ -139,10 +136,9 @@ test("switchSyncViewFromEntries: pending/legacy have no device truth; device sho
   const dev = (v) => sync.switchSyncOnReport(sync.switchSyncEntryInit(), v).entry
   const view = sync.switchSyncViewFromEntries(dev("true"), dev("false|list"), dev("false"))
   assert.deepEqual(view, { mode: "device", dialogRemoteAnswer: true, approvalGateEnabled: false, approvalGateTier: "list", askUserEnabled: false })
-  const legacy = sync.switchSyncOnReport(sync.switchSyncEntryInit(), null).entry
-  const legacyView = sync.switchSyncViewFromEntries(legacy, legacy, legacy)
-  assert.equal(legacyView.mode, "legacy")
-  assert.equal(legacyView.askUserEnabled, null, "legacy has no device truth, falls back to local prefs")
+  const missing = sync.switchSyncOnReport(sync.switchSyncEntryInit(), null).entry
+  assert.equal(sync.switchSyncViewFromEntries(missing, missing, missing).mode, "pending")
+  assert.equal(sync.switchSyncViewFromEntries(dev("true"), missing, dev("true")).mode, "pending")
   const inflight = sync.switchSyncAfterPush(dev("false|high-risk"), "true|high-risk")
   const inflightView = sync.switchSyncViewFromEntries(dev("true"), inflight, dev("true"))
   assert.equal(inflightView.approvalGateEnabled, false, "unconfirmed in-flight keeps last device report")
@@ -212,14 +208,12 @@ test("switchDisplayStateOf: missing/unregistered identity + pending = identity-r
   assert.equal(sync.switchDisplayStateOf(pending, { hasIdentity: false, registered: true }), "identity-required", "partial state is not usable")
 })
 
-test("switchDisplayStateOf: usable identity preserves FIX-GATE behavior (pending / device / legacy)", () => {
+test("switchDisplayStateOf: usable identity preserves FIX-GATE behavior (pending / device)", () => {
   const usable = { hasIdentity: true, registered: true }
   assert.equal(sync.switchDisplayStateOf(sync.SWITCH_SYNC_PENDING_VIEW, usable), "pending", "usable identity keeps brief pending")
   const deviceView = { mode: "device", dialogRemoteAnswer: false, approvalGateEnabled: false, approvalGateTier: "list", askUserEnabled: false }
   assert.equal(sync.switchDisplayStateOf(deviceView, usable), "device")
   assert.equal(sync.switchDisplayStateOf(deviceView, null), "device", "report arrival makes state independent of identity")
-  assert.equal(sync.switchDisplayStateOf({ ...sync.SWITCH_SYNC_PENDING_VIEW, mode: "legacy" }, null), "legacy", "legacy bridge uses local value directly")
-  assert.equal(sync.switchDisplayStateOf({ ...sync.SWITCH_SYNC_PENDING_VIEW, mode: "legacy" }, usable), "legacy")
 })
 
 test("D-1 wiring guard: settings renders identity-required via switchDisplayStateOf with inline enable-identity action", () => {
@@ -238,5 +232,5 @@ test("extStatusAfterEvent: switches enter snapshot; bad frame preserves previous
   const snap = extStatusAfterEvent(null, ev)
   assert.deepEqual(snap.switches, { dialogRemoteAnswer: false, approvalGate: { enabled: true, tier: "high-risk" }, askUserEnabled: true })
   const plain = extStatusAfterEvent(null, { type: "ext_status", statuses: {}, widgets: [], at: 1 })
-  assert.equal(plain.switches, null, "legacy bridge snapshot has switches: null")
+  assert.equal(plain.switches, null, "a missing report has switches: null")
 })

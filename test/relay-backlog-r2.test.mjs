@@ -10,7 +10,7 @@ import path from "node:path"
 import WebSocket from "ws"
 import { startRelay } from "../relay/server.js"
 import { authFrame } from "../ui/src/relay/protocol.ts"
-import { createRosterSync } from "../ui/src/relay/rosterSync.ts"
+import { observeRoster, rosterQuery } from "./helpers/observe-roster.cjs"
 
 const _prevNav = Object.getOwnPropertyDescriptor(globalThis, "navigator")
 Object.defineProperty(globalThis, "navigator", { value: { languages: ["en-US"], language: "en-US" }, configurable: true })
@@ -102,17 +102,32 @@ test("stop signal (extension): local interrupt (terminal Esc) emits turn_stopped
   assert.equal(out[5].stopped, true)
 })
 
-test("stop signal (extension): aborting while idle emits no turn_stopped; raw abort frame matches abort command", async () => {
+test("stop signal (extension): only an authenticated, current-room command can stop an active turn", async () => {
   const idle = bridgeWithSink()
   idle.b.ctx = { isIdle: () => true, abort: () => {} }
   await idle.b.cmdAbort()
   assert.equal(idle.events().some((e) => e.type === "turn_stopped"), false)
 
-  const raw = bridgeWithSink()
-  raw.b.ctx = { isIdle: () => false, abort: () => {} }
-  raw.b.handle({ type: "abort", room: "A" })
-  assert.deepEqual(raw.events().map((e) => [e.type, e.source]), [["turn_stopped", "remote"]])
-  assert.equal(raw.b.turnStopped, true)
+  const live = bridgeWithSink()
+  let stopped = false
+  live.b.ctx = { isIdle: () => stopped, abort: () => { stopped = true } }
+  const stop = { type: "command", command: "abort", id: "stop", room: "A" }
+  live.b.handle({ type: "abort", room: "A" })
+  live.b.authed = false
+  live.b.handle(stop)
+  live.b.authed = true
+  live.b.handle({ ...stop, room: "other" })
+  live.b.handle({ ...stop, room: undefined })
+  live.b.handle(stop)
+  live.b.roomId = "B"
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(stopped, false)
+  assert.deepEqual(live.events(), [])
+  live.b.roomId = "A"
+  live.b.handle(stop)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(live.events().map((e) => [e.type, e.source]), [["turn_stopped", "remote"]])
+  assert.equal(live.b.turnStopped, true)
 })
 
 /* ---------------- 4. pi version: extension ---------------- */
@@ -163,7 +178,7 @@ function client(port) {
   const waiters = []
   // The test authenticates with the real web capabilities. Use its
   // decoder so the same stop and timestamp checks run on merged deltas.
-  const decode = createRosterSync(() => assert.fail("unexpected gap in ordered roster stream"))
+  const decode = observeRoster()
   ws.on("message", (data) => {
     const msg = decode(JSON.parse(data.toString()))
     if (!msg) return
@@ -217,7 +232,7 @@ function client(port) {
 async function local(relay, room) {
   const c = client(relay.localPort)
   await c.opened
-  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN })
+  c.send({ type: "auth", proto: 5, role: "local", token: LOCAL_TOKEN })
   await c.type("auth_result")
   c.send({ type: "room_register", room: { epoch: 1, instance: "inst-a", label: "t", cwd: "/tmp", ...room } })
   await c.type("room_registered")
@@ -255,7 +270,7 @@ test("stop signal (relay): room_state, roster, subscribe, and snapshot report tu
   const ev = (event) => c.send({ type: "event", room: ROOM, event })
   ev({ type: "agent_start" })
   c.send({ type: "state", room: ROOM, busy: true })
-  const rise = await side.type("room_list", (f) => entryOf(f, ROOM)?.busy === true)
+  const rise = await side.type("roster", (f) => entryOf(f, ROOM)?.busy === true)
   assert.equal(entryOf(rise, ROOM).turnStopped, undefined)
   let tracker = trackRoomListEdges(emptyRoomTurnTracker(), parseRooms(rise.rooms), "elsewhere")
 
@@ -270,7 +285,7 @@ test("stop signal (relay): room_state, roster, subscribe, and snapshot report tu
   assert.equal((await v.type("room_event", (f) => f.event.type === "turn_stopped")).event.source, "remote", "turn_stopped forwarded verbatim")
   const state = await v.type("room_state", (f) => f.busy === false)
   assert.equal(state.turnStopped, true)
-  const fall = await side.type("room_list", (f) => entryOf(f, ROOM)?.busy === false)
+  const fall = await side.type("roster", (f) => entryOf(f, ROOM)?.busy === false)
   assert.equal(entryOf(fall, ROOM).turnStopped, true, "busy transition broadcasts roster with turnStopped")
   assert.equal(entryOf(fall, ROOM).lastTurnEnd, null, "stopped turn records no done/error summary")
   tracker = trackRoomListEdges(tracker, parseRooms(fall.rooms), "elsewhere")
@@ -286,7 +301,7 @@ test("stop signal (relay): room_state, roster, subscribe, and snapshot report tu
   skipSeen(side)
   ev({ type: "agent_start" })
   c.send({ type: "state", room: ROOM, busy: true })
-  const again = await side.type("room_list", (f) => entryOf(f, ROOM)?.busy === true)
+  const again = await side.type("roster", (f) => entryOf(f, ROOM)?.busy === true)
   assert.equal(entryOf(again, ROOM).turnStopped, undefined, "new run clears turnStopped")
   ev({ type: "message_end", message: assistant("stop") })
   ev({ type: "agent_settled" })
@@ -304,24 +319,24 @@ test("time column (relay): eventAt tracks pi events only while subscribe updates
   const v = await viewer(relay)
   t.after(() => v.close())
 
-  v.send({ type: "list_rooms" })
-  const first = entryOf(await v.type("room_list"), ROOM)
+  v.send(rosterQuery())
+  const first = entryOf(await v.type("roster"), ROOM)
   assert.equal(first.eventAt, 0, "registration is not a meaningful event")
 
   await new Promise((resolve) => setTimeout(resolve, 15))
   v.send({ type: "subscribe", room: ROOM })
   await v.type("snapshot")
-  v.send({ type: "list_rooms" })
-  const viewed = entryOf(await v.type("room_list", (f) => entryOf(f, ROOM)?.lastActivity > first.lastActivity), ROOM)
+  v.send(rosterQuery())
+  const viewed = entryOf(await v.type("roster", (f) => entryOf(f, ROOM)?.lastActivity > first.lastActivity), ROOM)
   assert.equal(viewed.eventAt, 0, "subscribe refreshes lastActivity without changing eventAt")
 
   const before = Date.now()
   c.send({ type: "event", room: ROOM, event: { type: "message_end", message: { role: "user", content: "hi", timestamp: 1 } } })
   c.send({ type: "state", room: ROOM, busy: true })
-  const busy = entryOf(await v.type("room_list", (f) => entryOf(f, ROOM)?.busy === true), ROOM)
+  const busy = entryOf(await v.type("roster", (f) => entryOf(f, ROOM)?.busy === true), ROOM)
   assert.ok(busy.eventAt >= before, "pi event refreshes eventAt; busy change pushes roster")
 
-  const count = () => v.frames.filter((f) => f.type === "room_list").length
+  const count = () => v.frames.filter((f) => f.type === "roster").length
   const seen = count()
   c.send({ type: "state", room: ROOM, busy: true })
   c.send({ type: "event", room: ROOM, event: { type: "queue_update", steering: [], followUp: [] } })
@@ -341,8 +356,8 @@ test("pi version (relay): valid piVersion reaches roster; invalid values and leg
   t.after(() => old.close())
   const v = await viewer(relay)
   t.after(() => v.close())
-  v.send({ type: "list_rooms" })
-  const list = await v.type("room_list", (f) => ["room-ver-1", "room-ver-2", "room-ver-3"].every((id) => entryOf(f, id)))
+  v.send(rosterQuery())
+  const list = await v.type("roster", (f) => ["room-ver-1", "room-ver-2", "room-ver-3"].every((id) => entryOf(f, id)))
   assert.equal(entryOf(list, "room-ver-1").piVersion, "1.4.0")
   assert.equal("piVersion" in entryOf(list, "room-ver-2"), false)
   assert.equal("piVersion" in entryOf(list, "room-ver-3"), false)

@@ -136,7 +136,9 @@ describe("DesktopApp / sidebar / shortcut wiring", () => {
     assert.match(sb, /toggleCollapse: drawer \? drawer\.toggle : \(\) => act\.setPref\("sidebarCollapsed", !ui\.prefs\.sidebarCollapsed\)/)
     assert.equal((sb.match(/ui\.prefs\.sidebarCollapsed/g) ?? []).length, 2, "sidebarCollapsed only read/written on desktop branch")
     assert.match(sb, /drawer\?\.close\(\)\s*run\(\.\.\.args\)/)
-    for (const name of ["selectSession", "selectBodyHit", "newSession", "openSettings", "openInbox", "back"]) {
+    assert.match(sb, /selectSession: openRowByKey/)
+    assert.match(sb, /closeDrawer\?\.\(\)\s+act\.setSearch\(null\)\s+openSessionRow/)
+    for (const name of ["selectBodyHit", "newSession", "openSettings", "openInbox", "back"]) {
       assert.match(sb, new RegExp(`${name}: (?:ui\\.view === "session" \\? undefined : )?leave\\(`), name)
     }
   })

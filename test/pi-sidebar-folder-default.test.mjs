@@ -68,7 +68,8 @@ test("auto-expand pending: toggle flips rendered collapsed state; mobile wiring 
   const hook = await read("sidebar/useSidebarLocal.ts")
   assert.equal(hook.includes("collapsedNow === undefined ? !(cur.folders[groupId] ?? true) : !collapsedNow"), true)
   const mobile = await read("mobile/useMobileSidebarData.ts")
-  assert.equal(mobile.includes("folders: scopeState.folders"), true)
+  assert.match(mobile, /useSessionSidebar/)
+  assert.match(await read("hooks/useSessionSidebar.ts"), /folders: scopeState\.folders/)
   assert.equal(mobile.includes("toggleFolder(groupId, shown?.collapsed)"), true)
 })
 

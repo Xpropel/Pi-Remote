@@ -1,3 +1,4 @@
+const { authenticated, connectCatalog, preview } = require("./helpers/attach-v5.cjs");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -200,7 +201,7 @@ test("liveness checks keep the process alive without an expiry timer and the exi
     assert.equal(ctl.expiryTimer, null);
     assert.equal(ctl.livenessTimer.hasRef(), true);
     assert.equal(typeof ctl._onExit, "function");
-    ctl.handleMessage({ type: "auth_result", ok: true });
+    ctl.handleMessage(authenticated());
     assert.equal(fs.existsSync(ctl.attachFile), true, "state file written only after auth succeeds");
     ctl._onExit();
     assert.equal(fs.existsSync(ctl.attachFile), false);
@@ -215,8 +216,8 @@ test("sends device_register after auth succeeds with platform windows, projects 
   ctl.bootDirs = async () => {
     boots += 1;
   };
-  ctl.handleMessage({ type: "auth_result", ok: true });
-  ctl.handleMessage({ type: "auth_result", ok: true });
+  ctl.handleMessage(authenticated());
+  ctl.handleMessage(authenticated());
   // Wait for first room_list before booting dirs: onlineRooms is still empty here, so booting now would duplicate running pi
   assert.equal(boots, 0);
   ctl.handleMessage({ type: "room_list", rooms: [] });
@@ -599,7 +600,9 @@ test("macOS Terminal: waits until room comes online before returning started wit
   const pending = ctl.onHarness({ id: "m-wait", args: { cwd: "/Users/user/work/app" } });
   // Room registered by newly launched pi in Terminal arrives within wait window
   await new Promise((r) => setTimeout(r, 30));
-  ctl.observeRooms([{ id: "room-new", cwd: "/Users/user/work/app", online: true, deviceId: "dev-1" }]);
+  const { launchId } = [...ctl.spawnedByCwd.values()][0];
+  assert.match(launchId, /^[a-f0-9]{32}$/);
+  ctl.observeRooms([{ id: "room-new", launchId, cwd: "/Users/user/work/app", online: true, deviceId: "dev-1" }]);
   await pending;
   assert.equal(frames[0].ok, true, JSON.stringify(frames[0]));
   assert.equal(frames[0].status, "started");
@@ -639,7 +642,9 @@ test("macOS Terminal: soft timeout reports started without deleting script/claim
   const again = ctl.launch({ cwd: "/Users/user/work/app", source: "remote" });
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(spawned.length, 2);
-  ctl.observeRooms([{ id: "room-2", cwd: "/Users/user/work/app", online: true, deviceId: "dev-1" }]);
+  const { launchId } = [...ctl.spawnedByCwd.values()][0];
+  assert.match(launchId, /^[a-f0-9]{32}$/);
+  ctl.observeRooms([{ id: "room-2", launchId, cwd: "/Users/user/work/app", online: true, deviceId: "dev-1" }]);
   const result = await again;
   assert.equal(result.status, "started");
   assert.equal(result.roomId, "room-2");
@@ -659,7 +664,9 @@ test("macOS Terminal: room coming online during grace period cancels claim relea
   ctl.startPi = path.join(scriptDir, "start-pi.sh");
   await ctl.launch({ cwd: "/Users/user/work/app", source: "remote" });
   assert.equal(ctl.spawnedByCwd.size, 1);
-  ctl.observeRooms([{ id: "room-late", cwd: "/Users/user/work/app", online: true, deviceId: "dev-1" }]);
+  const { launchId } = [...ctl.spawnedByCwd.values()][0];
+  assert.match(launchId, /^[a-f0-9]{32}$/);
+  ctl.observeRooms([{ id: "room-late", launchId, cwd: "/Users/user/work/app", online: true, deviceId: "dev-1" }]);
   await new Promise((r) => setTimeout(r, 160));
   assert.equal(ctl.spawnedByCwd.size, 1, "grace timer must be canceled once room is online");
   assert.equal(logs.some((line) => /released claim/.test(line)), false);
@@ -751,7 +758,8 @@ test("harness_start: rejects outside allowlist, skips duplicates, passes session
   await ctl.onHarness({ id: "c-ok", args: { cwd: "D:\\work\\app" } });
   assert.equal(frames[3].ok, true);
   assert.equal(frames[3].status, "started");
-  assert.deepEqual(frames[3].data, { ok: true, status: "started" });
+  assert.match(frames[3].data.launchId, /^[a-f0-9]{32}$/);
+  assert.deepEqual(frames[3].data, { ok: true, status: "started", launchId: spawned[0].opts.env.PI_REMOTE_LAUNCH_ID });
   assert.equal(spawned.length, 1);
   const spec = spawned[0];
   assert.equal(spec.file, "cmd.exe");
@@ -805,7 +813,7 @@ test("online rooms on other devices do not block this host; relaunch allowed aft
   ctl.observeRooms([{ id: "room-1", cwd: "D:\\work\\app", online: false, deviceId: "dev-1" }]);
   assert.equal(ctl.spawnedByCwd.size, 1, "do not drop a fresh claim because of an offline room before it ever came online");
 
-  ctl.observeRooms([{ id: "room-1", cwd: "D:\\work\\app", online: true, deviceId: "dev-1" }]);
+  ctl.observeRooms([{ id: "room-1", launchId: first.data.launchId, cwd: "D:\\work\\app", online: true, deviceId: "dev-1" }]);
   ctl.observeRooms([{ id: "room-1", cwd: "D:\\work\\app", online: false, deviceId: "dev-1" }]);
   assert.equal(ctl.spawnedByCwd.size, 0);
   const again = await ctl.launch({ cwd: "D:\\work\\app", source: "remote" });
@@ -921,16 +929,16 @@ test("sessionId claims are tracked per session id: launching s1 does not block s
 test("reconnect auth never overwrites another window's state file; rewrites only if missing or owned", () => {
   const { ctl } = makeCtl();
   ctl.scheduleReconnect = () => {};
-  ctl.handleMessage({ type: "auth_result", ok: true });
+  ctl.handleMessage(authenticated());
   assert.equal(JSON.parse(fs.readFileSync(ctl.attachFile, "utf8")).pid, process.pid);
   const foreign = { pid: process.pid + 100000, deviceId: "dev-1", expiresAt: Date.now() + 3600e3 };
   fs.writeFileSync(ctl.attachFile, JSON.stringify(foreign), "utf8");
   ctl.onSocketClose();
-  ctl.handleMessage({ type: "auth_result", ok: true });
+  ctl.handleMessage(authenticated());
   assert.equal(JSON.parse(fs.readFileSync(ctl.attachFile, "utf8")).pid, foreign.pid, "must not steal another window's state file");
   fs.rmSync(ctl.attachFile);
   ctl.onSocketClose();
-  ctl.handleMessage({ type: "auth_result", ok: true });
+  ctl.handleMessage(authenticated());
   assert.equal(JSON.parse(fs.readFileSync(ctl.attachFile, "utf8")).pid, process.pid, "rewrite when file is missing");
   ctl.shutdown();
 });
@@ -938,12 +946,12 @@ test("reconnect auth never overwrites another window's state file; rewrites only
 test("disconnect before first room_list cancels fallback timer and re-arms on next auth without booting from empty list", async () => {
   const { ctl, spawned } = makeCtl({ dirs: ["D:\\work\\app"] });
   ctl.scheduleReconnect = () => {};
-  ctl.handleMessage({ type: "auth_result", ok: true });
+  ctl.handleMessage(authenticated());
   assert.ok(ctl.bootFallbackTimer);
   ctl.onSocketClose();
   assert.equal(ctl.bootFallbackTimer, null, "disconnect must cancel fallback timer");
   assert.equal(ctl.pendingBoot, true, "dirs remain pending boot");
-  ctl.handleMessage({ type: "auth_result", ok: true });
+  ctl.handleMessage(authenticated());
   assert.ok(ctl.bootFallbackTimer, "re-arm fallback timer after re-auth");
   ctl.handleMessage({ type: "room_list", rooms: [{ id: "r1", cwd: "D:\\work\\app", online: true, deviceId: "dev-1" }] });
   assert.equal(ctl.bootFallbackTimer, null);
@@ -1051,7 +1059,7 @@ test("stale state file: removed if pid is dead or window expired; untouched if a
     ctl.clearStaleState();
     assert.equal(fs.existsSync(ctl.attachFile), false, "stale file with dead pid must be removed");
     // Once cleaned up, this window can write its own state and delete it on exit
-    ctl.handleMessage({ type: "auth_result", ok: true });
+    ctl.handleMessage(authenticated());
     assert.equal(JSON.parse(fs.readFileSync(ctl.attachFile, "utf8")).pid, process.pid);
 
     // Expired window is stale even if its pid happens to be reused
@@ -1065,7 +1073,7 @@ test("stale state file: removed if pid is dead or window expired; untouched if a
       fs.writeFileSync(ctl.attachFile, JSON.stringify({ pid: live.pid, deviceId: "dev-1", expiresAt: Date.now() + 3600e3 }), "utf8");
       ctl.clearStaleState();
       assert.equal(fs.existsSync(ctl.attachFile), true, "state file for live foreign window must remain");
-      ctl.handleMessage({ type: "auth_result", ok: true });
+      ctl.handleMessage(authenticated());
       assert.equal(JSON.parse(fs.readFileSync(ctl.attachFile, "utf8")).pid, live.pid, "must not steal live foreign window state");
     } finally {
       live.kill();
@@ -1075,7 +1083,7 @@ test("stale state file: removed if pid is dead or window expired; untouched if a
   }
 });
 
-// ---------- v4: pairing and device tokens ----------
+// ---------- v5: pairing and device tokens ----------
 
 /** Fake relay socket: records sent frames after open and replies via callback. */
 function fakeRelaySocket(reply) {
@@ -1159,9 +1167,9 @@ test("token file mode: --init / writeEnvVars / --pair tighten existing 0644 .env
   attach.writeEnvVars(rewritten, { PI_REMOTE_DEVICE_TOKEN: "new-token" });
   assert.equal(modeOf(rewritten), "600");
 
-  // --pair writes device token directly (previously the easiest path to miss chmod)
+  // --pair persists a verified profile and private key path.
   const paired = make("paired.env", "PI_REMOTE_RELAY=ws://relay:7001\nPI_REMOTE_DEVICE_ID=d1\n");
-  const { FakeWS } = fakeRelaySocket(() => ({ type: "pair_result", ok: true, accountId: "admin", deviceId: "d1", deviceToken: "secret-token" }));
+  const { FakeWS } = fakeRelaySocket(() => ({ type: "pair_result", proto: 5, ok: true, accountId: "admin", deviceId: "d1", keyRegistered: true }));
   const code = await attach.pairMain({ pair: "ABCDEFGH", relay: "" }, paired, {
     WebSocketImpl: FakeWS,
     platform: "darwin",
@@ -1171,27 +1179,27 @@ test("token file mode: --init / writeEnvVars / --pair tighten existing 0644 .env
   });
   assert.equal(code, 0);
   assert.equal(modeOf(paired), "600");
-  assert.equal(attach.loadConfig(paired, {}).deviceToken, "secret-token");
+  assert.equal(attach.loadConfig(paired, {}).deviceToken, "");
 });
 
-test("attach auth frame: uses device auth when deviceToken is present, keeping shared token", () => {
+test("attach auth frame: uses device auth without also sending a shared token", () => {
   const f = attach.attachAuthFrame({ token: "lt", deviceId: "d1", deviceToken: "dt", platform: "darwin" });
   assert.deepEqual(
     { proto: f.proto, kind: f.client.kind, platform: f.client.platform, deviceId: f.deviceId, deviceToken: f.deviceToken, token: f.token },
-    { proto: 4, kind: "attach", platform: "macos", deviceId: "d1", deviceToken: "dt", token: "lt" },
+    { proto: 5, kind: "attach", platform: "macos", deviceId: "d1", deviceToken: "dt", token: undefined },
   );
-  assert.deepEqual(f.caps, ["err.v4", "device.token", "session.files", "fs.browse", "device.ops", "session.file_ops", "session.preview", "session.resync", "session.batch", "session.preview-status"]);
-  const legacy = attach.attachAuthFrame({ token: "lt", deviceId: "d1", platform: "win32" });
-  assert.equal("deviceToken" in legacy, false);
-  assert.equal(legacy.client.platform, "windows");
+  assert.deepEqual(f.caps, ["err.v5", "device.token", "session.files", "fs.browse", "device.ops", "session.file_ops", "session.preview", "session.resync", "session.batch", "session.preview-status", "usage.activity.v1", "usage.cancel"]);
+  const shared = attach.attachAuthFrame({ token: "lt", deviceId: "d1", platform: "win32" });
+  assert.equal("deviceToken" in shared, false);
+  assert.equal(shared.client.platform, "windows");
 });
 
-test("--pair: sends existing deviceId, writes id and token to .env without printing token", async () => {
+test("--pair: sends existing deviceId, persists the confirmed identity without printing private credentials", async () => {
   const dir = tmpDir();
   const envPath = path.join(dir, ".env");
   fs.writeFileSync(envPath, "PI_REMOTE_RELAY=ws://relay:7001\nPI_REMOTE_TOKEN=lt\nPI_REMOTE_DEVICE_ID=keep-me\nPI_REMOTE_DEVICE_NAME=Study Mac\n", "utf8");
   const { FakeWS, seen } = fakeRelaySocket((frame) =>
-    frame.type === "pair" ? { type: "pair_result", ok: true, accountId: "admin", deviceId: "keep-me", deviceToken: "secret-token" } : null,
+    frame.type === "pair" ? { type: "pair_result", proto: 5, ok: true, accountId: "admin", deviceId: "keep-me", keyRegistered: true } : null,
   );
   const lines = [];
   const code = await attach.pairMain({ pair: "ABCDEFGH", relay: "" }, envPath, {
@@ -1202,9 +1210,9 @@ test("--pair: sends existing deviceId, writes id and token to .env without print
     writeErr: (l) => lines.push(l),
   });
   assert.equal(code, 0, lines.join("\n"));
-  // Since Phase 1, pair frame carries keys{signPub, boxPub, pop} (older relays ignore it); rest matches legacy shape
+  // A key registration always identifies its protocol and signed code.
   const { keys: frameKeys, ...frameRest } = seen[0];
-  assert.deepEqual(frameRest, { type: "pair", proto: 4, code: "ABCDEFGH", device: { id: "keep-me", name: "Study Mac", platform: "macos" } });
+  assert.deepEqual(frameRest, { type: "pair", proto: 5, code: "ABCDEFGH", device: { id: "keep-me", name: "Study Mac", platform: "macos" } });
   assert.ok(frameKeys && frameKeys.signPub && frameKeys.boxPub && frameKeys.pop, "pair frame must carry public keys and PoP");
   const keyFile = path.join(dir, "pi-remote-device.key.json");
   const savedKeys = JSON.parse(fs.readFileSync(keyFile, "utf8"));
@@ -1218,27 +1226,28 @@ test("--pair: sends existing deviceId, writes id and token to .env without print
   assert.equal(popOk, true, "PoP must verify independently (matching relay)");
   const cfg = attach.loadConfig(envPath, {});
   assert.equal(cfg.deviceId, "keep-me");
-  assert.equal(cfg.deviceToken, "secret-token");
-  assert.equal(cfg.token, "lt", "shared token kept during compatibility period");
-  assert.equal(lines.join("\n").includes("secret-token"), false, "token must never appear in terminal output");
+  assert.equal(cfg.deviceToken, "");
+  assert.equal(cfg.token, "lt", "preserve the explicitly configured local credential");
+  assert.ok(!lines.join("\n").includes(savedKeys.sign.priv), "credentials must never appear in terminal output");
 });
 
 test("--pair: fresh host pairs without .env using --relay; failure exits 1 with reason", async () => {
   const dir = tmpDir();
   const envPath = path.join(dir, ".env");
-  const ok = fakeRelaySocket(() => ({ type: "pair_result", ok: true, deviceId: "new-dev", deviceToken: "t" }));
+  const ok = fakeRelaySocket(() => ({ type: "pair_result", proto: 5, ok: true, accountId: "admin", deviceId: "new-dev", keyRegistered: true }));
   const quiet = { writeOut: () => {}, writeErr: () => {}, env: {}, platform: "win32" };
   assert.equal(await attach.pairMain({ pair: "ABCDEFGH", relay: "ws://r:7001" }, envPath, { ...quiet, WebSocketImpl: ok.FakeWS }), 0);
   assert.equal(ok.seen[0].device.id, undefined, "let relay generate deviceId when omitted");
   assert.equal(ok.seen[0].device.name, "Windows");
   const cfg = attach.loadConfig(envPath, {}, "win32");
-  assert.deepEqual([cfg.relay, cfg.deviceId, cfg.deviceToken, cfg.deviceName], ["ws://r:7001", "new-dev", "t", "Windows"]);
+  assert.deepEqual([cfg.relay, cfg.deviceId, cfg.deviceToken, cfg.deviceName], ["ws://r:7001", "new-dev", "", "Windows"]);
 
   const errs = [];
+  const unpaired = tmpDir();
   const expired = fakeRelaySocket(() => ({ type: "pair_result", ok: false, code: "pair_expired", error: "Pairing code expired. Please generate a new one" }));
-  assert.equal(await attach.pairMain({ pair: "ABCDEFGH", relay: "ws://r:7001" }, path.join(dir, "x.env"), { ...quiet, writeErr: (l) => errs.push(l), WebSocketImpl: expired.FakeWS }), 1);
+  assert.equal(await attach.pairMain({ pair: "ABCDEFGH", relay: "ws://r:7001" }, path.join(unpaired, "x.env"), { ...quiet, writeErr: (l) => errs.push(l), WebSocketImpl: expired.FakeWS }), 1);
   assert.match(errs.join("\n"), /pair_expired/);
-  assert.equal(fs.existsSync(path.join(dir, "x.env")), false, "failure must not write file");
+  assert.equal(fs.existsSync(path.join(unpaired, "x.env")), false, "failure must not write file");
 
   const old = fakeRelaySocket(() => ({ type: "error", code: "unknown_type", message: "Unknown message type: pair" }));
   const r = await attach.requestPairing({ relay: "ws://r:7001", code: "ABCDEFGH", WebSocketImpl: old.FakeWS, platform: "darwin" });
@@ -1254,11 +1263,11 @@ test("revoked device token exits with code 1 and prints re-pair command", () => 
   ctl.handleMessage({ type: "auth_result", ok: false, code: "device_revoked", error: "This device has been revoked. Please pair again." });
   assert.deepEqual(codes, [1]);
   assert.match(logs.join("\n"), /attach\.sh --pair/);
-  const legacy = makeCtl();
-  legacy.ctl.handleMessage({ type: "auth_result", ok: true, auth: "legacy" });
-  legacy.ctl.connected = true;
-  assert.match(legacy.ctl.statusLine(), /shared token \(pairing recommended\)/);
-  legacy.ctl.shutdown();
+  const shared = makeCtl();
+  shared.ctl.handleMessage(authenticated({ auth: "shared" }));
+  shared.ctl.connected = true;
+  assert.match(shared.ctl.statusLine(), /shared token \(pairing recommended\)/);
+  shared.ctl.shutdown();
 });
 
 test("macOS / Linux keep-awake spawns caffeinate / systemd-inhibit, marks status line, kills on shutdown; failure is non-fatal", () => {
@@ -1269,21 +1278,21 @@ test("macOS / Linux keep-awake spawns caffeinate / systemd-inhibit, marks status
     children.push(child);
     return child;
   };
-  const { ctl, logs } = makeCtl({ platform: "darwin", keepAwake: true, spawnImpl: fakeSpawn });
+  const { ctl, logs } = makeCtl({ platform: "darwin", deviceToken: "dev-token", keepAwake: true, spawnImpl: fakeSpawn });
   ctl.armKeepAwake();
   ctl.armKeepAwake();
   assert.equal(children.length, 1, "spawn only one keep-awake helper");
   assert.deepEqual([children[0].file, children[0].args], ["caffeinate", ["-i", "-w", String(process.pid)]]);
   assert.equal(children[0].opts.stdio, "ignore");
   assert.match(logs.join("\n"), /PI_REMOTE_KEEP_AWAKE=0/);
-  ctl.handleMessage({ type: "auth_result", ok: true, auth: "token" });
+  ctl.handleMessage(authenticated({ auth: "token", deviceId: "dev-1" }));
   ctl.connected = true;
   assert.match(ctl.statusLine(), /0 active sessions · keep awake/);
   ctl.shutdown();
   assert.equal(children[0].killed, 1, "closing window releases sleep lock");
   assert.equal(ctl.awakeChild, null);
 
-  const broken = makeCtl({ platform: "darwin", keepAwake: true, spawnImpl: fakeSpawn });
+  const broken = makeCtl({ platform: "darwin", deviceToken: "dev-token", keepAwake: true, spawnImpl: fakeSpawn });
   broken.ctl.armKeepAwake();
   children[1].handlers.error(new Error("spawn caffeinate ENOENT"));
   assert.equal(broken.ctl.awakeChild, null);
@@ -1479,7 +1488,7 @@ function writeSessionFile(root, id, opts = {}) {
 /** Host-platform controller (delete/browse tests cannot rely on makeCtl's default win32 path rules). */
 function p9Ctl(extra = {}) {
   const made = makeCtl({ platform: process.platform, ...extra });
-  made.ctl.authed = true;
+  connectCatalog(made.ctl, made.frames);
   return made;
 }
 
@@ -1610,86 +1619,21 @@ test("unknown commands immediately reply unknown_command so relay does not wait"
   assert.match(result.error, /delete_forever/);
 });
 
-test("onDeleteSession: prefers trash, returns data.method, and emits removed", async (t) => {
-  const root = tmpSessionRoot(t);
-  withFakeTrash(t);
-  const file = writeSessionFile(root, "s1");
-  const { ctl, frames } = p9Ctl();
-  await ctl.onDeleteSession({ id: "cmd-1", args: { sessionId: "s1" } });
-  assert.equal(fs.existsSync(file), false);
-  const result = lastResult(frames);
-  assert.equal(result.ok, true);
-  assert.equal(result.status, "deleted");
-  assert.equal(result.data.method, "trash");
-  assert.ok(frames.some((f) => f.type === "session_manifest" && f.full === false && Array.isArray(f.removed) && f.removed.includes("s1")));
-});
-
-test("onDeleteSession: returns method=unlink when trash is absent", async (t) => {
-  const root = tmpSessionRoot(t);
-  withoutTrashOnPath(t);
-  writeSessionFile(root, "s2");
-  const { ctl, frames } = p9Ctl();
-  await ctl.onDeleteSession({ id: "cmd-2", args: { sessionId: "s2" } });
-  assert.equal(lastResult(frames).data.method, "unlink");
-});
-
-test("onDeleteSession: online room -> session_running, leaves file untouched", async (t) => {
-  const root = tmpSessionRoot(t);
-  withoutTrashOnPath(t);
-  const file = writeSessionFile(root, "s3");
-  const { ctl, frames } = p9Ctl();
-  ctl.onlineRooms = [{ id: "s3", cwd: "/x", online: true }];
-  await ctl.onDeleteSession({ id: "cmd-3", args: { sessionId: "s3" } });
-  const result = lastResult(frames);
-  assert.equal(result.ok, false);
-  assert.equal(result.code, "session_running");
-  assert.equal(fs.existsSync(file), true);
-});
-
-test("onDeleteSession: missing file -> already_deleted and emits removed", async (t) => {
-  tmpSessionRoot(t);
-  withoutTrashOnPath(t);
-  const { ctl, frames } = p9Ctl();
-  await ctl.onDeleteSession({ id: "cmd-4", args: { sessionId: "gone" } });
-  const result = lastResult(frames);
-  assert.equal(result.ok, true);
-  assert.equal(result.status, "already_deleted");
-  assert.equal(result.data.method, null);
-  assert.ok(frames.some((f) => f.type === "session_manifest" && f.removed && f.removed.includes("gone")));
-});
-
-test("onDeleteSession: symlink pointing outside root -> rejected as out of bounds", async (t) => {
-  const root = tmpSessionRoot(t);
-  withoutTrashOnPath(t);
-  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "pi-attach-outside-"));
-  t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
-  const outsideFile = writeSessionFile(outside, "evil", { dirName: "." });
-  fs.symlinkSync(outside, path.join(root, "--linked--"), "dir");
-  const { ctl, frames } = p9Ctl();
-  await ctl.onDeleteSession({ id: "cmd-5", args: { sessionId: "evil" } });
-  const result = lastResult(frames);
-  assert.equal(result.ok, false);
-  assert.equal(result.code, "bad_args");
-  assert.match(result.error, /out of bounds/i);
-  assert.equal(fs.existsSync(outsideFile), true, "files outside root must not be deleted");
-});
-
-test("onDeleteSession: invalid id -> bad_args", async (t) => {
-  tmpSessionRoot(t);
-  const { ctl, frames } = p9Ctl();
-  for (const bad of ["../../etc/passwd", "a b", "", "x".repeat(201)]) {
-    await ctl.onDeleteSession({ id: "cmd-6", args: { sessionId: bad } });
-    assert.equal(lastResult(frames).code, "bad_args", JSON.stringify(bad));
+test("retired file commands cannot select a path or bypass a file revision", () => {
+  const { ctl, frames } = makeCtl();
+  for (const command of ["rename_session_file", "export_session_file", "fork_session_file", "delete_session"]) {
+    ctl.handleMessage({ type: "command", command, id: "old", args: { sessionId: "one", pathHint: "one.jsonl" } });
+    assert.equal(frames.at(-1).code, "unknown_command");
   }
+  assert.equal("resolveSessionFileInRoot" in ctl, false);
 });
 
-test("reverse scan: deleted files emit removed; new/modified files emit manifest row + session_archive", async (t) => {
+test("reverse scan sends only metadata or verified removals until a preview request", async (t) => {
   const root = tmpSessionRoot(t);
   withoutTrashOnPath(t);
   const f1 = writeSessionFile(root, "s1");
   const { ctl, frames } = p9Ctl();
-  ctl.publishLibrary();
-  await new Promise((r) => setTimeout(r, 120));
+  await ctl.publishLibrary();
   const full = frames.find((f) => f.type === "session_manifest" && f.full === true);
   assert.ok(full, "full manifest sent after auth");
   assert.equal(full.scope, "device");
@@ -1707,7 +1651,10 @@ test("reverse scan: deleted files emit removed; new/modified files emit manifest
   const added = frames.find((f) => f.type === "session_manifest" && f.sessions && f.sessions.length === 1 && f.sessions[0].id === "s2");
   assert.ok(added, "new file emits incremental manifest row");
   assert.equal(added.full, false);
-  assert.ok(frames.some((f) => f.type === "session_archive" && f.session && f.session.id === "s2"), "new file emits body archive");
+  assert.ok(!frames.some(f => f.type === "session_archive"));
+  await preview(ctl, "s2");
+  assert.equal(frames.at(-1).fileRevision, added.sessions[0].fileRevision);
+  assert.equal(frames.at(-1).session.id, "s2");
 
   frames.length = 0;
   const bumped = new Date(Date.now() + 60_000);
@@ -1855,7 +1802,7 @@ test("planLaunch: cwd inside browse root is allowed for remote launch; outside s
 test("harness_start: new folder under browse root launches; outside returns cwd_not_allowed", async (t) => {
   const { rootReal } = tmpBrowseRoot(t);
   const inside = path.join(rootReal, "new-folder");
-  const { ctl, frames, spawned } = p9Ctl({ browseRoots: [rootReal], existsDir: () => true, launchWaitMs: 0 });
+  const { ctl, frames, spawned } = p9Ctl({ browseRoots: [rootReal], launcher: "hidden", existsDir: () => true, launchWaitMs: 0 });
   await ctl.onHarness({ id: "h1", args: { cwd: inside } });
   const started = lastResult(frames);
   assert.equal(started.ok, true);
@@ -1901,91 +1848,51 @@ function touchSessionFile(file, ms) {
 
 const FRAMES_TYPE = (frames, type) => frames.filter((f) => f.type === type);
 
-test("P1-1 + BUG-4: online session mtime changes emit no frames during scan (extension reports them)", async (t) => {
+test("attach remains the only catalog writer while a live room is open", async (t) => {
   const root = tmpSessionRoot(t);
   withoutTrashOnPath(t);
   const file = writeSessionFile(root, "s1");
   const { ctl, frames } = p9Ctl();
   ctl.onlineRooms = [{ id: "s1", cwd: os.tmpdir(), online: true }];
-  ctl.publishLibrary();
-  await new Promise((r) => setTimeout(r, 120));
+  await ctl.publishLibrary();
   frames.length = 0;
 
   touchSessionFile(file, Date.now() + 60_000);
   await ctl.rescanOnce();
-  // BUG-4: online sessions are reported by the extension (body travels over the live room stream), so scan skips them
-  // without reading or emitting manifest rows, avoiding full readFileSync + parse every 30s on large sessions.
-  assert.equal(FRAMES_TYPE(frames, "session_manifest").length, 0, "scan skips manifest row for online session");
-  assert.equal(FRAMES_TYPE(frames, "session_archive").length, 0, "scan skips archive for online session");
+  const rows = FRAMES_TYPE(frames, "session_manifest");
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].sessions[0].active, true);
+  assert.equal(rows[0].sequence, 2);
+  assert.equal(FRAMES_TYPE(frames, "session_archive").length, 0);
 });
 
-test("P1-1: offline session mtime changes resend archive at most once per 10 minutes", async (t) => {
+test("file revisions distinguish replacements even with identical metadata and timestamps", async t => {
   const root = tmpSessionRoot(t);
-  withoutTrashOnPath(t);
   const file = writeSessionFile(root, "s1");
   const { ctl, frames } = p9Ctl();
-  ctl.publishLibrary();
-  await new Promise((r) => setTimeout(r, 120));
-
-  // Push last archive timestamp 11 minutes into the past -> allow one resend
-  ctl.archiveSentAt.set("s1", Date.now() - 11 * 60 * 1000);
-  frames.length = 0;
-  touchSessionFile(file, Date.now() + 60_000);
+  const mtime = Date.now() - 60_000;
+  touchSessionFile(file, mtime);
+  await ctl.publishLibrary();
+  const original = frames[0].sessions[0];
+  const tmp = file + ".new";
+  fs.writeFileSync(tmp, fs.readFileSync(file, "utf8").replace('"hi"', '"yo"'));
+  touchSessionFile(tmp, mtime);
+  fs.renameSync(tmp, file);
   await ctl.rescanOnce();
-  assert.equal(FRAMES_TYPE(frames, "session_archive").length, 1, "resends archive once after offline edit");
-
-  // Modify again within 10 minutes: still emit manifest row, skip archive
-  frames.length = 0;
-  touchSessionFile(file, Date.now() + 120_000);
-  await ctl.rescanOnce();
-  const again = FRAMES_TYPE(frames, "session_manifest");
-  assert.equal(again.length, 1, "manifest row is still sent");
-  // BUG-4: scan rows omit active so running/active markers are not cleared (manifestRow defaults active:false)
-  assert.equal("active" in again[0].sessions[0], false, "scan row omits active field");
-  assert.equal(FRAMES_TYPE(frames, "session_archive").length, 0, "archive suppressed within 10 minutes");
+  const updated = frames[1].sessions[0];
+  assert.notEqual(updated.fileRevision, original.fileRevision);
+  assert.equal(updated.updatedAt, original.updatedAt);
+  assert.equal(updated.sizeBytes, original.sizeBytes);
+  assert.ok(!frames.some(frame => frame.type === "session_archive"));
+  await preview(ctl, "s1", "expired", original.fileRevision);
+  assert.equal(frames.at(-1).code, "session_switched");
+  assert.equal(frames.at(-1).fileRevision, original.fileRevision);
+  await preview(ctl, "s1", "current", updated.fileRevision);
+  assert.equal(frames.at(-1).session.messages.at(-1).text, "yo");
+  ctl.stopRescan();
 });
 
-test("P1-3: pathHint pointing to a real session file outside root -> session_outside_root without removed", async (t) => {
-  tmpSessionRoot(t);
-  withoutTrashOnPath(t);
-  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "pi-attach-p1n3-"));
-  t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
-  const file = writeSessionFile(outside, "s1", { dirName: "." });
-  const { ctl, frames } = p9Ctl();
-  await ctl.onDeleteSession({ id: "c1", args: { sessionId: "s1", pathHint: file } });
-  const result = lastResult(frames);
-  assert.equal(result.ok, false);
-  assert.equal(result.code, "session_outside_root");
-  assert.match(result.error, /not in the device's session directory/i);
-  assert.equal(FRAMES_TYPE(frames, "session_manifest").length, 0, "does not emit removed (relay keeps copy)");
-  assert.equal(fs.existsSync(file), true, "file outside root is not deleted");
-});
-
-test("P1-3: missing or unrelated hint permits absence, a matching file deeper inside the root does not", async (t) => {
-  const root = tmpSessionRoot(t);
-  withoutTrashOnPath(t);
-  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "pi-attach-p1n3b-"));
-  t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
-  // Name does not match this id: must not be treated as session_outside_root even if it exists outside root
-  const wrongName = writeSessionFile(outside, "other", { dirName: "." });
-  // A matching nested file exists. Never report absence or remove the relay copy.
-  const deep = path.join(root, "--proj--", "deep");
-  fs.mkdirSync(deep, { recursive: true });
-  const deepFile = path.join(deep, "1700000000000_s2.jsonl");
-  fs.writeFileSync(deepFile, "{}\n");
-  const { ctl, frames } = p9Ctl();
-  await ctl.onDeleteSession({ id: "c2", args: { sessionId: "s1", pathHint: wrongName } });
-  assert.equal(lastResult(frames).ok, true);
-  assert.equal(lastResult(frames).status, "already_deleted");
-  await ctl.onDeleteSession({ id: "c3", args: { sessionId: "s1", pathHint: path.join(outside, "nope.jsonl") } });
-  assert.equal(lastResult(frames).status, "already_deleted");
-  await ctl.onDeleteSession({ id: "c4", args: { sessionId: "s2", pathHint: deepFile } });
-  assert.equal(lastResult(frames).code, "session_switched");
-  assert.equal(frames.some(f => f.removed?.includes("s2")), false);
-  assert.equal(fs.existsSync(deepFile), true, "unseen file is left untouched");
-});
-
-test("P1-4: unreadable session file still appears in scope=device full manifest (prevents spurious tombstone)", async (t) => {
+test("an unreadable file prevents implicit removals and is never published as a verified file", async (t) => {
   if (process.platform === "win32") return; // chmod 000 semantics differ on Windows
   if (typeof process.getuid === "function" && process.getuid() === 0) return; // root can still read it
   const root = tmpSessionRoot(t);
@@ -1995,20 +1902,19 @@ test("P1-4: unreadable session file still appears in scope=device full manifest 
   fs.chmodSync(bad, 0o000);
   try {
     const { ctl, frames } = p9Ctl();
-    ctl.publishLibrary();
-    await new Promise((r) => setTimeout(r, 120));
+    await ctl.publishLibrary();
     const full = frames.find((f) => f.type === "session_manifest" && f.full === true);
     assert.ok(full, "full manifest emitted");
     const ids = full.sessions.map((row) => row.id).sort();
-    assert.deepEqual(ids, ["bad", "ok"], "unreadable file remains in manifest");
-    const badRow = full.sessions.find((row) => row.id === "bad");
-    assert.equal(badRow.path, bad, "includes path");
-    // BUG-2: fallback row includes only id + path + updatedAt; other fields must stay undefined so relay's _sessionFrom
-    // does not overwrite indexed name/cwd/messageCount/size/createdAt with empty values.
-    assert.deepEqual(Object.keys(badRow).sort(), ["id", "path", "updatedAt"], "fallback row has only id/path/updatedAt");
-    // R3-1: updatedAt must use the file's real mtime so relay does not show an unreadable session as "Just now".
-    assert.equal(badRow.updatedAt, fs.statSync(bad).mtimeMs, "updatedAt uses file mtime");
-    assert.equal(FRAMES_TYPE(frames, "session_archive").length, 1, "archive sent only for readable file");
+    assert.deepEqual(ids, ["ok"]);
+    assert.equal(full.truncated, true);
+    assert.equal(full.batch.total, 1);
+    assert.equal(ctl.libraryIncomplete, true);
+    assert.equal(FRAMES_TYPE(frames, "session_archive").length, 0);
+    fs.chmodSync(bad, 0o600);
+    await ctl.rescanOnce();
+    assert.equal(frames.at(-1).truncated, false);
+    assert.deepEqual(frames.at(-1).sessions.map(row => row.id).sort(), ["bad", "ok"]);
   } finally {
     fs.chmodSync(bad, 0o600);
   }
@@ -2201,7 +2107,7 @@ test("corrupt key file: throws loudly without overwriting (bad JSON / mismatched
 
 test("ACK storage: round-trip, preserves concurrent edits, idempotent ensure, first-device branches", () => {
   const dir = tmpDir();
-  const ctx = attach.ensureDeviceKeys(path.join(dir, ".env"), { env: {} });
+  const ctx = attach.ensureDeviceKeys(path.join(dir, ".env"), { env: {}, deviceId: "d1" });
   const ack1 = nodeCrypto.randomBytes(32).toString("base64");
   let keys = attach.storeAccountAck(ctx.file, "admin", ack1);
   assert.equal(attach.accountAckOf(keys, "admin"), ack1);
@@ -2224,7 +2130,7 @@ test("ACK storage: round-trip, preserves concurrent edits, idempotent ensure, fi
   // finalizePairKeys: if ackFp / grant / hasKeyHolder is present -> do not mint; if all absent -> mint locally.
   const fresh = () => {
     const d = tmpDir();
-    return attach.ensureDeviceKeys(path.join(d, ".env"), { env: {} });
+    return attach.ensureDeviceKeys(path.join(d, ".env"), { env: {}, deviceId: "d1" });
   };
   const c1 = fresh();
   attach.finalizePairKeys(c1, { accountId: "admin", ackFp: "0123456789abcdef" });
@@ -2248,7 +2154,7 @@ test("--pair key mode: keyRegistered pairs without token, writes only key path t
   const envPath = path.join(dir, ".env");
   fs.writeFileSync(envPath, "PI_REMOTE_RELAY=ws://relay:7001\nPI_REMOTE_DEVICE_" + "TOKEN=" + "stale-token" + "\n", "utf8");
   const { FakeWS, seen } = fakeRelaySocket((frame) =>
-    frame.type === "pair" ? { type: "pair_result", ok: true, accountId: "admin", deviceId: "dev-key-1", keyRegistered: true } : null,
+    frame.type === "pair" ? { type: "pair_result", proto: 5, ok: true, accountId: "admin", deviceId: "dev-key-1", keyRegistered: true } : null,
   );
   const lines = [];
   const code = await attach.pairMain({ pair: "ABCDEFGH", relay: "" }, envPath, {
@@ -2282,7 +2188,7 @@ test("--pair key mode: skips self-minting ACK when relay returns ackFp", async (
   const dir = tmpDir();
   const envPath = path.join(dir, ".env");
   const { FakeWS } = fakeRelaySocket((frame) =>
-    frame.type === "pair" ? { type: "pair_result", ok: true, accountId: "admin", deviceId: "dev-key-2", keyRegistered: true, ackFp: "0123456789abcdef" } : null,
+    frame.type === "pair" ? { type: "pair_result", proto: 5, ok: true, accountId: "admin", deviceId: "dev-key-2", keyRegistered: true, ackFp: "0123456789abcdef" } : null,
   );
   const lines = [];
   const code = await attach.pairMain({ pair: "ABCDEFGH", relay: "ws://r:7001" }, envPath, {
@@ -2297,14 +2203,21 @@ test("--pair key mode: skips self-minting ACK when relay returns ackFp", async (
   assert.equal(keys.contentKeys, undefined, "does not mint locally when account already has an ACK");
 });
 
-test("pair_result dual shape: accepts token reply even when deviceKeys are sent (legacy relay compat)", async () => {
+test("a signed pairing cannot be downgraded to a token or an unversioned response", async () => {
   const dir = tmpDir();
   const ctx = attach.ensureDeviceKeys(path.join(dir, ".env"), { env: {} });
-  const tok = fakeRelaySocket(() => ({ type: "pair_result", ok: true, accountId: "admin", deviceId: "d1", deviceToken: "tok-1" }));
+  const tok = fakeRelaySocket(() => ({ type: "pair_result", proto: 5, ok: true, accountId: "admin", deviceId: "d1", deviceToken: "tok-1" }));
   const r1 = await attach.requestPairing({ relay: "ws://r:7001", code: "ABCDEFGH", deviceKeys: ctx.keys, WebSocketImpl: tok.FakeWS, platform: "darwin" });
-  assert.deepEqual([r1.ok, r1.deviceToken, !!r1.keyRegistered], [true, "tok-1", false]);
-  assert.ok(tok.seen[0].keys.pop, "frame still carries keys (legacy relay ignores unknown fields)");
-  const key = fakeRelaySocket(() => ({ type: "pair_result", ok: true, deviceId: "d2", keyRegistered: true, hasKeyHolder: true }));
+  assert.deepEqual([r1.ok, r1.code], [false, "unsupported"]);
+  assert.ok(tok.seen[0].keys.pop);
+  const token = await attach.requestPairing({ relay: "ws://r:7001", code: "ABCDEFGH", WebSocketImpl: tok.FakeWS });
+  assert.equal(token.deviceToken, "tok-1", "an explicitly token-only request remains valid");
+  for (const proto of [undefined, 4]) {
+    const invalid = fakeRelaySocket(() => ({ type: "pair_result", proto, ok: true, accountId: "admin", deviceId: "d1", keyRegistered: true }));
+    const refused = await attach.requestPairing({ relay: "ws://r:7001", code: "ABCDEFGH", deviceKeys: ctx.keys, WebSocketImpl: invalid.FakeWS });
+    assert.equal(refused.ok, false);
+  }
+  const key = fakeRelaySocket(() => ({ type: "pair_result", proto: 5, ok: true, accountId: "admin", deviceId: "d2", keyRegistered: true, hasKeyHolder: true }));
   const r2 = await attach.requestPairing({ relay: "ws://r:7001", code: "ABCDEFGH", deviceKeys: ctx.keys, WebSocketImpl: key.FakeWS, platform: "darwin" });
   assert.deepEqual([r2.ok, r2.keyRegistered, r2.deviceToken], [true, true, ""], "tokenless key reply succeeds");
   assert.equal(r2.hasKeyHolder, true, "hasKeyHolder propagated as-is");
@@ -2314,7 +2227,7 @@ test("--pair key mode: hasKeyHolder=true skips ACK minting and states request-on
   const dir = tmpDir();
   const envPath = path.join(dir, ".env");
   const { FakeWS } = fakeRelaySocket((frame) =>
-    frame.type === "pair" ? { type: "pair_result", ok: true, accountId: "admin", deviceId: "dev-key-3", keyRegistered: true, hasKeyHolder: true } : null,
+    frame.type === "pair" ? { type: "pair_result", proto: 5, ok: true, accountId: "admin", deviceId: "dev-key-3", keyRegistered: true, hasKeyHolder: true } : null,
   );
   const lines = [];
   const code = await attach.pairMain({ pair: "ABCDEFGH", relay: "ws://r:7001" }, envPath, {
@@ -2352,8 +2265,8 @@ test("--link key mode: pair_request supplies code + keys/pop, checkDigits comes 
       if (frame.type === "pair_request") {
         // Relay adopts device-generated code and returns display format + SAS checkDigits.
         const disp = frame.code.slice(0, 4) + "-" + frame.code.slice(4);
-        setImmediate(() => this.handlers.message(JSON.stringify({ type: "pair_request_result", ok: true, code: disp, expiresAt: Date.now() + 60000, checkDigits: "07" })));
-        setImmediate(() => this.handlers.message(JSON.stringify({ type: "pair_result", ok: true, accountId: "admin", deviceId: "dev-link", keyRegistered: true })));
+        setImmediate(() => this.handlers.message(JSON.stringify({ type: "pair_request_result", proto: 5, ok: true, code: disp, expiresAt: Date.now() + 60000, checkDigits: "07" })));
+        setImmediate(() => this.handlers.message(JSON.stringify({ type: "pair_result", proto: 5, ok: true, accountId: "admin", deviceId: "dev-link", keyRegistered: true })));
       }
     }
     close() {}
@@ -2381,7 +2294,7 @@ test("--link key mode: pair_request supplies code + keys/pop, checkDigits comes 
 test("--pair: display-format code (XXXX-XXXX) is normalized before signing pop", async () => {
   const dir = tmpDir();
   const ctx = attach.ensureDeviceKeys(path.join(dir, ".env"), { env: {} });
-  const { FakeWS, seen } = fakeRelaySocket(() => ({ type: "pair_result", ok: true, deviceId: "d3", deviceToken: "t3" }));
+  const { FakeWS, seen } = fakeRelaySocket(() => ({ type: "pair_result", proto: 5, ok: true, accountId: "admin", deviceId: "d3", keyRegistered: true }));
   const r = await attach.requestPairing({ relay: "ws://r:7001", code: "abcd-efgh", deviceKeys: ctx.keys, WebSocketImpl: FakeWS, platform: "darwin" });
   assert.equal(r.ok, true);
   assert.equal(seen[0].code, "ABCDEFGH", "frame carries normalized bare code");
@@ -2404,7 +2317,7 @@ test("--doctor: shows identity key fingerprint without printing private key or A
   await attach.doctorMain({}, envPath, baseOpts(lines1));
   assert.ok(lines1.some((l) => l.includes("Device identity key") && l.includes("Not generated yet")), lines1.join("\n"));
 
-  const ctx = attach.ensureDeviceKeys(envPath, { env: {} });
+  const ctx = attach.ensureDeviceKeys(envPath, { env: {}, deviceId: "d1" });
   attach.storeAccountAck(ctx.file, "admin", nodeCrypto.randomBytes(32).toString("base64"));
   const keysNow = attach.loadDeviceKeys(ctx.file);
   const lines2 = [];
@@ -2448,7 +2361,7 @@ test("attach key mode: answers auth_challenge with auth_response; keyless contro
   const payload = Buffer.concat([Buffer.from("pi-remote-auth-v1", "utf8"), Buffer.from("dev-1", "utf8"), relayNonce, Buffer.from(ctl.pendingClientNonce, "base64")]);
   const pub = nodeCrypto.createPublicKey({ key: Buffer.from(ctx.keys.sign.pub, "base64"), format: "der", type: "spki" });
   assert.equal(nodeCrypto.verify(null, payload, pub, Buffer.from(resp.sig, "base64")), true);
-  ctl.handleMessage({ type: "auth_result", ok: true, auth: "key", deviceId: "dev-1" });
+  ctl.handleMessage(authenticated({ auth: "key", deviceId: "dev-1" }));
   assert.equal(ctl.authed, true);
   assert.equal(ctl.authMode, "key");
   ctl.shutdown();
@@ -2557,8 +2470,9 @@ test("session_archive flow: a device holding the ACK publishes sealed archives",
   const root = tmpSessionRoot(t);
   writeMarkerSessionFile(root, "sealed-flow");
   const { ctl, frames } = p9Ctl({ deviceKeys: { contentKeys: { admin: ARCHIVE_ACK_B64 } } });
-  ctl.publishLibrary();
-  await new Promise((r) => setTimeout(r, 120));
+  await ctl.publishLibrary();
+  assert.ok(!frames.some(frame => frame.type === "session_archive"));
+  await preview(ctl, "sealed-flow");
   const frame = frames.find((f) => f.type === "session_archive" && f.session && f.session.id === "sealed-flow");
   assert.ok(frame, "archive frame was published");
   assert.equal(frame.session.enc, 1);
@@ -2581,8 +2495,9 @@ test("session_archive flow: an ACK persisted to the key file after startup is pi
   // The window started with no keys at all; the ACK only exists in the file
   // (the extension persisted it there after a content_key_grant).
   const { ctl, frames } = p9Ctl({ deviceKeys: null, keyFilePath: keyFile });
-  ctl.publishLibrary();
-  await new Promise((r) => setTimeout(r, 120));
+  await ctl.publishLibrary();
+  assert.ok(!frames.some(frame => frame.type === "session_archive"));
+  await preview(ctl, "sealed-late");
   const frame = frames.find((f) => f.type === "session_archive" && f.session && f.session.id === "sealed-late");
   assert.ok(frame, "archive frame was published");
   assert.equal(frame.session.enc, 1, "fresh key-file read finds the ACK and seals");
@@ -2590,12 +2505,13 @@ test("session_archive flow: an ACK persisted to the key file after startup is pi
   ctl.shutdown();
 });
 
-test("session_archive flow: a legacy token device keeps publishing plaintext archives", async (t) => {
+test("session_archive flow: a plaintext device provides a requested archive", async (t) => {
   const root = tmpSessionRoot(t);
   writeMarkerSessionFile(root, "plain-flow");
   const { ctl, frames } = p9Ctl();
-  ctl.publishLibrary();
-  await new Promise((r) => setTimeout(r, 120));
+  await ctl.publishLibrary();
+  assert.ok(!frames.some(frame => frame.type === "session_archive"));
+  await preview(ctl, "plain-flow");
   const frame = frames.find((f) => f.type === "session_archive" && f.session && f.session.id === "plain-flow");
   assert.ok(frame, "archive frame was published");
   assert.equal(frame.session.enc, undefined);
@@ -2644,8 +2560,7 @@ test("session_manifest flow: a device holding the ACK publishes sealed manifest 
   const root = tmpSessionRoot(t);
   writeMarkerSessionFile(root, "sealed-manifest");
   const { ctl, frames } = p9Ctl({ deviceKeys: { contentKeys: { admin: ARCHIVE_ACK_B64 } } });
-  ctl.publishLibrary();
-  await new Promise((r) => setTimeout(r, 120));
+  await ctl.publishLibrary();
   const frame = frames.find((f) => f.type === "session_manifest");
   assert.ok(frame, "manifest frame was published");
   const row = frame.sessions.find((s) => s.id === "sealed-manifest");
@@ -2657,12 +2572,11 @@ test("session_manifest flow: a device holding the ACK publishes sealed manifest 
   ctl.shutdown();
 });
 
-test("session_manifest flow: a legacy token device keeps plaintext manifest previews", async (t) => {
+test("session_manifest flow: a plaintext device can include an excerpt in its index", async (t) => {
   const root = tmpSessionRoot(t);
   writeMarkerSessionFile(root, "plain-manifest");
   const { ctl, frames } = p9Ctl();
-  ctl.publishLibrary();
-  await new Promise((r) => setTimeout(r, 120));
+  await ctl.publishLibrary();
   const frame = frames.find((f) => f.type === "session_manifest");
   assert.ok(frame, "manifest frame was published");
   const row = frame.sessions.find((s) => s.id === "plain-manifest");
@@ -3012,6 +2926,7 @@ test("a clock jump cannot expire a window during wake, reconnect, open or a queu
       ctl.connected = false;
       if (path !== "connect") ctl.connect();
       if (path === "message" || path === "wake") sockets[0].handlers.open();
+      if (path === "message") ctl.authed = true;
       const before = opens;
       ctl.lastTick = now;
       now += 30 * 24 * 3600 * 1000;
@@ -3035,9 +2950,10 @@ test("catalog recovery reports fresh on-disk metadata only on the negotiated dev
   writeSessionFile(root, "fresh");
   const { ctl, frames } = p9Ctl();
   const request = { type: "session_resync", deviceId: ctl.deviceId, resyncId: "7a".repeat(16) };
+  ctl.authed = false;
   ctl.handleMessage(request);
   assert(!ctl.libraryScan);
-  ctl.resyncEnabled = true;
+  ctl.authed = true;
   for (const bad of [{ deviceId: "foreign" }, { resyncId: "bad" }]) {
     ctl.handleMessage({ ...request, ...bad });
     assert(!ctl.libraryScan);
@@ -3134,4 +3050,56 @@ test("samePinnedDir and activeDirectories allow OS aliases and Windows case whil
   const prodCtl = new attach.AttachController({ platform: process.platform, projects: [realProj], status: false, writeOut: () => {} });
   prodCtl.projects = [syntheticMissing];
   assert.equal(prodCtl.launchAllowed(syntheticMissing), false, "without mock existsDir, missing paths stay rejected");
+});
+
+test("reinstall recovers the registered identity and an explicit profile takes precedence over an inherited key path", () => {
+  const dir = tmpDir();
+  const envPath = path.join(dir, ".env");
+  const key = attach.ensureDeviceKeys(envPath, { env: {}, deviceId: "restored-id" });
+  const prior = fs.readFileSync(key.file);
+  const installed = attach.initEnvFile(envPath, { env: {} });
+  assert.equal(installed.deviceId, "restored-id");
+  assert.equal(attach.loadConfig(envPath, {}).deviceId, "restored-id");
+  assert.equal(fs.readFileSync(key.file).equals(prior), true);
+
+  const relative = "account.key.json";
+  const explicit = path.join(dir, relative);
+  fs.renameSync(key.file, explicit);
+  fs.appendFileSync(envPath, "PI_REMOTE_DEVICE_KEY_FILE=" + relative + "\n");
+  const inherited = { PI_REMOTE_DEVICE_KEY_FILE: path.join(dir, "other.key.json") };
+  assert.equal(attach.deviceKeyFilePath(envPath, { env: inherited }), explicit);
+  assert.equal(attach.piChildEnv(envPath, inherited).PI_REMOTE_DEVICE_KEY_FILE, explicit);
+  assert.equal(attach.deviceKeyState(envPath, { env: inherited, deviceId: "restored-id" }).state, "ok");
+});
+
+test("an incomplete pairing and a damaged identity produce distinct credential decisions", () => {
+  const dir = tmpDir();
+  const envPath = path.join(dir, ".env");
+  const pending = attach.ensureDeviceKeys(envPath, { env: {} });
+  assert.equal(attach.deviceKeyState(envPath, { env: {}, deviceId: "d" }).state, "unregistered");
+  for (const keyState of ["unregistered", "missing"]) {
+    assert.equal(attach.authPostureOf({ sharedToken: "local", keyState }).mode, "shared");
+    assert.equal(attach.authPostureOf({ deviceId: "d", deviceToken: "device", sharedToken: "local", keyState }).mode, "token");
+  }
+  for (const keyState of ["mismatch", "corrupt"]) {
+    assert.equal(attach.authPostureOf({ deviceId: "d", deviceToken: "device", sharedToken: "local", keyState }).mode, "none");
+  }
+  fs.writeFileSync(pending.file, "broken");
+  assert.throws(() => attach.initEnvFile(envPath, { env: {} }), /backup/i);
+  assert.equal(fs.existsSync(envPath), false);
+  assert.equal(fs.readFileSync(pending.file, "utf8"), "broken");
+});
+
+test("the relay must confirm the precise sent credential and bound device", () => {
+  for (const response of [
+    { auth: undefined }, { auth: "legacy" }, { auth: "key", deviceId: "dev-1" },
+    { auth: "shared" }, { auth: "token" }, { auth: "token", deviceId: "another" },
+  ]) {
+    const exits = [];
+    const { ctl, frames } = makeCtl({ deviceToken: "bound", exit: code => exits.push(code) });
+    ctl.handleMessage(authenticated(response));
+    assert.equal(ctl.authed, false);
+    assert.deepEqual(exits, [1]);
+    assert.equal(frames.length, 0);
+  }
 });

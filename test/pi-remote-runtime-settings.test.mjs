@@ -16,7 +16,7 @@ import {
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 
 describe("piRemoteSettings pure helpers", () => {
-  test("parsePiRemoteSettings handles room-level, device-level fallback, and legacy responses", () => {
+  test("a device profile and explicit room status are distinct inputs", () => {
     assert.equal(parsePiRemoteSettings({ settings: {} }), null)
     assert.equal(parsePiRemoteSettings(null), null)
 
@@ -25,11 +25,9 @@ describe("piRemoteSettings pure helpers", () => {
         piRemote: {
           idleTimeoutMinutes: 45,
           launcher: "tmux",
-          idleKillAt: 1766138400000,
-          managed: true,
         },
       },
-    })
+    }, { piRemote: { idleKillAt: 1766138400000, managed: true } })
     assert.deepEqual(room, {
       idleTimeoutMinutes: 45,
       launcher: "tmux",
@@ -39,7 +37,7 @@ describe("piRemoteSettings pure helpers", () => {
 
     const device = parsePiRemoteSettings({
       settings: { piRemote: { idleTimeoutMinutes: 0, launcher: "console" } },
-      fallbackSource: "device",
+
     })
     assert.deepEqual(device, {
       idleTimeoutMinutes: 0,
@@ -51,12 +49,12 @@ describe("piRemoteSettings pure helpers", () => {
     const sanitized = parsePiRemoteSettings({
       settings: { piRemote: { idleTimeoutMinutes: 9999, launcher: "bogus", idleKillAt: -1 } },
     })
-    assert.deepEqual(sanitized, {
-      idleTimeoutMinutes: PI_REMOTE_IDLE_DEFAULT_MINUTES,
-      launcher: "hidden",
-      idleKillAt: null,
-      managed: null,
+    assert.equal(sanitized, null)
+    const noLiveState = parsePiRemoteSettings({
+      settings: { piRemote: { launcher: "console", idleTimeoutMinutes: 0, managed: true, idleKillAt: 17 } },
     })
+    assert.equal(noLiveState.managed, null)
+    assert.equal(noLiveState.idleKillAt, null)
   })
 
   test("patch builders validate bounds and enums strictly", () => {
@@ -110,21 +108,23 @@ describe("piRemoteSettings pure helpers", () => {
     )
   })
 
-  test("desktop and mobile GeneralPage wire PiRemoteRuntimeGroup via settings_set { patch }", () => {
+  test("desktop and mobile GeneralPage wire PiRemoteRuntimeGroup via the shared profile writer", () => {
     const desktop = fs.readFileSync(path.join(ROOT, "ui/src/pi/settings/pages/GeneralPage.tsx"), "utf8")
     const mobile = fs.readFileSync(path.join(ROOT, "ui/src/pi/settings/mobile/pages/GeneralPage.tsx"), "utf8")
     const section = fs.readFileSync(path.join(ROOT, "ui/src/pi/settings/pages/PiRemoteRuntimeSection.tsx"), "utf8")
 
     assert.match(desktop, /<DesktopPiRemoteRuntimeGroup[\s\S]*?platform=\{relay\.selectedDevice\?\.platform \?\? null\}/)
     assert.match(mobile, /<MobilePiRemoteRuntimeGroup[\s\S]*?platform=\{relay\.selectedDevice\?\.platform \?\? null\}/)
-    assert.match(section, /settingsRunCommand\(relay, "settings_set", settingsSetArgs\(patch\)\)/)
-    assert.match(section, /document\.reload\(\)/)
+    assert.match(section, /writer\.save\("piRemote\.launcher"/)
+    assert.match(section, /writer\.save\("piRemote\.idleTimeoutMinutes"/)
+    assert.match(section, /useSettingsCommand\(relay, "get_state", connected/)
+    assert.doesNotMatch(section, /document\.reload\(\)/)
   })
 })
 
 test("idle stop defaults off and explicit environment overrides are visible", () => {
   assert.equal(PI_REMOTE_IDLE_DEFAULT_MINUTES,0)
-  assert.equal(parsePiRemoteSettings({settings:{piRemote:{launcher:"hidden"}}}).idleTimeoutMinutes,0)
+  assert.equal(parsePiRemoteSettings({settings:{piRemote:{launcher:"hidden"}}}),null)
   const row = { launcher:"tmux", idleTimeoutMinutes:35, launcherLocked:true, idleTimeoutLocked:true }
   assert.deepEqual(parsePiRemoteSettings({settings:{piRemote:row}}),{...row,managed:null,idleKillAt:null})
 })

@@ -1,3 +1,4 @@
+import { useSearchInput } from "../../hooks/useSearchInput.ts"
 import { useSearchWindow } from "./useSearchWindow"
 import { OlderSessions, SearchOlderSessions } from "./OlderSessions"
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
@@ -46,6 +47,7 @@ export function SidebarSearchOverlay({ data, actions }: { data: PiSidebarData; a
     ? [...data.search.results, ...localResults.filter(row => row.kind === "workspace")]
     : localResults
   const body = data.search.body
+  const input = useSearchInput(data.search.query, actions.setSearchQuery)
   const toneOf = useMemo(() => {
     const map = new Map<string, PiSessionTone>()
     for (const group of data.groups) for (const session of group.sessions) map.set(session.key, session.status.tone)
@@ -109,7 +111,7 @@ export function SidebarSearchOverlay({ data, actions }: { data: PiSidebarData; a
       aria-modal="true"
       aria-label={t("Search sessions")}
       onKeyDown={(event) => {
-        if (event.key === "Escape") {
+        if (event.key === "Escape" && !event.nativeEvent.isComposing) {
           event.stopPropagation()
           actions.closeSearch()
         }
@@ -120,7 +122,7 @@ export function SidebarSearchOverlay({ data, actions }: { data: PiSidebarData; a
           <SearchIcon size={14} />
           <input
             autoFocus
-            value={data.search.query}
+            {...input}
             placeholder={t("Search sessions, workspaces…")}
             aria-label={t("Search sessions")}
             role="combobox"
@@ -128,8 +130,8 @@ export function SidebarSearchOverlay({ data, actions }: { data: PiSidebarData; a
             aria-controls={options.length > 0 ? "sb-search-list" : undefined}
             aria-activedescendant={activeId}
             aria-autocomplete="list"
-            onChange={(event) => actions.setSearchQuery?.(event.target.value)}
             onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing || event.keyCode === 229) return
               if (event.key === "ArrowDown" || event.key === "ArrowUp") {
                 if (options.length === 0) return
                 event.preventDefault()
@@ -204,7 +206,7 @@ export function SidebarSearchOverlay({ data, actions }: { data: PiSidebarData; a
                       >
                         <span className="sb-search-marker" aria-hidden data-tone="idle" />
                         <span className="sb-search-result-text">
-                          <span className="sb-search-result-label">{hit.label}</span>
+                          <span className="sb-search-result-label">{highlight(hit.label, query)}</span>
                           <span className="sb-search-result-detail">{tpl`${hit.snippet ? `${hit.snippet} · ` : ""} found ${hit.matchCount} matches`}</span>
                         </span>
                       </div>
@@ -213,8 +215,8 @@ export function SidebarSearchOverlay({ data, actions }: { data: PiSidebarData; a
                 ) : null}
               </div>
             ) : null}
-            {results.length === 0 && !body ? <p className="sb-search-empty">{t("No sessions or workspaces match “")}{data.search.query.trim()}{t("”")}</p> : null}
-            {body && body.hits.length === 0 ? <p className="sb-search-bodyhead">{tpl`Body matches ${body.deviceName ? ` · ${body.deviceName}` : ""}`}</p> : null}
+            {results.length === 0 && !body && !data.search.older ? <p className="sb-search-empty">{t("No sessions or workspaces match “")}{data.search.query.trim()}{t("”")}</p> : null}
+            {body?.note && body.hits.length === 0 ? <p className="sb-search-bodyhead">{tpl`Body matches ${body.deviceName ? ` · ${body.deviceName}` : ""}`}</p> : null}
             {body?.note ? (
               <p className="sb-search-note" data-phase={body.phase} role="status">
                 {body.note}

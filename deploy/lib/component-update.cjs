@@ -7,7 +7,7 @@ const { createHash, randomUUID } = require("node:crypto");
 const { spawnSync } = require("node:child_process");
 const pendingFile = root => path.join(root, ".pi-remote-device.pending");
 const extension = "extension/pi-remote-sync.ts";
-const support = new Set(["protocol/v4.json", "relay/protocol.json", "relay/dirLock.js",
+const support = new Set(["protocol/v5.json", "relay/protocol.json", "relay/dirLock.js",
   "relay/util.js", "relay/access.js", "relay/readiness.js"]);
 const digest = bytes => bytes === null ? null : createHash("sha256").update(bytes).digest("hex");
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
@@ -82,7 +82,7 @@ function validateRuntime(root) {
       (shells.some(code => code.includes("run_pi_with_signals")) && !/\brun_pi_with_signals\s*\(\s*\)/.test(helper))) {
     throw new Error("Missing launcher helper. Restore deploy/lib/launch-values.sh from the same release.");
   }
-  const source = text("protocol/v4.json");
+  const source = text("protocol/v5.json");
   const relay = text("relay/protocol.json");
   const ext = text(extension) || "";
   const parse = value => {

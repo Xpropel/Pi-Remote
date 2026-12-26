@@ -1,4 +1,5 @@
-// Extension attach-window gating, room_register device fields, session_manifest, and resend_snapshot.
+import { authenticated } from "./helpers/attach-v5.cjs";
+// Extension attach-window gating, room_register device fields, session change notifications and snapshots.
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -30,7 +31,9 @@ function fakeWs(sent) {
 }
 
 function silence(bridge) {
-  for (const key of ["syncTimer", "manifestTimer", "probeTimer", "reconnectTimer", "coalesceTimer"]) {
+  clearTimeout(bridge.sessionChange?.timer);
+  bridge.sessionChange = null;
+  for (const key of ["syncTimer", "probeTimer", "reconnectTimer", "coalesceTimer"]) {
     if (bridge[key]) clearTimeout(bridge[key]);
     bridge[key] = null;
   }
@@ -108,7 +111,7 @@ test("normalizeSessionEntry converts SessionManager.list Date timestamps to ms i
   assert.equal(ext.normalizeSessionEntry({ id: "n", updatedAt: 1792590000 }, "/x").updatedAt, 1792590000000);
 });
 
-test("fork lineage (R3-3): normalizeSessionEntry forwards parentSession from both fields and manifest carries it", () => {
+test("fork lineage (R3-3): normalizeSessionEntry forwards parentSession from both field names", () => {
   // SessionManager.list field: parentSessionPath
   const fromList = ext.normalizeSessionEntry(
     { id: "kid", path: "/tmp/x/kid.jsonl", cwd: "/w", parentSessionPath: "C:\\s\\parent.jsonl", messageCount: 1 },
@@ -123,74 +126,6 @@ test("fork lineage (R3-3): normalizeSessionEntry forwards parentSession from bot
   assert.equal(fromHeader.parentSession, "/s/parent.jsonl");
   // Non-fork session stays null
   assert.equal(ext.normalizeSessionEntry({ id: "solo", path: "/tmp/x/s.jsonl" }, "/w").parentSession, null);
-  // Manifest frame rows carry parentSession
-  const frame = ext.buildSessionManifest({
-    deviceId: "dev-1",
-    sessions: [
-      { id: "kid", path: "/tmp/x/kid.jsonl", cwd: "/w", parentSession: "/s/parent.jsonl", updatedAt: 2, messageCount: 1 },
-      { id: "solo", path: "/tmp/x/s.jsonl", cwd: "/w", updatedAt: 1, messageCount: 1 },
-    ],
-    activeId: "",
-    full: true,
-    now: 3,
-  });
-  assert.equal(frame.sessions.find((s) => s.id === "kid").parentSession, "/s/parent.jsonl");
-  assert.equal(frame.sessions.find((s) => s.id === "solo").parentSession, null);
-});
-
-test("buildSessionManifest: sorts full list by updatedAt desc, truncates above 200, marks only activeId", () => {
-  const sessions = Array.from({ length: 201 }, (_, i) => ({
-    id: "s" + i,
-    path: "C:/s/" + i + ".jsonl",
-    name: i === 200 ? "Current" : null,
-    cwd: "D:/work/app",
-    firstMessage: "hello",
-    messageCount: i,
-    sizeBytes: 8,
-    createdAt: 1,
-    updatedAt: i + 1,
-  }));
-  const frame = ext.buildSessionManifest({
-    accountId: "",
-    deviceId: "dev-1",
-    sessions,
-    activeId: "s200",
-    full: true,
-    removed: ["gone"],
-    now: 50,
-    maxBatch: ext.MAX_MANIFEST_BATCH,
-  });
-  assert.equal(frame.accountId, "admin");
-  assert.equal(frame.deviceId, "dev-1");
-  assert.equal(frame.full, true);
-  assert.equal(frame.updatedAt, 50);
-  assert.equal(frame.truncated, true);
-  assert.equal(frame.sessions.length, 200);
-  assert.equal(frame.sessions[0].id, "s200");
-  assert.equal(frame.sessions[0].active, true);
-  assert.equal(frame.sessions[1].active, false);
-  assert.equal(frame.sessions[199].id, "s1");
-  assert.deepEqual(frame.removed, ["gone"]);
-  const body = "body ".repeat(200);
-  const preview = ext.buildSessionManifest({
-    deviceId: "dev-1",
-    sessions: [{ id: "s", firstMessage: body, updatedAt: 2, messageCount: 9 }],
-    activeId: "s",
-    full: true,
-    now: 3,
-  });
-  assert.equal(preview.sessions[0].firstMessage.length, 200);
-  assert.equal(preview.sessions[0].firstMessage, body.slice(0, 200));
-  assert.equal(JSON.stringify(preview).includes(body), false);
-  const exact = ext.buildSessionManifest({
-    deviceId: "dev-1",
-    sessions: sessions.slice(1),
-    activeId: "s200",
-    full: true,
-    now: 1,
-  });
-  assert.equal(exact.truncated, undefined);
-  assert.equal(exact.sessions.length, 200);
 });
 
 test("sessionId reads from file header and falls back to trailing underscore segment of filename", () => {
@@ -202,119 +137,64 @@ test("sessionId reads from file header and falls back to trailing underscore seg
   assert.equal(ext.sessionIdFromPath("C:/sessions/plain.jsonl"), "plain");
 });
 
-test("room_register carries account/device; first bind sends full manifest and switching sends delta", async () => {
+test("room registration and switching send only a current-session invalidation", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   process.env.PI_REMOTE_DEVICE_ID = "dev-1";
-  delete process.env.PI_REMOTE_ACCOUNT;
-  delete process.env.PI_REMOTE_DEVICE_NAME;
-  delete process.env.PI_REMOTE_PROJECTS;
   const sent = [];
   const bridge = new ext.Bridge();
   bridge.platform = "win32";
-  bridge.connected = true;
-  bridge.authed = true; // sends are gated on auth_result ok; simulate an authenticated connection
+  bridge.connected = bridge.authed = true;
   bridge.ws = fakeWs(sent);
-  bridge.sessionLister = async () => [
-    { id: "B", path: "C:/B.jsonl", name: "Old name", firstMessage: "a", created: "2026-01-01T00:00:00.000Z", modified: "2026-01-02T00:00:00.000Z", messageCount: 2, size: 11, deleted: false },
-    { id: "C", path: "C:/C.jsonl", name: "New", firstMessage: "b", created: "2026-01-01T00:00:00.000Z", modified: "2026-01-03T00:00:00.000Z", messageCount: 5, sizeBytes: 22 },
-    { id: "gone", path: "C:/gone.jsonl", modified: Date.now(), deleted: true, messageCount: 1 },
-  ];
-  try {
-    bridge.bindSession({
-      cwd: "D:\\work\\app",
-      sessionManager: {
-        sessionId: "B",
-        cwd: "D:\\work\\app",
-        getSessionName() {
-          return "List name";
-        },
-        getBranch() {
-          return [];
-        },
-      },
-    });
-    silence(bridge);
-    await bridge.flushManifest();
-    const reg = sent.find((frame) => frame.type === "room_register");
-    assert.equal(reg.room.accountId, "admin");
-    assert.equal(reg.room.deviceId, "dev-1");
-    assert.equal(reg.room.deviceName, "Windows");
-    assert.equal(reg.room.platform, "windows");
-    assert.equal(reg.room.id, "B");
-    const full = sent.find((frame) => frame.type === "session_manifest");
-    assert.equal(full.full, true);
-    assert.equal(full.accountId, "admin");
-    assert.equal(full.deviceId, "dev-1");
-    assert.deepEqual(full.sessions.map((row) => row.id), ["C", "B"]);
-    assert.equal(full.sessions.find((row) => row.id === "B").active, true);
-    assert.equal(full.sessions.find((row) => row.id === "B").name, "List name");
-    assert.equal(full.sessions.find((row) => row.id === "C").active, false);
-    assert.equal(full.sessions.find((row) => row.id === "B").messageCount, 2);
-    assert.equal(full.sessions.find((row) => row.id === "B").sizeBytes, 11);
-    assert.equal(full.sessions.find((row) => row.id === "B").createdAt, Date.parse("2026-01-01T00:00:00.000Z"));
-    assert.equal(full.sessions.some((row) => row.id === "gone"), false);
-
-    sent.length = 0;
-    bridge.bindSession({
-      cwd: "D:\\work\\app",
-      sessionManager: {
-        sessionId: "C",
-        cwd: "D:\\work\\app",
-        getSessionName() {
-          return "New";
-        },
-        getBranch() {
-          return [];
-        },
-      },
-    });
-    silence(bridge);
-    await bridge.flushManifest();
-    const delta = sent.find((frame) => frame.type === "session_manifest");
-    assert.equal(delta.full, false);
-    assert.equal(delta.sessions.find((row) => row.id === "C").active, true);
-    assert.equal(delta.sessions.find((row) => row.id === "B").active, false);
-    assert.ok(delta.sessions.find((row) => row.id === "C").updatedAt >= Date.parse("2026-01-03T00:00:00.000Z"));
-    assert.ok(delta.sessions.find((row) => row.id === "B").updatedAt >= Date.parse("2026-01-02T00:00:00.000Z"));
-  } finally {
-    silence(bridge);
-    delete process.env.PI_REMOTE_DEVICE_ID;
-  }
+  t.after(() => { silence(bridge); delete process.env.PI_REMOTE_DEVICE_ID; });
+  const bind = sessionId => bridge.bindSession({
+    cwd: "/work/app", sessionManager: { sessionId, getSessionName: () => "List name", getBranch: () => [] },
+  });
+  bind("B");
+  const reg = sent.find(frame => frame.type === "room_register");
+  assert.equal(reg.room.accountId, "admin");
+  assert.equal(reg.room.deviceId, "dev-1");
+  assert.equal(reg.room.deviceName, "Windows");
+  assert.equal(reg.room.platform, "windows");
+  assert.equal(reg.room.id, "B");
+  assert.equal(reg.room.sessionName, "List name");
+  bind("C");
+  t.mock.timers.tick(50);
+  const hints = () => sent.filter(frame => frame.type === "session_changed");
+  assert.deepEqual(hints(), [{ type: "session_changed", deviceId: "dev-1", sessionId: "C" }]);
+  assert.ok(!sent.some(frame => frame.type === "session_manifest"));
+  for (let i = 0; i < 100; i++) bridge.sessionChanged();
+  t.mock.timers.tick(50);
+  assert.equal(hints().length, 2, "a burst is coalesced without a long throttle");
+  bridge.sessionChanged();
+  bridge.gen++;
+  t.mock.timers.tick(50);
+  assert.equal(hints().length, 2, "an obsolete branch cannot send an invalidation");
+  const next = [];
+  bridge.sessionChanged();
+  bridge.ws = fakeWs(next);
+  t.mock.timers.tick(50);
+  assert.deepEqual(next, []);
 });
 
-test("delete emits tombstone; agent_settled throttles activity manifest for 60s", async () => {
-  process.env.PI_REMOTE_DEVICE_ID = "dev-1";
+test("the extension cannot enumerate a device library or send content in a change notification", t => {
   const sent = [];
   const bridge = new ext.Bridge();
-  bridge.connected = true;
-  bridge.authed = true;
-  bridge.roomId = "live";
-  bridge.cwd = "D:\\work\\app";
+  bridge.connected = bridge.authed = true;
+  bridge.roomId = "mounted";
+  bridge.cwd = "/private/marker";
+  bridge.sessionName = "marker";
+  bridge.ctx = { sessionManager: { getEntries: () => { throw new Error("unexpected catalog read"); } } };
   bridge.ws = fakeWs(sent);
-  bridge.sessionLister = async () => [];
-  bridge.manifestArmed = true;
-  try {
-    bridge.enqueueManifest({ removed: ["dead-session"] });
-    silence(bridge);
-    await bridge.flushManifest();
-    const tomb = sent.find((frame) => frame.type === "session_manifest");
-    assert.equal(tomb.full, false);
-    assert.deepEqual(tomb.removed, ["dead-session"]);
-
-    sent.length = 0;
-    bridge.noteManifestActivity();
-    assert.equal(bridge.pendingManifest.activity, true);
-    const stamped = bridge.lastActivityManifestAt;
-    bridge.noteManifestActivity();
-    assert.equal(bridge.lastActivityManifestAt, stamped);
-    silence(bridge);
-    bridge.lastActivityManifestAt = Date.now() - ext.MANIFEST_THROTTLE_MS - 5;
-    bridge.noteManifestActivity();
-    assert.ok(bridge.lastActivityManifestAt >= Date.now() - 1000);
-    assert.equal(bridge.pendingManifest.activity, true);
-  } finally {
-    silence(bridge);
-    delete process.env.PI_REMOTE_DEVICE_ID;
-  }
+  t.after(() => { silence(bridge); delete process.env.PI_REMOTE_DEVICE_ID; });
+  delete process.env.PI_REMOTE_DEVICE_ID;
+  bridge.sessionChanged(true);
+  assert.deepEqual(sent, [], "a standalone room can sync without a registered device");
+  process.env.PI_REMOTE_DEVICE_ID = "station";
+  bridge.sessionChanged(true);
+  assert.deepEqual(sent, [{ type: "session_changed", deviceId: "station", sessionId: "mounted" }]);
+  assert.equal(bridge.indexCache, undefined);
+  assert.equal(bridge.collectSessions, undefined);
+  assert.equal(ext.buildSessionManifest, undefined);
 });
 
 test("resend_snapshot immediately pushes current room snapshot and ignores other rooms", () => {
@@ -380,7 +260,7 @@ test("expired attach state file disconnects even while still on disk", async () 
   };
   const expiresAt = Date.now() + 400;
   try {
-    fs.writeFileSync(file, JSON.stringify({ deviceId: "dev-1", accountId: "admin", expiresAt }));
+    fs.writeFileSync(file, JSON.stringify({ deviceId: "dev-1", accountId: "admin", sessionAccess: "all", expiresAt }));
     bridge.armAttachWatch();
     bridge.evaluateGate("start");
     assert.equal(connects, 1);
@@ -489,7 +369,7 @@ test("connects only after attach file appears and disconnects immediately on unl
     bridge.armAttachWatch();
     bridge.evaluateGate("start");
     assert.equal(connects, 0);
-    fs.writeFileSync(file, JSON.stringify({ deviceId: "dev-1", accountId: "admin", expiresAt: Date.now() + 60_000 }));
+    fs.writeFileSync(file, JSON.stringify({ deviceId: "dev-1", accountId: "admin", sessionAccess: "all", expiresAt: Date.now() + 60_000 }));
     // fs.watch on loaded macOS can occasionally lag past 2s; keep 6s window to avoid flaky failures
     const opened = Date.now() + 6000;
     while (connects < 1 && Date.now() < opened) {
@@ -511,31 +391,6 @@ test("connects only after attach file appears and disconnects immediately on unl
   }
 });
 
-test("buildSessionManifest preserves active session even when older than top 200", () => {
-  const sessions = Array.from({ length: 201 }, (_, i) => ({
-    id: "s" + i,
-    cwd: "D:/work/app",
-    messageCount: i,
-    sizeBytes: 8,
-    createdAt: 1,
-    updatedAt: i + 1,
-  }));
-  // s0 is oldest (updatedAt=1) and would normally be truncated past 200; activeId must retain it
-  const frame = ext.buildSessionManifest({
-    deviceId: "dev-1",
-    sessions,
-    activeId: "s0",
-    full: true,
-    now: 50,
-    maxBatch: ext.MAX_MANIFEST_BATCH,
-  });
-  assert.equal(frame.truncated, true);
-  assert.equal(frame.sessions.length, 200);
-  assert.equal(frame.sessions.filter((row) => row.id === "s0").length, 1, "active session must not be truncated");
-  assert.equal(frame.sessions.find((row) => row.id === "s0").active, true);
-  assert.equal(frame.sessions[0].id, "s200", "descending order preserved");
-});
-
 test("redactDeep masks accessKey / signingKey / passphrase without touching numeric limits", () => {
   const out = ext.redactDeep({
     accessKey: "ak-1",
@@ -554,22 +409,6 @@ test("redactDeep masks accessKey / signingKey / passphrase without touching nume
   assert.equal(out.keepRecentTokens, 5);
   assert.equal(out.nested.apiKey, "***");
   assert.equal(out.nested.reserveTokens, 7);
-});
-
-test("syntheticSession returns null for unknown inactive sessions and builds row for active session", () => {
-  process.env.PI_REMOTE_DEVICE_ID = "dev-1";
-  delete process.env.PI_REMOTE_PROJECTS;
-  const bridge = new ext.Bridge();
-  bridge.roomId = "live";
-  bridge.cwd = "D:\\work\\app";
-  bridge.sessionName = "Current";
-  bridge.ctx = { sessionManager: { getSessionFile: () => "D:\\work\\live.jsonl", getBranch: () => [] } };
-  silence(bridge);
-  assert.equal(bridge.syntheticSession("unknown"), null, "must not fabricate messageCount:0 row for missing/deleted session");
-  const live = bridge.syntheticSession("live");
-  assert.equal(live.id, "live");
-  assert.equal(live.name, "Current");
-  assert.equal(live.path, "D:/work/live.jsonl");
 });
 
 test("bashCwdAllowed permits only session cwd / registered projects (and subdirectories)", () => {
@@ -618,9 +457,9 @@ test("bashCwdAllowed compares real paths on POSIX so outward symlinks cannot esc
 test("jailSessionPath accepts drive-letter/case variation and rejects out-of-bounds paths", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-jail-"));
   const file = path.join(dir, "2026-01-01T00-00-00-000Z_abc.jsonl");
-  fs.writeFileSync(file, "{}\n", "utf8");
+  fs.writeFileSync(file, JSON.stringify({ type: "session", id: "abc", cwd: dir }) + "\n", "utf8");
   const bridge = new ext.Bridge();
-  bridge.ctx = { sessionManager: { getSessionDir: () => dir } };
+  bridge.ctx = { cwd: dir, sessionManager: { getSessionDir: () => dir } };
   assert.equal(bridge.jailSessionPath(file), file);
   if (process.platform === "win32") {
     const lower = file.charAt(0).toLowerCase() + file.slice(1);
@@ -659,7 +498,7 @@ async function livenessBridge(sockets) {
   bridge.connect();
   await new Promise((resolve) => setTimeout(resolve, 0));
   const ws = sockets[sockets.length - 1];
-  ws.deliver({ type: "auth_result", ok: true, proto: 4, caps: ["sync.v3", "room.label"] });
+  ws.deliver(authenticated({ proto: 5, caps: ["sync.v3", "room.label"] }));
   return { bridge, ws };
 }
 
@@ -736,36 +575,21 @@ test("extension liveness: sends sync probe after 60s idle, reconnects if no repl
   }
 });
 
-test("extension liveness: idle when disconnected; legacy relay without sync.v3 only runs wake check", async () => {
-  const origWS = globalThis.WebSocket;
-  const realNow = Date.now;
-  const sockets = [];
-  let now = realNow.call(Date);
-  globalThis.WebSocket = fakeSocketClass(sockets);
-  Date.now = () => now;
-  const bridge = new ext.Bridge();
-  try {
-    bridge.lastTick = now;
-    now += 120_000;
-    assert.equal(bridge.checkLiveness(), "idle", "no active connection");
-    bridge.gateOpen = () => true;
-    bridge.connect();
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    const ws = sockets[0];
-    ws.deliver({ type: "auth_result", ok: true });
+test("a v4 or incomplete relay cannot receive room data after an apparent auth success", () => {
+  for (const reply of [
+    { proto: 4 }, { proto: undefined }, { boot: undefined }, { boot: "invalid" }, { accountId: "wrong" },
+    { caps: undefined }, { ok: "true" },
+  ]) {
+    const bridge = new ext.Bridge();
+    const sent = [];
+    bridge.ws = fakeWs(sent);
     bridge.roomId = "r1";
-    bridge.confirmedRoom = "r1";
-    bridge.lastTick = now;
-    for (let i = 0; i < 12; i++) {
-      now += 10_000;
-      assert.equal(bridge.checkLiveness(), "ok", "legacy relay without sync.v3 must not send sync");
-    }
-    assert.equal(ws.sent.some((f) => f.type === "sync"), false);
-  } finally {
-    Date.now = realNow;
-    globalThis.WebSocket = origWS;
+    bridge.connected = true;
+    bridge.handle(authenticated(reply));
+    assert.equal(bridge.authed, false);
+    assert.equal(bridge.authFailed, true);
+    assert.deepEqual(sent, []);
     silence(bridge);
-    bridge.stop();
   }
 });
 
@@ -804,7 +628,7 @@ test("backoff resets only after auth succeeds: onopen and gate poll leave it int
     bridge.connect();
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.equal(sockets.length, 2);
-    sockets[1].deliver({ type: "auth_result", ok: true, proto: 4, caps: ["sync.v3"] });
+    sockets[1].deliver(authenticated({ proto: 5, caps: ["sync.v3"] }));
     assert.equal(bridge.backoff, 1000);
     assert.equal(bridge.authed, true);
   } finally {
@@ -846,131 +670,26 @@ test("clock change: Pi's in-flight probe has a bounded lifetime after a backward
   }
 });
 
-test("a live activity update uses Pi entries and bounds retained history to delivered rows", async t => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "local-manifest-"));
-  const env = { PI_REMOTE_DEVICE_ID: "manifest-device", PI_CODING_AGENT_DIR: home };
-  const bridge = new ext.Bridge();
-  for (const [key, value] of Object.entries(env)) {
-    const saved = process.env[key];
-    process.env[key] = value;
-    t.after(() => { if (saved == null) delete process.env[key]; else process.env[key] = saved; });
-  }
-  t.after(() => { silence(bridge); fs.rmSync(home, { recursive: true, force: true }); });
-  bridge.connected = bridge.authed = true;
-  const sent = [];
-  bridge.ws = fakeWs(sent);
-  bridge.cwd = home;
-  bridge.roomId = "live";
-  let reads = 0;
-  bridge.collectSessions = async () => {
-    reads++;
-    return Array.from({ length: 800 }, (_, i) => ({ id: i ? "closed-" + i : "live", cwd: home, updatedAt: i + 1, messageCount: 1 }));
-  };
-  const flush = change => {
-    bridge.enqueueManifest(change);
-    silence(bridge);
-    return bridge.flushManifest();
-  };
-  await flush({ full: true });
-  assert.equal(bridge.indexCache.size, 200);
-  assert.equal(bridge.sentStamp.size, 200);
-  assert.ok(bridge.indexCache.has("live"), "retain active session outside the most recent page");
-  bridge.ctx = { sessionManager: {
-    getHeader: () => ({ type: "session", id: "live", cwd: home }),
-    getEntries: () => [
-      { type: "message", message: { role: "user", content: "First question" } },
-      { type: "model_change", modelId: "test" },
-      { type: "message", message: { role: "assistant", content: "Answer" } },
-    ],
-  } };
-  await flush({ ids: ["live"], activity: true });
-  const live = sent.at(-1).sessions[0];
-  assert.equal(live.messageCount, 2);
-  assert.equal(live.firstMessage, "First question");
-  await flush({ removed: ["closed-799"] });
-  assert.equal(bridge.indexCache.has("closed-799"), false);
-  assert.equal(bridge.sentStamp.has("closed-799"), false);
-  assert.equal(reads, 1);
-});
-
-test("a pending full list cannot reverse a later deletion or rename", async t => {
-  const saved = process.env.PI_REMOTE_DEVICE_ID;
-  process.env.PI_REMOTE_DEVICE_ID = "manifest-owner";
-  t.after(() => { if (saved == null) delete process.env.PI_REMOTE_DEVICE_ID; else process.env.PI_REMOTE_DEVICE_ID = saved; });
+test("model selections, branch changes and renames wake the sole catalog writer", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  process.env.PI_REMOTE_DEVICE_ID = "desktop";
   const bridge = new ext.Bridge(), sent = [];
-  bridge.connected = bridge.authed = true;
+  t.after(() => { silence(bridge); delete process.env.PI_REMOTE_DEVICE_ID; });
   bridge.ws = fakeWs(sent);
-  bridge.roomId = "current";
-  const stale = ["gone", "updated"].map(id => ({ id, name: "old name", path: "", cwd: "/project" }));
-  let release;
-  bridge.collectSessions = () => new Promise(done => { release = done; });
-  bridge.enqueueManifest({ full: true });
-  silence(bridge);
-  const first = bridge.flushManifest();
-  bridge.enqueueManifest({ ids: ["updated"], rows: [{ ...stale[1], name: "new name" }], removed: ["gone"] });
-  silence(bridge);
-  const second = bridge.flushManifest();
-  release(stale);
-  await Promise.all([first, second]);
-  assert.deepEqual(sent.flatMap(frame => frame.sessions.map(r => r.name)), ["new name"]);
-  assert.deepEqual(sent.flatMap(frame => frame.removed || []), ["gone"]);
-  assert.equal(bridge.indexCache.has("gone"), false);
-  assert.equal(bridge.indexCache.get("updated").name, "new name");
-});
-
-test("negotiated manifest uploads cover older sessions, keep previews sealed and fence the final repair receipt", async t => {
-  const saved = process.env.PI_REMOTE_DEVICE_ID;
-  process.env.PI_REMOTE_DEVICE_ID = "batch-owner";
-  t.after(() => { if (saved == null) delete process.env.PI_REMOTE_DEVICE_ID; else process.env.PI_REMOTE_DEVICE_ID = saved; });
-  const bridge = new ext.Bridge(), sent = [];
-  t.after(() => silence(bridge));
   bridge.connected = bridge.authed = true;
-  bridge.ws = fakeWs(sent);
-  bridge.roomId = "entry-0";
-  bridge.collectSessions = async () => Array.from({ length: 803 }, (_, i) => ({
-    id: "entry-" + i, path: "/work/" + i + ".jsonl", cwd: "/work",
-    firstMessage: "sealed text 你好 " + i, updatedAt: i + 1000, messageCount: i,
-  }));
-  const key = Buffer.alloc(32, 41);
-  bridge.contentReady = () => true;
-  bridge.accountAck = () => key;
-  const resyncId = "ac".repeat(16);
-  const publish = () => {
-    bridge.enqueueManifest({ full: true, resyncId });
-    silence(bridge);
-    return bridge.flushManifest();
-  };
-  bridge.applyRelayCaps({ caps: ["session.batch", "session.resync"], manifestBatch: { pageBytes: 32 * 1024 } });
-  await publish();
-  const all = sent.flatMap(frame => frame.sessions);
-  assert.equal(all.length, 803);
-  assert.equal(new Set(all.map(row => row.id)).size, 803);
-  assert.ok(sent.length > 4);
-  assert.ok(sent.every(frame => frame.full && frame.truncated && frame.sessions.length <= ext.MAX_MANIFEST_BATCH));
-  assert.ok(sent.every(frame => Buffer.byteLength(JSON.stringify(frame)) <= 32 * 1024));
-  assert.equal(sent.at(-1).resyncId, resyncId);
-  assert.equal(sent.filter(frame => frame.resyncId).length, 1);
-  assert.equal(bridge.indexCache.size, 200);
-  assert.equal(bridge.sentStamp.size, 200);
-  assert.ok(bridge.indexCache.has("entry-0"));
-  for (const row of all) {
-    assert.equal(row.firstMessage, null);
-    assert.equal(ext.decryptAckText(key, row.firstMessageEnc), "sealed text 你好 " + row.id.slice(6));
+  bridge.roomId = "room";
+  const events = [
+    { type: "model_select", model: { id: "picked", provider: "fixture" } },
+    { type: "thinking_level_select", level: "low" },
+    { type: "session_tree" },
+    { type: "session_info_changed", name: "Edited" },
+  ];
+  for (const event of events) {
+    sent.length = 0;
+    bridge.forward(event);
+    t.mock.timers.tick(50);
+    assert.deepEqual(sent.filter(f => f.type === "session_changed"),
+      [{ type: "session_changed", deviceId: "desktop", sessionId: "room" }], event.type);
+    assert.ok(!sent.some(f => f.type === "session_manifest"));
   }
-  assert.ok(!JSON.stringify(sent).includes("sealed text"));
-  sent.length = 0;
-  const replacement = [];
-  bridge.ws = { ...fakeWs(sent), send(raw) {
-    sent.push(JSON.parse(raw));
-    bridge.ws = fakeWs(replacement);
-  } };
-  await publish();
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0].resyncId, undefined);
-  assert.deepEqual(replacement, []);
-  bridge.applyRelayCaps({ caps: ["session.resync"] });
-  await publish();
-  assert.equal(replacement.length, 1);
-  assert.equal(replacement[0].sessions.length, 200);
-  assert.ok(replacement[0].sessions.some(row => row.id === "entry-0"));
 });

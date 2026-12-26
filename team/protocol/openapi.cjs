@@ -1,0 +1,75 @@
+"use strict";
+// No files or credentials are required to export the public contract.
+const { operations, directions } = require("./contract.mjs");
+const { BASE, failure, id, limits, rights, required, permissionTemplates, credentialKinds } = require("./models.mjs");
+const { components } = require("./schema.mjs");
+const { sockets } = require("./events.mjs");
+
+const paths = {}
+const content = schema => ({ "application/json": { schema } })
+const requestHeaders = {
+  "X-Request-Id": { required: true, schema: id.json, description: "Matches the JSON requestId" },
+}
+for (const [operationId, route] of Object.entries(operations)) {
+  const parameters = [...route.path.matchAll(/\{(\w+)\}/g)].map(([, name]) => ({
+    in: "path", name, required: true, schema: id.json,
+  }))
+  for (const [name, schema] of Object.entries(route.query.json.properties)) {
+    parameters.push({ in: "query", name, required: route.query.json.required.includes(name), schema })
+  }
+  const path = BASE + route.path
+  const exclusive = directions.filter(name => Object.hasOwn(route.query.json.properties, name))
+  const resource = paths[path] ??= {}
+  resource[route.method.toLowerCase()] = {
+    operationId, parameters,
+    tags: [route.surface],
+    security: ["member", "admin"].includes(route.surface) ? [{ session: [] }] : [],
+    ...(route.method === "GET" ? {} : { requestBody: { required: true, content: content(route.body.json) } }),
+    responses: {
+      200: { description: "Success", headers: requestHeaders, content: content(route.success.json) },
+      default: {
+        description: "Rejected request", content: content(failure.json),
+        headers: {
+          ...requestHeaders,
+          "Retry-After": { schema: { type: "integer", minimum: 1 }, description: "Delay in seconds on HTTP 429" },
+        },
+      },
+    },
+    "x-replayable": route.durable,
+    ...(exclusive.length > 1 ? { "x-exclusive-query": exclusive } : {}),
+    ...(route.surface === "admin" && route.method !== "GET" || ["deleteThread", "revokeLogin"].includes(operationId)
+      ? { "x-member-proof": ["replaceHost", "revokeLogin"].includes(operationId) ? "always" : "policy" } : {}),
+  }
+}
+
+const openapi = {
+  openapi: "3.1.0",
+  info: {
+    title: "Pi Remote private team",
+    version: "2.0.0",
+    description: "Use the team origin over HTTPS. Sequence numbers, timestamps and byte offsets are safe integers. See DOC/team-api.md for authorization, paging and delivery semantics.",
+  },
+  paths,
+  components: {
+    securitySchemes: { session: { type: "http", scheme: "bearer" } },
+    schemas: components,
+  },
+  "x-limits": limits,
+  "x-credentialKinds": credentialKinds,
+  "x-rights": rights,
+  "x-requiredMasks": required,
+  "x-permissionTemplates": permissionTemplates,
+  "x-websockets": {
+    [sockets.viewer]: {
+      receive: ["ViewerHello", "ViewerReady", "ViewerEvent"],
+      send: ["ViewerAuth", "Subscribe"],
+    },
+    [sockets.worker]: {
+      receive: ["WorkerHello", "WorkerReady", "WorkerEvent"],
+      send: ["WorkerAuth", "Claim", "WorkerProgress", "WorkerResult"],
+    },
+  },
+}
+
+module.exports = { openapi };
+if (require.main === module) process.stdout.write(JSON.stringify(openapi, null, 2) + "\n")

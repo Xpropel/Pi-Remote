@@ -9,12 +9,15 @@
  * Without safe lookup, or across a relay restart, surface an unknown result.
  */
 
+import { expectedSession } from "./sessionTarget.ts"
+import type { WithdrawHistory } from "./data/sessionAccess.ts"
+import type { Authorize } from "./adminAccess.ts"
 import { localizeServerMessage } from "../i18n/serverMessages.ts"
 import { t } from "../i18n/index.ts"
 
 export type SocketLike = { readyState: number; send(data: string): void }
 
-type Address = { room?: string; deviceId?: string }
+type Address = { room?: string; deviceId?: string; authority?: RoomTarget; accessRevision?: string }
 type ReplyTarget = { room?: unknown; deviceId?: unknown }
 
 function targetMatches(target: Address, reply: ReplyTarget) {
@@ -43,7 +46,7 @@ type Pending = Address & {
   deadlineAt: number | null
 }
 
-type RoomTarget = { deviceId: string; accountId: string; clearedAt?: number }
+type RoomTarget = { deviceId: string; accountId: string; clearedAt?: number; accessRevision?: string | null }
 
 export type CommandChannelOptions = {
   acceptTimeoutMs?: number
@@ -51,21 +54,10 @@ export type CommandChannelOptions = {
   slackMs?: number
   /** Max wait for reconnect after disconnect before failing */
   graceMs?: number
-  /** Optional admin token getter; attached on ADMIN_ONLY_COMMANDS when configured (relay enforces only when requireAdminForCommands is true). */
-  getAdminToken?: () => string | null | undefined
 }
 
 /** Mirrors relay/commands.js ADMIN_ONLY_COMMANDS. */
 export const ADMIN_ONLY_COMMANDS: ReadonlySet<string> = new Set([
-  "settings_set",
-  "upsert_model_provider",
-  "delete_model_provider",
-  "upsert_provider_model",
-  "upsert_provider_models",
-  "delete_provider_model",
-  "upsert_mcp_server",
-  "toggle_mcp_server",
-  "delete_mcp_server",
   "set_prevent_sleep",
   "harness_restart",
   "update_pi",
@@ -81,12 +73,10 @@ export function payloadLimitMessage(): string {
   return t("Message too large for this relay. Shorten the text or remove an attachment.")
 }
 
-function roomFrame(id: string, room: string, command: string, args?: Record<string, unknown>, key?: string, target?: RoomTarget | null, adminToken?: string) {
+function roomFrame(id: string, room: string, command: string, args?: Record<string, unknown>, key?: string, target?: RoomTarget | null) {
   return JSON.stringify({
     type: "command", id, room, command, args: args ?? {}, dedupeKey: key || id,
-    expectedClearedAt: target ? target.clearedAt || 0 : undefined,
-    expectedDeviceId: target?.deviceId, expectedAccountId: target?.accountId,
-    ...(adminToken ? { adminToken } : {}),
+    ...(target && expectedSession(target)),
   })
 }
 
@@ -114,22 +104,32 @@ export class CommandChannel {
   private boot = ""
   private ws: SocketLike | null = null
   private roomTarget?: (room: string) => RoomTarget | null
+  private withdraw?: WithdrawHistory
+  private deviceAccess?: (deviceId: string) => string | undefined
   private readonly acceptTimeoutMs: number
   private readonly slackMs: number
   private readonly graceMs: number
-  private readonly getAdminToken?: () => string | null | undefined
+  private authorize?: Authorize
 
   constructor(opts: CommandChannelOptions = {}) {
     this.acceptTimeoutMs = opts.acceptTimeoutMs ?? 10000
     this.slackMs = opts.slackMs ?? 5000
     this.graceMs = opts.graceMs ?? 20000
-    this.getAdminToken = opts.getAdminToken
   }
 
-  private adminTokenOf(command: string): string | undefined {
-    if (!ADMIN_ONLY_COMMANDS.has(command)) return undefined
-    const admin = String(this.getAdminToken?.() ?? "").trim()
-    return admin || undefined
+  private async privileged(
+    id: string, command: string, target: Address, frame: string, lostMessage: string, deadlineAt: number | null,
+  ) {
+    const authorize = this.authorize
+    const ws = this.ws
+    if (!authorize || ws?.readyState !== OPEN) throw coded("offline", t("Connection unavailable"))
+    const granted = await authorize(JSON.parse(frame))
+    if (this.authorize !== authorize || this.ws !== ws || ws.readyState !== OPEN) {
+      throw coded("offline", t("Connection unavailable"))
+    }
+    // A management signature authorizes the exact command once. Neither a
+    // retry nor an automatic lookup can carry it onto a new connection.
+    return this.start(id, command, target, () => JSON.stringify(granted), false, lostMessage, deadlineAt)
   }
 
   get size(): number {
@@ -137,9 +137,11 @@ export class CommandChannel {
   }
 
   /** Current connection (swapped on new socket; in-flight commands still resend accept only on originating connection) */
-  attach(ws: SocketLike | null, roomTarget?: (room: string) => RoomTarget | null): void {
+  attach(ws: SocketLike | null, roomTarget?: (room: string) => RoomTarget | null, deviceAccess?: (deviceId: string) => string | undefined, withdraw?: WithdrawHistory): void {
     this.ws = ws
+    this.withdraw = withdraw
     if (roomTarget) this.roomTarget = roomTarget
+    if (deviceAccess) this.deviceAccess = deviceAccess
   }
 
   acceptsFrame(frame: string): boolean {
@@ -157,8 +159,15 @@ export class CommandChannel {
   command(room: string, command: string, args?: Record<string, unknown>, lostMessage = t("Command did not respond"), dedupeKey?: string): Promise<unknown> {
     const id = this.nextId("c")
     const target = this.roomTarget?.(room)
-    return this.start(id, command, { room, deviceId: target?.deviceId },
-      () => roomFrame(id, room, command, args, dedupeKey, target, this.adminTokenOf(command)), true, lostMessage, null)
+    if (this.roomTarget && !target) return Promise.reject(coded("access_changed", t("Session access changed. Review the list and try again.")))
+    const address = { room, deviceId: target?.deviceId, authority: target ?? undefined }
+    const frame = () => roomFrame(id, room, command, args, dedupeKey, target)
+    if (this.authorize && ADMIN_ONLY_COMMANDS.has(command)) {
+      return this.privileged(id, command, address, frame(), lostMessage, null)
+    }
+    // Preview bindings and decryption keys belong to one authenticated connection.
+    const retry = command !== "get_file" && command !== "get_image"
+    return this.start(id, command, address, frame, retry, lostMessage, null)
   }
 
   /**
@@ -168,10 +177,15 @@ export class CommandChannel {
    */
   deviceCommand(deviceId: string, command: string, args: Record<string, unknown> | undefined, deadlineMs: number, lostMessage: string): Promise<unknown> {
     const id = this.nextId("c")
-    const adminToken = this.adminTokenOf(command)
-    return this.start(id, command, { deviceId },
-      () => JSON.stringify({ type: "command", id, deviceId, command, args: args ?? {}, dedupeKey: id, ...(adminToken ? { adminToken } : {}) }),
-      false, lostMessage, Date.now() + Math.max(0, deadlineMs))
+    const accessRevision = this.deviceAccess?.(deviceId)
+    const address = { deviceId, accessRevision }
+    const frame = () => JSON.stringify({ type: "command", id, deviceId, command, args: args ?? {}, dedupeKey: id,
+      expectedAccessRevision: accessRevision })
+    const deadline = Date.now() + Math.max(0, deadlineMs)
+    if (this.authorize && ADMIN_ONLY_COMMANDS.has(command)) {
+      return this.privileged(id, command, address, frame(), lostMessage, deadline)
+    }
+    return this.start(id, command, address, frame, false, lostMessage, deadline)
   }
 
   /** Non-command frame (relay acks directly without dedupe): send once, never resend */
@@ -194,7 +208,7 @@ export class CommandChannel {
     return true
   }
 
-  /** Handle ack; return whether it belonged to this channel. v4 failures always carry code (legacy relay may omit it, empty string) */
+  /** Settle only the command addressed by this acknowledgment. */
   ack(msg: ReplyTarget & { id?: unknown; ok?: unknown; data?: unknown; error?: unknown; code?: unknown; retryable?: unknown; dedup?: unknown; notForwarded?: unknown }): boolean {
     const p = typeof msg.id === "string" ? this.pending.get(msg.id) : undefined
     if (!p || p.parked) return false
@@ -215,6 +229,7 @@ export class CommandChannel {
     this.pending.delete(p.id)
     if (msg.ok) p.resolve(msg.data)
     else {
+      if (msg.code === "access_changed" && p.deviceId) this.withdraw?.(p.deviceId, p.authority?.accessRevision ?? p.accessRevision)
       const rawError = String(msg.error || t("Failed"))
       const error = coded(typeof msg.code === "string" ? msg.code : "", localizeServerMessage(rawError), msg.retryable)
       if (msg.notForwarded === true) {
@@ -254,12 +269,28 @@ export class CommandChannel {
     const error = coded(typeof msg.code === "string" ? msg.code : "", localizeServerMessage(rawError), msg.retryable)
     ;(error as Error & { rawMessage?: string }).rawMessage = rawError
     this.fail(p, error)
+    if (msg.code === "access_changed" && p.deviceId) this.withdraw?.(p.deviceId, p.authority?.accessRevision ?? p.accessRevision)
     return true
+  }
+
+  /** A policy change retires all device work. A sent write may already
+   * have committed, so the browser cannot treat it as safe to repeat. */
+  retireHistory(deviceId: string) {
+    for (const pending of this.pending.values()) {
+      if (pending.deviceId === deviceId) this.retire(pending)
+    }
+  }
+
+  private retire(pending: Pending) {
+    this.fail(pending, pending.sent && !isReadOnlyCommand(pending.command)
+      ? coded("result_unknown", pending.lostMessage)
+      : coded("access_changed", t("Session access changed. Review the list and try again.")))
   }
 
   /** Connection dropped: park retryable commands for reconnect; fail all others immediately */
   disconnected(): void {
     this.ws = null
+    this.authorize = undefined
     for (const p of [...this.pending.values()]) {
       if (!p.retry) {
         this.fail(p, p.sent && !isReadOnlyCommand(p.command)
@@ -278,7 +309,8 @@ export class CommandChannel {
   }
 
   /** Re-auth succeeded (boot = relay process instance id) */
-  connected(boot: string, supportsLookup = false, maxPayloadBytes?: unknown): void {
+  connected(boot: string, supportsLookup = false, maxPayloadBytes?: unknown, authorize?: Authorize): void {
+    this.authorize = authorize
     this.maxPayloadBytes = typeof maxPayloadBytes === "number" && Number.isSafeInteger(maxPayloadBytes) && maxPayloadBytes > 0
       ? maxPayloadBytes : DEFAULT_PAYLOAD_BYTES
     this.supportsLookup = supportsLookup
@@ -300,6 +332,7 @@ export class CommandChannel {
   /** Unmount / token change: fail all pending */
   dispose(reason = t("Connection closed")): void {
     this.ws = null
+    this.authorize = undefined
     for (const p of [...this.pending.values()]) this.fail(p, coded("closed", reason))
   }
 
@@ -328,6 +361,21 @@ export class CommandChannel {
 
   private transmit(p: Pending): void {
     const ws = this.ws
+    // Check after asynchronous authorization, after reconnect and again
+    // before a receipt lookup. A reused room ID is not sufficient proof.
+    if (p.room && p.authority) {
+      const current = this.roomTarget?.(p.room)
+      const prior = p.authority
+      if (!current || current.deviceId !== prior.deviceId || current.accountId !== prior.accountId ||
+          (current.clearedAt || 0) !== (prior.clearedAt || 0) || current.accessRevision !== prior.accessRevision ||
+          (p.sent && !prior.accessRevision)) {
+        this.retire(p)
+        return
+      }
+    } else if (p.deviceId && this.deviceAccess && this.deviceAccess(p.deviceId) !== p.accessRevision) {
+      this.retire(p)
+      return
+    }
     const lookup = p.sent && !isReadOnlyCommand(p.command)
     if (lookup && !this.supportsLookup) {
       this.fail(p, coded("result_unknown", p.lostMessage))

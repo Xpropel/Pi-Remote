@@ -1,0 +1,828 @@
+/**
+ * Canonical v5 personal data protocol. Each codec supplies the runtime
+ * check, TypeScript type and JSON Schema for both ends of the connection.
+ * No dependencies, Node APIs or dynamic code generation. Run
+ * node protocol/build-data.cjs after changing the wire.
+ */
+type JsonSchema = Record<string, unknown>
+type Codec<T> = { schema: JsonSchema; is(value: unknown): value is T }
+type Value<C> = C extends Codec<infer T> ? T : never
+type Fields = Record<string, Codec<unknown>>
+type Shape<F extends Fields> = {
+  [K in keyof F as F[K] extends { optional: true } ? never : K]: Value<F[K]>
+} & {
+  [K in keyof F as F[K] extends { optional: true } ? K : never]?: Value<F[K]>
+}
+
+const definitions: Record<string, JsonSchema> = {}
+function codec<T>(schema: JsonSchema, test: (input: unknown) => boolean): Codec<T> {
+  return { schema, is: (input: unknown): input is T => test(input) }
+}
+function named<T>(name: string, value: Codec<T>) {
+  if (Object.hasOwn(definitions, name)) throw new Error("Duplicate schema name: " + name)
+  definitions[name] = value.schema
+  return codec<T>({ $ref: "#/$defs/" + name }, value.is)
+}
+function optional<T>(value: Codec<T>) {
+  return { ...value, optional: true as const }
+}
+function literal<const T extends string | number | boolean | null>(value: T) {
+  return codec<T>({ const: value }, input => input === value)
+}
+function choices<const T extends string[]>(...values: T) {
+  const set = new Set<string>(values)
+  return codec<T[number]>({ enum: values }, input => typeof input === "string" && set.has(input))
+}
+function integer(minimum = 0, maximum = Number.MAX_SAFE_INTEGER) {
+  return codec<number>({ type: "integer", minimum, maximum }, v =>
+    typeof v === "number" && Number.isSafeInteger(v) && v >= minimum && v <= maximum)
+}
+function text(minimum = 0, maximum = 0, pattern?: RegExp) {
+  return codec<string>({
+    type: "string", ...(minimum && { minLength: minimum }), ...(maximum && { maxLength: maximum }),
+    ...(pattern && { pattern: pattern.source }),
+  }, v => typeof v === "string" && v.length >= minimum && (!maximum || v.length <= maximum) &&
+    (!pattern || pattern.test(v)))
+}
+function list<T>(item: Codec<T>, max?: number, min = 0) {
+  return codec<T[]>({
+    type: "array", items: item.schema, ...(min && { minItems: min }),
+    ...(max !== undefined && { maxItems: max }),
+  }, v => Array.isArray(v) && v.length >= min && (max === undefined || v.length <= max) && v.every(item.is))
+}
+function pair<A, B>(a: Codec<A>, b: Codec<B>) {
+  return codec<[A, B]>({ type: "array", prefixItems: [a.schema, b.schema], minItems: 2, maxItems: 2 },
+    v => Array.isArray(v) && v.length === 2 && a.is(v[0]) && b.is(v[1]))
+}
+function oneOf<const Options extends Codec<unknown>[]>(...options: Options) {
+  return codec<Value<Options[number]>>({ anyOf: options.map(v => v.schema) }, input => options.some(v => v.is(input)))
+}
+function nullable<T>(value: Codec<T>) { return oneOf(literal(null), value) }
+function record(input: unknown): input is Record<string, unknown> {
+  return input != null && typeof input === "object" && !Array.isArray(input)
+}
+function object<F extends Fields>(fields: F, extensions = false) {
+  const entries = Object.entries(fields)
+  const required = entries.filter(([, field]) => !("optional" in field)).map(([key]) => key)
+  return codec<Shape<F>>({
+    type: "object", properties: Object.fromEntries(entries.map(([k, v]) => [k, v.schema])),
+    required, additionalProperties: extensions,
+  }, input => {
+    if (!record(input)) return false
+    for (const key of required) if (!Object.hasOwn(input, key)) return false
+    for (const key in input) {
+      if (!Object.hasOwn(input, key)) continue
+      if (Object.hasOwn(fields, key)) {
+        if (!fields[key].is(input[key])) return false
+      } else if (!extensions) return false
+    }
+    return true
+  })
+}
+
+export const DATA_PROTOCOL = 5 as const
+export const DATA_LIMITS = {
+  page: 200, changes: 100, search: 40, searchChars: 100, check: 200,
+  mcpPage: 100, mcpBytes: 131072, mcpEditBytes: 92160,
+  modelImport: 200, modelPage: 100, modelBytes: 262144,
+  requestId: 64, usageDays: 400, models: 8,
+  minCatalogCheck: 256, catalogReplacements: 64, patchBytes: 98304, batchRows: 16384, batchParts: 128, removals: 200,
+} as const
+const bool = codec<boolean>({ type: "boolean" }, x => typeof x === "boolean")
+const count = integer()
+const version = integer(1)
+export const requestId = named("RequestId", text(1, DATA_LIMITS.requestId, /^[a-zA-Z0-9_-]+$/))
+const id = named("Identity", text(1, 256, /^\S(?:.*\S)?$/))
+const sessionId = named("SessionId", text(1, 128, /^(?!\.{1,2}$)[A-Za-z0-9._-]+$/))
+const token32 = named("Token32", text(32, 32, /^[a-f0-9]+$/))
+export const sessionAccess = named("SessionAccess", choices("all", "projects"))
+export const accessRevision = named("AccessRevision", token32)
+export type SessionAccess = Value<typeof sessionAccess>
+const deviceAccess = { deviceId: id, accessRevision }
+const cursor = named("Cursor", text(1, 128, /^[A-Za-z0-9_-]{16}\.[1-9][0-9]{0,14}$/))
+const revision = named("Revision", text(16, 16, /^[A-Za-z0-9_-]+$/))
+const code = named("ErrorCode", text(1, 80, /^[a-z][a-z0-9_]*$/))
+const sealed = named("SealedPreview", object({ enc: literal(1), ct: text(1) }))
+const model = named("Model", object({ provider: optional(text()), modelId: text(1), name: optional(text()) }))
+const fileRevision = named("FileRevision", text(1, 128, /^[A-Za-z0-9_-]+$/))
+const session = named("Session", object({
+  fileRevision: nullable(fileRevision),
+  id: sessionId, name: text(), path: text(), parentSession: nullable(text()),
+  firstMessage: nullable(oneOf(text(), sealed)), cwd: text(),
+  updatedAt: count, messageCount: count, sizeBytes: count, active: bool, online: bool,
+  clearedAt: optional(version), lastModel: optional(model), lastThinkingLevel: optional(text()),
+}))
+const changes = named("SessionChanges", object({
+  baseRevision: revision, baseCount: version, removed: list(sessionId, DATA_LIMITS.changes),
+  upsert: list(object({ index: count, session }), DATA_LIMITS.changes),
+}))
+const sessionParams = { ...deviceAccess, limit: optional(integer(1, DATA_LIMITS.page)) }
+const pageInfo = {
+  deviceId: id, revision, nextCursor: nullable(cursor), truncated: bool,
+  nextReadAfterMs: optional(integer(1, 1000)),
+}
+const page = { ...pageInfo, total: count }
+const sessionList = {
+  params: named("ListParams", oneOf(
+    object({ ...sessionParams, cursor: optional(cursor) }),
+    object({ ...sessionParams, ifRevision: revision, loaded: optional(version) }),
+  )),
+  data: named("SessionList", oneOf(
+    object({ ...page, kind: literal("page"), sessions: list(session, DATA_LIMITS.page) }),
+    object({ ...page, kind: literal("unchanged") }),
+    object({ ...page, kind: literal("changes"), changes }),
+  )),
+}
+const sessionSearch = {
+  params: named("SearchParams", object({
+    ...deviceAccess, query: text(1, DATA_LIMITS.searchChars, /\S/),
+    cursor: optional(cursor), limit: optional(integer(1, DATA_LIMITS.search)),
+  })),
+  data: named("SessionMatches", object({ ...pageInfo, sessions: list(session, DATA_LIMITS.search) })),
+}
+const sessionGet = {
+  params: named("SessionTarget", object({ ...deviceAccess, sessionId })),
+  data: named("SessionLookup", object({ deviceId: id, revision, session })),
+}
+const sessionCheck = {
+  params: named("CheckParams", object({ ...deviceAccess, ids: list(sessionId, DATA_LIMITS.check, 1) })),
+  data: named("SessionCheck", object({
+    ...deviceAccess, removed: list(sessionId, DATA_LIMITS.check),
+    restored: list(pair(sessionId, version), DATA_LIMITS.check), pending: list(sessionId, DATA_LIMITS.check),
+  })),
+}
+const archiveMeta = {
+  id: sessionId, name: optional(nullable(text())), cwd: optional(text()),
+  messageCount: optional(count),
+  lastModel: optional(model), lastThinkingLevel: optional(text()), truncated: optional(bool), omitted: optional(count),
+}
+const archive = named("Archive", oneOf(
+  object({ ...archiveMeta, firstMessage: optional(nullable(text())), messages: list(object({
+    id: text(), role: choices("user", "assistant"), text: text(), timestamp: optional(count),
+  })) }),
+  object({ ...archiveMeta, firstMessage: optional(nullable(sealed)), enc: literal(1), ct: text(1), messages: list(object({}), 0) }),
+))
+const previewTarget = { deviceId: id, sessionId }
+const sessionPreview = {
+  params: named("PreviewParams", object({ ...previewTarget, accessRevision })),
+  data: named("Preview", oneOf(
+    object({ ...previewTarget, state: literal("loading") }),
+    object({ ...previewTarget, state: literal("unavailable"), code }),
+    object({ ...previewTarget, state: literal("ready"), session: archive }),
+  )),
+}
+export type SessionRow = Value<typeof session>
+export type SessionList = Value<typeof sessionList.data>
+export type SessionMatches = Value<typeof sessionSearch.data>
+export type SessionCheck = Value<typeof sessionCheck.data>
+export type SessionPreviewData = Value<typeof sessionPreview.data>
+export const isArchive = archive.is
+
+// A usage summary is a closed schema all the way to the daily records.
+// No caller can attach an extra free-form field to the aggregate cache.
+const date = named("Day", text(10, 10, /^\d{4}-\d{2}-\d{2}$/))
+const usagePeak = nullable(object({ date, value: count }))
+const usageDay = named("UsageDay", object({
+  date, tokens: object({ total: count, input: count, output: count, cacheRead: count, cacheWrite: count }),
+  messages: object({ user: count, assistant: count }), sessions: count,
+}))
+export const usageSnapshot = named("UsageSnapshot", object({
+  v: literal("usage.activity.v1"), deviceId: id, generatedAt: version,
+  timezone: object({ id: text(1, 128), offsetMinutes: integer(-840, 840) }),
+  range: object({ firstDay: nullable(date), lastDay: nullable(date), days: integer(0, DATA_LIMITS.usageDays) }),
+  days: list(usageDay, DATA_LIMITS.usageDays),
+  summary: object({
+    totals: object({ tokens: count, messagesUser: count, messagesAssistant: count, sessions: count, activeDays: count }),
+    streaks: object({ current: count, longest: count }),
+    peaks: object({ tokens: usagePeak, messages: usagePeak }),
+    models: list(object({ provider: text(0, 200), model: text(0, 512), tokens: count }), DATA_LIMITS.models),
+    modelsWindowDays: literal(30),
+  }),
+  coverage: object({
+    files: count, parsedFiles: count, cacheHitFiles: count, skippedFiles: count,
+    truncated: bool, errors: count, scanMs: count, source: literal("pi-sessions"),
+  }),
+  cache: object({ hit: bool, generatedFrom: choices("incremental", "full") }),
+}))
+const usage = {
+  params: named("UsageParams", object({ ...deviceAccess, force: optional(bool) })),
+  data: named("Usage", oneOf(
+    object({ deviceId: id, available: literal(true), receivedAt: version, stale: bool, snapshot: usageSnapshot }),
+    object({ deviceId: id, available: literal(false), reason: choices("no_data", "device_offline", "unsupported", "timeout", "stale") }),
+  )),
+}
+export type UsageSnapshot = Value<typeof usageSnapshot>
+export type UsageData = Value<typeof usage.data>
+
+// The room and device projections also carry capability-specific fields
+// (e.g. dialogs and model details). Only these rows permit extensions.
+const room = named("Room", object({
+  id: sessionId, deviceId: id, accountId: id, online: bool, busy: bool, cwd: text(),
+  requiresSealedContent: optional(bool),
+}, true))
+// An unregistered room or a device awaiting its first confirmed policy
+// has no history authority. Both fields must appear together.
+const deviceRow = object({
+  id, name: optional(text()), online: bool, requiresSealedContent: optional(bool), sessionAccess: optional(sessionAccess), accessRevision: optional(accessRevision),
+}, true)
+const device = named("Device", codec<Value<typeof deviceRow>>({
+  ...deviceRow.schema, dependentRequired: { sessionAccess: ["accessRevision"], accessRevision: ["sessionAccess"] },
+}, row => deviceRow.is(row) && Object.hasOwn(row, "sessionAccess") === Object.hasOwn(row, "accessRevision")))
+const inboxEntry = named("InboxEntry", object({ key: text(1, 1024) }, true))
+const rosterFields = {
+  rosterRev: version, rooms: list(room), devices: list(device), inbox: list(inboxEntry),
+  cleanupPending: bool, transportLimited: optional(bool),
+}
+const roster = {
+  params: object({}),
+  data: named("Roster", object(rosterFields)),
+}
+function collection<T>(item: Codec<T>) {
+  const key = text(1, 1024)
+  return object({ upsert: list(item), removed: list(key), order: optional(list(key)) })
+}
+const rosterUpdate = named("RosterUpdate", oneOf(
+  object({ kind: literal("snapshot"), ...rosterFields }),
+  object({
+    kind: literal("changes"), rosterRev: version, baseRev: version, cleanupPending: optional(bool),
+    rooms: optional(collection(room)), devices: optional(collection(device)), inbox: optional(collection(inboxEntry)),
+  }),
+))
+export type RosterData = Value<typeof roster.data>
+export type RosterUpdate = Value<typeof rosterUpdate>
+export const isRosterData = roster.data.is
+
+// A saved setting, a patch and an effective Pi room setting have
+// different lifetimes. Keep the on-disk edit surface explicit. Arbitrary
+// Pi configuration (including credentials) must never enter a reply.
+function nonempty<T>(value: Codec<T>) {
+  return codec<T>({ ...value.schema, minProperties: 1 }, v => value.is(v) && Object.keys(v as object).length > 0)
+}
+function dictionary<T>(key: Codec<string>, value: Codec<T>, maxProperties: number) {
+  return codec<Record<string, T>>({
+    type: "object", propertyNames: key.schema, additionalProperties: value.schema, maxProperties,
+  }, v => record(v) && Object.keys(v).length <= maxProperties && Object.entries(v).every(([k, item]) =>
+    key.is(k) && value.is(item)))
+}
+function modelPair<T>(value: Codec<T>) {
+  const dependentRequired = { defaultProvider: ["defaultModel"], defaultModel: ["defaultProvider"] }
+  return codec<T>({ ...value.schema, dependentRequired }, v => value.is(v) && record(v) &&
+    Object.hasOwn(v, "defaultProvider") === Object.hasOwn(v, "defaultModel"))
+}
+
+const safeLabel = /^(?!(?:__proto__|constructor|prototype)$)(?!.*[\x00-\x1f\x7f])\S(?:.*\S)?$/
+const workspace = named("Workspace", text(1, 4096, /^(?=\/|[A-Za-z]:[\\/]|\\\\)(?!.*[\x00-\x1f\x7f]).*\S$/))
+const profileTarget = { deviceId: sessionId, workspace: optional(workspace) }
+const profileKey = named("ProfileKey", text(1, 200, safeLabel))
+const thinking = named("ThinkingLevel", choices("off", "minimal", "low", "medium", "high", "xhigh", "max"))
+const delivery = choices("one-at-a-time", "all")
+const modelList = named("ModelList", list(profileKey, 200))
+const levels = named("ModelLevels", dictionary(profileKey, thinking, 200))
+const resource = text(1, 500, safeLabel)
+const resources = named("ResourceList", list(resource, 200))
+const packages = named("Packages", list(oneOf(resource, object({
+  source: resource, extensions: optional(resources), skills: optional(resources),
+  prompts: optional(resources), themes: optional(resources),
+})), 200))
+const tools = named("ToolList", list(profileKey, 100))
+const launcher = choices("hidden", "tmux", "terminal", "console")
+const idle = integer(0, 1440)
+const trust = choices("ask", "always", "never")
+const runtime = { launcher, idleTimeoutMinutes: idle }
+const sharedFields = {
+  steeringMode: optional(delivery), followUpMode: optional(delivery), hideThinkingBlock: optional(bool),
+  defaultModel: optional(profileKey), defaultProvider: optional(profileKey),
+}
+const nestedFields = {
+  images: optional(nonempty(object({ blockImages: optional(bool), autoResize: optional(bool) }))),
+  compaction: optional(nonempty(object({
+    enabled: optional(bool), reserveTokens: optional(count), keepRecentTokens: optional(count),
+  }))),
+}
+const globalFields = {
+  defaultProjectTrust: optional(trust), enableInstallTelemetry: optional(bool), enableSkillCommands: optional(bool),
+}
+const projectFields = {
+  ...sharedFields, ...nestedFields, defaultThinkingLevel: optional(thinking),
+  enabledModels: optional(modelList), modelThinkingLevels: optional(levels),
+}
+const projectSettings = named("ProjectSettings", object(projectFields))
+const profileSettings = named("ProfileSettings", object({
+  ...projectFields, ...globalFields, defaultTools: optional(tools), skills: optional(resources),
+  prompts: optional(resources), extensions: optional(resources), packages: optional(packages),
+  piRemote: object({ ...runtime, launcherLocked: optional(literal(true)), idleTimeoutLocked: optional(literal(true)) }),
+}))
+const projectEdit = {
+  ...sharedFields, defaultThinkingLevel: optional(nullable(thinking)),
+  enabledModels: optional(nullable(modelList)), modelThinkingLevels: optional(nullable(levels)),
+}
+const globalEdit = {
+  ...globalFields, defaultTools: optional(nullable(tools)), skills: optional(nullable(resources)),
+  prompts: optional(nullable(resources)), extensions: optional(nullable(resources)), packages: optional(nullable(packages)),
+}
+const projectPatch = named("ProjectPatch", modelPair(nonempty(object({ ...projectEdit, ...nestedFields }))))
+const profilePatch = named("ProfilePatch", modelPair(nonempty(object({
+  ...projectEdit, ...nestedFields, ...globalEdit,
+  piRemote: optional(nonempty(object({ launcher: optional(launcher), idleTimeoutMinutes: optional(idle) }))),
+}))))
+const flatProject = {
+  ...projectEdit, "images.blockImages": optional(bool), "images.autoResize": optional(bool),
+  "compaction.enabled": optional(bool), "compaction.reserveTokens": optional(count), "compaction.keepRecentTokens": optional(count),
+}
+const projectApplied = named("ProjectApplied", modelPair(nonempty(object(flatProject))))
+const profileApplied = named("ProfileApplied", modelPair(nonempty(object({
+  ...flatProject, ...globalEdit, "piRemote.launcher": optional(launcher), "piRemote.idleTimeoutMinutes": optional(idle),
+}))))
+const profileBase = { deviceId: sessionId, revision: token32, settings: profileSettings }
+const globalScope = { ...profileBase, workspace: literal(null), projectOverride: literal(null) }
+const projectScope = { ...profileBase, workspace, projectOverride: projectSettings }
+const profileRead = {
+  params: named("ProfileTarget", object(profileTarget)),
+  data: named("ProfileData", oneOf(object(globalScope), object(projectScope))),
+}
+const profileUpdate = {
+  params: named("ProfileEdit", oneOf(
+    object({ deviceId: sessionId, ifRevision: token32, patch: profilePatch }),
+    object({ deviceId: sessionId, workspace, ifRevision: token32, patch: projectPatch }),
+  )),
+  data: named("ProfileUpdate", oneOf(
+    object({ ...globalScope, applied: profileApplied, restartRequired: bool }),
+    object({ ...projectScope, applied: projectApplied, restartRequired: bool }),
+  )),
+}
+const profileChanged = named("ProfileChanged", object({ deviceId: sessionId, workspace: nullable(workspace), revision: token32 }))
+export type ProfileData = Value<typeof profileRead.data>
+export type ProfilePatch = Value<typeof profilePatch>
+export type ProjectPatch = Value<typeof projectPatch>
+export type ProfileUpdate = Value<typeof profileUpdate.data>
+export type ProfileSettings = Value<typeof profileSettings>
+export type ProjectSettings = Value<typeof projectSettings>
+export type ProfileChanged = Value<typeof profileChanged>
+export const isSavedSettings = profileSettings.is
+export const isProjectSettings = projectSettings.is
+export const isProfileData = profileRead.data.is
+export const isProfilePatch = profilePatch.is
+export const isProjectPatch = projectPatch.is
+export const isProfileUpdate = profileUpdate.data.is
+
+
+const contentText = text(2, 100, /^(?!.*\x00)(?=\S)[\s\S]*\S$/)
+const sealedQuery = object({ enc: literal(1), ct: text(1, 4096) })
+const sealedHits = object({ enc: literal(1), ct: text(1, 524288) })
+const contentHit = named("ContentHit", object({
+  id: sessionId, session: text(1, 4096), title: text(1, 256), cwd: text(1, 4096),
+  fileRevision, mtime: count, clearedAt: count, matchCount: integer(1, 50),
+  snippets: list(object({ text: text(1, 160), entryId: optional(sessionId) }), 3, 1),
+}))
+const contentHits = named("ContentHits", list(contentHit, 20))
+export const isContentHits = contentHits.is
+const contentStats = {
+  scannedFiles: integer(0, 200), partialFiles: integer(0, 200), skippedFiles: integer(0, 200),
+  results: oneOf(contentHits, sealedHits),
+}
+export const contentPage = named("ContentPage", object(contentStats))
+const contentInput = named("ContentInput", object({
+  deviceId: sessionId, query: oneOf(contentText, sealedQuery), limit: integer(1, 20),
+}))
+export type ContentInput = Value<typeof contentInput>
+export const isContentInput = contentInput.is
+const sessionContent = {
+  params: named("ContentQuery", object({
+    deviceId: sessionId, accessRevision, query: oneOf(contentText, sealedQuery), limit: optional(integer(1, 20)), cursor: optional(cursor),
+  })),
+  data: named("ContentResult", object({
+    deviceId: sessionId, revision, nextCursor: nullable(cursor), truncated: bool, totalFiles: count, ...contentStats,
+  })),
+}
+export type ContentHit = Value<typeof contentHit>
+export type ContentResult = Value<typeof sessionContent.data>
+export type ContentQuery = Value<typeof sessionContent.params>
+
+// A file target is captured when the user makes a selection. Paths are
+// display metadata and never a selector for an offline file operation.
+const sessionFile = { deviceId: sessionId, sessionId, fileRevision }
+const fileTarget = { ...sessionFile, clearedAt: count, accessRevision }
+const roomSwitch = named("RoomSwitch", object({ sessionId, fileRevision, clearedAt: count }))
+export type RoomSwitch = Value<typeof roomSwitch>
+export const isRoomSwitch = roomSwitch.is
+const nameEdit = { name: text(1, 200, /^(?!.*[\x00-\x1f\x7f])\S(?:.*\S)?$/) }
+const forkPoint = { entryId: sessionId, position: optional(choices("at", "before")) }
+const deleteMode = { requireTrash: bool }
+const exportFormat = choices("text", "jsonl")
+const exportOptions = { format: optional(exportFormat), binding: optional(token32) }
+const exportLimit = 512 * 1024
+const createdSession = named("CreatedSession", object({
+  id: sessionId, fileRevision, clearedAt: literal(0), path: text(1), cwd: text(), name: nullable(text()),
+  updatedAt: count, messageCount: count, sizeBytes: count, parentSession: nullable(text()),
+}))
+const sessionRename = {
+  params: named("RenameParams", object({ ...fileTarget, ...nameEdit })),
+  data: named("Renamed", object({ ...sessionFile, ...nameEdit })),
+}
+const sessionFork = {
+  params: named("ForkParams", oneOf(object(fileTarget), object({ ...fileTarget, ...forkPoint }))),
+  data: named("Forked", object({ ...sessionFile, session: createdSession })),
+}
+const sessionDelete = {
+  params: named("DeleteParams", object({ ...fileTarget, ...deleteMode })),
+  data: named("Deleted", object({ ...sessionFile, method: choices("trash", "unlink") })),
+}
+const sessionExport = {
+  params: named("ExportParams", object({ ...fileTarget, ...exportOptions })),
+  data: named("Exported", object({
+    ...sessionFile, format: exportFormat, bytes: integer(0, exportLimit), chars: integer(0, exportLimit),
+    text: oneOf(text(0, exportLimit), object({ enc: literal(1), ct: text(1, 2 * 1024 * 1024) })),
+  })),
+}
+const fileApi = {
+  "sessions.rename": sessionRename, "sessions.fork": sessionFork, "sessions.delete": sessionDelete,
+  "sessions.export": sessionExport,
+}
+const atComputer = { type: literal("session_file"), requestId, ...sessionFile }
+const fileCommand = named("FileCommand", oneOf(
+  object({ ...atComputer, op: literal("sessions.rename"), ...nameEdit }),
+  object({ ...atComputer, op: literal("sessions.delete"), ...deleteMode }),
+  object({ ...atComputer, op: literal("sessions.fork") }),
+  object({ ...atComputer, op: literal("sessions.fork"), ...forkPoint }),
+  object({ ...atComputer, op: literal("sessions.export"), ...exportOptions }),
+))
+export type SessionFileTarget = Shape<typeof fileTarget>
+export type SessionFileOp = keyof typeof fileApi
+export type SessionFileData = Value<(typeof fileApi)[SessionFileOp]["data"]>
+export type SessionFileFrame = Value<typeof fileCommand>
+export type CreatedSession = Value<typeof createdSession>
+export const isSessionFileFrame = fileCommand.is
+export function isSessionFileData(op: unknown, data: unknown): data is SessionFileData {
+  return typeof op === "string" && Object.hasOwn(fileApi, op) && fileApi[op as SessionFileOp].data.is(data)
+}
+
+// The computer catalog is independent of any running Pi room. An entry
+// exposes the source of a credential, never its value or a hint of it.
+const providerId = named("ProviderId", text(1, 120, safeLabel))
+const modelId = named("ModelId", text(1, 160, safeLabel))
+const modelName = named("ModelName", text(1, 160, safeLabel))
+const modelApi = named("ModelApi", text(1, 80, safeLabel))
+const serviceUrl = named("ServiceUrl", text(1, 1000, safeLabel))
+const modelInputs = named("ModelInputs", list(choices("text", "image"), 2, 1))
+const contextWindow = integer(1, 10_000_000)
+const outputTokens = integer(1, 2_000_000)
+const spec = {
+  id: modelId, name: optional(modelName), reasoning: optional(bool), input: optional(modelInputs),
+  contextWindow: optional(contextWindow), maxTokens: optional(outputTokens),
+}
+const modelSpec = named("ModelSpec", object(spec))
+const serviceInfo = { api: optional(modelApi), baseUrl: optional(serviceUrl), baseUrlHidden: optional(literal(true)) }
+const catalogModel = named("CatalogModel", object({
+  ...spec, ...serviceInfo, provider: providerId, available: bool, editable: bool,
+  thinkingLevels: optional(list(thinking, 7)), fast: optional(bool),
+}))
+const providerInfo = named("ProviderInfo", object({
+  id: providerId, name: optional(modelName), ...serviceInfo, authHeader: optional(bool),
+  inModelsJson: bool, inAuthJson: bool, configured: bool,
+  keySource: choices("none", "env", "oauth", "auth", "models", "command", "unknown"),
+  modelCount: count, availableCount: count, canDiscover: bool,
+}))
+const providerPatch = object({
+  name: optional(nullable(modelName)), api: optional(nullable(modelApi)),
+  baseUrl: optional(nullable(serviceUrl)), authHeader: optional(nullable(bool)),
+})
+const modelEdit = named("ModelEdit", object({
+  id: modelId, name: optional(nullable(modelName)), api: optional(nullable(modelApi)),
+  baseUrl: optional(nullable(serviceUrl)), reasoning: optional(nullable(bool)),
+  input: optional(nullable(modelInputs)), contextWindow: optional(nullable(contextWindow)),
+  maxTokens: optional(nullable(outputTokens)),
+}))
+const providerSave = { kind: literal("provider.save") }
+const modelChange = named("ModelChange", oneOf(
+  object({ ...providerSave, patch: nonempty(providerPatch), credential: object({ action: literal("keep") }) }),
+  object({ ...providerSave, patch: providerPatch, credential: oneOf(
+    object({ action: literal("clear") }),
+    object({ action: literal("replace"), binding: token32, key: object({ enc: literal(1), ct: text(1, 16384) }) }),
+  ) }),
+  object({ kind: literal("provider.remove") }),
+  object({ kind: literal("model.save"), originalId: optional(modelId), model: modelEdit }),
+  object({ kind: literal("model.remove"), modelId }),
+  object({ kind: literal("models.import"), models: list(modelSpec, DATA_LIMITS.modelImport, 1) }),
+))
+const providerTarget = { deviceId: sessionId, provider: providerId, ifRevision: token32 }
+const catalogFilter = {
+  deviceId: sessionId, query: optional(text(1, 100, safeLabel)), cursor: optional(cursor),
+  limit: optional(integer(1, DATA_LIMITS.modelPage)),
+}
+const modelRevision = { deviceId: sessionId, revision: token32 }
+const modelsChanged = named("ModelsChanged", object(modelRevision))
+const catalogTotals = {
+  ...modelRevision, total: count, nextCursor: nullable(cursor), catalog: choices("installed", "configured"),
+}
+const savedModel = {
+  ...modelRevision, provider: providerId, changed: bool, restartRequired: bool,
+}
+function modelsEndpoint<const Op extends string, F extends Fields, T>(op: Op, fields: F, data: Codec<T>) {
+  return {
+    params: object(fields), data,
+    command: object({ type: literal("models_request"), requestId, op: literal(op), ...fields }),
+  }
+}
+const providers = modelsEndpoint("models.providers", catalogFilter, named("ProviderPage", object({
+  ...catalogTotals, availableCount: count, providers: list(providerInfo, DATA_LIMITS.modelPage),
+})))
+const modelsList = modelsEndpoint("models.list", {
+  ...catalogFilter, provider: optional(providerId), availableOnly: optional(bool),
+}, named("ModelPage", object({ ...catalogTotals, models: list(catalogModel, DATA_LIMITS.modelPage) })))
+const modelsDiscover = modelsEndpoint("models.discover", providerTarget, named("DiscoveredModels", object({
+  ...modelRevision, provider: providerId, endpoint: serviceUrl,
+  protocol: choices("openai-compatible", "google-generative-ai", "anthropic-messages", "ollama"),
+  models: list(modelSpec, DATA_LIMITS.modelImport), totalFound: count, truncated: bool,
+  existingIds: list(modelId, DATA_LIMITS.modelImport),
+})))
+const modelsUpdate = modelsEndpoint("models.update", { ...providerTarget, change: modelChange },
+  named("SavedModel", oneOf(object(savedModel), object({ ...savedModel, added: count, existing: count }))))
+const modelsQueries = { "models.providers": providers, "models.list": modelsList, "models.discover": modelsDiscover }
+const modelsApi = { ...modelsQueries, "models.update": modelsUpdate }
+const modelsCommand = named("ModelsCommand", oneOf(
+  providers.command, modelsList.command, modelsDiscover.command, modelsUpdate.command,
+))
+export type ProviderInfo = Value<typeof providerInfo>
+export type ModelSpec = Value<typeof modelSpec>
+export type ModelEdit = Value<typeof modelEdit>
+export type CatalogModel = Value<typeof catalogModel>
+export type ModelChange = Value<typeof modelChange>
+export type ModelsOp = keyof typeof modelsApi
+export type ModelsData<O extends ModelsOp = ModelsOp> = Value<(typeof modelsApi)[O]["data"]>
+export type ModelsFrame = Value<typeof modelsCommand>
+export type ModelsChanged = Value<typeof modelsChanged>
+export const isModelsFrame = modelsCommand.is
+export function isModelsData(op: unknown, data: unknown): data is ModelsData {
+  return typeof op === "string" && Object.hasOwn(modelsApi, op) && modelsApi[op as ModelsOp].data.is(data)
+}
+
+// Saved MCP configuration belongs to a computer and an optional explicit
+// project. Runtime registrations and tools come from a live Pi room. No
+// command, URL, error text, header, argument or environment value appears
+// in these public projections.
+const mcpName = named("McpName", text(1, 120, /^(?!(?:__proto__|constructor|prototype)$)[A-Za-z0-9_-]+$/))
+const mcpRuntime = named("McpRuntime", object({
+  sessionId, projectTrusted: nullable(bool), available: bool, truncated: bool,
+  registrations: list(mcpName, 100), namespaces: list(object({ name: mcpName, toolCount: count }), 100),
+}))
+export type McpRuntime = Value<typeof mcpRuntime>
+export const isMcpRuntime = mcpRuntime.is
+const mcpExposure = named("McpExposure", choices("codemode", "deferred", "direct", "hidden"))
+const mcpTimeout = integer(1, 86400)
+const mcpRow = named("McpRow", object({
+  name: mcpName, transport: choices("stdio", "http", "unknown"), source: choices("global", "project", "override", "inherited"),
+  enabled: bool, exposure: mcpExposure, timeout: optional(mcpTimeout), editable: bool, shadowsGlobal: bool,
+  hasCommand: bool, hasArgs: bool, hasUrl: bool, hasCwd: bool, hasDescription: bool,
+  envCount: count, headerCount: count, toolExposureCount: count, hasManagedAuth: bool,
+}))
+const mcpPublic = {
+  enabled: optional(nullable(bool)), exposure: optional(nullable(mcpExposure)), timeout: optional(nullable(mcpTimeout)),
+}
+const mcpChange = named("McpChange", oneOf(
+  object({ kind: literal("settings"), patch: nonempty(object(mcpPublic)) }),
+  object({ kind: literal("remove") }),
+  object({ kind: literal("sealed"), binding: token32, body: object({ enc: literal(1), ct: text(1, DATA_LIMITS.mcpBytes) }) }),
+))
+
+// Decrypted on the computer only. Absence preserves a field, null clears
+// it, and a map changes only the keys present in the patch. The computer
+// additionally validates Pi transport semantics and credential ownership.
+const mcpMap = named("McpMap", nullable(nonempty(dictionary(text(1, 120, safeLabel), nullable(text(0, 2000)), 64))))
+const mcpEdit = named("McpEdit", object({
+  ...mcpPublic, kind: choices("create", "edit"), transport: choices("stdio", "http"), newName: optional(mcpName),
+  command: optional(text(1, 500)), args: optional(list(text(0, 1000), 64)), url: optional(text(1, 2000)),
+  description: optional(nullable(text(1, 500))), env: optional(mcpMap), headers: optional(mcpMap),
+}))
+const mcpBound = { deviceId: sessionId, workspace: nullable(workspace) }
+const mcpIdentity = { name: mcpName, ifRevision: token32 }
+const mcpEnvelope = named("McpEnvelope", object({
+  type: literal("mcp.edit"), ...mcpBound, ...mcpIdentity, binding: token32, edit: mcpEdit,
+}))
+const mcpVersion = { ...mcpBound, revision: token32 }
+const mcpChanged = named("McpChanged", object(mcpVersion))
+const mcpReceipt = { ...mcpVersion, changed: bool, restartRequired: bool }
+function mcpEndpoint<const Op extends string, F extends Fields, T, H extends Fields>(op: Op, fields: F, data: Codec<T>, host: H) {
+  return {
+    params: object({ ...fields, accessRevision }), data,
+    command: object({ type: literal("mcp_request"), requestId, op: literal(op), ...fields, ...host }),
+  }
+}
+const mcpServers = mcpEndpoint("mcp.servers", {
+  ...profileTarget, query: optional(text(1, 100, safeLabel)), cursor: optional(cursor), limit: optional(integer(1, DATA_LIMITS.mcpPage)),
+}, named("McpPage", object({
+  ...mcpVersion, total: count, invalidCount: count, nextCursor: nullable(cursor), servers: list(mcpRow, DATA_LIMITS.mcpPage),
+})), {})
+const mcpUpdate = mcpEndpoint("mcp.update", { ...profileTarget, ...mcpIdentity, change: mcpChange },
+  named("McpReceipt", oneOf(object({ ...mcpReceipt, server: mcpRow }), object({ ...mcpReceipt, removed: mcpName }))),
+  { allowProcess: bool })
+const mcpApi = { "mcp.servers": mcpServers, "mcp.update": mcpUpdate }
+const mcpCommand = named("McpCommand", oneOf(mcpServers.command, mcpUpdate.command))
+export type McpOp = keyof typeof mcpApi
+export type McpRow = Value<typeof mcpRow>
+export type McpExposure = Value<typeof mcpExposure>
+export type McpChange = Value<typeof mcpChange>
+export type McpEdit = Value<typeof mcpEdit>
+export type McpEnvelope = Value<typeof mcpEnvelope>
+export type McpData<O extends McpOp = McpOp> = Value<(typeof mcpApi)[O]["data"]>
+export type McpFrame = Value<typeof mcpCommand>
+export type McpChanged = Value<typeof mcpChanged>
+export const isMcpEdit = mcpEdit.is
+export const isMcpEnvelope = mcpEnvelope.is
+export const isMcpFrame = mcpCommand.is
+export function isMcpData(op: unknown, data: unknown): data is McpData {
+  return typeof op === "string" && Object.hasOwn(mcpApi, op) && mcpApi[op as McpOp].data.is(data)
+}
+
+const operations = {
+  "mcp.servers": mcpServers,
+  ...modelsQueries,
+  "sessions.export": sessionExport,
+  "sessions.searchContent": sessionContent,
+  "profile.read": profileRead,
+  "sessions.list": sessionList,
+  "sessions.search": sessionSearch,
+  "sessions.check": sessionCheck,
+  "sessions.get": sessionGet,
+  "sessions.preview": sessionPreview,
+  "usage.get": usage,
+  "roster.get": roster,
+}
+export const queryError = named("QueryError", object({
+  code, message: text(1, 1024), retryable: bool, retryAfterMs: optional(integer(1, 60000)),
+}))
+export type QueryError = Value<typeof queryError>
+export type QueryOp = keyof typeof operations
+export type QueryMap = {
+  [K in QueryOp]: { params: Value<(typeof operations)[K]["params"]>; data: Value<(typeof operations)[K]["data"]> }
+}
+export type QueryFrame<O extends QueryOp = QueryOp> = O extends QueryOp ?
+  { type: "query"; id: string; op: O; params: QueryMap[O]["params"] } : never
+export type ResultFrame<O extends QueryOp = QueryOp> = O extends QueryOp ?
+  { type: "result"; id: string; op: O } & ({ ok: true; data: QueryMap[O]["data"] } | { ok: false; error: QueryError }) : never
+export type CancelFrame<O extends QueryOp = QueryOp> = { type: "cancel"; id: string; op: O }
+export type UpdateFrame =
+  | { type: "update"; op: "sessions.check"; data: SessionCheck }
+  | { type: "update"; op: "mcp"; data: McpChanged }
+  | { type: "update"; op: "models"; data: ModelsChanged }
+  | { type: "update"; op: "profile"; data: ProfileChanged }
+  | { type: "update"; op: "roster"; data: RosterUpdate }
+  | { type: "update"; op: "sessions.preview"; id: string; ok: true; data: SessionPreviewData }
+  | { type: "update"; op: "sessions.preview"; id: string; ok: false; error: QueryError }
+
+export function isQueryOp(op: unknown): op is QueryOp {
+  return typeof op === "string" && Object.hasOwn(operations, op)
+}
+const names = Object.keys(operations) as QueryOp[]
+export const queryNames: readonly QueryOp[] = Object.freeze(names)
+
+function frames(op: QueryOp) {
+  const target = { op: literal(op), id: requestId }
+  const endpoint = operations[op]
+  return {
+    query: object({ type: literal("query"), ...target, params: endpoint.params }),
+    result: oneOf(
+      object({ type: literal("result"), ...target, ok: literal(true), data: endpoint.data }),
+      object({ type: literal("result"), ...target, ok: literal(false), error: queryError }),
+    ),
+    cancel: object({ type: literal("cancel"), ...target }),
+  }
+}
+const envelopes = Object.fromEntries(names.map(op => [op, frames(op)]))
+const update = oneOf(
+  object({ type: literal("update"), op: literal("mcp"), data: mcpChanged }),
+  object({ type: literal("update"), op: literal("models"), data: modelsChanged }),
+  object({ type: literal("update"), op: literal("sessions.check"), data: sessionCheck.data }),
+  object({ type: literal("update"), op: literal("profile"), data: profileChanged }),
+  object({ type: literal("update"), op: literal("roster"), data: rosterUpdate }),
+  object({ type: literal("update"), op: literal("sessions.preview"), id: requestId, ok: literal(true), data: sessionPreview.data }),
+  object({ type: literal("update"), op: literal("sessions.preview"), id: requestId, ok: literal(false), error: queryError }),
+)
+export function isQueryFrame(input: unknown): input is QueryFrame {
+  return record(input) && isQueryOp(input.op) && envelopes[input.op].query.is(input)
+}
+export function isCancelFrame(input: unknown): input is CancelFrame {
+  return record(input) && isQueryOp(input.op) && envelopes[input.op].cancel.is(input)
+}
+export function isResultFrame(input: unknown): input is ResultFrame {
+  return record(input) && isQueryOp(input.op) && envelopes[input.op].result.is(input)
+}
+export function isUpdateFrame(input: unknown): input is UpdateFrame {
+  return update.is(input)
+}
+
+// Mutations share the result error shape, but have a separate set of
+// operations, idempotency keys and optional per-operation authorization.
+// A read retry or a cancelled subscription can never execute a mutation.
+const mutations = {
+  "mcp.update": mcpUpdate,
+  "models.update": modelsUpdate,
+  "profile.update": profileUpdate, "sessions.rename": sessionRename, "sessions.fork": sessionFork,
+  "sessions.delete": sessionDelete,
+}
+const idempotencyKey = named("IdempotencyKey", text(16, 64, /^[a-zA-Z0-9_-]+$/))
+type AdminGrant =
+  | { adminToken?: string; adminSig?: never }
+  | { adminToken?: never; adminSig: string; adminBy?: string; adminTs: number; adminNonce: string }
+export type MutationOp = keyof typeof mutations
+export type MutationMap = {
+  [K in MutationOp]: { params: Value<(typeof mutations)[K]["params"]>; data: Value<(typeof mutations)[K]["data"]> }
+}
+export type MutationFrame<O extends MutationOp = MutationOp> = O extends MutationOp ?
+  { type: "mutation"; id: string; op: O; idempotencyKey: string; params: MutationMap[O]["params"] } & AdminGrant : never
+export type MutationResult<O extends MutationOp = MutationOp> = O extends MutationOp ?
+  { type: "result"; id: string; op: O } & ({ ok: true; data: MutationMap[O]["data"] } | { ok: false; error: QueryError }) : never
+export function isMutationOp(op: unknown): op is MutationOp {
+  return typeof op === "string" && Object.hasOwn(mutations, op)
+}
+export const mutationNames: readonly MutationOp[] = Object.freeze(Object.keys(mutations) as MutationOp[])
+
+function mutationFrames(op: MutationOp) {
+  const target = { op: literal(op), id: requestId }
+  const endpoint = mutations[op]
+  const intent = { type: literal("mutation"), ...target, idempotencyKey, params: endpoint.params }
+  return {
+    request: oneOf(
+      object({ ...intent, adminToken: optional(text(1, 4096)) }),
+      object({ ...intent, adminSig: text(1, 1024), adminBy: optional(id), adminTs: version, adminNonce: text(8, 128) }),
+    ),
+    result: oneOf(
+      object({ type: literal("result"), ...target, ok: literal(true), data: endpoint.data }),
+      object({ type: literal("result"), ...target, ok: literal(false), error: queryError }),
+    ),
+  }
+}
+const mutationEnvelopes = Object.fromEntries(mutationNames.map(op => [op, mutationFrames(op)]))
+export function isMutationFrame(input: unknown): input is MutationFrame {
+  return record(input) && isMutationOp(input.op) && mutationEnvelopes[input.op].request.is(input)
+}
+export function isMutationResult(input: unknown): input is MutationResult {
+  return record(input) && isMutationOp(input.op) && mutationEnvelopes[input.op].result.is(input)
+}
+
+
+// The host channel has a single publisher per registered computer. A
+// receipt identifies one transaction, including when only one page fits.
+const generation = token32
+const observed = named("Observation", object({
+  id: sessionId, fileRevision, path: text(1), cwd: text(), name: nullable(text()),
+  firstMessage: nullable(text()), firstMessageEnc: optional(sealed),
+  active: bool, messageCount: count, sizeBytes: count, createdAt: count, updatedAt: count,
+  parentSession: nullable(text()), lastModel: optional(model), lastThinkingLevel: optional(text()),
+  projectFile: optional(literal(true)),
+}))
+const transaction = { deviceId: sessionId, generation, sequence: version }
+const receipt = { type: literal("session_manifest_applied"), ...transaction, batchId: generation }
+export const catalogPolicy = named("CatalogPolicy", object({
+  generation, pageBytes: version, maxParts: integer(1, DATA_LIMITS.batchParts),
+  maxRows: integer(1, DATA_LIMITS.batchRows), maxBytes: version,
+}))
+const location = { root: text(1), coverage: choices("tree", "flat", "both", "listed") }
+// A proof is useful only for a complete observation. The relay checks
+// against its own last committed proof, never a sender-provided revision.
+const digest = text(64, 64, /^[0-9a-f]+$/)
+const certified = {
+  ...transaction, ...location, batchId: generation, resyncId: optional(generation),
+  total: integer(DATA_LIMITS.minCatalogCheck, DATA_LIMITS.batchRows),
+}
+export const catalogCheck = named("CatalogCheck", object({
+  type: literal("session_catalog_check"), ...certified, digest,
+}))
+// A patch can only replace existing observations against an exact base.
+// It can never imply an addition, removal, or restoration.
+export const catalogPatch = named("CatalogPatch", object({
+  type: literal("session_catalog_patch"), ...certified, baseDigest: digest,
+  replacements: list(observed, DATA_LIMITS.catalogReplacements, 1),
+}))
+export const catalogPage = named("CatalogPage", object({
+  type: literal("session_manifest"), ...transaction, scope: literal("device"),
+  ...location, full: bool, truncated: bool, updatedAt: version, resyncId: optional(generation),
+  batch: object({
+    id: generation, index: integer(0, DATA_LIMITS.batchParts - 1), count: integer(1, DATA_LIMITS.batchParts),
+    total: integer(0, DATA_LIMITS.batchRows),
+  }),
+  sessions: list(observed, DATA_LIMITS.batchRows), removed: optional(list(sessionId, DATA_LIMITS.removals, 1)),
+}))
+export const catalogReceipt = named("CatalogReceipt", oneOf(
+  object({ ...receipt, ok: literal(true), catalogDigest: optional(digest) }),
+  object({ ...receipt, ok: literal(false), code, retryAfterMs: optional(integer(1, 60000)) }),
+))
+export const catalogHint = named("CatalogHint", object({
+  type: literal("session_changed"), deviceId: sessionId, sessionId,
+}))
+export type CatalogPatch = Value<typeof catalogPatch>
+export type CatalogCheck = Value<typeof catalogCheck>
+export type CatalogPage = Value<typeof catalogPage>
+export type CatalogReceipt = Value<typeof catalogReceipt>
+
+export function dataSchema() {
+  return {
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    title: "Pi Remote personal data frames",
+    description: "Use an authenticated v5 viewer for queries, results and updates, or a v5 host for catalog frames. Only the server assigns account scope.",
+    oneOf: [...names.flatMap(op => Object.values(envelopes[op]).map(frame => frame.schema)),
+      ...mutationNames.flatMap(op => Object.values(mutationEnvelopes[op]).map(frame => frame.schema)),
+      update.schema, catalogCheck.schema, catalogPatch.schema, catalogPage.schema, catalogReceipt.schema, catalogHint.schema,
+      fileCommand.schema, modelsCommand.schema, mcpCommand.schema],
+    $defs: definitions,
+  }
+}

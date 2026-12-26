@@ -129,7 +129,7 @@ function client(port) {
 async function tokenViewer(relay, caps = []) {
   const v = client(relay.viewerPort);
   await v.opened;
-  v.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 4, caps });
+  v.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 5, caps });
   const auth = await v.type("auth_result");
   assert.equal(auth.ok, true, JSON.stringify(auth));
   return { v, auth };
@@ -138,7 +138,7 @@ async function tokenViewer(relay, caps = []) {
 async function tokenLocal(relay, caps = []) {
   const c = client(relay.localPort);
   await c.opened;
-  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 4, caps });
+  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 5, caps });
   const auth = await c.type("auth_result");
   assert.equal(auth.ok, true, JSON.stringify(auth));
   return c;
@@ -173,7 +173,7 @@ async function keyAuthViewer(relay, viewerId, keys, caps = ["crypto.auth", "cryp
   await v.opened;
   const clientNonce = crypto.randomBytes(16);
   v.send({
-    type: "auth", role: "viewer", proto: 4, caps,
+    type: "auth", role: "viewer", proto: 5, caps,
     viewerId, keyFp: keyFingerprint(keys.signPub), clientNonce: clientNonce.toString("base64"),
   });
   const ch = await v.type("auth_challenge");
@@ -197,7 +197,7 @@ async function pairTokenDevice(relay, adminV, deviceId, name = "dev") {
   assert.equal(ack.ok, true, JSON.stringify(ack));
   const c = client(relay.localPort);
   await c.opened;
-  c.send({ type: "pair", code: ack.data.code, device: { id: deviceId, name, platform: "linux" } });
+  c.send({ type: "pair", proto: 5, code: ack.data.code, device: { id: deviceId, name, platform: "linux" } });
   const res = await c.type("pair_result");
   c.close();
   assert.equal(res.ok, true, JSON.stringify(res));
@@ -213,7 +213,7 @@ async function pairKeyDevice(relay, adminV, deviceId, keys) {
   await c.opened;
   const pop = crypto.sign(null, Buffer.from(normalizePairCode(ack.data.code), "utf8"), keys.signPriv).toString("base64");
   c.send({
-    type: "pair",
+    type: "pair", proto: 5,
     code: ack.data.code,
     device: { id: deviceId, name: deviceId, platform: "linux" },
     keys: { signPub: keys.signPub, boxPub: keys.boxPub, pop },
@@ -229,7 +229,7 @@ async function keyAuthDevice(relay, deviceId, keys, caps = ["crypto.auth", "cryp
   await c.opened;
   const clientNonce = crypto.randomBytes(16);
   c.send({
-    type: "auth", role: "local", proto: 4, caps,
+    type: "auth", role: "local", proto: 5, caps,
     deviceId, keyFp: keyFingerprint(keys.signPub), clientNonce: clientNonce.toString("base64"),
   });
   const ch = await c.type("auth_challenge");
@@ -273,7 +273,7 @@ test("C-1: pair cannot redeem or delete a pending pair_request QR code; admin ap
   const waiting = client(relay.localPort);
   t.after(() => waiting.close());
   await waiting.opened;
-  waiting.send({ type: "pair_request", device: { name: "legit-mac", platform: "darwin" } });
+  waiting.send({ type: "pair_request", proto: 5, device: { name: "legit-mac", platform: "darwin" } });
   const reqRes = await waiting.type("pair_request_result");
   assert.equal(reqRes.ok, true);
 
@@ -281,7 +281,7 @@ test("C-1: pair cannot redeem or delete a pending pair_request QR code; admin ap
   const attacker = client(relay.localPort);
   t.after(() => attacker.close());
   await attacker.opened;
-  attacker.send({ type: "pair", code: reqRes.code, device: { id: "attacker-dev", name: "evil", platform: "linux" } });
+  attacker.send({ type: "pair", proto: 5, code: reqRes.code, device: { id: "attacker-dev", name: "evil", platform: "linux" } });
   const attackRes = await attacker.type("pair_result");
   assert.equal(attackRes.ok, false, "pending QR code must never be redeemed via pair");
   assert.equal(attackRes.code, "pair_invalid");
@@ -309,7 +309,7 @@ test("C-1: expired pair_request waiting socket receives pair_expired and closes 
   const waiting = client(relay.localPort);
   t.after(() => waiting.close());
   await waiting.opened;
-  waiting.send({ type: "pair_request", device: { name: "expiring", platform: "linux" } });
+  waiting.send({ type: "pair_request", proto: 5, device: { name: "expiring", platform: "linux" } });
   const reqRes = await waiting.type("pair_request_result");
   assert.equal(reqRes.ok, true);
 
@@ -323,7 +323,7 @@ test("C-1: expired pair_request waiting socket receives pair_expired and closes 
   t.after(() => bad.close());
   await bad.opened;
   for (let i = 0; i < 5; i++) {
-    bad.send({ type: "pair_request", device: {} });
+    bad.send({ type: "pair_request", proto: 5, device: {} });
     await sleep(10);
     if (bad.closed) break;
   }
@@ -457,7 +457,7 @@ test("H-5: Device B cannot hijack Device A's room; replaced socket switching roo
   const authDev = async (deviceId, deviceToken) => {
     const c = client(relay.localPort);
     await c.opened;
-    c.send({ type: "auth", role: "local", proto: 4, deviceId, deviceToken });
+    c.send({ type: "auth", role: "local", proto: 5, deviceId, deviceToken });
     const res = await c.type("auth_result");
     assert.equal(res.ok, true);
     return c;
@@ -621,28 +621,38 @@ test("H-8: enc room command/schedule/dialog/empty-snapshot/archive gates + plain
   const daErr = await noCapV.type("error", (f) => f.id === "da-nocap");
   assert.equal(daErr.code, "crypto_required");
 
-  // 6) Sealed session_archive gated on crypto.content (both live broadcast and late-joiner replay)
+  // Only a viewer that selected this exact encrypted file may see the
+  // sealed body. A second capable viewer must also request it explicitly.
   const attachWin = await tokenLocal(relay, ["crypto.content"]);
   t.after(() => attachWin.close());
-  attachWin.send({ type: "device_register", device: { id: "dev-arch-h8", name: "Arch", platform: "linux", projects: [] } });
-  await attachWin.type("room_list");
-  attachWin.send({
-    type: "session_archive", deviceId: "dev-arch-h8",
-    session: { id: "sealed-arch-1", enc: 1, ct: "SEALED-BODY-CT", messages: [] },
-  });
-  const capArch = await capV.type("session_archive", (f) => f.session && f.session.id === "sealed-arch-1");
-  assert.equal(capArch.session.ct, "SEALED-BODY-CT");
-  await sleep(100);
-  assert.equal(noCapV.frames.some((f) => f.type === "session_archive" && f.session && f.session.id === "sealed-arch-1"), false, "incapable viewer must not get sealed archive broadcast");
-
+  const deviceId = "dev-arch-h8", sessionId = "sealed-arch-1";
+  attachWin.send({ type: "device_register", device: { sessionAccess: "all", id: deviceId,
+    name: "Arch", platform: "linux", projects: [], requiresSealedContent: true } });
+  const registration = await attachWin.type("room_list");
+  const accessRevision = registration.devices.find(d => d.id === deviceId).accessRevision;
+  const generation = attachWin.frames.find(m => m.type === "auth_result").manifestBatch.generation;
+  const { page } = require("./helpers/catalog.cjs");
+  attachWin.send(page(generation, 1, [sessionId], { deviceId }));
+  assert.ok((await attachWin.type("session_manifest_applied")).ok);
+  const select = async client => {
+    client.send({ type: "query", id: "archive", op: "sessions.preview", params: { deviceId, sessionId, accessRevision } });
+    return (await client.type("result", f => f.id === "archive")).data;
+  };
+  assert.equal((await select(noCapV)).code, "crypto_required");
+  assert.equal((await select(capV)).state, "loading");
+  const requested = await attachWin.type("session_preview");
+  attachWin.send({ type: "session_archive", deviceId, previewId: requested.previewId, fileRevision: requested.fileRevision,
+    session: { id: sessionId, enc: 1, ct: "SEALED-BODY-CT", messages: [] } });
+  const capArch = await capV.type("update", f => f.id === "archive");
+  assert.equal(capArch.data.session.ct, "SEALED-BODY-CT");
   const { v: lateNoCap } = await tokenViewer(relay, []);
   t.after(() => lateNoCap.close());
   const { v: lateCap } = await tokenViewer(relay, ["crypto.content"]);
   t.after(() => lateCap.close());
-  const lateArch = await lateCap.type("session_archive", (f) => f.session && f.session.id === "sealed-arch-1");
-  assert.equal(lateArch.session.ct, "SEALED-BODY-CT");
-  await sleep(100);
-  assert.equal(lateNoCap.frames.some((f) => f.type === "session_archive" && f.session && f.session.id === "sealed-arch-1"), false, "incapable viewer must not get sealed archive replay");
+  assert.ok(!JSON.stringify(lateCap.frames).includes("SEALED-BODY-CT"));
+  assert.equal((await select(lateCap)).session.ct, "SEALED-BODY-CT");
+  assert.equal((await select(lateNoCap)).code, "crypto_required");
+  for (const peer of [lateNoCap, noCapV]) assert.ok(!JSON.stringify(peer.frames).includes("SEALED-BODY-CT"));
 
   // Part B: cryptoPlaintextRooms = "deny"
   const denyRelay = await boot({ cryptoPlaintextRooms: "deny" });
@@ -851,7 +861,7 @@ test("M-3: normPath / underRoots / cwdAllowed / pathUnderRoot block .. traversal
   }, 1000);
   const res = idx.applyManifest("admin", "d-m3", {
     full: true, updatedAt: 2000, sessions: [],
-  }, 2000, { root: "/srv/sessions", platform: "linux" });
+  }, 2000, { root: "/srv/sessions", platform: "linux", coverage: "flat" });
   assert.equal(res.ok, true);
   assert.equal(idx.getSession("admin", "d-m3", "outside-dotdot").deleted, false, ".. escape path must not be treated as under root");
   assert.equal(idx.getSession("admin", "d-m3", "inside-norm").deleted, true, "normalized in-root path is reconciled under root");
@@ -1048,13 +1058,13 @@ test("M-6: roomsViewFor & broadcastRoomList gate multiselect and titleEnc-less s
  * M-7: runCommand handles send(local, outboundFrame) failure without hang/lock
  * ========================================================================= */
 
-test("M-7: runCommand immediately replies offline and releases startInFlight when send(local) fails", async (t) => {
+test("M-7: a full host buffer rejects new work as busy and releases the launch reservation", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
 
   const win = await tokenLocal(relay, ["fs.browse"]);
   t.after(() => win.close());
-  win.send({ type: "device_register", device: { id: "dev-m7", name: "M7", platform: "linux", projects: ["/work/a"] } });
+  win.send({ type: "device_register", device: { sessionAccess: "all", id: "dev-m7", name: "M7", platform: "linux", projects: ["/work/a"] } });
   await win.type("room_list");
 
   const { v } = await tokenViewer(relay);
@@ -1068,11 +1078,19 @@ test("M-7: runCommand immediately replies offline and releases startInFlight whe
   v.send({ type: "command", id: "hs-fail", deviceId: "dev-m7", command: "harness_start", args: { cwd: "/work/a" }, dedupeKey: "dk-m7" });
   const ack = await v.type("ack", (f) => f.id === "hs-fail", 1500);
   assert.equal(ack.ok, false);
-  assert.equal(ack.code, "offline");
+  assert.equal(ack.code, "busy");
+  assert.equal(ack.retryable, true);
   assert.equal(v.frames.some((f) => f.type === "command_accepted" && f.id === "hs-fail"), false, "must not send command_accepted on send failure");
   assert.equal(devRec.startInFlight, false, "startInFlight must be released immediately");
   assert.equal(relay.rooms.commandWaiters.size, 0, "commandWaiters must not leak failed entry");
   assert.equal(relay.rooms.dedupe.size, 0, "dedupe must not cache failed send");
+
+  delete devRec.conn.bufferedAmount;
+  v.send({ type: "command", id: "hs-retry", deviceId: "dev-m7", command: "harness_start", args: { cwd: "/work/a" }, dedupeKey: "dk-m7" });
+  const job = await win.type("command", f => f.command === "harness_start");
+  win.send({ type: "command_result", id: job.id, ok: true, data: { status: "started" } });
+  assert.equal((await v.type("ack", f => f.id === "hs-retry")).ok, true);
+  assert.equal(devRec.startInFlight, false);
 });
 
 /* =========================================================================

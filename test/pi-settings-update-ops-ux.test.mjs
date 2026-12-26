@@ -337,9 +337,10 @@ test("settings Pi update and system ops wiring guards (including compact horizon
 
   const modelSrc = read("ui/src/pi/settings/pages/ModelPage.tsx")
   const mobileModelSrc = read("ui/src/pi/settings/mobile/pages/ModelPage.tsx")
-  assert.match(modelSrc, /SettingsActionBar/)
+  assert.match(modelSrc, /<ModelCatalog/)
   assert.match(modelSrc, /SettingsActionButton/)
-  assert.match(mobileModelSrc, /MobileActionBar/)
+  assert.match(read("ui/src/pi/settings/pages/ModelCatalog.tsx"), /className="catalog-actions"/)
+  assert.match(mobileModelSrc, /<ModelCatalog/)
   assert.match(mobileModelSrc, /MobileActionButton/)
 
   const privacySrc = read("ui/src/pi/settings/pages/PrivacyPage.tsx")

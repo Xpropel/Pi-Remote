@@ -10,7 +10,8 @@
  *   4. Never persisted, never caches encrypted (enc) rooms, never caches paths containing `..`, strictly scoped by account + device/room + cwd.
  */
 
-const { normPath } = require("./devices");
+const { normalizePlatform } = require("./devicePaths");
+const { projectKey } = require("./sessionAccess");
 
 const DEFAULT_FILE_CACHE_TTL_MS = 5 * 60 * 1000;
 const DEFAULT_FILE_CACHE_MAX_BYTES = 32 * 1024 * 1024;
@@ -19,63 +20,52 @@ const DEFAULT_FILE_CACHE_MAX_ITEMS = 128;
 const DEFAULT_FILE_CACHE_ITEM_MAX_UTF8 = 5 * 1024 * 1024;
 const DEFAULT_FILE_CACHE_ITEM_MAX_B64 = Math.ceil((5 * 1024 * 1024 * 4) / 3) + 4096;
 
-function isWindowsPlatform(platform) {
-  const p = String(platform || "").toLowerCase();
-  return p === "win32" || p === "windows";
+function pathSyntax(platform, cwd) {
+  return normalizePlatform(platform) || (/^(?:[a-z]:[\\/]|\\\\)/i.test(cwd) ? "windows" : "linux");
 }
 
-function normalizePosixSlashes(raw) {
-  return String(raw || "").trim().replace(/\\/g, "/");
+// A failed cache check simply leaves validation to the computer. Avoid
+// retaining credentials even under a short alias. The host additionally
+// checks the actual file behind the requested name before opening it.
+function privateConfig(key) {
+  return /(?:^|\/)(?:\.env(?:\.(?!example$|sample$|template$)[^/]+)?|\.npmrc|\.netrc|\.git-credentials)$/i.test(key) ||
+    /(?:^|\/)(?:\.ssh|\.aws|\.gnupg|\.pi\/agent)\//i.test(key) ||
+    /(?:^|\/)relay\/config\.json$/i.test(key);
 }
 
-/**
- * Normalize a cache file path key:
- *   - Reject empty strings, null bytes, oversized paths, and any `..` segment (returns null to force host path-jail check)
- *   - Fold absolute paths inside cwd to relative paths so `D:/proj/a.md`, `./a.md`, and `a.md` hit the same entry
- */
+// Only cache unambiguous project-relative paths. A request using an
+// absolute path must name a file inside this exact workspace.
 function normalizeCachePath(rawPath, { cwd = "", platform = "" } = {}) {
-  if (typeof rawPath !== "string") return null;
-  const trimmed = rawPath.trim();
-  if (!trimmed || trimmed.length > 4096 || trimmed.indexOf("\0") >= 0) return null;
-  const win = isWindowsPlatform(platform);
-  let p = normalizePosixSlashes(trimmed);
-  if (win) p = p.replace(/^\/\/\?\//, "");
-  // Reject any `..` segment first so nothing can bypass the host path jail
-  const rawSegs = p.split("/");
-  if (rawSegs.some((seg) => seg === "..")) return null;
-
-  // When cwd is provided and path is absolute inside cwd, fold to a relative path
-  if (cwd) {
-    let base = normalizePosixSlashes(cwd);
-    if (win) base = base.replace(/^\/\/\?\//, "");
-    base = base.replace(/\/+$/, "");
-    if (base) {
-      const pCmp = win ? p.toLowerCase() : p;
-      const bCmp = win ? base.toLowerCase() : base;
-      if (pCmp === bCmp) return null; // A directory itself is not a file
-      if (pCmp.startsWith(bCmp + "/")) {
-        p = p.slice(base.length + 1);
-      }
-    }
+  if (typeof rawPath !== "string" || !rawPath || rawPath.trim() !== rawPath ||
+      rawPath.length > 4096 || /[\x00-\x1f\x7f]/.test(rawPath)) return null;
+  const win = pathSyntax(platform, cwd) === "windows";
+  const slash = value => win ? value.replace(/\\/g, "/").replace(/^\/\/\?\//, "").toLowerCase() : value;
+  const raw = slash(rawPath);
+  if ((!win && raw.includes("\\")) || raw.endsWith("/") || raw.split("/").includes("..")) return null;
+  let relative = raw;
+  if (raw.startsWith("/") || (win && /^[a-z]:/.test(raw))) {
+    if (!cwd) return null;
+    const prefix = slash(cwd).replace(/\/+$/, "") + "/";
+    if (!raw.startsWith(prefix)) return null;
+    relative = raw.slice(prefix.length);
   }
-
-  // Strip leading ./ from relative paths
-  p = p.replace(/^(?:\.\/)+/, "").replace(/\/{2,}/g, "/");
-  if (!p || p.endsWith("/")) return null;
-  return win ? p.toLowerCase() : p;
+  const parts = relative.split("/").filter(part => part && part !== ".");
+  if (!parts.length || (win && parts.some(seg => /[:*?"<>|]|[ .]$/.test(seg)))) return null;
+  const path = parts.join("/");
+  return privateConfig(path) ? null : path;
 }
 
-/** Build scope key strictly isolating account, device/room, and working directory. */
+/** Preserve native case and use length-independent components without delimiter ambiguity. */
 function scopeKeyOf({ accountId = "", deviceId = "", roomId = "", cwd = "", platform = "" } = {}) {
   const acct = String(accountId || "").trim() || "admin";
   const dev = String(deviceId || "").trim();
   const room = String(roomId || "").trim();
-  const cwdNorm = cwd ? normPath(String(cwd), platform || "") : "";
-  if (dev && cwdNorm) return `a:${acct}|d:${dev}|c:${cwdNorm}`;
-  if (room && cwdNorm) return `a:${acct}|r:${room}|c:${cwdNorm}`;
-  if (room) return `a:${acct}|r:${room}`;
-  if (dev) return `a:${acct}|d:${dev}`;
-  return "";
+  if (!dev && !room) return "";
+  const prefix = JSON.stringify([acct, dev ? "device" : "room", dev || room]);
+  if (!cwd) return prefix;
+  const syntax = pathSyntax(platform, cwd);
+  const project = projectKey(cwd, syntax);
+  return project ? prefix + "|c:" + JSON.stringify([syntax, project]) : "";
 }
 
 /** Validate and clone a get_file payload; returns { payload, bytes } or null. */
@@ -203,11 +193,13 @@ class EphemeralFileCache {
     const canonicalKey = normalizeCachePath(canonicalRaw, scope);
     if (!canonicalKey) return false;
     const reqKey = normalizeCachePath(requestedPath, scope);
+    if (!reqKey || (cleaned.payload.resolvedPath && !normalizeCachePath(cleaned.payload.resolvedPath, scope))) return false;
 
     const primaryKey = this._fullKey(scopeKey, canonicalKey);
     const aliases = new Set([primaryKey]);
     if (reqKey && reqKey !== canonicalKey) aliases.add(this._fullKey(scopeKey, reqKey));
     if (revision <= this._discardedThrough || this._changes.get(scopeKey)?.revision >= revision) return false;
+    if (scope.deviceId && this._changes.get(scopeKeyOf({ accountId: scope.accountId, deviceId: scope.deviceId }))?.revision >= revision) return false;
     for (const key of aliases) {
       if (this._changes.get(key)?.revision >= revision) return false;
     }
@@ -276,6 +268,17 @@ class EphemeralFileCache {
       out.resolvedPath = entry.payload.resolvedPath;
     }
     return out;
+  }
+
+  // Also fence a response still in flight for this device. No file
+  // from the previous grant can refill the cache after a scope change.
+  withdraw(accountId, deviceId) {
+    const prefix = scopeKeyOf({ accountId, deviceId });
+    if (!prefix) return;
+    this._recordChange(prefix, ++this._revision);
+    for (const entry of this.entries.values()) {
+      if (entry.scopeKey === prefix || entry.scopeKey.startsWith(prefix + "|c:")) this._deleteEntry(entry);
+    }
   }
 
   /** Invalidate specific paths (or an entire scope) immediately (e.g., after write/edit modifies a file). */

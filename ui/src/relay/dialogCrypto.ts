@@ -6,7 +6,7 @@
  * content takes), so a dialog event reaches the synchronous reducers
  * already resolved -- opened, or honestly degraded, never ciphertext.
  *
- * Wire forms (protocol/v4.json, crypto.dialog cap; do not improvise):
+ * Wire forms (protocol/v5.json, crypto.dialog cap; do not improvise):
  *   dialog_open.textEnc   {enc:1, ct} under the room RCK -- one packed
  *                         JSON of title/options/message/placeholder/prefill
  *   dialog_open.titleEnc  {enc:1, ct} under the ACK (cross-room surfaces)

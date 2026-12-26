@@ -20,7 +20,7 @@ export function aDeviceRosterParts(device: PiDevice, now: number): string[] {
     parts.push(t("Online"))
     if (device.auth === "token") parts.push(t("Device token"))
     else if (device.auth === "key") parts.push(t("Paired"))
-    else if (device.auth === "legacy") parts.push(t("Legacy token connection"))
+    else if (device.auth === "shared") parts.push(t("Shared token connection"))
   } else {
     const ago = piAgo(device.lastAttachAt, now)
     parts.push(ago ? tpl`Disconnected · ${ago} online` : t("Not connected"))
@@ -39,9 +39,9 @@ function Section({ title, children, phone, className }: { title: ReactNode; chil
   )
 }
 
-/** P5: admin token section (interactive). Defaults to gallery copy "Saved in this browser · Change" */
+/** P5: admin token section (interactive). Defaults to gallery copy "Available in this tab · Change" */
 export interface PiPairingAdmin {
-  /** Saved (adminTokenReady): shows "Saved in this browser · Change" */
+  /** Saved (adminTokenReady): shows "Available in this tab · Change" */
   saved: boolean
   /** Currently editing (not saved yet, or user clicked "Change") */
   editing: boolean
@@ -181,7 +181,7 @@ export function PiDevicePairing({
                 scale={phone ? "lg" : "md"}
                 className="min-w-0 flex-1"
               />
-              <ATextButton tone="link" touch={phone} disabled={!admin.value.trim()} onClick={admin.onSave}>{t("Save")}</ATextButton>
+              <ATextButton tone="link" touch={phone} disabled={!admin.value.trim()} onClick={admin.onSave}>{t("Use in this tab")}</ATextButton>
               {admin.saved && admin.onCancel ? (
                 <ATextButton touch={phone} onClick={admin.onCancel}>{t("Cancel")}</ATextButton>
               ) : null}
@@ -194,7 +194,7 @@ export function PiDevicePairing({
         ) : (
           <div className={cn("flex min-w-0 items-center gap-2 text-(length:--cw-text-md) text-(--cw-text-2)", phone && "min-h-11")}>
             <KeyRound aria-hidden size={phone ? 18 : 14} strokeWidth={1.5} className="shrink-0 text-(--cw-text-3)" />
-            <span className="min-w-0 truncate">{t("Saved in this browser")}</span>
+            <span className="min-w-0 truncate">{t("Available in this tab")}</span>
             <span aria-hidden className="text-(--cw-text-4)">·</span>
             <ATextButton tone="link" touch={phone} className="-ml-1" onClick={admin?.onEdit}>{t("Change")}</ATextButton>
           </div>

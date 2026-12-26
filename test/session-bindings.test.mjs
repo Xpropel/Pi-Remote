@@ -114,7 +114,7 @@ test("reconnect checks deduplicate ids, split at 200 and never carry local text,
   const frames = sessionChecks(keys, { byRoom: { x: [{ ...owner, roomId: "s_0", text: "secret" }] } }, owner.relayId, owner.accountId)
   assert.deepEqual(frames.map(f => f.ids.length), [200, 200, 10])
   assert.equal(new Set(frames.flatMap(f => f.ids)).size, 410)
-  assert.ok(frames.every(frame => Object.keys(frame).sort().join() === "deviceId,ids,type"))
+  assert.ok(frames.every(frame => Object.keys(frame).sort().join() === "deviceId,ids"))
   assert.doesNotMatch(JSON.stringify(frames), /secret|other|ignored|127\.0\.0\.1/)
   assert.equal(relayStorageId("wss://example.org/relay?ticket=discard#auth"), "wss://example.org/relay")
 })

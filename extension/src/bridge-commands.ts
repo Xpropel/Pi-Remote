@@ -1,11 +1,13 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { EXT_VERSION, IMAGE_RETURN_MAX_CHARS, IMMEDIATE_COMMANDS, RPC_ALIAS, RPC_UNSUPPORTED, RemoteError, platformId, remoteErrorCode } from "./constants";
-import { attachDiagState, caseInsensitivePaths, currentPiVersion, deleteLikePi, diagRecentErrors, log, readFileInRoot, readLogTail, realDir, redactDiagText, recordDiagError, samePath } from "./diag";
-import { BASH_COMMAND_MAX_CHARS, BASH_CONTEXT_MAX_CHARS, BASH_RESULT_MAX_CHARS, addressEntryImages, addressMessageImages, availableThinkingLevels, entryAddressableBlocks, extractMessages, mirrorMessages, redactDeep, shrinkDeep, shrinkEntryDeep, toModel } from "./event-projection";
-import { manifestProjectDirs, readSessionHeaderLine } from "./session-files";
-import { safeReadJsonObjectFile, deleteMcpServerConfig, deleteModelProviderConfig, deleteProviderModelConfig, fetchProviderModelsConfig, mcpReadConfigList, modelsReadConfig, settingsAgentDir, settingsFilePath, settingsPatchFromArgs, settingsReadFile, settingsWritePatch, toggleMcpServerConfig, upsertMcpServerConfig, upsertModelProviderConfig, upsertProviderModelConfig, upsertProviderModelsConfig } from "./config-bridge";
-import { bridgeApplyIdleTimeout, effectivePiRemoteSettings, isIdleKillManaged } from "./bridge-sync";
+import { EXT_VERSION, IMAGE_RETURN_MAX_CHARS, IMMEDIATE_COMMANDS, RPC_UNSUPPORTED, RemoteError, platformId, remoteErrorCode } from "./constants";
+import { attachDiagState, caseInsensitivePaths, currentPiVersion, diagRecentErrors, fileReadContext, log, readFileInRoot, readLogTail, realDir, redactDiagText, recordDiagError } from "./diag";
+import { BASH_COMMAND_MAX_CHARS, BASH_CONTEXT_MAX_CHARS, BASH_RESULT_MAX_CHARS, addressEntryImages, addressMessageImages, availableThinkingLevels, entryAddressableBlocks, extractMessages, mirrorMessages, shrinkDeep, shrinkEntryDeep, toModel } from "./event-projection";
+import { canShareSession, manifestProjectDirs, previewTarget } from "./session-files";
+import { previewReply } from "./read-file";
+import { encryptTextCt } from "./crypto";
+import { modelPreferences } from "./config-bridge";
+import { isIdleKillManaged } from "./bridge-sync";
 
 /* ---------- Remote commands: read-only run immediately, others serialize; timeout follows relay timeoutMs ---------- */
 export function bridgeRunCommand(bridge: any, msg: any) {
@@ -14,13 +16,29 @@ export function bridgeRunCommand(bridge: any, msg: any) {
   const command = String(msg.command || "");
   const args = msg.args && typeof msg.args === "object" ? msg.args : {};
   // Command sent to an old room during a session switch window: running it on the new session would mutate the wrong target
-  if (msg.room && bridge.roomId && String(msg.room) !== bridge.roomId) {
-    bridge.sendResult(room, id, false, null, "Target session changed (current session: " + bridge.roomId + "); command was not executed", "session_switched");
+  if ((command === "abort" && (!msg.room || !bridge.roomId)) ||
+      (msg.room && String(msg.room) !== bridge.roomId)) {
+    bridge.sendResult(room, id, false, null, "The target session changed before the command could run", "session_switched");
+    return;
+  }
+  // The relay resolves paths only from a verified catalog row. Local
+  // terminal selectors (title, short ID, or path) are not network inputs.
+  if (command === "switch_session" && (!msg.room || Object.keys(args).length !== 3 ||
+      typeof args.sessionId !== "string" || !/^(?!\.{1,2}$)[A-Za-z0-9._-]{1,128}$/.test(args.sessionId) ||
+      typeof args.sessionPath !== "string" || !path.isAbsolute(args.sessionPath) || !/\.jsonl$/i.test(args.sessionPath) ||
+      typeof args.fileRevision !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(args.fileRevision))) {
+    bridge.sendResult(room, id, false, null, "Switching sessions requires a verified session version", "bad_args");
+    return;
+  }
+  if (command === "new_session" && Object.hasOwn(args, "parentSession")) {
+    bridge.sendResult(room, id, false, null, "A remote new session cannot supply a parent file path", "bad_args");
     return;
   }
   // Finish 1.5s before relay's waiter so the host reports a clear timeout reason instead of a generic relay timeout
   const budget = Number(msg.timeoutMs) > 0 ? Math.max(1000, Number(msg.timeoutMs) - 1500) : 60000;
   const deadline = Date.now() + budget;
+  const access = bridge.shareGeneration || 0;
+  const socket = bridge.ws;
   // Return two promises: reply races with timeout (for viewer result);
   // settled resolves when the underlying executeCommand truly finishes (timeout does not end execution).
   // They must stay separate: remote bash caps at 120s while the channel budget is ~58.5s, so advancing the serial queue
@@ -39,7 +57,13 @@ export function bridgeRunCommand(bridge: any, msg: any) {
     if (msg.room && bridge.roomId && String(msg.room) !== bridge.roomId) {
       return rejectBoth(new RemoteError("session_switched", "Target session changed (current session: " + bridge.roomId + "); command was not executed"));
     }
-    const exec = Promise.resolve().then(() => bridge.executeCommand(command, args));
+    const exec = Promise.resolve().then(() => {
+      if (room !== bridge.roomId || bridge.ws !== socket || bridge.shareBlocked || access !== (bridge.shareGeneration || 0) ||
+          !canShareSession(bridge)) {
+        throw new RemoteError("session_switched", "The connection or sharing policy changed before the command could run.");
+      }
+      return bridge.executeCommand(command, args);
+    });
     const reply = bridge.withTimeout(exec, left, command);
     if (queued) {
       reply.catch((e: any) => {
@@ -53,16 +77,17 @@ export function bridgeRunCommand(bridge: any, msg: any) {
     return { reply, settled };
   };
   let p: Promise<any>;
-  if (IMMEDIATE_COMMANDS.has(RPC_ALIAS[command] || command)) p = run(false).reply;
+  if (IMMEDIATE_COMMANDS.has(command)) p = run(false).reply;
   else {
     const chained = bridge.cmdQueue.then(() => run(true));
     p = chained.then((x) => x.reply);
     // Advance queue on settled (actual completion), not reply (timeout); advance even if run itself throws
     bridge.cmdQueue = chained.then((x) => x.settled, () => undefined);
   }
+  const current = () => !bridge.shareBlocked && bridge.ws === socket && access === (bridge.shareGeneration || 0);
   p.then(
-    (data) => bridge.sendResult(room, id, true, data),
-    (e) => bridge.sendResult(room, id, false, null, String((e && e.message) || e), remoteErrorCode(e)),
+    (data) => current() && bridge.sendResult(room, id, true, data),
+    (e) => current() && bridge.sendResult(room, id, false, null, String((e && e.message) || e), remoteErrorCode(e)),
   );
 }
 
@@ -94,34 +119,22 @@ export function bridgeWithTimeout<T>(bridge: any, p: Promise<T>, ms: number, wha
  */
 /** ================= Remote command executor (pi capability interface) ================= */
 /** Aligns with official pi RPC (docs/rpc-commands.md, 33 commands total):
- *  - Legacy aliases resolve via RPC_ALIAS to official names (get_models -> get_available_models, etc.)
  *  - Commands with in-process pi APIs call directly; unsupported ones (RPC_UNSUPPORTED) fail explicitly
- *  - Plus 8 extension-owned commands (absent from pi RPC, backed by real extension APIs):
- *    get_settings / settings_set / get_active_tools / set_active_tools / get_context_usage /
- *    regenerate / list_sessions / navigate_tree
- *    (settings_set is an allowlisted file write with no hot-reload; see DOC/76-settings-write-bridge.md) */
+ *  - Device and workspace settings are addressed directly to attach. */
 export async function bridgeExecuteCommand(bridge: any, command: string, args: any): Promise<any> {
-  const name = RPC_ALIAS[command] || command;
+  const name = command;
   if (RPC_UNSUPPORTED[name]) throw new RemoteError("unsupported", name + " is not supported in this mode: " + RPC_UNSUPPORTED[name]);
   switch (name) {
     case "get_state": return bridge.cmdGetState();
     case "get_messages": return bridge.cmdGetMessages(args);
     case "get_entries": return bridge.cmdGetEntries(args);
     case "get_all_tools": return bridge.cmdGetAllTools();
-    case "get_available_models": return bridge.cmdGetModels(args);
+    case "get_available_models": return bridge.cmdGetModels();
     case "set_model":
       if (!args.provider || !args.modelId) throw new RemoteError("bad_args", "set_model requires provider and modelId");
       return await bridge.cmdSetModel(args);
     case "get_available_thinking_levels":
       return { levels: availableThinkingLevels(bridge.ctx ? bridge.ctx.model : null) };
-    case "get_provider_auth": return bridge.cmdGetProviderAuth();
-    case "get_models_config": return modelsReadConfig();
-    case "upsert_model_provider": return await bridge.cmdUpsertModelProvider(args);
-    case "delete_model_provider": return await bridge.cmdDeleteModelProvider(args);
-    case "upsert_provider_model": return await bridge.cmdUpsertProviderModel(args);
-    case "upsert_provider_models": return await bridge.cmdUpsertProviderModels(args);
-    case "delete_provider_model": return await bridge.cmdDeleteProviderModel(args);
-    case "fetch_provider_models": return await bridge.cmdFetchProviderModels(args);
     case "set_thinking_level": {
       if (!args.level) throw new RemoteError("bad_args", "set_thinking_level requires level");
       if (!availableThinkingLevels(bridge.ctx?.model).includes(args.level)) {
@@ -137,12 +150,9 @@ export async function bridgeExecuteCommand(bridge: any, command: string, args: a
       await bridge.pi.setSessionName(String(args.name));
       // label derives from sessionName and relay only updates it on room_register; re-send so room_list updates
       bridge.sessionName = String(args.name);
-      bridge.nameDirty = true;
       if (bridge.roomId) bridge.send({ type: "room_register", room: bridge.roomPayload() });
-      if (bridge.roomId) bridge.enqueueManifest({ ids: [bridge.roomId] });
+      bridge.sessionChanged();
       return { ok: true };
-    case "get_settings": return bridge.cmdGetSettings();
-    case "settings_set": return bridge.cmdSettingsSet(args);
     case "get_approval_policy": return bridge.getApprovalPolicy();
     case "set_approval_policy": return bridge.setApprovalPolicy(args);
     case "get_active_tools":
@@ -151,10 +161,7 @@ export async function bridgeExecuteCommand(bridge: any, command: string, args: a
       if (!Array.isArray(args.tools)) throw new RemoteError("bad_args", "set_active_tools requires a tools array");
       await bridge.pi.setActiveTools(args.tools);
       return { ok: true, tools: bridge.pi.getActiveTools ? bridge.pi.getActiveTools() : [] };
-    case "get_mcp_servers": return bridge.cmdGetMcpServers();
-    case "upsert_mcp_server": return bridge.cmdUpsertMcpServer(args);
-    case "toggle_mcp_server": return bridge.cmdToggleMcpServer(args);
-    case "delete_mcp_server": return bridge.cmdDeleteMcpServer(args);
+    case "get_mcp_runtime": return bridge.cmdGetMcpRuntime();
     case "get_system_prompt": return bridge.cmdGetSystemPrompt();
     case "get_entry": return bridge.cmdGetEntry(args);
     case "get_labels": return bridge.cmdGetLabels();
@@ -181,13 +188,6 @@ export async function bridgeExecuteCommand(bridge: any, command: string, args: a
       if (!bridge.isIdleNow()) throw new RemoteError("busy", "Session is busy (model is still running). Wait for the current turn to finish before regenerating.");
       return bridge.cmdRegenerate(args);
     case "bash": return bridge.cmdBash(args);
-    case "delete_session": return bridge.cmdDeleteSession(args);
-    // File-level operations on unloaded sessions: target specified by sessionPath, no active room required
-    case "rename_session_file": return bridge.cmdRenameSessionFile(args);
-    case "export_session_file": return await bridge.cmdExportSessionFile(args);
-    case "fork_session_file": return await bridge.cmdForkSessionFile(args);
-    case "list_sessions": return bridge.cmdListSessions(args);
-    case "search_session_bodies": return bridge.cmdSearchSessionBodies(args);
     case "get_commands":
       return {
         commands: (bridge.pi && typeof bridge.pi.getCommands === "function" ? bridge.pi.getCommands() : []).map((c: any) => ({
@@ -242,6 +242,10 @@ export function bridgeCmdGetState(bridge: any) {
     // Official Model object (+ modelId alias); extension adds busy/online/isIdle
     model: toModel(model),
     thinkingLevel: thinking,
+    piRemote: {
+      managed: isIdleKillManaged(bridge),
+      idleKillAt: typeof bridge.idleKillAt === "number" ? bridge.idleKillAt : null,
+    },
     // -- Official get_state fields (rpc-commands.md §get_state): runtime mode + queue/compaction toggles --
     mode: bridge.ctx && bridge.ctx.mode ? bridge.ctx.mode : null,
     hasUI: !!(bridge.ctx && bridge.ctx.hasUI),
@@ -337,116 +341,18 @@ export function bridgeCmdGetLastAssistantText(bridge: any) {
   return { text: "" };
 }
 
-/** Device default model for the model picker's Auto row, read from the same
- *  settings source cmdGetSettings() uses (the running process's
- *  pi.getSettings()). defaultProvider/defaultModel only count as a pair —
- *  the settings write bridge enforces the same pairing on writes. Returns
- *  null when either half is missing or not a non-empty string, so callers
- *  omit the field instead of guessing; never substitutes the session's
- *  current model. */
-export function bridge_DefaultModelSetting(bridge: any): any {
-  if (bridge._writtenDefaultModel) return { ...bridge._writtenDefaultModel };
-  // If settings.json was updated on disk AFTER this pi process started (for example by
-  // another running pi room or attach.cjs), honor the fresh disk default immediately.
+// A room can only advertise the choices from its active Pi runtime.
+// Saved provider definitions and credentials stay with the computer.
+export function bridgeCmdGetModels(bridge: any) {
+  const base = modelPreferences(bridge);
+  let available: any[] = [];
   try {
-    const fp = settingsFilePath();
-    if (fp && fs.existsSync(fp)) {
-      const st = fs.statSync(fp);
-      const startedAt = typeof bridge._startedAt === "number" ? bridge._startedAt : Infinity;
-      if (st.mtimeMs > startedAt) {
-        const disk = settingsReadFile(fp).settings || {};
-        const dp = typeof disk.defaultProvider === "string" ? disk.defaultProvider.trim() : "";
-        const dm = typeof disk.defaultModel === "string" ? disk.defaultModel.trim() : "";
-        if (dp && dm) return { provider: dp, id: dm };
-      }
-    }
+    const rows = bridge.ctx?.modelRegistry?.getAvailable?.();
+    if (Array.isArray(rows)) available = rows.filter(Boolean).map(raw => ({
+      ...toModel(raw), thinkingLevels: availableThinkingLevels(raw),
+    }));
   } catch {}
-  const provider = bridge._settingOr("defaultProvider", null);
-  const modelId = bridge._settingOr("defaultModel", null);
-  if (typeof provider !== "string" || typeof modelId !== "string") return null;
-  const trimmedProvider = provider.trim();
-  const trimmedModelId = modelId.trim();
-  if (!trimmedProvider || !trimmedModelId) return null;
-  return { provider: trimmedProvider, id: trimmedModelId };
-}
-
-/** Read defaultThinkingLevel and per-model modelThinkingLevels from settings (disk if newer, else running settings). */
-function readThinkingSettings(bridge: any): { defaultThinkingLevel?: string; modelThinkingLevels?: Record<string, string> } {
-  let rawDefault: unknown = bridge._settingOr("defaultThinkingLevel", null);
-  let rawMap: unknown = bridge._settingOr("modelThinkingLevels", null);
-  try {
-    const fp = settingsFilePath();
-    if (fp && fs.existsSync(fp)) {
-      const st = fs.statSync(fp);
-      const startedAt = typeof bridge._startedAt === "number" ? bridge._startedAt : Infinity;
-      if (st.mtimeMs > startedAt || (rawDefault == null && rawMap == null)) {
-        const disk = settingsReadFile(fp).settings || {};
-        if (typeof disk.defaultThinkingLevel === "string" && disk.defaultThinkingLevel.trim()) rawDefault = disk.defaultThinkingLevel;
-        if (disk.modelThinkingLevels && typeof disk.modelThinkingLevels === "object" && !Array.isArray(disk.modelThinkingLevels)) {
-          rawMap = disk.modelThinkingLevels;
-        }
-      }
-    }
-  } catch {}
-  const out: { defaultThinkingLevel?: string; modelThinkingLevels?: Record<string, string> } = {};
-  if (typeof rawDefault === "string" && rawDefault.trim()) out.defaultThinkingLevel = rawDefault.trim();
-  if (rawMap && typeof rawMap === "object" && !Array.isArray(rawMap)) {
-    const clean: Record<string, string> = {};
-    for (const [k, v] of Object.entries(rawMap as Record<string, unknown>)) {
-      if (typeof k === "string" && k.trim() && typeof v === "string" && v.trim()) {
-        clean[k.trim()] = v.trim();
-      }
-    }
-    if (Object.keys(clean).length) out.modelThinkingLevels = clean;
-  }
-  return out;
-}
-
-export function bridgeCmdGetModels(bridge: any, args: any = {}) {
-  // Official entry point: ctx.modelRegistry (extensions.md: model runtime is owned by host).
-  // Verified via probe7: modelRegistry exposes getAll/getAvailable rather than getAvailableModels.
-  // Match RPC get_available_models semantics: try getAll first, then getAvailable; fall back to reading models.json.
-  const defaultModel = bridge._defaultModelSetting();
-  const thinkingPrefs = readThinkingSettings(bridge);
-  const mr = bridge.ctx && bridge.ctx.modelRegistry;
-  // Most browser requests only need selectable models. Avoid projecting
-  // thousands of unrelated built-ins for each tab, room and menu opening.
-  const compact = args?.availableOnly === true;
-  const base = { ...(defaultModel ? { defaultModel } : {}), ...thinkingPrefs };
-  let available: any[] | undefined;
-  for (const name of ["getAvailable", "getAvailableModels"]) {
-    if (typeof mr?.[name] !== "function") continue;
-    try {
-      const list = mr[name]();
-      if (Array.isArray(list)) {
-        available = list.filter(Boolean).map(raw => ({ ...toModel(raw), thinkingLevels: availableThinkingLevels(raw) }));
-        break;
-      }
-    } catch {}
-  }
-  if (compact && available) return { ...base, models: [], available };
-  if (typeof mr?.getAll === "function") {
-    try {
-      const list = mr.getAll();
-      if (Array.isArray(list) && list.length) return { ...base, models: list.map(toModel), available: available ?? [] };
-    } catch {}
-  }
-  if (available?.length) return { ...base, models: available, available };
-  try {
-    const agentDir = settingsAgentDir();
-    const modelsPath = path.join(agentDir, "models.json");
-    if (!fs.existsSync(modelsPath)) return { models: [], ...(defaultModel ? { defaultModel } : {}), ...thinkingPrefs };
-    const raw = safeReadJsonObjectFile(modelsPath, "models.json").data;
-    const out: any[] = [];
-    const providers: Record<string, any> = (raw && raw.providers) || {};
-    for (const [provider, cfg] of Object.entries(providers)) {
-      const models = (cfg && cfg.models) || [];
-      for (const m of models) out.push(toModel({ provider, ...m }));
-    }
-    return { models: out, ...(defaultModel ? { defaultModel } : {}), ...thinkingPrefs };
-  } catch (e) {
-    return { models: [], error: "Cannot read models.json. Check its format and permissions.", ...(defaultModel ? { defaultModel } : {}), ...thinkingPrefs };
-  }
+  return { ...base, models: [], available };
 }
 
 /** Official pi tool registry (pi.getAllTools). probe10 verified each item has:
@@ -471,8 +377,6 @@ export function bridgeCmdGetAllTools(bridge: any) {
   }
 }
 
-/** Provider authentication status (official modelRegistry API, verified in probe10).
- *  **Red line**: status only — never touch secrets via getApiKeyAndHeaders / getApiKeyForProvider. */
 /** Branch half of terminal footer `cwd (branch)` (same algorithm as footer's Gh.resolveGitBranchSync):
  *  read .git/HEAD: `ref: refs/heads/X` -> X; short SHA/detached -> detached:true; no repo -> branch:null.
  *  Does not spawn git (works without git installed); walks upward if cwd itself has no .git (extension enhancement). */
@@ -550,157 +454,58 @@ export function bridgeCmdGetProjection(bridge: any) {
   }
 }
 
-export function bridgeCmdGetProviderAuth(bridge: any) {
-  const mr = bridge.ctx && bridge.ctx.modelRegistry;
-  if (!mr) return { providers: [] };
-  const ids = new Set<string>();
-  const registered = new Set<string>();
-  const regIds = typeof mr.getRegisteredProviderIds === "function" ? mr.getRegisteredProviderIds() || [] : [];
-  for (const id of regIds) { const k = String(id); ids.add(k); registered.add(k); }
-  let all: any[] = [];
-  try { all = mr.getAll() || []; } catch {}
-  for (const m of all) if (m && m.provider) ids.add(String(m.provider));
-  const providers = [...ids].sort().map((id) => {
-    const row: any = { id, registered: registered.has(id), models: 0 };
-    for (const m of all) if (m && String(m.provider) === id) row.models++;
-    try { if (typeof mr.getProviderDisplayName === "function") row.displayName = mr.getProviderDisplayName(id); } catch {}
-    // probe12: getProviderAuthStatus(provider) is authoritative ({configured, source});
-    // hasConfiguredAuth(providerId) is unreliable (returned false for authenticated stepfun), so do not use it.
-    try { if (typeof mr.getProviderAuthStatus === "function") { const st = mr.getProviderAuthStatus(id); if (st && typeof st === "object") { row.status = st; row.configured = !!st.configured; row.authSource = st.source ?? null; } } } catch {}
-    try { if (typeof mr.isUsingOAuth === "function") row.usingOAuth = !!mr.isUsingOAuth(id); } catch {}
-    try { if (typeof mr.isUsingSubscription === "function") row.usingSubscription = !!mr.isUsingSubscription(id); } catch {}
-    return row;
-  });
-  return { providers };
-}
-
-export async function bridge_RefreshModelRegistry(bridge: any): Promise<{ refreshed: boolean; restartRequired: boolean; refreshError?: string }> {
-  const mr: any = bridge.ctx && bridge.ctx.modelRegistry;
-  if (!mr) return { refreshed: false, restartRequired: true };
-  try { mr.runtime?.authStorage?.reload?.(); } catch {}
+/** Pi exposes extension registrations and tool names independently.
+ * Neither is a connection-status API. Never combine them with disk
+ * configuration, request a reconnect, or return paths and tool schemas. */
+export function bridgeCmdGetMcpRuntime(bridge: any) {
+  const sessionId = bridge.roomId;
+  if (!sessionId || !/^(?!\.{1,2}$)[A-Za-z0-9._-]{1,128}$/.test(sessionId)) {
+    throw new RemoteError("not_ready", "Select a running session");
+  }
+  previewTarget(bridge, { sessionId });
+  const valid = (name: unknown): name is string => typeof name === "string" &&
+    /^(?!(?:__proto__|constructor|prototype)$)[A-Za-z0-9_-]{1,120}$/.test(name);
+  const registrations = new Set<string>();
+  const namespaces = new Map<string, number>();
+  let available = false;
+  let truncated = false;
+  let projectTrusted: boolean | null = null;
   try {
-    const piPkg = require("@earendil-works/pi-coding-agent");
-    if (piPkg && typeof piPkg.clearApiKeyCache === "function") piPkg.clearApiKeyCache();
+    const trusted = bridge.ctx?.isProjectTrusted?.();
+    if (typeof trusted === "boolean") projectTrusted = trusted;
   } catch {}
-  if (typeof mr.refresh === "function") {
-    try {
-      // Editing a local profile does not authorize refreshing remote catalogs.
-      const res = await mr.refresh({ allowNetwork: false });
-      if (res?.error || res?.aborted || res?.errors?.size || mr.getError?.()) {
-        return { refreshed: false, restartRequired: true, refreshError: "Model configuration needs review on the computer." };
+  try {
+    const items = bridge.pi?.getMcpServers?.();
+    if (Array.isArray(items)) {
+      available = true;
+      for (const item of items) {
+        const name = item?.name;
+        if (!valid(name) || registrations.has(name)) continue;
+        if (registrations.size === 100) { truncated = true; break; }
+        registrations.add(name);
       }
-      return { refreshed: true, restartRequired: false };
-    } catch {
-      // Pi may include paths or configured values in a validation error.
-      return { refreshed: false, restartRequired: true, refreshError: "Model configuration needs review on the computer." };
     }
-  }
-  return { refreshed: false, restartRequired: true };
-}
-
-export async function bridgeCmdUpsertModelProvider(bridge: any, args: any) {
-  const res = upsertModelProviderConfig(args);
-  const live = await bridge._refreshModelRegistry();
-  log("upsert_model_provider:", res.id, live.refreshed ? "(refreshed)" : "(restartRequired)");
-  return { ...res, ...live, config: modelsReadConfig() };
-}
-
-export async function bridgeCmdDeleteModelProvider(bridge: any, args: any) {
-  const res = deleteModelProviderConfig(args);
-  const live = await bridge._refreshModelRegistry();
-  log("delete_model_provider:", res.id, "deleted=", res.deleted);
-  return { ...res, ...live, config: modelsReadConfig() };
-}
-
-export async function bridgeCmdUpsertProviderModel(bridge: any, args: any) {
-  const res = upsertProviderModelConfig(args);
-  const live = await bridge._refreshModelRegistry();
-  log("upsert_provider_model:", res.provider + "/" + res.modelId);
-  return { ...res, ...live, config: modelsReadConfig() };
-}
-
-export async function bridgeCmdUpsertProviderModels(bridge: any, args: any) {
-  const res = upsertProviderModelsConfig(args);
-  const live = await bridge._refreshModelRegistry();
-  log("upsert_provider_models:", res.provider, "added=" + res.added, "existing=" + res.existing);
-  return { ...res, ...live, config: modelsReadConfig() };
-}
-
-export async function bridgeCmdFetchProviderModels(_bridge: any, args: any) {
-  const res = await fetchProviderModelsConfig(args);
-  log("fetch_provider_models:", res.provider, "found=" + res.totalFound, "protocol=" + res.protocol);
-  return res;
-}
-
-export async function bridgeCmdDeleteProviderModel(bridge: any, args: any) {
-  const res = deleteProviderModelConfig(args);
-  const live = await bridge._refreshModelRegistry();
-  log("delete_provider_model:", res.provider + "/" + res.modelId, "deleted=", res.deleted);
-  return { ...res, ...live, config: modelsReadConfig() };
-}
-
-/** MCP server list (safe merge of runtime pi.getMcpServers + mcp.json).
- *  **Allowlist projection**: never returns env values, header values, or sensitive URL query/credentials. */
-export function bridgeCmdGetMcpServers(bridge: any) {
-  let configList: any[] = [];
-  try { configList = mcpReadConfigList(); } catch {}
-  const configByName = new Map<string, any>();
-  for (const c of configList) configByName.set(String(c.name), c);
-
-  const merged: any[] = [];
-  const seen = new Set<string>();
-  if (bridge.pi && typeof bridge.pi.getMcpServers === "function") {
-    try {
-      const list = bridge.pi.getMcpServers() || [];
-      for (const s of list) {
-        const o: any = { keys: s && typeof s === "object" ? Object.keys(s) : [] };
-        for (const k of ["name", "id", "transport", "exposure", "enabled", "connected", "status", "toolCount", "error"]) {
-          if (s && typeof s === "object" && k in s) {
-            const v = s[k];
-            o[k] = typeof v === "object" ? JSON.stringify(v).slice(0, 300) : v;
-          }
-        }
-        const keyName = String(o.name || o.id || "");
-        const cfg = keyName ? configByName.get(keyName) : undefined;
-        if (cfg) {
-          seen.add(keyName);
-          merged.push({ ...cfg, ...o, editable: true, source: "config" });
-        } else {
-          merged.push({ ...o, editable: false, source: "runtime" });
-        }
+  } catch {}
+  try {
+    const tools = bridge.pi?.getAllTools?.();
+    if (Array.isArray(tools)) {
+      available = true;
+      for (const tool of tools) {
+        const id = tool?.name;
+        if (typeof id !== "string" || !id.startsWith("mcp__")) continue;
+        const end = id.indexOf("__", 5);
+        if (end < 6 || end === id.length - 2) continue;
+        const name = id.slice(5, end);
+        if (!valid(name)) continue;
+        if (!namespaces.has(name) && namespaces.size === 100) { truncated = true; continue; }
+        namespaces.set(name, (namespaces.get(name) || 0) + 1);
       }
-    } catch (e: any) {
-      if (!configList.length) return { servers: [], error: e.message };
     }
-  }
-  for (const cfg of configList) {
-    if (!seen.has(String(cfg.name))) {
-      merged.push({
-        ...cfg,
-        connected: false,
-        status: cfg.enabled === false ? "disabled" : "configured",
-      });
-    }
-  }
-  return { servers: merged };
-}
-
-export function bridgeCmdUpsertMcpServer(bridge: any, args: any) {
-  const res = upsertMcpServerConfig(args);
-  log("upsert_mcp_server:", res.name);
-  return { ...res, restartRequired: true, reloadHint: "Connection takes effect in a new session or after reloading pi" };
-}
-
-export function bridgeCmdToggleMcpServer(bridge: any, args: any) {
-  const res = toggleMcpServerConfig(args);
-  log("toggle_mcp_server:", res.name, "enabled=", res.enabled);
-  return { ...res, restartRequired: true, reloadHint: "Connection status updates in a new session or after reloading pi" };
-}
-
-export function bridgeCmdDeleteMcpServer(bridge: any, args: any) {
-  const res = deleteMcpServerConfig(args);
-  log("delete_mcp_server:", res.name, "deleted=", res.deleted);
-  return { ...res, restartRequired: true, reloadHint: "Disconnect and removal take effect in a new session or after reloading pi" };
+  } catch {}
+  return {
+    sessionId, projectTrusted, available, truncated, registrations: [...registrations].sort(),
+    namespaces: [...namespaces.keys()].sort().map(name => ({ name, toolCount: namespaces.get(name)! })),
+  };
 }
 
 /** Active system prompt (ctx.getSystemPrompt, available on event ctx per probe10).
@@ -819,72 +624,6 @@ export function bridgeCmdGetScopedModels(bridge: any) {
   const sc: any = bridge.ctx ? (bridge.ctx as any).scopedModels : null;
   if (!Array.isArray(sc)) return { scoped: false, models: [] };
   return { scoped: sc.length > 0, models: sc.map((m: any) => toModel(m)) };
-}
-
-/** Delete a session file (no built-in pi command; session-format.md §Deleting Sessions deletes .jsonl).
- *  Security: path jail + **forbid deleting the active session**. Moves to trash when available like pi, returning method for UI messaging. */
-export function bridgeCmdDeleteSession(bridge: any, args: any) {
-  const p = bridge.jailSessionPath(String(args.sessionPath || ""));
-  const sm = bridge.ctx && bridge.ctx.sessionManager;
-  const cur = bridge.safeRead(() => (sm && sm.getSessionFile ? String(sm.getSessionFile()).replace(/\\/g, "/") : null), null);
-  if (samePath(p, cur, bridge.platform)) throw new RemoteError("bad_args", "Cannot delete the current session (switch away first)");
-  const removedId = readSessionHeaderLine(p, "Delete").id;
-  const active = bridge.safeRead(() => sm?.getSessionId?.(), null);
-  if (removedId === active) throw new RemoteError("session_running", "Session is running and can’t be deleted");
-  if (args.sessionId && args.sessionId !== removedId) throw new RemoteError("session_switched", "The selected session file has changed. Refresh the list and try again.");
-  const res = deleteLikePi(p, bridge.platform, process.env, args.requireTrash === true);
-  if (!res.ok) throw new RemoteError("internal", res.error || "Delete failed");
-  log("Deleted session file:", p, "method:", res.method);
-  if (removedId) bridge.enqueueManifest({ removed: [removedId] });
-  return { ok: true, deleted: p.replace(/\\/g, "/"), sessionId: removedId, method: res.method };
-}
-
-export function bridgeCmdGetSettings(bridge: any) {
-  const piRemoteCfg = effectivePiRemoteSettings();
-  const piRemote = {
-    ...piRemoteCfg,
-    idleKillAt: bridge && typeof bridge.idleKillAt === "number" ? bridge.idleKillAt : null,
-    managed: isIdleKillManaged(bridge),
-  };
-  if (!bridge.pi || typeof bridge.pi.getSettings !== "function") return { settings: { piRemote } };
-  try {
-    const settings = bridge.pi.getSettings() || {};
-    const redact = redactDeep(settings);
-    return { settings: { ...redact, piRemote } };
-  } catch (e: any) {
-    return { settings: { piRemote }, error: e.message };
-  }
-}
-
-/** settings_set (additive): writes allowlisted fields to global agentDir settings.json only.
- *  pi-native fields are not hot-reloaded (restartRequired:true); piRemote.* fields apply live without restart. */
-export function bridgeCmdSettingsSet(bridge: any, args: any) {
-  const patch = settingsPatchFromArgs(args);
-  const filePath = settingsFilePath();
-  const result = settingsWritePatch(filePath, patch);
-  const appliedKeys = Object.keys(result.applied);
-  const onlyPiRemote = appliedKeys.length > 0 && appliedKeys.every((k) => k.startsWith("piRemote."));
-  if (appliedKeys.some((k) => k.startsWith("piRemote.idleTimeoutMinutes"))) {
-    bridgeApplyIdleTimeout(bridge);
-  }
-  if (typeof result.applied.defaultProvider === "string" && typeof result.applied.defaultModel === "string") {
-    const p = result.applied.defaultProvider.trim();
-    const m = result.applied.defaultModel.trim();
-    if (p && m) bridge._writtenDefaultModel = { provider: p, id: m };
-  }
-  // Log field names only, never values
-  log("settings_set wrote allowlisted settings:", appliedKeys.join(",") || "(none)");
-  return {
-    ok: true,
-    applied: result.applied,
-    restartRequired: !onlyPiRemote,
-    restartReason: onlyPiRemote
-      ? "pi-remote settings applied immediately; idle timeout rescheduled and launcher applies to newly opened sessions"
-      : "Running pi reads settings from memory (SettingsManager cache); writing settings.json does not hot-reload",
-    reloadHint: onlyPiRemote
-      ? "No restart required."
-      : "Takes effect after restarting pi. Running /reload in the local TUI reloads settings and extensions, but startup settings (theme, TUI mode, etc.) still require a restart.",
-  };
 }
 
 /** Remote bash cwd must reside inside the session directory or a registered project (trailing slashes ignored; case-insensitive on Windows/macOS; subdirectories allowed).
@@ -1112,9 +851,18 @@ export function bridgeSessionCwd(bridge: any): string | null {
   return null;
 }
 
-/** get_file: read only regular files within the current session cwd; report protocol codes for escapes, binaries, and oversized images. */
+function roomPreview(bridge: any, command: string, args: any) {
+  const encrypted = !!bridge.deviceKey || bridge.relayAuth === "key" || bridge.relayEncRooms?.has(bridge.roomId) ||
+    bridge.roomKeyCache?.has(bridge.roomId);
+  const key = bridge.contentReady() ? bridge.accountAck() : null;
+  return previewReply(command, args, bridge.deviceKey?.deviceId, encrypted, key, encryptTextCt);
+}
+
+/** get_file reads only ordinary workspace files. A sealed room returns no plaintext file data. */
 export function bridgeCmdGetFile(bridge: any, args: any) {
-  return readFileInRoot(bridge.sessionCwd(), args && args.path, bridge.platform);
+  const cwd = previewTarget(bridge, args);
+  const reply = roomPreview(bridge, "get_file", args);
+  return reply(readFileInRoot(cwd, args && args.path, bridge.platform, fileReadContext(bridge)));
 }
 
 /** Content blocks for an entry in the current session (live entries addressable via getEntry/byId only). */
@@ -1126,13 +874,13 @@ export function bridgeEntryContentBlocks(bridge: any, entryId: string): { entry:
   if (!entry && sm.byId && typeof sm.byId.get === "function") {
     try { entry = sm.byId.get(entryId); } catch {}
   }
-  if (!entry) throw new RemoteError("not_found", "Entry not found: " + entryId);
+  if (!entry) throw new RemoteError("not_found", "Entry not found");
   // Session entry images live in message.content; some paths attach entry.content directly.
   // Refuse to guess if there is no array.
   const blocks = entry.type === "message" && entry.message && Array.isArray(entry.message.content)
     ? entry.message.content
     : Array.isArray(entry.content) ? entry.content : null;
-  if (!blocks) throw new RemoteError("not_found", "Entry has no content blocks addressable by blockIndex: " + entryId);
+  if (!blocks) throw new RemoteError("not_found", "Entry has no addressable content blocks");
   return { entry, blocks };
 }
 
@@ -1148,6 +896,9 @@ export function bridgeCmdGetImage(bridge: any, args: any) {
   if (!Number.isInteger(blockIndex) || blockIndex < 0) {
     throw new RemoteError("bad_args", "get_image requires a non-negative integer blockIndex");
   }
+  if (entryId.length > 512 || entryId !== args.entryId) throw new RemoteError("bad_args", "Invalid image entry");
+  previewTarget(bridge, args);
+  const reply = roomPreview(bridge, "get_image", args);
   const { blocks } = bridge.entryContentBlocks(entryId);
   if (blockIndex >= blocks.length) {
     throw new RemoteError("not_found", "Content block not found: blockIndex=" + blockIndex + " (" + blocks.length + " total)");
@@ -1162,7 +913,7 @@ export function bridgeCmdGetImage(bridge: any, args: any) {
   const mimeType = typeof block.mimeType === "string" && block.mimeType ? block.mimeType : "image/png";
   const bytes = Math.floor((block.data.length * 3) / 4);
   if (block.data.length > IMAGE_RETURN_MAX_CHARS) {
-    return {
+    return reply({
       entryId,
       blockIndex,
       mimeType,
@@ -1171,9 +922,9 @@ export function bridgeCmdGetImage(bridge: any, args: any) {
       omitted: true,
       omittedBytes: bytes,
       compressed: true,
-    };
+    });
   }
-  return { entryId, blockIndex, mimeType, bytes, data: block.data, compressed: false };
+  return reply({ entryId, blockIndex, mimeType, bytes, data: block.data, compressed: false });
 }
 
 /** get_host_diag: one-screen diagnostics. Executes no external commands; reads pi version from package.json and log from the extension's own file. */

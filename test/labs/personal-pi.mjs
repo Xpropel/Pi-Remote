@@ -37,7 +37,7 @@ try {
     PATH: process.env.PATH, HOME: dir, PI_CODING_AGENT_DIR: profile, LANG: "C.UTF-8",
     PI_OFFLINE: "1", PI_SKIP_VERSION_CHECK: "1", DO_NOT_TRACK: "1",
     PI_REMOTE_RELAY: "ws://127.0.0.1:" + relay.localPort + "/", PI_REMOTE_TOKEN: relay.cfg.localToken,
-    PI_REMOTE_DEVICE_ID: device, PI_REMOTE_PROJECTS: project, PI_REMOTE_ATTACH_FILE: join(profile, "remote-attach.json"),
+    PI_REMOTE_DEVICE_ID: device, PI_REMOTE_SESSION_ACCESS: "projects", PI_REMOTE_PROJECTS: project, PI_REMOTE_ATTACH_FILE: join(profile, "remote-attach.json"),
   }
   await mkdir(join(profile, "sessions"))
   host = new AttachController({
@@ -87,22 +87,39 @@ try {
   const answer = page.getByText("Team reply confirmed", { exact: true })
   await answer.first().waitFor()
   await until(() => !live()?.busy && relay.index.getSession("admin", device, room)?.messageCount >= 2, "session manifest update")
-  const viewer = await service.connect(["session.pages", "session.changes", "usage.cancel", "session.preview"])
-  const first = await viewer.query({ deviceId: device })
-  assert.equal(first.type, "session_list", first.code)
-  assert.ok(first.sessions.some(row => row.id === room && row.messageCount >= 2))
-  assert.ok((await viewer.query({ deviceId: device, ifRevision: first.revision, loaded: first.sessions.length })).unchanged)
-  viewer.send({ type: "usage_get", requestId: "activity", force: true, deviceId: device })
-  const usage = await viewer.next(f => f.type === "usage_snapshot" && f.requestId === "activity")
+  const viewer = await service.connect(["room.delta", "msg.cid"])
+  const target = { deviceId: device }
+  assert.ok(viewer.grants.get(device))
+  const first = await viewer.call("sessions.list", target)
+  assert.equal(first.kind, "page")
+  const observed = first.sessions.find(row => row.id === room)
+  assert.ok(observed?.messageCount >= 2 && observed.fileRevision)
+  const again = await viewer.call("sessions.list", { ...target, ifRevision: first.revision, loaded: first.sessions.length })
+  assert.equal(again.kind, "unchanged")
+  const lookup = { ...target, sessionId: room }
+  const { session } = await viewer.call("sessions.get", lookup)
+  assert.deepEqual(session, observed)
+  const hits = await viewer.call("sessions.searchContent", { ...target, query: sent })
+  assert.equal(hits.results.length, 1)
+  assert.equal(hits.results[0].id, room)
+  const usage = await viewer.call("usage.get", { ...target, force: true })
   assert.equal(usage.available, true)
   assert.ok(usage.snapshot.summary.totals.messagesUser >= 1)
   assert.ok(!JSON.stringify(usage).includes(sent))
+  const settings = await viewer.call("profile.read", target)
+  assert.equal(settings.settings.defaultProvider, "fixture")
+  const models = await viewer.call("models.list", { ...target, provider: "fixture" })
+  assert.ok(models.models.some(m => m.id === "local"))
+  assert.ok(!JSON.stringify(models).includes("local-only"))
+  const details = await viewer.call("roster.get")
+  assert.equal(details.devices.find(d => d.id === device).sessionAccess, "projects")
+  assert.equal((await viewer.request("profile.read", { ...target, workspace: dir })).error.code, "cwd_not_allowed")
   await page.reload()
   await answer.first().waitFor()
   assert.equal(await answer.count(), 1)
   assert.equal(model.requests.length, 1)
   assert.deepEqual(errors, [])
-  console.log(JSON.stringify({ room: true, requests: 1, answersAfterReload: 1, catalog: first.total, usage: true, browserErrors: 0 }))
+  console.log(JSON.stringify({ room: true, requests: 1, answersAfterReload: 1, catalog: first.total, bodyMatches: hits.results.length, usage: true, models: models.models.length, projectRestriction: true, browserErrors: 0 }))
 } finally {
   await browser?.close()
   if (pi && pi.exitCode === null) {

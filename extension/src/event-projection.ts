@@ -2,13 +2,6 @@ import * as crypto from "node:crypto";
 import { FORWARD_RAW, FRAME_MAX_BYTES, HEAVY_FIELD_CHARS, IMAGE_MAX_CHARS, PARTIAL_TAIL_CHARS, PROTOCOL } from "./constants";
 import { dialogText } from "./dialog-approval";
 
-/** Never forward credentials attached to model endpoints. The runtime
- * keeps the original value. Model metadata is display-only. */
-export function displayModelEndpoint(value: unknown): string | undefined {
-  if (typeof value !== "string" || !value || /[?#@]/.test(value)) return undefined;
-  return value;
-}
-
 /** Official wire shape of a pi Model object (rpc-commands.md §Model object) plus modelId alias
  *  (existing contract is {provider, modelId, name}; the alias supports both conventions). */
 export function toModel(m: any): any {
@@ -18,7 +11,6 @@ export function toModel(m: any): any {
     name: m.name,
     api: m.api,
     provider: m.provider,
-    baseUrl: displayModelEndpoint(m.baseUrl),
     reasoning: m.reasoning,
     input: m.input,
     contextWindow: m.contextWindow,
@@ -892,7 +884,7 @@ export function contentHasImage(message: any): boolean {
   return false;
 }
 
-/** Redact sensitive keys recursively (used by get_settings).
+/** Redact sensitive keys recursively.
  *  Matches any value type (not just strings). Uses `token$` rather than `token` so count fields
  *  like maxTokens / reserveTokens / keepRecentTokens remain visible while accessToken / github_token / token are masked. */
 const SENSITIVE_KEY = /api[-_]?key|access[-_]?key|signing[-_]?key|private[-_]?key|session[-_]?key|client[-_]?secret|refresh[-_]?token|auth[-_]?token|jwt|passphrase|authorization|secret|password|passwd|credential|bearer|cookie|token$/i;

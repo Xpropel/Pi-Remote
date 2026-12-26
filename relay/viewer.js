@@ -10,19 +10,21 @@ const { DEFAULT_ACCOUNT } = require("./index");
 const PROTOCOL = require("./protocol.json");
 const { safeEqual, safeId, log, keyFingerprint } = require("./util");
 const { ROOT, DEFAULT_CONFIG, normalizeAccount, positiveInt, warnAdminTokenSeparation } = require("./config");
-const { RELAY_CAPS, hasCap, parseHello, helloVersionError, helloText, errorFrame, send, broadcast, ackFrame, snapshotBodyFrom, snapshotFrame } = require("./wire");
+const { RELAY_CAPS, hasCap, parseHello, rejectIncompatible, singleCredential, helloText, errorFrame, send, broadcast, ackFrame, snapshotBodyFrom, snapshotFrame } = require("./wire");
 const { PrefsStore, cleanPrefsSubset, PREFS_EDIT_RE } = require("./prefs");
 const { createViewerBudget, installViewerFlow } = require("./viewerFlow");
 const { attachCommon, keepalive } = require("./conn");
 const { PAIR_CODES_MAX, newPairCode, formatPairCode, normalizePairCode, pairCheckDigits, pairCheckDigitsV2, pairSourceBlocked, notePairFailure, requestSource, b64buf, authPayload, p256PubKey, verifyP256, cleanViewerPubKeys } = require("./pairing");
 const { createAdminGate, createAuthThrottle } = require("./viewerAuth");
 const { ackTrackerOf, isAckFp } = require("./acktrack");
-const { commandTimeoutMs, MESSAGE_COMMANDS, DEVICE_COMMANDS, READONLY_DEVICE_COMMANDS, ADMIN_ONLY_COMMANDS, DIRECT_DEVICE_COMMANDS, FALLBACK_DEVICE_COMMANDS, DEVICE_OPERATION_COMMANDS, INACTIVE_SESSION_COMMANDS, DEVICE_ERRORS, HARNESS_BUSY, HARNESS_ARGS, COMMAND_RECONCILE_GRACE_MS, finishWaiter, settleEntry, armWaiter, pruneDedupe, dedupeKeyOf } = require("./commands");
+const { commandTimeoutMs, MESSAGE_COMMANDS, DEVICE_COMMANDS, ROOM_COMMANDS, MUTATING_ROOM_COMMANDS, ADMIN_ONLY_COMMANDS, DEVICE_ERRORS, HARNESS_BUSY, HARNESS_ARGS, COMMAND_RECONCILE_GRACE_MS, finishWaiter, settleEntry, armWaiter, pruneDedupe, dedupeKeyOf } = require("./commands");
 const { MAX_DEVICE_NAME, UNREGISTERED_DEVICE, normPath, cwdAllowed, underRoots, boundAccount } = require("./devices");
-const { stopPreview } = require("./previewRequests");
-const { replaySessionArchives, requestPreview } = require("./sessionArchive");
-const { sessionList } = require("./sessionPages");
-const { purgeSessions } = require("./purge");
+const { ViewerQueries } = require("./api/queries");
+const { roomSwitch } = require("./api/sessionFiles");
+const { coldTarget } = require("./transcriptTarget");
+const { checkRoom, deviceFileTarget } = require("./fileTarget");
+const { fileGrant } = require("./fileProtection");
+const { allows } = require("./sessionAccess");
 const { inspectLiveHistory, cancelResend, restartResend, sendCachedAssistant, sendCachedAutoRetry, sendCachedUiPrompt, sendCachedDialogs, sendCachedExtStatus, sendCachedCompaction, sendCachedTools, sendCachedToolEnds, sendCachedTaskList, sendCachedAgentState, sendCachedRemoteQueue, pushDialogGate, clearRoomTurnEnd, broadcastRoomAttention, devicesViewFor, snapshotBodyWithFinalFrames } = require("./rooms");
 const { makeServeWeb, healthBody } = require("./web");
 const { isAllowedPrivateSource, isLoopbackIp } = require("./access");
@@ -62,16 +64,6 @@ function takePrefsSetToken(socket, now) {
     log("prefs_set exceeded per-connection rate limit; throttling (rate_limited)");
   }
   return false;
-}
-
-/** Extract session id from a session file path (substring after last `_` and before `.jsonl`).
- *  Returns null if malformed so callers skip server-side purge. */
-function sessionIdFromPath(sessionPath) {
-  const base = String(sessionPath || "").split(/[\\/]/).pop() || "";
-  if (!base.endsWith(".jsonl")) return null;
-  const stem = base.slice(0, -".jsonl".length);
-  const id = stem.replace(/^(?:\d+|\d{4}-\d{2}-\d{2}(?:T[\d:.-]+Z?)?)_/, "");
-  return /^[A-Za-z0-9_-]{1,200}$/.test(id) ? id : null;
 }
 
 /** Replay the room's cached pending queue to this socket after subscribe (no seq/rev). */
@@ -143,12 +135,13 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
         (hasCap(socket, "room.schedule") && rooms.schedule?.store.unavailable(accountId))) {
       result.metadataReadPending = true;
     }
-    if (hasCap(socket, "session.cleanup")) {
-      result.accountId = accountId;
-      result.cleanupPending = !!rooms.cleanup?.pending.size;
-    }
+    result.accountId = accountId;
+    result.auth = socket._state.auth;
+    result.requireAdminForCommands = !!config.requireAdminForCommands;
+    result.cleanupPending = !!rooms.cleanup?.pending.size;
+    result.inbox = rooms.inboxSnapshotFor(socket);
     if (config.personalAccess && result.ok && loopbackViewer(socket)) result.localCheck = true;
-    rooms.rosters.publish([socket], result, true);
+    rooms.rosters.publish([socket], result);
   }
 
   /* ---------------- Viewer identity keys (crypto Phase 2, design §3.2–§3.5 / §7) ---------------- */
@@ -183,13 +176,6 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
   // and when broadcasting content_key_request frames to every keyed end.
   relayContext.viewerKeyEndpoints = viewerKeyEndpoints;
 
-  const MUTATING_ROOM_COMMANDS = new Set([
-    "prompt", "steer", "follow_up", "abort", "compact", "regenerate",
-    "new_session", "switch_session", "fork", "clone", "navigate_tree", "delete_session",
-    "bash", "shell_open", "shell_input", "shell_resize", "shell_close",
-    "set_model", "set_thinking_level", "set_session_name", "rename_session",
-    "rename_session_file", "fork_session_file",
-  ]);
   const plaintextPolicy = () => (config && config.cryptoPlaintextRooms) || "allow";
   const expirePendingPair = (entry) => {
     const pendingWs = entry && entry.pending && entry.pending.ws;
@@ -199,7 +185,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     }
   };
 
-  const { rejectAdminAny } = createAdminGate(config, viewerRowSafe);
+  const { rejectAdminAny, authorizeAdmin } = createAdminGate(config, viewerRowSafe);
   /** Server-side remote execution policy gate (frontends cannot override). */
   const SHELL_GATED_COMMANDS = new Set(["shell_open", "shell_input", "shell_resize"]);
   const rejectPolicyBlockedCommand = (socket, frame, cmdName, extra = {}) => {
@@ -362,7 +348,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
   let lastCapLog = 0;
 
   /**
-   * Forward a frame without a command result channel (message / abort).
+   * Forward an ordinary message without a command result channel.
    * Acknowledge only after delivery to the local socket. For an identified
    * message the queue first waits for its durable handoff record.
    */
@@ -404,7 +390,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
 
   /**
    * Keep in-flight commands in commandWaiters after viewer disconnect so late results still run onResult
-   * (e.g. session purge after delete_session), with a fallback cleanup timer after timeout + reconcile grace.
+   * with a cleanup timer after timeout and reconcile grace.
    */
   function armOrphanCleanup(entry, rooms) {
     if (entry._orphanTimer || entry._settled) return;
@@ -433,9 +419,20 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     return rooms.touch(candidate);
   }
 
+  function rejectStaleAccess(socket, frame, deviceId, id, subscribe = false) {
+    const policy = deviceId ? index.sessionPolicy(viewerAccount(), deviceId) : null;
+    if (!devices.get(deviceId)?.accessFailed && (policy?.revision === frame.expectedAccessRevision ||
+        (!policy?.fenced && frame.expectedAccessRevision === undefined))) return false;
+    const reason = "The shared projects changed. Refresh this computer first.";
+    send(socket, subscribe ? errorFrame("access_changed", reason, { id, room: frame.room })
+      : ackFrame(id, false, { code: "access_changed", error: reason }), config);
+    return true;
+  }
+
   // An offline queue can outlive the device that originally registered
   // this room id. Keep the check and the dispatch in one synchronous turn.
-  function rejectChangedTarget(socket, frame, room, origId) {
+  function rejectChangedTarget(socket, frame, room, origId, subscribe = false) {
+    if (rejectStaleAccess(socket, frame, room.deviceId, origId, subscribe)) return true;
     if ((frame.expectedDeviceId === undefined || frame.expectedDeviceId === (room.deviceId || UNREGISTERED_DEVICE)) &&
         (frame.expectedAccountId === undefined || frame.expectedAccountId === (room.accountId || DEFAULT_ACCOUNT))) {
       if (frame.expectedClearedAt === undefined) return false;
@@ -445,9 +442,9 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
         if (frame.expectedClearedAt === actual && !rooms.cleanup?.holdsRoom(room.id)) return false;
       } catch { /* Never dispatch a queued prompt if its target is unverifiable. */ }
     }
-    send(socket, ackFrame(origId, false, {
-      room: room.id, code: "session_switched", error: "Target session changed; operation was not executed",
-    }), config);
+    const reason = "Target session changed. Operation was not executed.";
+    send(socket, subscribe ? errorFrame("session_switched", reason, { id: origId, room: room.id })
+      : ackFrame(origId, false, { room: room.id, code: "session_switched", error: reason }), config);
     return true;
   }
 
@@ -484,7 +481,9 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     // A copied room can register on a different device. Neither its cached
     // reads nor the original device's writes belong to that new target.
     const scope = extra.dedupeScope || JSON.stringify(["room", room?.accountId || viewerAccount(), room?.deviceId || "", room?.id || ""]);
-    const dedupeKey = typeof frame.dedupeKey === "string" && frame.dedupeKey && frame.dedupeKey.length <= 128
+    // File reads have their own cache with edit invalidation. Do not
+    // save either plaintext or sealed payloads in the command ledger.
+    const dedupeKey = !extra.fileGrant && typeof frame.dedupeKey === "string" && frame.dedupeKey && frame.dedupeKey.length <= 128
       ? dedupeKeyOf(scope, cmdName, commandArgs, frame.dedupeKey)
       : null;
     const ackExtra = { room: room && room.id, deviceId: extra.deviceId };
@@ -572,6 +571,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
         at: Date.now(),
         key: dedupeKey,
         deviceId: extra.deviceId,
+        fileGrant: extra.fileGrant,
         onSettle: extra.onSettle,
         // P9 B: hook run after result settles and before sending ack (e.g. purge server copies after delete)
         onResult: handoff.onResult || extra.onResult,
@@ -593,7 +593,11 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
         rooms.commandWaiters.delete(wireId);
         if (dedupeKey && rooms.dedupe.get(dedupeKey) === entry) rooms.dedupe.delete(dedupeKey);
         settleEntry(entry);
-        send(socket, ackFrame(origId, false, { ...ackExtra, error: "Host message channel is unavailable; command could not be sent. Please try again later.", code: "offline" }), config);
+        const online = local.readyState === 1;
+        send(socket, ackFrame(origId, false, {
+          ...ackExtra, error: online ? "Host message channel is congested. Retry later." : "Host disconnected before the command was sent.",
+          code: online ? "busy" : extra.offlineCode || "room_offline",
+        }), config);
         return;
       }
       send(socket, { type: "command_accepted", id: origId, room: room && room.id ? room.id : undefined, deviceId: extra.deviceId, timeoutMs }, config);
@@ -630,14 +634,19 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     const sessionId = typeof harnessArgs.sessionId === "string" ? harnessArgs.sessionId : "";
     const hasCwd = !!cwd;
     const hasSid = !!sessionId;
+    if (hasSid && deviceRecord.fileWrites?.has(sessionId)) {
+      send(socket, ackFrame(origId, false, { code: "busy", error: "The selected session is being edited", deviceId: deviceRecord.id }), config);
+      return;
+    }
     if (hasCwd === hasSid) {
       send(socket, ackFrame(origId, false, { error: HARNESS_ARGS, code: "bad_args", deviceId: deviceRecord.id }), config);
       return;
     }
     if (hasCwd) {
       // P9 C: allow cwd in the device allowlist or under browseRoots (relay coarse check; attach re-checks realpath)
-      const allowed = cwdAllowed(deviceRecord.projects, cwd, deviceRecord.platform) ||
-        (hasCap(deviceRecord.conn, "fs.browse") && underRoots(deviceRecord.browseRoots, cwd, deviceRecord.platform));
+      const allowed = allows(deviceRecord.sessionPolicy, cwd) && (
+        cwdAllowed(deviceRecord.projects, cwd, deviceRecord.platform) ||
+        (hasCap(deviceRecord.conn, "fs.browse") && underRoots(deviceRecord.browseRoots, cwd, deviceRecord.platform)));
       if (!allowed) {
         send(socket, ackFrame(origId, false, { error: DEVICE_ERRORS.cwd_not_allowed, code: "cwd_not_allowed", deviceId: deviceRecord.id }), config);
         return;
@@ -684,8 +693,8 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
       dedupeScope: deviceRecord.id,
       deviceId: deviceRecord.id,
       offlineCode: "device_offline",
-      onForward: () => { deviceRecord.startInFlight = true; },
-      onSettle: () => { deviceRecord.startInFlight = false; },
+      onForward: () => { deviceRecord.startInFlight = true; deviceRecord.startTarget = sessionId; },
+      onSettle: () => { deviceRecord.startInFlight = false; deviceRecord.startTarget = null; },
     });
   }
 
@@ -705,7 +714,6 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     const commandArgs = frame.args && typeof frame.args === "object" ? frame.args : {};
     const accountId = viewerAccount();
     const deviceRecord = devices.get(deviceId);
-    const dev = deviceRecord; // Anchor shape pinned by ui-sync.test.mjs for file-level command routing
     if (deviceRecord && deviceRecord.accountId && deviceRecord.accountId !== accountId) {
       send(socket, ackFrame(origId, false, { error: DEVICE_ERRORS.no_device, code: "no_device", deviceId }), config);
       return;
@@ -718,50 +726,51 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
       send(socket, ackFrame(origId, false, { error: DEVICE_ERRORS.no_device, code: "no_device", deviceId }), config);
       return;
     }
+    if (rejectStaleAccess(socket, frame, deviceId, origId)) return;
     if (rejectPolicyBlockedCommand(socket, frame, cmdName, { deviceId })) return;
     if (config.requireAdminForCommands === true && ADMIN_ONLY_COMMANDS.has(cmdName) && rejectAdminAny(socket, frame)) return;
-    // Device-level get_file: serve from 5-minute ephemeral memory cache when fresh (supports brief offline reads);
-    // fetch live and backfill cache after expiry.
-    let deviceGetFileScope = null;
-    if (cmdName === "get_file" && relayContext.fileCache) {
-      const targetAccountId = boundAccount(index, devices, deviceId, config.accountId);
-      const wantSessionId = typeof commandArgs.sessionId === "string" ? commandArgs.sessionId.trim() : "";
-      const wantCwd = typeof commandArgs.cwd === "string" ? commandArgs.cwd.trim() : "";
-      const platform = (deviceRecord && deviceRecord.platform) || "";
-      let indexedRow = null;
-      if (wantSessionId) {
-        try { indexedRow = index.getSession(targetAccountId, deviceId, wantSessionId); } catch { indexedRow = null; }
+    const policy = index.sessionPolicy(accountId, deviceId);
+    if (cmdName === "list_dirs" && policy?.mode === "projects") {
+      send(socket, ackFrame(origId, false, { error: DEVICE_ERRORS.cwd_not_allowed, code: "cwd_not_allowed", deviceId }), config);
+      return;
+    }
+    if (cmdName === "get_file") {
+      const target = deviceFileTarget({ rooms, index, accountId }, deviceId, commandArgs, policy);
+      const room = target.room;
+      const deviceOnly = !room;
+      const remote = room ? room.local : deviceRecord?.conn;
+      const encrypted = room ? !!store.encInfo(room.id) : !!target.archive?.firstMessageEnc;
+      const grant = fileGrant(socket, remote, deviceRecord, room, encrypted, commandArgs);
+      let code = target.code || grant.code;
+      if (!code && encrypted && !hasCap(socket, "crypto.content")) code = "crypto_required";
+      if (!code && !grant.sealed && plaintextPolicy() === "deny") code = "unsupported";
+      if (code) {
+        const error = DEVICE_ERRORS[code] || PROTOCOL.errors[code]?.message || "File unavailable";
+        send(socket, ackFrame(origId, false, { deviceId, error, code }), config);
+        return;
       }
-      const cwdMismatch = !!(
-        wantSessionId &&
-        wantCwd &&
-        indexedRow &&
-        indexedRow.cwd &&
-        normPath(wantCwd, platform) !== normPath(indexedRow.cwd, platform)
-      );
-      const effectiveCwd = wantCwd || (indexedRow && indexedRow.cwd) || "";
-      const matchedForCache = effectiveCwd ? onlineRoomByCwd(deviceId, effectiveCwd, platform) : null;
-      const encSession = !!((matchedForCache && store.encInfo(matchedForCache.id)) || (wantSessionId && store.encInfo(wantSessionId)));
-      if (effectiveCwd && !cwdMismatch && !encSession) {
-        deviceGetFileScope = {
-          accountId: targetAccountId,
-          deviceId,
-          roomId: (matchedForCache && matchedForCache.id) || wantSessionId,
-          cwd: effectiveCwd,
-          platform,
-        };
-        if (commandArgs.forceRefresh !== true) {
-          const cached = relayContext.fileCache.get(deviceGetFileScope, commandArgs.path);
-          if (cached) {
-            send(socket, ackFrame(origId, true, {
-              ...(matchedForCache ? { room: matchedForCache.id } : {}),
-              deviceId,
-              data: cached,
-            }), config);
-            return;
-          }
+      const extra = { deviceId, fileGrant: grant };
+      // A directory-only read still goes through the host's project
+      // validation unless a live room vouches for its exact location.
+      if (!deviceOnly && !grant.sealed && relayContext.fileCache) {
+        const scope = { accountId, deviceId, roomId: room.id, cwd: room.cwd, platform: policy.platform };
+        const cached = commandArgs.forceRefresh !== true && relayContext.fileCache.get(scope, commandArgs.path);
+        if (cached) {
+          send(socket, ackFrame(origId, true, { room: room.id, deviceId, data: cached }), config);
+          return;
         }
+        extra.onResult = fileCacheBackfill(scope, commandArgs.path);
       }
+      if (remote?.readyState !== 1) {
+        send(socket, ackFrame(origId, false, { error: DEVICE_ERRORS.device_offline, code: "device_offline", deviceId }), config);
+        return;
+      }
+      if (room) rooms.touch(room);
+      const request = target.archive
+        ? { ...frame, args: { ...commandArgs, cwd: target.archive.cwd } }
+        : frame;
+      runCommand(socket, request, room || null, remote, extra);
+      return;
     }
     if (!deviceRecord || !deviceRecord.online || !deviceRecord.conn || deviceRecord.conn.readyState !== 1) {
       send(socket, ackFrame(origId, false, { error: DEVICE_ERRORS.device_offline, code: "device_offline", deviceId }), config);
@@ -780,276 +789,9 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
       runCommand(socket, frame, null, deviceRecord.conn, { dedupeScope: deviceId, deviceId });
       return;
     }
-    // System operations (device.ops): attach executes them, so the whole group
-    // always goes to the device connection — with or without an active session —
-    // and never to a room. This short-circuit must precede the active-room logic
-    // below, which would otherwise hand the command to the extension.
-    if (DEVICE_OPERATION_COMMANDS.has(cmdName) || DIRECT_DEVICE_COMMANDS.has(cmdName) || cmdName === "get_pi_update_info" || cmdName === "get_operation_status") {
-      runCommand(socket, frame, null, deviceRecord.conn, { dedupeScope: deviceId, deviceId });
-      return;
-    }
-    // File-level session ops do not require the target session to be active, but must run on an extension socket
-    // (or attach if it declares session.file_ops). P2-1 (spec D8): prefer a live room in the target session's cwd,
-    // then active room / any online room / session.file_ops fallback.
-    if (INACTIVE_SESSION_COMMANDS.has(cmdName) && DEVICE_COMMANDS.has(cmdName)) {
-      const ws = socket; // Anchor shape pinned by ui-sync.test.mjs: runCommand(ws, msg, targetRoom, local, extra)
-      const msg = frame; // Same anchor: incoming request frame
-      const targetPath = typeof commandArgs.sessionPath === "string" ? commandArgs.sessionPath : "";
-      const targetId = typeof commandArgs.sessionId === "string" && commandArgs.sessionId.trim()
-        ? commandArgs.sessionId.trim()
-        : sessionIdFromPath(targetPath);
-      const targetAccountId = boundAccount(index, devices, deviceId, config.accountId);
-      let row = null;
-      if (targetId) {
-        try { row = index.getSession(targetAccountId, deviceId, targetId); } catch {
-          send(socket, ackFrame(origId, false, { deviceId, code: "server_error", error: "Unable to read the session index" }), config);
-          return;
-        }
-        // A file menu may stay open across a replacement or a restore.
-        // Do not route an old operation to a new incarnation of this id.
-        if (row?.deleted || rooms.cleanup?.has(targetAccountId, deviceId, targetId) ||
-            (commandArgs.expectedClearedAt !== undefined && (!row || (row.clearedAt || 0) !== commandArgs.expectedClearedAt)) ||
-            (commandArgs.sessionId && row?.path && targetPath && normPath(row.path, dev.platform) !== normPath(targetPath, dev.platform))) {
-          send(socket, ackFrame(origId, false, { deviceId, code: "session_switched", error: PROTOCOL.errors.session_switched.message }), config);
-          return;
-        }
-        if (cmdName === "rename_session_file" && rooms.peek(targetId)?.online) {
-          send(socket, ackFrame(origId, false, { deviceId, code: "session_running", error: "Session is running and cannot be renamed directly" }), config);
-          return;
-        }
-      }
-      let local = null;
-      let targetRoom = null;
-      if (row && row.cwd) {
-        targetRoom = onlineRoomByCwd(deviceId, row.cwd, dev.platform || "");
-        if (targetRoom && targetRoom.local && targetRoom.local.readyState === 1) local = targetRoom.local;
-      }
-      const canDeviceFileOps = !!(hasCap(deviceRecord.conn, "session.file_ops") && deviceRecord.conn && deviceRecord.conn.readyState === 1);
-      if (!local && row && row.cwd && canDeviceFileOps) {
-        // Cross-project fallback: no online room in target cwd, delegate to attach declaring session.file_ops
-        targetRoom = null;
-        local = deviceRecord.conn;
-      }
-      if (!local) {
-        const active = dev.activeRoomId ? rooms.peek(dev.activeRoomId) : null;
-        if (active && active.online && active.deviceId === deviceId && active.local && active.local.readyState === 1) {
-          targetRoom = active;
-          local = active.local;
-        }
-      }
-      if (!local) {
-        for (const candidate of rooms.map.values()) {
-          if (candidate.deviceId === deviceId && candidate.local && candidate.local.readyState === 1) {
-            targetRoom = candidate;
-            local = candidate.local;
-            break;
-          }
-        }
-      }
-      if (!local && canDeviceFileOps) {
-        // Zero-online-room fallback: delegate to attach declaring session.file_ops
-        targetRoom = null;
-        local = deviceRecord.conn;
-      }
-      if (!local) {
-        // attach handles harness_start only; return device_no_active_session immediately when no extension room is online.
-        send(socket, ackFrame(origId, false, { error: DEVICE_ERRORS.device_no_active_session, code: "device_no_active_session", deviceId }), config);
-        return;
-      }
-      const extra = { dedupeScope: deviceId, deviceId };
-      // Keep deviceRecord.archives name and index in sync immediately after rename_session_file / fork_session_file.
-      if (cmdName === "rename_session_file" || cmdName === "fork_session_file") {
-        const archiveId = targetId;
-        const fallbackName = typeof commandArgs.name === "string" ? commandArgs.name : "";
-        extra.onResult = (result) => {
-          if (!result || !result.ok) return;
-          if (cmdName === "rename_session_file" && archiveId) {
-            const archives = deviceRecord.archives;
-            const body = archives && archives.get(archiveId);
-            const name = (result.data && typeof result.data.name === "string" && result.data.name) || fallbackName;
-            if (body && name) body.name = String(name).slice(0, 200);
-          }
-          const updatedSession = result.data && result.data.session;
-          if (updatedSession && typeof updatedSession.id === "string" && updatedSession.id) {
-            try {
-              if (!rooms.cleanup?.has(targetAccountId, deviceId, updatedSession.id)) {
-                const update = index.applyManifest(targetAccountId, deviceId, {
-                  full: false, updatedAt: Date.now(), sessions: [updatedSession], allowRestore: () => false,
-                }, Date.now(), null);
-                if (update?.libraryChanged) {
-                  deviceRecord.libraryRev = (deviceRecord.libraryRev || 0) + 1;
-                  rooms.broadcastRoomList();
-                }
-              }
-            } catch {}
-          }
-        };
-      }
-      // Body search routed at an enc room answers the same explicit unsupported
-      // marker as the room-addressed path (never a silent omission).
-      if (cmdName === "search_session_bodies" && targetRoom && store.encInfo(targetRoom.id)) {
-        send(socket, ackFrame(origId, false, { error: "This session is encrypted; body search is not supported", code: "unsupported", room: targetRoom.id, data: { unsupported: true, reason: "room_encrypted", roomId: targetRoom.id } }), config);
-        return;
-      }
-      runCommand(ws, msg, targetRoom, local, extra);
-      return;
-    }
-    const attachFileCacheHook = (extraObj, targetRoomForHook) => {
-      if (cmdName !== "get_file" || !relayContext.fileCache) return extraObj;
-      if (targetRoomForHook && store.encInfo(targetRoomForHook.id)) return extraObj;
-      const scope = deviceGetFileScope || (targetRoomForHook && targetRoomForHook.cwd
-        ? {
-            accountId: boundAccount(index, devices, deviceId, config.accountId),
-            deviceId,
-            roomId: targetRoomForHook.id,
-            cwd: targetRoomForHook.cwd,
-            platform: dev.platform || "",
-          }
-        : null);
-      if (!scope) return extraObj;
-      return { ...extraObj, onResult: fileCacheBackfill(scope, commandArgs.path) };
-    };
-    if (cmdName === "get_file" && ((typeof commandArgs.cwd === "string" && commandArgs.cwd.trim()) || (typeof commandArgs.sessionId === "string" && commandArgs.sessionId.trim()))) {
-      // get_file targeting a specific cwd or archived sessionId: prefer live room in that cwd, else attach socket
-      const wantCwd = typeof commandArgs.cwd === "string" ? commandArgs.cwd.trim() : "";
-      if (wantCwd) {
-        const matchedRoom = onlineRoomByCwd(deviceId, wantCwd, dev.platform || "");
-        if (matchedRoom && matchedRoom.local && matchedRoom.local.readyState === 1) {
-          rooms.touch(matchedRoom);
-          runCommand(socket, frame, matchedRoom, matchedRoom.local, attachFileCacheHook({ dedupeScope: deviceId, deviceId }, matchedRoom));
-          return;
-        }
-      }
-      runCommand(socket, frame, null, deviceRecord.conn, attachFileCacheHook({ dedupeScope: deviceId, deviceId }, null));
-      return;
-    }
-    const room = deviceRecord.activeRoomId ? rooms.peek(deviceRecord.activeRoomId) : null;
-    const roomReady = !!(room && room.online && room.deviceId === deviceId);
-    if (!roomReady) {
-      if (deviceRecord.activeRoomId) deviceRecord.activeRoomId = null;
-      // B-4: read-only device commands do not require an active session (still constrained by DEVICE_COMMANDS allowlist).
-      if ((READONLY_DEVICE_COMMANDS.has(cmdName) || FALLBACK_DEVICE_COMMANDS.has(cmdName)) && DEVICE_COMMANDS.has(cmdName)) {
-        runCommand(socket, frame, null, deviceRecord.conn, attachFileCacheHook({ dedupeScope: deviceId, deviceId }, null));
-        return;
-      }
-      send(socket, ackFrame(origId, false, { error: DEVICE_ERRORS.device_no_active_session, code: "device_no_active_session", deviceId }), config);
-      return;
-    }
-    if (!DEVICE_COMMANDS.has(cmdName)) {
-      send(socket, ackFrame(origId, false, { error: "This command requires a room", code: "bad_args", deviceId }), config);
-      return;
-    }
-    rooms.touch(room);
-    // Same enc-search marker on the active-room fallback path.
-    if (cmdName === "search_session_bodies" && store.encInfo(room.id)) {
-      send(socket, ackFrame(origId, false, { error: "This session is encrypted; body search is not supported", code: "unsupported", room: room.id, data: { unsupported: true, reason: "room_encrypted", roomId: room.id } }), config);
-      return;
-    }
-    runCommand(socket, frame, room, room.local, attachFileCacheHook({ dedupeScope: deviceId, deviceId }, room));
-  }
-
-  function afterHostDelete(accountId, deviceId, sessionId) {
-    const generation = rooms.cleanup?.generation ?? 0;
-    return result => {
-      if (!result?.ok) return;
-      if (result.data?.ok === false) {
-        Object.assign(result, { ok: false, code: "server_error", error: "Delete failed" });
-        return;
-      }
-      if (result.data?.sessionId && result.data.sessionId !== sessionId) {
-        Object.assign(result, { ok: false, code: "session_switched", error: PROTOCOL.errors.session_switched.message });
-        return;
-      }
-      if (rooms.cleanup?.completedSince(deviceId, sessionId, generation)) return;
-      const removed = purgeSessions({ accountId, deviceId, ids: [sessionId], rooms, store, devices, index, config });
-      if (!removed.includes(sessionId)) {
-        Object.assign(result, { ok: false, code: "cleanup_pending", error: PROTOCOL.errors.cleanup_pending.message });
-      }
-    };
-  }
-
-  /**
-   * Device-level delete_session routing (P9 B):
-   *   1. Online attach declaring session.files -> locate and delete by id (passing pathHint if indexed)
-   *   2. Otherwise online extension room in the target session's cwd (legacy R25 path)
-   *   3. Otherwise device_update_required (if online) or device_offline
-   * Only an existing tombstone returns already_deleted; server copies are purged only after confirmed deletion.
-   */
-  function routeDeleteSession(socket, frame) {
-    const origId = frame.id ? String(frame.id) : null;
-    const deviceId = String(frame.deviceId).trim();
-    const sessionId = String((frame.args && frame.args.sessionId) || "").trim();
-    if (!/^[A-Za-z0-9_-]{1,128}$/.test(sessionId)) {
-      send(socket, ackFrame(origId, false, { error: "Invalid session id", code: "bad_args", deviceId }), config);
-      return;
-    }
-    const deviceRecord = devices.get(deviceId);
-    // Resolve account server-side so offline devices never look up the wrong account.
-    const accountId = boundAccount(index, devices, deviceId, config.accountId);
-    if (accountId !== viewerAccount()) {
-      send(socket, ackFrame(origId, false, { error: DEVICE_ERRORS.no_device, code: "no_device", deviceId }), config);
-      return;
-    }
-    // Running sessions cannot be deleted.
-    const live = rooms.peek(sessionId);
-    if (live && live.online) {
-      send(socket, ackFrame(origId, false, { error: "Session is running and can’t be deleted", code: "session_running", deviceId }), config);
-      return;
-    }
-    let row = null;
-    try { row = index.getSession(accountId, deviceId, sessionId); } catch {
-      send(socket, ackFrame(origId, false, { deviceId, code: "server_error", error: "Unable to read the session index" }), config);
-      return;
-    }
-    if (!row?.deleted && frame.args?.expectedClearedAt !== undefined &&
-        (!row || (row.clearedAt || 0) !== frame.args.expectedClearedAt)) {
-      send(socket, ackFrame(origId, false, { deviceId, code: "session_switched", error: PROTOCOL.errors.session_switched.message }), config);
-      return;
-    }
-    if (live && !ownsSession(live, deviceId, accountId)) {
-      send(socket, ackFrame(origId, false, { deviceId, code: "session_switched", error: "Target session changed; operation was not executed" }), config);
-      return;
-    }
-    if (rooms.cleanup?.unavailable) {
-      send(socket, ackFrame(origId, false, { deviceId, code: "server_error", error: "Could not read pending removals. Check the relay storage and try again." }), config);
-      return;
-    }
-    const purge = afterHostDelete(accountId, deviceId, sessionId);
-    if (row?.deleted || rooms.cleanup?.has(accountId, deviceId, sessionId)) {
-      // The original has already gone. Even a manual retry is local only.
-      const result = { ok: true, data: { status: "already_deleted", method: null } };
-      purge(result);
-      send(socket, ackFrame(origId, result.ok, { deviceId, ...result }), config);
-      return;
-    }
-    const attachOk = deviceRecord && deviceRecord.online && deviceRecord.conn && deviceRecord.conn.readyState === 1 && hasCap(deviceRecord.conn, "session.files");
-    if (!row && !attachOk) {
-      // Neither indexed nor searchable by attach: cannot confirm deletion, leave server copies intact.
-      send(socket, ackFrame(origId, false, { error: DEVICE_ERRORS.session_not_found, code: "session_not_found", deviceId }), config);
-      return;
-    }
-    if (attachOk) {
-      const deleteArgs = { sessionId };
-      if (deviceRecord.trash || frame.args?.requireTrash === true) deleteArgs.requireTrash = true;
-      // Pass indexed path as a hint so attach distinguishes out-of-root from genuinely deleted.
-      if (row && typeof row.path === "string" && row.path) deleteArgs.pathHint = row.path;
-      runCommand(socket, { ...frame, args: deleteArgs }, null, deviceRecord.conn, { dedupeScope: deviceId, deviceId, onResult: purge });
-      return;
-    }
-    // Row exists but attach lacks session.files: try an online extension room in the same cwd.
-    const room = row.cwd ? onlineRoomByCwd(deviceId, row.cwd, deviceRecord ? deviceRecord.platform : "") : null;
-    if (room && room.local && room.local.readyState === 1) {
-      const args = { sessionId, sessionPath: row.path };
-      if (deviceRecord?.trash || frame.args?.requireTrash === true) args.requireTrash = true;
-      runCommand(socket, { ...frame, args }, room, room.local, { dedupeScope: deviceId, deviceId, onResult: purge });
-      return;
-    }
-    const code = deviceRecord && deviceRecord.online ? "device_update_required" : "device_offline";
-    send(socket, ackFrame(origId, false, {
-      error: code === "device_offline" ? "Device not connected; connect before deleting" : "The attach window for this device needs updating",
-      code,
-      deviceId,
-    }), config);
+    // The computer's control channel owns device diagnostics and system
+    // operations, regardless of which room happens to be in the foreground.
+    runCommand(socket, frame, null, deviceRecord.conn, { dedupeScope: deviceId, deviceId });
   }
 
   // Share a single completion callback per index job. Native promises
@@ -1172,10 +914,12 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
       });
     }
 
+    let queries;
     const viewerHandlers = {
       onMessage(frame) {
         const state = socket._state;
         if (!state.authed) {
+          if (frame.type === "auth" && rejectIncompatible(socket, frame, config)) return;
           // Viewer challenge-response auth (crypto Phase 2, design §3.3): an auth frame
           // carrying keyFp starts a challenge, auth_response completes it. Isomorphic to
           // the local channel: the nonce lives only in connection memory and is deleted
@@ -1186,6 +930,10 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             send(socket, { type: "auth_result", ok: false, error: error || PROTOCOL.errors[code].message, code }, config);
             try { socket.close(4003, "unauthorized"); } catch {}
           };
+          if (frame.type === "auth" && (state.viewerKeyAuth || !singleCredential(frame, "viewer"))) {
+            failKeyAuth("auth_failed", "Use one valid viewer credential");
+            return;
+          }
           if (frame.type === "auth_response") {
             const pend = state.viewerKeyAuth;
             delete state.viewerKeyAuth;
@@ -1201,20 +949,6 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
               failKeyAuth("auth_failed", "Invalid signature");
               return;
             }
-            const protoError = helloVersionError(pend.hello);
-            if (protoError) {
-              log("viewer protocol version too low; rejecting handshake:", protoError.message, "source:", source);
-              send(socket, {
-                type: "auth_result",
-                ok: false,
-                code: protoError.code,
-                error: protoError.message,
-                proto: PROTOCOL.proto,
-                minProto: PROTOCOL.minProto,
-              }, config);
-              try { socket.close(4003, "unsupported protocol"); } catch {}
-              return;
-            }
             noteAuthSuccess(source);
             releaseUnauthenticated();
             state.authed = true;
@@ -1227,16 +961,9 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             state.accountId = viewerAccount();
             state.connectedAt = Date.now();
             state.controller = createControllerMeta(state.client, socket._userAgent, { now: state.connectedAt });
-            // New key-auth surface only: auth:"key", the bound viewerId, and the
-            // account's agreed ackFp (null while unknown or diverged, §7). The token
-            // path's auth_result below stays byte-identical for existing clients.
             const authResult = { type: "auth_result", ok: true, proto: PROTOCOL.proto, caps: RELAY_CAPS, boot: rooms.boot, maxPayloadBytes: config.maxPayloadBytes, rooms: rooms.listFor(socket), devices: devicesViewFor(socket, rooms.deviceSnapshot(viewerAccount())), auth: "key", viewerId: pend.viewerId, ackFp: ackTrackerOf(relayContext).knownAckFp(viewerAccount()) };
             if (config.serverName) authResult.serverName = config.serverName;
-            if (hasCap(socket, "room.inbox")) {
-              authResult.inbox = rooms.inboxSnapshotFor(socket);
-            }
             sendAuthResult(socket, authResult);
-            replaySessionArchives(socket, devices, config, viewerAccount());
             broadcastControllers();
             log("viewer authenticated (key)", pend.viewerId, helloText(state));
             return;
@@ -1257,25 +984,11 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             return;
           }
           if (frame.type === "auth" && frame.role === "viewer" && config.viewerToken && safeEqual(frame.token, config.viewerToken)) {
-            // L-12: reject explicit proto below minProto; omitted proto remains v3-compatible.
-            const protoError = helloVersionError(frame);
-            if (protoError) {
-              log("viewer protocol version too low; rejecting handshake:", protoError.message, "source:", source);
-              send(socket, {
-                type: "auth_result",
-                ok: false,
-                code: protoError.code,
-                error: protoError.message,
-                proto: PROTOCOL.proto,
-                minProto: PROTOCOL.minProto,
-              }, config);
-              try { socket.close(4003, "unsupported protocol"); } catch {}
-              return;
-            }
             noteAuthSuccess(source);
             releaseUnauthenticated();
             state.authed = true;
             state.accountId = viewerAccount();
+            state.auth = "token";
             Object.assign(state, parseHello(frame));
             clearTimeout(state.authTimer);
             startViewerFlow();
@@ -1284,12 +997,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             state.controller = createControllerMeta(state.client, socket._userAgent, { now: state.connectedAt });
             const authResult = { type: "auth_result", ok: true, proto: PROTOCOL.proto, caps: RELAY_CAPS, boot: rooms.boot, maxPayloadBytes: config.maxPayloadBytes, rooms: rooms.listFor(socket), devices: devicesViewFor(socket, rooms.deviceSnapshot(viewerAccount())) };
             if (config.serverName) authResult.serverName = config.serverName;
-            // Inbox ledger snapshot (design D section 1, capability-gated): only attached for room.inbox clients.
-            if (hasCap(socket, "room.inbox")) {
-              authResult.inbox = rooms.inboxSnapshotFor(socket);
-            }
             sendAuthResult(socket, authResult);
-            replaySessionArchives(socket, devices, config, viewerAccount());
             broadcastControllers();
             log("viewer authenticated (rooms:", rooms.list().length, ")", helloText(state));
           } else {
@@ -1306,23 +1014,15 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
           return;
         }
         switch (frame.type) {
-          case "usage_cancel": {
-            if (hasCap(socket, "usage.cancel")) relayContext.usage?.cancel(socket, frame, viewerAccount());
-            break;
-          }
-          case "usage_get": {
-            // P10: read-only aggregated usage activity for the account's devices.
-            if (!relayContext.usage) { send(socket, { type: "usage_snapshot", deviceId: typeof frame.deviceId === "string" ? frame.deviceId : "", available: false, reason: "unsupported", requestId: typeof frame.requestId === "string" ? frame.requestId : undefined }, config); break; }
-            relayContext.usage.handleGet(socket, frame, viewerAccount());
-            break;
-          }
-          case "list_rooms": {
-            const listFrame = { type: "room_list", devices: devicesViewFor(socket, rooms.deviceSnapshot(viewerAccount())), rooms: rooms.listFor(socket) };
-            if (hasCap(socket, "room.delta") && typeof frame.id === "string" && frame.id.length <= 128) listFrame.id = frame.id;
-            if (hasCap(socket, "session.cleanup")) listFrame.cleanupPending = !!rooms.cleanup?.pending.size;
-            // Inbox ledger snapshot (design D section 1): capability-gated like auth_result.
-            if (hasCap(socket, "room.inbox")) listFrame.inbox = rooms.inboxSnapshotFor(socket);
-            rooms.rosters.publish([socket], listFrame, true);
+          case "mutation":
+          case "query":
+          case "cancel": {
+            queries ??= new ViewerQueries(socket, {
+              rooms, devices, config, index, store, authorizeAdmin, usage: relayContext.usage,
+              host: relayContext.host, operations: relayContext.operations,
+            });
+            socket._dataQueries = queries;
+            queries.handle(frame);
             break;
           }
           case "controllers_get": {
@@ -1435,47 +1135,6 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             send(socket, ackFrame(origId, true, { room: found.roomId, data: { id: found.id, text: found.text } }), config);
             break;
           }
-          case "session_preview": {
-            requestPreview(socket, frame, { devices, rooms, index, accountId: viewerAccount(), config });
-            break;
-          }
-          case "session_check": {
-            if (!hasCap(socket, "session.cleanup") || !hasCap(socket, "session.purge")) break;
-            const deviceId = typeof frame.deviceId === "string" ? frame.deviceId.trim() : "";
-            if (!deviceId || deviceId.length > 256 || !Array.isArray(frame.ids) || frame.ids.length > 200) break;
-            // This is read-only. Neither absence, a loading error, nor an
-            // unfinished purge is authority to erase a browser's local work.
-            const accountId = viewerAccount();
-            const ids = [...new Set(frame.ids.filter(safeId))];
-            const deferred = () => send(socket, { type: "session_check_deferred", deviceId, ids }, config);
-            if (!ids.length) break;
-            if (rooms.cleanup?.unavailable) { deferred(); break; }
-            try {
-              const gone = [], restored = [];
-              for (const id of ids) {
-                if (rooms.cleanup?.has(accountId, deviceId, id)) continue;
-                const row = index.getSession(accountId, deviceId, id);
-                if (row?.deleted) {
-                  const live = rooms.peek(id);
-                  if (live?.online && ownsSession(live, deviceId, accountId)) restored.push([id, Math.trunc(row.updatedAt)]);
-                  else gone.push(id);
-                } else if (row?.clearedAt) restored.push([id, row.clearedAt]);
-              }
-              if (gone.length) send(socket, { type: "session_removed", deviceId, ids: gone }, config);
-              if (restored.length) send(socket, { type: "session_generations", deviceId, restored }, config);
-            } catch { deferred(); }
-            break;
-          }
-          case "search_sessions":
-          case "get_sessions": {
-            // Synchronous read. Only the authenticated socket determines
-            // scope, even when a client supplies an account in the frame.
-            send(socket, sessionList(frame, {
-              accountId: viewerAccount(), index, rooms, config, paged: hasCap(socket, "session.pages"),
-              changes: hasCap(socket, "session.changes"), search: hasCap(socket, "session.search"), tokens: state.tokens,
-            }), config);
-            break;
-          }
           case "subscribe": {
             const rid = String(frame.room || "");
             const id = typeof frame.id === "string" && frame.id.length <= 128 ? frame.id : undefined;
@@ -1485,11 +1144,29 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
               return;
             }
             if (rooms.cleanup?.holdsRoom(rid)) {
-              send(socket, errorFrame("cleanup_pending", undefined, { room: rid, id }), config);
+              const deviceId = peeked?.deviceId || frame.expectedDeviceId;
+              const account = viewerAccount();
+              const known = !index.hasProjectRestrictions(account) ||
+                (safeId(deviceId) && rooms.cleanup.has(account, deviceId, rid) && index.getSession(account, deviceId, rid));
+              send(socket, errorFrame(known ? "cleanup_pending" : "no_room", undefined, { room: rid, id }), config);
               return;
             }
-            // Valid room = present in registry or transcript store; never create phantom rooms.
-            if (!peeked && !store.exists(rid)) {
+            // On a cold start authorize the exact copy before looking at
+            // any metadata or making it part of the live registry.
+            let location;
+            const constrained = !peeked && index.hasProjectRestrictions(viewerAccount());
+            if (constrained) {
+              location = coldTarget({ index, store, devices }, viewerAccount(), rid, frame.expectedDeviceId);
+            } else if (!peeked) {
+              location = rooms.locateRoom(rid);
+            }
+            if (!peeked && (constrained ? !location : !store.exists(rid))) {
+              send(socket, errorFrame("no_room", "Session not found", { room: rid, id }), config);
+              return;
+            }
+            const target = peeked || { id: rid, accountId: viewerAccount(), deviceId: location?.deviceId };
+            if (rejectChangedTarget(socket, frame, target, id, true)) return;
+            if (constrained && !store.bindTranscript(rid, location, { replace: true })) {
               send(socket, errorFrame("no_room", "Session not found", { room: rid, id }), config);
               return;
             }
@@ -1512,7 +1189,14 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
               return;
             }
             const room = rooms.get(rid);
-            if (!peeked) room.accountId = viewerAccount();
+            if (!peeked) {
+              room.accountId = viewerAccount();
+              if (location) {
+                room.deviceId = location.deviceId;
+                room.cwd = location.cwd;
+                room.platform = location.platform || null;
+              }
+            }
             const already = room.viewers.has(socket);
             // L-19: validate capacity and join the new room before leaving the old room so room_full never drops it.
             if (!already) {
@@ -1683,13 +1367,24 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             }, cid);
           }
           case "command": {
-            // deviceId routes device-level commands; commands without deviceId stay room-addressed
-            if (frame.deviceId != null && String(frame.deviceId).trim()) {
-              // P9 B: device-level delete_session uses dedicated routing (see routeDeleteSession)
-              if (String(frame.command || "") === "delete_session") routeDeleteSession(socket, frame);
-              else routeDeviceCommand(socket, frame);
-              break;
+            const device = frame.deviceId !== undefined;
+            const roomCommand = ROOM_COMMANDS.has(frame.command);
+            const deviceCommand = DEVICE_COMMANDS.has(frame.command);
+            if (!roomCommand && !deviceCommand) {
+              send(socket, ackFrame(frame.id, false, { code: "unknown_command", error: "Unknown command" }), config);
+              return;
             }
+            if ((device && frame.room !== undefined) || (device && !safeId(frame.deviceId)) ||
+                (frame.args !== undefined && (!frame.args || typeof frame.args !== "object" || Array.isArray(frame.args)))) {
+              send(socket, ackFrame(frame.id, false, { code: "bad_args", error: "Invalid command or target" }), config);
+              return;
+            }
+            if (device ? !deviceCommand : !roomCommand) {
+              const error = device ? "This command requires a room" : "This command requires a computer";
+              send(socket, ackFrame(frame.id, false, { code: "bad_args", error }), config);
+              return;
+            }
+            if (device) return routeDeviceCommand(socket, frame);
             const room = ownRoom(frame.room);
             const origId = frame.id ? String(frame.id) : null;
             if (!room) { send(socket, ackFrame(origId, false, { error: "Session not found", code: "no_room" }), config); return; }
@@ -1697,7 +1392,20 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             const roomCmdName = String(frame.command || "");
             if (rejectPolicyBlockedCommand(socket, frame, roomCmdName, { room: room.id })) return;
             if (config.requireAdminForCommands === true && ADMIN_ONLY_COMMANDS.has(roomCmdName) && rejectAdminAny(socket, frame)) break;
+            const extra = {};
             const cmdEnc = store.encInfo(room.id);
+            if (roomCmdName === "get_file" || roomCmdName === "get_image") {
+              extra.fileGrant = fileGrant(socket, room.local, devices.get(room.deviceId), room, cmdEnc, frame.args);
+              const code = checkRoom(room, frame.args, index.sessionPolicy(viewerAccount(), room.deviceId)) || extra.fileGrant.code;
+              if (code) {
+                send(socket, ackFrame(origId, false, { room: room.id, error: PROTOCOL.errors[code].message, code }), config);
+                return;
+              }
+              if (roomCmdName === "get_image" && !room.online) {
+                send(socket, ackFrame(origId, false, { room: room.id, code: "offline", error: "Open this session before fetching images" }), config);
+                return;
+              }
+            }
             if (cmdEnc) {
               if (!hasCap(socket, "crypto.content")) {
                 send(socket, ackFrame(origId, false, { room: room.id, error: "This session is encrypted and requires a client with content encryption support", code: "crypto_required" }), config);
@@ -1710,8 +1418,6 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
                 return;
               }
             }
-            // P9 B: legacy room-addressed delete_session also purges server copies on success
-            const extra = {};
             if (roomCmdName === "queue_cancel") {
               // Earlier bridges emit an empty queue and a successful reply,
               // but no cancel event. Only a matching positive result from the
@@ -1728,23 +1434,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
                 broadcast(viewers, { type: "room_event", room: room.id, event: { type: "remote_message_canceled", cid, at } }, config);
               };
             }
-            if (roomCmdName === "delete_session") {
-              const sessionId = sessionIdFromPath(frame.args && frame.args.sessionPath);
-              if (sessionId) {
-                const deviceId = String(room.deviceId || UNREGISTERED_DEVICE);
-                const accountId = boundAccount(index, devices, deviceId, config.accountId);
-                extra.onResult = afterHostDelete(accountId, deviceId, sessionId);
-              }
-            }
-            // Body search over an enc room (design section 4.1): the relay cannot
-            // read ciphertext and the extension-side scan would have to decrypt
-            // per viewer — the room answers with an explicit unsupported marker
-            // instead of being silently omitted from the results.
-            if (roomCmdName === "search_session_bodies" && cmdEnc) {
-              send(socket, ackFrame(origId, false, { error: "This session is encrypted; body search is not supported", code: "unsupported", room: room.id, data: { unsupported: true, reason: "room_encrypted", roomId: room.id } }), config);
-              break;
-            }
-            if (roomCmdName === "get_file" && !cmdEnc && relayContext.fileCache) {
+            if (roomCmdName === "get_file" && !extra.fileGrant.sealed && relayContext.fileCache) {
               const roomArgs = frame.args && typeof frame.args === "object" ? frame.args : {};
               const roomDevId = String(room.deviceId || "");
               const roomDev = roomDevId ? devices.get(roomDevId) : null;
@@ -1753,7 +1443,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
                 deviceId: roomDevId,
                 roomId: room.id,
                 cwd: room.cwd || "",
-                platform: (roomDev && roomDev.platform) || "",
+                platform: roomDev?.platform || room.platform || "",
               };
               if (roomArgs.forceRefresh !== true) {
                 const cached = relayContext.fileCache.get(fileScope, roomArgs.path);
@@ -1764,6 +1454,14 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
               }
               extra.onResult = fileCacheBackfill(fileScope, roomArgs.path);
             }
+            if (roomCmdName === "switch_session") {
+              const target = roomSwitch({ rooms, index, devices }, room, frame.args);
+              if (target.code) {
+                send(socket, ackFrame(origId, false, { room: room.id, code: target.code }), config);
+                return;
+              }
+              return runCommand(socket, { ...frame, args: target.args }, room, room.local, extra);
+            }
             return runCommand(socket, frame, room, room.local, extra);
           }
           case "dialog_answer_switch": {
@@ -1771,6 +1469,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             const room = ownRoom(frame.room);
             const origId = frame.id ? String(frame.id) : null;
             if (!room) { send(socket, ackFrame(origId, false, { error: "Session not found", code: "no_room" }), config); return; }
+            if (rejectChangedTarget(socket, frame, room, origId)) return;
             const enabled = frame.enabled === true;
             const accountId = viewerAccount();
             // Scope the trio per account so switches never cross account
@@ -1789,6 +1488,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             const room = ownRoom(frame.room);
             const origId = frame.id ? String(frame.id) : null;
             if (!room) { send(socket, ackFrame(origId, false, { error: "Session not found", code: "no_room" }), config); return; }
+            if (rejectChangedTarget(socket, frame, room, origId)) return;
             const enabled = frame.enabled === true;
             const accountId = viewerAccount();
             // Account-wide application within viewerAccount(), same as dialog_answer_switch above.
@@ -1806,6 +1506,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             const room = ownRoom(frame.room);
             const origId = frame.id ? String(frame.id) : null;
             if (!room) { send(socket, ackFrame(origId, false, { error: "Session not found", code: "no_room" }), config); return; }
+            if (rejectChangedTarget(socket, frame, room, origId)) return;
             const stored = { enabled: frame.enabled === true };
             if (APPROVAL_GATE_TIERS.includes(frame.tier)) stored.tier = frame.tier;
             if (Array.isArray(frame.tools)) {
@@ -1882,6 +1583,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             const room = ownRoom(frame.room);
             const origId = frame.id ? String(frame.id) : null;
             if (!room) { send(socket, ackFrame(origId, false, { error: "Session not found", code: "no_room" }), config); return; }
+            if (rejectChangedTarget(socket, frame, room, origId)) return;
             if (!store.encInfo(room.id) && plaintextPolicy() !== "allow") {
               send(socket, errorFrame("unsupported", "plaintext rooms are disabled by the cryptoPlaintextRooms policy", { id: origId, room: room.id }), config);
               return;
@@ -1981,27 +1683,6 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
               send(socket, errorFrame("dialog_gone", undefined, { id: origId, room: room.id }), config);
             }
             break;
-          }
-          case "abort": {
-            const room = ownRoom(frame.room);
-            if (!room) {
-              send(socket, ackFrame(frame.id, false, { error: "Session not found", code: "no_room" }), config);
-              return;
-            }
-            if (rejectChangedTarget(socket, frame, room, frame.id)) return;
-            const abortEnc = store.encInfo(room.id);
-            if (abortEnc && !hasCap(socket, "crypto.content")) {
-              send(socket, ackFrame(frame.id, false, { room: room.id, error: "This session is encrypted and requires a client with content encryption support", code: "crypto_required" }), config);
-              return;
-            }
-            if (!abortEnc && plaintextPolicy() !== "allow") {
-              send(socket, ackFrame(frame.id, false, { room: room.id, error: "plaintext rooms are disabled by the cryptoPlaintextRooms policy", code: "unsupported" }), config);
-              return;
-            }
-            return forwardToLocal(socket, room, { type: "abort", room: room.id }, frame, {
-              offline: "Host is not connected; cannot interrupt",
-              backpressure: "Host message channel is congested; interrupt request could not be sent. Please try again later.",
-            });
           }
           case "pair_create": {
             // Admin-gated pairing code creation (never logs the code itself)
@@ -2127,13 +1808,13 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             }
             if (issuedPair.keyRegistered) {
               // Keyed device: no token issued; validate shape of optional contentKeyGrant and forward verbatim.
-              const pairResult = { type: "pair_result", ok: true, accountId: issuedPair.accountId, deviceId: issuedPair.deviceId, keyRegistered: true, hasKeyHolder: !!issuedPair.hasKeyHolder };
+              const pairResult = { type: "pair_result", proto: PROTOCOL.proto, ok: true, accountId: issuedPair.accountId, deviceId: issuedPair.deviceId, keyRegistered: true, hasKeyHolder: !!issuedPair.hasKeyHolder };
               const grant = frame.contentKeyGrant != null && typeof relayContext.cleanKeyGrant === "function" ? relayContext.cleanKeyGrant(frame.contentKeyGrant) : null;
               if (grant) pairResult.contentKeyGrant = grant;
               else if (frame.contentKeyGrant != null) log("pair_approve contentKeyGrant had invalid shape; ignored (approval proceeded)");
               send(pendingWs, pairResult, config);
             } else {
-              send(pendingWs, { type: "pair_result", ok: true, accountId: issuedPair.accountId, deviceId: issuedPair.deviceId, deviceToken: issuedPair.deviceToken }, config);
+              send(pendingWs, { type: "pair_result", proto: PROTOCOL.proto, ok: true, accountId: issuedPair.accountId, deviceId: issuedPair.deviceId, deviceToken: issuedPair.deviceToken }, config);
             }
             try { pendingWs.close(1000, "pair done"); } catch {}
             log("QR link pairing approved:", issuedPair.accountId, issuedPair.deviceId);
@@ -2374,11 +2055,12 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
               send(socket, errorFrame("bad_args", "ackFp must be a 16-character lowercase hex fingerprint"), config);
               return;
             }
+            state.ackFp = frame.ackFp;
             ackTrackerOf(relayContext).report(viewerAccount(), "viewer:" + state.viewerId + "#" + state.connId, frame.ackFp, (reportFrame) => send(socket, reportFrame, config));
             break;
           }
           case "ping":
-            send(socket, { type: "pong" }, config);
+            send(socket, { type: "pong", rosterRev: socket._rosterRev }, config);
             break;
           default:
             send(socket, errorFrame("unknown_type", `Unknown message type: ${frame.type}`, { id: typeof frame.id === "string" ? frame.id : undefined }), config);
@@ -2399,8 +2081,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
           try { ackTrackerOf(relayContext).forget(viewerAccount(), "viewer:" + state.viewerId + "#" + state.connId); } catch {}
         }
       }
-      relayContext.usage?.viewerDisconnected(socket);
-      stopPreview(socket, rooms, devices);
+      queries?.dispose();
       rooms.rosters.forget(socket);
       const wasViewer = rooms.viewers.delete(socket);
       const room = socket._room;

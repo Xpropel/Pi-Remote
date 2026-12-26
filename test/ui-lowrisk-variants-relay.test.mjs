@@ -208,8 +208,10 @@ describe("10) grow-only registries are capped (including terminalHistoryIds)", (
     assert.match(src, /resolvedArmingAt\.current\.delete\(pending\.at\)/)
   })
   test("purge fences are scoped to a connection and verified device restoration", () => {
-    assert.match(src, /purgedSessionsRef\.current = createPurgedSessionTable\(\)\s+serverRef\.current = info/)
-    assert.match(src, /sessionTickets\.current\.issue\(restored\.deviceId\)\s+purgedSessionsRef\.current = restoreSessions/)
+    const library = read("ui/src/relay/data/sessionLibrary.ts")
+    assert.match(src, /library\.invalidate\(\{ deviceId, ids: \[\.\.\.obsoleteRows\] \}, true\)/)
+    assert.match(library, /this\.purged = restored \? restoreSessions\(this\.purged, change\) : rememberPurgedSessions/)
+    assert.match(library, /this\.purged = createPurgedSessionTable\(\)/)
   })
 })
 
@@ -233,13 +235,32 @@ describe("11) duplicate message_start does not create ghost bubbles", () => {
 describe("12) main effect clears timers on unmount", () => {
   const src = read("ui/src/relay/useRelay.ts")
   test("cleanup clears lazy send / send ack / session refresh timers", () => {
-    assert.match(src, /Main effect unmount: clear lazy send \/ send ack \/ session refresh timers/)
-    assert.match(src, /const refreshTimers = sessionRefreshTimersRef\.current/)
-    assert.match(src, /clearLazyTimers\(\)\s*\n\s*clearSendAckTimer\(\)\s*\n\s*for \(const timer of refreshTimers\) window\.clearTimeout\(timer\)\s*refreshTimers\.clear\(\)/)
+    const at = src.indexOf("const stopHeartbeat = watchRelayHeartbeat(")
+    const cleanup = src.slice(src.indexOf("return () => {", at), src.indexOf("}, [dataClient,", at))
+    for (const end of ["clearLazyTimers()", "clearSendAckTimer()", "rosterRef.current?.dispose()"]) {
+      assert.ok(cleanup.includes(end), end)
+    }
+    for (const service of ["dataClient", "profiles", "models", "mcp", "checks", "library"]) {
+      assert.ok(cleanup.includes(service + ".disconnect()"), service)
+    }
   })
-  test("session refresh setTimeout registered in set and removes itself when fired", () => {
-    assert.match(src, /sessionRefreshTimersRef\.current\.delete\(timer\)/)
-    assert.match(src, /sessionRefreshTimersRef\.current\.add\(timer\)/)
+  test("a scheduled library refresh disappears on disconnect and reset", async t => {
+    const { SessionLibrary } = await import("../ui/src/relay/data/sessionLibrary.ts")
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    const calls = []
+    const library = new SessionLibrary(async (op, params) => {
+      calls.push(params)
+      return { deviceId: "pc", kind: "page", sessions: [], total: 0, nextCursor: null, truncated: false, revision: "r".repeat(16) }
+    })
+    for (const exit of ["disconnect", "reset"]) {
+      library.connect({ accountId: "admin", relayId: "home", loginId: "one" }, new Map())
+      library.roster([{ id: "pc", online: true, sessionAccess: "all", accessRevision: "a".repeat(32) }], "pc")
+      await new Promise(resolve => setImmediate(resolve))
+      library.schedule("pc")
+      library[exit]()
+      t.mock.timers.tick(1000)
+    }
+    assert.equal(calls.length, 2)
   })
 })
 

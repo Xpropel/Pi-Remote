@@ -2,6 +2,8 @@
 // (PI_REMOTE_LABEL, e.g. "My Computer") is never used as a session title, and raw session IDs
 // never appear in the title slot. Verified across web, extension, relay, and legacy fallback.
 // Node >= 22.18 strips TS types natively so relative .ts imports load directly.
+import { page } from "./helpers/catalog.cjs"
+import { observeRoster, rosterQuery } from "./helpers/observe-roster.cjs"
 import test from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -189,8 +191,9 @@ async function client(t, port, hello) {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/`)
   const frames = []
   const waiters = []
+  const observe = observeRoster()
   ws.on("message", (data) => {
-    const frame = JSON.parse(data.toString())
+    const frame = observe(JSON.parse(data.toString()))
     frames.push(frame)
     for (const w of [...waiters]) {
       if (!w.pred(frame)) continue
@@ -220,19 +223,19 @@ async function client(t, port, hello) {
     },
   }
   api.send(hello)
-  await api.wait((f) => f.type === "auth_result", "auth_result")
+  api.auth = await api.wait(f => f.type === "auth_result", "auth_result")
   return api
 }
 
-const roomIn = (list, id) => (list.type === "room_list" && Array.isArray(list.rooms) ? list.rooms.find((r) => r.id === id) : undefined)
+const roomIn = (list, id) => (list.type === "roster" && Array.isArray(list.rooms) ? list.rooms.find((r) => r.id === id) : undefined)
 
 test("relay: sessionName from new extension immediately populates room_list.name; room_label updates without manifest", async (t) => {
   const relay = await bootRelay(t)
-  const extension = await client(t, relay.localPort, { type: "auth", role: "local", token: LOCAL_TOKEN })
+  const extension = await client(t, relay.localPort, { type: "auth", proto: 5, role: "local", token: LOCAL_TOKEN })
   extension.send({ type: "room_register", room: { id: "r-new", label: "Login refactor", sessionName: "Login refactor", cwd: "D:\\pi-e2e\\s3", epoch: 1, instance: "i-new" } })
   await extension.wait((f) => f.type === "room_registered", "room_registered")
-  const viewer = await client(t, relay.viewerPort, { type: "auth", role: "viewer", token: VIEWER_TOKEN })
-  viewer.send({ type: "list_rooms" })
+  const viewer = await client(t, relay.viewerPort, { type: "auth", proto: 5, role: "viewer", token: VIEWER_TOKEN })
+  viewer.send(rosterQuery())
   await viewer.wait((f) => roomIn(f, "r-new")?.name === "Login refactor", "room_list with session name")
 
   extension.send({ type: "room_label", room: "r-new", label: "New name", sessionName: "New name" })
@@ -244,30 +247,28 @@ test("relay: legacy extension (no sessionName) and sessionName=null fall back to
   const relay = await bootRelay(t)
   const DEV = "dev-title"
   const win = await client(t, relay.localPort, {
-    type: "auth", role: "local", token: LOCAL_TOKEN, proto: 4, caps: [],
-    client: { kind: "attach", version: "4.0.0", platform: "windows" },
+    type: "auth", role: "local", token: LOCAL_TOKEN, proto: 5, caps: [],
+    client: { kind: "attach", version: "5.0.0", platform: "windows" },
   })
-  win.send({ type: "device_register", device: { id: DEV, name: "Windows", platform: "windows", projects: [] } })
+  win.send({ type: "device_register", device: { sessionAccess: "all", id: DEV, name: "Windows", platform: "windows", projects: [] } })
   await win.wait((f) => f.type === "room_list", "device room_list")
   const beforeManifest = win.frames.length
-  win.send({
-    type: "session_manifest", deviceId: DEV, full: true, scope: "device", root: "/sessions", updatedAt: Date.now(),
-    sessions: [
+  win.send(page(win.auth.manifestBatch.generation, 1, [
       { id: "s-old", path: "/sessions/--s3--/1700000000000_s-old.jsonl", cwd: "D:\\pi-e2e\\s3", name: "Name from index", firstMessage: "Fix login page", updatedAt: Date.now() },
       { id: "s-null", path: "/sessions/--s3--/1700000000001_s-null.jsonl", cwd: "D:\\pi-e2e\\s3", name: "Index name", firstMessage: "Run test suite", updatedAt: Date.now() },
-    ],
-  })
-  await win.wait((f) => f.type === "room_list", "post-manifest room_list", 3000, beforeManifest)
-
-  const oldExt = await client(t, relay.localPort, { type: "auth", role: "local", token: LOCAL_TOKEN })
+    ], {
+    deviceId: DEV, full: true, coverage: "tree",
+  }))
+  assert.ok((await win.wait(f => f.type === "session_manifest_applied", "catalog commit", 3000, beforeManifest)).ok)
+  const oldExt = await client(t, relay.localPort, { type: "auth", proto: 5, role: "local", token: LOCAL_TOKEN })
   oldExt.send({ type: "room_register", room: { id: "s-old", label: "My Computer", cwd: "D:\\pi-e2e\\s3", deviceId: DEV, epoch: 1, instance: "i-old" } })
   await oldExt.wait((f) => f.type === "room_registered", "room_registered")
-  const newExt = await client(t, relay.localPort, { type: "auth", role: "local", token: LOCAL_TOKEN })
+  const newExt = await client(t, relay.localPort, { type: "auth", proto: 5, role: "local", token: LOCAL_TOKEN })
   newExt.send({ type: "room_register", room: { id: "s-null", label: "s3", sessionName: null, cwd: "D:\\pi-e2e\\s3", deviceId: DEV, epoch: 1, instance: "i-null" } })
   await newExt.wait((f) => f.type === "room_registered", "room_registered")
 
-  const viewer = await client(t, relay.viewerPort, { type: "auth", role: "viewer", token: VIEWER_TOKEN })
-  viewer.send({ type: "list_rooms" })
+  const viewer = await client(t, relay.viewerPort, { type: "auth", proto: 5, role: "viewer", token: VIEWER_TOKEN })
+  viewer.send(rosterQuery())
   const list = await viewer.wait((f) => roomIn(f, "s-old")?.online === true && roomIn(f, "s-null")?.online === true, "both rooms online")
   assert.equal(roomIn(list, "s-old").name, "Name from index")
   assert.equal(roomIn(list, "s-old").label, "My Computer", "relay preserves label verbatim; web UI ignores it for titles")

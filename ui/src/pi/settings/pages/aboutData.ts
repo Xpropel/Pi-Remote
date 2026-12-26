@@ -260,7 +260,7 @@ function safeDevice(device: Device, index: number): Record<string, string | numb
     platform: diagnosticPlatform(device.platform),
     online: device.online === true,
     paired: device.paired === true,
-    auth: device.auth === "token" || device.auth === "key" || device.auth === "legacy" ? device.auth : null,
+    auth: device.auth === "token" || device.auth === "key" || device.auth === "shared" ? device.auth : null,
     lastAttachAt: null,
     firstSeenAt: null,
     windowExpiresAt: null,

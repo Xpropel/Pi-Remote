@@ -37,34 +37,89 @@
 .pi-older-sessions:not(:disabled):hover { background: var(--sb-hover-bg, transparent); }
 .pi-older-sessions:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
 .pi-older-sessions:disabled { opacity: 0.65; cursor: default; }
-.sb-root .pi-older-search,
-.pi-mobile .pi-older-search {
-  margin-block: 6px;
-  padding-block: 9px;
-  color: var(--sb-t1, var(--pm-text-1, currentColor));
-  background: color-mix(in srgb, currentColor 5%, transparent);
-  font-weight: 500;
+.pi-search-tools {
+  display: grid;
+  gap: 6px;
+  margin: 8px;
+  color: var(--sb-t1, var(--cw-text));
+  font-size: 13px;
+  line-height: 1.4;
 }
-.pi-mobile .pi-older-search {
-  margin-inline: 12px;
-  width: calc(100% - 24px);
-  padding-inline: 12px;
+.pi-search-action {
+  display: flex;
+  align-items: center;
+  min-height: 36px;
+  min-width: 0;
+  gap: 8px;
+  padding: 6px 10px;
+  color: inherit;
+  background: color-mix(in srgb, currentColor 6%, transparent);
+  border: 0;
+  border-radius: 9px;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
 }
-.pi-older-search small {
+.pi-search-action:not(:disabled):hover { background: color-mix(in srgb, currentColor 11%, transparent); }
+.pi-search-action:focus-visible { outline: 2px solid currentColor; }
+.pi-search-action:disabled { opacity: .6; cursor: default; }
+.pi-search-action > svg { flex: none; }
+.pi-search-action > span { font-weight: 500; }
+.pi-search-action small {
+  margin-left: auto;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--sb-t3, var(--cw-text-2));
+  font-size: .91em;
+}
+.pi-search-action.is-index {
+  display: block;
+  color: var(--sb-t2, var(--cw-text-2));
+  background: transparent;
+  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+}
+.pi-search-action.is-index small {
   display: block;
   margin-top: 2px;
-  color: var(--sb-t3, var(--pm-text-2, currentColor));
-  font-size: 0.89em;
-  font-weight: 400;
+  white-space: normal;
 }
+.pi-mobile .pi-search-tools { margin-inline: 12px; font-size: calc(14px + var(--pm-fs, 0px)); }
+.pi-mobile .pi-search-action { min-height: 46px; padding-inline: 12px; }
 .pi-older-finished {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin: 12px 10px 6px;
+  margin: 2px 6px;
   color: var(--sb-t3, var(--pm-text-2, currentColor));
   font-size: 12px;
   line-height: 1.4;
 }
 .pi-older-finished svg { flex: none; }
 .pi-mobile .pi-older-finished { margin-inline: 20px; }
+
+.pi-library-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 10px;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--sb-t2, var(--pm-text-2, currentColor));
+  overflow-wrap: anywhere;
+}
+.pi-library-error > button {
+  flex: none;
+  margin-inline-start: auto;
+  padding: 6px 10px;
+  min-height: 34px;
+  color: var(--sb-t1, var(--pm-text-1, currentColor));
+  background: color-mix(in srgb, currentColor 8%, transparent);
+  border-radius: 8px;
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+}
+.pi-library-error > button:disabled { opacity: 0.55; cursor: default; }
+.pi-mobile .pi-library-error { margin-inline: 20px; }
+.pi-mobile .pi-library-error > button { min-height: 44px; min-width: 44px; }

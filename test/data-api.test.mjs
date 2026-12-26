@@ -1,0 +1,150 @@
+import test from "node:test"
+import assert from "node:assert/strict"
+import { once } from "node:events"
+import { randomUUID } from "node:crypto"
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import WebSocket from "ws"
+import { AttachController } from "../deploy/attach.cjs"
+import { authenticate } from "../deploy/lib/attach-library.cjs"
+import { openDataRelay } from "./helpers/data-relay.mjs"
+import { observation, publisher } from "./helpers/catalog.cjs"
+import { isResultFrame, isUpdateFrame } from "../protocol/personal.mts"
+
+const deviceId = "pc"
+const target = { deviceId }
+const content = "sessions.searchContent"
+const readSearch = msg => msg.type === "content_search"
+const check = msg => msg.type === "update" && msg.op === "sessions.check"
+
+async function fixture(t, options = {}) {
+  const harness = await openDataRelay(options)
+  t.after(harness.close)
+  return harness
+}
+
+async function machine(harness, id = deviceId, sealed = false) {
+  const client = await harness.connect([], "local")
+  client.send({ type: "device_register", device: {
+    sessionAccess: "all",
+    id, name: "Host " + id, platform: "linux", requiresSealedContent: sealed,
+  } })
+  await client.next(m => m.type === "room_list")
+  return { ...client, ...publisher(client, id) }
+}
+
+async function roundTrip(client) {
+  const done = once(client.socket, "pong")
+  client.socket.ping()
+  await done
+}
+
+test("both v5 entry points reject mixed credentials before identifying an account", async t => {
+  const { relay } = await fixture(t, { viewerAuthFailMax: 100 })
+  for (const role of ["local", "viewer"]) {
+    const port = role === "local" ? relay.localPort : relay.viewerPort
+    for (const mixed of [{ keyFp: "" }, { keyFp: "not-a-key" }, { deviceToken: "" }, { deviceToken: "extra" },
+      { adminToken: "admin" }, { clientNonce: 0 }]) {
+      const socket = new WebSocket("ws://127.0.0.1:" + port)
+      await once(socket, "open")
+      const closed = once(socket, "close")
+      socket.send(JSON.stringify({ type: "auth", proto: 5, role,
+        token: role === "viewer" ? relay.cfg.viewerToken : relay.cfg.localToken, ...mixed }))
+      const [bytes] = await once(socket, "message")
+      const result = JSON.parse(bytes)
+      assert.equal(result.type, "auth_result")
+      assert.equal(result.code, "auth_failed")
+      assert.equal(result.ok, false)
+      assert.ok(!("accountId" in result))
+      assert.equal((await closed)[0], 4003)
+    }
+  }
+})
+
+test("a single socket can multiplex reads, refuse old data frames and verify the exact computer at a deep link", async t => {
+  const server = await fixture(t)
+  const left = await machine(server), right = await machine(server, "secondary")
+  await left.publish([{ id: "same", fileRevision: "version-left", name: "Primary" }])
+  await right.publish([{ id: "same", fileRevision: "version-right", name: "Secondary" }])
+  const v = await server.connect()
+  const a = v.call("sessions.get", { deviceId, sessionId: "same" })
+  const b = v.call("sessions.get", { deviceId: "secondary", sessionId: "same" })
+  const c = v.call("sessions.list", target)
+  const d = v.call("sessions.search", { ...target, query: "Primary" })
+  const [one, two, list, match] = await Promise.all([a, b, c, d])
+  assert.equal(one.session.fileRevision, "version-left")
+  assert.equal(two.session.fileRevision, "version-right")
+  assert.equal(one.revision, list.revision)
+  assert.deepEqual(one.session, match.sessions[0])
+  assert.notEqual(one.revision, two.revision)
+  for (const type of ["get_sessions", "search_sessions", "session_preview", "list_rooms", "usage_get"]) {
+    v.send({ type, id: type, ...target })
+    const denied = await v.next(m => m.id === type)
+    assert.equal(denied.type, "error")
+    assert.equal(denied.code, "unknown_type")
+  }
+  for (const op of ["sessions.get", "sessions.check", "sessions.search", "usage.get", "roster.get"]) {
+    const rejected = await v.request(op, { deviceId, accountId: "other" })
+    assert.ok(isResultFrame(rejected))
+    assert.equal(rejected.error.code, "bad_args")
+    assert.ok(!JSON.stringify(rejected).includes("other"))
+  }
+  const missing = await v.request("sessions.get", { deviceId, sessionId: "missing" })
+  assert.equal(missing.error.code, "session_not_found")
+  const unrelated = await v.call("sessions.check", { deviceId, ids: ["missing"] })
+  assert.deepEqual(unrelated, { deviceId, accessRevision: v.grants.get(deviceId), removed: [], restored: [], pending: [] })
+  assert.equal(server.relay.rooms.cleanup.begin("admin", deviceId, ["same"]), true)
+  const pending = await v.request("sessions.get", { deviceId, sessionId: "same" })
+  assert.equal(pending.error.code, "cleanup_pending")
+  assert.deepEqual((await v.call("sessions.check", { deviceId, ids: ["same"] })).pending, ["same"])
+  assert.equal(server.relay.rooms.cleanup.finish(deviceId, ["same"], "admin"), true)
+})
+
+test("removals and restorations travel to the active account without opt-in, and receipts agree with notifications", async t => {
+  const server = await fixture(t)
+  const computer = await machine(server)
+  const a = await server.connect(), b = await server.connect(["session.purge"])
+  const row = observation({ id: "same", updatedAt: 2, name: "Restored from trash" })
+  await computer.publish([row])
+  await computer.publish([], { removed: ["same"] })
+  const params = { ...target, ids: ["same"] }
+  const removal = await a.call("sessions.check", params)
+  assert.deepEqual(removal.removed, ["same"])
+  for (const viewer of [a, b]) {
+    const push = await viewer.next(check)
+    assert.ok(isUpdateFrame(push))
+    assert.deepEqual(push.data, removal)
+  }
+  await computer.publish([{ ...row, updatedAt: 1, fileRevision: "restored" }])
+  const restored = await b.call("sessions.check", params)
+  const { session } = await a.call("sessions.get", { ...target, sessionId: "same" })
+  assert.ok(session.clearedAt > 0)
+  assert.equal(session.updatedAt, 1)
+  assert.deepEqual(restored.restored, [["same", session.clearedAt]])
+  for (const viewer of [a, b]) assert.deepEqual((await viewer.next(check)).data, restored)
+})
+
+test("only a registered file publisher can commit, a room only signals a change to its own computer", async t => {
+  const server = await fixture(t)
+  const current = await machine(server), other = await machine(server, "spare")
+  const room = await server.connect([], "local")
+  room.send({ type: "room_register", room: { id: "live", deviceId, instance: "i", cwd: "/work", label: "Live", epoch: 1 } })
+  await room.next(msg => msg.type === "room_registered")
+  room.send(current.make(["live"]))
+  assert.equal((await room.next(m => m.type === "error")).code, "device_mismatch")
+  const hint = { type: "session_changed", deviceId, sessionId: "live" }
+  room.send({ ...hint, sessionId: "other" })
+  room.send({ ...hint, deviceId: "spare" })
+  room.send({ ...hint, metadata: { name: "unverified" } })
+  room.send(hint)
+  assert.deepEqual(await current.next(m => m.type === "session_changed"), hint)
+  await roundTrip(room)
+  await Promise.all([roundTrip(current), roundTrip(other)])
+  for (const source of [current, other]) assert.ok(!source.messages.some(m => m.type === "session_changed"))
+  assert.equal(server.relay.index.getSession("admin", deviceId, "live"), null)
+  await current.publish(["live"])
+  const blocked = await current.submit(current.make([], { removed: ["live"] }))
+  assert.equal(blocked.code, "session_in_use")
+  assert.equal(server.relay.index.getSession("admin", deviceId, "live").deleted, false)
+})

@@ -1,0 +1,258 @@
+import test from "node:test"
+import assert from "node:assert/strict"
+import { once } from "node:events"
+import { createHash, randomBytes } from "node:crypto"
+import { mkdtemp, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { existsSync } from "node:fs"
+import { openDataRelay, sessionRows } from "./helpers/data-relay.mjs"
+import { observation, publisher } from "./helpers/catalog.cjs"
+import { catalogCheck } from "../relay/api/contract.mjs"
+
+const id = () => randomBytes(16).toString("hex")
+const records = (n = 300) => sessionRows(n).map(observation)
+
+async function host(t, options = {}) {
+  const { relay, close, connect } = await openDataRelay(options)
+  t.after(close)
+  const index = relay.index
+  async function register(device = {}) {
+    const pc = await connect(["session.batch"], "local")
+    pc.send({ type: "device_register", device: { sessionAccess: "all", id: "pc", name: "PC", platform: "linux", ...device } })
+    const pong = once(pc.socket, "pong")
+    pc.socket.ping()
+    await pong
+    const write = publisher(pc)
+    function upload(rows, chunks = 1, extra = {}) {
+      const batchId = id(), updatedAt = Date.now()
+      return Array.from({ length: chunks }, (_, index) =>
+        write.make(rows.slice(Math.floor(rows.length * index / chunks), Math.floor(rows.length * (index + 1) / chunks)), {
+          full: true, updatedAt, batch: { id: batchId, index, count: chunks, total: rows.length }, ...extra,
+        }))
+    }
+    async function send(frames) {
+      for (const frame of frames.slice(0, -1)) pc.send(frame)
+      return write.submit(frames.at(-1))
+    }
+    function probe(frames, edits = {}) {
+      const { root, coverage, batch } = frames[0]
+      const hash = createHash("sha256").update(JSON.stringify([root, coverage]))
+      for (const page of frames) hash.update(JSON.stringify(page.sessions))
+      return {
+        type: "session_catalog_check", deviceId: "pc", generation: pc.auth.manifestBatch.generation,
+        sequence: write.sequence, batchId: id(), root, coverage, total: batch.total, digest: hash.digest("hex"), ...edits,
+      }
+    }
+    return { pc, write, upload, send, probe }
+  }
+  return { relay, index, close, register, connect, ...await register() }
+}
+
+test("a proof requires a durable complete import and cannot consume a failed sequence", async t => {
+  const { write, index, upload, probe, send, relay } = await host(t)
+  const frames = upload(records(), 5)
+  const check = probe(frames)
+  assert.ok(catalogCheck.is(check))
+  const file = index._sessionsFile("admin", "pc")
+  assert.equal(existsSync(file), false)
+  const miss = await write.submit(check)
+  assert.equal(miss.code, "upload_required")
+  assert.equal(Object.hasOwn(miss, "retryAfterMs"), false)
+  assert.equal(existsSync(file), false)
+  assert.deepEqual(await write.submit(check), miss)
+  assert.equal(write.sequence, 1)
+  const receipt = await send(frames)
+  assert.ok(receipt.ok, receipt.code)
+  const store = index.sessionCatalog("admin", "pc")
+  assert.equal(store.total, 300)
+  assert.match(store.proof, /^[0-9a-f]{64}$/)
+  const { revision } = store
+  const jobs = relay.rooms.catalogImports.sequence
+  for (const edits of [{ total: 301 }, { root: "/else" }, { coverage: "both" }, { digest: "a".repeat(64) }]) {
+    assert.equal((await write.submit(probe(frames, edits))).code, "upload_required")
+  }
+  assert.equal(write.sequence, 2)
+  const known = probe(frames, { resyncId: id() })
+  const accepted = await write.submit(known)
+  assert.ok(accepted.ok, accepted.code)
+  assert.deepEqual(await write.submit(known), accepted)
+  assert.equal((await write.submit({ ...known, digest: "0".repeat(64) })).code, "batch_mismatch")
+  assert.equal((await write.submit(check)).code, "out_of_order")
+  assert.equal(store.revision, revision)
+  assert.equal(write.sequence, 3)
+  assert.equal(relay.rooms.catalogImports.sequence, jobs)
+  assert.ok((await send(upload(records(), 5))).ok)
+  assert.equal(relay.rooms.catalogImports.sequence, jobs)
+  assert.equal(store.revision, revision)
+  await write.publish([{ ...frames[0].sessions[0], name: "Revised" }])
+  assert.equal(store.proof, null)
+  assert.equal((await write.submit(probe(frames))).code, "upload_required")
+  assert.equal(store.read(frames[0].sessions[0].id).name, "Revised")
+})
+
+test("invalid proofs are rejected without replacing or discarding a live transfer", async t => {
+  const { pc, write, index, upload, probe, send } = await host(t)
+  const frames = upload(records(), 3)
+  for (const edits of [
+    { digest: "A".repeat(64) }, { digest: null }, { digest: "0".repeat(65) }, { total: 0 }, { total: 255 },
+    { total: 16385 }, { coverage: "all" }, { root: "  " }, { root: "\0" }, { resyncId: "oops" }, { sessions: [] },
+  ]) assert.equal((await write.submit(probe(frames, edits))).code, "bad_args")
+  assert.equal((await write.submit(probe(frames, { generation: id() }))).code, "wrong_generation")
+  pc.send(frames[0])
+  assert.equal((await write.submit(probe(frames))).code, "busy")
+  assert.ok((await send(frames.slice(1))).ok)
+  assert.ok((await write.submit(probe(frames))).ok)
+  assert.equal(index.sessionCatalog("admin", "pc").total, 300)
+})
+
+test("committed proofs survive a relay restart but never cross platform, project, or authority boundaries", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-catalog-handoff-"))
+  const opts = { dataDir: join(dir, "rooms"), accountsDir: join(dir, "accounts") }
+  try {
+    const first = await host(t, opts)
+    const frames = first.upload(records())
+    assert.ok((await first.send(frames)).ok)
+    const version = first.index.sessionRevision("admin", "pc")
+    const stale = first.probe(frames)
+    await first.close()
+    const second = await host(t, opts)
+    assert.equal((await second.write.submit(stale)).code, "wrong_generation")
+    assert.ok((await second.write.submit(second.probe(frames))).ok)
+    assert.equal(second.index.sessionRevision("admin", "pc"), version)
+    assert.equal(second.relay.rooms.catalogImports.sequence, 0)
+    for (const device of [{ platform: "win32" }, { projects: ["/another"] }]) {
+      const next = await second.register(device)
+      assert.equal((await next.write.submit(next.probe(frames))).code, "upload_required")
+    }
+    await second.close()
+  } finally { await rm(dir, { force: true, recursive: true }) }
+})
+
+test("hidden cleanup rows, removed files, partial uploads and unobserved paths cannot be certified", async t => {
+  const { relay, write, index, upload, probe, send } = await host(t)
+  const rows = records()
+  await write.publish([{ ...observation("separate"), path: "/external/a.jsonl" }])
+  const frames = upload(rows)
+  const match = () => write.submit(probe(frames))
+  assert.ok((await send(frames)).ok)
+  const store = index.sessionCatalog("admin", "pc")
+  assert.equal(store.total, rows.length + 1)
+  assert.equal((await match()).code, "upload_required")
+  assert.ok(index.forgetSession("admin", "pc", "separate"))
+  assert.ok((await send(upload(rows, 1, { truncated: true }))).ok)
+  assert.equal((await match()).code, "upload_required")
+  const stamp = store.revision
+  assert.ok((await send(upload(rows))).ok)
+  assert.equal(store.revision, stamp, "storing a proof alone must not change a public revision")
+  assert.ok((await match()).ok)
+  assert.ok(relay.rooms.cleanup.begin("admin", "pc", [rows[0].id]))
+  assert.equal((await match()).code, "upload_required")
+  assert.ok(index.forgetSession("admin", "pc", rows[0].id))
+  assert.equal((await send(upload(rows))).code, "restore_unavailable")
+  assert.equal(store.total, rows.length - 1)
+  assert.equal((await match()).code, "upload_required")
+})
+
+test("the worker validates every row and never exposes part of a failed import", async t => {
+  const { write, index, upload, send } = await host(t)
+  await write.publish(["previous"])
+  const store = index.sessionCatalog("admin", "pc")
+  const initial = store.revision
+  for (const bad of [
+    { path: "" }, { cwd: "\0" }, { extra: true }, { fileRevision: "bad revision" },
+    { firstMessage: "leak", firstMessageEnc: { enc: 1, ct: "x" } }, { id: records()[0].id },
+  ]) {
+    const data = records()
+    Object.assign(data.at(-1), bad)
+    const failure = await send(upload(data, 4))
+    assert.equal(failure.ok, false)
+    assert.match(failure.code, /^bad_(args|sessions)$/)
+    assert.equal(store.revision, initial)
+    assert.equal(store.total, 1)
+    assert.equal(store.read("previous").deleted, false)
+    assert.equal(store.read(data[1].id), null)
+  }
+  assert.ok((await send(upload(records(), 3))).ok)
+  assert.equal(store.total, 300)
+  assert.equal(store.read("previous").deleted, true)
+})
+
+
+test("a certified patch replaces only existing rows and atomically promotes its own baseline", async t => {
+  const { write, index, upload, probe, send, connect, relay } = await host(t)
+  const rows = records()
+  const frames = upload(rows, 4)
+  const first = await send(frames)
+  assert.equal(first.catalogDigest, probe(frames).digest)
+  const pc = index.sessionCatalog("admin", "pc")
+  const initial = pc.revision
+  const beforeJobs = relay.rooms.catalogImports.sequence
+  const viewer = await connect()
+  const original = await viewer.call("sessions.list", { deviceId: "pc", limit: 100 })
+  const replacement = { ...rows[1], name: "Corrected", fileRevision: "edited", updatedAt: 50000 }
+  function patch(replacements, baseDigest = first.catalogDigest) {
+    const { digest, ...ref } = probe(frames)
+    return { ...ref, type: "session_catalog_patch", baseDigest, replacements }
+  }
+  for (const [bad, error] of [
+    [patch([]), "bad_args"], [patch(rows.slice(0, 65)), "bad_args"],
+    [patch([replacement, replacement]), "bad_sessions"],
+    [patch([replacement, observation("unknown")]), "upload_required"],
+    [patch([replacement], "b".repeat(64)), "upload_required"],
+    [patch([{ ...replacement, path: "\0" }]), "bad_args"],
+    [patch([{ ...replacement, name: "q".repeat(100000) }]), "payload_too_large"],
+    [{ ...patch([replacement]), removed: [rows[2].id] }, "bad_args"],
+    [{ ...patch([replacement]), root: "/alternate" }, "upload_required"],
+  ]) {
+    assert.equal((await write.submit(bad)).code, error)
+    assert.equal(write.sequence, 2)
+    assert.equal(pc.revision, initial)
+    assert.equal(pc.read(replacement.id).name, rows[1].name)
+    assert.equal(pc.total, rows.length)
+  }
+  const good = patch([replacement])
+  const confirmed = await write.submit(good)
+  assert.equal(confirmed.ok, true)
+  assert.notEqual(confirmed.catalogDigest, first.catalogDigest)
+  assert.match(confirmed.catalogDigest, /^[a-f0-9]{64}$/)
+  const nextRevision = pc.revision
+  assert.deepEqual(await write.submit(good), confirmed)
+  assert.equal(pc.revision, nextRevision)
+  assert.notEqual(pc.revision, initial)
+  assert.equal((await write.submit(probe(frames))).code, "upload_required")
+  assert.ok((await write.submit(probe(frames, { digest: confirmed.catalogDigest }))).ok)
+  const latest = await viewer.call("sessions.list", { deviceId: "pc", limit: 100 })
+  assert.notEqual(original.revision, latest.revision)
+  assert.equal(latest.sessions[0].name, "Corrected")
+  assert.equal(latest.sessions[0].fileRevision, "edited")
+  assert.equal(relay.rooms.catalogImports.sequence, beforeJobs)
+  assert.equal((await viewer.call("sessions.search", { deviceId: "pc", query: "corrected" })).sessions[0].id, replacement.id)
+  assert.equal((await viewer.call("sessions.search", { deviceId: "pc", query: rows[1].name })).sessions
+    .some(x => x.id === replacement.id), false)
+})
+
+test("a competing deletion or local storage error blocks a whole patch including earlier rows", async t => {
+  const { index, write, upload, probe, send } = await host(t)
+  const rows = records()
+  const frames = upload(rows)
+  const { catalogDigest } = await send(frames)
+  const { digest, ...ref } = probe(frames)
+  const replacements = rows.slice(0, 2).map(r => ({ ...r, name: "must roll back" }))
+  const patch = { ...ref, type: "session_catalog_patch", baseDigest: catalogDigest, replacements }
+  const store = index.sessionCatalog("admin", "pc")
+  const proof = store.proof, version = store.revision
+  store.db.exec(`CREATE TEMP TRIGGER test_interrupted BEFORE UPDATE ON entries
+    WHEN new.id='session-00001' BEGIN SELECT RAISE(ABORT, 'test write failed'); END`)
+  assert.equal((await write.submit(patch)).code, "write_failed")
+  assert.equal(store.read(rows[0].id).name, rows[0].name)
+  assert.equal(store.proof, proof)
+  assert.equal(store.revision, version)
+  assert.equal(write.sequence, 2)
+  store.db.exec("DROP TRIGGER test_interrupted")
+  assert.ok(index.forgetSession("admin", "pc", rows[1].id))
+  assert.equal((await write.submit({ ...patch, batchId: id() })).code, "upload_required")
+  assert.equal(store.read(rows[0].id).name, rows[0].name)
+  assert.equal(store.read(rows[1].id).deleted, true)
+  assert.equal(store.proof, null)
+})

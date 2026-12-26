@@ -119,6 +119,54 @@ const layoutMethods = {
     return path.join(this.dir, deviceSegmentName, workspaceSegmentName);
   },
 
+  // Human-readable Pi folder names are lossy (/a/b and /a-b collide).
+  // A v5 transcript lives in a directory derived from the confirmed
+  // account, device and exact native workspace. No new lookup table or
+  // write before the first message is needed. Do not infer provenance
+  // for a legacy file from a matching session id.
+  _ownedDir(target) {
+    const key = JSON.stringify([target.accountId, target.deviceId, target.platform, target.project]);
+    const tag = crypto.createHash("sha256").update(key).digest("hex");
+    return path.join(this.dir, deviceSegment(target.deviceId), "v5-" + tag);
+  },
+
+  /** Check a cold subscription without displacing or warming another copy. */
+  hasTranscript(roomId, target) {
+    if (!safeRoomId(roomId)) return false;
+    const dir = this._ownedDir(target);
+    if (this.rooms.get(roomId)?.dir === dir) return true;
+    return this.persist && this._layoutIn(roomId, dir).exists;
+  },
+
+  // Call before exposing any anchor, message, encryption hint or room
+  // subscription. A previous in-memory writer can never donate state to
+  // the next owner. Finish pending writes before a caller can try again.
+  bindTranscript(roomId, target, { allowLegacy = false, replace = false } = {}) {
+    if (!safeRoomId(roomId)) return false;
+    let dir = this._ownedDir(target);
+    const previous = this.rooms.get(roomId);
+    if (previous?.dir === dir) return true;
+    if (allowLegacy && this.persist && !this._layoutIn(roomId, dir).exists) {
+      const old = this._groupedDir(target);
+      if (this._layoutIn(roomId, old).exists) dir = old;
+    }
+    if (previous?.dir === dir) return true;
+    if (previous) {
+      if (!replace || !this.persist || previous._indexing) return false;
+      this._flush(previous, { sync: true });
+      if (this.hasPendingWrites(roomId) || previous._unsynced ||
+          (previous.recentBytes && !this._layoutIn(roomId, previous.dir).exists)) return false;
+      if (previous.timer) clearTimeout(previous.timer);
+      this.rooms.delete(roomId);
+    }
+    if (this._prewarmed.get(roomId)?.room.dir !== dir) this._dropPrewarmed(roomId);
+    if (this._indexJobs.get(roomId)?.layout.dir !== dir) this._cancelIndexJob(roomId);
+    this._encProbeCache.delete(roomId);
+    this._capProbeCache.delete(roomId);
+    this._roomDirs.set(roomId, dir);
+    return true;
+  },
+
   /** List all segment files for a room in dir (sealed segments sorted by number) plus metadata presence.
    *  Stats only, never reads contents; shared by cold open, prewarm, and migration. */
   _layoutIn(roomId, dir) {

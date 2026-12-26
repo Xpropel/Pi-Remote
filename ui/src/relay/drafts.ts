@@ -43,6 +43,21 @@ export function sessionDraftKey(id: string, target: SessionTarget | null): strin
   return JSON.stringify(target.clearedAt ? [...key, target.clearedAt] : key)
 }
 
+/** Recover the editor's bound owner even when its room has already left
+ * the roster. A bare historical ID never establishes a device identity. */
+export function sessionDraftOwner(key: string, sessionId: string, relayId: string, accountId: string): SessionTarget | null {
+  if (!key.startsWith("[") || !sessionId || !accountId || !relayId) return null
+  try {
+    const parts = JSON.parse(key)
+    if (!Array.isArray(parts) || (parts.length !== 4 && parts.length !== 5)) return null
+    const [id, deviceId, account, relay, clearedAt] = parts
+    if (id !== sessionId || account !== accountId || relay !== relayId ||
+        typeof deviceId !== "string" || !deviceId || deviceId !== deviceId.trim()) return null
+    if (parts.length === 5 && (!Number.isSafeInteger(clearedAt) || clearedAt <= 0)) return null
+    return { deviceId, accountId, relayId, ...(clearedAt && { clearedAt }) }
+  } catch { return null }
+}
+
 function legacyRoomId(key: string): string {
   if (!key.startsWith("[")) return ""
   try {
@@ -421,7 +436,7 @@ export function purgeSessionDrafts(
   return purgeDrafts(removed) && tabSaved
 }
 
-/** One read and at most one write per storage area for a whole session_removed frame. */
+/** One read and at most one write per storage area for a whole sessions.check update. */
 export function purgeDrafts(ids: ReadonlySet<string>, s: DraftStore = store(), images: DraftStore = imageStore()): boolean {
   const saved = purgeDraftText(ids, s)
   const imageRaw = images.get(DRAFT_IMAGES_STORAGE_KEY)

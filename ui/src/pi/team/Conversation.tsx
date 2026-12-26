@@ -1,41 +1,48 @@
-import { memo, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react"
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react"
 import { ArrowUp, Clock3, Trash2 } from "lucide-react"
-import { PiProse, PiUserTurn } from "@/components/pi/conversation"
+import { PiUserTurn } from "@/components/pi/conversation/PiTurnParts"
 import { t } from "@/i18n/index"
-import { newCid } from "@/relay/protocol"
+import { limits } from "./generated/models"
 import { localScheduleTimes, utcOffset } from "@/relay/schedule"
-import { describe, has, type Granted, type History, type TaskStatus, type TeamClient } from "./api"
-import { Dialog, KeyField } from "./controls"
+import { problemOf, type TeamProblem, has, type CurrentProject, type History, type TaskStatus, type TeamClient } from "./api"
+import { Dialog, KeyField, Problem } from "./controls"
 import { taskNames } from "./labels"
+import { TeamReply } from "./TeamReply"
 import { useTeamData, useViewAction, type Channel } from "./useTeam"
 
 type Props = {
-  client: TeamClient; project: Granted; channel: Channel; session: { id: string; title: string }
+  client: TeamClient; project: CurrentProject; channel: Channel; session: { id: string; title: string }
   tasks: TaskStatus[]; work: ReactNode; close: () => void
 }
 export function Conversation({ client, project, channel, session, tasks, work, close }: Props) {
-  const path = "sessions/" + session.id
+  const path = session.id
   const submit = useViewAction(client)
-  const { data, error } = useTeamData<History>(client, path, channel.messages, undefined, 0, {
-    read: (signal, previous) => client.history(path, previous, signal, project.id),
-    missing: () => {
-      client.drafts.prune((_project, target) => target !== path)
-      close()
-    },
-  })
+  const deletion = useRef<string | undefined>(undefined)
+  const { data, error } = useTeamData(client, channel.threadReady ? client.transcript(session.id, project.id) : undefined,
+    channel.messages, {
+      observe: channel.observeMessages,
+      onMissing: () => {
+        client.drafts.prune((_project, target) => target !== path)
+        close()
+      },
+    })
   const [confirm, setConfirm] = useState(false)
   const [proof, setProof] = useState("")
   const [busy, setBusy] = useState(false)
-  const [failure, setFailure] = useState("")
+  const [failure, setFailure] = useState<TeamProblem>()
   const remove = async (event: FormEvent) => {
     event.preventDefault()
-    if (!proof.trim() || busy) return
+    if ((client.requireAdminProof && !proof.trim()) || busy) return
     setBusy(true)
     try {
-      await submit(path, client.forProject(project, { proof: proof.trim() }), "DELETE")
+      deletion.current ??= crypto.randomUUID()
+      await submit("deleteThread", { threadId: session.id }, {
+        projectRevision: project.revision, operationId: deletion.current,
+        ...(client.requireAdminProof ? { proof: proof.trim() } : {}),
+      })
       channel.changed(project.id, "removed", session.id)
       close()
-    } catch (err) { setFailure(describe(err)); setProof(""); setBusy(false) }
+    } catch (err) { setFailure(problemOf(err)); setProof(""); setBusy(false) }
   }
   return (
     <section className="pt-conversation">
@@ -56,13 +63,13 @@ export function Conversation({ client, project, channel, session, tasks, work, c
           cutoff={!data?.running && data?.messages.at(-1)?.stopReason === "length"} />
       ) : <div className="pt-readonly">{t("Read only. Ask an administrator for permission to send messages.")}</div>}
       {confirm && (
-        <Dialog title={t("Delete session")} busy={busy} close={() => { setConfirm(false); setProof(""); setFailure("") }}>
+        <Dialog title={t("Delete session")} busy={busy} close={() => { setConfirm(false); setProof(""); setFailure(undefined) }}>
           <form className="pt-stack" onSubmit={e => void remove(e)}>
             <strong>{session.title}</strong>
             <p>{t("This removes the shared history and pending tasks for everyone in this project.")}</p>
-            <KeyField label={t("Your member key")} value={proof} onChange={setProof} />
-            {failure && <p className="pt-error" role="alert">{failure}</p>}
-            <button className="pt-action destructive" type="submit" disabled={busy || !proof.trim()}>{t("Delete session")}</button>
+            {client.requireAdminProof && <KeyField label={t("Your member key")} value={proof} onChange={setProof} />}
+            {failure && <Problem problem={failure} />}
+            <button className="pt-action destructive" type="submit" disabled={busy || (client.requireAdminProof && !proof.trim())}>{t("Delete session")}</button>
           </form>
         </Dialog>
       )}
@@ -72,7 +79,7 @@ export function Conversation({ client, project, channel, session, tasks, work, c
 
 type Msg = History["messages"][number]
 type Paging = { previous: Msg[]; bridged: Msg[]; gap: boolean; hasEarlier?: boolean }
-const PROMPT_BYTES = 32 * 1024
+const PROMPT_BYTES = limits.promptBytes
 const encoder = new TextEncoder()
 
 function mergeMessages(a: Msg[], b: Msg[]): Msg[] {
@@ -120,15 +127,43 @@ function reconcilePaging(state: Paging, prior: History, data: History, following
   return state.bridged.length ? { ...state, bridged: [] } : state
 }
 
-// Committed rows are immutable. A live token should only rerender the
-// streaming reply, not parse a page of historical Markdown again.
-const Message = memo(function Message({ item }: { item: Msg }) {
+const UserMessage = memo(function UserMessage({ item }: { item: Msg }) {
   return (
-    <article data-sender={item.role}>
+    <article data-sender="user">
       <small><bdi>{item.author}</bdi> · {new Date(item.created).toLocaleString()}</small>
-      {item.role === "user" ? <PiUserTurn item={{ kind: "user", key: String(item.seq), text: item.body, images: [] }} />
-        : <PiProse markdown={item.body} />}
-      {item.stopReason === "length" && <small role="status">{t("Length limit reached; reply was truncated")}</small>}
+      <PiUserTurn item={{ kind: "user", key: String(item.seq), text: item.body, images: [] }} />
+    </article>
+  )
+})
+
+const empty = () => undefined
+
+// Keep the same task's React subtree when a preview becomes a committed
+// answer. Only the live article subscribes, and at most once per paint.
+const Reply = memo(function Reply({ taskId, item, preview, disconnected, stick }: {
+  taskId: string; item?: Msg; preview: Channel["preview"]; disconnected?: boolean; stick: () => void
+}) {
+  const subscribe = useCallback((notify: () => void) => {
+    if (item) return empty
+    let frame: number | undefined
+    const unsubscribe = preview.subscribe(() => {
+      if ((preview.get()?.text.length ?? 0) < 512) return notify()
+      frame ??= requestAnimationFrame(() => { frame = undefined; notify() })
+    })
+    return () => {
+      unsubscribe()
+      if (frame !== undefined) cancelAnimationFrame(frame)
+    }
+  }, [item, preview])
+  const stream = useSyncExternalStore(subscribe, item ? empty : preview.get)
+  const text = item?.body ?? (stream?.id === taskId ? stream.text : "")
+  useLayoutEffect(() => { if (!item) stick() }, [item, stick, text])
+  return (
+    <article data-sender="assistant" data-reconnecting={disconnected || undefined}>
+      {item ? <small><bdi>{item.author}</bdi> · {new Date(item.created).toLocaleString()}</small>
+        : <small>Pi · {disconnected ? t("Reconnecting…") : t("Running")}</small>}
+      <TeamReply text={text} streaming={!item} />
+      {item?.stopReason === "length" && <small role="status">{t("Length limit reached; reply was truncated")}</small>}
     </article>
   )
 })
@@ -138,44 +173,57 @@ function Transcript({ client, path, data, channel, readError }: {
 }) {
   const [paging, setPaging] = useState<Paging>({ previous: [], bridged: [], gap: false })
   const [loading, setLoading] = useState(false)
-  const [error, setError] = useState("")
+  const [error, setError] = useState<TeamProblem>()
   const list = useRef<HTMLDivElement>(null)
   const request = useRef<AbortController>(null)
   useEffect(() => () => request.current?.abort(), [])
   const follow = useRef(true)
+  const followedAt = useRef(0)
   const last = useRef(data)
   const top = useRef<number | null>(null)
-  const stream = data.running && channel.stream?.id === data.running ? channel.stream : undefined
-  const delta = stream?.text ?? ""
-  const interrupted = Boolean(stream?.interrupted)
+  const { preview } = channel
   // Reconcile tail updates without silently dropping messages when >=40 arrive.
   useEffect(() => {
     const prior = last.current
     last.current = data
     if (prior === data) return
+    if (prior.running && data.running !== prior.running && preview.get()?.id === prior.running) preview.clear()
     setPaging(old => reconcilePaging(old, prior, data, follow.current))
-  }, [data])
-  useLayoutEffect(() => {
+  }, [data, preview])
+  const stick = useCallback(() => {
     const el = list.current
     if (!el) return
     if (top.current != null) {
       el.scrollTop = el.scrollHeight - top.current
       top.current = null
     } else if (follow.current) el.scrollTop = el.scrollHeight
-  }, [paging, data, delta])
+    followedAt.current = el.scrollTop
+  }, [])
+  useLayoutEffect(stick, [paging, data, stick])
+  useLayoutEffect(() => {
+    const viewport = list.current
+    const body = viewport?.firstElementChild
+    if (!viewport || !body || typeof ResizeObserver === "undefined") return
+    // A delayed block layout or the mobile keyboard can resize the content
+    // after the original commit. Never pull a reader back from older text.
+    const observer = new ResizeObserver(() => { if (follow.current) stick() })
+    observer.observe(body)
+    observer.observe(viewport)
+    return () => observer.disconnect()
+  }, [stick])
   const load = async (before: number, apply: (old: Paging, page: History) => Paging) => {
     if (request.current) return
     const controller = request.current = new AbortController()
     setLoading(true)
     try {
-      const page = await client.earlier(path, before, controller.signal, data.thread.project)
+      const page = await client.earlier(path, before, controller.signal, data.thread.projectId)
       if (controller.signal.aborted) return
       const el = list.current
       if (el) top.current = el.scrollHeight - el.scrollTop
       setPaging(old => apply(old, page))
-      setError("")
+      setError(undefined)
     } catch (err) {
-      if (!controller.signal.aborted) setError(describe(err))
+      if (!controller.signal.aborted) setError(problemOf(err))
     } finally {
       request.current = null
       if (!controller.signal.aborted) setLoading(false)
@@ -225,17 +273,27 @@ function Transcript({ client, path, data, channel, readError }: {
   }
   const tailRows = paging.gap ? mergeMessages(paging.bridged, data.messages) : []
   const rows = paging.gap ? paging.previous : mergeMessages(paging.previous, data.messages)
-  const renderRow = (item: Msg) => <Message key={item.seq} item={item} />
+  const renderRow = (item: Msg) => item.role === "user" ? <UserMessage key={item.seq} item={item} />
+    : <Reply key={item.taskId} taskId={item.taskId} item={item} preview={preview} stick={stick} />
+  const timeline = (paging.gap ? tailRows : rows).map(renderRow)
+  if (data.running) timeline.push(
+    <Reply key={data.running} taskId={data.running} preview={preview} disconnected={channel.disconnected} stick={stick} />,
+  )
   return (
     <div ref={list} className="pt-scroll pt-transcript" onScroll={event => {
       const el = event.currentTarget
-      follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 56
+      if (el.scrollHeight - el.scrollTop - el.clientHeight < 56) {
+        follow.current = true
+        followedAt.current = el.scrollTop
+      } else if (el.scrollTop < followedAt.current - 2) follow.current = false
+    }} onClickCapture={event => {
+      if (event.target instanceof Element && event.target.closest('button[aria-expanded="false"]')) follow.current = false
     }}>
       <div className="pt-thread">
         {(paging.hasEarlier ?? data.more) && <button className="pt-link" onClick={() => void earlier()} disabled={loading}>{t("Earlier messages")}</button>}
-        {error && <p className="pt-error" role="alert">{error}</p>}
+        {error && <Problem problem={error} />}
         {!rows.length && !tailRows.length && <div className="pt-empty">{t("Everyone with access to this project can read this conversation.")}</div>}
-        {rows.map(renderRow)}
+        {paging.gap && rows.map(renderRow)}
         {paging.gap && (
           <div className="pt-gap" role="status">
             <small>{t("Earlier messages haven't loaded yet")}</small>
@@ -244,14 +302,8 @@ function Transcript({ client, path, data, channel, readError }: {
             </button>
           </div>
         )}
-        {tailRows.map(renderRow)}
+        {timeline}
         {readError && <button className="pt-link" onClick={channel.refresh}>{readError} · {t("Retry")}</button>}
-        {data.running && (
-          <article data-sender="assistant" data-reconnecting={channel.disconnected || undefined} data-interrupted={interrupted || undefined}>
-            <small>Pi · {channel.disconnected ? t("Reconnecting…") : interrupted ? t("Running") + " · …" : t("Running")}</small>
-            <PiProse markdown={delta} streaming />
-          </article>
-        )}
       </div>
     </div>
   )
@@ -265,44 +317,46 @@ function scheduleError(times: number[], selected: number | undefined, now = Date
 }
 
 function Composer({ client, path, project, tasks, refresh, cutoff }: {
-  client: TeamClient; path: string; project: Granted; tasks: TaskStatus[]; refresh: () => void; cutoff: boolean
+  client: TeamClient; path: string; project: CurrentProject; tasks: TaskStatus[]; refresh: () => void; cutoff: boolean
 }) {
   const { drafts } = client
   const draft = useSyncExternalStore(drafts.subscribe, () => drafts.get(path))
   const { message, scheduled, due, busy, occurrence = "" } = draft
   const times = scheduled && due ? localScheduleTimes(due) : []
   const instant = times.length === 1 ? times[0] : times.find(at => String(at) === occurrence)
-  const [error, setError] = useState("")
+  const [error, setError] = useState<TeamProblem>()
   const input = useRef<HTMLTextAreaElement>(null)
   const change = (patch: Partial<typeof draft>) => {
-    setError("")
-    drafts.put(project.id, path, { ...draft, ...patch, request: undefined, submittedDue: undefined })
+    setError(undefined)
+    drafts.put(project.id, project.revision, path, { ...draft, ...patch, operationId: undefined, submittedDue: undefined })
   }
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     const trimmed = message.trim()
     if (drafts.get(path).busy || !trimmed) return
     if (encoder.encode(trimmed).byteLength > PROMPT_BYTES) {
-      setError(t("Enter a message of up to 32 KB."))
+      setError({ message: t("Enter a message of up to 32 KB.") })
       return
     }
     // Never reinterpret an uncertain request if the device changed time zones.
     const date = scheduled ? draft.submittedDue ?? instant : undefined
-    if (scheduled && !draft.request) {
+    if (scheduled && !draft.operationId) {
       const problem = scheduleError(times, date)
-      if (problem) { setError(problem); return }
+      if (problem) { setError({ message: problem }); return }
     }
-    const request = draft.request || newCid()
-    drafts.put(project.id, path, { ...draft, busy: true, request, submittedDue: date })
-    setError("")
+    const operationId = draft.operationId || crypto.randomUUID()
+    drafts.put(project.id, project.revision, path, { ...draft, busy: true, operationId, submittedDue: date })
+    setError(undefined)
     try {
-      await client.call(path + "/messages", client.forProject(project, { message: trimmed, due: date, request }))
-      drafts.settle(path, request, true)
+      await client.write("submitTask", { threadId: path }, {
+        projectRevision: project.revision, operationId, message: trimmed, due: date,
+      })
+      drafts.settle(path, operationId, true)
       refresh()
       if (input.current) input.current.style.height = ""
     } catch (err) {
-      drafts.settle(path, request, false)
-      setError(describe(err))
+      drafts.settle(path, operationId, false)
+      setError(problemOf(err))
     }
   }
   return (
@@ -315,9 +369,11 @@ function Composer({ client, path, project, tasks, refresh, cutoff }: {
           }}>{t("Continue")}</button>
         )}
         {!project.online && <small>{t("Device offline. Messages will wait in the queue.")}</small>}
-        {project.approval && <small>{t("Another member must approve each message.")}</small>}
+        {project.approval && <small role="status">{project.reviewerAvailable === false
+          ? t("No other member can approve your messages. Ask an administrator to assign another reviewer.")
+          : t("Another member must approve each message.")}</small>}
         {tasks.length > 0 && <small role="status">{taskNames[tasks[0].state]} · {t("Tasks")} {tasks.length}</small>}
-        {error && <p className="pt-error" role="alert">{error}</p>}
+        {error && <Problem problem={error} />}
       </div>
       <div className="pt-compose-box">
         {scheduled && (

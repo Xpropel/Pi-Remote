@@ -115,9 +115,9 @@ test("UsageActivity page removes redundant guide copy and legends while keeping 
     assert.ok(!mobileUsage.includes(banned), `mobile UsagePage still contains redundant copy: ${banned}`)
   }
 
-  assert.match(desktopUsage, /usageCoverageText/)
+  assert.match(desktopUsage, /status\.coverage/)
   assert.match(desktopUsage, /tooltip=/)
-  assert.match(mobileUsage, /offlineCache/)
+  assert.match(mobileUsage, /status\.warning/)
   assert.match(mobileUsage, /tooltip=/)
 })
 

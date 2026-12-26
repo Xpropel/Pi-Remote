@@ -11,7 +11,7 @@ import path from "node:path"
 import assert from "node:assert/strict"
 import { createJiti } from "jiti"
 import { emptySync, eventStep, snapshotStep } from "../ui/src/relay/sync.ts"
-import { PROTO, V3_SERVER, VIEWER_CAPS, authFrame, deviceRevokeFrame, hasCap, isCid, newCid, pairCreateFrame, serverInfo } from "../ui/src/relay/protocol.ts"
+import { PROTO, SIGNED_OUT_SERVER, VIEWER_CAPS, authFrame, deviceRevokeFrame, hasCap, isCid, newCid, pairCreateFrame, viewerHandshake } from "../ui/src/relay/protocol.ts"
 import { optionsKey } from "../ui/src/chat/optionsKey.ts"
 import { shouldShowUsage } from "../ui/src/chat/usageLine.ts"
 import { currentThinkingLevel, parseThinkingLevels, thinkingLevelLabel } from "../ui/src/chat/thinkingLevels.ts"
@@ -303,20 +303,23 @@ test("CommandChannel: switches to relay timeoutMs after accept and settles on ac
 })
 
 test("CommandChannel: attaches adminToken only to ADMIN_ONLY_COMMANDS for room and device commands", async () => {
-  const ch = new CommandChannel({ acceptTimeoutMs: 1000, getAdminToken: () => "secret-admin-token" })
+  const ch = new CommandChannel({ acceptTimeoutMs: 1000 })
   const ws = fakeSocket()
   ch.attach(ws)
-  const settings = ch.command("r", "settings_set", { patch: {} })
+  ch.connected("example", true, undefined, async frame => ({ ...frame, adminToken: "secret-admin-token" }))
+  const settings = ch.command("r", "set_prevent_sleep", { enabled: true })
+  await Promise.resolve()
   const frame = ws.sent[0]
   assert.equal(frame.adminToken, "secret-admin-token")
   ch.ack({ id: frame.id, ok: true })
   await settings
-  const read = ch.command("r", "get_settings", {})
+  const read = ch.command("r", "get_state", {})
   const readFrame = ws.sent[1]
   assert.equal("adminToken" in readFrame, false)
   ch.ack({ id: readFrame.id, ok: true })
   await read
   const device = ch.deviceCommand("device-1", "update_components", undefined, 1000, "lost")
+  await Promise.resolve()
   const devFrame = ws.sent[2]
   assert.equal(devFrame.adminToken, "secret-admin-token")
   ch.ack({ id: devFrame.id, ok: true })
@@ -329,21 +332,18 @@ test("CommandChannel: attaches adminToken only to ADMIN_ONLY_COMMANDS for room a
 })
 
 test("CommandChannel: preserves structured data.reason on failed ack; omits data field when absent", async () => {
-  // Body search depends on this (A-3 round 2): an encrypted room and an
-  // old extension both reject with code "unsupported"; only the ack's
-  // data.reason tells them apart, and the merge layer reads it off the
-  // rejection error.
+  // A command refusal can include an optional typed reason.
   const ch = new CommandChannel({ acceptTimeoutMs: 1000 })
   const ws = fakeSocket()
   ch.attach(ws)
-  const p = ch.command("r", "search_session_bodies", {})
-  ch.ack({ id: ws.sent[0].id, ok: false, code: "unsupported", error: "This session is encrypted; body search is not supported", data: { unsupported: true, reason: "room_encrypted" } })
+  const p = ch.command("r", "export_session", {})
+  ch.ack({ id: ws.sent[0].id, ok: false, code: "unsupported", error: "This session is encrypted; this operation is unavailable", data: { unsupported: true, reason: "room_encrypted" } })
   await assert.rejects(p, (err) => {
     assert.equal(err.code, "unsupported")
     assert.deepEqual(err.data, { unsupported: true, reason: "room_encrypted" })
     return true
   })
-  const p2 = ch.command("r", "search_session_bodies", {})
+  const p2 = ch.command("r", "export_session", {})
   ch.ack({ id: ws.sent[1].id, ok: false, code: "unsupported", error: "unknown command" })
   await assert.rejects(p2, (err) => {
     assert.equal(err.code, "unsupported")
@@ -820,7 +820,9 @@ test("lazy send state machine: selecting does not send, submits once when online
 test("lazy send failure: keeps failure on bubble without restoring text or image into composer", () => {
   const source = (path) => readFileSync(new URL(path, import.meta.url), "utf8")
   const relay = source("../ui/src/relay/useRelay.ts")
-  assert.equal(relay.includes("restoreLazyDraft"), false, "no longer imports lazy draft rollback")
+  const failed = relay.slice(relay.indexOf("const failLazySend = useCallback"), relay.indexOf("failLazySendRef.current = failLazySend"))
+  assert.equal(failed.includes("restoreLazyDraft"), false, "delivery failure stays on the bubble")
+  assert.match(relay, /if \(restore\) setDraft\(restoreLazyDraft/, "cancelling an unsent start can recover text before access is withdrawn")
   assert.equal(relay.includes("restoreLazyImage"), false, "no longer imports lazy image rollback")
   assert.equal(relay.includes("restoreLazyComposer"), false, "no longer defines restoreLazyComposer")
   assert.match(relay, /send-failed[^\n]*drop: false/, "lazy send failure keeps failed bubble")
@@ -1029,7 +1031,7 @@ test("platformLabel: maps windows/macos/linux including legacy darwin/win32", ()
   assert.equal(platformLabel(undefined), "")
 })
 
-test("v4 handshake: auth carries proto/caps/client; missing proto treated as v3", () => {
+test("v5 handshake requires an explicit version, authenticated owner and roster", () => {
   const frame = authFrame("tok")
   assert.equal(frame.type, "auth")
   assert.equal(frame.role, "viewer")
@@ -1042,13 +1044,18 @@ test("v4 handshake: auth carries proto/caps/client; missing proto treated as v3"
   assert.ok(frame.caps.includes("prefs.sync"), "viewer syncs prefs_set, auth prefs snapshot, and prefs_changed")
   assert.ok(!frame.caps.includes("sync.v3") && !frame.caps.includes("room.label"), "local-only caps excluded")
 
-  assert.deepEqual(serverInfo({}), V3_SERVER)
-  assert.deepEqual(serverInfo({ proto: 3, caps: ["msg.cid"] }), V3_SERVER, "v3 relay caps are untrusted")
-  const v4 = serverInfo({ proto: 4, caps: ["err.v4", "msg.cid", 7, "", "msg.cid"] })
-  assert.deepEqual(v4, { proto: 4, caps: ["err.v4", "msg.cid"] })
-  assert.equal(hasCap(v4, "msg.cid"), true)
-  assert.equal(hasCap(v4, "device.token"), false)
-  assert.equal(hasCap(V3_SERVER, "err.v4"), false)
+  const hello = {
+    type: "auth_result", ok: true, proto: 5, auth: "token", requireAdminForCommands: false, boot: "test", accountId: "account", caps: ["err.v5", "msg.cid", "msg.cid"],
+    rooms: [], devices: [], inbox: [], cleanupPending: false, rosterRev: 1,
+  }
+  assert.equal(viewerHandshake({}), null)
+  assert.equal(viewerHandshake({ ...hello, proto: 4 }), null)
+  assert.equal(viewerHandshake({ ...hello, caps: ["msg.cid", 7] }), null)
+  const { server } = viewerHandshake(hello)
+  assert.deepEqual(server.caps, ["err.v5", "msg.cid"])
+  assert.equal(hasCap(server, "msg.cid"), true)
+  assert.equal(hasCap(server, "device.token"), false)
+  assert.equal(hasCap(SIGNED_OUT_SERVER, "err.v5"), false)
 })
 
 test("cid: matches [A-Za-z0-9_-]{1,64} and stays unique in bursts", () => {
@@ -1159,14 +1166,14 @@ test("roster: parses auth/paired, normalizes invalid values to null/false, defau
   const devices = devicesFromRoomList(
     [
       { id: "a", name: "Mac", platform: "macos", online: true, auth: "token", paired: true },
-      { id: "b", name: "PC", platform: "windows", online: true, auth: "legacy", paired: false },
+      { id: "b", name: "PC", platform: "windows", online: true, auth: "shared", paired: false },
       { id: "c", name: "Old", online: false, auth: "weird", paired: "yes" },
     ],
     [{ id: "r1", online: true }],
   )
   assert.deepEqual(
     devices.map((d) => [d.id, d.auth, d.paired]),
-    [["a", "token", true], ["b", "legacy", false], ["c", null, false], ["Unregistered device", null, false]],
+    [["a", "token", true], ["b", "shared", false], ["c", null, false], ["Unregistered device", null, false]],
   )
 })
 
@@ -1186,12 +1193,12 @@ test("pair code displays as XXXX-XXXX with shared Windows/macOS/Linux commands a
 
 test("device auth state copy and revoke eligibility; unregistered device cannot be revoked", () => {
   assert.deepEqual(deviceAuthState({ auth: "token", paired: true }), { text: "Paired", tone: "ok" })
-  assert.equal(deviceAuthState({ auth: "legacy", paired: true }).tone, "warn")
-  assert.equal(deviceAuthState({ auth: "legacy", paired: false }).text, "Connected with old token; not paired")
+  assert.equal(deviceAuthState({ auth: "shared", paired: true }).tone, "warn")
+  assert.equal(deviceAuthState({ auth: "shared", paired: false }).text, "Using a shared token without device pairing")
   assert.deepEqual(deviceAuthState({ auth: null, paired: false }), { text: "Not paired", tone: "muted" })
   assert.equal(canRevoke({ id: "a", auth: null, paired: true }), true)
   assert.equal(canRevoke({ id: "a", auth: "token", paired: false }), true)
-  assert.equal(canRevoke({ id: "a", auth: "legacy", paired: false }), false)
+  assert.equal(canRevoke({ id: "a", auth: "shared", paired: false }), false)
   assert.equal(canRevoke({ id: "a", auth: "key", paired: false }), true)
   assert.equal(canRevoke({ id: "a", auth: null, paired: false, keyFp: "a1b2" }), true)
   assert.equal(canRevoke({ id: "Unregistered device", auth: null, paired: true }), false)
@@ -1233,14 +1240,14 @@ test("admin token: empty disables admin actions; admin_required maps to readable
   assert.equal(adminTokenReady(""), false)
   assert.equal(adminTokenReady("   "), false)
   assert.equal(adminTokenReady("secret"), true)
-  assert.match(ADMIN_TOKEN_COPY.hint, /local browser/)
+  assert.match(ADMIN_TOKEN_COPY.hint, /only available in this tab/i)
   assert.match(ADMIN_TOKEN_COPY.required, /pairing codes|revoke devices/)
   assert.equal(adminTokenErrorText({ code: "admin_required" }), ADMIN_TOKEN_COPY.invalid)
   assert.match(ADMIN_TOKEN_COPY.invalid, /incorrect\/not configured/)
   assert.match(adminTokenErrorText({ code: "timeout" }), /No response from local device/)
 })
 
-test("device management wiring: admin token stored locally only for the authenticated server; empty token blocks frames", async () => {
+test("device management uses the current tab only and rejects empty access tokens", async () => {
 
   const deviceAdmin = readFileSync(new URL("../ui/src/relay/useRelayDeviceAdmin.ts", import.meta.url), "utf8")
   const { LoginSession } = await import("../ui/src/relay/loginSession.ts")
@@ -1251,7 +1258,9 @@ test("device management wiring: admin token stored locally only for the authenti
   login.begin("", endpoint)
   login.accept(endpoint, "viewer")
   login.setAdmin("local-only")
-  assert.equal(new LoginSession(storage, endpoint).admin, "local-only")
+  assert.equal(login.admin, "local-only")
+  assert.equal(new LoginSession(storage, endpoint).admin, "")
+  assert.ok(!JSON.stringify([...map]).includes("local-only"))
   assert.equal(new LoginSession(storage, "ws://127.0.0.1:7003/").admin, "")
   assert.equal(map.has(ADMIN_TOKEN_STORAGE_KEY), false, "no standalone admin credential is written")
   login.setAdmin("")
@@ -1954,12 +1963,9 @@ test("attention pipeline wiring (F3 / B-1, B-2, B-3, B-8): edges logged before f
   const source = (path) => readFileSync(new URL(path, import.meta.url), "utf8")
   const relay = source("../ui/src/relay/useRelay.ts")
 
-  // B-1: roster edges fed in two places (auth_result + room_list); off-room event edge logging must run before room filter return
-  assert.equal(
-    (relay.match(/trackRoomListEdges\(roomTurnTrackerRef\.current, list, roomRef\.current, Date\.now\(\), Array\.isArray\(msg\.inbox\)\)/g) || []).length,
-    2,
-    "both auth and room_list feed roster edges",
-  )
+  assert.match(relay, /trackRoomListEdges\(roomTurnTrackerRef\.current, list, roomRef\.current, Date\.now\(\), true\)/)
+  assert.match(relay, /const \{ list, openCapped, nextDevices, withdrawn \} = publishRoster\(roster\)/)
+  assert.match(relay, /const \{ list, previous, nextDevices, withdrawn \} = publishRoster\(msg\)/)
   const edgeAt = relay.indexOf("trackRoomEventEdge(roomTurnTrackerRef")
   const filterAt = relay.indexOf("if (msg.room && msg.room !== roomRef.current) return")
   assert.ok(edgeAt > 0 && filterAt > edgeAt, "off-room event edge logging runs before room filter returns")
@@ -1981,12 +1987,11 @@ test("attention recovery wiring (R3-1): roster dual seed, room_attention handled
   const source = (path) => readFileSync(new URL(path, import.meta.url), "utf8")
   const relay = source("../ui/src/relay/useRelay.ts")
 
-  // Both roster reducers (auth_result + room_list) consume the relay summary from the same roster right after edge tracking
-  assert.equal((relay.match(/roomTurnSeedsOf\(msg\.rooms\)/g) || []).length, 2, "both auth and room_list feed roster seeds")
-  // Seed merging goes solely through seedRoomTurnEnds (no ad-hoc merge): exactly six call sites --
-  // two roster sites + one room_attention frame + three inbox ledger sites (D-§1: auth/room_list inbox
-  // snapshots + inbox_update delta; ledger turn entries share the fill-gaps-only rule with roster summaries)
-  assert.equal((relay.match(/seedRoomTurnEnds\(/g) || []).length, 6, "single seed merge entrypoint with exactly six call sites")
+  // The same atomic projection is used for the auth response, a new
+  // snapshot and a merged update. No independent inbox write can race it.
+  assert.match(relay, /seedRoomTurnEnds\(tracker, roomTurnSeedsOf\(rawRooms\), roomRef.current\)/)
+  assert.match(relay, /seedRoomTurnEnds\(tracker, inboxTurnSeedsOf\(entries\), roomRef.current\)/)
+  assert.doesNotMatch(relay, /type === "inbox_update"/)
   // room_attention sits alongside room_offline: must run before room filter return (concerns another room)
   const attentionAt = relay.indexOf('type === "room_attention"')
   const filterAt = relay.indexOf("if (msg.room && msg.room !== roomRef.current) return")
@@ -2193,11 +2198,15 @@ test("P1 wiring: useRelay exposes getFile/getHostDiag; Inspector file view uses 
   const source = (path) => readFileSync(new URL(path, import.meta.url), "utf8")
   const relay = source("../ui/src/relay/useRelay.ts")
 
-  // useRelay: empty path rejected locally; both commands go through runCommand; Relay type exposes both APIs.
-  assert.match(relay, /const getFile = useCallback/)
+  const preview = source("../ui/src/relay/useRelayFilePreview.ts")
+  assert.match(relay, /useRelayFilePreview\(\{/)
+  // File commands bind their exact session and only the current loader may publish.
+  assert.match(preview, /const getFile = useCallback/)
   assert.match(relay, /const getHostDiag = useCallback/)
-  assert.match(relay, /if \(!target\) throw new RelayError\("path_required"/)
-  assert.match(relay, /runCommand\("get_file", \{ path: target \}\)/)
+  assert.match(preview, /if \(!target\) throw new RelayError\("path_required"/)
+  assert.match(preview, /runCommand\("get_file", args, sessionId\)/)
+  assert.match(preview, /readFilePreview\(scope, \{ command: "get_file", path: target,/)
+  assert.match(preview, /readFilePreview\(scope, \{ command: "get_image", entryId: id, blockIndex \}/)
   assert.match(relay, /runCommand\("get_host_diag"\)/)
   assert.match(relay, /runDeviceCommand\(deviceId, "get_host_diag"\)/, "roster mode addresses by device so diagnostics work without an active session")
   assert.match(relay, /\n\s+getFile,\n/)
@@ -2995,33 +3004,21 @@ test("tree jump mode: defaults to direct; summarize:true only when explicitly ch
 
 })
 
-test("session menu: unloaded sessions allow rename/export/cold fork; tree/compact/clone still require active session", () => {
-
-  const relay = readFileSync(new URL("../ui/src/relay/useRelay.ts", import.meta.url), "utf8")
-  const files = readFileSync(new URL("../ui/src/relay/useRelayFileCommands.ts", import.meta.url), "utf8")
-  assert.match(files, /sessionId: row\.id/, "file operations include the indexed session identity")
-  assert.match(files, /runDeviceCommand\(deviceId, "rename_session_file", \{ \.\.\.targetFile\(deviceId, target\), name: next \}\)/)
-  assert.match(files, /runDeviceCommand\(deviceId, "export_session_file", \{ \.\.\.targetFile\(deviceId, target\), format \}\)/)
-  assert.match(files, /runDeviceCommand\(deviceId, "fork_session_file", \{ \.\.\.targetFile\(deviceId, target\) \}\)/)
-  assert.match(relay, /if \(!deviceModeRef\.current\) throw new RelayError\("unsupported"/, "legacy relay explicitly rejects instead of faking success")
-  assert.match(files, /upsertSessionRow\(deviceId, \{ \.\.\.row, name: actual \}\)/, "session list updates immediately after rename")
-  assert.match(files, /upsertSessionRow\(deviceId, sessionFileRow\(rec\.session\)\)/, "new session appears in list immediately after cold fork")
-  assert.match(relay, /\n\s+renameSessionFile,\n\s+exportSessionFile,\n\s+forkSessionFile,\n/, "all three entrypoints exported")
-})
-
-test("unloaded session dialogs: rename/export/cold fork read target file directly without requiring load", () => {
-
-  const commands = readFileSync(new URL("../relay/commands.js", import.meta.url), "utf8")
-  assert.match(commands, /INACTIVE_SESSION_COMMANDS = new Set\(\["rename_session_file", "export_session_file", "fork_session_file"\]\)/)
-  assert.match(commands, /command === "navigate_tree" && args && args\.summarize === true\) return 120000/)
-  const viewer = readFileSync(new URL("../relay/viewer.js", import.meta.url), "utf8")
-  assert.match(viewer, /INACTIVE_SESSION_COMMANDS\.has\(cmdName\) && DEVICE_COMMANDS\.has\(cmdName\)/, "reaches device even without active room")
-  // P2-1 (spec D8): first locate same-cwd online room via index row cwd (sessions in other projects must not go to active room);
-  // fall back to active room -> any online room when row is missing or no online room matches cwd.
-  assert.match(viewer, /targetRoom = onlineRoomByCwd\(deviceId, row\.cwd, dev\.platform \|\| ""\)/, "P2-1: select same-cwd room by index row cwd")
-  assert.match(viewer, /const active = dev\.activeRoomId \? rooms\.peek\(dev\.activeRoomId\) : null/, "fall back to active room")
-  assert.match(viewer, /if \(!local\) \{[\s\S]{0,300}?device_no_active_session/, "explicitly errors when no extension connection instead of falling through to attach window")
-  assert.match(viewer, /runCommand\(ws, msg, targetRoom, local, extra\)/, "inactive commands route to target cwd room connection (P2-1; empty targetRoom matches legacy behavior)")
+test("inactive session reads and mutations have separate, closed and path-free contracts", async () => {
+  const { isMutationFrame, isQueryFrame } = await import("../ui/src/relay/data/contract.generated.ts")
+  const target = { accessRevision: "a".repeat(32), deviceId: "desk", sessionId: "entry", clearedAt: 0, fileRevision: "observed" }
+  for (const [op, fields] of [["sessions.rename", { name: "Edited" }], ["sessions.fork", {}],
+    ["sessions.delete", { requireTrash: true }], ["sessions.export", { format: "jsonl" }]]) {
+    const params = { ...target, ...fields }
+    const check = op === "sessions.export" ? isQueryFrame : isMutationFrame
+    const base = op === "sessions.export" ? { type: "query" } : { type: "mutation", idempotencyKey: "x".repeat(32) }
+    const valid = { ...base, op, params, id: "viewer-1" }
+    assert.ok(check(valid))
+    for (const patch of [{ sessionPath: "/not/accepted" }, { path: "/not/accepted" }, { fileRevision: null },
+      { deviceId: undefined }, { sessionId: "" }, { clearedAt: undefined }, { accessRevision: undefined }, { accessRevision: "A".repeat(32) }]) {
+      assert.equal(check({ ...valid, params: { ...params, ...patch } }), false)
+    }
+  }
 })
 
 test("CommandChannel: a resend transport failure is unknown after a successful send, never offline", async () => {

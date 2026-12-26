@@ -6,6 +6,7 @@
 // crypto.dialog never breaks, and no-cap connections only ever receive the
 // downgrade form (no text envelopes, no sealed titles, no answerable).
 "use strict";
+const { observeRoster, rosterQuery } = require("./helpers/observe-roster.cjs");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -15,16 +16,16 @@ const WebSocket = require("ws");
 const { startRelay } = require("../relay/server.js");
 const { RELAY_CAPS, parseHello } = require("../relay/wire.js");
 const { InboxStore } = require("../relay/inbox.js");
-const proto = require("../protocol/v4.json");
+const proto = require("../protocol/v5.json");
 
 const LOCAL_TOKEN = "bplus-s0-local-token";
 const VIEWER_TOKEN = "bplus-s0-viewer-token";
 const ROOM = "room-bplus-1";
 const ROOM2 = "room-bplus-2";
 
-const FULL_CAPS = ["err.v4", "msg.cid", "dialog.respond", "dialog.multiselect", "room.dialogs", "room.inbox", "crypto.dialog"];
-const NOCAP_CAPS = ["err.v4", "msg.cid", "dialog.respond", "dialog.multiselect", "room.dialogs", "room.inbox"];
-const READONLY_CAPS = ["err.v4", "room.dialogs", "room.inbox", "crypto.dialog"];
+const FULL_CAPS = ["err.v5", "msg.cid", "dialog.respond", "dialog.multiselect", "room.dialogs", "room.inbox", "crypto.dialog"];
+const NOCAP_CAPS = ["err.v5", "msg.cid", "dialog.respond", "dialog.multiselect", "room.dialogs", "room.inbox"];
+const READONLY_CAPS = ["err.v5", "room.dialogs", "room.inbox", "crypto.dialog"];
 
 const TEXT_ENC = { enc: 1, ct: "BPLUS-TEXT-CT-0001" };
 const TITLE_ENC = { enc: 1, ct: "BPLUS-TITLE-CT-0001" };
@@ -54,8 +55,9 @@ function client(port) {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/`);
   const frames = [];
   const waiters = [];
+  const observe = observeRoster()
   ws.on("message", (data) => {
-    const msg = JSON.parse(data.toString());
+    const msg = observe(JSON.parse(data.toString()));
     frames.push(msg);
     for (const w of [...waiters]) {
       if (!w.pred(msg)) continue;
@@ -103,7 +105,7 @@ function client(port) {
 async function extensionRoom(relay, roomId) {
   const c = client(relay.localPort);
   await c.opened;
-  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN });
+  c.send({ type: "auth", proto: 5, role: "local", token: LOCAL_TOKEN });
   await c.type("auth_result");
   c.send({ type: "room_register", room: { id: roomId, label: roomId, cwd: "/tmp", epoch: 1, instance: "inst-" + roomId } });
   await c.type("room_registered");
@@ -113,7 +115,7 @@ async function extensionRoom(relay, roomId) {
 async function viewer(relay, caps) {
   const v = client(relay.viewerPort);
   await v.opened;
-  const hello = { type: "auth", role: "viewer", token: VIEWER_TOKEN };
+  const hello = { type: "auth", proto: 5, role: "viewer", token: VIEWER_TOKEN };
   if (Array.isArray(caps)) hello.caps = caps;
   v.send(hello);
   const auth = await v.type("auth_result");
@@ -136,7 +138,7 @@ const sealedOpen = (dialogId, extra = {}) => ({
 
 const isOpenFor = (id) => (f) => f.type === "room_event" && f.event && f.event.type === "dialog_open" && f.event.dialogId === id;
 const waitingFor = (room, id) => (f) => f.type === "room_waiting" && f.room === room && Array.isArray(f.waiting) && f.waiting.some((w) => w.dialogId === id);
-const inboxUpsertFor = (key) => (f) => f.type === "inbox_update" && (f.upserts || []).some((e) => e.key === key);
+const inboxUpsertFor = (key) => (f) => f.type === "roster" && (f.upserts || []).some((e) => e.key === key);
 
 /* ---------- 1) protocol registration & negotiation ---------- */
 
@@ -150,9 +152,9 @@ test("protocol: crypto.dialog cap, limits, RELAY_CAPS, hello filtering", () => {
   assert.ok(RELAY_CAPS.includes("crypto.dialog"), "relay advertises crypto.dialog once the pipe exists");
   // Negotiation: the cap survives hello filtering when declared, and a hello
   // without it parses exactly as before (nothing explodes either way).
-  assert.ok(parseHello({ proto: 4, caps: ["crypto.dialog"] }).caps.has("crypto.dialog"));
-  assert.ok(!parseHello({ proto: 4, caps: ["dialog.respond"] }).caps.has("crypto.dialog"));
-  assert.ok(!parseHello({ proto: 4 }).caps.has("crypto.dialog"));
+  assert.ok(parseHello({ proto: 5, caps: ["crypto.dialog"] }).caps.has("crypto.dialog"));
+  assert.ok(!parseHello({ proto: 5, caps: ["dialog.respond"] }).caps.has("crypto.dialog"));
+  assert.ok(!parseHello({ proto: 5 }).caps.has("crypto.dialog"));
 });
 
 test("inbox ledger: titleEnc whitelisted for dialog and ask entries, capped, round-trips", () => {
@@ -380,23 +382,21 @@ test("waiting summary and inbox ledger carry titleEnc; no-cap connections get ne
   assert.ok(eNo && !("titleEnc" in eNo) && !("title" in eNo) && !("answerable" in eNo));
 
   // room_list view: same split.
-  full.v.send({ type: "list_rooms" });
-  const listFull = await full.v.type("room_list", (f) => (f.rooms || []).some((r) => r.id === ROOM && (r.waiting || []).length));
+  full.v.send(rosterQuery());
+  const listFull = await full.v.type("roster", (f) => (f.rooms || []).some((r) => r.id === ROOM && (r.waiting || []).length));
   const lwFull = listFull.rooms.find((r) => r.id === ROOM).waiting.find((x) => x.dialogId === "dlg-w1");
   assert.equal(lwFull.titleEnc, TITLE_ENC.ct);
-  nocap.v.send({ type: "list_rooms" });
-  const listNo = await nocap.v.type("room_list", (f) => (f.rooms || []).some((r) => r.id === ROOM && (r.waiting || []).length));
+  nocap.v.send(rosterQuery());
+  const listNo = await nocap.v.type("roster", (f) => (f.rooms || []).some((r) => r.id === ROOM && (r.waiting || []).length));
   const lwNo = listNo.rooms.find((r) => r.id === ROOM).waiting.find((x) => x.dialogId === "dlg-w1");
   assert.ok(lwNo && !("titleEnc" in lwNo) && !("answerable" in lwNo));
 
   // Inbox ledger: full viewer sees titleEnc on the upsert and on disk;
   // the no-cap viewer sees the entry with neither titleEnc nor answerable.
-  const upFull = await full.v.wait(inboxUpsertFor("dialog:room-bplus-1:dlg-w1"), 3000, "inbox upsert (full)");
-  const ieFull = upFull.upserts.find((e) => e.key === "dialog:room-bplus-1:dlg-w1");
+  const ieFull = listFull.inbox.find((e) => e.key === "dialog:room-bplus-1:dlg-w1");
   assert.equal(ieFull.titleEnc, TITLE_ENC.ct);
   assert.ok(!("title" in ieFull));
-  const upNo = await nocap.v.wait(inboxUpsertFor("dialog:room-bplus-1:dlg-w1"), 3000, "inbox upsert (nocap)");
-  const ieNo = upNo.upserts.find((e) => e.key === "dialog:room-bplus-1:dlg-w1");
+  const ieNo = listNo.inbox.find((e) => e.key === "dialog:room-bplus-1:dlg-w1");
   assert.ok(ieNo && !("titleEnc" in ieNo) && !("answerable" in ieNo));
 
   const accountsDir = path.join(dataDir, "accounts");
@@ -572,8 +572,8 @@ test("plaintext dialog_open: every surface behaves exactly as before (no titleEn
   assert.ok(!("titleEnc" in ie));
   // The cap-less legacy viewer still gets its auth and room list untouched.
   assert.equal(legacy.auth.ok, true);
-  legacy.v.send({ type: "list_rooms" });
-  const list = await legacy.v.type("room_list");
+  legacy.v.send(rosterQuery());
+  const list = await legacy.v.type("roster");
   const roomEntry = list.rooms.find((r) => r.id === ROOM);
   assert.ok(roomEntry && !("waiting" in roomEntry), "legacy room_list keeps the pre-dialogs shape");
 });

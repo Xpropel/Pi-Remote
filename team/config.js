@@ -15,10 +15,9 @@ const DEFAULT_TEAM_CONFIG = Object.freeze({
   allowedOrigins: [],
   trustProxy: false,
   securityHeaders: true,
-  // Optional extra admin key re-verification (default false for convenience).
-  // When false, admin mutations omit proof safely (if proof IS supplied, it is still strictly verified).
-  // When true, every admin mutation must include a valid proof matching the acting admin's key.
-  requireAdminProof: false,
+  // Recheck the acting member's key on admin writes and thread deletion.
+  // Host replacement always needs fresh proof, even with an explicit opt-out.
+  requireAdminProof: true,
   rateLimitMax: 20,
   rateLimitWindowMs: 60_000,
 });

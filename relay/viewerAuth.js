@@ -30,7 +30,7 @@ function createAdminGate(config, viewerRowSafe) {
   /**
    * adminSig track (design §7): instead of the adminToken, a registered, admin-flagged,
    * non-revoked viewer signs the management frame with its VIK. The signed payload is
-   * pinned in pairing.adminPayload and documented in protocol/v4.json (crypto.auth).
+   * pinned in pairing.adminPayload and documented in protocol/v5.json (crypto.auth).
    * H-6: adminSig is ONLY accepted on a key-authenticated connection bound to the
    * signer's viewerId (never on viewerToken-only sockets), and supports optional
    * adminTs / adminNonce freshness & replay protection when present.
@@ -79,8 +79,9 @@ function createAdminGate(config, viewerRowSafe) {
 
   /** Dual-track admin gate for management frames: adminToken OR adminSig. On failure
    *  the ack shape and code are exactly the token track's (admin_required). */
+  const authorizeAdmin = (socket, frame) => adminAuthorized(config, frame) || adminSigAuthorized(socket, frame);
   const rejectAdminAny = (socket, frame) => {
-    if (adminAuthorized(config, frame) || adminSigAuthorized(socket, frame)) return false;
+    if (authorizeAdmin(socket, frame)) return false;
     const origId = frame.id ? String(frame.id) : null;
     const label = frame.command ? `${frame.type} (${frame.command})` : frame.type;
     log("admin command rejected (neither adminToken nor adminSig passed):", label);
@@ -88,7 +89,7 @@ function createAdminGate(config, viewerRowSafe) {
     return true;
   };
 
-  return { rejectAdminAny };
+  return { rejectAdminAny, authorizeAdmin };
 }
 
 function createAuthThrottle(config) {

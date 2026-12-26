@@ -55,16 +55,18 @@ test("Extensions page: 5 groups, exact copy, resource read/write unlocked, real 
     "No packages installed",
     "Add package",
   ]) {
-    assert.ok(extensions.includes(copy) || extensionsLogic.includes(copy), `Extensions page missing copy: ${copy}`)
+    assert.ok(extensions.includes(copy) || extensionsLogic.includes(copy) || PAGE("McpServers.tsx").includes(copy), `Extensions page missing copy: ${copy}`)
   }
   assert.match(extensions, /get_commands/)
-  assert.match(extensions, /get_mcp_servers/)
+  assert.match(extensions, /<McpServers/)
+  assert.match(extensions, /settingsRoomReady\(relay\)/, "runtime commands require a live room")
+  assert.doesNotMatch(PAGE("McpServers.tsx"), /connected|Not connected|settingsRunCommand/)
   assert.match(extensions, /useSettingsDocument/)
   assert.doesNotMatch(extensions, /act\.setPref\("/, "Extensions page has no browser-local prefs")
   assert.doesNotMatch(extensions, /localStorage/)
 })
 
-test("Extensions data layer: dedupes and strips builtins, manual-only flag, MCP manifest and status text", () => {
+test("Extensions data layer: dedupes and strips builtins, manual-only flag and skill state", () => {
   const commands = ext.hostCommandsOf({
     commands: [
       { name: "review", description: "Code review", source: "prompt" },
@@ -94,21 +96,6 @@ test("Extensions data layer: dedupes and strips builtins, manual-only flag, MCP 
   assert.equal(ext.skillCommandsEnabledOf({ settings: { enableSkillCommands: false } }), false)
   assert.equal(ext.skillCommandsEnabledOf({ settings: {} }), true, "defaults enabled when toggle is absent")
 
-  const servers = ext.mcpServersOf({
-    servers: [
-      { name: "github", transport: "stdio", exposure: "direct", enabled: true, connected: true, toolCount: 12 },
-      { name: "filesystem", exposure: "search", connected: false },
-      { count: 1 },
-      "nope",
-    ],
-  })
-  assert.deepEqual(servers.map((server) => server.name), ["github", "filesystem"])
-  assert.equal(ext.mcpStatusTextOf(servers[0]), "Connected · Tools available directly")
-  assert.equal(ext.mcpStatusTextOf(servers[1]), "Not connected · Find tools on demand")
-  assert.equal(ext.mcpToneOf(servers[0]), "online")
-  assert.equal(ext.mcpToneOf(servers[1]), "offline")
-  assert.equal(ext.mcpExposureTextOf("direct"), "Tools available directly")
-  assert.equal(ext.mcpExposureTextOf("callable"), "Find tools on demand")
 })
 
 test("Devices page: live roster / latency / test connection / local default device", () => {

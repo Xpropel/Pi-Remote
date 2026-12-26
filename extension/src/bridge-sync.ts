@@ -8,9 +8,8 @@ import { replayMessageReceipts } from "./bridge-queue";
 import { bridgePrefetchMessageFiles, bridgeInvalidateFileCacheForTool } from "./file-prefetch";
 import { NOTIFY_PROJECTED, OVERSIZE_STRING_KEEP, hashOf, mirrorMessages, projectEvent, projectNotifyEvent, shrinkDeep, stoppedMarkable, truncateStringsDeep } from "./event-projection";
 import { contentHashOf, decryptTextCt, remoteHashOf, sealBody, shrinkImagesWithBudget, signAuthChallenge } from "./crypto";
-import { piSessionSources } from "./session-files";
-import { usageEmptySnapshot, usageScanSnapshot } from "./usage-scanner";
 import { profileRuntimeOverrides } from "./config-io";
+import { canShareSession } from "./session-files";
 import { settingsAgentDir, settingsFilePath, settingsReadFile } from "./config-bridge";
 
 export function bridgeRoomPayload(bridge: any) {
@@ -177,12 +176,11 @@ export function bridgeBindSession(bridge: any, ctx: any, opts?: { preserveContex
   try {
     bridge.ctx = ctx;
     const sm = ctx?.sessionManager;
-    const id = sm?.sessionId || sm?.sessionFile || null;
+    const id = sm?.sessionId || sm?.getSessionId?.() || sm?.sessionFile || null;
     if (!id) {
       log("Could not obtain sessionId; skipping bind");
       return;
     }
-    const previousId = bridge.roomId;
     const changed = id !== bridge.roomId;
     if (!opts?.preserveContextDirty && changed) {
       bridge.clearSessionContextDirty();
@@ -217,14 +215,16 @@ export function bridgeBindSession(bridge: any, ctx: any, opts?: { preserveContex
       bridge.lastReplyAt = 0;
       bridgeCancelIdleKill(bridge);
     }
-    bridge.cwd = sm?.cwd || ctx?.cwd || null;
+    bridge.cwd = sm?.getCwd?.() || sm?.cwd || ctx?.cwd || null;
+    const blocked = bridge.shareBlocked;
+    if (!canShareSession(bridge)) return;
+    if (blocked && !bridge.closing) bridge.evaluateGate("session access");
     const name = (sm && typeof sm.getSessionName === "function" ? sm.getSessionName() : null) || (bridge.pi && typeof bridge.pi.getSessionName === "function" ? bridge.pi.getSessionName() : null) || null;
     bridge.sessionName = name ? String(name) : null;
-    bridge.nameDirty = true;
     log("Bound session:", bridge.roomId, bridge.sessionName ? `(${bridge.sessionName})` : "");
     bridge.requestSync(changed ? "session_switch" : "bind", true);
     bridge.pushUsage("bind");
-    try { bridge.noteSessionBound(changed, previousId); } catch (err: any) { log("Manifest report scheduling failed:", err?.message); }
+    bridge.noteSessionBound();
     // Install dialog tap after session_start (host has called setUIContext): observe layer, transparent locally
     try { bridge.installDialogTap(); } catch (err: any) { log("dialog tap install scheduling failed:", err?.message); }
     // ask_user active set is session-scoped: replay switch intent and conflict check on each session
@@ -244,29 +244,29 @@ export function bridgeMirror(bridge: any): any[] | null {
 
 /** Request sync: register=true sends room_register (bind/epoch/reconnect), else lightweight sync.
  *  After relay replies room_registered {msgCount, firstHash, lastHash}, syncSnapshot decides what to send.
- *  Older relays that don't reply fall back to a full snapshot after timeout. */
+ *  Re-establish ownership rather than seeding an unconfirmed room. */
 export function bridgeRequestSync(bridge: any, reason: string, register = false) {
   // Pre-auth calls must not emit room_register/sync either: until
   // auth_result ok the relay has not accepted this connection (the
   // post-auth catch-up in onAuthSuccess re-registers the current room,
   // so nothing is lost by waiting).
-  if (!bridge.roomId || !bridge.connected || !bridge.authed) return;
+  if (!bridge.roomId || !bridge.connected || !bridge.authed || !canShareSession(bridge)) return;
   bridge.flushPending();
-  if (register || !bridge.relayV3) bridge.send({ type: "room_register", room: bridge.roomPayload() }, { essential: true });
+  if (register) bridge.send({ type: "room_register", room: bridge.roomPayload() }, { essential: true });
   else bridge.send({ type: "sync", room: bridge.roomId }, { essential: true });
   if (bridge.syncTimer) clearTimeout(bridge.syncTimer);
+  const { ws, gen, roomId } = bridge;
   bridge.syncTimer = setTimeout(() => {
     bridge.syncTimer = null;
-    log("relay did not reply room_registered; pushing full snapshot (", reason, ")");
-    bridge.pushSnapshot(reason);
-    bridge.pushTaskList();
-    bridge.publishRemoteQueue();
-  }, bridge.relayV3 ? 5000 : 2500);
+    if (bridge.ws !== ws || bridge.gen !== gen || bridge.roomId !== roomId || !bridge.authed) return;
+    bridge.reviveConnection("No session synchronization response for " + reason);
+  }, 5000);
+  bridge.syncTimer.unref?.();
 }
 
 /** Debounced sync probe: terminal `!cmd` (bashExecution) and flushed pending messages skip message_end, so verify by hash afterward. */
 export function bridgeScheduleProbe(bridge: any, ms: number) {
-  if (!bridge.relayV3 || !bridge.roomId) return;
+  if (!bridge.authed || !bridge.roomId) return;
   if (bridge.probeTimer) clearTimeout(bridge.probeTimer);
   bridge.probeTimer = setTimeout(() => {
     bridge.probeTimer = null;
@@ -778,17 +778,17 @@ export function bridgeForward(bridge: any, event: any, translate = true) {
   else if (t === "bash_execution_update") bridge.scheduleProbe(1500);
   // Update live usage totals after assistant message or compaction
   if (t === "compaction_end" || (t === "message_end" && event.message && event.message.role === "assistant")) bridge.pushUsage();
+  if (t === "model_select" || t === "thinking_level_changed" || t === "thinking_level_select" ||
+      t === "session_tree" || t === "compaction_end" || t === "session_compact") bridge.sessionChanged();
   if (t === "session_info_changed") {
     bridge.sessionName = event.name ? String(event.name) : null;
-    bridge.nameDirty = true;
     // Rename only needs lightweight room_label rather than full room_register
     // Pre-auth the label send waits: the name rides the next room_register
     // payload anyway (onAuthSuccess re-registers with the current name).
     if (bridge.roomId && bridge.authed) {
-      if (bridge.noRoomLabel) bridge.send({ type: "room_register", room: bridge.roomPayload() });
-      else bridge.send({ type: "room_label", room: bridge.roomId, label: bridge.roomPayload().label, sessionName: bridge.sessionName || null });
+      bridge.send({ type: "room_label", room: bridge.roomId, label: bridge.roomPayload().label, sessionName: bridge.sessionName || null });
     }
-    if (bridge.roomId) bridge.enqueueManifest({ ids: [bridge.roomId] });
+    bridge.sessionChanged();
   }
   if (translate) {
     try { bridgeTrackSyntheticRetry(bridge, event); } catch (e: any) { log("Retry status tracking failed:", e?.message); }
@@ -862,52 +862,8 @@ export function bridgeRetryAuthLater(bridge: any, code: string, error: any) {
   bridge.scheduleReconnect();
 }
 
-/** A cancelled refresh cannot publish a partial usage cache, respond on
- * another connection, or delay the next reader with queued work. */
-export function bridgeRefreshUsage(bridge: any, msg: any): Promise<any> {
-  const requestId = typeof msg?.requestId === "string" ? msg.requestId : "";
-  const deviceId = String((process.env.PI_REMOTE_DEVICE_ID || "").trim());
-  if (!bridge.authed || !bridge.connected || (msg?.deviceId && msg.deviceId !== deviceId)) return Promise.resolve();
-  const socket = bridge.ws;
-  const prior = bridge.usageReads.get(requestId);
-  if (prior && prior.socket === socket && !prior.controller.signal.aborted) return bridge.usageQueue;
-  prior?.controller.abort();
-  const controller = new AbortController();
-  const read = { deviceId, socket, controller };
-  bridge.usageReads.set(requestId, read);
-  const current = () => bridge.ws === socket && bridge.authed && bridge.connected &&
-    !controller.signal.aborted && bridge.usageReads.get(requestId) === read;
-  bridge.usageQueue = bridge.usageQueue.then(async () => {
-    if (!current()) return;
-    let snapshot: any = null;
-    try {
-      const result = await usageScanSnapshot({ deviceId: deviceId || undefined, sources: piSessionSources(bridge), signal: controller.signal });
-      snapshot = result && result.snapshot;
-    } catch (e: any) {
-      if (!current()) return;
-      log("Usage refresh failed (returning empty snapshot):", e?.message);
-    }
-    if (!current()) return;
-    if (!snapshot) snapshot = usageEmptySnapshot({ deviceId: deviceId || undefined });
-    bridge.send({ type: "usage_snapshot", deviceId, requestId, snapshot });
-  }).catch((e: any) => { log("Usage refresh queue error:", e?.message); }).finally(() => {
-    if (bridge.usageReads.get(requestId) === read) bridge.usageReads.delete(requestId);
-  });
-  return bridge.usageQueue;
-}
-
-/** Post-auth catch-up, run exactly once per connection from the
- *  auth_result ok branch: re-register the room and re-push busy state,
- *  usage and the session manifest. This block used to run in onopen,
- *  right behind the auth frame -- safe for token auth (the relay
- *  authenticates synchronously while reading the auth frame) but fatal
- *  for key auth, whose challenge round trip leaves the connection
- *  unauthenticated for a full RTT: the followers arrived pre-auth, the
- *  relay treated them as an auth failure, and this bridge latched
- *  authFailed on the strength of a frame that was never a credential
- *  check. It must go through room_register, not the lightweight sync:
- *  a fresh relay-side connection has no room binding yet (the relay may
- *  have restarted), so a bare sync would be ignored. */
+/** Register once per authenticated socket before any room data, including
+ * session-change hints. A challenge can take an extra round trip. */
 export function bridgeOnAuthSuccess(bridge: any) {
   if (bridge.authReplayDone) return;
   bridge.authReplayDone = true;
@@ -916,19 +872,29 @@ export function bridgeOnAuthSuccess(bridge: any) {
   bridge.send({ type: "state", room: bridge.roomId, busy: bridge.busy });
   bridge._lastUsagePayload = "";
   bridge.pushUsage("reconnect");
-  bridge.manifestArmed = true;
-  bridge.enqueueManifest({ full: true });
+  bridge.sessionChanged();
 }
 
 export function bridgeHandle(bridge: any, msg: any) {
+  if (bridge.shareBlocked || (["message", "dialog_answer"].includes(msg?.type) && !canShareSession(bridge))) return;
   if (!msg || typeof msg.type !== "string") return;
   if (msg.type === "auth_result") {
     bridge.clearAuthDeadline();
-    bridge.authed = !!msg.ok;
-    if (!msg.ok) {
+    bridge.authed = false;
+    const expected = bridge.authExpected ?? (bridge.deviceKey ?
+      { auth: "key", deviceId: bridge.deviceKey.deviceId } : { auth: "shared" });
+    if (msg.ok === true && (msg.proto !== PROTOCOL.proto || typeof msg.boot !== "string" ||
+        !/^[a-f0-9]{12}$/.test(msg.boot) || !Array.isArray(msg.caps) || !msg.caps.every((cap: any) => typeof cap === "string") ||
+        msg.accountId !== deviceIdentity().accountId || msg.auth !== expected.auth || msg.deviceId !== expected.deviceId)) {
+      bridge.authFailed = true;
+      log("This relay or account does not match the installed Pi extension. Check the personal installation.");
+      try { bridge.ws?.close(4001, "incompatible relay"); } catch {}
+      return;
+    }
+    if (msg.ok !== true) {
       const code = typeof msg.code === "string" ? msg.code : "";
       const known = !!code && Object.prototype.hasOwnProperty.call(PROTOCOL.errors, code);
-      // Prefer explicit retryable flag from relay; fall back to protocol table for older relays.
+      // An explicit retry policy from the server overrides the default for this code.
       const retryable = typeof msg.retryable === "boolean"
         ? msg.retryable
         : !!(known && (PROTOCOL.errors as any)[code].retryable);
@@ -949,18 +915,18 @@ export function bridgeHandle(bridge: any, msg: any) {
       try { bridge.ws && bridge.ws.close(4001, "auth failed"); } catch {}
       return;
     }
+    bridge.authed = true;
+    bridge.pendingClientNonce = null;
     // Reset backoff only after auth succeeds (handshake alone doesn't prove peer health).
     bridge.authFailed = false;
     bridge.backoff = RECONNECT_MIN;
     bridge.applyRelayCaps(msg);
     // Encryption phase 1: enable ACK custody logic only when we hold a device key and relay accepted key auth (auth:"key").
-    if (bridge.deviceKey) {
-      if (bridge.relayAuth === "key") bridge.noteKeyAuthed(msg);
-      else log("Device key is loaded, but relay did not use key auth (auth=" + (bridge.relayAuth || "null") + "); running as token connection without ACK logic");
-    }
+    if (bridge.deviceKey) bridge.noteKeyAuthed(msg);
     bridge.onAuthSuccess();
     return;
   }
+  if (bridge.authFailed) return;
   if (msg.type === "auth_challenge") {
     // Encryption phase 1 (section 3.3): relay challenge for key auth. Sign domain-separated input with DIK within the existing 15s auth deadline.
     // Never fall back to token auth on signing failure; let the auth deadline close the socket.
@@ -1033,18 +999,6 @@ export function bridgeHandle(bridge: any, msg: any) {
     // key_mismatch is a reconciliation warning (design section 3.5), not an
     // auth failure: warn loudly, never touch the held keys automatically.
     if (msg.code === "key_mismatch") bridge.noteKeyMismatch(msg.message || "");
-    // Legacy relay doesn't recognize room_label: fall back to full room_register
-    if (msg.code === "unknown_type" && /room_label/.test(String(msg.message || ""))) {
-      bridge.noRoomLabel = true;
-      if (bridge.roomId) bridge.send({ type: "room_register", room: bridge.roomPayload() });
-    }
-    if (msg.code === "unknown_type" && /file_cache_(?:put|invalidate)/.test(String(msg.message || ""))) {
-      bridge.noFileCache = true;
-    }
-    if (msg.code === "unknown_type" && !bridge._unknownLogged) {
-      bridge._unknownLogged = true;
-      log("Relay does not support new frame; degrading manifest/window features:", msg.message || "");
-    }
     return;
   }
   if (msg.type === "key_mismatch") {
@@ -1054,22 +1008,14 @@ export function bridgeHandle(bridge: any, msg: any) {
     bridge.noteKeyMismatch(typeof msg.message === "string" ? msg.message : "");
     return;
   }
-  if (msg.type === "session_resync") {
-    if (bridge.authed && bridge.relayCaps?.has("session.resync") && msg.deviceId === deviceIdentity().deviceId &&
-        typeof msg.resyncId === "string" && /^[a-f0-9]{32}$/.test(msg.resyncId)) {
-      bridge.enqueueManifest({ full: true, resyncId: msg.resyncId });
-    }
-    return;
-  }
   if (msg.type === "message_receipt") {
-    if (!bridge.authed || !bridge.relayCaps?.has("msg.receipts") || msg.room !== bridge.roomId) return;
+    if (!bridge.authed || msg.room !== bridge.roomId) return;
     const cid = validCid(msg.cid);
     if (cid && bridge.pendingMessageReceipts.get(cid)?.type === msg.eventType) bridge.pendingMessageReceipts.delete(cid);
     return;
   }
   if (msg.type === "room_registered") {
     if (!bridge.roomId || String(msg.room) !== bridge.roomId) return;
-    bridge.relayV3 = true;
     bridge.confirmedRoom = bridge.roomId;
     if (bridge.syncTimer) { clearTimeout(bridge.syncTimer); bridge.syncTimer = null; }
     // A migration offer replaces regular alignment until the relay verifies it.
@@ -1121,15 +1067,13 @@ export function bridgeHandle(bridge: any, msg: any) {
     try { bridge.emitExtStatus(); } catch {}
     return;
   }
-  if (msg.type === "usage_cancel") {
-    const read = bridge.usageReads.get(msg.requestId);
-    if (bridge.authed && bridge.relayCaps?.has("usage.cancel") && read && read.socket === bridge.ws &&
-        read.deviceId === msg.deviceId) read.controller.abort();
-    return;
-  }
-  if (msg.type === "usage_refresh") {
-    // P10: viewer opened settings -> relay forwards; scan incrementally and reply usage_snapshot
-    bridge.refreshUsage(msg);
+  if (msg.type === "profile_changed") {
+    // Only a device-wide update can change this idle timer. Read the
+    // local file so no remotely supplied timeout ever controls a process.
+    if (bridge.authed && msg.workspace === null && msg.deviceId &&
+        msg.deviceId === deviceIdentity().deviceId && /^[a-f0-9]{32}$/.test(msg.revision)) {
+      bridgeApplyIdleTimeout(bridge);
+    }
     return;
   }
   if (msg.type === "dialog_gate") {
@@ -1222,17 +1166,7 @@ export function bridgeHandle(bridge: any, msg: any) {
     void bridge.inject(String(msg.text ?? ""), cid);
     return;
   }
-  if (msg.type === "command") {
+  if (msg.type === "command" && bridge.authed) {
     bridge.runCommand(msg);
-    return;
-  }
-  if (msg.type === "abort") {
-    if (msg.room && bridge.roomId && String(msg.room) !== bridge.roomId) {
-      log("Ignoring abort for other session:", msg.room, "!=", bridge.roomId);
-      return;
-    }
-    // Share the queue barrier and session checks with command-based stops.
-    void bridge.cmdAbort().catch((e: any) => log("abort failed:", e?.message));
-    return;
   }
 }

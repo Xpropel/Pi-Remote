@@ -1,0 +1,540 @@
+"use strict";
+
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const { WebSocket } = require("ws");
+const { once } = require("node:events");
+const { service, fixture, cleanup } = require("./helpers/team");
+const { TeamLive } = require("../team/live");
+const { openTeam } = require("../team/database");
+const { TeamStore } = require("../team/jobs");
+const { issue, opaqueId } = require("../team/access");
+
+async function participant(f, project, name, bits, role = "member") {
+  const account = await f.member(name);
+  await f.owner.edit(account.member.id, bits ? { [project.id]: bits } : {}, { role });
+  return f.login(account.key);
+}
+
+async function claim(worker, expected) {
+  const offer = await worker.wait("offer");
+  assert.deepEqual(Object.keys(offer).sort(), ["projectRevision", "taskId", "type"]);
+  assert.equal(offer.taskId, expected);
+  worker.send({ type: "claim", taskId: expected });
+  return worker.wait("run");
+}
+function finish(worker, taskId, text) {
+  worker.send({ type: "result", taskId, state: "done", text });
+  return worker.wait("settled", event => event.taskId === taskId);
+}
+
+test("project subscriptions separate public messages, private tasks and administration", async t => {
+  const f = await service(t);
+  const p = await f.project("Shared", true);
+  const other = await f.project("Unrelated");
+  const thread = await f.owner.start(p.id, { title: "Stream" });
+  const writer = await participant(f, p, "Writer", 3);
+  const reviewer = await participant(f, p, "Reviewer", 35);
+  const reader = await participant(f, p, "Reader", 1);
+  const admin = await participant(f, p, "Operator", 0, "admin");
+  const watch = async (account, projectId, threadId, extra) => {
+    const viewer = await f.connect(account.session);
+    assert.equal((await viewer.watch(projectId, threadId, extra)).available, true);
+    return viewer;
+  };
+  const author = await watch(writer, p.id);
+  const reviews = await watch(reviewer, p.id);
+  const observer = await watch(reader, p.id, thread.id);
+  const directory = await watch(admin, null, null, { administration: true });
+  const unrelated = await watch(f.owner, other.id);
+  const worker = await f.connect(p.key, true);
+  const participants = [observer, reviews, author];
+  for (const viewer of participants) assert.equal((await viewer.wait("change")).resource, "project");
+  const creation = { title: "Second", operationId: opaqueId() };
+  const sibling = await f.owner.start(p.id, creation);
+  for (const viewer of participants) assert.equal((await viewer.wait("change")).resource, "threads");
+  assert.deepEqual(await f.owner.start(p.id, creation), sibling);
+  const pending = { message: "For review only", operationId: opaqueId() };
+  const task = await writer.submit(thread.id, pending);
+  for (const viewer of [reviews, author]) assert.equal((await viewer.wait("change")).resource, "tasks");
+  assert.deepEqual(await writer.submit(thread.id, pending), task);
+  assert.equal((await reader.summary(p.id)).total, 0);
+  await reader.call("tasks/" + task.id, null, 404);
+  assert.equal((await reviewer.call("tasks/" + task.id)).state, "approval");
+  const approval = { action: "approve", operationId: opaqueId() };
+  await reviewer.decide(task.id, approval);
+  await reviewer.call("tasks/" + task.id, null, 404);
+  for (const viewer of [reviews, author]) assert.equal((await viewer.wait("change")).resource, "tasks");
+  const run = await claim(worker, task.id);
+  assert.equal(run.message, pending.message);
+  for (const viewer of participants) {
+    const { seq, ...change } = await viewer.wait("change");
+    assert(seq > 0);
+    assert.deepEqual(change, {
+      type: "change", resource: "messages", threadId: thread.id, projectId: p.id, tasks: viewer === author,
+    });
+  }
+  assert.equal((await reviewer.decide(task.id, approval)).state, "queued");
+  const chunk = "答复 💬";
+  worker.send({ type: "progress", taskId: task.id, offset: 0, text: chunk });
+  assert.equal((await observer.wait("progress")).offset, 0);
+  worker.send({ type: "progress", taskId: task.id, offset: Buffer.byteLength(chunk), text: "second" });
+  assert.equal((await observer.wait("progress")).offset, Buffer.byteLength(chunk));
+  assert.equal((await finish(worker, task.id, "Final")).disposition, "committed");
+  for (const viewer of participants) assert.equal((await viewer.wait("change")).resource, "messages");
+  assert(!reviews.frames.some(row => row.type === "progress"));
+  const delta = await reader.call("threads/" + thread.id + "/messages?since=1");
+  assert.deepEqual(delta.items.map(row => row.body), ["Final"]);
+  await unrelated.watch(other.id);
+  assert.deepEqual(unrelated.frames, []);
+  await f.owner.remove(thread.id);
+  assert.equal((await observer.wait("change")).resource, "removed");
+  assert.equal((await observer.watch(p.id, thread.id)).available, false);
+  await directory.watch(null, null, { administration: true });
+  assert(directory.frames.length > 0);
+  for (const entry of directory.frames) {
+    assert.equal(entry.type, "change");
+    assert(["directory", "audit"].includes(entry.resource));
+    assert.deepEqual(Object.keys(entry).sort(), ["resource", "seq", "type"]);
+  }
+});
+
+test("subscription snapshots fill only the missing UTF-8 interval and disappear on completion", async t => {
+  const f = await service(t);
+  const p = await f.project("Preview");
+  const thread = await f.owner.start(p.id, { title: "Progress" });
+  const sibling = await f.owner.start(p.id, { title: "Sibling" });
+  const denied = await f.member("No grant");
+  const worker = await f.connect(p.key, true);
+  const first = await f.connect(f.owner.session);
+  const checkpoint = await f.connect(f.owner.session);
+  const unauthorized = await f.connect(denied.session);
+  for (const viewer of [checkpoint, first]) await viewer.watch(p.id, thread.id);
+  const { id: taskId } = await f.owner.submit(thread.id, { message: "Small question" });
+  await claim(worker, taskId);
+  const prefix = "答复 💬", middle = " unknown ", tail = "end";
+  worker.send({ type: "progress", taskId, offset: 0, text: prefix });
+  assert.equal((await first.wait("progress")).text, prefix);
+  await checkpoint.wait("progress");
+  first.ws.terminate();
+  await first.closed;
+  const offset = Buffer.byteLength(prefix);
+  worker.send({ type: "progress", taskId, offset, text: middle });
+  assert.equal((await checkpoint.wait("progress")).text, middle);
+  const replacement = await f.connect(f.owner.session);
+  const acknowledged = await replacement.watch(p.id, thread.id, { resume: { taskId, offset } });
+  assert.deepEqual(acknowledged.preview, { taskId, offset, text: middle });
+  for (const resume of [{ taskId, offset: 1 }, { taskId, offset: 1000 }, { taskId: opaqueId(), offset }]) {
+    const fresh = await replacement.watch(p.id, thread.id, { resume });
+    assert.deepEqual(fresh.preview, { taskId, offset: 0, text: prefix + middle });
+  }
+  const refused = await unauthorized.watch(p.id, thread.id, { resume: { taskId, offset } });
+  assert.equal(refused.available, false);
+  assert.equal(refused.preview, null);
+  assert.equal((await replacement.watch(p.id, sibling.id)).preview, null);
+  const nextOffset = Buffer.byteLength(prefix + middle);
+  worker.send({ type: "progress", taskId, offset: nextOffset, text: tail });
+  await checkpoint.wait("progress");
+  assert(!replacement.frames.some(frame => frame.type === "progress"));
+  const current = await replacement.watch(p.id, thread.id, { resume: { taskId, offset: nextOffset } });
+  assert.equal(current.preview.text, tail);
+  const during = await f.owner.history(thread.id);
+  assert.equal(during.running, taskId);
+  assert.deepEqual(during.items.map(row => row.body), ["Small question"]);
+  await finish(worker, taskId, "Canonical answer");
+  assert.equal((await replacement.watch(p.id, thread.id)).preview, null);
+  assert.equal((await f.owner.history(thread.id)).items.at(-1).body, "Canonical answer");
+});
+
+test("a stale task decision cannot cancel an already dispatched turn and late work cannot overwrite cancellation", async t => {
+  const f = await service(t);
+  const p = await f.project("Atomic");
+  const th = await f.owner.start(p.id, { title: "States" });
+  const worker = await f.connect(p.key, true);
+  const task = await f.owner.submit(th.id, { message: "Queued" });
+  await claim(worker, task.id);
+  const path = "tasks/" + task.id;
+  await f.owner.decide(task.id, { action: "cancel", taskRevision: task.revision }, 409);
+  const running = await f.owner.call(path);
+  assert.equal(running.state, "running");
+  assert.equal(running.revision, 2);
+  assert.equal(running.prompt, undefined);
+  const cancel = { taskRevision: running.revision, action: "cancel", operationId: opaqueId() };
+  const cancelled = await f.owner.decide(task.id, cancel);
+  assert.equal(cancelled.state, "interrupted");
+  assert.equal(cancelled.revision, 3);
+  assert.equal((await worker.wait("abort")).taskId, task.id);
+  worker.send({ type: "progress", taskId: task.id, offset: 0, text: "Late preview" });
+  assert.equal((await finish(worker, task.id, "Late answer")).disposition, "discarded");
+  assert.deepEqual(await f.owner.decide(task.id, cancel), cancelled);
+  assert.equal((await f.owner.call(path)).state, "interrupted");
+  assert.equal((await f.owner.call(path)).issue, "cancelled");
+  assert.equal((await f.owner.history(th.id)).items.length, 1);
+  assert.equal((await f.owner.summary(p.id)).history, 1);
+  await f.owner.decide(task.id, { taskRevision: 3, action: "dismiss" });
+  assert.equal((await f.owner.call(path)).revision, 4);
+  assert.equal((await f.owner.summary(p.id)).total, 0);
+});
+
+test("bad worker offsets fail one turn, erase its preview and leave the worker ready for a new offer", async t => {
+  const f = await service(t);
+  const p = await f.project("Offsets");
+  const th = await f.owner.start(p.id, { title: "Turn" });
+  const viewer = await f.connect(f.owner.session);
+  await viewer.watch(p.id, th.id);
+  const worker = await f.connect(p.key, true);
+  const { id: taskId } = await f.owner.submit(th.id, { message: "Unicode" });
+  await claim(worker, taskId);
+  worker.send({ type: "progress", taskId, offset: 0, text: "中" });
+  worker.send({ type: "progress", taskId, offset: 1, text: "corrupt" });
+  assert.equal((await worker.wait("abort")).reason, "invalid_progress");
+  assert.equal((await viewer.watch(p.id, th.id)).preview, null);
+  assert.equal((await finish(worker, taskId, "Should be discarded")).disposition, "failed");
+  assert.equal((await f.owner.call("tasks/" + taskId)).state, "failed");
+  assert.equal((await f.owner.call("tasks/" + taskId)).issue, "invalid_result");
+  const next = await f.owner.submit(th.id, { message: "Continue" });
+  await claim(worker, next.id);
+  assert.equal((await finish(worker, next.id, "Good answer")).disposition, "committed");
+  assert.equal((await f.owner.history(th.id)).items.at(-1).body, "Good answer");
+});
+
+test("an approval withdrawn before dispatch refreshes the writer without leaking a task event to readers", async t => {
+  const f = await service(t);
+  const p = await f.project("Scope", true);
+  const th = await f.owner.start(p.id, { title: "Plan" });
+  const author = await participant(f, p, "Writer", 3);
+  const reviewer = await participant(f, p, "Reviewer", 35);
+  const reader = await participant(f, p, "Observer", 1);
+  const writer = await f.connect(author.session), observer = await f.connect(reader.session);
+  await writer.watch(p.id);
+  await observer.watch(p.id, th.id);
+  const job = await author.submit(th.id, { message: "Private" });
+  await reviewer.decide(job.id, { action: "approve" });
+  await f.owner.edit(reviewer.member.id, { [p.id]: 0 });
+  await writer.watch(p.id);
+  await observer.watch(p.id, th.id);
+  assert.deepEqual(writer.frames.map(row => row.resource), ["tasks", "tasks", "tasks"]);
+  assert.deepEqual(observer.frames, []);
+  assert.equal((await author.call("tasks/" + job.id)).state, "interrupted");
+});
+
+test("viewer credentials and subscriptions are constrained to their v2 channel", async t => {
+  const f = await service(t);
+  const p = await f.project("Authorization");
+  const account = await participant(f, p, "Member", 1);
+  const viewer = await f.connect(account.session);
+  viewer.send({ type: "subscribe", projectId: null, threadId: null, watchId: 1, administration: true });
+  assert.equal(await viewer.closed, 4002);
+  const duplicate = await f.connect(account.session);
+  await duplicate.watch(p.id);
+  duplicate.send({ type: "subscribe", watchId: 1, projectId: p.id, threadId: null, administration: false });
+  assert.equal(await duplicate.closed, 4002);
+  const socket = new WebSocket(f.api.replace("http:", "ws:") + "worker");
+  cleanup(t, () => socket.terminate());
+  const closed = once(socket, "close");
+  await once(socket, "message");
+  socket.send(JSON.stringify({ type: "authenticate", token: account.session, instanceId: opaqueId() }));
+  assert.equal((await closed)[0], 4001);
+});
+
+// A real SQLite store and real fanout with controlled transport pressure.
+// Kernel socket buffer sizes vary by platform, so force the slow peer to
+// approach the limit without making CI transfer megabytes of padding.
+test("burst delivery rechecks authorization once per batch and isolates a backlogged viewer", t => {
+  const f = fixture(t);
+  const db = openTeam(f.dir);
+  const store = new TeamStore(db);
+  const live = new TeamLive(store, {});
+  cleanup(t, () => { live.close(); db.close(); });
+  const session = () => store.login({ key: f.first.key }).session;
+  const actor = store.session(session());
+  const p = store.propose(actor, { proof: f.first.key, name: "Burst", device: "Worker", version: 1 });
+  const hostKey = issue("host", f.first.id);
+  store.enroll({ projectId: p.id, hostKey, code: p.code, approval: false, files: [], grantOwner: true });
+  const write = () => ({ projectRevision: 1, operationId: opaqueId() });
+  const th = store.start(actor, p.id, { ...write(), title: "Stream" });
+  const socket = () => ({
+    readyState: WebSocket.OPEN, bufferedAmount: 0, frames: [],
+    send(raw) { this.frames.push(JSON.parse(raw)); },
+    terminate() { this.terminated = true; this.readyState = WebSocket.CLOSED; },
+    close(code) { this.code = code; this.readyState = WebSocket.CLOSED; },
+  });
+  const peers = Array.from({ length: 12 }, () => {
+    const viewer = live.attachViewer(socket(), { type: "authenticate", token: session() });
+    live.watch(viewer, { type: "subscribe", watchId: 1, projectId: p.id, threadId: th.id, administration: false });
+    return viewer;
+  });
+  const host = live.attachWorker(socket(), { type: "authenticate", token: hostKey, instanceId: opaqueId() });
+  const { id: taskId } = store.submit(actor, th.id, { ...write(), message: "Question" });
+  live.pump(p.id);
+  live.receive(host, { type: "claim", taskId });
+  const slow = peers[0], stale = peers[1];
+  slow.socket.bufferedAmount = 1536 * 1024 - 10;
+  let reads = 0;
+  const original = db.one.bind(db);
+  db.one = (...args) => { reads++; return original(...args); };
+  const part = "答💬";
+  for (let i = 0; i < 5000; i++) {
+    live.receive(host, { type: "progress", taskId, offset: Buffer.byteLength(part) * i, text: part });
+  }
+  assert.equal(reads, 0);
+  const late = live.attachViewer(socket(), { type: "authenticate", token: session() });
+  live.watch(late, { type: "subscribe", watchId: 9, projectId: p.id, threadId: th.id, administration: false });
+  assert.equal(late.socket.frames.at(-1).preview.text, part.repeat(5000));
+  const suffix = "💬{}\\\"".repeat(800);
+  const offset = Buffer.byteLength(part) * 5000;
+  live.receive(host, { type: "progress", taskId, offset, text: suffix });
+  reads = 0;
+  db.run("DELETE FROM logins WHERE hash=?", stale.hash);
+  live.flush(host, host.turn);
+  assert(reads > 0 && reads < 10);
+  assert.equal(slow.socket.terminated, true);
+  assert.equal(stale.socket.code, 4001);
+  assert(![slow, stale].some(peer => peer.socket.frames.some(frame => frame.type === "progress")));
+  for (const peer of peers.slice(2)) {
+    const progress = peer.socket.frames.filter(frame => frame.type === "progress");
+    assert.equal(progress.length, 1);
+    assert.equal(progress[0].text, part.repeat(5000) + suffix);
+  }
+  assert.deepEqual(late.socket.frames.at(-1), {
+    type: "progress", watchId: 9, seq: 2, projectId: p.id, threadId: th.id, taskId, offset, text: suffix,
+  });
+  const running = host.turn;
+  live.receive(host, { type: "result", taskId, state: "done", text: "Canonical" });
+  assert.equal(running.buffer, null);
+  assert.equal(host.turn, null);
+  assert.equal(store.history(actor, th.id).items.at(-1).body, "Canonical");
+});
+
+test("a failed result and failed disconnect transaction recover without a repeated dispatch or another project's outage", async t => {
+  const setup = fixture(t);
+  const db = openTeam(setup.dir);
+  try {
+    // Open the gate through an ordinary administrator operation after the
+    // two writes fail. No second writer or production fault switch is needed.
+    db.db.exec("CREATE TRIGGER transient BEFORE INSERT ON audit " +
+      "WHEN new.action IN ('done','interrupted') AND NOT EXISTS (SELECT 1 FROM members WHERE name='Recovered') " +
+      "BEGIN SELECT RAISE(ABORT,'temporary storage failure'); END");
+  } finally { db.close(); }
+  const f = await service(t, setup);
+  const p = await f.project("Recovery"), isolated = await f.project("Other");
+  const viewer = await f.connect(f.owner.session);
+  await viewer.watch(p.id);
+  const independent = await f.connect(isolated.key, true);
+  const thread = await f.owner.start(p.id, { title: "In flight" });
+  const worker = await f.connect(p.key, true);
+  const first = await f.owner.submit(thread.id, { message: "Cannot repeat" });
+  await claim(worker, first.id);
+  const next = await f.owner.submit(thread.id, { message: "After recovery" });
+  worker.send({ type: "result", taskId: first.id, state: "done", text: "Uncommitted" });
+  assert.equal(await worker.closed, 1011);
+  const replacement = await f.connect(p.key, true);
+  assert.equal((await f.owner.call("tasks/" + first.id)).state, "running");
+  assert.equal((await f.owner.call("projects/" + p.id)).project.online, false);
+  await f.owner.call("admin/invitations", { ...await f.owner.guard(), name: "Recovered" });
+  await claim(replacement, next.id);
+  const stopped = await f.owner.call("tasks/" + first.id);
+  assert.equal(stopped.state, "interrupted");
+  assert.equal(stopped.issue, "worker_disconnected");
+  assert.equal((await finish(replacement, next.id, "Stored")).disposition, "committed");
+  assert.equal((await f.owner.call("projects/" + p.id)).project.online, true);
+  assert.deepEqual((await f.owner.history(thread.id)).items.map(row => row.body), ["Cannot repeat", "After recovery", "Stored"]);
+  assert.equal(viewer.ws.readyState, WebSocket.OPEN);
+  assert.equal(independent.ws.readyState, WebSocket.OPEN);
+  const audit = (await f.owner.call("admin/audit?q=" + first.id)).items;
+  assert.equal(audit.filter(entry => entry.action === "dispatch").length, 1);
+  assert.equal(audit.filter(entry => entry.action === "interrupted").length, 1);
+});
+
+test("resubmitting unchanged permissions preserves logins, active work, directory revision and audit", async t => {
+  const f = await service(t);
+  const p = await f.project("Workstation");
+  const other = await f.project("Unused");
+  const writer = await participant(f, p, "Writer", 3);
+  const th = await f.owner.start(p.id, { title: "Do not interrupt" });
+  const viewer = await f.connect(writer.session);
+  await viewer.watch(p.id, th.id);
+  const worker = await f.connect(p.key, true);
+  const task = await writer.submit(th.id, { message: "Continue" });
+  await claim(worker, task.id);
+  const before = await f.owner.guard(writer.member.id);
+  assert.equal(before.impact.running, 1);
+  const audit = await f.owner.call("admin/audit");
+  await f.owner.edit(writer.member.id, { [p.id]: 3, [other.id]: 0 });
+  await f.owner.edit(writer.member.id, {});
+  const current = await f.owner.guard(writer.member.id);
+  assert.deepEqual(current, before);
+  assert.deepEqual(await f.owner.call("admin/audit"), audit);
+  assert.equal((await writer.call("me")).member.revision, writer.member.revision);
+  worker.send({ type: "progress", taskId: task.id, offset: 0, text: "Continuing" });
+  assert.equal((await viewer.wait("progress")).text, "Continuing");
+  worker.send({ type: "result", taskId: task.id, state: "done", text: "Complete" });
+  assert.equal((await worker.wait("settled")).disposition, "committed");
+  assert.equal((await writer.history(th.id)).items.at(-1).body, "Complete");
+});
+
+test("a large broadcast stays a single JSON text frame for every watch and cannot carry model text into metadata", async t => {
+  const f = await service(t);
+  const p = await f.project("Unicode");
+  const th = await f.owner.start(p.id, { title: "Live" });
+  const sibling = await f.owner.start(p.id, { title: "Other" });
+  const reader = await participant(f, p, "Reader", 1);
+  const viewers = [];
+  for (let i = 0; i < 8; i++) {
+    const peer = await f.connect(i % 2 ? reader.session : f.owner.session);
+    for (let j = 0; j <= i; j++) await peer.watch(p.id, th.id);
+    viewers.push(peer);
+  }
+  const worker = await f.connect(p.key, true);
+  const task = await f.owner.submit(th.id, { message: "Test" });
+  await claim(worker, task.id);
+  const text = '💬\n\t\u0001"},{\\"watchId\\":100,"seq":0,"text":"中文'.repeat(2300);
+  assert(Buffer.byteLength(text) < 192 * 1024);
+  worker.send({ type: "progress", taskId: task.id, offset: 0, text });
+  for (const [index, peer] of viewers.entries()) {
+    const item = await peer.wait("progress");
+    assert.equal(item.watchId, index + 1);
+    assert.equal(item.threadId, th.id);
+    assert.equal(item.taskId, task.id);
+    assert.equal(item.offset, 0);
+    assert(item.text === text);
+  }
+  await viewers[0].watch(p.id, sibling.id);
+  await f.owner.edit(reader.member.id, { [p.id]: 0 });
+  for (const [index, peer] of viewers.entries()) if (index % 2) assert.equal(await peer.closed, 4001);
+  const suffix = "后续💬".repeat(1100);
+  const offset = Buffer.byteLength(text);
+  worker.send({ type: "progress", taskId: task.id, offset, text: suffix });
+  for (let i = 2; i < viewers.length; i += 2) {
+    const part = await viewers[i].wait("progress");
+    assert.equal(part.offset, offset);
+    assert.equal(part.watchId, i + 1);
+    assert(part.text === suffix);
+  }
+  const replacement = await viewers[0].watch(p.id, th.id, { resume: { taskId: task.id, offset } });
+  assert.equal(replacement.preview.offset, offset);
+  assert(replacement.preview.text === suffix);
+  assert(!viewers[0].frames.some(frame => frame.type === "progress"));
+  worker.send({ type: "result", state: "done", text: "Complete", taskId: task.id });
+  assert.equal((await worker.wait("settled")).disposition, "committed");
+});
+
+test("a new review refreshes the eligible home page without disclosing a project, task, thread or author", async t => {
+  const f = await service(t);
+  const p = await f.project("Ready", true);
+  const th = await f.owner.start(p.id, { title: "Technical details" });
+  const author = await participant(f, p, "Writer", 35);
+  const reviewer = await participant(f, p, "Reviewer", 35);
+  const viewer = await participant(f, p, "Reader", 1);
+  const other = await participant(f, p, "Admin without access", 0, "admin");
+  const home = async account => {
+    const peer = await f.connect(account.session);
+    await peer.watch();
+    return peer;
+  };
+  const own = await home(author), reviews = await home(reviewer), reader = await home(viewer), admin = await home(other);
+  const pending = await author.submit(th.id, { message: "Only the reviewer can read this prompt" });
+  const update = await reviews.wait("change");
+  assert.equal(update.resource, "projects");
+  assert.deepEqual(Object.keys(update).sort(), ["resource", "seq", "type"]);
+  for (const peer of [own, reader, admin]) {
+    await peer.watch();
+    assert.deepEqual(peer.frames, []);
+  }
+  assert.equal((await reviewer.call("projects?reviews=pending")).reviews, 1);
+  await f.owner.decide(pending.id, { action: "reject" });
+  assert.equal((await reviews.wait("change")).resource, "projects");
+  assert.equal((await reviewer.call("projects?reviews=pending")).reviews, 0);
+  const next = await author.submit(th.id, { message: "Next" });
+  assert.equal((await reviews.wait("change")).resource, "projects");
+  await f.owner.edit(author.member.id, { [p.id]: 1 });
+  assert.equal((await reviews.wait("change")).resource, "projects");
+  assert.equal((await reviewer.call("projects?reviews=pending")).reviews, 0);
+  await reviewer.call("tasks/" + next.id, undefined, 404);
+  await f.owner.edit(reviewer.member.id, { [p.id]: 1 });
+  assert.equal(await reviews.closed, 4001);
+  for (const peer of [reader, admin]) {
+    await peer.watch();
+    assert.deepEqual(peer.frames, []);
+  }
+});
+
+test("review availability invalidates only affected authors and follows a replacement key through activation", async t => {
+  const f = await service(t);
+  const p = await f.project("Team", true);
+  const writer = await participant(f, p, "Author", 7);
+  const reader = await participant(f, p, "Reader", 1);
+  const peer = await f.connect(f.owner.session);
+  const bystander = await f.connect(writer.session);
+  const view = await f.connect(reader.session);
+  for (const conn of [peer, bystander, view]) await conn.watch(p.id);
+  const reviewer = await participant(f, p, "Second reviewer", 35);
+  const changed = async () => {
+    const event = await peer.wait("change", row => row.resource === "project");
+    assert.equal(event.projectId, p.id);
+  };
+  const available = async () => (await f.owner.call("projects/" + p.id)).project.reviewerAvailable;
+  await changed();
+  assert.equal(await available(), true);
+  const id = reviewer.member.id;
+  const invitation = await f.owner.call("admin/members/" + id + "/invitations", await f.owner.guard(id));
+  await changed();
+  assert.equal(await available(), false);
+  const { key } = await f.anonymous("auth/claims", { name: reviewer.member.name, code: invitation.code });
+  await peer.watch(p.id);
+  assert.deepEqual(peer.frames, []);
+  await f.login(key);
+  await changed();
+  assert.equal(await available(), true);
+  await f.owner.edit(id, { [p.id]: 7 });
+  await changed();
+  assert.equal(await available(), false);
+  for (const other of [bystander, view]) {
+    await other.watch(p.id);
+    assert.deepEqual(other.frames, []);
+  }
+});
+
+test("device presence follows the first and last viewer of each authenticated login only", async t => {
+  const f = await service(t);
+  const second = await f.login(f.owner.key);
+  const other = await f.member("Another account");
+  const observer = await f.connect(f.owner.session);
+  const stranger = await f.connect(other.session);
+  const devices = () => observer.watch(null, null, { devices: true });
+  await devices();
+  await stranger.watch(null, null, { devices: true });
+  const online = async () => (await f.owner.call("me/sessions")).items.find(row => !row.current).online;
+  const updates = async expected => {
+    // A socket can finish its local closing handshake before the service
+    // publishes its departure on a different connection.
+    const events = [];
+    for (let i = 0; i < expected.length; i++) events.push((await observer.wait("change")).resource);
+    await devices();
+    assert.deepEqual(events, expected);
+    assert.deepEqual(observer.frames, []);
+  };
+  assert.equal(await online(), false);
+  const one = await f.connect(second.session);
+  await one.watch();
+  assert.equal(await online(), true);
+  await updates(["logins"]);
+  const two = await f.connect(second.session);
+  await two.watch();
+  await updates([]);
+  one.ws.close();
+  await one.closed;
+  await updates([]);
+  assert.equal(await online(), true);
+  two.ws.close();
+  await two.closed;
+  await updates(["logins"]);
+  assert.equal(await online(), false);
+  const three = await f.connect(second.session);
+  await updates(["logins"]);
+  await second.call("auth/session", {}, 200, "DELETE");
+  assert.equal(await three.closed, 4001);
+  await updates(["logins"]);
+  await stranger.watch();
+  assert.deepEqual(stranger.frames, []);
+});

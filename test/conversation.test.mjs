@@ -4,6 +4,7 @@
 // so tests that only read their source / CSS were removed (75% bubble, 18px radius, time divider line, ToolCard 34px, etc. are design changes); mixed tests only dropped assertions on legacy files.
 // Behavioral tests for transcript / diffModel / attachmentModel / messageActionsModel / remoteImage remain unchanged. Visual checks for new components live in L1 / L2, lightbox interaction in ui-interact.
 import test from "node:test"
+import { readFilePreview } from "../ui/src/relay/data/filePreview.ts"
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import {
@@ -480,15 +481,27 @@ test("on-demand fetch offers actions only when locator is complete; missing entr
   assert.equal(lightboxImages(mixed).length, 2, "only real images and fetchable placeholders enter viewer")
 })
 
-test("on-demand fetch source: get_image command wiring, Lightbox states, and exported helpers", () => {
+test("the lightbox requests an image from the selected session and rejects a late result after a switch", async () => {
   const relay = source("../ui/src/relay/useRelay.ts")
+  const preview = source("../ui/src/relay/useRelayFilePreview.ts")
   const remote = source("../ui/src/conversation/remoteImage.ts")
-
-  assert.match(relay, /const getImage = useCallback/)
-  assert.match(relay, /runCommand\("get_image", \{ entryId: id, blockIndex \}\)/)
-  assert.match(relay, /setRemoteImageLoader/)
-  assert.match(relay, /Number\.isInteger\(blockIndex\)/, "client also rejects invalid blockIndex")
-  assert.match(relay, /\n\s+getImage,/)
+  assert.match(relay, /useRelayFilePreview/)
+  assert.match(preview, /setRemoteImageLoader/)
+  assert.match(preview, /Number\.isInteger\(blockIndex\)/)
+  const scope = { sessionId: "session", deviceId: "pc", cwd: "/project", sealed: false, key: null }
+  let selected = true
+  const context = { ...scope, current: () => selected }
+  const locator = { entryId: "first", blockIndex: 3 }
+  const query = { command: "get_image", ...locator }
+  const data = { ...locator, mimeType: "image/png", data: "AAA=" }
+  assert.deepEqual(await readFilePreview(context, query, async args => {
+    assert.deepEqual(args, { sessionId: scope.sessionId, cwd: scope.cwd, ...locator })
+    return data
+  }), data)
+  await assert.rejects(readFilePreview(context, query, async () => {
+    selected = false
+    return data
+  }), { code: "session_switched" })
   assert.match(remote, /export function remoteImageRef/)
   assert.match(remote, /export async function loadRemoteImage/)
   assert.match(remote, /export function compressedImageText/)

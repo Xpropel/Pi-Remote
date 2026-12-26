@@ -7,6 +7,10 @@
  * Function members default to no-ops: sync ones do nothing, async ones return resolved Promises,
  * and query helpers return "none".
  */
+import { sessionDirectoryOf } from "../model/sidebarSource.ts"
+import { ComputerMcp } from "@/relay/data/computerMcp"
+import { ComputerModels } from "@/relay/data/computerModels"
+import { ComputerProfiles } from "@/relay/data/computerProfiles"
 import type { Relay } from "@/relay/useRelay"
 import { deriveComposer } from "@/chat/composerMachine"
 import { emptyRemoteQueue } from "@/relay/remoteQueue"
@@ -14,6 +18,7 @@ import { emptyTranscript } from "@/relay/transcript"
 
 const noop = () => {}
 const resolved = async () => undefined
+const unavailable = async (): Promise<never> => { throw new Error("No preview profile") }
 
 function defaults(): Relay {
   return {
@@ -30,10 +35,16 @@ function defaults(): Relay {
     reconnectNow: noop,
     logout: noop,
     authError: "",
-    serverProto: 4,
+    serverProto: 5,
+    canSealCredentials: false,
+    historyEpoch: 0,
+    sealedSearch: true,
     serverCaps: [],
     canManageDevices: false,
+    requireAdminForCommands: false,
+    adminAccess: "viewer",
     rooms: [],
+    sessionDirectory: { devices: [], sessions: [] },
     devices: [],
     selectedDeviceId: null,
     selectedDevice: null,
@@ -42,6 +53,7 @@ function defaults(): Relay {
     sessionsLoading: false,
     sessionPages: {},
     loadMoreSessions: noop,
+    retrySessions: noop,
     searchOlderSessions: undefined,
     sessionsTruncated: false,
     pendingStarts: {},
@@ -79,6 +91,7 @@ function defaults(): Relay {
     cancelSchedule: async () => undefined,
     fetchScheduleText: async () => null,
     extStatus: null,
+    updateSwitches: noop,
     switchSyncView: { mode: "pending", dialogRemoteAnswer: null, approvalGateEnabled: null, approvalGateTier: null, askUserEnabled: null },
     adoptedSwitches: null,
     activity: "",
@@ -141,28 +154,31 @@ function defaults(): Relay {
     sendText: resolved,
     abort: resolved,
     runCommand: resolved,
-    getFile: resolved,
-    getUsage: async (deviceId: string) => ({ type: "usage_snapshot", deviceId, available: false, reason: "unsupported" as const }),
+    getFile: unavailable,
+    getUsage: async (deviceId: string) => ({ deviceId, available: false, reason: "unsupported" as const }),
     serverName: null,
+    profiles: new ComputerProfiles(unavailable, unavailable),
+    mcp: new ComputerMcp({ query: unavailable, mutate: unavailable }),
+    models: new ComputerModels({ query: unavailable, mutate: unavailable }),
+    availableModels: unavailable,
     settingsSession: { id: "preview", current: () => true },
     sidebarOwner: undefined,
     syncedMobileNav: null,
     mobileNavMessage: "",
     pushMobileNav: () => false,
-    getImage: resolved,
+    getImage: unavailable,
     getHostDiag: resolved,
     runDeviceCommand: resolved,
     // P9 C: default response for list_dirs (empty dir); live fixtures override if they need browsing
     listDirs: async () => ({ root: "", path: "", parent: null, entries: [], truncated: false }),
-    searchSessionBodies: resolved,
-    deleteSessionFile: resolved,
-    // P9 B: new entry points (uses device command when session.purge exists; fake relay has no server so returning a success shape is enough for the gallery)
-    deleteSession: () => Promise.resolve({ status: "deleted", method: null }),
+    searchSessionBodies: unavailable,
+    deleteSession: unavailable,
+    refreshSessionFile: unavailable,
     showHiddenSessions: () => 0,
     hideSession: () => Promise.resolve({ status: "hidden" as const }),
     renameSessionFile: resolved,
-    exportSessionFile: resolved,
-    forkSessionFile: resolved,
+    exportSessionFile: unavailable,
+    forkSessionFile: unavailable,
     sessionNameForPath: () => "",
     notify: noop,
     selectRoom: noop,
@@ -221,5 +237,7 @@ function defaults(): Relay {
 
 /** Defaults + caller-supplied fields (shallow merge: passing transcript replaces it wholesale) */
 export function makeFakeRelay(state: Partial<Relay> = {}): Relay {
-  return { ...defaults(), ...state }
+  const relay = { ...defaults(), ...state }
+  relay.sessionDirectory = state.sessionDirectory ?? sessionDirectoryOf(relay.devices, relay.rooms, relay.sessionsByDevice)
+  return relay
 }

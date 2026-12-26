@@ -21,7 +21,7 @@ const os = require("node:os");
 const path = require("node:path");
 
 const { RoomStore } = require("../relay/store.js");
-const { storeSessionArchive, ARCHIVE_MAX_BYTES } = require("../relay/sessionArchive.js");
+const { ArchiveCache, ARCHIVE_MAX_BYTES } = require("../relay/sessionArchive.js");
 const { Rooms, resendFallbackBody } = require("../relay/rooms.js");
 const { AccountIndex, safeKey } = require("../relay/index.js");
 const { loadConfig } = require("../relay/config.js");
@@ -36,9 +36,6 @@ const tick = () => new Promise((resolve) => setImmediate(resolve));
 const user = (text, ts = 1) => ({ role: "user", content: [{ type: "text", text }], timestamp: ts });
 const asst = (text, ts = 2) => ({ role: "assistant", content: [{ type: "text", text }], timestamp: ts, stopReason: "stop" });
 const end = (message) => ({ type: "message_end", message });
-const sessionFile = (dir, account = "admin", device = "dev-1") =>
-  path.join(dir, safeKey(account), "sessions", safeKey(device) + ".jsonl");
-
 /* ---------------- Low-risk 1: dir fsync failure no longer permanently marks synced ---------------- */
 
 test("low-risk 1: dir fsync failure stays unsynced and retries with backoff until success", () => {
@@ -128,21 +125,22 @@ test("low-risk 2: index scan throw flags snapshot truncated and skips delta with
 
 test("low-risk 3: rejecting a >200KB archive drops the previous archive for the same id", () => {
   const dev = {};
-  const small = storeSessionArchive(dev, { id: "s1", messages: [{ role: "user", text: "old body" }] });
+  const cache = new ArchiveCache();
+  const small = cache.put(dev, { id: "s1", messages: [{ id: "m", role: "user", text: "old body" }] });
   assert.ok(small, "small archive is cached normally");
   assert.equal(dev.archives.has("s1"), true);
 
-  // A single message is truncated to 8000 chars by sanitize; use multiple messages to exceed the 200KB cap.
-  const bigMessages = Array.from({ length: 40 }, (_, i) => ({ role: "user", text: String(i) + "x".repeat(7900) }));
-  const big = storeSessionArchive(dev, { id: "s1", messages: bigMessages });
-  assert.equal(big, null, "oversized archive is still rejected");
+  // Use individually small messages to exceed the aggregate cap.
+  const bigMessages = Array.from({ length: 40 }, (_, i) => ({ id: String(i), role: "user", text: String(i) + "x".repeat(7900) }));
+  const big = cache.put(dev, { id: "s1", messages: bigMessages });
+  assert.equal(big, false, "oversized archive is still rejected");
   assert.equal(dev.archives.has("s1"), false, "stale archive must be cleared so later viewers do not replay old content");
   assert.ok(ARCHIVE_MAX_BYTES > 0);
 
   // Other ids are untouched; invalid session inputs do not throw.
-  storeSessionArchive(dev, { id: "s2", messages: [{ role: "user", text: "keep" }] });
-  assert.equal(storeSessionArchive(dev, null), null);
-  assert.equal(storeSessionArchive(dev, { id: "x".repeat(300) }), null);
+  cache.put(dev, { id: "s2", messages: [{ id: "m", role: "user", text: "keep" }] });
+  assert.equal(cache.put(dev, null), false);
+  assert.equal(cache.put(dev, { id: "x".repeat(300) }), false);
   assert.equal(dev.archives.has("s2"), true);
 });
 
@@ -309,12 +307,10 @@ test("low-risk 15: rooms.snapshotBody catches assembly throw, returns truncated 
 
 /* ---------------- Low-risk 16: fsync parent directory after index rewrite rename ---------------- */
 
-test("low-risk 16: forgetSession fsyncs parent directory after full-file rewrite (deleted rows stay deleted)", () => {
+test("low-risk 16: publishing a catalog and replacing a roster both sync the parent directory", () => {
   const dir = path.join(tmpDir(), "accounts");
   const idx = new AccountIndex(dir);
-  idx.applyManifest("admin", "dev-1", { full: true, updatedAt: 1, sessions: [{ id: "s1", path: "/x/s1", updatedAt: 1 }] }, 1);
   const sessionsDir = path.join(dir, safeKey("admin"), "sessions");
-
   const opened = [];
   const synced = [];
   const origOpen = fs.openSync;
@@ -341,7 +337,16 @@ test("low-risk 16: forgetSession fsyncs parent directory after full-file rewrite
     return origFsync.call(fs, fd);
   };
   try {
+    assert.ok(idx.applyManifest("admin", "dev-1", {
+      full: true, updatedAt: 1, sessions: [{ id: "s1", path: "/x/s1", updatedAt: 1 }],
+    }, 1).ok);
     assert.equal(idx.forgetSession("admin", "dev-1", "s1", 10), true);
+    idx.upsertDevice("admin", { id: "dev-1", pairedAt: 20 });
+    assert.ok(synced.includes(path.dirname(sessionsDir)));
+    idx.release();
+    const fresh = new AccountIndex(dir);
+    assert.ok(fresh.getSession("admin", "dev-1", "s1").deleted);
+    fresh.release();
   } finally {
     fs.openSync = origOpen;
     fs.closeSync = origClose;
@@ -358,23 +363,22 @@ test("low-risk 16: forgetSession fsyncs parent directory after full-file rewrite
 test("low-risk 17: index compaction runs after write returns without losing rows appended while queued", async () => {
   const dir = path.join(tmpDir(), "accounts");
   const idx = new AccountIndex(dir);
-  idx.applyManifest("admin", "dev-1", { full: true, updatedAt: 1, sessions: [{ id: "s1", path: "/x/s1", updatedAt: 1 }] }, 1);
-  const file = sessionFile(dir);
-  // Push file past the 256KB compaction threshold with legacy junk lines (ignored on parse).
-  fs.appendFileSync(file, "x".repeat(300 * 1024) + "\n", "utf8");
+  idx.upsertDevice("admin", { id: "s1", name: "PC", updatedAt: 1 }, 1);
+  const file = idx._devicesFile("admin");
+  // Repeated observations exceed the threshold but describe one device.
+  const repeated = JSON.stringify(idx.getDeviceRow("admin", "s1")) + "\n";
+  fs.appendFileSync(file, repeated.repeat(Math.ceil(300 * 1024 / repeated.length)));
   const before = fs.statSync(file).size;
-
-  idx.applyManifest("admin", "dev-1", { full: false, updatedAt: 2, sessions: [{ id: "s2", path: "/x/s2", updatedAt: 2 }] }, 2);
-  // Appending another row while queued: compaction must read the latest cache rather than a stale snapshot.
-  idx.applyManifest("admin", "dev-1", { full: false, updatedAt: 3, sessions: [{ id: "s3", path: "/x/s3", updatedAt: 3 }] }, 3);
+  idx.upsertDevice("admin", { id: "s2", name: "Laptop", updatedAt: 2 }, 2);
+  idx.upsertDevice("admin", { id: "s3", name: "Tablet", updatedAt: 3 }, 3);
   assert.ok(fs.statSync(file).size >= before, "no full-file rewrite before write call returns");
 
   await tick();
   assert.ok(fs.statSync(file).size < 64 * 1024, "compaction finishes on next turn and shrinks file");
   const fresh = new AccountIndex(dir);
-  assert.ok(fresh.getSession("admin", "dev-1", "s1"), "older row is preserved across compaction");
-  assert.ok(fresh.getSession("admin", "dev-1", "s2"), "new row that triggered compaction is written");
-  assert.ok(fresh.getSession("admin", "dev-1", "s3"), "row appended while queued is not overwritten by stale cache");
+  assert.ok(fresh.getDeviceRow("admin", "s1"), "older row is preserved across compaction");
+  assert.ok(fresh.getDeviceRow("admin", "s2"), "new row that triggered compaction is written");
+  assert.ok(fresh.getDeviceRow("admin", "s3"), "row appended while queued is not overwritten by stale cache");
 });
 
 test("low-risk 17: token append+fsync remains synchronous while full compaction is deferred to next turn", async () => {

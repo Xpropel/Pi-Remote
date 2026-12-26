@@ -1,6 +1,7 @@
 "use strict";
 
-const { hasCap, send } = require("./wire");
+const { send } = require("./wire");
+const { success } = require("./api/replies");
 
 // These are *already pruned* viewer projections. Never compare raw rooms,
 // cache auth metadata, or derive one capability group's patch from another.
@@ -50,7 +51,7 @@ function changes(before, after, rows) {
 }
 
 function delta(before, after, frame, full, bytes) {
-  const patch = { type: "room_delta", baseRev: before.rev, rosterRev: after.rev };
+  const patch = { kind: "changes", baseRev: before.rev, rosterRev: after.rev };
   let changed = false;
   for (const name of Object.keys(KEYS)) {
     if (!!before[name] !== !!after[name]) return full;
@@ -66,7 +67,7 @@ function delta(before, after, frame, full, bytes) {
     changed = true;
   }
   if (!changed) return null;
-  const data = JSON.stringify(patch);
+  const data = JSON.stringify({ type: "update", op: "roster", data: patch });
   return Buffer.byteLength(data) < bytes ? data : full;
 }
 
@@ -86,35 +87,34 @@ class RosterPublisher {
     if (!--view.users) this.bytes -= view.bytes;
   }
 
-  // Explicit list_rooms and auth_result always provide a complete base.
-  // For a broadcast group, share both the new projection and each patch.
-  publish(connections, frame, force = false) {
-    let plain, full, bytes, next;
+  // Only authenticated, already filtered projections reach this point.
+  // Seed a complete base on login or an explicit read. A later broadcast
+  // shares a version and one serialized change set per distinct base.
+  publish(connections, frame, request) {
+    if (!connections.length) return;
+    const rosterRev = ++this.sequence;
+    const login = frame.type === "auth_result";
+    const snapshot = { ...frame, rosterRev };
+    const full = JSON.stringify(login ? snapshot : request ? success(request, snapshot)
+      : { type: "update", op: "roster", data: { kind: "snapshot", ...snapshot } });
+    const bytes = Buffer.byteLength(full);
+    // A transport-limited snapshot cannot become a base. If memory is
+    // tight use self-contained snapshots until space is available.
+    const next = bytes > this.config.viewerMaxBufferBytes ? null : project(frame, this.budget - this.bytes);
+    if (next) next.rev = rosterRev;
     const patches = new Map();
     for (const socket of connections) {
-      if (!hasCap(socket, "room.delta")) {
-        send(socket, plain ??= JSON.stringify(frame), this.config);
-        continue;
-      }
-      if (next === undefined) {
-        const rev = ++this.sequence;
-        full = JSON.stringify({ ...frame, rosterRev: rev });
-        bytes = Buffer.byteLength(full);
-        // viewerFlow may reduce oversized rosters. Never compute deltas
-        // against a full version the receiver did not actually get.
-        next = bytes > this.config.viewerMaxBufferBytes ? null : project(frame, this.budget - this.bytes);
-        if (next) next.rev = rev;
-      }
       const previous = this.baselines.get(socket);
-      let data = full;
-      if (!next) data = plain ??= JSON.stringify(frame);
-      else if (previous && !force) {
+      let payload = full;
+      if (previous && next && !login && !request) {
         if (!patches.has(previous)) patches.set(previous, delta(previous, next, frame, full, bytes));
-        data = patches.get(previous);
-        if (data === null) continue;
+        payload = patches.get(previous);
+        if (payload === null) continue;
       }
       this.forget(socket);
-      if (send(socket, data, this.config) && next) {
+      if (!send(socket, payload, this.config)) continue;
+      socket._rosterRev = rosterRev;
+      if (next) {
         if (!next.users++) this.bytes += next.bytes;
         this.baselines.set(socket, next);
       }

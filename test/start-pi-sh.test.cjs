@@ -167,7 +167,7 @@ test("start-pi.sh: reads PI_REMOTE_PI_ENV_FILE instead of mixing in repo root .e
       path.join(root, "bin", "pi"),
       [
         "#!/usr/bin/env node",
-        "const env = {}; for (const k of ['PI_REMOTE_RELAY', 'PI_REMOTE_DEVICE_ID']) env[k] = process.env[k] === undefined ? null : process.env[k];",
+        "const env = {}; for (const k of ['PI_REMOTE_RELAY', 'PI_REMOTE_DEVICE_ID', 'PI_REMOTE_DEPLOY_ROOT']) env[k] = process.env[k] === undefined ? null : process.env[k];",
         `require('fs').writeFileSync(${JSON.stringify(out)}, JSON.stringify(env), 'utf8');`,
         "",
       ].join("\n"),
@@ -177,13 +177,14 @@ test("start-pi.sh: reads PI_REMOTE_PI_ENV_FILE instead of mixing in repo root .e
     fs.writeFileSync(path.join(root, ".env"), "PI_REMOTE_RELAY=ws://127.0.0.1:7001\nPI_REMOTE_DEVICE_ID=dev-root\n", "utf8");
     const alt = path.join(root, "kit-b", ".env");
     fs.mkdirSync(path.dirname(alt), { recursive: true });
-    fs.writeFileSync(alt, "PI_REMOTE_RELAY=ws://127.0.0.1:7111\nPI_REMOTE_DEVICE_ID=dev-b\n", "utf8");
+    fs.writeFileSync(alt, "PI_REMOTE_RELAY=ws://127.0.0.1:7111\nPI_REMOTE_DEVICE_ID=dev-b\nPI_REMOTE_DEPLOY_ROOT=/other\n", "utf8");
     const env = { HOME: root, PATH: path.join(root, "bin") + path.delimiter + process.env.PATH, PI_REMOTE_PI_ENV_FILE: alt };
     const r = spawnSync("/bin/bash", [path.join(root, "deploy", "start-pi.sh")], { cwd: root, env, encoding: "utf8" });
     assert.equal(r.status, 0, r.stderr);
     const seen = JSON.parse(fs.readFileSync(out, "utf8"));
     assert.equal(seen.PI_REMOTE_RELAY, "ws://127.0.0.1:7111");
     assert.equal(seen.PI_REMOTE_DEVICE_ID, "dev-b");
+    assert.equal(seen.PI_REMOTE_DEPLOY_ROOT, root);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -379,8 +380,9 @@ test("managed launch keeps private credentials out of tmux argv and macOS script
   const env = { HOME: dir, PATH: process.env.PATH, PI_CODING_AGENT_DIR: profile };
   const temp = require("node:crypto").randomUUID();
   const auth = { PI_REMOTE_TOKEN: temp + " x=y", PI_REMOTE_DEVICE_TOKEN: "other-" + temp };
+  const launchId = require("node:crypto").randomBytes(16).toString("hex");
   const expected = { ...auth, PI_CODING_AGENT_DIR: profile, PI_REMOTE_PROJECTS: work,
-    PI_REMOTE_DEVICE_KEY_FILE: path.join(dir, "key"), PI_REMOTE_ATTACH_FILE: path.join(dir, "state") };
+    PI_REMOTE_LAUNCH_ID: launchId, PI_REMOTE_DEVICE_KEY_FILE: path.join(dir, "key"), PI_REMOTE_ATTACH_FILE: path.join(dir, "state") };
   fs.writeFileSync(pi, "#!/usr/bin/env node\nconst expected=" + JSON.stringify(expected) +
     ";require('fs').writeFileSync(" + JSON.stringify(output) + ", String(Object.keys(expected).every(k=>process.env[k]===expected[k])))\n", { mode: 0o700 });
   for (const source of ["file", "process"]) {
@@ -388,12 +390,15 @@ test("managed launch keeps private credentials out of tmux argv and macOS script
     fs.writeFileSync(file, ["PI_REMOTE_DEVICE_KEY_FILE=key", "PI_REMOTE_RELAY=ws://127.0.0.1:7001",
       "PI_REMOTE_ATTACH_FILE=state", "PI_CODING_AGENT_DIR=old-profile", "PI_REMOTE_PROJECTS=project A",
       "PI_REMOTE_PI_BIN=fake pi", ...(source === "file" ? Object.entries(auth).map(([k, v]) => k + "=" + v) : [])].join("\n"), { mode: 0o600 });
-    const childEnv = attach.piChildEnv(file, { ...env, ...(source === "process" ? auth : {}) });
+    const childEnv = { ...attach.piChildEnv(file, { ...env, ...(source === "process" ? auth : {}) }),
+      PI_REMOTE_LAUNCH_ID: launchId, PI_REMOTE_UNKNOWN_SECRET: temp };
     for (const mode of ["tmux", "terminal"]) {
       const spec = launcher.buildSpawnSpec({ cwd: work, childEnv, startPi: SRC, launcher: mode, platform: "darwin", exitHome: dir, scriptDir: dir });
-      assert.equal(JSON.stringify(spec.args).includes(temp), false);
-      assert.equal(!!spec.script?.text.includes(temp), false);
-      assert.equal(!!spec.envFile, source === "process");
+      for (const value of [temp, launchId, expected.PI_REMOTE_DEVICE_KEY_FILE]) {
+        assert.equal(JSON.stringify(spec.args).includes(value), false);
+        assert.equal(!!spec.script?.text.includes(value), false);
+      }
+      assert.equal(!!spec.envFile, true);
       launcher.stageLaunchValues(spec);
       if (spec.envFile) assert.equal(fs.statSync(spec.envFile.path).mode & 0o777, 0o600);
       const command = spec.args.slice(spec.args.indexOf("/usr/bin/env"));
@@ -407,6 +412,27 @@ test("managed launch keeps private credentials out of tmux argv and macOS script
       if (spec.envFile) assert.equal(fs.existsSync(spec.envFile.path), false);
     }
   }
+  const shell = path.join(path.dirname(SRC), "lib", "launch-values.sh");
+  const attempt = file => spawnSync("/bin/bash", ["-c", '. "$1" && read_pi_launch_values "$2" pi', "bash", shell, file],
+    { cwd: work, env, encoding: "utf8" });
+  for (const [key, value] of [
+    ["PI_REMOTE_LAUNCH_ID", "not-a-launch"], ["PI_REMOTE_LAUNCH_ID", "x".repeat(32)],
+    ["PI_REMOTE_DEVICE_KEY_FILE", "relative"], ["NODE_OPTIONS", "-v"], ["PI_REMOTE_UNKNOWN_SECRET", temp],
+  ]) {
+    const spec = launcher.buildSpawnSpec({ cwd: work, childEnv: { PI_REMOTE_LAUNCH_ID: launchId },
+      startPi: SRC, launcher: "tmux", platform: "linux", exitHome: dir });
+    spec.envFile.text = key + "\0" + value + "\0";
+    launcher.stageLaunchValues(spec);
+    const r = attempt(spec.envFile.path);
+    assert.notEqual(r.status, 0, "invalid launch data must be rejected");
+    assert.equal(fs.existsSync(spec.envFile.path), false, "a rejected launcher value is also single-use");
+    assert.equal((r.stdout + r.stderr).includes(temp), false);
+  }
+  const decoy = path.join(dir, "pi-remote-exit", "pi-remote-credentials-fake.tmp");
+  fs.mkdirSync(path.dirname(decoy), { recursive: true });
+  fs.symlinkSync(pi, decoy);
+  assert.notEqual(attempt(decoy).status, 0);
+  assert.equal(fs.existsSync(pi), true);
   const name = () => path.join(dir, "pi-remote-credentials-" + require("node:crypto").randomUUID() + ".tmp");
   const orphan = name(), fresh = name(), manual = path.join(dir, "other.tmp");
   for (const f of [orphan, fresh, manual]) fs.writeFileSync(f, "");

@@ -1,6 +1,6 @@
 // Generated from extension/src/config-io.ts and config-providers.ts. Run npm run build:extension.
 "use strict";
-/** Provider access shared by the generated extension and attach kit.
+/** File format checks shared by the generated extension and attach kit.
  * This module stays valid JavaScript for the standalone Node build. */
 function profileDictionary(value) {
   return value && typeof value === "object" && !Array.isArray(value);
@@ -12,10 +12,13 @@ function checkProfileShape(data, label, ErrorType) {
   const entries = data[key];
   const invalid = () => new ErrorType("internal", "Unexpected configuration format. Check the file on the computer before editing.");
   if (!profileDictionary(entries)) throw invalid();
+  // Pi skips invalid MCP siblings. The MCP writer validates the selected
+  // entry and preserves all other definitions, including malformed ones.
+  if (key === "mcpServers") return;
   for (const name of Object.keys(entries)) {
     const entry = entries[name];
     if (!profileDictionary(entry)) throw invalid();
-    if (key !== "providers" || entry.models === undefined) continue;
+    if (entry.models === undefined) continue;
     if (!Array.isArray(entry.models)) throw invalid();
     const ids = new Set();
     for (const model of entry.models) {
@@ -23,157 +26,6 @@ function checkProfileShape(data, label, ErrorType) {
       ids.add(model.id);
     }
   }
-}
-
-function checkProfileRename(exists, taken, ErrorType) {
-  if (!exists) throw new ErrorType("not_found", "The item has changed or was deleted. Reload the list and try again.");
-  if (taken) throw new ErrorType("bad_args", "This name or ID is already in use. Choose a different one.");
-}
-
-/** Stored credentials take priority in Pi. A command belongs to the local
- * operator and is never executed by model discovery or created remotely. */
-function profileKeyInfo(cfg, auth, mask) {
-  if (auth?.type === "oauth") return { hasApiKey: true, apiKeyHint: "OAuth", apiKeySource: "auth.json" };
-  if (auth?.type === "api_key") return mask(auth.key, "auth.json");
-  return mask(cfg.apiKey, "models.json");
-}
-
-function profileOrigin(value) {
-  if (!value) return "";
-  try { return new URL(value).origin; } catch { return ""; }
-}
-
-function saveProfileProvider(options) {
-  const { tx, id, args, modelsPath, authPath, validateUrl, validateId, builtin, ErrorType } = options;
-  const models = tx.read(modelsPath, "models.json").data;
-  const auth = tx.read(authPath, "auth.json").data;
-  const providers = { ...models.providers };
-  const existing = Object.hasOwn(providers, id) ? providers[id] : null;
-  const credential = Object.hasOwn(auth, id) ? auth[id] : null;
-  const entry = { ...existing };
-  const clear = args.clearApiKey === true;
-  const key = typeof args.apiKey === "string" ? args.apiKey.trim() : "";
-  const invalid = message => new ErrorType("bad_args", message);
-  if ((args.apiKey != null && typeof args.apiKey !== "string") || key.length > 2000 || /[\u0000-\u001f\u007f]/.test(key) || (key && clear)) {
-    throw invalid("Invalid API Key format");
-  }
-  if (key.startsWith("!")) throw invalid("Configure command-based keys directly on the computer.");
-  if ((key || clear) && credential && credential.type !== "api_key") {
-    throw invalid("Manage this sign-in in Pi on the computer. API key changes cannot replace it.");
-  }
-  const has = field => Object.hasOwn(args, field);
-  for (const field of ["name", "baseUrl", "api"]) {
-    if (!has(field)) continue;
-    if (typeof args[field] !== "string" && args[field] !== null) throw invalid("Invalid provider configuration format");
-    const value = args[field]?.trim();
-    if (!value) delete entry[field];
-    else if (field === "baseUrl") entry[field] = validateUrl(value, "baseUrl");
-    else if (field === "api") entry[field] = validateId(value, "API protocol", 80);
-    else entry[field] = validateId(value, "Provider name", 120);
-  }
-  if (has("authHeader")) {
-    if (typeof args.authHeader === "boolean") entry.authHeader = args.authHeader;
-    else if (args.authHeader === null) delete entry.authHeader;
-    else throw invalid("Invalid provider configuration format");
-  }
-  const priorOrigin = profileOrigin(existing?.baseUrl || builtin?.baseUrl);
-  const newOrigin = profileOrigin(entry.baseUrl || builtin?.baseUrl);
-  if (has("baseUrl") && priorOrigin !== newOrigin) {
-    const headers = Object.keys(entry.headers || {}).length || entry.models?.some(model => Object.keys(model.headers || {}).length);
-    if (headers || (!(key || clear) && (entry.apiKey || credential))) {
-      throw invalid("The provider address changed. Use a new provider or review its credentials and headers on the computer.");
-    }
-  }
-
-  // Key-only changes to a built-in provider go to auth.json. For an existing
-  // stored key, update that entry and remove a shadowed models.json copy.
-  const inModels = !!(existing || entry.baseUrl || entry.api || entry.name || has("authHeader") || args.storage === "models");
-  const inAuth = !!credential || !inModels;
-  if (!inModels && !key && !clear) throw invalid("Please provide a Base URL or API Key");
-  if (inModels) {
-    if (clear || (key && inAuth)) delete entry.apiKey;
-    else if (key) entry.apiKey = key;
-    if (!existing || JSON.stringify(existing) !== JSON.stringify(entry)) {
-      tx.write(modelsPath, { ...models, providers: { ...providers, [id]: entry } });
-    }
-  }
-  if (inAuth && (key || clear)) {
-    const updated = { ...auth };
-    if (clear) delete updated[id];
-    else updated[id] = { ...credential, type: "api_key", key };
-    tx.write(authPath, updated);
-  }
-  return { ok: true, id };
-}
-
-/** Pi supports $NAME, braced variables and escaped $ / ! characters.
- * Resolution here is confined to the supplied environment. Never run a
- * configured command or quietly switch to an unrelated fallback key. */
-function profileSettingValue(raw, env, ErrorType) {
-  if (typeof raw !== "string" || !raw.trim()) return "";
-  const text = raw.trim();
-  const fail = () => new ErrorType("bad_args", "A configured key or header could not be resolved. Check the environment on the computer.");
-  if (text.startsWith("!")) throw new ErrorType("bad_args", "Model discovery cannot run a command. Add models manually or use an environment variable.");
-  const value = text.replace(/\$(?:([$!])|\{([^}]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g, (match, literal, braced, bare) => {
-    if (literal) return literal;
-    const name = braced ?? bare;
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return match;
-    const replacement = env && Object.hasOwn(env, name) ? env[name] : undefined;
-    if (typeof replacement !== "string" || !replacement.trim()) throw fail();
-    return replacement;
-  });
-  if (/[\u0000-\u001f\u007f]/.test(value)) throw fail();
-  return value.trim();
-}
-
-function profileDiscoveryAccess({ cfg, authEntry, args, builtin, baseUrl, env, ErrorType }) {
-  const configured = profileOrigin(cfg.baseUrl || builtin?.baseUrl);
-  const origin = profileOrigin(baseUrl);
-  const moved = origin !== configured && (configured || authEntry || cfg.apiKey || cfg.headers);
-  if (moved) throw new ErrorType("bad_args", "The provider address changed. Use a new provider or review its credentials and headers on the computer.");
-  const override = typeof args.apiKey === "string" && args.apiKey.trim();
-  let apiKey = "";
-  if (override) apiKey = profileSettingValue(override, env, ErrorType);
-  else if (authEntry?.type === "api_key") {
-    // Credential-local environment values take precedence for this key.
-    const vars = profileDictionary(authEntry.env) ? { ...env, ...authEntry.env } : env;
-    apiKey = profileSettingValue(authEntry.key, vars, ErrorType);
-    if (!apiKey) throw new ErrorType("bad_args", "A configured key or header could not be resolved. Check the environment on the computer.");
-  } else if (authEntry?.type === "oauth") {
-    if (!authEntry.access || (Number.isFinite(authEntry.expires) && authEntry.expires <= Date.now())) {
-      throw new ErrorType("auth_failed", "Sign in again in Pi on the computer, then retry.");
-    }
-    apiKey = authEntry.access;
-  } else if (cfg.apiKey) apiKey = profileSettingValue(cfg.apiKey, env, ErrorType);
-  else if (builtin?.envVars && origin === profileOrigin(builtin.baseUrl)) {
-    for (const name of builtin.envVars) {
-      if (typeof env?.[name] === "string" && env[name].trim()) { apiKey = env[name].trim(); break; }
-    }
-  }
-  const customHeaders = {};
-  if (profileDictionary(cfg.headers)) {
-    for (const [key, raw] of Object.entries(cfg.headers)) {
-      if (["__proto__", "constructor", "prototype"].includes(key) || typeof raw !== "string") continue;
-      const value = profileSettingValue(raw, env, ErrorType);
-      if (value) customHeaders[key] = value;
-    }
-  }
-  return { apiKey, customHeaders };
-}
-
-async function fetchProfileList(fetcher, candidate, signal, ErrorType) {
-  const configured = new URL(candidate.url);
-  let endpoint = configured;
-  for (let redirect = 0; redirect <= 3; redirect++) {
-    const res = await fetcher(endpoint.href, { method: "GET", headers: candidate.headers, signal, redirect: "manual" });
-    if (![301, 302, 303, 307, 308].includes(res.status)) return res;
-    try { await res.body?.cancel(); } catch { /* finished */ }
-    const location = res.headers?.get?.("location");
-    if (!location) break;
-    endpoint = new URL(location, endpoint);
-    if (endpoint.origin !== configured.origin || endpoint.username || endpoint.password) break;
-  }
-  throw new ErrorType("bad_args", "Model list redirected to a different address or too many times. Check the provider URL.");
 }
 
 /**
@@ -201,16 +53,33 @@ function profileBytes(file, label, io, ErrorType) {
     throw profileIoError(ErrorType, "Failed to read " + label, e);
   }
   if (st.isSymbolicLink()) throw profileIoError(ErrorType, label + " is a symlink; write bridge skipped writing to avoid replacing the link (convert to a regular file or edit manually)");
-  if (!st.isFile()) throw profileIoError(ErrorType, label + " is not a regular file; write bridge skipped writing");
+  if (!st.isFile() || st.nlink !== 1) throw profileIoError(ErrorType, label + " is not a regular file; write bridge skipped writing");
   if (st.size > PROFILE_FILE_LIMIT) throw profileIoError(ErrorType, label + " is too large (" + st.size + " bytes); write bridge skipped writing");
-  let bytes;
+  // Read the file we inspected, with a fixed memory bound even if Pi
+  // replaces or extends it between the initial lstat and the last byte.
+  const changed = () => new ErrorType("revision_conflict", "Configuration changed. Read it again before editing.");
+  const match = current => current.isFile() && current.nlink === 1 && current.dev === st.dev && current.ino === st.ino &&
+    current.size === st.size && current.ctimeMs === st.ctimeMs && current.mtimeMs === st.mtimeMs;
+  let fd;
   try {
-    bytes = io.readFileSync(file);
+    const flags = io.constants.O_RDONLY | (io.constants.O_NOFOLLOW || 0) | (io.constants.O_NONBLOCK || 0);
+    fd = io.openSync(file, flags);
+    if (!match(io.fstatSync(fd))) throw changed();
+    const bytes = Buffer.allocUnsafe(st.size);
+    for (let offset = 0; offset < bytes.length;) {
+      const read = io.readSync(fd, bytes, offset, bytes.length - offset, offset);
+      if (!read) throw changed();
+      offset += read;
+    }
+    if (!match(io.fstatSync(fd)) || !match(io.lstatSync(file))) throw changed();
+    return bytes;
   } catch (e) {
+    if (e instanceof ErrorType) throw e;
+    if (e?.code === "ENOENT" || e?.code === "ELOOP") throw changed();
     throw profileIoError(ErrorType, "Failed to read " + label, e);
+  } finally {
+    if (fd !== undefined) { try { io.closeSync(fd); } catch {} }
   }
-  if (bytes.length > PROFILE_FILE_LIMIT) throw profileIoError(ErrorType, label + " is too large (" + bytes.length + " bytes); write bridge skipped writing");
-  return bytes;
 }
 
 function profileDocument(bytes, label, ErrorType) {
@@ -244,14 +113,13 @@ function ownsProfileLock(lock, io) {
   } catch { return false; }
 }
 
-function acquireProfileLock(file, io, ErrorType, start) {
+function acquireProfileLock(file, io, ErrorType) {
   const name = file + ".lock";
-  const busy = () => profileIoError(ErrorType, "Pi configuration is being edited. Try saving again.");
+  const busy = () => new ErrorType("busy", "Pi configuration is being edited. Try saving again.");
   try {
     io.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   } catch (e) { throw profileIoError(ErrorType, "Failed to create settings directory", e); }
-  const timer = new Int32Array(new SharedArrayBuffer(4));
-  for (;;) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     try {
       io.mkdirSync(name, { mode: 0o700 });
       const st = io.lstatSync(name);
@@ -261,7 +129,6 @@ function acquireProfileLock(file, io, ErrorType, start) {
       if (e?.code !== "EEXIST") throw profileIoError(ErrorType, "Could not lock the Pi configuration", e);
       // Use the longest stale period used by Pi's own auth writer. Always
       // recheck identity. Never follow a link or recursively remove content.
-      if (performance.now() - start >= 300) throw busy();
       try {
         const st = io.lstatSync(name);
         if (!st.isDirectory()) throw busy();
@@ -273,9 +140,11 @@ function acquireProfileLock(file, io, ErrorType, start) {
         if (err?.code === "ENOENT") continue;
         throw busy();
       }
-      Atomics.wait(timer, 0, 0, 4 + (process.pid % 5));
+      // Never freeze the attach or Pi event loop while an external editor holds a lock.
+      throw busy();
     }
   }
+  throw busy();
 }
 
 function stageProfileFile(file, bytes, io, ErrorType) {
@@ -310,21 +179,23 @@ function syncProfileDirectory(file, io) {
   } finally { if (fd !== undefined) io.closeSync(fd); }
 }
 
-function publishProfileFiles(originals, updates, locks, io, ErrorType) {
+function publishProfileFiles(originals, updates, locks, io, ErrorType, validate) {
   const staged = new Map();
   const published = Array(0);
   const verify = (file, expected) => {
-    if (!ownsProfileLock(locks.get(file), io)) throw profileIoError(ErrorType, "Pi configuration is being edited. Try saving again.");
+    if (!ownsProfileLock(locks.get(file), io)) throw new ErrorType("busy", "Pi configuration is being edited. Try saving again.");
     const bytes = profileBytes(file, "configuration file", io, ErrorType);
     if (bytes === null ? expected !== null : !expected || !bytes.equals(expected)) {
-      throw profileIoError(ErrorType, "Configuration changed during this edit. Reload it and try again.");
+      throw new ErrorType("revision_conflict", "Configuration changed during this edit. Reload it and try again.");
     }
   };
   try {
+    validate();
     for (const [file, bytes] of updates) staged.set(file, stageProfileFile(file, bytes, io, ErrorType));
     for (const [file, bytes] of originals) verify(file, bytes);
     for (const [file, tmp] of staged) {
       if (published.length) verify(file, originals.get(file));
+      validate();
       io.renameSync(tmp, file);
       staged.delete(file);
       published.push(file);
@@ -363,13 +234,12 @@ function publishProfileFiles(originals, updates, locks, io, ErrorType) {
 
 /** Lock before reading, in one order for all callers. Stage every output
  * before publishing any. Paths and raw bytes must stay inside the host. */
-function editProfileFiles(files, io, ErrorType, change) {
+function editProfileFiles(files, io, ErrorType, change, validate = () => {}) {
   const locks = new Map();
   const originals = new Map();
   const updates = new Map();
   try {
-    const start = performance.now();
-    for (const file of [...new Set(files)].sort()) locks.set(file, acquireProfileLock(file, io, ErrorType, start));
+    for (const file of [...new Set(files)].sort()) locks.set(file, acquireProfileLock(file, io, ErrorType));
     const read = (file, label) => {
       if (!locks.has(file)) throw profileIoError(ErrorType, "Configuration file is not locked");
       if (!originals.has(file)) originals.set(file, profileBytes(file, label === "settings.json" ? "settings file" : label, io, ErrorType));
@@ -386,7 +256,7 @@ function editProfileFiles(files, io, ErrorType, change) {
     };
     const result = change({ read, write });
     if (result && typeof result.then === "function") throw profileIoError(ErrorType, "Configuration change must be synchronous");
-    if (updates.size) publishProfileFiles(originals, updates, locks, io, ErrorType);
+    if (updates.size) publishProfileFiles(originals, updates, locks, io, ErrorType, validate);
     return result;
   } finally {
     for (const lock of [...locks.values()].reverse()) {
@@ -433,4 +303,35 @@ function profileDirectories(raw, platform, home, base) {
   return [...directories.values()];
 }
 
-module.exports = { readProfileDocument, editProfileFiles, saveProfileProvider, profileKeyInfo, checkProfileRename, profileDiscoveryAccess, fetchProfileList, profileRuntimeOverrides, checkRuntimePatch, profileDirectories };
+/** The access decision is independent of folder browser configuration.
+ * Resolve only trusted, pinned project paths. An unverified session header
+ * must never trigger a network drive lookup or resolve an arbitrary link. */
+function sessionProjectKey(raw, platform) {
+  if (typeof raw !== "string" || !raw || raw !== raw.trim() || /[;\x00-\x1f\x7f]/.test(raw)) return "";
+  if (platform === "win32") {
+    const text = raw.replace(/\//g, "\\");
+    if (!/^(?:[a-z]:\\|\\\\[^\\]+\\[^\\]+)/i.test(text) || /["&|<>^%?*]/.test(text) ||
+        text.split("\\").some(segment => segment.endsWith(".") || segment.endsWith(" "))) return "";
+    return path.win32.normalize(text).replace(/\\+$/, "").toLowerCase();
+  }
+  if (!raw.startsWith("/") || raw.split("/").some(segment => segment === "." || segment === "..")) return "";
+  const value = path.posix.normalize(raw).replace(/\/+$/, "") || "/";
+  return platform === "darwin" && /^\/(?:tmp|var|etc)(?:$|\/)/.test(value) ? "/private" + value : value;
+}
+
+function pinnedSessionProjects(projects, platform, io) {
+  const allowed = new Map();
+  if (!Array.isArray(projects)) return allowed;
+  for (const project of projects) {
+    const key = sessionProjectKey(project, platform);
+    if (!key || allowed.has(key)) continue;
+    if (platform !== process.platform) { allowed.set(key, project); continue; }
+    try {
+      const real = io.realpathSync.native(project);
+      if (sessionProjectKey(real, platform) === key && io.lstatSync(real).isDirectory()) allowed.set(key, real);
+    } catch {}
+  }
+  return allowed;
+}
+
+module.exports = { readProfileDocument, editProfileFiles, checkProfileShape, profileRuntimeOverrides, checkRuntimePatch, profileDirectories, sessionProjectKey, pinnedSessionProjects };

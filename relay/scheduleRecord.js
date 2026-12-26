@@ -31,7 +31,7 @@ const SCHEDULE_AT_TOLERANCE_MS = 10 * 1000;
 const SEGMENTS = new Set(["steer", "follow_up"]);
 const KINDS = new Set(["once", "every"]);
 const STATES = new Set(["armed", "retired", "failed"]);
-const RETIRE_REASONS = new Set(["canceled", "session_ended", "expired", "max_fires", "missed", "delivery_failed", "confirmed_late"]);
+const RETIRE_REASONS = new Set(["access_changed", "canceled", "session_ended", "expired", "max_fires", "missed", "delivery_failed", "confirmed_late"]);
 const SAVE_ERROR = "Failed to save scheduled message";
 const CANCEL_ERROR = "Cancellation could not be saved. Retry before restarting the relay or the message may still be sent.";
 // The extension and the viewer stop waiting for a delivery verdict at ten minutes.
@@ -110,6 +110,10 @@ function cleanEntry(raw) {
   if (!Number.isSafeInteger(firedCount) || firedCount < 0) return null;
   const entry = { id: raw.id, accountId, roomId, deviceId: raw.deviceId ?? null, text, segment, kind,
     nextAt, firedCount, expireAt, state, createdAt, stateAt: raw.stateAt ?? createdAt };
+  if (raw.accessRevision != null) {
+    if (typeof raw.accessRevision !== "string" || !/^[a-f0-9]{32}$/.test(raw.accessRevision)) return null;
+    entry._accessRevision = raw.accessRevision;
+  }
   if (raw.creationKey != null) {
     if (!cleanCid(raw.creationKey)) return null;
     entry.creationKey = raw.creationKey;

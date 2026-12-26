@@ -5,11 +5,12 @@ const assert = require("node:assert/strict");
 const { randomUUID } = require("node:crypto");
 const { fixture, service } = require("./helpers/team");
 const { openTeam } = require("../team/database");
+const { issue } = require("../team/access");
 const { TeamStore, PROMPT_BYTES } = require("../team/jobs");
 
 const projectPath = p => "projects/" + p.id;
-const start = (owner, p, title) => owner.call(projectPath(p) + "/sessions", { title });
-const submit = (member, thread, message) => member.call("sessions/" + thread.id + "/messages", { message, request: randomUUID() });
+const start = (owner, p, title) => owner.start(p.id, { title });
+const submit = (member, thread, message) => member.submit(thread.id, { message });
 const ids = rows => rows.map(item => item.id);
 const size = data => Buffer.byteLength(JSON.stringify(data));
 
@@ -23,10 +24,11 @@ function seed(t, count, busy = false) {
     const store = new TeamStore(db);
     const owner = store.session(store.login({ key: setup.first.key }).session);
     const version = () => db.team().version;
-    const project = store.propose(owner, { version: version(), name: "Notes", device: "Test desk" });
-    const { key } = store.enroll({
-      project: project.id, code: project.code, approval: true,
-      files: [{ name: "info.md", content: "Local snapshot" }], grant: { name: "Owner", bits: 127 },
+    const project = store.propose(owner, { proof: setup.first.key, version: version(), name: "Notes", device: "Test desk" });
+    const key = issue("host", setup.first.id);
+    store.enroll({
+      projectId: project.id, code: project.code, approval: true, hostKey: key,
+      files: [{ name: "info.md", content: "Local snapshot" }], grantOwner: true,
     });
     const thread = n => n.toString(16).padStart(32, "0");
     db.write(() => {
@@ -34,20 +36,30 @@ function seed(t, count, busy = false) {
       for (let i = 1; i <= count; i++) insert.run(thread(i), project.id, "Session " + i, 1700000000000, 1700000000000);
     });
     if (busy) {
-      const invitation = store.invite(owner, { name: "Reviewer", version: version() });
+      const invitation = store.invite(owner, { name: "Reviewer", proof: setup.first.key, version: version() });
       const peer = store.join({ name: invitation.name, code: invitation.code });
-      store.edit(owner, invitation.id, { version: version(), role: "member", active: true, grants: { [project.id]: 35 } });
+      store.login({ key: peer.key });
+      store.edit(owner, invitation.id, {
+        version: version(), proof: setup.first.key, role: "member", active: true, impact: store.grants(owner, invitation.id).member.impact,
+        grantChanges: { [project.id]: 35 },
+      });
       const reviewer = store.session(store.login({ key: peer.key }).session);
       const host = store.host(key);
       const message = "Private prompt ".padEnd(PROMPT_BYTES, "x");
-      const create = (member, i) => store.submit(member, thread(1), { request: "fixed-request-id-" + i, message });
+      const create = (member, i) => store.submit(member, thread(1), {
+        projectRevision: 1, operationId: "fixed-request-id-" + i, message,
+      });
+      const decide = (job, action) => store.decide(reviewer, job.id, {
+        action, projectRevision: 1, taskRevision: 1, operationId: randomUUID(),
+        reviewId: store.taskPrompt(reviewer, job.id, 1).reviewId,
+      });
       for (let i = 0; i < 20; i++) {
         const job = create(owner, i);
-        store.decide(reviewer, job.id, { action: "approve" });
+        decide(job, "approve");
         store.dispatch(host, job.id);
-        store.finish(host, job.id, "done", "文".repeat(40 * 1024), i === 19 ? "length" : undefined);
+        store.finish(host, job.id, { state: "done", text: "文".repeat(40 * 1024), stopReason: i === 19 ? "length" : undefined });
       }
-      for (let i = 20; i < 60; i++) store.decide(reviewer, create(owner, i).id, { action: "reject" });
+      for (let i = 20; i < 60; i++) decide(create(owner, i), "reject");
       for (let i = 60; i < 160; i++) create(owner, i);
       for (let i = 0; i < 40; i++) create(reviewer, i);
     }
@@ -59,100 +71,103 @@ test("bounded project and transcript reads keep prompts private until requested"
   const seeded = seed(t, 1200, true);
   const { owner, anonymous } = await service(t, seeded);
   const base = "projects/" + seeded.projectId;
-  const path = "sessions/" + seeded.thread(1);
-  const info = await anonymous("info");
-  assert.equal(info.version, 1);
-  assert.equal(info.capabilities.pagedProjects, true);
-  assert.equal(info.capabilities.incrementalHistory, true);
-  assert.equal(info.capabilities.decisionRequests, true);
-  const legacy = await owner.call(base);
-  const sessions = await owner.call(base + "/sessions");
-  const tasks = await owner.call(base + "/tasks");
-  assert.equal(legacy.threads.length, 1200);
-  assert.equal(legacy.pending.length, 180);
-  assert.equal(sessions.threads.length, 40);
-  assert.equal(sessions.threads[0].id, seeded.thread(1));
-  assert.equal(sessions.files[0].name, "info.md");
-  assert.equal(tasks.pendingTotal, 180);
+  const path = "threads/" + seeded.thread(1) + "/messages";
+  const info = await anonymous("service");
+  assert.equal(info.version, 2);
+  const details = await owner.call(base);
+  const sessions = await owner.call(base + "/threads");
+  const tasks = await owner.summary(seeded.projectId);
+  assert.deepEqual(Object.keys(details).sort(), ["files", "project"]);
+  assert.equal(sessions.items.length, 40);
+  assert.equal(sessions.items[0].id, seeded.thread(1));
+  assert.equal(details.files[0].name, "info.md");
+  assert.equal(tasks.total, 180);
   assert.equal(tasks.pending.length, 100);
-  assert.equal(tasks.reviews.total, 40);
-  assert.equal(tasks.history.total, 40);
-  assert(!JSON.stringify([sessions, tasks]).includes("Private prompt"));
-  assert.deepEqual(Object.keys(tasks.pending[0]).sort(), ["id", "state", "thread"]);
-  const oldBytes = size(legacy);
-  const newBytes = size(sessions) + size(tasks);
-  assert(newBytes < 24 * 1024 && newBytes * 200 < oldBytes);
-  const full = await owner.call(path);
-  assert.equal(full.messages.length, 40);
-  const last = full.messages.at(-1).seq;
-  const unchanged = await owner.call(path + "?after=" + last);
-  assert.deepEqual(unchanged.messages, []);
-  assert.equal(unchanged.more, false);
-  const latest = await owner.call(path + "?after=0");
-  assert.equal(latest.more, true);
-  assert.equal(latest.messages.at(-1).stopReason, "length");
-  assert.equal(latest.messages.at(-1).seq, last);
-  let page = latest;
+  assert.equal(tasks.reviews, 40);
+  assert.equal(tasks.history, 40);
+  assert(!JSON.stringify([details, sessions, tasks]).includes("Private prompt"));
+  assert.deepEqual(Object.keys(tasks.pending[0]).sort(), ["id", "revision", "state", "threadId"]);
+  const bytes = size(details) + size(sessions) + size(tasks);
+  assert(bytes < 24 * 1024);
+  const latest = await owner.call(path + "?since=0");
+  assert(latest.page.next);
+  assert.deepEqual(await owner.call(path), latest);
+  assert.equal(latest.items.at(-1).stopReason, "length");
+  const last = latest.items.at(-1).seq;
+  const unchanged = await owner.call(path + "?since=" + last);
+  assert.deepEqual(unchanged.items, []);
+  assert.equal(unchanged.page.next, null);
   const combined = [];
+  let page = latest;
   do {
-    assert(page.messages.length > 0);
-    assert(page.messages.reduce((n, m) => n + Buffer.byteLength(m.body), 0) <= 512 * 1024);
-    combined.unshift(...page.messages);
-    page = page.more ? await owner.call(path + "?before=" + page.messages[0].seq + "&compact=1") : null;
+    assert(page.items.length > 0);
+    assert(page.items.reduce((n, m) => n + Buffer.byteLength(m.body), 0) <= 512 * 1024);
+    combined.unshift(...page.items);
+    page = page.page.next ? await owner.call(path + "?before=" + page.page.next) : null;
   } while (page);
-  assert.deepEqual(combined, full.messages);
-  const tail = await owner.call(path + "?after=" + full.messages.at(-3).seq);
-  assert.deepEqual(tail.messages, full.messages.slice(-2));
-  assert.equal(tail.more, false);
-  assert(size(unchanged) < 256);
-  t.diagnostic(`Project opening, 1200 sessions + 180 prompts: ${oldBytes} B legacy, ${newBytes} B paged`);
-  t.diagnostic(`40 messages: ${size(full)} B legacy, ${size(latest)} B first window, ${size(unchanged)} B unchanged`);
+  assert.deepEqual(combined.map(m => m.seq), Array.from({ length: 40 }, (_, i) => i + 1));
+  assert.deepEqual(combined.map(m => m.role), Array.from({ length: 20 }, () => ["user", "assistant"]).flat());
+  const tail = await owner.call(path + "?since=" + combined.at(-3).seq);
+  assert.deepEqual(tail.items, combined.slice(-2));
+  assert.equal(tail.page.next, null);
+  assert(size(unchanged) < 300);
+  const forward = await owner.call(path + "?after=1");
+  assert.equal(forward.items[0].seq, 2);
+  assert(forward.page.previous);
+  assert((await owner.call(path + "?since=1")).items[0].seq > 2);
+  t.diagnostic("Opening 1,200 threads and 180 pending tasks used " + bytes + " JSON data bytes");
+  t.diagnostic("Transcript data bytes for 40 messages, first window and unchanged tail " +
+    [size(combined), size(latest), size(unchanged)].join(", "));
 });
 
-test("session cursors survive equal timestamps, deleted anchors and arrivals in both directions", async t => {
+test("thread cursors survive ties, deleted anchors and arrivals but cannot cross viewers or filters", async t => {
   const seeded = seed(t, 87);
   const f = await service(t, seeded);
   const root = "projects/" + seeded.projectId;
-  const list = root + "/sessions";
+  const list = root + "/threads";
   const first = await f.owner.call(list);
-  assert.equal(first.previous, null);
-  assert.equal(first.next, "1700000000000." + seeded.thread(48));
-  assert.deepEqual(ids(first.threads), Array.from({ length: 40 }, (_, i) => seeded.thread(87 - i)));
-  await f.owner.call("sessions/" + seeded.thread(48), {}, 200, "DELETE");
-  const incoming = await f.owner.call(list, { title: "Fresh" });
-  const second = await f.owner.call(list + "?before=" + first.next);
-  const third = await f.owner.call(list + "?before=" + second.next);
-  assert.deepEqual([...ids(second.threads), ...ids(third.threads)], Array.from({ length: 47 }, (_, i) => seeded.thread(47 - i)));
-  assert.equal(third.next, null);
-  assert.deepEqual(await f.owner.call(list + "?after=" + third.previous), second);
-  const newest = await f.owner.call(list + "?after=" + second.previous);
+  assert.equal(first.page.previous, null);
+  assert(first.page.next);
+  assert.deepEqual(ids(first.items), Array.from({ length: 40 }, (_, i) => seeded.thread(87 - i)));
+  await f.owner.remove(seeded.thread(48));
+  const incoming = await f.owner.start(seeded.projectId, { title: "Fresh" });
+  const second = await f.owner.call(list + "?before=" + first.page.next);
+  const third = await f.owner.call(list + "?before=" + second.page.next);
+  assert.deepEqual([...ids(second.items), ...ids(third.items)], Array.from({ length: 47 }, (_, i) => seeded.thread(47 - i)));
+  assert.equal(third.page.next, null);
+  assert.deepEqual(await f.owner.call(list + "?after=" + third.page.previous), second);
+  const newest = await f.owner.call(list + "?after=" + second.page.previous);
   assert.deepEqual(newest, await f.owner.call(list));
-  assert.equal(newest.threads[0].id, incoming.id);
-  for (const query of ["?before=0", "?before=2.x", "?before=" + first.next + "&after=" + first.next, "?before=1&before=2", "?compact=1"]) {
-    assert.equal((await f.owner.call(list + query, null, 400)).error, "invalid");
-  }
+  assert.equal(newest.items[0].id, incoming.id);
+  assert.deepEqual(ids((await f.owner.call(list + "?q=frEsH")).items), [incoming.id]);
+  for (const query of [
+    "?before=0", "?before=2.x", "?before=" + first.page.next + "&after=" + first.page.next,
+    "?before=1&before=2", "?compact=1", "?q=Fresh&before=" + first.page.next,
+  ]) assert.equal((await f.owner.call(list + query, null, 400)).code, "invalid");
   const read = await f.member("Reader");
-  await read.call(list + "?before=" + first.next, null, 404);
+  await read.call(list + "?before=" + first.page.next, null, 404);
   await f.owner.edit(read.member.id, { [seeded.projectId]: 1 });
   const viewer = await f.login(read.key);
-  assert.deepEqual((await viewer.call(list + "?before=" + first.next)).files, []);
-  await viewer.call(root + "/reviews", null, 403);
-  await viewer.call(root + "/active?after=0", null, 400);
-  await viewer.call("sessions/" + seeded.thread(1) + "?after=4&before=9", null, 400);
-  await viewer.call("sessions/" + seeded.thread(1) + "?after=9007199254740992", null, 400);
-  await viewer.call("self?after=2", null, 400);
-  await f.owner.edit(read.member.id, {});
-  await viewer.call(list + "?before=" + first.next, null, 401);
-  const revoked = await f.login(read.key);
-  for (const route of [list, root + "/tasks", root + "/active", root + "/reviews", root + "/history", "sessions/" + seeded.thread(1) + "?after=0"]) {
-    await revoked.call(route, null, 404);
+  await viewer.call(list + "?before=" + first.page.next, null, 400);
+  assert.deepEqual((await viewer.call(root)).files, []);
+  await viewer.call(root + "/tasks/reviews", null, 403);
+  await viewer.call(root + "/tasks/active?after=0", null, 400);
+  const messages = "threads/" + seeded.thread(1) + "/messages";
+  for (const query of ["?after=4&before=9", "?after=9007199254740992", "?since=0&after=1", "?before=0"]) {
+    await viewer.call(messages + query, null, 400);
   }
+  await viewer.call("me?after=2", null, 400);
+  await f.owner.edit(read.member.id, { [seeded.projectId]: 0 });
+  await viewer.call(list, null, 401);
+  const revoked = await f.login(read.key);
+  for (const route of [list, root + "/tasks/summary", root + "/tasks/active", root + "/tasks/reviews",
+    root + "/tasks/history", messages + "?since=0"]) await revoked.call(route, null, 404);
 });
 
-test("active, review and history pages share stable cursors and current authority", async t => {
+test("active, review and history pages have independent stable cursors and current authority", async t => {
   const f = await service(t);
   const project = await f.project("Tasks", true);
-  const root = projectPath(project);
+  const root = projectPath(project) + "/tasks";
   const thread = await start(f.owner, project, "Review");
   const contributor = await f.member("Writer");
   await f.owner.edit(contributor.member.id, { [project.id]: 3 });
@@ -163,40 +178,41 @@ test("active, review and history pages share stable cursors and current authorit
   const verify = async (member, section) => {
     const head = await get(member, section);
     assert.equal(head.total, 83);
-    assert.equal(head.previous, null);
-    const middle = await get(member, section, "?before=" + head.next);
-    const tail = await get(member, section, "?before=" + middle.next);
-    assert.equal(tail.next, null);
+    assert.equal(head.page.previous, null);
+    const middle = await get(member, section, "?before=" + head.page.next);
+    const tail = await get(member, section, "?before=" + middle.page.next);
+    assert.equal(tail.page.next, null);
     assert.deepEqual([...ids(head.items), ...ids(middle.items), ...ids(tail.items)], created);
-    assert.deepEqual(await get(member, section, "?after=" + tail.previous), middle);
-    assert.deepEqual(await get(member, section, "?after=" + middle.previous), head);
-    return head;
+    assert.deepEqual(await get(member, section, "?after=" + tail.page.previous), middle);
+    assert.deepEqual(await get(member, section, "?after=" + middle.page.previous), head);
+    return head.page;
   };
   await verify(author, "active");
   const head = await verify(f.owner, "reviews");
   assert.equal((await get(f.owner, "active")).total, 0);
-  assert.equal((await get(author, "tasks")).reviews.total, 0);
+  assert.equal((await get(author, "summary")).reviews, 0);
   await author.call(root + "/reviews?before=" + head.next, null, 403);
-  for (const id of created) await f.owner.call("jobs/" + id, { action: "reject", request: randomUUID() });
+  for (const id of created) await f.owner.decide(id, { action: "reject" });
   assert.equal((await get(f.owner, "reviews")).total, 0);
   assert.equal((await get(author, "active")).total, 0);
   assert.equal((await get(f.owner, "history")).total, 0);
-  assert.equal((await get(f.owner, "tasks")).pendingTotal, 0);
-  await verify(author, "history");
-  const after = await get(author, "history", "?before=" + head.next);
-  await author.call("jobs/" + created[39], { action: "dismiss" });
-  assert.deepEqual(ids((await get(author, "history", "?before=" + head.next)).items), ids(after.items));
-  const newer = await get(author, "history", "?after=" + after.previous);
+  assert.equal((await get(f.owner, "summary")).total, 0);
+  const historical = await verify(author, "history");
+  await author.call(root + "/history?before=" + head.next, null, 400);
+  const after = await get(author, "history", "?before=" + historical.next);
+  await author.decide(created[39], { action: "dismiss", taskRevision: 2 });
+  assert.deepEqual(ids((await get(author, "history", "?before=" + historical.next)).items), ids(after.items));
+  const newer = await get(author, "history", "?after=" + after.page.previous);
   assert.deepEqual(ids(newer.items), created.slice(0, 39));
   assert.equal(newer.total, 82);
   await f.owner.edit(author.member.id, { [project.id]: 1 });
-  await author.call(root + "/history?before=" + head.next, null, 401);
+  await author.call(root + "/history?before=" + historical.next, null, 401);
   const fresh = await f.login(author.key);
-  assert.equal((await get(fresh, "tasks")).pendingTotal, 0);
+  assert.equal((await get(fresh, "summary")).total, 0);
   assert.equal((await get(fresh, "history")).total, 0);
 });
 
-test("decision receipts replay exactly once across restart, never under a replacement grant", async t => {
+test("decision receipts replay once across restarts and remain bound to task and authority", async t => {
   const setup = fixture(t);
   const f = await service(t, setup);
   const p = await f.project("Decisions", true);
@@ -206,15 +222,21 @@ test("decision receipts replay exactly once across restart, never under a replac
   const reviewer = await f.login(peer.key);
   const first = await submit(f.owner, thread, "One");
   const second = await submit(f.owner, thread, "Two");
-  const decide = (client, job, body, status) => client.call("jobs/" + job.id, body, status);
-  const approve = { action: "approve", request: randomUUID() };
-  const cancel = { action: "cancel", request: randomUUID() };
-  const reject = { action: "reject", request: randomUUID() };
-  const dismiss = { action: "dismiss", request: randomUUID() };
-  await decide(reviewer, first, { action: "approve", request: "x" }, 400);
+  const decide = (client, job, body, status) => client.exchange("tasks/" + job.id + "/decisions", body, status);
+  const decision = (action, taskRevision) => ({ action, taskRevision, projectRevision: 1, operationId: randomUUID() });
+  const approve = decision("approve", 1), cancel = decision("cancel", 2);
+  const reject = decision("reject", 1), dismiss = decision("dismiss", 2);
+  await decide(reviewer, first, { ...approve, operationId: "x" }, 400);
   const attempts = await Promise.all([decide(reviewer, first, approve), decide(reviewer, first, approve)]);
-  assert.deepEqual(attempts, [{ state: "queued" }, { state: "queued" }]);
+  assert.notEqual(attempts[0].requestId, attempts[1].requestId);
+  assert.deepEqual(attempts.map(x => x.receipt.replayed).sort(), [false, true]);
+  for (const { data, receipt } of attempts) {
+    assert.deepEqual(data, { id: first.id, state: "queued", revision: 2 });
+    assert.equal(receipt.resourceId, data.id);
+    assert.equal(receipt.operationId, approve.operationId);
+  }
   await decide(reviewer, first, { ...approve, action: "reject" }, 409);
+  await decide(reviewer, first, { ...approve, taskRevision: 2 }, 409);
   await decide(reviewer, second, approve, 409);
   await decide(f.owner, first, cancel);
   await decide(reviewer, second, reject);
@@ -222,131 +244,609 @@ test("decision receipts replay exactly once across restart, never under a replac
   await f.app.close();
   const g = await service(t, setup);
   const same = await g.login(reviewer.key);
-  assert.equal((await decide(same, first, approve)).state, "queued");
-  assert.equal((await decide(same, second, reject)).state, "rejected");
-  assert.equal((await decide(g.owner, first, cancel)).state, "cancelled");
-  assert.equal((await decide(g.owner, second, dismiss)).state, "dismissed");
-  const audit = (await g.owner.call("audit")).entries;
+  for (const [actor, job, body, state] of [
+    [same, first, approve, "queued"], [same, second, reject, "rejected"],
+    [g.owner, first, cancel, "cancelled"], [g.owner, second, dismiss, "dismissed"],
+  ]) {
+    const replay = await decide(actor, job, body);
+    assert.equal(replay.data.state, state);
+    assert.equal(replay.receipt.replayed, true);
+  }
+  const audit = (await g.owner.call("admin/audit")).items;
   for (const action of ["approve", "reject", "cancel", "dismiss"]) {
     assert.equal(audit.filter(r => r.action === action).length, 1);
   }
-  assert.equal((await g.owner.call(projectPath(p) + "/tasks")).pendingTotal, 0);
+  assert.equal((await g.owner.summary(p.id)).total, 0);
   await g.owner.edit(same.member.id, { [p.id]: 1 });
   await decide(same, first, approve, 401);
   await decide(await g.login(same.key), first, approve, 403);
   await g.owner.edit(same.member.id, { [p.id]: 35 });
   await decide(await g.login(same.key), first, approve, 409);
-  await g.owner.call("sessions/" + thread.id, {}, 200, "DELETE");
+  await g.owner.remove(thread.id);
   await decide(g.owner, first, cancel, 404);
 });
 
-test("scoped events distinguish public messages from private tasks and report missing UTF-8 stream bytes", async t => {
-  const f = await service(t);
-  const p = await f.project("Shared", true);
-  const thread = await start(f.owner, p, "Stream");
-  const member = await f.member("Reader");
-  const reviewer = await f.member("Reviewer");
-  await f.owner.edit(member.member.id, { [p.id]: 1 });
-  await f.owner.edit(reviewer.member.id, { [p.id]: 35 });
-  const approver = await f.login(reviewer.key);
-  const account = await f.login(member.key);
-  const reader = await f.connect(account.session);
-  const reviews = await f.connect(approver.session);
-  const author = await f.connect(f.owner.session);
-  reader.send({ type: "watch", thread: thread.id });
-  const host = await f.connect(p.key, true);
-  const nextEvent = client => client.wait("refresh");
-  for (const observer of [reader, reviews, author]) {
-    assert.deepEqual(await nextEvent(observer), { type: "refresh", scope: "presence", project: p.id });
-  }
-  const create = { title: "Second", request: randomUUID() };
-  const sessions = projectPath(p) + "/sessions";
-  const sibling = await f.owner.call(sessions, create);
-  for (const observer of [reader, reviews, author]) assert.equal((await nextEvent(observer)).scope, "sessions");
-  assert.deepEqual(await f.owner.call(sessions, create), sibling);
-  const pending = { message: "For review only", request: randomUUID() };
-  const post = "sessions/" + thread.id + "/messages";
-  const job = await f.owner.call(post, pending);
-  for (const observer of [reviews, author]) {
-    assert.deepEqual(await nextEvent(observer), { type: "refresh", scope: "tasks", project: p.id });
-  }
-  assert.deepEqual(await f.owner.call(post, pending), job);
-  assert.equal((await account.call(projectPath(p) + "/tasks")).pendingTotal, 0);
-  const approve = { action: "approve", request: randomUUID() };
-  await approver.call("jobs/" + job.id, approve);
-  for (const observer of [reviews, author]) assert.equal((await nextEvent(observer)).scope, "tasks");
-  await host.wait("offer");
-  host.send({ type: "claim", id: job.id });
-  await host.wait("run");
-  // A reader sees dispatch without seeing the original private queue.
-  for (const observer of [reader, reviews, author]) {
-    assert.deepEqual(await nextEvent(observer), {
-      type: "refresh", scope: "messages", thread: thread.id, project: p.id, tasks: observer === author,
-    });
-  }
-  // Replaying a decision after dispatch must never emit a new task event.
-  assert.equal((await approver.call("jobs/" + job.id, approve)).state, "queued");
-  const chunk = "答复 💬";
-  host.send({ type: "delta", id: job.id, text: chunk });
-  host.send({ type: "delta", id: job.id, text: "second" });
-  assert.equal((await reader.wait("delta")).offset, 0);
-  assert.equal((await reader.wait("delta")).offset, Buffer.byteLength(chunk));
-  host.send({ type: "result", id: job.id, state: "done", text: "Final" });
-  assert.equal((await nextEvent(reader)).scope, "messages");
-  assert.equal((await nextEvent(reviews)).scope, "messages");
-  assert.equal((await nextEvent(author)).scope, "messages");
-  assert(!reviews.frames.some(row => row.type === "delta"));
-  const delta = await account.call("sessions/" + thread.id + "?after=1");
-  assert.deepEqual(delta.messages.map(row => row.body), ["Final"]);
-  await f.owner.call("sessions/" + thread.id, {}, 200, "DELETE");
-  assert.deepEqual(await nextEvent(reader), { type: "refresh", project: p.id, scope: "removed", thread: thread.id });
-  await account.call("sessions/" + thread.id + "?after=1", null, 404);
-  const restricted = await f.project("Another desk", false, false);
-  await f.connect(restricted.key, true);
-  assert.equal((await nextEvent(author)).scope, "removed");
-  assert.deepEqual(await nextEvent(author), { type: "refresh", scope: "admin" });
-});
-
-test("host replacement invalidates drafts and in-flight writes even when the same member is granted access again", async t => {
+test("replacement invalidates every old write even after restoring access to the same ID", async t => {
   const f = await service(t);
   const p = await f.project("Desk");
   const root = projectPath(p);
   const session = await start(f.owner, p, "Preserve this thread");
-  const path = "sessions/" + session.id;
   const viewer = await f.connect(f.owner.session);
-  assert.equal((await f.anonymous("info")).capabilities.projectRevision, true);
-  const claim = await f.owner.call(root + "/reset-host", { ...await f.owner.guard(), revision: p.revision });
-  assert.deepEqual((await viewer.wait("policy")).revoked, [p.id]);
-  await f.anonymous("host/enroll", { code: claim.code, project: p.id, approval: false, grant: { name: "Owner", bits: 127 } });
-  assert.deepEqual((await viewer.wait("policy")).revoked, []);
+  const claim = await f.owner.call("admin/" + root + "/replacements", {
+    ...await f.owner.guard(), projectRevision: p.revision,
+  });
+  const loss = await viewer.wait("access");
+  assert.equal(loss.revoked, true);
+  assert.equal(loss.projectId, p.id);
+  await f.enroll({ code: claim.code, projectId: p.id, approval: false, grantOwner: true });
+  assert.equal((await viewer.wait("access")).revoked, false);
   const stale = { projectRevision: p.revision };
   const blocked = await Promise.all([
-    f.owner.call(path + "/messages", { ...stale, message: "Private draft", request: randomUUID() }, 409),
-    f.owner.call(root + "/sessions", { ...stale, title: "Old dialog", request: randomUUID() }, 409),
-    f.owner.call(path, { ...stale, proof: f.owner.key }, 409, "DELETE"),
+    f.owner.submit(session.id, { ...stale, message: "Private draft" }, 409),
+    f.owner.start(p.id, { ...stale, title: "Old dialog" }, 409),
+    f.owner.remove(session.id, stale, 409),
   ]);
-  assert(blocked.every(row => row.error === "conflict" && !row.retryable));
-  assert.deepEqual(ids((await f.owner.call(root + "/sessions")).threads), [session.id]);
-  assert.equal((await f.owner.call(root + "/tasks")).pendingTotal, 0);
-  const current = (await f.owner.call("self")).projects.find(q => q.id === p.id);
+  assert(blocked.every(row => row.code === "conflict" && !row.retryable));
+  assert.deepEqual(ids((await f.owner.call(root + "/threads")).items), [session.id]);
+  assert.equal((await f.owner.summary(p.id)).total, 0);
+  const current = (await f.owner.call(root)).project;
   assert(current.revision > p.revision);
-  await f.owner.call(path + "/messages", { projectRevision: current.revision, message: "Fresh", request: randomUUID() });
-  assert.equal((await f.owner.call(root + "/tasks")).pendingTotal, 1);
+  await f.owner.submit(session.id, { projectRevision: current.revision, message: "Fresh" });
+  assert.equal((await f.owner.summary(p.id)).total, 1);
 });
 
-test("structured errors retain the original code and expose only the remaining quiet period", async t => {
+test("structured errors bind request IDs and expose only the remaining quiet period", async t => {
   const f = await service(t, fixture(t), { rateLimitMax: 1, rateLimitWindowMs: 120000 });
-  const denied = await f.anonymous("login", { key: "invalid" }, 401);
-  assert.deepEqual(denied, { error: "bad_key", retryable: false });
-  const limited = await fetch(f.api + "login", { method: "POST", body: "{}",
+  const denied = await f.anonymous("auth/sessions", { key: "invalid" }, 401);
+  assert.deepEqual(denied, { code: "bad_key", retryable: false });
+  const limited = await fetch(f.api + "auth/sessions", { method: "POST", body: "{}",
     headers: { Origin: f.base, "Content-Type": "application/json" } });
   assert.equal(limited.status, 429);
   const body = await limited.json();
-  assert.equal(body.error, "slow_down");
-  assert.equal(body.retryable, true);
-  assert(body.retryAfterMs > 0 && body.retryAfterMs <= 120000);
-  assert.equal(Number(limited.headers.get("Retry-After")), Math.ceil(body.retryAfterMs / 1000));
-  assert.equal(limited.headers.get("Access-Control-Expose-Headers"), "Retry-After");
+  assert.equal(body.requestId, limited.headers.get("X-Request-Id"));
+  assert.equal(body.ok, false);
+  assert.equal(body.error.code, "slow_down");
+  assert.equal(body.error.retryable, true);
+  assert(body.error.retryAfterMs > 0 && body.error.retryAfterMs <= 120000);
+  assert.equal(Number(limited.headers.get("Retry-After")), Math.ceil(body.error.retryAfterMs / 1000));
+  assert.equal(limited.headers.get("Access-Control-Expose-Headers"), "Retry-After, X-Request-Id");
   assert.equal(limited.headers.get("Cache-Control"), "no-store");
-  assert.equal((await f.owner.call("self")).member.role, "admin");
+  assert.equal((await f.owner.call("me")).member.role, "admin");
+});
+
+test("administrative confirmation tracks replacement work even when the counts are identical", async t => {
+  const f = await service(t);
+  const project = await f.project("Impact");
+  const th = await f.owner.start(project.id, { title: "Workload" });
+  const writer = await f.member("Writer");
+  await f.owner.edit(writer.member.id, { [project.id]: 3 });
+  const account = await f.login(writer.key);
+  const first = await account.submit(th.id, { message: "Original" });
+  const stale = await f.owner.guard(account.member.id);
+  await account.decide(first.id, { action: "cancel" });
+  const second = await account.submit(th.id, { message: "Replacement" });
+  const current = await f.owner.guard(account.member.id);
+  assert.equal(stale.version, current.version);
+  assert.equal(stale.impact.running, current.impact.running);
+  assert.equal(stale.impact.queued, current.impact.queued);
+  assert.equal(current.impact.revision, stale.impact.revision + 2);
+  const path = "admin/members/" + account.member.id;
+  const disable = { role: "member", active: false };
+  await f.owner.call(path, { ...stale, ...disable }, 409, "PATCH");
+  await f.owner.call(path + "/invitations", stale, 409);
+  assert.equal((await account.call("tasks/" + second.id)).state, "queued");
+  await f.owner.call(path, { ...current, ...disable }, 200, "PATCH");
+  await account.call("tasks/" + second.id, null, 401);
+});
+
+test("member, grant and project directories remain navigable and sparse edits preserve unseen access", async t => {
+  const f = await service(t);
+  const projects = [];
+  for (let i = 0; i < 83; i++) projects.push(await f.project("Device " + String(i).padStart(3, "0")));
+  const contributor = await f.member("程序员");
+  const target = "admin/members/" + contributor.member.id + "/grants";
+  for (let i = 0; i < 44; i++) await f.member("Contributor " + i);
+  const members = await f.owner.call("admin/members");
+  assert.equal(members.items.length, 40);
+  assert(members.items.every(row => !("grants" in row)));
+  const rest = await f.owner.call("admin/members?before=" + members.page.next);
+  assert.equal(rest.items.length, 6);
+  assert.deepEqual(await f.owner.call("admin/members?after=" + rest.page.previous), members);
+  const lookup = await f.owner.call("admin/members?q=" + encodeURIComponent("程序"));
+  assert.deepEqual(ids(lookup.items), [contributor.member.id]);
+  assert.equal(lookup.items[0].grantCount, 0);
+  for (const path of [target, "projects", "admin/projects"]) {
+    const head = await f.owner.call(path);
+    const middle = await f.owner.call(path + "?before=" + head.page.next);
+    const tail = await f.owner.call(path + "?before=" + middle.page.next);
+    assert.deepEqual([...ids(head.items), ...ids(middle.items), ...ids(tail.items)], ids(projects));
+    assert.equal(tail.page.next, null);
+    assert.deepEqual(await f.owner.call(path + "?after=" + tail.page.previous), middle);
+    assert.deepEqual(ids((await f.owner.call(path + "?q=device+082")).items), [projects[82].id]);
+    await f.owner.call(path + "?q=device&before=" + head.page.next, null, 400);
+  }
+  const [first, middle, last] = [projects[0], projects[51], projects[82]];
+  await f.owner.edit(contributor.member.id, { [first.id]: 1, [middle.id]: 7 });
+  await f.owner.edit(contributor.member.id, { [first.id]: 0, [last.id]: 3 });
+  const reader = await f.login(contributor.key);
+  const mine = await reader.call("projects");
+  assert.equal(mine.total, 2);
+  assert.deepEqual(mine.items.map(row => [row.id, row.bits]), [[middle.id, 7], [last.id, 3]]);
+  assert.equal((await f.owner.call(target)).member.grantCount, 2);
+  const assigned = await f.owner.call(target + "?access=granted");
+  assert.deepEqual(assigned.items, mine.items);
+  assert.deepEqual(ids((await f.owner.call(target + "?access=granted&q=Device+082")).items), [last.id]);
+  assert.deepEqual((await f.owner.call(target + "?access=granted&q=Device+000")).items, []);
+  const unfiltered = await f.owner.call(target);
+  await f.owner.call(target + "?access=granted&before=" + unfiltered.page.next, null, 400);
+  await f.owner.call(target + "?access=any", null, 400);
+  await f.owner.call("admin/members?access=granted", null, 400);
+  const audit = await f.owner.call("admin/audit");
+  assert.equal(audit.items.length, 40);
+  assert.equal(audit.items[1].targetName, contributor.member.name);
+  const older = await f.owner.call("admin/audit?before=" + audit.page.next);
+  assert.deepEqual(await f.owner.call("admin/audit?after=" + older.page.previous), audit);
+  assert(older.items[0].seq < audit.items.at(-1).seq);
+});
+
+test("thread and task writes return durable receipts with fresh authority checks on every replay", async t => {
+  const setup = fixture(t);
+  const f = await service(t, setup);
+  const p = await f.project("Receipts");
+  const create = { projectRevision: 1, operationId: randomUUID(), title: "Receipt" };
+  const path = "projects/" + p.id + "/threads";
+  const started = await f.owner.exchange(path, create);
+  assert.equal(started.receipt.replayed, false);
+  assert.equal((await f.owner.exchange(path, create)).receipt.replayed, true);
+  const thread = "threads/" + started.data.id;
+  const submit = { projectRevision: 1, operationId: randomUUID(), message: "One task" };
+  const startedTask = await f.owner.exchange(thread + "/tasks", submit);
+  assert.equal(startedTask.receipt.replayed, false);
+  await f.owner.decide(startedTask.data.id, { action: "cancel" });
+  const replayedTask = await f.owner.exchange(thread + "/tasks", submit);
+  assert.equal(replayedTask.data.state, "cancelled");
+  assert.equal(replayedTask.receipt.replayed, true);
+  assert.equal(replayedTask.receipt.resourceId, startedTask.data.id);
+  const deletion = { operationId: randomUUID(), projectRevision: 1, proof: f.owner.key };
+  const first = await f.owner.exchange(thread, deletion, 200, "DELETE");
+  assert.equal(first.receipt.replayed, false);
+  await f.app.close();
+  const g = await service(t, setup);
+  const replay = await g.owner.exchange(thread, deletion, 200, "DELETE");
+  assert.equal(replay.receipt.replayed, true);
+  assert.equal(replay.receipt.resourceId, first.receipt.resourceId);
+  await g.owner.call(thread, { ...deletion, proof: "not-a-key" }, 403, "DELETE");
+  await g.owner.call(thread, { ...deletion, operationId: randomUUID() }, 404, "DELETE");
+  await g.owner.call(thread + "/tasks", submit, 404);
+  await g.owner.call(path, create, 409);
+  const audit = (await g.owner.call("admin/audit")).items;
+  for (const action of ["create_session", "queue", "delete_session"]) {
+    assert.equal(audit.filter(item => item.action === action).length, 1);
+  }
+});
+
+test("large task previews are bounded, preserve Unicode and require the authorized complete prompt for review", async t => {
+  const f = await service(t);
+  const p = await f.project("Prompt review", true);
+  const th = await f.owner.start(p.id, { title: "Sensitive review" });
+  const account = await f.member("Author");
+  const outsider = await f.member("Read only");
+  await f.owner.edit(account.member.id, { [p.id]: 3 });
+  await f.owner.edit(outsider.member.id, { [p.id]: 1 });
+  const author = await f.login(account.key), reader = await f.login(outsider.key);
+  const body = "A".repeat(511) + "💬" + "x".repeat(PROMPT_BYTES - 515 - 8) + " + final";
+  assert.equal(Buffer.byteLength(body), PROMPT_BYTES);
+  for (let i = 0; i < 40; i++) await author.submit(th.id, { message: body });
+  const root = projectPath(p) + "/tasks";
+  const review = await f.owner.call(root + "/reviews");
+  const active = await author.call(root + "/active");
+  for (const list of [review, active]) {
+    assert.equal(list.items.length, 40);
+    assert(size(list) < 40 * 1024);
+    assert(!JSON.stringify(list).includes(" + final"));
+    for (const item of list.items) {
+      assert.equal(item.prompt, undefined);
+      assert.equal(item.reviewId, undefined);
+      assert.equal(item.preview, "A".repeat(511));
+      assert.equal(item.promptBytes, PROMPT_BYTES);
+    }
+  }
+  const [first, second] = review.items;
+  const path = "tasks/" + first.id + "/prompt";
+  await reader.call(path + "?revision=1", null, 404);
+  await f.owner.call(path, null, 400);
+  await f.owner.call(path + "?revision=0", null, 400);
+  await f.owner.call(path + "?revision=2", null, 409);
+  const own = await author.call(path + "?revision=1");
+  assert.equal(own.prompt, body);
+  assert.equal(own.reviewId, null);
+  const full = await f.owner.call(path + "?revision=1");
+  assert.equal(full.prompt, body);
+  assert.equal(full.taskId, first.id);
+  assert.equal(full.revision, first.revision);
+  assert(full.reviewId);
+  for (const action of ["approve", "reject"]) {
+    const missing = await f.owner.decide(first.id, { action }, 409);
+    assert.equal(missing.code, "review_required");
+    const wrong = await f.owner.decide(second.id, { action, reviewId: full.reviewId }, 409);
+    assert.equal(wrong.code, "review_required");
+  }
+  const approve = { action: "approve", reviewId: full.reviewId, operationId: randomUUID() };
+  assert.equal((await f.owner.decide(first.id, approve)).state, "queued");
+  assert.equal((await f.owner.decide(first.id, approve)).state, "queued");
+  await f.owner.call(path + "?revision=1", null, 404);
+  await author.call(path + "?revision=1", null, 409);
+  assert.equal((await author.call(path + "?revision=2")).prompt, body);
+  const small = await author.submit(th.id, { message: "x".repeat(512) });
+  assert.equal((await f.owner.decide(small.id, { action: "reject" })).state, "rejected");
+  assert(!JSON.stringify(await f.owner.call("admin/audit")).includes(full.reviewId));
+  t.diagnostic("Forty 32 KiB review prompts, 1,310,720 body bytes, used " + size(review) + " list bytes");
+});
+
+test("project ownership follows explicit grants and never adds authority, even for administrators", async t => {
+  const f = await service(t);
+  const p = await f.project("Ownership");
+  const th = await f.owner.start(p.id, { title: "Existing" });
+  const target = await f.member("Contact");
+  const bystander = await f.member("Unassigned");
+  const path = "admin/projects/" + p.id;
+  const members = path + "/members";
+  const initial = await f.owner.call(members);
+  assert.equal(initial.owner.id, f.owner.member.id);
+  assert.deepEqual(ids(initial.items), [f.owner.member.id]);
+  const body = async ownerId => ({ ...await f.owner.guard(), projectRevision: p.revision, ownerId });
+  const assign = async (ownerId, status) => f.owner.exchange(path, await body(ownerId), status, "PATCH");
+  const refused = await assign(target.member.id, 409);
+  assert.equal(refused.error.code, "invalid_owner");
+  const stale = await body(target.member.id);
+  await f.owner.edit(target.member.id, { [p.id]: 1 });
+  const reader = await f.login(target.key);
+  await f.owner.call(path, stale, 409, "PATCH");
+  await reader.call(members, null, 403);
+  await reader.call(path, { ...await body(reader.member.id), proof: reader.key }, 403, "PATCH");
+  const monitor = await f.connect(reader.session);
+  await monitor.watch(p.id);
+  const update = await assign(target.member.id);
+  assert.equal(update.data.owner.id, target.member.id);
+  assert.equal((await monitor.wait("change")).resource, "project");
+  const current = (await reader.call(projectPath(p))).project;
+  assert.equal(current.owner.name, target.member.name);
+  assert.equal(current.bits, 1);
+  assert.equal(current.revision, p.revision);
+  await reader.submit(th.id, { message: "Do not queue" }, 403);
+  await reader.call("admin/audit", null, 403);
+  await bystander.call(projectPath(p), null, 404);
+  assert.deepEqual(ids((await f.owner.call(members + "?q=contact")).items), [target.member.id]);
+  const traced = await f.owner.call("admin/audit?q=" + update.requestId);
+  assert.equal(traced.items.length, 1);
+  assert.equal(traced.items[0].requestId, update.requestId);
+  assert.equal(traced.items[0].action, "assign_owner");
+  assert.equal(traced.items[0].targetName, p.name);
+  assert.equal(traced.items[0].relatedMember, target.member.name);
+  assert.equal((await f.owner.call("admin/audit?q=" + refused.requestId)).items[0].action, "deny_invalid_owner");
+  assert((await f.owner.call("admin/audit?q=Contact")).items.some(entry => entry.action === "assign_owner"));
+  await f.owner.edit(target.member.id, { [p.id]: 0 });
+  assert.equal(await monitor.closed, 4001);
+  assert.equal((await f.owner.call(members)).owner, null);
+  await f.owner.edit(target.member.id, { [p.id]: 1 });
+  assert.equal((await f.owner.call(members)).owner, null);
+  await assign(target.member.id);
+  await f.owner.call("admin/members/" + target.member.id + "/invitations", await f.owner.guard(target.member.id));
+  const afterReset = await f.owner.call(members);
+  assert.equal(afterReset.owner, null);
+  assert(!ids(afterReset.items).includes(target.member.id));
+  const other = await f.project("No grant", false, false);
+  const empty = await f.owner.call("admin/projects/" + other.id + "/members");
+  assert.equal(empty.owner, null);
+  assert.deepEqual(empty.items, []);
+  await f.owner.call("admin/projects/" + other.id, {
+    ...await f.owner.guard(), projectRevision: other.revision, ownerId: f.owner.member.id,
+  }, 409, "PATCH");
+  await f.owner.call(projectPath(other), null, 404);
+});
+
+test("server-side policy applies even when clients omit proof or replay an old invitation", async t => {
+  for (const requireAdminProof of [true, false]) {
+    const f = await service(t, fixture(t), { requireAdminProof });
+    const { owner } = f;
+    assert.equal((await owner.call("me")).policy.requireAdminProof, requireAdminProof);
+    const p = await f.project("Strictness");
+    const th = await owner.start(p.id, { title: "Sensitive" });
+    const member = await f.member("Read only");
+    await owner.edit(member.member.id, { [p.id]: 1 });
+    const reader = await f.login(member.key);
+    await reader.call("admin/invitations", { name: "Escalation", version: 1 }, 403);
+    await reader.remove(th.id, { proof: reader.key }, 403);
+    await owner.remove(th.id, { proof: reader.key }, 403);
+    const { version } = await owner.guard();
+    await owner.call("admin/projects/" + p.id + "/replacements", { version, projectRevision: 1 }, 403);
+    const access = { version, projectRevision: 1, ownerId: member.member.id };
+    await owner.call("admin/projects/" + p.id, { ...access, proof: "" }, 403, "PATCH");
+    await owner.call("admin/projects/" + p.id, access, requireAdminProof ? 403 : 200, "PATCH");
+    await owner.remove(th.id, { proof: undefined }, requireAdminProof ? 403 : 200);
+    if (requireAdminProof) await owner.remove(th.id);
+    await owner.history(th.id, 404);
+  }
+});
+
+test("review confirmations are bound to the reviewing member and their current authority revision", async t => {
+  const f = await service(t);
+  const p = await f.project("Independent reviews", true);
+  const th = await f.owner.start(p.id, { title: "Sign-off" });
+  const author = await f.member("Submitter");
+  const reviewer = await f.member("Second reviewer");
+  await f.owner.edit(author.member.id, { [p.id]: 3 });
+  await f.owner.edit(reviewer.member.id, { [p.id]: 35 });
+  const writer = await f.login(author.key);
+  const second = await f.login(reviewer.key);
+  const task = await writer.submit(th.id, { message: "Review all lines. ".repeat(600) });
+  const path = "tasks/" + task.id + "/prompt?revision=1";
+  const known = await f.owner.call(path);
+  const own = await second.call(path);
+  assert(known.reviewId !== own.reviewId, "two different members got the same marker");
+  const mismatch = await second.decide(task.id, { action: "approve", reviewId: known.reviewId }, 409);
+  assert.equal(mismatch.code, "review_required");
+  await f.owner.edit(second.member.id, { [p.id]: 39 });
+  const renewed = await f.login(second.key);
+  assert.equal((await renewed.decide(task.id, { action: "reject", reviewId: own.reviewId }, 409)).code, "review_required");
+  const current = await renewed.call(path);
+  const approve = { action: "approve", reviewId: current.reviewId, operationId: randomUUID() };
+  assert.equal((await renewed.decide(task.id, approve)).state, "queued");
+  const anotherLogin = await f.login(second.key);
+  assert.equal((await anotherLogin.decide(task.id, approve)).state, "queued");
+  assert.equal((await f.owner.decide(task.id, { action: "reject" }, 409)).code, "conflict");
+});
+
+test("the home review count covers every eligible project and stays independent of search and pagination", async t => {
+  const f = await service(t);
+  const projects = [], threads = [];
+  for (let i = 0; i < 43; i++) {
+    const project = await f.project("Desk " + String(i).padStart(2, "0"), true);
+    projects.push(project);
+    threads.push(await start(f.owner, project, "Private topic " + i));
+  }
+  const account = await f.member("Reviewer");
+  await f.owner.edit(account.member.id, Object.fromEntries(projects.map((p, i) => [p.id, i < 41 ? 35 : 1])));
+  const reviewer = await f.login(account.key);
+  const waiting = [];
+  for (const thread of threads) waiting.push(await submit(f.owner, thread, "Confidential instruction"));
+  const own = await submit(reviewer, threads[0], "Do not review this");
+  const extra = await submit(f.owner, threads[0], "Another request");
+
+  const list = "projects?reviews=pending";
+  const all = await reviewer.call("projects");
+  assert.equal(all.total, 43);
+  assert.equal(all.reviews, 42);
+  assert.equal(all.items[0].reviews, 2);
+  assert.equal(all.items.length, 40);
+  const head = await reviewer.call(list);
+  assert.equal(head.total, 41);
+  assert.equal(head.reviews, 42);
+  assert.equal(head.items[0].reviews, 2);
+  assert(!JSON.stringify(head).includes("Confidential"));
+  assert(!JSON.stringify(head).includes("Private topic"));
+  assert(!JSON.stringify(head).includes(waiting[0].id));
+  const last = await reviewer.call(list + "&before=" + head.page.next);
+  assert.deepEqual(ids(last.items), [projects[40].id]);
+  assert.equal(last.items[0].reviews, 1);
+  assert.equal(last.reviews, 42);
+  assert.deepEqual(ids((await reviewer.call(list + "&after=" + last.page.previous)).items), ids(head.items));
+  const search = await reviewer.call(list + "&q=Desk+42");
+  assert.equal(search.reviews, 42);
+  assert.equal(search.total, 0);
+  assert.deepEqual(search.items, []);
+  assert.equal((await reviewer.call(list + "&q=Desk+40")).items.length, 1);
+  await reviewer.call(list + "&before=" + all.page.next, undefined, 400);
+  await reviewer.call("projects?before=" + head.page.next, undefined, 400);
+  await f.owner.call(list + "&before=" + head.page.next, undefined, 400);
+  await reviewer.call("projects?reviews=all", undefined, 400);
+  await reviewer.call("projects?reviews=pending&reviews=pending", undefined, 400);
+  await f.owner.call("admin/projects?reviews=pending", undefined, 400);
+
+  assert.equal((await f.owner.call("projects")).reviews, 1);
+  assert.equal((await f.owner.call(list)).items[0].reviews, 1);
+  await f.owner.decide(own.id, { action: "reject" });
+  await reviewer.decide(extra.id, { action: "approve" });
+  await f.owner.remove(threads[40].id);
+  assert.equal((await reviewer.call(list)).reviews, 40);
+  assert.equal((await f.owner.call("projects")).reviews, 0);
+  await f.owner.edit(account.member.id, { [projects[0].id]: 1, [projects[1].id]: 0 });
+  await reviewer.call(list, undefined, 401);
+  const fresh = await f.login(account.key);
+  const available = await fresh.call(list);
+  assert.equal(available.reviews, 38);
+  assert.equal(available.total, 38);
+  assert(!available.items.some(p => [projects[0].id, projects[1].id, projects[41].id].includes(p.id)));
+  const adminGrants = await f.owner.call("admin/members/" + account.member.id + "/grants");
+  assert(adminGrants.items.every(p => !Object.hasOwn(p, "reviews")));
+});
+
+test("only activated reviewers count, a sole reviewer cannot cover themselves and read-only accounts see no coverage", async t => {
+  const f = await service(t);
+  const project = await f.project("Approval", true);
+  const other = await f.project("Open");
+  const path = projectPath(project);
+  const coverage = async actor => (await actor.call(path)).project.reviewerAvailable;
+  const directory = async () => (await f.owner.call("admin/projects")).items;
+  const reviewers = async () => (await directory()).find(p => p.id === project.id).reviewers;
+  assert.equal(await coverage(f.owner), false);
+  assert.equal(await reviewers(), 1);
+  assert.equal((await directory()).find(p => p.id === other.id).reviewers, null);
+  assert.equal((await f.owner.call(projectPath(other))).project.reviewerAvailable, null);
+  const name = "Future reviewer";
+  const invitation = await f.owner.call("admin/invitations", { ...await f.owner.guard(), name });
+  await f.owner.edit(invitation.id, { [project.id]: 35 });
+  assert.equal(await reviewers(), 1);
+  assert.equal(await coverage(f.owner), false);
+  const { key } = await f.anonymous("auth/claims", { code: invitation.code, name });
+  assert.equal(await coverage(f.owner), false);
+  const reviewer = await f.login(key);
+  assert.equal(await reviewers(), 2);
+  assert.equal(await coverage(f.owner), true);
+  assert.equal(await coverage(reviewer), true);
+  await f.owner.edit(invitation.id, { [project.id]: 1 });
+  assert.equal(await coverage(f.owner), false);
+  assert.equal(await coverage(await f.login(key)), null);
+  await f.owner.edit(invitation.id, { [project.id]: 35 });
+  assert.equal(await reviewers(), 2);
+  const reset = await f.owner.call("admin/members/" + invitation.id + "/invitations", await f.owner.guard(invitation.id));
+  assert.equal(await reviewers(), 1);
+  assert.equal(await coverage(f.owner), false);
+  const replacement = await f.anonymous("auth/claims", { code: reset.code, name });
+  await f.login(replacement.key);
+  assert.equal(await coverage(f.owner), true);
+  await f.owner.edit(invitation.id, {}, { active: false });
+  assert.equal(await coverage(f.owner), false);
+});
+
+test("a single project grant is an administrator-only snapshot guarded by the same work impact as the member directory", async t => {
+  const f = await service(t);
+  const first = await f.project("A");
+  const second = await f.project("B", true);
+  const pending = await f.owner.call("admin/projects", { ...await f.owner.guard(), device: "C", name: "Unenrolled" });
+  const person = await f.member("Operator");
+  const id = person.member.id;
+  const grant = "admin/members/" + id + "/grants/" + second.id;
+  const change = "admin/members/" + id;
+  const read = () => f.owner.call(grant);
+  await person.call(grant, undefined, 403);
+  await f.owner.call(grant + "?q=ignored", undefined, 400);
+  await f.owner.call(change + "/grants/" + pending.id, undefined, 404);
+  await f.owner.call("admin/members/" + first.id + "/grants/" + second.id, undefined, 404);
+  const initial = await read();
+  assert.equal(initial.project.id, second.id);
+  assert.equal(initial.project.bits, 0);
+  assert.equal(initial.member.id, id);
+  assert(!JSON.stringify(initial).includes(first.id));
+  await f.owner.edit(id, { [first.id]: 7, [second.id]: 35 }, { role: "admin" });
+  const active = await f.login(person.key);
+  const before = await read();
+  assert.equal(before.member.role, "admin");
+  assert.equal(before.project.bits, 35);
+  const th = await start(active, first, "Unrelated project");
+  const job = await submit(active, th, "A pending job in a different project");
+  const body = {
+    version: before.version, active: true, role: before.member.role,
+    proof: f.owner.key, impact: before.member.impact, grantChanges: { [second.id]: 1 },
+  };
+  assert.equal((await f.owner.call(change, body, 409, "PATCH")).code, "conflict");
+  const current = await read();
+  assert.equal(current.member.impact.queued, 1);
+  assert.equal(current.project.bits, 35);
+  assert.equal((await active.call("tasks/" + job.id)).state, "queued");
+  await f.owner.call(change, { ...body, impact: current.member.impact }, 200, "PATCH");
+  await active.call("me", undefined, 401);
+  const fresh = await f.login(person.key);
+  assert.equal(fresh.member.role, "admin");
+  assert.equal((await fresh.call(projectPath(first))).project.bits, 7);
+  assert.equal((await fresh.call(projectPath(second))).project.bits, 1);
+  assert.equal((await fresh.summary(first.id)).total, 0);
+  const self = await fresh.call(grant);
+  await fresh.call(change, { ...body, proof: person.key, version: self.version, impact: self.member.impact,
+    grantChanges: { [second.id]: 127 } }, 403, "PATCH");
+  assert.equal((await read()).project.bits, 1);
+  await f.owner.edit(id, {}, { active: false });
+  const disabled = await read();
+  assert.equal(disabled.project.bits, 0);
+  assert.equal(disabled.member.active, false);
+});
+
+test("rejection feedback is private to the requester, survives restart and disappears on dismissal without breaking replay", async t => {
+  const setup = fixture(t);
+  const f = await service(t, setup);
+  const project = await f.project("Review", true);
+  const th = await start(f.owner, project, "Approval");
+  const target = await f.member("Writer");
+  const observer = await f.member("Other reviewer");
+  await f.owner.edit(target.member.id, { [project.id]: 3 });
+  await f.owner.edit(observer.member.id, { [project.id]: 35 });
+  const writer = await f.login(target.key);
+  const other = await f.login(observer.key);
+  const task = await submit(writer, th, "A request ".repeat(900));
+  const path = "tasks/" + task.id;
+  const decisions = path + "/decisions";
+  const note = "请审核新版的时间安排 · Check page 7";
+  const before = await f.owner.call(path + "/prompt?revision=1");
+  const rejection = { operationId: randomUUID(), action: "reject", taskRevision: 1,
+    projectRevision: 1, rejectionReason: note, reviewId: before.reviewId };
+  assert(before.reviewId);
+  for (const rejectionReason of ["", "  ", "x".repeat(281), "a\nb", 5, issue("member", f.first.id)]) {
+    await f.owner.call(decisions, { ...rejection, rejectionReason }, 400);
+  }
+  for (const action of ["approve", "cancel", "dismiss"]) {
+    await f.owner.call(decisions, { ...rejection, action }, 400);
+  }
+  await other.call(decisions, rejection, 409);
+  const receipt = await f.owner.exchange(decisions, rejection);
+  assert.equal(receipt.data.state, "rejected");
+  assert(!JSON.stringify(receipt).includes(note));
+  assert.equal((await f.owner.exchange(decisions, rejection)).receipt.replayed, true);
+  await f.owner.call(decisions, { ...rejection, rejectionReason: "Different" }, 409);
+  const omitted = { ...rejection };
+  delete omitted.rejectionReason;
+  await f.owner.call(decisions, omitted, 409);
+  const history = projectPath(project) + "/tasks/history";
+  const item = (await writer.call(history)).items[0];
+  assert.equal(item.rejectionReason, note);
+  assert.equal((await writer.call(path + "/prompt?revision=2")).rejectionReason, note);
+  assert(!JSON.stringify(await writer.call(path)).includes(note));
+  assert(!JSON.stringify(await writer.summary(project.id)).includes(note));
+  assert(!JSON.stringify(await writer.history(th.id)).includes(note));
+  assert(!JSON.stringify(await f.owner.call("admin/audit")).includes(note));
+  for (const account of [f.owner, other]) {
+    await account.call(path + "/prompt?revision=2", undefined, 404);
+    assert.equal((await account.call(history)).total, 0);
+  }
+  await f.app.close();
+  const g = await service(t, setup);
+  const author = await g.login(target.key);
+  assert.equal((await author.call(history)).items[0].rejectionReason, note);
+  await author.decide(task.id, { action: "dismiss", taskRevision: 2 });
+  assert.equal((await author.call(history)).total, 0);
+  await author.call(path + "/prompt?revision=3", undefined, 404);
+  assert.equal((await g.owner.exchange(decisions, rejection)).receipt.replayed, true);
+  await g.owner.call(decisions, omitted, 409);
+  await g.app.close();
+  const db = openTeam(setup.dir);
+  try {
+    const stored = db.one("SELECT prompt,rejection_reason FROM jobs WHERE id=?", task.id);
+    assert.equal(stored.rejection_reason, null);
+    assert.equal(stored.prompt, "");
+    assert(!JSON.stringify(db.all("SELECT * FROM decision_requests")).includes(note));
+    assert.equal(db.one("SELECT COUNT(*) AS n FROM audit WHERE action='reject'").n, 1);
+  } finally { db.close(); }
+});
+
+test("a requester losing access, a removed thread or a replaced worker clears pending feedback", async t => {
+  const f = await service(t);
+  const ids = [];
+  for (const situation of ["grant", "thread", "replacement"]) {
+    const project = await f.project("Desk " + situation, true);
+    const thread = await start(f.owner, project, situation);
+    const member = await f.member("Writer " + situation);
+    await f.owner.edit(member.member.id, { [project.id]: 7 });
+    const writer = await f.login(member.key);
+    const task = await submit(writer, thread, "Request");
+    ids.push(task.id);
+    await f.owner.decide(task.id, { action: "reject", rejectionReason: "Confidential feedback" });
+    const history = projectPath(project) + "/tasks/history";
+    assert.equal((await writer.call(history)).items[0].rejectionReason, "Confidential feedback");
+    if (situation === "grant") {
+      await f.owner.edit(member.member.id, { [project.id]: 1 });
+      assert.equal((await (await f.login(member.key)).call(history)).total, 0);
+    } else if (situation === "thread") {
+      await f.owner.remove(thread.id);
+      assert.equal((await writer.call(history)).total, 0);
+    } else {
+      await f.owner.call("admin/projects/" + project.id + "/replacements", {
+        ...await f.owner.guard(), projectRevision: 1,
+      });
+      await writer.call(history, undefined, 404);
+    }
+  }
+  await f.app.close();
+  const db = openTeam(f.dir);
+  try {
+    for (const id of ids) assert.equal(db.one("SELECT rejection_reason FROM jobs WHERE id=?", id).rejection_reason, null);
+  } finally { db.close(); }
 });

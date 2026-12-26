@@ -1,17 +1,7 @@
-/**
- * Settings > `settings_set` write bridge · pure data layer (no React / DOM / side effects), loaded directly by node --test.
- *
- * Contract in DOC/76-settings-write-bridge.md:
- *   - Request: `settings_set` + `{ patch: {...} }` (14 allowlisted keys);
- *   - Success: `{ ok:true, applied:<dot-flat>, restartRequired:true, restartReason, reloadHint }`;
- *   - Failure: `bad_args` / `internal`; legacy extensions return `unknown_command` (forwarded verbatim by relay).
- *
- * This module does three things only without touching relay or storage:
- *   1. Map UI interactions into valid patches (paired fields, enums, non-negative ints);
- *   2. Read `get_settings` replies into display values, overlaid by post-write `applied` (including cross-page overlay) so old values never flicker back;
- *   3. Translate replies / error codes into "Saved, restart pi to apply" or "Update extension / device offline".
- */
-
+/** Profile display values, field mappers and error copy shared by both
+ * personal settings views. Wire validation lives in the v5 data contract. */
+import type { AdminAccess } from "../../../relay/adminAccess.ts"
+import type { ComputerProfiles } from "../../../relay/data/computerProfiles.ts"
 import { localizeServerMessage } from "../../../i18n/serverMessages.ts"
 import { t } from "../../../i18n/index.ts"
 
@@ -91,7 +81,7 @@ export type SettingsWriteKey = (typeof SETTINGS_WRITE_KEYS)[number]
  *
  * Missing key != uneditable: previously `effectiveSettingsBoolOf` returned null for absent keys and disabled controls,
  * locking down Extensions skill toggle, Model thinking/compaction, General image resize, and Privacy telemetry on clean configs.
- * Affects display and disabled checks only; `settings_set` still patches only changed keys without dumping defaults to disk.
+ * Affects display and disabled checks only; the editor still patches only changed keys without dumping defaults to disk.
  */
 export const SETTINGS_SCHEMA_DEFAULTS = {
   enableSkillCommands: true,
@@ -138,25 +128,14 @@ export function thinkingLevelOf(value: unknown): SettingsThinkingLevel | null {
 }
 
 /* ------------------------------------------------------------------ */
-/* Read: get_settings -> display value (overlaid by applied)           */
+/* Read a device profile and any pending changes           */
 /* ------------------------------------------------------------------ */
 
-/** Accepts either `{ settings }` or a bare settings object from `get_settings`. */
+/** Read the settings from a profile or an already projected settings object. */
 export function settingsDocumentOf(value: unknown): Obj {
   const outer = recordOf(value)
   if (!outer) return {}
   return recordOf(outer.settings) ?? outer
-}
-
-/**
- * Whether the reply is a usable settings document: object, and `settings` (if present) is also an object.
- * Prevents empty gallery / legacy relay replies from enabling writable controls as if an empty config were loaded.
- */
-export function isSettingsDocumentResponse(value: unknown): boolean {
-  const outer = recordOf(value)
-  if (!outer) return false
-  if (!own(outer, "settings")) return true
-  return recordOf(outer.settings) !== null
 }
 
 /** Read a dotted path; returns undefined if any intermediate value is not an object. */
@@ -198,10 +177,8 @@ function hasApplied(applied: SettingsApplied, path: string): boolean {
   return own(applied, path)
 }
 
-/**
- * Precedence: confirmed written `applied` (in-session + persisted pending-restart overlay), then `get_settings`,
- * finally pi schema defaults (absent key is not "unknown").
- */
+/** A pending edit changes only its own displayed fields until the computer
+ * returns its complete, authoritative profile. */
 export function effectiveSettingsValue(data: unknown, applied: SettingsApplied, path: string): unknown {
   if (hasApplied(applied, path)) return applied[path]
   const value = settingsValueOf(data, path)
@@ -252,17 +229,8 @@ export function mergeSettingsApplied(base: SettingsApplied, next: SettingsApplie
 /* Pending-restart overlay: saved on disk, running pi still has old    */
 /* ------------------------------------------------------------------ */
 
-/**
- * Background: settings_set writes to disk only; running pi reads settings from memory (P2-2).
- * Leaving and revisiting the page causes `get_settings` to return stale in-memory values, looking like a rollback.
- * Persist **confirmed written** `applied` keys into a local overlay so reads prefer overlay;
- * display-only -- failed or unconfirmed writes never enter overlay.
- *
- * Clear conditions:
- *   1. After pi restarts and `get_settings` returns the new value matching overlay (reconciled);
- *   2. Extension / pi version changes (first seen hostVersion differs from current);
- *   3. Manual clear: overlay is scoped per device (room fallback), so switching devices hides it naturally.
- */
+/** Read prior local restart reminders once. New data comes exclusively
+ * from the computer and is never overlaid with stored values. */
 export const SETTINGS_OVERLAY_STORAGE_KEY = "pi_remote_pi_settings_v2.write_overlay"
 export const SETTINGS_OVERLAY_VERSION = 1
 
@@ -295,13 +263,6 @@ export function settingsOverlayTargetKey(target: SettingsOverlayTarget): string 
   const relayId = textOf(target.relayId)
   const accountId = textOf(target.accountId)
   return JSON.stringify([relayId, accountId, deviceId, deviceId ? "" : roomId])
-}
-
-const EMPTY_SETTINGS_APPLIED: SettingsApplied = {}
-
-/** Overlay for a target; returns shared empty object if none (preserves reference stability). */
-export function settingsOverlayAppliedOf(book: SettingsOverlayBook, target: string): SettingsApplied {
-  return book[target]?.applied ?? EMPTY_SETTINGS_APPLIED
 }
 
 const SETTINGS_FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"])
@@ -519,10 +480,6 @@ export function parseSettingsOverlayBook(value: unknown): SettingsOverlayBook {
   return out
 }
 
-export function settingsOverlayEnvelopeOf(book: SettingsOverlayBook): string {
-  return JSON.stringify({ v: SETTINGS_OVERLAY_VERSION, entries: book })
-}
-
 export function settingsOverlayBookOf(text: string | null | undefined): SettingsOverlayBook {
   if (typeof text !== "string" || !text.trim()) return {}
   try {
@@ -530,150 +487,6 @@ export function settingsOverlayBookOf(text: string | null | undefined): Settings
   } catch {
     return {}
   }
-}
-
-export interface SettingsOverlayRecordOptions {
-  writtenAt?: number
-  hostVersion?: string
-  restartRequired?: boolean
-}
-
-/** Call after settings_set succeeds: merge reply `applied` into target overlay without mutating input. */
-export function recordSettingsOverlayApplied(
-  book: SettingsOverlayBook,
-  target: string,
-  applied: unknown,
-  options: SettingsOverlayRecordOptions = {},
-): SettingsOverlayBook {
-  const confirmed = settingsAppliedOf(applied)
-  if (!target || Object.keys(confirmed).length === 0) return book
-  const previous = book[target]
-  const hostVersion = textOf(options.hostVersion) || previous?.hostVersion || ""
-  const writtenAt =
-    typeof options.writtenAt === "number" && Number.isFinite(options.writtenAt) ? options.writtenAt : Date.now()
-  return {
-    ...book,
-    [target]: {
-      ...(options.restartRequired === false ? { restartRequired: false } : {}),
-      applied: { ...(previous?.applied ?? {}), ...confirmed },
-      writtenAt,
-      ...(hostVersion ? { hostVersion } : {}),
-    },
-  }
-}
-
-export interface SettingsOverlayReconcileInput {
-  book: SettingsOverlayBook
-  target: string
-  /** Fresh get_settings reply (raw shape); runtime values determine convergence. */
-  data: unknown
-  /** Current runtime pi / extension version signature; used to clear on version change. */
-  hostVersion?: string
-}
-
-export interface SettingsOverlayReconcileResult {
-  book: SettingsOverlayBook
-  /** Keys confirmed by new runtime value and removed from overlay. */
-  cleared: string[]
-  /** Keys whose runtime value is still stale and remain pending. */
-  pending: string[]
-  /** Whether the entire overlay was invalidated by a host version change. */
-  versionChanged: boolean
-}
-
-/**
- * Reconcile overlay against a fresh get_settings reply:
- *   - Runtime value matches overlay -> key took effect (restart / hot reload), remove;
- *   - Missing key equals pi default -> also treated as active (get_settings may omit defaults);
- *   - Runtime still stale -> keep pending so UI continues showing written value;
- *   - Host version changed -> invalidate whole overlay (avoid showing stale writes across versions).
- */
-function settingsValuesEqual(left: unknown, right: unknown): boolean {
-  if (Object.is(left, right)) return true
-  if (Array.isArray(left) && Array.isArray(right)) {
-    return left.length === right.length && left.every((item, idx) => settingsValuesEqual(item, right[idx]))
-  }
-  const lRec = recordOf(left)
-  const rRec = recordOf(right)
-  if (lRec && rRec) {
-    const lKeys = Object.keys(lRec)
-    const rKeys = Object.keys(rRec)
-    if (lKeys.length !== rKeys.length) return false
-    return lKeys.every((k) => own(rRec, k) && settingsValuesEqual(lRec[k], rRec[k]))
-  }
-  return false
-}
-
-export function reconcileSettingsOverlay(input: SettingsOverlayReconcileInput): SettingsOverlayReconcileResult {
-  const { book, target, data } = input
-  const entry = book[target]
-  if (!entry) return { book, cleared: [], pending: [], versionChanged: false }
-
-  // The fallback host reported no running process at save time. After
-  // a fresh read the computer is authoritative, including external edits.
-  if (entry.restartRequired === false) {
-    const next = { ...book }
-    delete next[target]
-    return { book: next, cleared: Object.keys(entry.applied), pending: [], versionChanged: false }
-  }
-
-  const hostVersion = textOf(input.hostVersion)
-  if (hostVersion && entry.hostVersion && hostVersion !== entry.hostVersion) {
-    const next = { ...book }
-    delete next[target]
-    return { book: next, cleared: Object.keys(entry.applied), pending: [], versionChanged: true }
-  }
-
-  const cleared: string[] = []
-  const pending: SettingsApplied = {}
-  for (const [path, written] of Object.entries(entry.applied)) {
-    const current = settingsValueOf(data, path)
-    if (written === null) {
-      if (current === undefined || current === null) cleared.push(path)
-      else pending[path] = written
-      continue
-    }
-    const runtime = current === undefined ? settingsDefaultValueOf(path) : current
-    if (runtime !== undefined && settingsValuesEqual(runtime, written)) cleared.push(path)
-    else pending[path] = written
-  }
-
-  const pendingPaths = Object.keys(pending)
-  if (pendingPaths.length === 0) {
-    const next = { ...book }
-    delete next[target]
-    return { book: next, cleared, pending: [], versionChanged: false }
-  }
-
-  const nextHostVersion = hostVersion || entry.hostVersion || ""
-  const nextEntry: SettingsOverlayEntry = {
-    applied: pending,
-    writtenAt: entry.writtenAt,
-    ...(nextHostVersion ? { hostVersion: nextHostVersion } : {}),
-  }
-  const unchanged = cleared.length === 0 && (entry.hostVersion ?? "") === nextHostVersion
-  return {
-    book: unchanged ? book : { ...book, [target]: nextEntry },
-    cleared,
-    pending: pendingPaths,
-    versionChanged: false,
-  }
-}
-
-/** Version signature from get_host_diag (pi + extension); returns "" if missing or malformed. */
-export function settingsHostVersionOf(value: unknown): string {
-  const record = recordOf(value)
-  if (!record) return ""
-  const piVersion = textOf(record.piVersion)
-  const extensionVersion = textOf(record.extensionVersion)
-  if (!piVersion && !extensionVersion) return ""
-  return `pi:${piVersion || "unknown"}|ext:${extensionVersion || "unknown"}`
-}
-
-/** error field in get_settings reply (extension may return settings:{} on read error); skip reconciling overlay when set. */
-export function settingsReadErrorOf(value: unknown): string {
-  const outer = recordOf(value)
-  return outer && typeof outer.error === "string" ? outer.error.trim() : ""
 }
 
 /* ------------------------------------------------------------------ */
@@ -788,40 +601,7 @@ export function packagesPatch(list: readonly PackageSettingEntry[] | null): Obj 
   return clean ? { packages: clean } : null
 }
 
-/** `settings_set` args: always wrap in `{ patch }` so `settings` never appears alongside it. */
-export function settingsSetArgs(patch: Obj): { patch: Obj } {
-  return { patch }
-}
-
-/* ------------------------------------------------------------------ */
-/* Reply / errors                                                      */
-/* ------------------------------------------------------------------ */
-
-export interface SettingsSetSuccess {
-  ok: true
-  applied: SettingsApplied
-  restartRequired: boolean
-  restartReason: string
-  reloadHint: string
-}
-
-/**
- * Parse a successful settings_set reply. `ok !== true` / non-object -> null (caller treats as "unconfirmed result"
- * rather than claiming save succeeded).
- */
-export function settingsSetResultOf(value: unknown): SettingsSetSuccess | null {
-  const record = recordOf(value)
-  if (!record || record.ok !== true) return null
-  return {
-    ok: true,
-    applied: flattenSettingsPatch(recordOf(record.applied) ?? {}),
-    restartRequired: record.restartRequired === true,
-    restartReason: localizeServerMessage(textOf(record.restartReason)),
-    reloadHint: localizeServerMessage(textOf(record.reloadHint)),
-  }
-}
-
-export type SettingsWriteFailureKind = "unsupported" | "offline" | "bad_args" | "internal" | "unknown_result" | "error"
+export type SettingsWriteFailureKind = "unsupported" | "offline" | "bad_args" | "internal" | "unknown_result" | "conflict" | "already_applied" | "error"
 
 export interface SettingsWriteFailure {
   kind: SettingsWriteFailureKind
@@ -851,23 +631,36 @@ export function settingsFailureOf(error: unknown): SettingsWriteFailure {
     case "unknown_type":
     case "unsupported":
       return { kind: "unsupported", code, text: SETTINGS_WRITE_UNSUPPORTED_TEXT, detail }
+    case "offline":
+    case "closed":
     case "device_offline":
     case "room_offline":
     case "no_room":
     case "not_loaded":
       return { kind: "offline", code, text: SETTINGS_WRITE_OFFLINE_TEXT, detail }
+    case "admin_required":
+      return { kind: "error", code, text: t("Check the admin token for this server and try again."), detail: "" }
     case "bad_args":
       return { kind: "bad_args", code, text: t("Invalid setting value. Not written"), detail }
     case "internal":
       return { kind: "internal", code, text: t("Failed to write settings to device. No changes made"), detail }
+    case "revision_conflict":
+      return { kind: "conflict", code, text: t("Settings changed. Review the latest values before saving again."), detail: "" }
+    case "already_applied":
+      return { kind: "already_applied", code, text: t("This change was already saved. Checking the current settings."), detail: "" }
     case "result_unknown":
-      return { kind: "unknown_result", code, text: t("Write result unknown. Restart pi to confirm whether the settings took effect"), detail }
+      return { kind: "unknown_result", code, text: t("Could not confirm the save. Check the latest settings before trying again."), detail: "" }
     default:
       return { kind: "error", code, text: detail || t("Failed to save"), detail }
   }
 }
 
 export interface SettingsRelayLike {
+  profiles?: ComputerProfiles
+  adminAccess?: AdminAccess
+  adminToken?: string
+  setAdminToken?: (value: string) => void
+  requireAdminForCommands?: boolean
   settingsSession?: { id: string; current: () => boolean }
   sidebarOwner?: { relayId: string; accountId: string }
   authed?: boolean
@@ -917,7 +710,7 @@ export function settingsTargetOf(relay: SettingsRelayLike, deviceId?: string | n
 /** A selection change retires in-progress forms, even across accounts on
  * servers that picked the same short device or session identifiers. */
 export function settingsEditorKey(relay: SettingsRelayLike): string {
-  return JSON.stringify([settingsTargetOf(relay), relay.roomId || ""])
+  return JSON.stringify([settingsTargetOf(relay), relay.settingsSession?.id, relay.roomId || ""])
 }
 
 function settingsRoute(relay: SettingsRelayLike, command = "") {

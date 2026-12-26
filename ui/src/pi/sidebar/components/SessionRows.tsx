@@ -1,0 +1,123 @@
+import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { flushSync } from "react-dom"
+import { sessionRanges, sessionWindow } from "../../model/sessionWindow.ts"
+import type { PiSidebarSession } from "../types.ts"
+
+export type RowPosition = {
+  role: "listitem"
+  "aria-posinset": number
+  "aria-setsize": number
+  "data-session-index": number
+}
+
+interface Props {
+  className: string
+  sessions: readonly PiSidebarSession[]
+  render: (row: PiSidebarSession, position?: RowPosition) => ReactNode
+  children?: ReactNode
+}
+
+/** Keep the user's real scroll container, row keys and ordinary layout.
+ * The spacers replace only the rows outside the mounted ranges. */
+export function SessionRows({ className, sessions, render, children }: Props) {
+  const count = sessions.length
+  const windowed = count > 80
+  const host = useRef<HTMLDivElement>(null)
+  const [view, setView] = useState(() => sessionWindow(count, 0, 900, 38, 2))
+  const [focused, setFocused] = useState<string | null>(null)
+  const [menu, setMenu] = useState<string | null>(null)
+
+  useLayoutEffect(() => {
+    if (!windowed) return
+    const root = host.current
+    const scroll = root?.closest<HTMLElement>(".sb-scroll,.pm-home-scroll")
+    const first = root?.querySelector<HTMLElement>("[data-session-index]")
+    if (!root || !first || !scroll) return
+
+    let pitch = 0, gap = 0, height = 0, top = 0
+    let lastStart = -1, lastEnd = -1
+    const update = (scrolling: boolean) => {
+      const offset = scroll.scrollTop - top
+      const next = sessionWindow(count, offset, height, pitch, gap)
+      if (scrolling && lastStart === next.start && lastEnd === next.end) return
+      // A scrollbar jump can skip the entire buffer in a single frame.
+      // Only that case needs an immediate paint before returning.
+      const jump = scrolling && offset < count * pitch && offset + height > 0 &&
+        ((lastStart > 0 && offset < lastStart * pitch) || (lastEnd < count && offset + height > lastEnd * pitch))
+      lastStart = next.start
+      lastEnd = next.end
+      const active = root.querySelector("[data-menu-open]")?.closest<HTMLElement>("[data-session-index]")
+      const key = active ? sessions[Number(active.dataset.sessionIndex)]?.key : null
+      const apply = () => {
+        setMenu(key ?? null)
+        setView(prev => prev.start === next.start && prev.end === next.end &&
+          prev.pitch === pitch && prev.gap === gap ? prev : next)
+      }
+      if (jump) flushSync(apply)
+      else apply()
+    }
+    const measure = () => {
+      const firstHeight = first.getBoundingClientRect().height
+      if (!firstHeight || !scroll.clientHeight) return
+      gap = parseFloat(getComputedStyle(root).rowGap) || 0
+      pitch = firstHeight + gap
+      height = scroll.clientHeight
+      top = root.getBoundingClientRect().top - scroll.getBoundingClientRect().top + scroll.scrollTop
+      update(false)
+    }
+    measure()
+    const onScroll = () => { if (pitch) update(true) }
+    scroll.addEventListener("scroll", onScroll, { passive: true })
+    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(measure) : null
+    observer?.observe(scroll)
+    observer?.observe(first)
+    const layout = root.closest(".sb-sections,.pm-home-folders")
+    if (layout) observer?.observe(layout)
+    if (!observer) window.addEventListener("resize", measure)
+    return () => {
+      scroll.removeEventListener("scroll", onScroll)
+      observer?.disconnect()
+      if (!observer) window.removeEventListener("resize", measure)
+    }
+  }, [windowed, count, sessions])
+
+  const keep = useMemo(() => {
+    if (!windowed) return []
+    const rows: number[] = []
+    sessions.forEach((item, i) => {
+      if (item.selected || item.key === focused || item.key === menu) rows.push(i)
+    })
+    return rows
+  }, [sessions, windowed, focused, menu])
+  const content: ReactNode[] = []
+  if (!windowed) {
+    sessions.forEach(row => content.push(render(row)))
+  } else {
+    let cursor = 0
+    for (const { start, end } of sessionRanges(count, view, keep)) {
+      if (start > cursor) {
+        const height = (start - cursor) * view.pitch - view.gap
+        content.push(<div key={"gap-" + cursor} aria-hidden="true" style={{ height, flexShrink: 0, overflowAnchor: "none" }} />)
+      }
+      for (let i = start; i < end; i++) {
+        content.push(render(sessions[i], {
+          role: "listitem", "aria-posinset": i + 1, "aria-setsize": count, "data-session-index": i,
+        }))
+      }
+      cursor = end
+    }
+  }
+
+  return (
+    <div ref={host} className={className}
+      role={windowed ? "list" : undefined}
+      onFocusCapture={windowed ? event => {
+        const row = (event.target as HTMLElement).closest<HTMLElement>("[data-session-index]")
+        if (row) setFocused(sessions[Number(row.dataset.sessionIndex)]?.key ?? null)
+      } : undefined}
+      onBlurCapture={windowed ? () => setFocused(null) : undefined}>
+      {content}
+      {children}
+    </div>
+  )
+}

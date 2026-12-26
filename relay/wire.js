@@ -1,20 +1,20 @@
 "use strict";
-/** Protocol v4 and framing: version, capabilities, handshake, error frames, acks, snapshots, and backpressure-aware send */
+/** Protocol v5 and framing: version, capabilities, handshake, error frames, acks, snapshots, and backpressure-aware send */
 const PROTOCOL = require("./protocol.json");
 const { log } = require("./util");
 const { DEFAULT_CONFIG } = require("./config");
 
 /** Relay version (used by /healthz). Deployments only ship relay/, so server package.json does not stay in sync; keep it pinned here. */
-const RELAY_VERSION = "4.0.0";
+const RELAY_VERSION = "5.0.0";
 
-/* ---------------- Protocol v4: version, capabilities, error codes (table in relay/protocol.json) ---------------- */
+/* ---------------- Protocol v5: version, capabilities, error codes (table in relay/protocol.json) ---------------- */
 /**
  * Capabilities implemented by this relay and returned during handshake. Peers send new frames/fields based on this list,
  * so only include completed capabilities (add a new entry in the same commit that lands it).
  * Note: session.files / fs.browse are declared by attach and merely forwarded by the relay, so they are excluded here
  * (the relay forwards device-side features to viewers via room_list.devices[].features).
  */
-const RELAY_CAPS = ["command.lookup", "crypto.auth", "crypto.content", "crypto.dialog", "device.ops", "device.pair-status", "device.qr-link", "device.token", "dialog.multiselect", "dialog.observe", "dialog.respond", "err.v4", "health", "inbox.dismiss", "inbox.read", "msg.cid", "msg.receipts", "prefs.confirm", "prefs.sync", "room.activity", "room.attention", "room.delta", "room.dialogs", "room.inbox", "room.label", "room.schedule", "room.storage", "schedule.createKey", "schedule.stop", "session.batch", "session.changes", "session.cleanup", "session.launch", "session.pages", "session.preview", "session.preview-status", "session.purge", "session.resync", "session.search", "sync.v3", "usage.activity.v1", "usage.cancel", "viewer.controllers", "viewer.live-replay"];
+const RELAY_CAPS = ["command.lookup", "crypto.auth", "crypto.content", "crypto.dialog", "device.ops", "device.pair-status", "device.qr-link", "device.token", "dialog.multiselect", "dialog.observe", "dialog.respond", "err.v5", "health", "inbox.dismiss", "inbox.read", "mcp.settings", "msg.cid", "msg.receipts", "prefs.confirm", "prefs.sync", "profile.settings", "room.activity", "room.attention", "room.delta", "room.dialogs", "room.inbox", "room.label", "room.schedule", "room.storage", "schedule.createKey", "schedule.stop", "session.batch", "session.content", "session.changes", "session.cleanup", "session.launch", "session.pages", "session.preview", "session.preview-status", "session.purge", "session.resync", "session.search", "sync.v3", "usage.activity.v1", "usage.cancel", "viewer.controllers", "viewer.live-replay"];
 const CODE_RE = /^[a-z][a-z0-9_]*$/;
 
 /** Whether the peer declared this capability during handshake (new frames/fields are sent only to declaring peers) */
@@ -22,12 +22,11 @@ function hasCap(ws, cap) {
   return !!(ws && ws._state && ws._state.caps && ws._state.caps.has(cap));
 }
 
-/** Protocol info from the auth frame: omitted proto defaults to v3 (legacy compat), higher than relay clamps to relay version;
- *  explicit proto below minProto is rejected at handshake by helloVersionError rather than silently raised;
- *  caps keeps only names defined in the protocol table. */
+/** Version selection happens once, before credentials or pairing codes are
+ * processed. Capabilities describe optional functions of an admitted peer. */
 function parseHello(hello) {
-  const declaredProto = Number(hello.proto);
-  const proto = Number.isInteger(declaredProto) && declaredProto >= PROTOCOL.minProto ? Math.min(declaredProto, PROTOCOL.proto) : PROTOCOL.minProto;
+  if (helloVersionError(hello)) throw new TypeError("Expected a v5 handshake");
+  const proto = PROTOCOL.proto;
   const caps = new Set();
   if (Array.isArray(hello.caps)) {
     for (const capability of hello.caps) {
@@ -45,21 +44,30 @@ function parseHello(hello) {
   return { proto, caps, client };
 }
 
-/**
- * Handshake version gate (report relay L-12): reject handshakes with an explicit proto below minProto.
- * Older code silently bumped any low/unparseable proto to minProto, making clients assume the relay spoke v4.
- * Omitting proto (older clients) is still accepted as v3 for compatibility -- existing behavior is preserved.
- * Returns null if allowed; otherwise {code, message} (using "unsupported" from the protocol error table).
- */
+// Treat the presence of two credential fields as ambiguous even if one
+// is empty or malformed. A key challenge cannot fall back to a token on
+// the same connection.
+function singleCredential(frame, role) {
+  const selected = ["token", "deviceToken", "keyFp"].filter(field => Object.hasOwn(frame, field));
+  if (selected.length !== 1 || Object.hasOwn(frame, "adminToken")) return false;
+  const method = selected[0];
+  if (role !== "local" && method === "deviceToken") return false;
+  if (method !== "keyFp" && Object.hasOwn(frame, "clientNonce")) return false;
+  return typeof frame[method] === "string" && frame[method].length > 0;
+}
+
 function helloVersionError(hello) {
-  if (!hello || !Object.prototype.hasOwnProperty.call(hello, "proto") || hello.proto == null) return null;
-  const declaredProto = Number(hello.proto);
-  if (Number.isInteger(declaredProto) && declaredProto >= PROTOCOL.minProto) return null;
-  const shown = String(hello.proto).slice(0, 16);
-  return {
-    code: "unsupported",
-    message: `Protocol version is too low (proto=${shown}); this relay requires at least ${PROTOCOL.minProto}. Please upgrade the client.`,
-  };
+  if (hello?.proto === PROTOCOL.proto) return null;
+  return { code: "unsupported_protocol", message: PROTOCOL.errors.unsupported_protocol.message };
+}
+
+function rejectIncompatible(ws, hello, config) {
+  const error = helloVersionError(hello);
+  if (!error) return false;
+  const type = hello.type === "pair" ? "pair_result" : hello.type === "pair_request" ? "pair_request_result" : "auth_result";
+  send(ws, { type, ok: false, code: error.code, error: error.message, proto: PROTOCOL.proto }, config);
+  try { ws.close(4003, "unsupported protocol"); } catch {}
+  return true;
 }
 
 function helloText(state) {
@@ -165,7 +173,7 @@ function ackFrame(origId, ok, extra) {
   if (origId) out.id = origId;
   if (extra && extra.room) out.room = extra.room;
   if (!ok) {
-    // err.v4: failures always include code, and retryable ones also include retryable:true; error remains human-readable text
+    // err.v5: failures always include code, and retryable ones also include retryable:true; error remains human-readable text
     const code = failureCode(extra && extra.code);
     const def = errorDef(code);
     out.error = (extra && extra.error) || (def || PROTOCOL.errors.internal).message;
@@ -206,4 +214,4 @@ function snapshotFrame(room, body) {
   return `{"type":"snapshot","room":${JSON.stringify(room.id)},"busy":${busy},${stopped}${body}}`;
 }
 
-module.exports = { RELAY_VERSION, RELAY_CAPS, hasCap, parseHello, helloVersionError, helloText, failureCode, errorFrame, send, broadcast, ackFrame, snapshotBodyFrom, snapshotFrame };
+module.exports = { singleCredential, RELAY_VERSION, RELAY_CAPS, hasCap, parseHello, helloVersionError, rejectIncompatible, helloText, failureCode, errorFrame, send, broadcast, ackFrame, snapshotBodyFrom, snapshotFrame };

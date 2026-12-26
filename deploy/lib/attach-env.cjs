@@ -18,14 +18,15 @@ const {
   resolveAttachFile,
 } = require("./attach-paths.cjs");
 const { profileDirectories } = require("./config-io.cjs");
+const { sessionAccess: accessType } = require("./contract.generated.mjs");
 const { spawnSync } = require("node:child_process");
 
 const DEPLOY_DIR = path.resolve(__dirname, "..");
 const ROOT = path.resolve(DEPLOY_DIR, "..");
 const ENV_PATH = path.join(ROOT, ".env");
 const HOST_PLATFORM = process.platform;
-const PROTOCOL = require("../../protocol/v4.json");
-const ATTACH_VERSION = "4.0.0";
+const PROTOCOL = require("../../protocol/v5.json");
+const ATTACH_VERSION = "5.0.0";
 
 /**
  * Capabilities declared by attach (sent in the auth frame; relay computes devices[].features from them):
@@ -34,17 +35,12 @@ const ATTACH_VERSION = "4.0.0";
  *   device.ops        System operations: device-level restart / update commands
  *   session.file_ops  Device-level unloaded session file operations (rename/export/cold fork without an active room)
  */
-const CLIENT_CAPS = ["err.v4", "device.token", "session.files", "fs.browse", "device.ops", "session.file_ops", "session.preview", "session.resync", "session.batch", "session.preview-status"];
+const CLIENT_CAPS = ["err.v5", "device.token", "session.files", "fs.browse", "device.ops", "session.file_ops", "session.preview", "session.resync", "session.batch", "session.preview-status", "usage.activity.v1", "usage.cancel"];
 const PAIR_TIMEOUT_MS = 15000;
 /** Interval for reverse-sync scanning of the local session directory (P9 B): default 30s, PI_REMOTE_LIBRARY_RESCAN_MS, min 5s. */
 const LIBRARY_RESCAN_MS = 30000;
 const LIBRARY_RESCAN_MIN_MS = 5000;
-/**
- * P1-1: During reverse sync, re-send a session's full body (session_archive, up to ~200 KB,
- * broadcast to every viewer by relay) at most once every 10 minutes per session.
- */
-const ARCHIVE_RESEND_MS = 10 * 60 * 1000;
-/** Directory browse limits (mirrors protocol/v4.json limits; falls back to defaults if absent). */
+/** Directory browse limits (mirrors protocol/v5.json limits; falls back to defaults if absent). */
 const DIR_LIST_MAX = Number(PROTOCOL.limits && PROTOCOL.limits.dirListMax) || 500;
 const DIR_NAME_MAX = Number(PROTOCOL.limits && PROTOCOL.limits.dirNameMax) || 255;
 const BROWSE_ROOTS_MAX = Number(PROTOCOL.limits && PROTOCOL.limits.browseRootsMax) || 8;
@@ -753,6 +749,12 @@ function configuredProjects(raw, fileVars, envPath, platform, home) {
   return profileDirectories(raw, platform, home, base).filter(item => !unsafePath(item, platform));
 }
 
+function sessionAccess(value) {
+  if (value === undefined) return "all";
+  if (accessType.is(value)) return value;
+  throw new Error("PI_REMOTE_SESSION_ACCESS must be all or projects");
+}
+
 function loadConfig(envPath, environ = process.env, platform = HOST_PLATFORM) {
   let fileVars = {};
   if (envPath && fs.existsSync(envPath)) {
@@ -766,6 +768,10 @@ function loadConfig(envPath, environ = process.env, platform = HOST_PLATFORM) {
     return dflt;
   };
   const deviceName = defaultDeviceName(platform);
+  const access = sessionAccess(Object.hasOwn(fileVars, "PI_REMOTE_SESSION_ACCESS")
+    ? fileVars.PI_REMOTE_SESSION_ACCESS : environ.PI_REMOTE_SESSION_ACCESS);
+  const list = access === "projects" && Object.hasOwn(fileVars, "PI_REMOTE_PROJECTS")
+    ? fileVars.PI_REMOTE_PROJECTS : pick("PI_REMOTE_PROJECTS");
   return {
     relay: pick("PI_REMOTE_RELAY"),
     token: pick("PI_REMOTE_TOKEN"),
@@ -773,7 +779,8 @@ function loadConfig(envPath, environ = process.env, platform = HOST_PLATFORM) {
     accountId: pick("PI_REMOTE_ACCOUNT", "admin") || "admin",
     deviceId: pick("PI_REMOTE_DEVICE_ID"),
     deviceName: pick("PI_REMOTE_DEVICE_NAME", deviceName) || deviceName,
-    projects: configuredProjects(pick("PI_REMOTE_PROJECTS"), fileVars, envPath, platform, os.homedir()),
+    sessionAccess: access,
+    projects: configuredProjects(list, fileVars, envPath, platform, os.homedir()),
     piBin: resolvePiBinary(envPath, environ, fileVars),
     launcher: pick("PI_REMOTE_LAUNCHER"),
     terminalApp: pick("PI_REMOTE_TERMINAL_APP"),
@@ -811,9 +818,13 @@ const PI_CHILD_ENV_KEYS = [
   "PI_REMOTE_DEVICE_NAME",
   "PI_REMOTE_DEVICE_KEY_FILE",
   "PI_REMOTE_PROJECTS",
+  "PI_REMOTE_SESSION_ACCESS",
   "PI_REMOTE_LABEL",
   "PI_REMOTE_ATTACH_FILE",
   "PI_REMOTE_ALWAYS_ONLINE",
+  "PI_REMOTE_DISABLE_SHELL",
+  "PI_REMOTE_ALLOW_BASH",
+  "PI_REMOTE_ALLOW_SHELL",
   "PI_REMOTE_LAUNCHER",
   "PI_REMOTE_PI_BIN",
   "PI_REMOTE_IDLE_TIMEOUT_MINUTES",
@@ -823,14 +834,13 @@ const DEVICE_KEY_FILE_NAME = "pi-remote-device.key.json";
 const DEVICE_KEY_PATH_VAR = "PI_REMOTE_DEVICE_KEY_FILE";
 
 /**
- * Key file path resolution: explicit option > env var > PI_REMOTE_DEVICE_KEY_FILE in .env > default beside .env.
+ * Key file path resolution: explicit option > the selected .env > the process environment > the file beside .env.
  * attach writes absolute paths; relative paths in .env resolve against .env's directory (never cwd).
  */
 function deviceKeyFilePath(envPath, options = {}) {
   if (options.keyFilePath) return path.resolve(String(options.keyFilePath));
   const environ = options.env || process.env;
   const fromEnv = environ && typeof environ[DEVICE_KEY_PATH_VAR] === "string" ? environ[DEVICE_KEY_PATH_VAR].trim() : "";
-  if (fromEnv) return path.resolve(fromEnv);
   const dir = path.dirname(envPath || ENV_PATH);
   if (envPath && fs.existsSync(envPath)) {
     try {
@@ -839,7 +849,7 @@ function deviceKeyFilePath(envPath, options = {}) {
       if (fromFile) return path.resolve(dir, fromFile);
     } catch {}
   }
-  return path.join(dir, DEVICE_KEY_FILE_NAME);
+  return fromEnv ? path.resolve(fromEnv) : path.join(dir, DEVICE_KEY_FILE_NAME);
 }
 
 /**
@@ -877,6 +887,9 @@ function piChildEnv(envPath, environ = process.env) {
     if (value) out[key] = value;
   }
   if (out.PI_REMOTE_PI_BIN) out.PI_REMOTE_PI_BIN = resolvePiBinary(envPath, environ, fileVars);
+  if (out.PI_REMOTE_SESSION_ACCESS === "projects" && Object.hasOwn(fileVars, "PI_REMOTE_PROJECTS") && !fileVars.PI_REMOTE_PROJECTS) {
+    delete out.PI_REMOTE_PROJECTS;
+  }
   if (out.PI_REMOTE_PROJECTS) {
     out.PI_REMOTE_PROJECTS = configuredProjects(out.PI_REMOTE_PROJECTS, fileVars, envPath, HOST_PLATFORM, os.homedir()).join(";");
   }
@@ -912,7 +925,6 @@ function restrictEnvFileMode(envPath) {
 function initEnvFile(envPath, options = {}) {
   const environ = options.env || process.env;
   const platform = options.platform || HOST_PLATFORM;
-  const uuid = options.uuid || crypto.randomUUID();
   let text = "";
   if (fs.existsSync(envPath)) {
     // Tighten permissions on existing .env (may be 0644) even on early return.
@@ -923,6 +935,10 @@ function initEnvFile(envPath, options = {}) {
   if (fromFile) return { changed: false, deviceId: fromFile };
   const fromEnv = environ && environ.PI_REMOTE_DEVICE_ID != null ? String(environ.PI_REMOTE_DEVICE_ID).trim() : "";
   if (fromEnv) return { changed: false, deviceId: fromEnv };
+  // Reinstalling the launcher must not strand the identity that is still
+  // registered to this profile. A damaged file is left for local repair.
+  const prior = require("./attach-keys.cjs").loadDeviceKeys(deviceKeyFilePath(envPath, options));
+  const uuid = prior?.deviceId || options.uuid || crypto.randomUUID();
   const vars = parseEnv(text);
   // The example already has empty assignments. Fill them in place so
   // launchers that read the first assignment see the same device as Pi.
@@ -1192,7 +1208,7 @@ pi-remote attach --doctor
 Open a connection window: registers this device so the extension connects to the relay while open.
   --pair            Register this computer with a one-time code from the web UI, save the identity key locally, and exit
   --upgrade-to-key  Upgrade a token-paired device to identity keys using a new pairing code; registers the public key and revokes the old token
-  --link            Display a QR code and pairing code locally; after approval on mobile, saves credentials to .env and exits (use --pair if the relay is older)
+  --link            Display a QR code and pairing code locally; after approval on mobile, saves credentials to .env and exits
   --share           Serverless mode: start the local relay and a public tunnel, display LAN + random-domain QR codes (browser and mobile App), without pairing
   --tunnel          Also start a temporary Cloudflare public tunnel during attach / --link, print mobile join QR codes, and open the local QR page (serverless mode only)
   --qr              In serverless mode, print a LAN QR code in the terminal and open the local 127.0.0.1 QR page (can be combined with --tunnel)
@@ -1228,7 +1244,6 @@ module.exports = {
   PAIR_TIMEOUT_MS,
   LIBRARY_RESCAN_MS,
   LIBRARY_RESCAN_MIN_MS,
-  ARCHIVE_RESEND_MS,
   DIR_LIST_MAX,
   DIR_NAME_MAX,
   BROWSE_ROOTS_MAX,
@@ -1309,6 +1324,7 @@ module.exports = {
   printRemoteRelayWarning,
   deviceIdInText,
   splitProjects,
+  sessionAccess,
   loadConfig,
   agentDirectory,
   resolvePiBinary,

@@ -4,9 +4,8 @@
 // cleans relay-owned files. It must never send another delete to Pi.
 const fs = require("node:fs");
 const path = require("node:path");
-const crypto = require("node:crypto");
 const { safeKey } = require("./index");
-const { readMetadata, syncParent } = require("./metadata");
+const { readMetadata, writeMetadata, syncParent, sameRevision } = require("./metadata");
 const { log, safeId } = require("./util");
 
 const keyOf = (deviceId, id) => JSON.stringify([deviceId, id]);
@@ -15,11 +14,19 @@ const validDevice = value => typeof value === "string" && value.trim() === value
 const validRow = row => row && Object.keys(row).length === 3 &&
   validDevice(row.deviceId) && safeId(row.id) && Number.isSafeInteger(row.at) && row.at > 0;
 
+function journalFile(file) {
+  const info = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (info && (!info.isFile() || info.nlink !== 1)) throw new Error("Invalid session cleanup file");
+  return info;
+}
+
 class SessionCleanup {
   constructor(dir, accountId) {
     this.file = path.join(dir, safeKey(accountId), "pending-removals.json");
     this.accountId = accountId;
     this.pending = new Map();
+    this.held = new Map();
+    this.identity = undefined;
     this.latest = new Map();
     this.generation = 0;
     this.dirty = false;
@@ -28,43 +35,67 @@ class SessionCleanup {
   }
 
   _load() {
-    const doc = readMetadata(this.file, data => data.v === 1 && data.accountId === this.accountId &&
-      Array.isArray(data.entries) && data.entries.every(validRow), this.unavailable);
-    this.unavailable = doc === undefined;
-    for (const row of doc?.entries || []) {
-      const key = keyOf(row.deviceId, row.id);
-      if (!this.pending.has(key)) this.pending.set(key, row);
+    let source;
+    try {
+      source = journalFile(this.file);
+      const doc = readMetadata(this.file, data => data.v === 1 && data.accountId === this.accountId &&
+        Array.isArray(data.entries) && data.entries.every(validRow), this.unavailable);
+      if (doc === undefined || !sameRevision(source, journalFile(this.file))) throw new Error("Journal changed");
+      this.identity = source;
+      this.unavailable = false;
+      for (const row of doc?.entries || []) this._add(row);
+    } catch {
+      this.unavailable = true;
     }
+  }
+
+  _add(row) {
+    const key = keyOf(row.deviceId, row.id);
+    if (this.pending.has(key)) return false;
+    this.pending.set(key, row);
+    this.held.set(row.id, (this.held.get(row.id) || 0) + 1);
+    return true;
   }
 
   _save() {
     if (this.unavailable) return false;
-    const temp = this.file + "." + crypto.randomBytes(8).toString("hex") + ".tmp";
-    let fd;
+    const progress = {
+      verifyCurrent: () => {
+        if (!sameRevision(this.identity, journalFile(this.file))) throw new Error("Journal changed");
+      },
+    };
     try {
+      progress.verifyCurrent();
       if (!this.pending.size) {
-        try { fs.unlinkSync(this.file); }
-        catch (error) { if (error.code !== "ENOENT") throw error; }
+        if (this.identity) fs.unlinkSync(this.file);
+        this.identity = undefined;
+        syncParent(this.file);
       } else {
-        const body = JSON.stringify({ v: 1, accountId: this.accountId, entries: [...this.pending.values()] });
-        fs.mkdirSync(path.dirname(this.file), { recursive: true });
-        fd = fs.openSync(temp, "wx", 0o600);
-        fs.writeFileSync(fd, body);
-        fs.fsyncSync(fd);
-        fs.closeSync(fd);
-        fd = undefined;
-        fs.renameSync(temp, this.file);
+        writeMetadata(this.file, { v: 1, accountId: this.accountId, entries: [...this.pending.values()] }, progress);
+        this.identity = journalFile(this.file);
       }
-      syncParent(this.file);
       this.dirty = false;
       return true;
     } catch (error) {
-      if (fd !== undefined) try { fs.closeSync(fd); } catch {}
-      if (error.code !== "EEXIST") try { fs.unlinkSync(temp); } catch {}
+      // After the rename a failed directory sync is uncertain. Retry
+      // only against the file we installed, never an unrelated copy.
+      if (progress.installed) {
+        try {
+          const changed = journalFile(this.file);
+          if (changed && changed.ino === progress.staged.ino && changed.dev === progress.staged.dev) this.identity = changed;
+        } catch {}
+      }
       if (!this.dirty) log("could not save pending relay cleanup:", error.code || "io");
       this.dirty = true;
       return false;
     }
+  }
+
+  pendingIds(accountId, deviceId) {
+    if (this.accountId !== accountId || !this.pending.size) return [];
+    const ids = [];
+    for (const entry of this.pending.values()) if (entry.deviceId === deviceId) ids.push(entry.id);
+    return ids;
   }
 
   has(accountId, deviceId, id) {
@@ -72,24 +103,18 @@ class SessionCleanup {
   }
 
   holdsRoom(id) {
-    for (const row of this.pending.values()) if (row.id === id) return true;
-    return false;
+    return this.held.has(id);
   }
 
   begin(accountId, deviceId, ids) {
-    if (this.unavailable || accountId !== this.accountId || !validDevice(deviceId) ||
-        ![...ids].every(safeId)) return false;
+    const all = Array.isArray(ids) ? ids : [...ids];
+    if (this.unavailable || accountId !== this.accountId || !validDevice(deviceId) || !all.every(safeId)) return false;
+    const at = Date.now();
     let changed = false;
-    for (const id of ids) {
-      const key = keyOf(deviceId, id);
-      if (this.pending.has(key)) continue;
-      this.pending.set(key, { deviceId, id, at: Date.now() });
-      changed = true;
-    }
-    // Still stop live timers and try the cleanup if this disk is full.
-    // Keep unfinished work in memory and withhold a successful result.
-    if (changed || this.dirty) this._save();
-    return true;
+    for (const id of all) if (this._add({ deviceId, id, at })) changed = true;
+    // A failed write still fences reads and dispatches in memory. No
+    // irreversible cleanup is permitted until the journal is durable.
+    return (!changed && !this.dirty) || this._save();
   }
 
   finish(deviceId, ids) {
@@ -107,7 +132,10 @@ class SessionCleanup {
     }
     // A host may report its manifest removal before its command reply.
     // Remember the generation only long enough for that reply to arrive.
-    for (const key of removed.keys()) {
+    for (const [key, row] of removed) {
+      const remaining = this.held.get(row.id) - 1;
+      if (remaining) this.held.set(row.id, remaining);
+      else this.held.delete(row.id);
       this.latest.delete(key);
       this.latest.set(key, ++this.generation);
       if (this.latest.size > 4096) this.latest.delete(this.latest.keys().next().value);
@@ -122,7 +150,7 @@ class SessionCleanup {
   retry(run) {
     if (this.unavailable) this._load();
     if (this.unavailable) return;
-    if (this.dirty) this._save();
+    if (this.dirty && !this._save()) return;
     const groups = new Map();
     for (const row of this.pending.values()) {
       if (!groups.has(row.deviceId)) groups.set(row.deviceId, []);
@@ -164,6 +192,8 @@ class MultiAccountCleanup {
     let failed = false;
     for (const name of names) {
       const file = path.join(this.dir, name, "pending-removals.json");
+      try { if (!journalFile(file)) continue; }
+      catch { failed = true; continue; }
       const doc = readMetadata(file, data => data.v === 1 && typeof data.accountId === "string" &&
         data.accountId.length > 0 && name === safeKey(data.accountId) &&
         Array.isArray(data.entries) && data.entries.every(validRow), this._scanUnavailable);
@@ -194,6 +224,10 @@ class MultiAccountCleanup {
         return total;
       },
     };
+  }
+
+  pendingIds(accountId, deviceId) {
+    return this.buckets.get(accountId)?.pendingIds(accountId, deviceId) || [];
   }
 
   has(accountId, deviceId, id) {

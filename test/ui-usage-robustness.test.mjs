@@ -25,7 +25,8 @@ import {
   usageTodayDayKey,
   weekdayOfDayKey,
 } from "../ui/src/pi/usage/format.ts"
-import { usageFrameDeviceMatches } from "../ui/src/pi/usage/useUsage.ts"
+import { USAGE_UNAVAILABLE, usageStatus } from "../ui/src/pi/usage/activityStatus.ts"
+import { usageDisplay, usageFailure, usageFrameDeviceMatches } from "../ui/src/pi/usage/useUsage.ts"
 import { USAGE_REQUEST_TIMEOUT_MS, USAGE_VIEWER_TIMEOUT_MS } from "../ui/src/pi/usage/types.ts"
 
 const usageDay = (date, patch = {}) => ({
@@ -147,17 +148,20 @@ test("wiring: page derives today from snapshot; validation failure uses invalid 
   const page = fs.readFileSync(new URL("../ui/src/pi/usage/UsageActivityPage.tsx", import.meta.url), "utf8")
   assert.match(page, /const todayKey = usageTodayDayKey\(snapshot\)/, "today must derive from snapshot")
   assert.doesNotMatch(page, /todayDayKey\(\)/, "page must not call viewer browser todayDayKey()")
-  assert.match(page, /invalid: \{ title: t\("Failed to read usage activity data"\)/)
+  assert.equal(USAGE_UNAVAILABLE.invalid.title, "Failed to read usage activity data")
   assert.match(page, /reason === "invalid" && errorSummary/, "degraded state renders error summary")
   assert.match(page, /reason === "timeout" \|\| reason === "invalid"/, "invalid provides retry action")
   assert.match(page, /data-pi-usage-error/)
 
-  const hook = fs.readFileSync(new URL("../ui/src/pi/usage/useUsage.ts", import.meta.url), "utf8")
-  assert.match(hook, /setReason\("invalid"\)/, "validation failure must set invalid, not no_data")
-  assert.doesNotMatch(hook, /setReason\("no_data"\)\s*\n\s*setError\((?:t\()?"Data validation failed/, "validation failure must not pose as empty data")
-  assert.match(hook, /usageErrorSummaryOf\(checked\.errors\)/)
-  assert.match(hook, /droppedDays > 0 \? usageErrorSummaryOf\(checked\.warnings, checked\.droppedDays\)/)
-  assert.match(hook, /setError\(checked\.droppedDays > 0/, "per-day drop keeps summary for page diagnostics")
+  const data = { available: true, deviceId: "dev-usage", receivedAt: 100, stale: false }
+  const invalid = usageDisplay({ ...data, snapshot: { ...snapshotOf([]), summary: null } }, data.deviceId)
+  assert.equal(invalid.reason, "invalid")
+  assert.ok(invalid.error.includes("summary"))
+  const date = "2026-10-20"
+  const skipped = usageDisplay({ ...data, snapshot: snapshotOf([usageDay(date), usageDay("2026-10-21", { sessions: -1 })]) }, data.deviceId)
+  assert.deepEqual(skipped.snapshot.days.map(day => day.date), [date])
+  assert.ok(skipped.error.includes("Skipped 1"))
+
 })
 
 test("low-risk 25 date validation: rejects 2/31 and non-leap 2/29 instead of normalizing via Date.parse", () => {
@@ -184,16 +188,15 @@ test("low-risk 25 date validation: rejects 2/31 and non-leap 2/29 instead of nor
   assert.ok(Number.isNaN(weekdayOfDayKey("2026-02-31")))
 })
 
-test("low-risk 22 response device check: rejects mismatched deviceId; legacy missing deviceId stays compatible", () => {
+test("usage rejects mismatched or absent device IDs, including inside the snapshot", () => {
   assert.equal(usageFrameDeviceMatches({ deviceId: "dev-a" }, "dev-a"), true)
-  assert.equal(usageFrameDeviceMatches({ deviceId: " dev-a " }, "dev-a"), true)
-  assert.equal(usageFrameDeviceMatches({ deviceId: "dev-b" }, "dev-a"), false, "wrong device must not render")
-  assert.equal(usageFrameDeviceMatches({}, "dev-a"), true, "legacy relay omitting deviceId stays compatible")
-  assert.equal(usageFrameDeviceMatches({ deviceId: "  " }, "dev-a"), true, "blank treated as missing")
-  assert.equal(usageFrameDeviceMatches({ deviceId: "dev-a" }, "  "), false, "missing requested device does not match")
-  const hook = fs.readFileSync(new URL("../ui/src/pi/usage/useUsage.ts", import.meta.url), "utf8")
-  assert.match(hook, /usageFrameDeviceMatches\(frame, target\)/, "hook validates response device before displaying")
-  assert.match(hook, /Response device does not match requested device/)
+  for (const deviceId of [" dev-a ", "dev-b", undefined, " ", null, 1]) {
+    assert.equal(usageFrameDeviceMatches({ deviceId }, "dev-a"), false)
+    const frame = { deviceId: "dev-a", available: true, receivedAt: 1, snapshot: { ...snapshotOf([]), deviceId } }
+    const result = usageDisplay(frame, "dev-a")
+    assert.equal(result.reason, "invalid")
+    assert.equal(result.snapshot, null)
+  }
 })
 
 test("low-risk 23 coverage/snapshot line: range + device-time snapshot + truncation lower-bound hint", () => {
@@ -222,22 +225,60 @@ test("low-risk 23 coverage/snapshot line: range + device-time snapshot + truncat
   assert.match(css, /\.pi-usage-root \.pi-usage-coverage/)
 })
 
-test("low-risk 24 timeout: viewer cap derives from 8s protocol (9s), no hardcoded 12s", () => {
+test("the usage deadline belongs to the query client and leaves a one-second relay response margin", () => {
   assert.equal(USAGE_REQUEST_TIMEOUT_MS, 8000)
   assert.equal(USAGE_VIEWER_TIMEOUT_MS, USAGE_REQUEST_TIMEOUT_MS + 1000)
-  assert.ok(USAGE_VIEWER_TIMEOUT_MS < 12_000)
   const hook = fs.readFileSync(new URL("../ui/src/pi/usage/useUsage.ts", import.meta.url), "utf8")
-  assert.match(hook, /USAGE_VIEWER_TIMEOUT_MS/, "hook must use shared timeout constant")
-  assert.doesNotMatch(hook, /12_?000/, "hook must not hardcode 12s")
-  assert.match(hook, /Read timed out \(\$\{Math\.round\(USAGE_VIEWER_TIMEOUT_MS \/ 1000\)\} seconds\)/)
+  assert.doesNotMatch(hook, /setTimeout|USAGE_VIEWER_TIMEOUT_MS/)
+  assert.match(hook, /return \(\) => controller\.abort\(\)/)
 })
 
-test("low-risk 27 unauthenticated never spins forever: resolves to retryable timeout and reruns after auth", () => {
-  const hook = fs.readFileSync(new URL("../ui/src/pi/usage/useUsage.ts", import.meta.url), "utf8")
-  assert.match(hook, /authed === false[\s\S]*?setTimeout\([\s\S]*?USAGE_VIEWER_TIMEOUT_MS[\s\S]*?setLoading\(false\)[\s\S]*?setReason\("timeout"\)/, "unauth branch has timeout exit")
-  assert.match(hook, /Timed out waiting for relay authentication/)
-  assert.match(hook, /clearTimeout\(authTimer\)/, "clears timer on auth recovery or unmount")
-  // Page offers retry for timeout (existing wiring guard)
-  const page = fs.readFileSync(new URL("../ui/src/pi/usage/UsageActivityPage.tsx", import.meta.url), "utf8")
-  assert.match(page, /reason === "timeout" \|\| reason === "invalid"/)
+test("an unavailable refresh keeps the last verified measurement marked stale until a successful scan", () => {
+  const snapshot = snapshotOf([usageDay("2026-10-20")])
+  const data = { available: true, deviceId: "dev-usage", receivedAt: 123, stale: false, snapshot }
+  const good = usageDisplay(data, "dev-usage")
+  for (const reason of ["timeout", "device_offline", "invalid"]) {
+    const stale = usageFailure(reason, good)
+    assert.equal(stale.stale, true)
+    assert.equal(stale.snapshot, snapshot)
+    assert.equal(stale.updatedAt, 123)
+    assert.equal(stale.reason, reason)
+  }
+  const empty = usageDisplay({ ...data, snapshot: snapshotOf([]) }, data.deviceId, good)
+  assert.deepEqual(empty.snapshot.days, [])
+  assert.equal(empty.stale, false)
+  assert.equal(usageFailure("no_data", good).snapshot, null)
+  assert.equal(usageFailure("device_offline").snapshot, null)
+})
+
+test("usage freshness reports real refresh state and distinguishes failed, empty, partial and offline scans", () => {
+  const snapshot = snapshotOf([usageDay("2026-10-20")])
+  snapshot.coverage.errors = 1
+  const good = usageDisplay({ deviceId: "dev-usage", available: true, receivedAt: 123, stale: false, snapshot }, "dev-usage")
+  const status = (state, offline = false) => usageStatus(state, "dev-usage", offline)
+  assert.equal(status(good).canRefresh, true)
+  assert.equal(status(good).warning, null)
+  assert.match(status(good).coverage, /Snapshot .*device time/)
+  assert.match(status(good).coverage, /lower bounds/)
+  assert.equal(status({ ...good, loading: true }).canRefresh, false)
+  const timeout = status(usageFailure("timeout", good))
+  assert.equal(timeout.canRefresh, true)
+  assert.match(timeout.warning, /Read timed out/)
+  assert.doesNotMatch(timeout.warning, /offline/i)
+  assert.equal(status(usageFailure("device_offline")).warning, null)
+  assert.match(status(usageFailure("device_offline")).unavailable.title, /no data/i)
+  assert.match(status(good, true).warning, /offline/i)
+  assert.equal(status(good, true).canRefresh, false)
+  assert.equal(usageStatus(usageFailure("no_data"), null, false).canRefresh, false)
+})
+
+test("aggregates outside the schema or representable calendar never replace a previous verified snapshot", () => {
+  const data = { deviceId: "dev-usage", available: true, receivedAt: 123, stale: false, snapshot: snapshotOf([]) }
+  const good = usageDisplay(data, "dev-usage")
+  for (const fields of [{ generatedAt: Number.MAX_SAFE_INTEGER }, { arbitraryPayload: "private" }, { deviceId: undefined }]) {
+    const rejected = usageDisplay({ ...data, snapshot: { ...data.snapshot, ...fields } }, data.deviceId, good)
+    assert.equal(rejected.reason, "invalid")
+    assert.equal(rejected.stale, true)
+    assert.equal(rejected.snapshot, good.snapshot)
+  }
 })

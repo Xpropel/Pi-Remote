@@ -48,7 +48,7 @@ export type PiDevice = {
   /** Connection window expiry timestamp (sent while window is online; null when offline or on older relays) */
   windowExpiresAt: number | null
   /** Auth mode of current online connection: token = device token, legacy = shared localToken; null when offline or on older relays */
-  auth: "token" | "key" | "legacy" | null
+  auth: "token" | "key" | "shared" | null
   pairRef?: string
   /** Device identity key fingerprint (when registered with crypto.auth) */
   keyFp?: string | null

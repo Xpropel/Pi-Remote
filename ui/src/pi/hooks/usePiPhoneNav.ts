@@ -74,7 +74,7 @@ export interface PiPhoneNav {
 
 export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot): PiPhoneNav {
   const roomId = relay.roomId
-  const deviceId = relay.rooms.find((r) => r.id === roomId)?.deviceId ?? relay.lazySession?.deviceId ?? relay.selectedDeviceId ?? undefined
+  const deviceId = relay.lazySession?.deviceId ?? relay.rooms.find((r) => r.id === roomId)?.deviceId ?? relay.selectedDeviceId ?? undefined
   /** Active pushed page state: underlying page, initial session, page kind, and initial draft in that session's composer */
   const [push, setPush] = useState<{ base: PiPhoneBase; room: string; page: PiPhonePageKey; draft: string } | null>(null)
   /** Whether the pushed page was dismissed by OS back (closeTopOverlay already returned to underlying page) */
@@ -173,14 +173,14 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
   const show = useCallback(
     (to: Target) => {
       if (ui.phonePage !== "chat") act.setPhonePage("chat")
-      if (to.sessionId === roomId) {
+      if (to.sessionId === roomId && (!to.deviceId || to.deviceId === deviceId)) {
         setOpening(null)
       } else {
         setOpening(to)
         setUnavailable(false)
       }
     },
-    [act, roomId, ui.phonePage],
+    [act, roomId, deviceId, ui.phonePage],
   )
 
   useEffect(() => {
@@ -248,12 +248,34 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tick])
 
+  const triedRef = useRef("")
+  const grant = useRef(relay.historyEpoch)
+  const arrived = !!opening && roomId === opening.sessionId && (!opening.deviceId || opening.deviceId === deviceId)
   // Every commit: sync pushed page toggle, OS back/forward, and UI navigation to history
   useLayoutEffect(() => {
     if (!startedRef.current) return
+    if (grant.current !== relay.historyEpoch) {
+      grant.current = relay.historyEpoch
+      for (const timer of timers.current) window.clearTimeout(timer)
+      timers.current.clear()
+      setOpening(null)
+      setUnavailable(false)
+      setPush(null)
+      setPushByBack(false)
+      waitOpenRef.current = null
+      waitBackRef.current = false
+      userPopRef.current = false
+      triedRef.current = ""
+      lockUntilRef.current = 0
+      lastBaseRef.current = "list"
+      seenRef.current = null
+      routeRef.current = { screen: "index" }
+      window.history.replaceState(null, "", mobileRouteUrl(location.pathname, location.search, location.hash, routeRef.current))
+      return
+    }
     const layerClosed = layerCountRef.current > layers.length
     layerCountRef.current = layers.length
-    if (opening && roomId === opening.sessionId) {
+    if (arrived) {
       setOpening(null)
       setUnavailable(false)
     }
@@ -320,13 +342,12 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
       }
     }
     seenRef.current = { page, roomId }
-  }, [tick, page, roomId, deviceId, boot, ui.phonePage, push, closedKind, closedSession, opening, layers.length, act, show, later, rerun, pushConversation, pushAfterSentinel, goIndex])
+  }, [tick, relay.historyEpoch, arrived, page, roomId, deviceId, boot, ui.phonePage, push, closedKind, closedSession, opening, layers.length, act, show, later, rerun, pushConversation, pushAfterSentinel, goIndex])
 
   // Deep link / forward: resolve real room (matches legacy MobileApp; cross-device rows use sidebarSessionsOf + openSessionRow)
-  const triedRef = useRef("")
   const { authed, deviceMode, selectedDeviceId, devices, rooms, sessionsByDevice } = relay
   useEffect(() => {
-    if (!opening || !authed || roomId === opening.sessionId) return
+    if (!opening || !authed || arrived || grant.current !== relay.historyEpoch) return
     const wantDevice = opening.deviceId
     if (wantDevice && deviceMode && selectedDeviceId !== wantDevice) {
       if (devices.some((d) => d.id === wantDevice)) relay.selectDevice(wantDevice)
@@ -334,7 +355,7 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
     }
     const row = sidebarSessionsOf(devices, rooms, sessionsByDevice).find((r) => r.id === opening.sessionId && (!wantDevice || r.deviceId === wantDevice))
     if (row) {
-      const key = `${row.deviceId}:${row.id}:${row.openable ? 1 : 0}`
+      const key = `${row.deviceId}:${row.id}:${row.openable ? 1 : 0}:${row.accessRevision ?? ""}`
       if (triedRef.current === key) return
       triedRef.current = key
       openSessionRow(relay, row, () => {})
@@ -343,15 +364,15 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
     if (!deviceMode && rooms.some((r) => r.id === opening.sessionId)) relay.selectRoom(opening.sessionId)
     // relay method references are stable; relay itself is a fresh object every render, omit from deps
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [opening, authed, roomId, deviceMode, selectedDeviceId, devices, rooms, sessionsByDevice])
+  }, [opening, authed, arrived, relay.historyEpoch, roomId, deviceMode, selectedDeviceId, devices, rooms, sessionsByDevice])
 
   // 5s rule: no change to room, current session, or manifest for 5s without finding it -> unavailable (resets on change; cleared when found)
   const { sessionsLoading } = relay
   useEffect(() => {
-    if (!opening || roomId === opening.sessionId) return
+    if (!opening || arrived) return
     const id = window.setTimeout(() => setUnavailable(true), PHONE_UNAVAILABLE_MS)
     return () => window.clearTimeout(id)
-  }, [opening, roomId, rooms, sessionsLoading])
+  }, [opening, arrived, roomId, rooms, sessionsLoading])
 
   // Tab title: we are not displaying the previous active room in relay, so omit it from title
   const titleStandIn = opening ? (unavailable ? __piT("Session unavailable") : __piT("Opening session…")) : null

@@ -24,7 +24,7 @@ kit_files=(
   relay/dirLock.js
   relay/util.js
   relay/access.js
-  protocol/v4.json
+  protocol/v5.json
   extension/pi-remote-sync.ts
   deploy/attach.cjs
   deploy/lib/attach-paths.cjs
@@ -37,6 +37,17 @@ kit_files=(
   deploy/lib/attach-launch.cjs
   deploy/lib/session-stream.cjs
   deploy/lib/attach-library.cjs
+  deploy/lib/attach-catalog.cjs
+  deploy/lib/attach-mcp.cjs
+  deploy/lib/attach-model-access.cjs
+  deploy/lib/attach-model-catalog.cjs
+  deploy/lib/attach-models.cjs
+  deploy/lib/attach-profile.cjs
+  deploy/lib/attach-rows.cjs
+  deploy/lib/attach-search.cjs
+  deploy/lib/attach-sessions.cjs
+  deploy/lib/attach-usage.cjs
+  deploy/lib/contract.generated.mjs
   deploy/lib/attach-local-mode.cjs
   deploy/lib/attach-sysops.cjs
   deploy/lib/config-io.cjs
@@ -122,7 +133,7 @@ if [ -n "$dir" ]; then
   dir=${dir%/}
 fi
 for f in "${kit_files[@]}"; do
-  [ -s "$root/$f" ] || die "Missing ${root}/${f} (or file is empty). Stopped without connecting to the server."
+  [ ! -L "$root/$f" ] && [ -f "$root/$f" ] && [ -s "$root/$f" ] || die "Missing ${root}/${f} (or file is empty). Stopped without connecting to the server."
 done
 
 step "==> 1/3 Packing device kit (${#kit_files[@]} files, excluding .env and node_modules)"
@@ -202,6 +213,21 @@ if ! (cd "$staging" && as_user npm ci --omit=dev --no-audit --no-fund --loglevel
   exit 1
 fi
 echo "OK deps"
+# Load the staged distribution as the target user. An incompatible Node,
+# missing nested module or mixed protocol must fail before the swap.
+if ! (cd "$staging" && as_user node -e '
+  const [major, minor] = process.versions.node.split(".").map(Number);
+  if (major < 22 || (major === 22 && minor < 18)) process.exit(1);
+  require("./deploy/lib/component-update.cjs").validateRuntime(process.cwd());
+  if (require("./protocol/v5.json").proto !== 5 ||
+      require("./deploy/lib/contract.generated.mjs").DATA_PROTOCOL !== 5 ||
+      typeof require("./deploy/attach.cjs").AttachController !== "function" ||
+      typeof require("ws").WebSocket !== "function") process.exit(1);
+' >/dev/null 2>&1); then
+  echo "FAIL invalid_device_kit"
+  exit 1
+fi
+echo "OK device_checked"
 # Atomic swap: keep the previous dir as <dir>.prev (and the one before as .prev.1), then move staging into place.
 rm -rf "$dir.prev.1"
 if [ -d "$dir.prev" ]; then mv "$dir.prev" "$dir.prev.1" || { echo "FAIL rotate_prev $dir.prev"; exit 1; }; fi
@@ -262,6 +288,8 @@ while IFS= read -r line; do
     "OK env_kept") green "  .env preserved with mode tightened to 600" ;;
     "OK env_absent") yellow "  No .env yet (the next steps below will generate it)" ;;
     "OK deps") green "  Dependencies installed (npm ci --omit=dev in staging)" ;;
+    "OK device_checked") green "  Verified the launcher, protocol and dependencies in staging" ;;
+    "FAIL invalid_device_kit") red "  The staged device kit did not load. Check Node 22.18+ and reinstall all files from one release. The previous installation is intact." ;;
     "OK swapped "*) green "  Atomically swapped: ${line#OK swapped }; previous version kept as <dir>.prev/" ;;
     "OK restored "*) yellow "  Extension sync failed; restored previous version: ${line#OK restored } (new version kept in <dir>.failed/)" ;;
     "OK swap_restored") yellow "  Swap failed; previous version restored to original directory" ;;

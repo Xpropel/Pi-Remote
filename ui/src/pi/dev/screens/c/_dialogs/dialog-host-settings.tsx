@@ -9,7 +9,7 @@ export const piScreen: PiScreenMeta = {
   title: "Host settings (G14, dev screen)",
   themes: ["light", "dark"],
   states: ["Loading", "Load failed · Retry", "Long content (truncation note)"],
-  notes: "Added in P5 lane c, layout inferred (design §2 H: JSON with sensitive keys masked as ***, 560px). Mock get_settings content. Excluded from 80 screenshot diffs.",
+  notes: "Added in P5 lane c, layout inferred (design §2 H: JSON with sensitive keys masked as ***, 560px). Mock profile.read content. Excluded from 80 screenshot diffs.",
 }
 
 const SETTINGS = {

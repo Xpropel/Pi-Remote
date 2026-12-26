@@ -4,7 +4,6 @@ import { PiDeviceHub } from "@/components/pi/shell"
 import type { PiTheme } from "@/components/pi/shared/viewport"
 import { bootInputOf, bootViewOf, relayHostOf } from "@/pi/model/boot"
 import { deviceHubCardsOf, writeDeviceHubPicked } from "@/pi/model/deviceHub"
-import { sidebarSessionsOf } from "@/pi/model/sidebarSource"
 import { sidebarIdentityNameOf } from "@/pi/sidebar"
 import { NoticeContainer } from "./NoticeContainer"
 import { presetNewSession } from "./NewSessionContainer"
@@ -27,10 +26,7 @@ export function DeviceHubContainer(props: PiAppProps & { variant: PiVariant; the
   const host = relayHostOf(relay.relayUrl || import.meta.env.VITE_RELAY_URL, location)
   const serverName = sidebarIdentityNameOf(relay.serverName, relay.relayDisplayHost || (typeof location === "undefined" ? "" : location.hostname))
 
-  const allSessions = useMemo(
-    () => sidebarSessionsOf(relay.devices, relay.rooms, relay.sessionsByDevice),
-    [relay.devices, relay.rooms, relay.sessionsByDevice],
-  )
+  const allSessions = relay.sessionDirectory.sessions
   const boot = bootViewOf(bootInputOf(relay, allSessions.length))
 
   useEffect(() => {

@@ -5,14 +5,20 @@ import test from "node:test"
 import { openDataRelay, sessionRows } from "./helpers/data-relay.mjs"
 import { CommandChannel } from "../ui/src/relay/commands.ts"
 import { attributeSessionsAcrossDevices, RelayError } from "../ui/src/relay/devices.ts"
-import { RelayQueries } from "../ui/src/relay/relayQueries.ts"
+import { RelayActions } from "../ui/src/relay/relayActions.ts"
+import { QueryClient } from "../ui/src/relay/data/queryClient.ts"
+import { SessionLibrary } from "../ui/src/relay/data/sessionLibrary.ts"
+import { SessionChecks } from "../ui/src/relay/data/sessionChecks.ts"
+import { isQueryFrame, isCancelFrame } from "../ui/src/relay/data/contract.generated.ts"
+import { RosterSync, applyRosterUpdate } from "../ui/src/relay/rosterSync.ts"
+import { viewerHandshake, authFrame } from "../ui/src/relay/protocol.ts"
 import { resolveLazySessionWithCache } from "../ui/src/relay/relayHelpers.ts"
 import { lazyRoomFromRow } from "../ui/src/relay/lazySession.ts"
 import { SessionPreview } from "../ui/src/relay/sessionPreview.ts"
 import { archiveView } from "../ui/src/relay/sessionArchive.ts"
-import { sessionChangesEnabled, SessionPageLoader, readSessionMatches } from "../ui/src/relay/sessionPages.ts"
-import { sendUsageQueryFrame } from "../ui/src/relay/useRelayUsage.ts"
+import { readSessionWindow, readSessionMatches, redactWindow } from "../ui/src/relay/sessionPages.ts"
 import { USAGE_VIEWER_TIMEOUT_MS } from "../ui/src/pi/usage/types.ts"
+import { piUsageEmptySnapshot } from "../ui/src/pi/usage/validate.ts"
 import {
   deleteSttProvider, fetchSttConfig, readCachedSttConfig, saveSttConfig, subscribeSttConfigChange,
   testSttProvider, transcribeAudioViaRelay,
@@ -23,315 +29,530 @@ function socket() {
 }
 function transport() {
   const ws = socket()
-  const queries = new RelayQueries()
+  const client = new QueryClient()
   const channel = new CommandChannel()
-  const send = (frame, signal) => queries.send(ws, channel, frame, signal)
-  function reply(frame, data) {
-    const body = data.type === "usage_snapshot" ? { requestId: frame.requestId, ...data } : { id: frame.id, ...data }
-    queries.settle(frame.id, body, null)
-  }
-  return { ws, channel, queries, send, reply }
+  client.connect(ws, channel)
+  const reply = ({ id, op }, data, extra) => client.receive(ws, { type: "result", id, op, ok: true, data, ...extra })
+  const fail = ({ id, op }, code, extra = {}) => client.receive(ws, {
+    type: "result", id, op, ok: false, error: { code, message: "Read failed", retryable: true, ...extra },
+  })
+  return { ws, channel, client, query: client.query, reply, fail }
 }
 const codeIs = code => error => error.code === code
 const rejected = (promise, code) => assert.rejects(promise, codeIs(code))
-
-test("query matching rejects a wrong reply type, target, incomplete list or malformed positive ack", async () => {
-  const { send, ws, reply, queries } = transport()
-  const list = { type: "get_sessions", deviceId: "left" }
-  const answer = { type: "dialog_answer", room: "chat", dialogId: "pending", action: "allow" }
-  for (const [request, response, code] of [
-    [list, { type: "ack", ok: true }, "invalid_response"],
-    [list, { type: "session_list", sessions: {}, deviceId: "left" }, "invalid_response"],
-    [list, { type: "session_list", sessions: [{ id: "one", deviceId: "right" }] }, "invalid_response"],
-    [list, { type: "session_list", sessions: [null] }, "invalid_response"],
-    [list, { type: "session_list", sessions: [], deviceId: "right" }, "invalid_response"],
-    [{ type: "pair_lookup", code: "ABC" }, { type: "session_list", sessions: [] }, "invalid_response"],
-    [answer, { type: "ack" }, "result_unknown"],
-    [answer, { type: "ack", ok: "true" }, "result_unknown"],
-    [answer, { type: "ack", ok: true, room: "another" }, "result_unknown"],
-    [answer, { type: "session_list", sessions: [] }, "result_unknown"],
-  ]) {
-    const pending = send(request)
-    reply(ws.sent.at(-1), response)
-    await rejected(pending, code)
-    assert.equal(queries.size, 0)
-  }
-  const left = send(list)
-  const first = send(answer)
-  const second = send(answer)
-  const [one, two, three] = ws.sent.slice(-3)
-  assert.notEqual(two.id, three.id, "writes are independent")
-  reply(three, { type: "ack", ok: true, room: "chat" })
-  queries.settle(two.id, null, new RelayError("dialog_gone", "gone"))
-  reply(two, { type: "ack", ok: true })
-  reply(one, { type: "session_list", sessions: [] }) // old peer omitted deviceId
-  assert.deepEqual((await left).sessions, [])
-  await rejected(first, "dialog_gone")
-  assert.equal((await second).ok, true)
-  assert.equal(queries.size, 0)
+const A = "a".repeat(16), B = "b".repeat(16), C = "c".repeat(16)
+const accessRevision = "a".repeat(32)
+const device = { id: "d", sessionAccess: "all", accessRevision, name: "Desk", online: true }
+const owner = { accountId: "admin", loginId: "user1", relayId: "ws://127.0.0.1/" }
+const room = id => ({ id, deviceId: "d", accountId: owner.accountId, online: true, busy: false, cwd: "/work" })
+const roster = rosterRev => ({
+  rosterRev, cleanupPending: false, devices: [device], rooms: [room("chat")], inbox: [{ key: "turn:chat:9" }],
 })
-
-test("offline, payload, serialization and transport errors settle without retaining timers or subscriptions", async () => {
-  const { ws, channel, send, queries } = transport()
-  const request = { type: "schedule_cancel", scheduleId: "one" }
-  const controller = new AbortController()
-  const signal = controller.signal
-  await assert.rejects(send(request, AbortSignal.abort()), { name: "AbortError" })
-  ws.readyState = 3
-  await rejected(send(request), "offline")
-  ws.readyState = 1
-  const cycle = { ...request }
-  cycle.self = cycle
-  await rejected(send(cycle, signal), "bad_args")
-  channel.connected("boot", true, 1)
-  await rejected(send(request, signal), "payload_too_large")
-  channel.connected("boot")
-  assert.equal(ws.sent.length, 0)
-  ws.send = () => { throw new Error("transport closed") }
-  await rejected(send(request, signal), "offline")
-  assert.equal(queries.size, 0)
-  assert.equal(getEventListeners(signal, "abort").length, 0)
+const row = (id, name = "test") => ({
+  id, name, fileRevision: "sample", firstMessage: null, cwd: "/work", path: "/files/" + id + ".jsonl", parentSession: null,
+  updatedAt: 10, messageCount: 1, sizeBytes: 100, active: false, online: false,
 })
-
-test("usage requests coalesce per device and force flag, while readers can cancel independently", async () => {
-  const { ws, send, queries, reply } = transport()
-  const request = { type: "usage_get", deviceId: "d" }
-  const a = new AbortController(), b = new AbortController()
-  const left = sendUsageQueryFrame(request, send, a.signal)
-  const right = sendUsageQueryFrame(request, send, b.signal)
-  const fresh = sendUsageQueryFrame({ ...request, force: true }, send)
-  const other = sendUsageQueryFrame({ ...request, deviceId: "another" }, send)
-  assert.equal(ws.sent.length, 3)
-  assert.equal(ws.sent[0].id, ws.sent[0].requestId)
-  a.abort()
-  await assert.rejects(left, { name: "AbortError" })
-  assert.equal(queries.size, 3)
-  reply(ws.sent[0], { type: "usage_snapshot", available: false, reason: "no_data" })
-  const received = await right
-  assert.equal(received.reason, "no_data")
-  assert.equal(received.deviceId, "d", "fill in the omitted device label from a correlated legacy response")
-  assert.equal(getEventListeners(b.signal, "abort").length, 0)
-  reply(ws.sent[1], { type: "usage_snapshot", available: true, deviceId: "d", snapshot: { deviceId: "other" } })
-  await rejected(fresh, "invalid_response")
-  queries.reject(new RelayError("offline", "offline"))
-  assert.equal((await other).reason, "device_offline")
-  const single = sendUsageQueryFrame(request, send, b.signal)
-  b.abort()
-  await assert.rejects(single, { name: "AbortError" })
-  assert.equal(queries.size, 0)
-  assert.equal(queries.retired(ws.sent.at(-1).id), true)
-  assert.equal(queries.retired("sub-1"), false)
-  reply(ws.sent.at(-1), { type: "usage_snapshot", available: false, reason: "no_data" })
-  const next = sendUsageQueryFrame(request, send)
-  assert.equal(ws.sent.length, 5)
-  queries.reject(new RelayError("unknown_type", "legacy"), ws.sent.at(-1).id)
-  assert.equal((await next).reason, "unsupported")
-})
-
-test("an identical read cannot share a reply from a replaced socket", async () => {
-  const { queries, channel, send, ws, reply } = transport()
-  const input = { type: "usage_get", deviceId: "d" }
-  const pending = rejected(send(input), "offline")
-  const next = socket()
-  const current = queries.send(next, channel, input)
-  await pending
-  assert.equal(next.sent.length, 1)
-  reply(ws.sent[0], { type: "usage_snapshot", available: false, reason: "unsupported" })
-  assert.equal(queries.size, 1)
-  reply(next.sent[0], { type: "usage_snapshot", available: false, reason: "no_data" })
-  assert.equal((await current).reason, "no_data")
-})
-
-test("timeout and disconnect release all readers and preserve uncertainty of a submitted write", async t => {
-  t.mock.timers.enable({ apis: ["setTimeout"] })
-  const { send, queries } = transport()
-  const controller = new AbortController()
-  const pending = sendUsageQueryFrame({ type: "usage_get", deviceId: "d" }, send, controller.signal)
-  const write = send({ type: "schedule_cancel", scheduleId: "one" })
-  t.mock.timers.tick(USAGE_VIEWER_TIMEOUT_MS)
-  assert.equal((await pending).reason, "timeout")
-  assert.equal(getEventListeners(controller.signal, "abort").length, 0)
-  assert.equal(queries.size, 1)
-  queries.reject(new RelayError("offline", "offline"))
-  await rejected(write, "result_unknown")
-  assert.equal(queries.size, 0)
-  const retry = send({ type: "schedule_cancel", scheduleId: "one" })
-  t.mock.timers.tick(10_000)
-  await rejected(retry, "result_unknown")
-  assert.equal(queries.size, 0)
-})
-
 function page(revision, total, start, count, deviceId = "d") {
   const end = Math.min(start + count, total)
   return {
-    type: "session_list", deviceId, revision, total, truncated: end < total,
-    nextCursor: end < total ? revision + "." + end : null,
-    sessions: Array.from({ length: end - start }, (_, idx) => ({ id: "s" + (start + idx), name: revision })),
+    kind: "page", deviceId, revision, total, truncated: end < total, nextCursor: end < total ? revision + "." + end : null,
+    sessions: Array.from({ length: end - start }, (_, idx) => row("s" + (start + idx), revision)),
   }
 }
-async function readWindow(loader, mode, send, paged = true, deviceId = "d", changes = false) {
-  const read = loader.begin(deviceId, mode, paged, changes)
-  assert.ok(read)
-  try {
-    const result = await loader.fetch(read, send)
-    loader.commit(read, result)
-    return result
-  } finally {
-    loader.finish(read)
+function unchanged(revision, total, count) {
+  const { sessions: _omitted, ...meta } = page(revision, total, 0, count)
+  return { ...meta, kind: "unchanged" }
+}
+function changeSet(baseCount, total, removed, upsert, loaded = total) {
+  return {
+    kind: "changes", deviceId: "d", revision: B, total, truncated: loaded < total,
+    nextCursor: loaded < total ? B + "." + loaded : null,
+    changes: { baseRevision: A, baseCount, removed, upsert },
   }
+}
+function readWindow(query, cached, mode = "refresh", signal = new AbortController().signal) {
+  return readSessionWindow(query, { cached, accessRevision, deviceId: "d", mode, signal })
 }
 
-test("session pages honor smaller server pages, retain deep cursors on unchanged and rebuild the visible depth on revision change", async () => {
-  const loader = new SessionPageLoader()
-  let rev = "A"
-  const sent = []
-  async function send(frame) {
-    sent.push(frame)
-    assert.equal(frame.limit, 100)
-    if (frame.ifRevision === rev) {
-      const { sessions: _sessions, ...meta } = page(rev, 259, 0, 70)
-      return { ...meta, unchanged: true }
-    }
-    const offset = frame.cursor ? +frame.cursor.split(".")[1] : 0
-    return page(rev, 259, offset, 70)
-  }
-  const first = await readWindow(loader, "ensure", send)
-  assert.equal(first.sessions.length, 70)
-  assert.deepEqual(loader.snapshot().d, { loaded: 70, total: 259, hasMore: true, loading: false, olderCursor: "A.70" })
-  await readWindow(loader, "more", send)
-  const cached = await readWindow(loader, "refresh", send)
-  assert.equal(cached.sessions.length, 140)
-  assert.equal(cached.page.nextCursor, "A.140")
-  assert.deepEqual(sent, [
-    { type: "get_sessions", deviceId: "d", limit: 100 },
-    { type: "get_sessions", deviceId: "d", limit: 100, cursor: "A.70" },
-    { type: "get_sessions", deviceId: "d", limit: 100, ifRevision: "A" },
-  ])
-  rev = "B"
-  const updated = await readWindow(loader, "refresh", send)
-  assert.equal(updated.sessions.length, 140)
-  assert.ok(updated.sessions.every(row => row.name === "B"))
-  assert.equal(loader.snapshot().d.expanded, true)
-  assert.equal((await readWindow(loader, "more", send)).sessions.length, 210)
-  assert.equal((await readWindow(loader, "more", send)).sessions.length, 259)
-  assert.equal(loader.begin("d", "more", true), null)
-  assert.equal(loader.snapshot().d.hasMore, false)
-  loader.reset()
-  assert.deepEqual(loader.snapshot(), {})
-  await readWindow(loader, "ensure", send)
-  assert.equal(loader.snapshot().d.expanded, undefined)
-  assert.equal(sent.at(-1).ifRevision, undefined, "new login cannot use the previous index")
+test("authentication requires v5 and a complete single-account roster before the connection is live", () => {
+  const auth = { type: "auth_result", ok: true, proto: 5, auth: "token", requireAdminForCommands: false, boot: "test", accountId: owner.accountId, caps: [], ...roster(1) }
+  assert.deepEqual(viewerHandshake(auth).roster, roster(1))
+  assert.equal(viewerHandshake(auth, "key"), null)
+  assert.equal(viewerHandshake({ ...auth, auth: "key" }, "token"), null)
+  assert.equal(viewerHandshake({ ...auth, auth: "key", requireAdminForCommands: true }, "key").server.requireAdminForCommands, true)
+  const viewer = authFrame("synthetic")
+  assert.equal(viewer.proto, 5)
+  assert.ok(!viewer.caps.some(cap => cap.startsWith("session.") || cap === "usage.cancel" || cap === "room.delta"))
+  for (const patch of [
+    { auth: "shared" }, { auth: undefined }, { requireAdminForCommands: undefined }, { requireAdminForCommands: "false" },
+    { proto: 4 }, { proto: 6 }, { proto: undefined }, { accountId: "" }, { boot: "  " }, { caps: [1] },
+    { inbox: undefined }, { devices: undefined }, { rooms: null }, { rosterRev: 0 }, { cleanupPending: null },
+    { rooms: [room("same"), room("same")] }, { rooms: [{ ...room("x"), accountId: "other" }] },
+    { devices: [device, device] }, { devices: [{ ...device, accountId: "other" }] },
+    { inbox: [{ key: "same" }, { key: "same" }] },
+  ]) assert.equal(viewerHandshake({ ...auth, ...patch }), null)
 })
 
-test("stale continuation retries exactly once from page one and never publishes a partial, mixed or duplicate window", async () => {
-  const loader = new SessionPageLoader()
-  await readWindow(loader, "ensure", async () => page("A", 9, 0, 2))
-  const frames = []
-  const stale = () => { throw new RelayError("stale_cursor", "stale") }
-  const rebuilt = await readWindow(loader, "more", async frame => {
-    frames.push(frame)
-    if (frame.cursor === "A.2") stale()
-    return page("B", 9, frame.cursor ? 2 : 0, 2)
-  })
-  assert.equal(frames.length, 3)
-  assert.deepEqual(frames[1], { type: "get_sessions", deviceId: "d", limit: 100 })
-  assert.equal(rebuilt.sessions.length, 4)
-  assert.ok(rebuilt.sessions.every(row => row.name === "B"))
-  const saved = loader.snapshot()
-  let calls = 0
-  await rejected(readWindow(loader, "more", async frame => {
-    calls++
-    if (frame.cursor) stale()
-    return page("C", 9, 0, 2)
-  }), "stale_cursor")
-  assert.equal(calls, 3)
-  for (const bad of [
-    page("X", 9, 4, 2),
-    page("B", 9, 3, 2),
-    { ...page("B", 9, 4, 2), deviceId: "other" },
-    { ...page("B", 9, 4, 2), total: 8 },
-    { ...page("B", 9, 4, 2), nextCursor: "B.4" },
-    { ...page("B", 9, 4, 2), sessions: [] },
-    { ...page("B", 9, 4, 2), sessions: undefined, unchanged: true },
+test("query results require a matching op, strict envelope, complete rows and a matching nested device", async () => {
+  const { ws, client, query, reply } = transport()
+  for (const [data, extra] of [
+    [page(A, 1, 0, 1), { op: "sessions.search" }],
+    [page(A, 1, 0, 1), { ok: "true" }],
+    [page(A, 1, 0, 1), { error: "also an error" }],
+    [page(A, 1, 0, 1, "other")],
+    [{ ...page(A, 1, 0, 1), sessions: [{ id: "partial" }] }],
+    [{ ...page(A, 1, 0, 1), sessions: [{ ...row("one"), deleted: false }] }],
+    [{ ...page(A, 1, 0, 1), kind: "unchanged" }],
+    [{ ...page(A, 1, 0, 1), deviceId: undefined }],
   ]) {
-    await rejected(readWindow(loader, "more", async () => bad), "invalid_response")
-    assert.deepEqual(loader.snapshot(), saved)
+    const task = query("sessions.list", { accessRevision, deviceId: "d" })
+    const call = ws.sent.at(-1)
+    assert.ok(isQueryFrame(call))
+    reply(call, data, extra)
+    await rejected(task, "invalid_response")
+    assert.equal(client.size, 0)
   }
-  loader.invalidate("d")
-  assert.deepEqual(loader.snapshot(), {})
-  const restored = await readWindow(loader, "refresh", async frame => {
-    assert.ok(!frame.ifRevision, "a purge invalidates the previous cache")
-    return page("C", 9, frame.cursor ? 2 : 0, 2)
+  const task = query("usage.get", { accessRevision, deviceId: "d" })
+  reply(ws.sent.at(-1), {
+    deviceId: "d", available: true, receivedAt: 1, stale: false, snapshot: piUsageEmptySnapshot({ deviceId: "other" }),
   })
-  assert.equal(restored.sessions.length, 4)
+  await rejected(task, "invalid_response")
+  assert.equal(client.size, 0)
 })
 
-test("per-device reads deduplicate, keep one trailing refresh and never commit after reset", async () => {
-  const loader = new SessionPageLoader()
-  const a = loader.begin("d", "ensure", true)
-  const b = loader.begin("other", "ensure", true)
-  assert.equal(loader.begin("d", "ensure", true), null)
-  for (let i = 0; i < 30; i++) assert.equal(loader.begin("d", "refresh", true), null)
-  const first = await loader.fetch(a, async () => page("A", 20, 0, 10))
-  loader.commit(a, first)
-  assert.equal(loader.finish(a), "refresh")
-  assert.ok(loader.loading)
-  const more = loader.begin("d", "more", true)
-  assert.equal(loader.begin("d", "more", true), null)
-  assert.equal(loader.finish(more), undefined)
-  loader.interrupt()
-  assert.equal(b.controller.signal.aborted, true)
-  assert.equal(loader.snapshot().d.loaded, 10)
-  assert.equal(loader.loading, false)
-  loader.reset()
-  loader.commit(a, first)
-  assert.deepEqual(loader.snapshot(), {})
-  const legacy = await readWindow(loader, "ensure", async frame => {
-    assert.deepEqual(frame, { type: "get_sessions", deviceId: "d" })
-    return { sessions: [{ id: "old" }], truncated: true }
-  }, false)
-  assert.equal(legacy.truncated, true)
-  assert.deepEqual(loader.snapshot(), {})
-})
-
-test("rate-limited session reads wait for refill, retry the same cursor twice at most, and cancel promptly", async t => {
+test("actions cannot accidentally share, repeat or complete from a read result", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] })
-  const loader = new SessionPageLoader()
-  await readWindow(loader, "ensure", async () => page("A", 6, 0, 2))
-  const calls = []
-  const limited = async frame => {
-    calls.push(frame)
-    throw new RelayError("rate_limited", "slow", 17)
+  const { ws, channel } = transport()
+  const actions = new RelayActions()
+  const input = { type: "dialog_answer", room: "chat", dialogId: "pending", action: "allow" }
+  const send = body => actions.send(ws, channel, body)
+  for (const response of [
+    { type: "ack" }, { type: "ack", ok: "true" }, { type: "ack", ok: true, room: "elsewhere" },
+    { type: "result", op: "sessions.list", ok: true, data: page(A, 1, 0, 1) },
+  ]) {
+    const task = send(input)
+    const id = ws.sent.at(-1).id
+    actions.settle(id, { id, ...response }, null)
+    await rejected(task, "result_unknown")
   }
-  const denied = rejected(readWindow(loader, "more", limited), "rate_limited")
-  await flush()
-  t.mock.timers.tick(17)
-  await flush()
-  assert.equal(calls.length, 1)
-  for (const delay of [25, 42]) {
-    t.mock.timers.tick(delay)
-    await flush()
-  }
-  await denied
-  assert.deepEqual(calls.map(frame => frame.cursor), ["A.2", "A.2", "A.2"])
-  const cancelled = assert.rejects(readWindow(loader, "more", limited), { name: "AbortError" })
-  await flush()
-  loader.interrupt()
-  await cancelled
+  const first = send(input), second = send(input)
+  const [a, b] = ws.sent.slice(-2)
+  assert.notEqual(a.id, b.id)
+  actions.settle(b.id, { type: "ack", room: input.room, id: b.id, ok: true }, null)
+  actions.settle(a.id, null, new RelayError("dialog_gone", "gone"))
+  actions.settle(a.id, { type: "ack", id: a.id, ok: true }, null)
+  await rejected(first, "dialog_gone")
+  assert.equal((await second).ok, true)
+  const write = send({ type: "schedule_cancel", scheduleId: "one" })
+  const read = send({ type: "schedule_text", scheduleId: "one" })
+  actions.reject(new RelayError("closed", "closed"))
+  await Promise.all([rejected(write, "result_unknown"), rejected(read, "closed")])
+  const timeout = send(input)
   t.mock.timers.tick(10_000)
-  await flush()
-  assert.equal(calls.length, 4)
-  const resumes = readWindow(loader, "more", async frame => {
-    if (calls.length === 4) return limited(frame)
-    return page("A", 6, 2, 2)
-  })
-  await flush()
-  t.mock.timers.tick(42)
-  assert.equal((await resumes).sessions.length, 4)
-  await rejected(readWindow(loader, "more", async () => { throw new RelayError("rate_limited", "slow") }), "rate_limited")
-  await rejected(readWindow(loader, "more", async () => { throw new RelayError("offline", "offline", 10) }), "offline")
+  await rejected(timeout, "result_unknown")
+  assert.equal(actions.size, 0)
 })
 
+test("local errors release timers, readers and slots without sending malformed input", async () => {
+  const { ws, client, channel, query } = transport()
+  const controller = new AbortController()
+  const signal = controller.signal
+  const input = { accessRevision, deviceId: "d" }
+  await assert.rejects(query("sessions.list", input, { signal: AbortSignal.abort() }), { name: "AbortError" })
+  ws.readyState = 3
+  await rejected(query("sessions.list", input), "offline")
+  ws.readyState = 1
+  const cycle = { ...input }
+  cycle.self = cycle
+  await rejected(query("sessions.list", cycle), "bad_args")
+  await rejected(query("sessions.preview", input), "bad_args")
+  await rejected(query("sessions.list", { ...input, limit: 0 }), "bad_args")
+  channel.connected("boot", true, 1)
+  await rejected(query("sessions.list", input, { signal }), "payload_too_large")
+  channel.connected("boot")
+  assert.equal(ws.sent.length, 0)
+  ws.send = () => { throw new Error("closed") }
+  await rejected(query("sessions.list", input, { signal }), "offline")
+  assert.equal(client.size, 0)
+  assert.equal(getEventListeners(signal, "abort").length, 0)
+})
+
+test("identical reads share only on their original socket, with force and cancellation scoped per reader", async () => {
+  const { ws, client, channel, query, reply } = transport()
+  const a = new AbortController(), b = new AbortController()
+  const first = query("usage.get", { accessRevision, deviceId: "d" }, { signal: a.signal })
+  const second = query("usage.get", { accessRevision, force: false, deviceId: "d" }, { signal: b.signal })
+  const force = query("usage.get", { accessRevision, force: true, deviceId: "d" })
+  const other = query("usage.get", { accessRevision, deviceId: "other" })
+  assert.equal(ws.sent.length, 3)
+  a.abort()
+  await assert.rejects(first, { name: "AbortError" })
+  assert.equal(ws.sent.length, 3)
+  b.abort()
+  await assert.rejects(second, { name: "AbortError" })
+  assert.deepEqual(ws.sent[3], { type: "cancel", op: "usage.get", id: ws.sent[0].id })
+  assert.ok(isCancelFrame(ws.sent[3]))
+  reply(ws.sent[1], { available: false, reason: "no_data", deviceId: "d" })
+  assert.equal((await force).reason, "no_data")
+  const next = socket()
+  client.connect(next, channel)
+  await rejected(other, "offline")
+  const fresh = query("usage.get", { accessRevision, deviceId: "d" })
+  const body = { available: false, reason: "device_offline", deviceId: "d" }
+  reply(next.sent[0], body)
+  assert.equal(client.size, 1)
+  client.receive(next, { type: "result", op: "usage.get", id: next.sent[0].id, ok: true, data: body })
+  assert.deepEqual(await fresh, body)
+  assert.equal(client.size, 0)
+  assert.equal(getEventListeners(b.signal, "abort").length, 0)
+})
+
+test("deadlines include throttled time and cancel unfinished host scans exactly once", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const { ws, query, client, fail } = transport()
+  const slow = query("usage.get", { accessRevision, deviceId: "d" })
+  const throttled = query("sessions.list", { accessRevision, deviceId: "d" })
+  fail(ws.sent[1], "rate_limited", { retryAfterMs: 500 })
+  t.mock.timers.tick(USAGE_VIEWER_TIMEOUT_MS)
+  await rejected(slow, "timeout")
+  assert.deepEqual(ws.sent.at(-1), { type: "cancel", op: "usage.get", id: ws.sent[0].id })
+  t.mock.timers.tick(1000)
+  await rejected(throttled, "timeout")
+  assert.equal(client.size, 0)
+})
+
+test("bounded background slots leave foreground room and queued readers promote and cancel independently", async () => {
+  const { query, ws, client, reply } = transport()
+  const tasks = ["a","b","c","d"].map(deviceId => query("sessions.check", { accessRevision, deviceId, ids: ["x"] }, { background: true }))
+  assert.equal(ws.sent.length, 2)
+  const controller = new AbortController()
+  const shared = query("sessions.check", { accessRevision, ids: ["x"], deviceId: "d" }, { signal: controller.signal })
+  assert.equal(ws.sent[2].params.deviceId, "d")
+  const search = query("sessions.search", { accessRevision, deviceId: "d", query: "term" })
+  assert.equal(ws.sent[3].op, "sessions.search")
+  const abandoned = query("usage.get", { accessRevision, deviceId: "c" }, { signal: controller.signal })
+  controller.abort()
+  await Promise.all([shared, abandoned].map(p => assert.rejects(p, { name: "AbortError" })))
+  reply(ws.sent[3], { deviceId: "d", revision: A, nextCursor: null, truncated: false, sessions: [] })
+  assert.equal((await search).sessions.length, 0)
+  for (const i of [0,1,2,4]) {
+    const request = ws.sent[i]
+    reply(request, { accessRevision, deviceId: request.params.deviceId, removed: [], restored: [], pending: [] })
+  }
+  await Promise.all(tasks)
+  assert.equal(ws.sent.length, 5, "a queued abort has no wire request to cancel")
+  assert.equal(client.size, 0)
+})
+
+test("retry backoff has a fresh correlation id, retains the original cursor and cannot survive reconnect", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const { query, ws, client, channel, fail, reply } = transport()
+  const params = { accessRevision, deviceId: "d", cursor: A + ".100" }
+  const limited = query("sessions.list", params)
+  for (let i = 0; i < 3; i++) {
+    fail(ws.sent[i], "rate_limited", { retryAfterMs: 17 })
+    if (i === 2) break
+    t.mock.timers.tick(17)
+    assert.equal(ws.sent.length, i + 1)
+    t.mock.timers.tick(25)
+    assert.equal(ws.sent.length, i + 2)
+    reply(ws.sent[i], page(A, 200, 100, 100))
+  }
+  await rejected(limited, "rate_limited")
+  assert.equal(new Set(ws.sent.map(frame => frame.id)).size, 3)
+  assert.ok(ws.sent.every(frame => frame.params.cursor === params.cursor))
+  const initial = query("sessions.list", params)
+  reply(ws.sent.at(-1), { ...page(A, 200, 100, 100), nextReadAfterMs: 1000 })
+  await initial
+  const blocked = query("sessions.list", params)
+  assert.equal(ws.sent.length, 4)
+  const next = socket()
+  client.connect(next, channel)
+  await rejected(blocked, "offline")
+  const rerun = query("sessions.list", params)
+  assert.equal(next.sent.length, 1)
+  t.mock.timers.tick(2000)
+  assert.equal(ws.sent.length, 4)
+  client.disconnect()
+  await rejected(rerun, "offline")
+})
+
+test("page reads honor smaller limits and unchanged replies preserve the deepest cursor", async () => {
+  const calls = []
+  let revision = A
+  const request = async (op, params) => {
+    calls.push(params)
+    assert.equal(op, "sessions.list")
+    if (params.ifRevision === revision) return unchanged(revision, 259, 70)
+    return page(revision, 259, params.cursor ? Number(params.cursor.split(".")[1]) : 0, 70)
+  }
+  const first = await readWindow(request)
+  const second = await readWindow(request, first, "more")
+  assert.equal(second.page.nextCursor, A + ".140")
+  assert.equal(await readWindow(request, second), second)
+  assert.deepEqual(calls, [
+    { accessRevision, deviceId: "d", limit: 100 }, { accessRevision, deviceId: "d", limit: 100, cursor: A + ".70" },
+    { accessRevision, deviceId: "d", limit: 100, ifRevision: A, loaded: 140 },
+  ])
+  revision = B
+  const rebuilt = await readWindow(request, second)
+  assert.equal(rebuilt.sessions.length, 140)
+  assert.ok(rebuilt.sessions.every(item => item.name === B))
+  const third = await readWindow(request, rebuilt, "more")
+  const end = await readWindow(request, third, "more")
+  assert.equal(end.sessions.length, 259)
+  assert.equal(end.page.nextCursor, null)
+})
+
+test("stale continuation rebuilds once, never publishing a partial, mixed, duplicate or circular window", async () => {
+  const first = await readWindow(async () => page(A, 9, 0, 2))
+  const calls = []
+  const stale = () => { throw new RelayError("stale_cursor", "changed") }
+  const rebuilt = await readWindow(async (_, params) => {
+    calls.push(params)
+    if (params.cursor === A + ".2") stale()
+    return page(B, 9, params.cursor ? 2 : 0, 2)
+  }, first, "more")
+  assert.equal(calls.length, 3)
+  assert.deepEqual(calls[1], { accessRevision, deviceId: "d", limit: 100 })
+  assert.equal(rebuilt.sessions.length, 4)
+  assert.ok(rebuilt.sessions.every(row => row.name === B))
+  let attempts = 0
+  await rejected(readWindow(async (_, params) => {
+    attempts++
+    if (params.cursor) stale()
+    return page(C, 9, 0, 2)
+  }, rebuilt, "more"), "stale_cursor")
+  assert.equal(attempts, 3)
+  for (const bad of [
+    page(C, 9, 4, 2), page(B, 9, 3, 2), page(B, 9, 4, 2, "other"), page(B, 8, 4, 2),
+    { ...page(B, 9, 4, 2), nextCursor: B + ".4" }, { ...page(B, 9, 4, 2), sessions: [] },
+    { ...page(B, 9, 4, 2), truncated: false }, unchanged(B, 9, 2),
+  ]) await rejected(readWindow(async () => bad, rebuilt, "more"), "invalid_response")
+  assert.equal(rebuilt.sessions.length, 4)
+  assert.deepEqual(rebuilt.sessions.map(r => r.id), ["s0", "s1", "s2", "s3"])
+})
+
+test("partial changes reorder and replace rows at absolute positions then continue from their own cursor", async () => {
+  const first = await readWindow(async () => page(A, 7, 0, 4))
+  const changed = await readWindow(async () => changeSet(4, 8, ["s1", "s3"], [
+    { index: 0, session: row("new") }, { index: 1, session: row("s2", "moved") }, { index: 3, session: row("s7") },
+  ], 4), first)
+  assert.deepEqual(changed.sessions.map(r => r.id), ["new", "s2", "s0", "s7"])
+  assert.equal(changed.sessions[2], first.sessions[0])
+  const appended = await readWindow(async (_, params) => {
+    assert.deepEqual(params, { accessRevision, deviceId: "d", limit: 100, cursor: B + ".4" })
+    return page(B, 8, 4, 3)
+  }, changed, "more")
+  assert.deepEqual(appended.sessions.map(r => r.id), ["new", "s2", "s0", "s7", "s4", "s5", "s6"])
+})
+
+test("complete and partial windows handle additions, shrinkage and a transition to empty", async () => {
+  for (const [oldTotal, count, total, removed, inserted, expected] of [
+    [3, 3, 4, [], [{ index: 3, session: row("last") }], ["s0", "s1", "s2", "last"]],
+    [5, 3, 2, ["s1"], [], ["s0", "s2"]], [5, 3, 8, [], [], ["s0", "s1", "s2"]], [2, 2, 0, ["s0", "s1"], [], []],
+  ]) {
+    const prior = await readWindow(async () => page(A, oldTotal, 0, count))
+    const next = await readWindow(async () => changeSet(count, total, removed, inserted, expected.length), prior)
+    assert.deepEqual(next.sessions.map(item => item.id), expected)
+    assert.equal(!!next.page.nextCursor, expected.length < total)
+  }
+})
+
+test("malformed changes trigger one clean reload without mutating committed data", async () => {
+  const a = { index: 0, session: row("s0", "update") }
+  const b = { index: 1, session: row("s1") }
+  const normal = changeSet(4, 4, [], [a])
+  const variant = patch => ({ ...normal, changes: { ...normal.changes, ...patch } })
+  const prior = await readWindow(async () => page(A, 4, 0, 4))
+  for (const invalid of [
+    { ...normal, deviceId: "other" }, { ...normal, changes: null }, { ...normal, revision: A },
+    { ...normal, sessions: [] }, { ...normal, unchanged: true }, { ...normal, total: 5 },
+    { ...normal, nextCursor: A + ".4", truncated: true },
+    variant({ baseRevision: C }), variant({ baseCount: 3 }), variant({ removed: ["unknown"] }),
+    variant({ removed: ["s0"] }), variant({ removed: ["s1", "s1"] }),
+    variant({ upsert: [b, a] }), variant({ upsert: [a, { ...b, index: 0 }] }),
+    variant({ upsert: [a, { ...a, index: 1 }] }), variant({ upsert: [{ ...a, index: -1 }] }),
+    variant({ upsert: [{ ...a, index: 4 }] }), variant({ upsert: [{ ...a, index: 0.5 }] }),
+    variant({ upsert: [{ ...a, session: null }] }), variant({ upsert: [{ ...a, session: row("") }] }),
+    variant({ upsert: [{ ...a, session: { ...row("s0"), deviceId: "other" } }] }),
+    variant({ upsert: [{ ...a, session: { ...row("s0"), deleted: true } }] }),
+  ]) {
+    const { ws, query, reply } = transport()
+    const result = readWindow(query, prior)
+    reply(ws.sent[0], invalid)
+    await flush()
+    assert.equal(ws.sent.length, 2)
+    assert.deepEqual(ws.sent[1].params, { accessRevision, deviceId: "d", limit: 100 })
+    reply(ws.sent[1], page(C, 4, 0, 4))
+    assert.equal((await result).page.revision, C)
+    assert.ok(prior.sessions.every(row => row.name === A))
+  }
+  let count = 0
+  await rejected(readWindow(async () => {
+    count++
+    return variant({ baseRevision: C })
+  }, prior), "invalid_response")
+  assert.equal(count, 2)
+})
+
+test("purge keeps only IDs for correlation and forbids restoration from an unchanged or incomplete result", async () => {
+  for (const action of ["removed", "restored", "unchanged", "omitted"]) {
+    const prior = redactWindow(await readWindow(async () => page(A, 4, 0, 4)), new Set(["s1"]))
+    assert.equal(prior.sessions.length, 3)
+    assert.deepEqual([...prior.withheld], ["s1"])
+    let calls = 0
+    const after = await readWindow(async (_, params) => {
+      if (++calls === 2) {
+        assert.equal(params.ifRevision, undefined)
+        return { ...page(C, 3, 0, 3), sessions: [row("s0"), row("s2"), row("s3")] }
+      }
+      assert.equal(params.loaded, 4)
+      if (action === "removed") return changeSet(4, 3, ["s1"], [])
+      if (action === "restored") return changeSet(4, 4, [], [{ index: 1, session: { ...row("s1", "fresh"), clearedAt: 15 } }])
+      if (action === "omitted") return changeSet(4, 3, [], [])
+      return unchanged(A, 4, 4)
+    }, prior)
+    assert.equal(calls, action === "removed" || action === "restored" ? 1 : 2)
+    assert.equal(after.sessions.find(row => row.id === "s1")?.name, action === "restored" ? "fresh" : undefined)
+  }
+})
+
+test("search has a private continuation, bounded result set and cancellable reader", async () => {
+  const { query, ws, reply, client, fail } = transport()
+  const cursor = A + ".100"
+  const base = { deviceId: "pc", revision: A, truncated: false, nextCursor: null, sessions: [row("one")] }
+  const start = signal => readSessionMatches(query, "pc", accessRevision, "find", cursor, signal ?? new AbortController().signal)
+  for (const wrong of [
+    { revision: "" }, { truncated: true }, { deviceId: "laptop" }, { nextCursor: cursor, truncated: true },
+    { nextCursor: "x" }, { sessions: [row("x"), row("x")] }, { sessions: [{ ...row("x"), deviceId: "other" }] },
+    { sessions: page(A, 41, 0, 41).sessions }, { changes: {} },
+  ]) {
+    const task = start()
+    const request = ws.sent.at(-1)
+    assert.equal(request.op, "sessions.search")
+    assert.equal(request.params.cursor, cursor)
+    reply(request, { ...base, ...wrong })
+    await rejected(task, "invalid_response")
+    assert.equal(client.size, 0)
+  }
+  const signal = new AbortController()
+  const obsolete = start(signal.signal)
+  const request = ws.sent.at(-1)
+  signal.abort()
+  await assert.rejects(obsolete, { name: "AbortError" })
+  reply(request, base)
+  const next = start()
+  fail(ws.sent.at(-1), "stale_cursor")
+  await flush()
+  assert.equal(ws.sent.at(-1).params.cursor, undefined)
+  reply(ws.sent.at(-1), { ...base, revision: B })
+  const result = await next
+  assert.equal(result.restarted, true)
+  assert.equal(result.sessions[0].id, "one")
+  const failed = start()
+  for (let i = 0; i < 2; i++) {
+    fail(ws.sent.at(-1), "stale_cursor")
+    if (!i) await flush()
+  }
+  await rejected(failed, "stale_cursor")
+  assert.equal(client.size, 0)
+})
+
+test("one trailing refresh, a preserved user request for another page, and independent login scopes", async () => {
+  const { ws, query, client, reply, channel } = transport()
+  const library = new SessionLibrary(query)
+  library.connect(owner, new Map())
+  library.roster([device], "d")
+  for (let i = 0; i < 20; i++) library.refresh("d")
+  assert.equal(ws.sent.length, 1)
+  reply(ws.sent[0], page(A, 7, 0, 2))
+  await flush()
+  assert.equal(ws.sent.length, 2)
+  library.more("d")
+  library.more("d")
+  reply(ws.sent[1], unchanged(A, 7, 2))
+  await flush()
+  assert.equal(ws.sent[2].params.cursor, A + ".2")
+  library.disconnect()
+  client.disconnect()
+  reply(ws.sent[2], page(A, 7, 2, 2))
+  assert.equal(library.snapshot().sessionPages.d.loaded, 2)
+  assert.equal(library.snapshot().sessionPages.d.loading, false)
+  client.connect(ws, channel)
+  library.connect(owner, new Map())
+  library.roster([device], "d")
+  assert.equal(ws.sent[3].params.cursor, A + ".2", "complete the interrupted continuation")
+  reply(ws.sent[3], page(A, 7, 2, 2))
+  await flush()
+  assert.equal(library.snapshot().sessionPages.d.loaded, 4)
+  assert.equal(library.snapshot().sessionPages.d.expanded, true)
+  library.refresh("d")
+  library.connect({ ...owner, loginId: "different" }, new Map())
+  library.roster([device], "d")
+  assert.equal(ws.sent[5].params.ifRevision, undefined)
+  assert.deepEqual(Object.keys(library.snapshot().sessionsByDevice), [])
+  reply(ws.sent[4], page(A, 7, 0, 4))
+  reply(ws.sent[5], page(B, 1, 0, 1))
+  await flush()
+  assert.deepEqual(library.snapshot().sessionsByDevice.d.map(row => row.name), [B])
+  library.reset()
+  assert.equal(client.size, 0)
+})
+
+test("offline libraries refresh on revision changes and expose a local retry without erasing a good page", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const { ws, query, client, reply, fail } = transport()
+  const library = new SessionLibrary(query)
+  library.connect(owner, new Map())
+  library.roster([device], "d")
+  reply(ws.sent[0], page(A, 8, 0, 2))
+  await flush()
+  const saved = library.snapshot().sessionsByDevice
+  library.more("d")
+  fail(ws.sent[1], "server_error")
+  await flush()
+  assert.equal(library.snapshot().sessionsByDevice, saved)
+  assert.ok(library.snapshot().sessionPages.d.error)
+  library.retry("d")
+  assert.equal(ws.sent[2].params.cursor, A + ".2")
+  reply(ws.sent[2], page(A, 8, 2, 2))
+  await flush()
+  assert.equal(library.snapshot().sessionPages.d.error, undefined)
+  for (let i = 1; i <= 30; i++) library.roster([{ ...device, online: false, libraryRev: i }], "d")
+  t.mock.timers.tick(160)
+  assert.equal(ws.sent.length, 4)
+  assert.equal(ws.sent[3].params.loaded, 4)
+  library.roster([], null)
+  reply(ws.sent[3], page(B, 8, 0, 4))
+  await flush()
+  assert.deepEqual(Object.keys(library.snapshot().sessionPages), [])
+  assert.equal(client.size, 0)
+})
+
+test("hiding is local and reversible, while purge cannot be undone by an older write or page", async () => {
+  const { ws, query, client, reply } = transport()
+  const library = new SessionLibrary(query)
+  library.connect(owner, new Map())
+  library.roster([device], "d")
+  reply(ws.sent[0], page(A, 3, 0, 3))
+  await flush()
+  const prior = library.snapshot().sessionsByDevice.d
+  library.setHidden(new Map([[JSON.stringify(["s1", "d", owner.accountId, owner.relayId]), 1]]))
+  assert.deepEqual(library.snapshot().sessionsByDevice.d.map(row => row.id), ["s0", "s2"])
+  assert.equal(library.snapshot().sessionPages.d.loaded, 3)
+  library.setHidden(new Map())
+  assert.equal(library.snapshot().sessionsByDevice.d, prior)
+  assert.equal(ws.sent.length, 1)
+  library.refresh("d")
+  library.invalidate({ deviceId: "d", ids: ["s1"] })
+  library.patch("d", () => prior)
+  reply(ws.sent[1], unchanged(A, 3, 3))
+  await flush()
+  assert.deepEqual(library.snapshot().sessionsByDevice.d.map(row => row.id), ["s0", "s2"])
+  library.reset()
+  assert.equal(client.size, 0)
+})
 test("only boolean command acks on their original target can settle success", async () => {
   const ch = new CommandChannel()
   const ws = socket()
@@ -364,11 +585,11 @@ test("interrupted writes stay uncertain unless the relay proves the message was 
   channel.connected("same", true)
   const device = channel.deviceCommand("d", "harness_start", {}, 1_000, "lost")
   channel.accepted(initial.sent.at(-1).id, 300)
-  const read = channel.deviceCommand("d", "get_settings", {}, 1_000, "lost")
+  const read = channel.deviceCommand("d", "get_host_diag", {}, 1_000, "lost")
   const raw = channel.raw({ type: "device_revoke", deviceId: "d" })
   const prompt = channel.command("chat", "prompt", { cid: "once" })
   const id = initial.sent.at(-1).id
-  const update = channel.command("chat", "settings_set", {})
+  const update = channel.command("chat", "set_session_name", {})
   channel.disconnected()
   assert.equal(channel.ack({ id, ok: true }), false)
   assert.equal(channel.accepted(id, 999), false)
@@ -376,7 +597,7 @@ test("interrupted writes stay uncertain unless the relay proves the message was 
   const next = socket()
   channel.attach(next)
   channel.connected("same", true)
-  assert.deepEqual(next.sent.map(frame => frame.command), ["prompt", "settings_set"])
+  assert.deepEqual(next.sent.map(frame => frame.command), ["prompt", "set_session_name"])
   assert.ok(next.sent.every(frame => frame.lookupOnly))
   channel.ack({ id, ok: false, code: "offline" })
   channel.error({ id: next.sent[1].id, code: "rate_limited", message: "declined" })
@@ -500,6 +721,12 @@ test("speech config rejects malformed success responses, stale writes, and post-
     },
   }), { name: "AbortError" })
   assert.equal(attempts, 1)
+  let refusals = 0
+  await assert.rejects(saveSttConfig({
+    ...params, adminToken: "example-admin", token: "example-viewer",
+    fetchImpl: () => { refusals++; return new Response("", { status: 401 }) },
+  }), /401/)
+  assert.equal(refusals, 1, "a refused management request must not silently retry as the viewer")
   await assert.rejects(testSttProvider({ ...params, fetchImpl: () => response({ ok: true }) }), /Incomplete server response/)
   await assert.rejects(transcribeAudioViaRelay({
     ...params, audio: new Uint8Array(0), fetchImpl: () => response({ ok: true, text: ["not text"] }),
@@ -529,149 +756,6 @@ test("shared device libraries resolve every copied session in linear work and ke
   assert.ok(selected.every((row, i) => row.deviceId === (i % 2 === 0 ? "second" : "first")))
   assert.ok(count < 3 * rows.length)
 })
-function previewFixture(caps = ["session.preview", "session.preview-status"]) {
-  const server = { proto: 4, caps }
-  const ws = socket()
-  const screens = [], stored = []
-  const preview = new SessionPreview(view => screens.push(view))
-  const watch = (deviceId = "a", socket = ws, current = () => true) =>
-    preview.watch(socket, server, { deviceId, sessionId: "shared" }, current)
-  const archive = (payload, decrypt = () => assert.fail("unexpected decryption"), socket = ws, current = () => true) =>
-    preview.archive(socket, server, { type: "session_archive", ...payload }, current, decrypt, (deviceId, session) => stored.push({ deviceId, session }))
-  const status = () => screens.at(-1)?.status ?? null
-  return { server, ws, watch, preview, screens, stored, archive, status }
-}
-const emptyFile = { id: "shared", messages: [] }
-const sealedFile = { ...emptyFile, enc: 1, ct: "fixture" }
-
-test("preview IDs require both capabilities, keep old subscription frames and preserve legacy push caches", async () => {
-  for (const caps of [[], ["session.preview-status"], ["session.preview"]]) {
-    const { ws, watch, archive, stored, screens } = previewFixture(caps)
-    const stop = watch()
-    await archive({ deviceId: "b", session: emptyFile })
-    stop()
-    assert.deepEqual(stored, [{ deviceId: "b", session: emptyFile }])
-    assert.deepEqual(screens, [])
-    assert.deepEqual(ws.sent, caps.includes("session.preview")
-      ? [{ type: "session_preview", deviceId: "a", sessionId: "shared" }, { type: "session_preview" }]
-      : [])
-  }
-})
-
-test("preview errors are local, retry is read-only, cancellation carries the latest ID and an empty file completes", async () => {
-  const { ws, watch, preview, status, stored, archive } = previewFixture()
-  const stop = watch()
-  const first = ws.sent[0]
-  assert.match(first.id, /^[a-zA-Z0-9_-]{1,64}$/)
-  assert.equal(first.sessionId, "shared")
-  assert.deepEqual(status(), { state: "loading" })
-  assert.equal(preview.handle(ws, { type: "error", id: "q12_else", code: "rate_limited" }), false)
-  assert.equal(preview.handle(ws, { type: "error", id: first.id, code: "rate_limited" }), true)
-  assert.deepEqual(status(), { state: "unavailable", code: "rate_limited" })
-  preview.retry("wrong", "shared")
-  assert.equal(ws.sent.length, 1)
-  preview.retry("a", "shared")
-  preview.retry("a", "shared")
-  assert.equal(ws.sent.length, 2)
-  const second = ws.sent.at(-1)
-  assert.notEqual(second.id, first.id)
-  assert.equal(preview.handle(ws, { type: "error", id: first.id, code: "payload_too_large" }), true)
-  assert.deepEqual(status(), { state: "loading" })
-  await archive({ id: first.id, deviceId: "a", session: emptyFile })
-  await archive({ id: second.id, deviceId: "b", session: emptyFile })
-  await archive({ id: second.id, deviceId: "a", session: { ...emptyFile, id: "other" } })
-  await archive({ deviceId: "a", session: emptyFile })
-  assert.equal(stored.length, 0)
-  await archive({ id: second.id, deviceId: "a", session: emptyFile })
-  assert.equal(status(), null)
-  assert.equal(stored.length, 1)
-  assert.deepEqual(archiveView(stored[0].session).items, [])
-  stop()
-  assert.deepEqual(ws.sent.at(-1), { type: "session_preview", id: second.id })
-  assert.ok(ws.sent.every(frame => frame.type === "session_preview"), "retry and cancellation cannot start a model")
-  preview.retry("a", "shared")
-  assert.equal(ws.sent.length, 3)
-})
-
-test("preview watches reject wrong devices, sessions, sockets and delayed reads across A → B → A", async () => {
-  const { ws, watch, preview, archive, stored, status } = previewFixture()
-  const endFirst = watch()
-  const first = ws.sent[0]
-  const statusFrame = { ...first, type: "session_preview_status", state: "unavailable", code: "not_found" }
-  preview.handle(ws, { ...statusFrame, deviceId: "other" })
-  preview.handle(ws, { ...statusFrame, sessionId: "other" })
-  preview.handle(socket(), statusFrame)
-  assert.deepEqual(status(), { state: "loading" })
-  const gate = Promise.withResolvers()
-  const pending = archive({ id: first.id, deviceId: "a", session: sealedFile }, () => gate.promise)
-  watch("b")
-  const second = ws.sent.at(-1)
-  endFirst()
-  assert.equal(ws.sent.at(-1), second, "old cleanup must not cancel a newer selection")
-  await archive({ id: second.id, deviceId: "b", session: emptyFile })
-  assert.equal(status(), null)
-  const after = socket()
-  const close = watch("a", after)
-  const third = after.sent.at(-1)
-  preview.handle(ws, { ...statusFrame, id: third.id })
-  await archive({ id: third.id, deviceId: "a", session: emptyFile }, undefined, ws)
-  await archive({ id: first.id, deviceId: "a", session: emptyFile }, undefined, after)
-  gate.resolve(emptyFile)
-  await pending
-  assert.deepEqual(stored, [{ deviceId: "b", session: emptyFile }])
-  assert.deepEqual(status(), { state: "loading" })
-  preview.handle(after, { ...statusFrame, id: third.id, code: "device_offline" })
-  assert.deepEqual(status(), { state: "unavailable", code: "device_offline" })
-  preview.handle(after, { ...statusFrame, id: third.id, state: "loading" })
-  assert.deepEqual(status(), { state: "loading" })
-  await archive({ id: third.id, deviceId: "a", session: emptyFile }, undefined, after)
-  assert.equal(status(), null)
-  after.readyState = 3
-  close()
-  assert.equal(after.sent.length, 1, "a retired socket gets no cancellation write")
-})
-
-test("preview decryption retires on a newer frame, a purge, a changed selection or socket teardown", async () => {
-  for (const reason of ["replaced", "purged", "selection", "socket", "unavailable", "malformed"]) {
-    const { preview, ws, watch, archive, stored, status } = previewFixture()
-    let selected = true, connected = true
-    watch("a", ws, () => selected)
-    const request = ws.sent[0]
-    const gate = Promise.withResolvers()
-    const body = { deviceId: "a", id: request.id }
-    const pending = archive({ ...body, session: sealedFile }, () => gate.promise, ws, () => connected)
-    if (reason === "purged") preview.forget("a", ["shared"])
-    if (reason === "selection") selected = false
-    if (reason === "socket") connected = false
-    if (reason === "unavailable") preview.handle(ws, { ...request, type: "session_preview_status", state: "unavailable", code: "timeout" })
-    if (reason === "malformed") await archive({ ...body, session: { id: "shared", messages: [null] } })
-    if (reason === "replaced") await archive({ ...body, session: { ...emptyFile, name: "newer" } })
-    gate.resolve({ ...emptyFile, name: "stale" })
-    await pending
-    assert.deepEqual(stored.map(row => row.session.name), reason === "replaced" ? ["newer"] : [])
-    if (reason === "unavailable") assert.deepEqual(status(), { state: "unavailable", code: "timeout" })
-    if (reason === "malformed") assert.deepEqual(status(), { state: "unavailable", code: "server_error" })
-  }
-})
-
-test("preview transport and crypto failures are visible and stale body replies cannot complete a retry", async () => {
-  const { preview, ws, watch, status, archive, stored } = previewFixture()
-  const send = ws.send
-  ws.send = () => { throw new Error("gone") }
-  watch()
-  assert.deepEqual(status(), { state: "unavailable", code: "device_offline" })
-  ws.send = send
-  preview.retry("a", "shared")
-  const id = ws.sent[0].id
-  await archive({ deviceId: "a", id, session: sealedFile }, async () => null)
-  assert.deepEqual(status(), { state: "unavailable", code: "crypto_required" })
-  preview.retry("a", "shared")
-  preview.handle(ws, { type: "error", id: ws.sent[1].id, code: "payload_too_large" })
-  await archive({ deviceId: "a", id, session: emptyFile })
-  assert.equal(stored.length, 0)
-  assert.deepEqual(status(), { state: "unavailable", code: "payload_too_large" })
-})
-
 test("selected unloaded metadata follows the latest matching device without erasing a manual rename on sparse or older rows", () => {
   const selected = {
     id: "shared", deviceId: "left", title: "Notebook 1", updatedAt: 20, cwd: "/old",
@@ -707,51 +791,305 @@ test("selected unloaded metadata follows the latest matching device without eras
   assert.equal(lazyRoomFromRow(derived).name, null, "derived titles remain distinguishable from manual names")
 })
 
-function changeSet(baseCount, total, removed, upsert, loaded = total) {
-  return {
-    type: "session_list", deviceId: "d", revision: "B", total, truncated: loaded < total,
-    nextCursor: loaded < total ? "B." + loaded : null,
-    changes: { baseRevision: "A", baseCount, removed, upsert },
+
+test("the wire roster applies add, remove and order atomically, keeping untouched arrays", () => {
+  const base = roster(1)
+  const update = {
+    kind: "changes", baseRev: 1, rosterRev: 3, cleanupPending: true,
+    rooms: { removed: [], upsert: [room("new")], order: ["new", "chat"] },
+    inbox: { removed: ["turn:chat:9"], upsert: [{ key: "turn:new:12" }] },
   }
+  const merged = applyRosterUpdate(base, update)
+  assert.deepEqual(merged.rooms.map(row => row.id), ["new", "chat"])
+  assert.deepEqual(merged.inbox.map(row => row.key), ["turn:new:12"])
+  assert.equal(merged.devices, base.devices)
+  assert.equal(merged.cleanupPending, true)
+  assert.deepEqual(base, roster(1))
+  for (const patch of [
+    { baseRev: 2 }, { rosterRev: 1 }, { devices: { upsert: [], removed: ["missing"] } },
+    { rooms: { ...update.rooms, order: ["chat", "chat"] } }, { rooms: { ...update.rooms, order: ["new"] } },
+    { rooms: { ...update.rooms, order: ["new", "missing"] } },
+    { devices: { upsert: [device], removed: [device.id] } },
+    { inbox: { upsert: [{ key: "x" }, { key: "x" }], removed: [] } },
+  ]) assert.equal(applyRosterUpdate(base, { ...update, ...patch }), null)
+  assert.equal(applyRosterUpdate({ ...base, transportLimited: true }, update), null)
+  assert.deepEqual(applyRosterUpdate(base, { kind: "snapshot", ...roster(4) }), roster(4))
+})
+
+function rosterTransport() {
+  const t = transport()
+  const applied = []
+  let failures = 0
+  const sync = new RosterSync(t.query, snapshot => applied.push(snapshot), () => { failures++ })
+  sync.seed(roster(1), owner.accountId)
+  const changed = data => sync.receive({ type: "update", op: "roster", data: { kind: "changes", ...data } })
+  return { ...t, sync, changed, applied, failures: () => failures }
 }
 
-function refreshChanged(loader, send) {
-  return readWindow(loader, "refresh", send, true, "d", true)
+test("a pong repairs a missing final update, a dropped repair has a deadline and newer pushes cancel duplicate work", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const { sync, ws, client, applied, changed, reply, failures } = rosterTransport()
+  sync.receive({ type: "pong", rosterRev: 1 })
+  assert.equal(ws.sent.length, 0)
+  sync.receive({ type: "pong", rosterRev: 3 })
+  for (let i = 0; i < 30; i++) changed({ baseRev: 3, rosterRev: 4 })
+  assert.equal(ws.sent.length, 1)
+  t.mock.timers.tick(10_000)
+  await flush()
+  t.mock.timers.tick(300)
+  assert.deepEqual(ws.sent.map(frame => frame.op), ["roster.get", "roster.get"])
+  reply(ws.sent[0], roster(3))
+  assert.deepEqual(applied, [])
+  reply(ws.sent[1], roster(5))
+  await flush()
+  assert.deepEqual(applied, [roster(5)])
+  changed({ baseRev: 5, rosterRev: 6, devices: { removed: ["missing"], upsert: [] } })
+  assert.equal(ws.sent.length, 3)
+  sync.receive({ type: "update", op: "roster", data: { kind: "snapshot", ...roster(7) } })
+  reply(ws.sent[2], roster(6))
+  await flush()
+  assert.equal(client.size, 0)
+  assert.deepEqual(applied, [roster(5), roster(7)])
+  assert.equal(failures(), 0)
+  changed({ baseRev: 7, rosterRev: 8, rooms: { removed: [], upsert: [{ ...room("other"), accountId: "another" }] } })
+  assert.equal(ws.sent.length, 4)
+  sync.dispose()
+  t.mock.timers.tick(120_000)
+  assert.equal(ws.sent.length, 4)
+  assert.equal(client.size, 0)
+  assert.equal(failures(), 0)
+})
+
+test("repeated invalid roster replies neither overwrite data nor leave a stuck subscription", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const { ws, client, applied, changed, reply, failures } = rosterTransport()
+  changed({ baseRev: 2, rosterRev: 3 })
+  for (const wait of [300, 1200, 60_000]) {
+    reply(ws.sent.at(-1), { ...roster(4), rooms: [room("dup"), room("dup")] })
+    await flush()
+    t.mock.timers.tick(wait)
+  }
+  assert.equal(failures(), 1)
+  assert.equal(client.size, 0)
+  assert.deepEqual(applied, [])
+  assert.equal(ws.sent.length, 3)
+})
+
+test("session checks enforce exact device and ID scope, retry just pending work and discard superseded deletions", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const { query, ws, reply, client } = transport()
+  const checks = new SessionChecks(query)
+  const applied = []
+  checks.connect(async result => { applied.push(result); return true })
+  checks.roster([device, { ...device, id: "elsewhere" }])
+  const selected = { deviceId: "d", ids: ["gone", "live", "busy", "stale"] }
+  checks.add([selected, selected, { deviceId: "elsewhere", ids: ["mine"] }])
+  assert.equal(ws.sent.length, 1)
+  const fresh = { accessRevision, deviceId: "d", removed: [], restored: [["stale", 10]], pending: [] }
+  const event = { type: "update", op: "sessions.check", data: fresh }
+  assert.equal(checks.receive(event, () => false), true)
+  checks.receive({ ...event, data: { ...fresh, removed: ["stale"] } }, () => true)
+  assert.deepEqual(applied, [], "unknown computers and contradictory updates must not reach cleanup")
+  checks.receive(event, id => id === "d")
+  reply(ws.sent[0], { accessRevision, deviceId: "d", removed: ["gone","stale"], restored: [["live", 5]], pending: ["busy"] })
+  await flush()
+  assert.deepEqual(applied, [fresh, { accessRevision, deviceId: "d", removed: ["gone"], restored: [["live", 5]], pending: [] }])
+  assert.equal(ws.sent[1].params.deviceId, "elsewhere")
+  reply(ws.sent[1], { accessRevision, deviceId: "elsewhere", removed: ["mine", "unrequested"], restored: [], pending: [] })
+  await flush()
+  assert.equal(ws.sent.length, 2, "a push already contains the new generation")
+  t.mock.timers.tick(5000)
+  assert.deepEqual(ws.sent[2].params, { accessRevision, deviceId: "d", ids: ["busy"] })
+  reply(ws.sent[2], { accessRevision, deviceId: "d", removed: ["busy"], restored: [["busy", 15]], pending: [] })
+  await flush()
+  assert.equal(applied.length, 2, "reject contradictory outcomes as a unit")
+  assert.deepEqual(ws.sent[3].params, { accessRevision, deviceId: "elsewhere", ids: ["mine"] })
+  checks.disconnect()
+  reply(ws.sent[3], { accessRevision, deviceId: "elsewhere", removed: ["mine"], restored: [], pending: [] })
+  checks.receive(event, () => true)
+  await flush()
+  t.mock.timers.tick(5000)
+  assert.equal(ws.sent.length, 4)
+  assert.equal(applied.length, 2)
+  assert.equal(client.size, 0)
+})
+
+test("failed cleanup following a push reads current authority again instead of replaying deletion", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const { query, ws, reply } = transport()
+  const checks = new SessionChecks(query)
+  const outcomes = []
+  checks.connect(async (data, pushed) => { outcomes.push(data); return !pushed })
+  checks.roster([device, { ...device, id: "elsewhere" }])
+  const gone = { accessRevision, deviceId: "d", removed: ["copy"], restored: [], pending: [] }
+  const back = { accessRevision, deviceId: "d", removed: [], restored: [["copy", 7]], pending: [] }
+  checks.receive({ type: "update", op: "sessions.check", data: gone }, () => true)
+  await flush()
+  t.mock.timers.tick(5000)
+  assert.deepEqual(ws.sent[0].params, { accessRevision, deviceId: "d", ids: ["copy"] })
+  reply(ws.sent[0], back)
+  await flush()
+  assert.deepEqual(outcomes, [gone, back])
+  checks.disconnect()
+})
+
+test("long-lived profiles check at most 200 rows per read and an unregistered device does not spin", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const { query, ws, reply, fail, client } = transport()
+  const checks = new SessionChecks(query)
+  checks.connect(async () => { assert.fail("no removals") })
+  checks.roster([device, { ...device, id: "elsewhere" }])
+  checks.add([{ deviceId: "d", ids: Array.from({ length: 613 }, (_, i) => "s-" + i) }])
+  for (let i = 0; i < 4; i++) {
+    assert.equal(ws.sent.length, i + 1)
+    if (i === 3) fail(ws.sent[i], "no_device", { retryable: false })
+    else reply(ws.sent[i], { accessRevision, deviceId: "d", removed: [], restored: [], pending: [] })
+    await flush()
+  }
+  t.mock.timers.tick(60_000)
+  assert.deepEqual(ws.sent.map(frame => frame.params.ids.length), [200, 200, 200, 13])
+  assert.equal(client.size, 0)
+  checks.disconnect()
+})
+
+const emptyFile = { id: "shared", messages: [] }
+const sealedFile = { ...emptyFile, enc: 1, ct: "fixture" }
+function previewFixture() {
+  const t = transport()
+  let latest = null
+  const stored = []
+  const preview = new SessionPreview(t.client.watchPreview, view => { latest = view })
+  const server = { proto: 5, caps: [], accountId: owner.accountId, boot: "test" }
+  const watch = (deviceId = "d", current = () => true, decrypt = async data => data) => preview.select({
+    server, target: { accessRevision, deviceId, sessionId: emptyFile.id }, current, decrypt,
+    store: (deviceId, session) => stored.push({ deviceId, session }),
+  })
+  const publish = (request, data, type = "result") => t.reply(request, { deviceId: request.params.deviceId, sessionId: request.params.sessionId, ...data }, { type })
+  return { ...t, watch, publish, stored, preview, status: () => latest?.status }
 }
 
-test("real relay and client apply a one-row edit, recover a broken reply and restore a purged session without stale content", async t => {
+test("a preview is one cancellable watch, handles an empty session, and retry never sends a command", () => {
+  const { ws, watch, publish, stored, preview, status } = previewFixture()
+  const stop = watch()
+  const first = ws.sent[0]
+  assert.ok(isQueryFrame(first))
+  assert.equal(first.op, "sessions.preview")
+  assert.deepEqual(status(), { state: "loading" })
+  publish(first, { state: "loading" })
+  publish(first, { state: "unavailable", code: "not_found" }, "update")
+  assert.deepEqual(status(), { state: "unavailable", code: "not_found" })
+  preview.retry("d", "shared")
+  const second = ws.sent.at(-1)
+  assert.notEqual(second.id, first.id)
+  assert.ok(isCancelFrame(ws.sent[1]))
+  assert.equal(ws.sent[1].id, first.id)
+  publish(second, { state: "ready", session: emptyFile })
+  publish(first, { state: "ready", session: { ...emptyFile, name: "late" } }, "update")
+  assert.deepEqual(stored, [{ deviceId: "d", session: emptyFile }])
+  assert.deepEqual(archiveView(stored[0].session), { items: [], truncated: false, omitted: 0, total: 0 })
+  assert.equal(status(), undefined)
+  stop()
+  assert.deepEqual(ws.sent.at(-1), { type: "cancel", op: "sessions.preview", id: second.id })
+  assert.deepEqual(ws.sent.map(item => item.type), ["query", "cancel", "query", "cancel"])
+})
+
+test("preview target and envelope validation survive repeated selections and socket replacement", () => {
+  for (const bad of [
+    { deviceId: "other" }, { sessionId: "other" }, { session: { ...emptyFile, id: "other" } },
+    { session: { ...emptyFile, messages: [null] } }, { state: "ready", session: undefined },
+  ]) {
+    const { client, channel, ws, watch, publish, stored, status } = previewFixture()
+    const old = watch()
+    const first = ws.sent.at(-1)
+    watch("other")
+    const stop = watch()
+    const second = ws.sent.at(-1)
+    old()
+    publish(first, { state: "ready", session: emptyFile })
+    assert.equal(stored.length, 0)
+    publish(second, { state: "ready", session: emptyFile, ...bad })
+    assert.equal(status().code, "invalid_response")
+    assert.equal(stored.length, 0)
+    const next = socket()
+    client.connect(next, channel)
+    stop()
+    assert.equal(next.sent.length, 0)
+  }
+})
+
+test("a slow preview decrypt cannot outlive a purge, new data, changed generation or socket", async () => {
+  for (const event of ["new", "purge", "selection", "socket", "unavailable", "bad"]) {
+    const { ws, watch, publish, stored, preview, status } = previewFixture()
+    let current = true
+    const gate = Promise.withResolvers()
+    const close = watch("d", () => current, () => gate.promise)
+    const first = ws.sent[0]
+    publish(first, { state: "ready", session: sealedFile })
+    if (event === "new") publish(first, { state: "ready", session: { ...emptyFile, name: "new" } }, "update")
+    if (event === "purge") preview.forget("d", ["shared"])
+    if (event === "selection") current = false
+    if (event === "socket") close()
+    if (event === "unavailable") publish(first, { state: "unavailable", code: "timeout" }, "update")
+    if (event === "bad") publish(first, { state: "ready", session: { messages: [] } }, "update")
+    gate.resolve({ ...emptyFile, name: "old" })
+    await flush()
+    assert.deepEqual(stored.map(row => row.session.name), event === "new" ? ["new"] : [])
+    if (event === "unavailable") assert.equal(status().code, "timeout")
+    if (event === "bad") assert.equal(status().code, "invalid_response")
+    close()
+  }
+})
+
+test("loading updates do not postpone a preview deadline and a failed decrypt can be retried", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const { ws, watch, publish, preview, status } = previewFixture()
+  const close = watch("d", () => true, async () => null)
+  publish(ws.sent[0], { state: "loading" })
+  t.mock.timers.tick(14000)
+  publish(ws.sent[0], { state: "loading" }, "update")
+  t.mock.timers.tick(1000)
+  assert.equal(status().code, "timeout")
+  assert.ok(isCancelFrame(ws.sent[1]))
+  preview.retry("d", "shared")
+  publish(ws.sent.at(-1), { state: "ready", session: sealedFile })
+  await flush()
+  assert.equal(status().code, "crypto_required")
+  close()
+  assert.equal(status(), undefined)
+})
+
+test("real v5 viewer reads a deep library, applies one edit, rebuilds a damaged delta and verifies a restored row", async t => {
   const fixture = await openDataRelay()
   t.after(fixture.close)
   const rows = sessionRows(431)
   fixture.populate(rows, 0, "d")
-  const viewer = await fixture.connect(["session.pages", "session.changes"])
-  assert.equal(sessionChangesEnabled(viewer.auth), true)
-  const loader = new SessionPageLoader()
-  const queries = new RelayQueries()
-  const channel = new CommandChannel()
+  const viewer = await fixture.connect()
+  const login = viewerHandshake(viewer.auth)
+  assert.ok(login)
+  const client = new QueryClient()
+  t.after(() => client.disconnect())
   const requests = []
   let corrupt = false
   const ws = {
     get readyState() { return viewer.socket.readyState },
     send(data) { requests.push(JSON.parse(data)); viewer.socket.send(data) },
   }
-  const send = (frame, signal) => queries.send(ws, channel, frame, signal)
+  client.connect(ws, new CommandChannel())
   viewer.socket.on("message", data => {
     const msg = JSON.parse(data)
-    if (!queries.has(msg.id)) return
-    if (corrupt && msg.changes) {
+    if (corrupt && msg.data?.kind === "changes") {
       corrupt = false
-      msg.changes.baseCount++
+      msg.data.changes.baseCount++
     }
-    const error = msg.type === "error" ? new RelayError(msg.code, msg.message, msg.retryAfterMs) : null
-    queries.settle(msg.id, msg, error)
+    client.receive(ws, msg)
   })
-  let prior = await refreshChanged(loader, send)
-  while (prior.truncated) prior = await readWindow(loader, "more", send, true, "d", true)
+  const grant = login.roster.devices.find(device => device.id === "d").accessRevision
+  assert.match(grant, /^[a-f0-9]{32}$/)
+  const authorized = (op, params, options) => client.query(op, { ...params, accessRevision: grant }, options)
+  let prior = await readWindow(authorized)
+  while (prior.page.nextCursor) prior = await readWindow(authorized, prior, "more")
   assert.equal(requests.length, 5)
-  assert.ok(requests.every(frame => !("loaded" in frame)))
-  // Hiding an entry locally does not change the number of cached wire rows.
-  assert.equal(prior.sessions.filter(row => row.id !== rows[2].id).length, 430)
+  assert.ok(requests.every(frame => !("loaded" in frame.params)))
   const last = rows.at(-1)
   const update = (name, at, preview) => {
     const applied = fixture.relay.index.applyManifest("admin", "d", {
@@ -760,272 +1098,75 @@ test("real relay and client apply a one-row edit, recover a broken reply and res
     assert.equal(applied.ok, true)
   }
   update("Renamed", 200001, { enc: 1, ct: "fixture" })
-  const changed = await refreshChanged(loader, send)
+  const changed = await readWindow(authorized, prior)
   assert.equal(requests.length, 6)
-  assert.equal(requests.at(-1).loaded, 431)
-  assert.equal(requests.at(-1).ifRevision, prior.page.revision)
+  assert.equal(requests.at(-1).params.loaded, 431)
+  assert.equal(requests.at(-1).params.ifRevision, prior.page.revision)
   assert.equal(changed.sessions.length, 431)
   assert.equal(changed.sessions[0].id, last.id)
   assert.equal(changed.sessions[0].firstMessageEnc, "fixture")
   assert.equal(changed.sessions[0].firstMessage, "")
   assert.equal(changed.sessions[0].name, "Renamed")
   assert.ok(changed.sessions.slice(1).every((item, i) => item === prior.sessions[i]))
-  assert.equal(prior.sessions.at(-1).name, last.name, "the prior window remained immutable")
-  assert.equal(await refreshChanged(loader, send), changed)
+  assert.equal(prior.sessions.at(-1).name, last.name)
+  assert.equal(await readWindow(authorized, changed), changed)
   assert.equal(requests.length, 7)
-
   update("Rebuilt", 200002, "updated preview")
   corrupt = true
-  const rebuilt = await refreshChanged(loader, send)
+  const rebuilt = await readWindow(authorized, changed)
   assert.equal(corrupt, false)
-  assert.equal(requests.length, 13, "one faulty delta and five clean pages")
-  assert.ok(requests.slice(-5).every(frame => !("ifRevision" in frame) && !("loaded" in frame)))
+  assert.equal(requests.length, 13, "one faulty change set and five clean pages")
+  assert.ok(requests.slice(-5).every(frame => !("ifRevision" in frame.params) && !("loaded" in frame.params)))
   const selected = { id: last.id, deviceId: "d", updatedAt: last.updatedAt, title: last.name }
   assert.equal(resolveLazySessionWithCache(selected, { d: rebuilt.sessions }).title, "Rebuilt")
-
   assert.equal(fixture.relay.index.forgetSession("admin", "d", last.id, 200003), true)
-  loader.invalidate("d", [last.id])
-  const removed = await refreshChanged(loader, send)
+  const removed = await readWindow(authorized, redactWindow(rebuilt, new Set([last.id])))
   assert.equal(requests.length, 14)
-  assert.equal(requests.at(-1).loaded, 431)
+  assert.equal(requests.at(-1).params.loaded, 431)
   assert.equal(removed.sessions.some(item => item.id === last.id), false)
+  const check = () => authorized("sessions.check", { deviceId: "d", ids: [last.id] })
+  assert.deepEqual((await check()).removed, [last.id])
   update("Restored", 200004, "fresh preview")
-  loader.invalidate("d", [last.id])
-  const restored = await refreshChanged(loader, send)
-  assert.equal(requests.length, 15)
-  assert.equal(requests.at(-1).loaded, 430)
+  const restored = await readWindow(authorized, removed)
+  assert.equal(requests.length, 16)
+  assert.equal(requests.at(-1).params.loaded, 430)
   assert.equal(restored.sessions[0].name, "Restored")
   assert.equal(restored.sessions[0].firstMessage, "fresh preview")
   assert.equal(restored.sessions[0].clearedAt, 200003)
-  assert.deepEqual(loader.snapshot().d, { loaded: 431, total: 431, hasMore: false, loading: false, expanded: true })
-  assert.equal(queries.size, 0)
+  assert.deepEqual((await check()).restored, [[last.id, 200003]])
+  assert.equal(client.size, 0)
 })
 
-test("a reconnect consumes pending library changes only for the device it actually refreshes", () => {
-  const loader = new SessionPageLoader()
-  assert.ok(loader.schedule("a"))
-  assert.equal(loader.schedule("a"), false)
-  assert.equal(loader.schedule("b"), false)
-  const read = loader.begin("a", "ensure", true, true)
-  assert.deepEqual(loader.takeScheduled(), ["b"])
-  assert.ok(loader.schedule("a"))
-  assert.deepEqual(loader.takeScheduled(), ["a"])
-  assert.equal(loader.begin("a", "refresh", true, true), null)
-  assert.equal(loader.finish(read), "refresh", "new edits while reading still get a trailing refresh")
-  loader.schedule("a")
-  loader.begin("b", "more", true, true) // no cached continuation, so no request
-  loader.begin("c", "ensure", true, true)
-  assert.deepEqual([...loader.interrupt()], ["a", "c"], "revalidate both scheduled and interrupted reads")
-  assert.deepEqual(loader.takeScheduled(), [])
-})
-
-test("partial change sets reorder and replace rows at absolute positions, then continue with the new cursor", async () => {
-  const loader = new SessionPageLoader()
-  const first = await readWindow(loader, "ensure", async () => page("A", 7, 0, 4))
-  const changed = await refreshChanged(loader, async () => changeSet(4, 8, ["s1", "s3"], [
-    { index: 0, session: { id: "new" } },
-    { index: 1, session: { id: "s2", name: "moved" } },
-    { index: 3, session: { id: "s7" } },
-  ], 4))
-  assert.deepEqual(changed.sessions.map(row => row.id), ["new", "s2", "s0", "s7"])
-  assert.equal(changed.sessions[2], first.sessions[0])
-  assert.equal(changed.page.nextCursor, "B.4")
-  const appended = await readWindow(loader, "more", async frame => {
-    assert.deepEqual(frame, { type: "get_sessions", deviceId: "d", limit: 100, cursor: "B.4" })
-    return page("B", 8, 4, 3)
-  }, true, "d", true)
-  assert.deepEqual(appended.sessions.map(row => row.id), ["new", "s2", "s0", "s7", "s4", "s5", "s6"])
-})
-
-test("complete and partial windows handle insertions, shrinkage and a transition to empty without synthetic rows", async () => {
-  for (const [oldTotal, count, total, removed, inserted, expected] of [
-    [3, 3, 4, [], [{ index: 3, session: { id: "last" } }], ["s0", "s1", "s2", "last"]],
-    [5, 3, 2, ["s1"], [], ["s0", "s2"]],
-    [5, 3, 8, [], [], ["s0", "s1", "s2"]],
-    [2, 2, 0, ["s0", "s1"], [], []],
-  ]) {
-    const loader = new SessionPageLoader()
-    await readWindow(loader, "ensure", async () => page("A", oldTotal, 0, count))
-    const next = await refreshChanged(loader, async () => changeSet(count, total, removed, inserted, expected.length))
-    assert.deepEqual(next.sessions.map(item => item.id), expected)
-    assert.equal(next.truncated, expected.length < total)
-    assert.equal(loader.snapshot().d.loaded, expected.length)
-  }
-})
-
-test("malformed changes or a different device trigger one unconditional reload without mutating committed data", async () => {
-  const a = { index: 0, session: { id: "s0", name: "update" } }
-  const b = { index: 1, session: { id: "s1" } }
-  const normal = changeSet(4, 4, [], [a])
-  const variant = patch => ({ ...normal, changes: { ...normal.changes, ...patch } })
-  for (const invalid of [
-    { ...normal, deviceId: "other" }, { ...normal, changes: null },
-    { ...normal, revision: "A" }, { ...normal, sessions: [] }, { ...normal, unchanged: true },
-    { ...normal, total: 5 }, { ...normal, nextCursor: "wrong", truncated: true },
-    variant({ baseRevision: "older" }), variant({ baseCount: 3 }), variant({ removed: ["unknown"] }),
-    variant({ removed: ["s0"] }), variant({ removed: ["s1", "s1"] }),
-    variant({ upsert: [b, a] }), variant({ upsert: [a, { ...b, index: 0 }] }),
-    variant({ upsert: [a, { ...a, index: 1 }] }), variant({ upsert: [{ ...a, index: -1 }] }),
-    variant({ upsert: [{ ...a, index: 4 }] }), variant({ upsert: [{ ...a, index: 0.5 }] }),
-    variant({ upsert: [{ ...a, session: null }] }), variant({ upsert: [{ ...a, session: { id: "" } }] }),
-    variant({ upsert: [{ ...a, session: { id: "s0", deviceId: "other" } }] }),
-    variant({ upsert: [{ ...a, session: { id: "s0", deleted: true } }] }),
-  ]) {
-    const loader = new SessionPageLoader()
-    const prior = await readWindow(loader, "ensure", async () => page("A", 4, 0, 4))
-    const calls = []
-    const recovered = await refreshChanged(loader, async frame => {
-      calls.push(frame)
-      if (calls.length === 1) return invalid
-      assert.deepEqual(frame, { type: "get_sessions", deviceId: "d", limit: 100 })
-      return page("C", 4, 0, 4)
-    })
-    assert.equal(calls.length, 2)
-    assert.equal(recovered.page.revision, "C")
-    assert.ok(prior.sessions.every(row => row.name === "A"))
-  }
-  const loader = new SessionPageLoader()
-  const before = await readWindow(loader, "ensure", async () => page("A", 4, 0, 4))
-  let count = 0
-  await rejected(refreshChanged(loader, async () => {
-    count++
-    return variant({ baseRevision: "wrong" })
-  }), "invalid_response")
-  assert.equal(count, 2, "no recursive retries when a clean reload is bad too")
-  assert.equal(await refreshChanged(loader, async frame => {
-    assert.equal(frame.ifRevision, "A")
-    return { ...page("A", 4, 0, 4), sessions: undefined, unchanged: true }
-  }), before)
-})
-
-test("purge and restoration keep only IDs for correlation and forbid resurrection of a stale row", async () => {
-  for (const action of ["removed", "restored", "unchanged", "omitted"]) {
-    const loader = new SessionPageLoader()
-    await readWindow(loader, "ensure", async () => page("A", 4, 0, 4))
-    loader.invalidate("d", ["s1"])
-    assert.equal(loader.snapshot().d.loaded, 3)
-    if (action === "restored") loader.invalidate("d", ["s1"])
-    let calls = 0
-    const after = await refreshChanged(loader, async frame => {
-      if (++calls === 2) {
-        assert.equal(frame.ifRevision, undefined)
-        return { ...page("C", 3, 0, 3), sessions: [{ id: "s0" }, { id: "s2" }, { id: "s3" }] }
+test("windowed session lists preserve every visible, selected, focused and boundary row at any scroll offset", async () => {
+  const { sessionWindow, sessionRanges } = await import("../ui/src/pi/model/sessionWindow.ts")
+  const seed = [0, 0.026, 0.141, 0.499, 0.931, 1]
+  for (const count of [0, 1, 2, 79, 80, 81, 101, 259, 5000, 50_000]) {
+    for (const [pitch, gap] of [[36, 0], [44, 2], [58.5, 3.25], [75, 4]]) {
+      for (const height of [280, 609, 780.25, 1536]) for (const fraction of seed) {
+        const offset = fraction * (count * pitch + 2 * height) - height
+        const anchors = [1, 1, 19, Math.floor(count / 3), count - 2, count, -1]
+        const visible = sessionWindow(count, offset, height, pitch, gap)
+        const ranges = sessionRanges(count, visible, anchors)
+        const covered = new Set()
+        let next = 0, pixels = 0
+        for (const { start, end } of ranges) {
+          assert.ok(start >= next && end > start && end <= count)
+          if (start > next) pixels += (start - next) * pitch - gap + gap
+          for (let i = start; i < end; i++) {
+            assert.equal(covered.has(i), false)
+            covered.add(i)
+            pixels += pitch
+          }
+          next = end
+        }
+        assert.equal(pixels, count * pitch)
+        for (const i of [0, count - 1, ...anchors]) if (i >= 0 && i < count) assert.ok(covered.has(i))
+        for (let i = Math.max(0, Math.floor(offset / pitch)); i < Math.min(count, Math.ceil((offset + height) / pitch)); i++) {
+          assert.ok(covered.has(i), "uncovered visible row " + i)
+        }
+        assert.ok(covered.size <= Math.ceil(height / pitch) + 50)
       }
-      assert.equal(frame.loaded, 4)
-      if (action === "removed") return changeSet(4, 3, ["s1"], [])
-      if (action === "restored") return changeSet(4, 4, [], [{ index: 1, session: { id: "s1", clearedAt: 15, name: "fresh" } }])
-      if (action === "omitted") return changeSet(4, 3, [], [])
-      return { ...page("A", 4, 0, 4), sessions: undefined, unchanged: true }
-    })
-    assert.equal(calls, action === "removed" || action === "restored" ? 1 : 2)
-    assert.equal(after.sessions.find(row => row.id === "s1")?.name, action === "restored" ? "fresh" : undefined)
+    }
   }
-})
-
-test("session change negotiation keeps legacy, empty and ordinary page requests compatible", async () => {
-  for (const caps of [[], ["session.changes"], ["session.pages"], ["session.pages", "session.changes"]]) {
-    const negotiated = sessionChangesEnabled({ proto: 4, caps })
-    assert.equal(negotiated, caps.length === 2)
-  }
-  const loader = new SessionPageLoader()
-  await refreshChanged(loader, async () => page("A", 0, 0, 0))
-  await refreshChanged(loader, async frame => {
-    assert.equal(frame.ifRevision, "A")
-    assert.equal("loaded" in frame, false)
-    return page("B", 4, 0, 4)
-  })
-  await rejected(readWindow(loader, "refresh", async frame => {
-    assert.deepEqual(frame, { type: "get_sessions", deviceId: "d", limit: 100, ifRevision: "B" })
-    return { ...changeSet(4, 4, [], []), revision: "C" }
-  }), "invalid_response")
-  const ordinary = await refreshChanged(loader, async frame => {
-    assert.equal(frame.loaded, 4)
-    return page("D", 4, 0, 4)
-  })
-  assert.equal(ordinary.sessions.length, 4)
-  assert.equal(ordinary.page.revision, "D")
-})
-
-test("only the last local usage reader withdraws the negotiated request, never a different device or a completed read", async () => {
-  const { ws, queries, send, reply } = transport()
-  queries.enableUsageCancel(ws)
-  const a = new AbortController(), b = new AbortController()
-  const request = { type: "usage_get", deviceId: "dev" }
-  const one = send(request, a.signal), two = send(request, b.signal)
-  assert.equal(ws.sent.length, 1)
-  a.abort()
-  await assert.rejects(one, { name: "AbortError" })
-  assert.equal(ws.sent.length, 1)
-  b.abort()
-  await assert.rejects(two, { name: "AbortError" })
-  const { id, requestId } = ws.sent[0]
-  assert.deepEqual(ws.sent[1], { type: "usage_cancel", deviceId: "dev", requestId, id })
-  assert.equal(queries.size, 0)
-  const c = new AbortController()
-  const normal = send(request, c.signal)
-  reply(ws.sent[2], { type: "usage_snapshot", available: false, reason: "no_data" })
-  await normal
-  c.abort()
-  assert.equal(ws.sent.length, 3)
-})
-
-test("page pacing is cancellable and cannot slow down a different socket", async t => {
-  t.mock.timers.enable({ apis: ["setTimeout"] })
-  const loader = new SessionPageLoader()
-  let reads = 0
-  const send = async frame => {
-    reads++
-    return { ...page("paced", 250, frame.cursor ? 100 : 0, 100), nextReadAfterMs: 1000 }
-  }
-  await readWindow(loader, "ensure", send)
-  const inFlight = readWindow(loader, "more", send)
-  assert.equal(reads, 1)
-  loader.interrupt()
-  await assert.rejects(inFlight, { name: "AbortError" })
-  const resumed = readWindow(loader, "more", send)
-  assert.equal(reads, 2)
-  await resumed
-  t.mock.timers.tick(2000)
-  assert.equal(reads, 2)
-})
-
-test("index matches have a distinct envelope, bounded results and cancellable reader", async () => {
-  const { send, ws, reply, queries } = transport()
-  const base = { type: "session_matches", deviceId: "pc", revision: "a", truncated: false, nextCursor: null, sessions: [{ id: "one" }] }
-  const start = () => readSessionMatches(send, "pc", "find", "a.100", new AbortController().signal)
-  for (const wrong of [
-    { type: "session_list" }, { revision: "" }, { truncated: true }, { deviceId: "laptop" },
-    { nextCursor: "a.100", truncated: true }, { nextCursor: "x" }, { sessions: [{ id: "x" }, { id: "x" }] },
-    { sessions: [{ id: "x", deviceId: "other" }] }, { sessions: sessionRows(41) }, { changes: {} },
-  ]) {
-    const task = start()
-    const request = ws.sent.at(-1)
-    assert.equal(request.type, "search_sessions")
-    assert.equal(request.cursor, "a.100")
-    reply(request, { ...base, ...wrong })
-    await rejected(task, "invalid_response")
-    assert.equal(queries.size, 0)
-  }
-  const signal = new AbortController()
-  const obsolete = readSessionMatches(send, "pc", "find", "a.100", signal.signal)
-  const request = ws.sent.at(-1)
-  signal.abort()
-  await assert.rejects(obsolete, { name: "AbortError" })
-  reply(request, base)
-  assert.equal(queries.size, 0)
-  const next = start()
-  queries.settle(ws.sent.at(-1).id, null, new RelayError("stale_cursor", "changed"))
-  await flush()
-  assert.equal(ws.sent.at(-1).cursor, undefined)
-  reply(ws.sent.at(-1), { ...base, revision: "b" })
-  const result = await next
-  assert.equal(result.restarted, true)
-  assert.equal(result.sessions[0].id, "one")
-  const fail = start()
-  for (let i = 0; i < 2; i++) {
-    queries.settle(ws.sent.at(-1).id, null, new RelayError("stale_cursor", "changed"))
-    if (!i) await flush()
-  }
-  await rejected(fail, "stale_cursor")
-  assert.equal(queries.size, 0)
+  assert.deepEqual(sessionWindow(100, 4, 600, 0, 2), { start: 0, end: 100, pitch: 0, gap: 0 })
 })

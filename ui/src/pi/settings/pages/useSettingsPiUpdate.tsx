@@ -128,7 +128,7 @@ function startPoller({
       if (nextStatus.restart?.restarted === 0) {
         latestNotify?.(`${t("Pi updated")} · ${t("No managed Pi processes needed a restart.")}`)
       } else {
-        notifySettingsPiRestarted(deviceId, roomId, latestRelay?.sidebarOwner)
+        notifySettingsPiRestarted(deviceId, roomId, latestRelay?.sidebarOwner, startedAt)
         const targetVer = nextStatus.installedVersion || entryFor(deviceId).update?.latestVersion
         latestNotify?.(targetVer ? tpl`Pi updated to ${targetVer} and restarted` : t("Pi update and restart complete"))
       }

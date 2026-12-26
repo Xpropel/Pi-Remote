@@ -477,22 +477,22 @@ for (const first of ["pairing code", "tunnel"]) {
       fakeKeeper._origin = "https://abc-def.trycloudflare.com/";
       originCb();
     };
-    const showsLan = () => outLines.some(l => l.includes("http://192.168.1.10:7002/#pair=ABCD1234"));
-    const showsTunnel = () => outLines.some(l => l.includes("https://abc-def.trycloudflare.com/#pair=ABCD1234"));
+    const showsLan = () => outLines.some(l => l.includes("http://192.168.1.10:7002/#pair=" + ws.sent.find(f => f.type === "pair_request").code));
+    const showsTunnel = () => outLines.some(l => l.includes("https://abc-def.trycloudflare.com/#pair=" + ws.sent.find(f => f.type === "pair_request").code));
     try {
       await until(() => ws.sent.find(f => f.type === "pair_request"), "pair_request sent");
       if (first === "tunnel") publishTunnel();
-      ws.push({ type: "pair_request_result", code: "ABCD1234", expiresAt: Date.now() + 600000, checkDigits: "42" });
+      ws.push({ type: "pair_request_result", proto: 5, ok: true, code: ws.sent.find(f => f.type === "pair_request").code, expiresAt: Date.now() + 600000, checkDigits: "42" });
       assert.equal(showsLan(), first === "pairing code");
       assert.equal(showsTunnel(), first === "tunnel");
       if (first === "pairing code") publishTunnel();
       assert.ok(showsTunnel(), "the tunnel address must use the same code");
       assert.equal(ws.sent.filter(f => f.type === "pair_request").length, 1);
-      ws.push({ type: "pair_result", ok: true, deviceId: "dev-1", deviceToken: "dev-token-1234567890" });
+      ws.push({ type: "pair_result", proto: 5, accountId: "admin", ok: true, deviceId: "dev-1", keyRegistered: true });
       assert.equal(await linkPromise, 0);
       const envText = fs.readFileSync(envPath, "utf8");
       assert.match(envText, /PI_REMOTE_DEVICE_ID=dev-1/);
-      assert.match(envText, /PI_REMOTE_DEVICE_TOKEN=dev-token-1234567890/);
+      assert.match(envText, /PI_REMOTE_DEVICE_KEY_FILE=/);
     } finally {
       // A failed assertion must not leave a ten-minute link attempt alive.
       ws.close();

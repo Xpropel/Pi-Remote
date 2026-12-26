@@ -9,6 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createJiti } from "jiti";
+import usage from "../deploy/lib/attach-usage.cjs";
 
 process.env.PI_REMOTE_LOG = path.join(os.tmpdir(), "pi-remote-extension-review-fixes-test.log");
 process.env.PI_REMOTE_TOKEN = "";
@@ -176,7 +177,7 @@ test("L-1: usage scan streams .jsonl files instead of calling readFileSync on th
       return original.call(fs, file, ...args);
     };
     try {
-      const { snapshot, diagnostics } = await ext.usageScanSnapshot({
+      const { snapshot, diagnostics } = await usage.usageScanSnapshot({ deviceId: "logs",
         sessionRoot: root,
         cachePath: path.join(root, "cache.json"),
         useCache: false,
@@ -212,7 +213,7 @@ test("L-1 addendum: skipping a file over maxFileBytes sets coverage.truncated=tr
     lines("big", [sessionRow(), msg("assistant", SESSION_DAY + 2000, { usage: usageOf(999) })]);
     fs.appendFileSync(path.join(dir, "big.jsonl"), "x".repeat(4096));
 
-    const { snapshot, diagnostics } = await ext.usageScanSnapshot({
+    const { snapshot, diagnostics } = await usage.usageScanSnapshot({ deviceId: "logs",
       sessionRoot: root,
       cachePath: path.join(root, "cache.json"),
       useCache: false,
@@ -257,13 +258,14 @@ test("usage walk cap sets truncated only when extra .jsonl files exist, ignoring
       return out;
     };
     try {
-      const first = await ext.usageScanSnapshot({ sessionRoot: root, cachePath: path.join(root, "c.json"), useCache: false, now: SESSION_DAY + 86_400_000, maxFiles: 2 });
+      const first = await usage.usageScanSnapshot({ deviceId: "logs", sessionRoot: root, cachePath: path.join(root, "c.json"), useCache: false, now: SESSION_DAY + 86_400_000, maxFiles: 2 });
       assert.equal(first.snapshot.coverage.files, 2);
       assert.equal(first.snapshot.coverage.truncated, false, "2 sessions + 1 log file: nothing dropped, do not truncate");
 
       writeSession("c");
-      const second = await ext.usageScanSnapshot({ sessionRoot: root, cachePath: path.join(root, "c.json"), useCache: false, now: SESSION_DAY + 86_400_000, maxFiles: 2 });
-      assert.equal(second.snapshot.coverage.files, 2);
+      const second = await usage.usageScanSnapshot({ deviceId: "logs", sessionRoot: root, cachePath: path.join(root, "c.json"), useCache: false, now: SESSION_DAY + 86_400_000, maxFiles: 2 });
+      assert.equal(second.snapshot.coverage.files, 3);
+      assert.equal(second.snapshot.coverage.skippedFiles, 1);
       assert.equal(second.snapshot.coverage.truncated, true, "3rd session does not fit: must set truncated");
     } finally {
       fs.readdirSync = original;

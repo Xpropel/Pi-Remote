@@ -1,3 +1,4 @@
+import { emptyData, historyGrant, viewerHello } from "./personalFrames"
 import { expect, test, type Page } from "@playwright/test"
 
 const header = '[data-pi-topbar="phone-chat"]'
@@ -16,15 +17,16 @@ async function connectToList(page: Page, theme: "light" | "dark", native: boolea
   await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, ws => {
     const send = (frame: object) => ws.send(JSON.stringify(frame))
     ws.onMessage(raw => {
-      const { type, id, room } = JSON.parse(String(raw))
+      const frame = JSON.parse(String(raw))
+      const { type, id, room } = frame
       if (type === "auth") {
         send({
-          type: "auth_result", ok: true, proto: 4, accountId: "admin", caps: ["err.v4", "sync.v3", "device.token"],
-          devices: [{ id: "home", name: "Laptop", online: true, platform: "linux" }],
-          rooms: [{ id: "weekly", name: "Weekly report", label: "Weekly report", cwd: "/reports", online: true, deviceId: "home" }],
+          ...viewerHello, caps: ["err.v5", "sync.v3", "device.token"],
+          devices: [{ ...historyGrant, id: "home", name: "Laptop", online: true, platform: "linux" }],
+          rooms: [{ id: "weekly", busy: false, accountId: "admin", name: "Weekly report", label: "Weekly report", cwd: "/reports", online: true, deviceId: "home" }],
         })
-      } else if (type === "get_sessions") {
-        send({ type: "session_list", id, deviceId: "home", sessions: [] })
+      } else if (type === "query") {
+        send(emptyData(frame))
       } else if (type === "subscribe") {
         send({ type: "subscribed", id, room, online: true, busy: false })
         send({
@@ -218,3 +220,44 @@ test("older WebView fallback keeps a static header fade and pill rounding withou
     expect(mask.pointerEvents).toBe("none")
   }
 })
+
+
+for (const fallback of [false, true]) {
+  test((fallback ? "WebView fallback" : "Native textarea sizing") + " keeps a draft, caret and bounded height across phone and desktop", async ({ page }) => {
+    if (fallback) await page.addInitScript(() => {
+      const supports = CSS.supports.bind(CSS)
+      CSS.supports = (...args: [string, string]) => args[0] === "field-sizing" ? false : supports(...args)
+    })
+    await openConversation(page, "light", false)
+    const editor = page.locator('textarea[data-cw-id="pi-composer-input"]:visible').first()
+    const height = () => editor.evaluate(node => node.getBoundingClientRect().height)
+    const long = "Line of text ".repeat(8) + "\n" + "A long draft. ".repeat(120)
+    await editor.fill("Short")
+    const one = await height()
+    await editor.fill("First\nSecond\nThird")
+    await expect.poll(height).toBeGreaterThan(one * 2)
+    await editor.fill(long)
+    await expect.poll(height).toBe(132)
+    await expect(editor).toBeFocused()
+    await expect(editor).toHaveValue(long)
+    await page.setViewportSize({ width: 1390, height: 860 })
+    await expect(page.locator("[data-pi-sidebar]:visible")).toBeVisible()
+    await expect(editor).toHaveValue(long)
+    await expect.poll(height).toBe(200)
+    await editor.fill("x")
+    await expect.poll(height).toBeLessThan(55)
+    await editor.fill("A long single line ".repeat(16))
+    await expect(page.locator('[data-slot="pi-composer-top"]:visible')).toBeVisible()
+    await editor.press("End")
+    await editor.press("Z")
+    await expect(editor).toHaveValue("A long single line ".repeat(16) + "Z")
+    await editor.fill("Brief")
+    await expect(page.locator('[data-slot="pi-composer-top"]:visible')).toHaveCount(0)
+    await expect(editor).toBeFocused()
+    await page.setViewportSize({ width: 390, height: 844 })
+    await expect(page.locator(".pm-list-page:visible, .pm-session-host:visible").first()).toBeVisible()
+    if (!(await editor.count())) await page.locator('[data-pi-row-key="weekly"]').first().click()
+    await expect(editor).toHaveValue("Brief")
+    await expect.poll(height).toBe(one)
+  })
+}

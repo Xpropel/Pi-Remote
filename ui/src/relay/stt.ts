@@ -173,26 +173,15 @@ function authTokenOf(params: SttAuthParams): string | null {
   return admin || params.token || null
 }
 
-async function fetchWithAdminFallback(
+async function fetchWithSelectedCredential(
   fn: typeof fetch,
   url: string,
   init: Omit<RequestInit, "headers">,
   params: SttAuthParams,
   extraHeaders?: Record<string, string>,
 ): Promise<Response> {
-  const primary = authTokenOf(params)
-  const admin = typeof params.adminToken === "string" ? params.adminToken.trim() : ""
-  const viewer = typeof params.token === "string" ? params.token.trim() : ""
   checkActive(params.signal)
-  const res = await fn(url, { ...init, redirect: "error", headers: authHeadersOf(primary, extraHeaders) })
-  // If a stale adminToken failed with 401 and a distinct viewer token is present, retry once with the viewer token
-  // so personal mode (requireAdminForStt: false) still works seamlessly.
-  if (res.status === 401 && admin && viewer && admin !== viewer) {
-    checkActive(params.signal)
-    void res.body?.cancel().catch(() => {})
-    return fn(url, { ...init, redirect: "error", headers: authHeadersOf(viewer, extraHeaders) })
-  }
-  return res
+  return fn(url, { ...init, redirect: "error", headers: authHeadersOf(authTokenOf(params), extraHeaders) })
 }
 
 function authHeadersOf(token?: string | null, extra?: Record<string, string>): Record<string, string> {
@@ -330,7 +319,7 @@ export async function saveSttConfig(
   if (params.provider) payload.provider = params.provider
   if (params.setActive === true) payload.setActive = true
 
-  const res = await fetchWithAdminFallback(
+  const res = await fetchWithSelectedCredential(
     fn,
     `${base}/api/stt/config`,
     { method: "PUT", cache: "no-store", body: JSON.stringify(payload), signal: params.signal },
@@ -348,7 +337,7 @@ export async function deleteSttProvider(params: SttAuthParams & { id: string }):
   const fn = params.fetchImpl ?? fetch
   const write = ++writeSequence
   const key = sttCacheKeyOf(base, params.token)
-  const res = await fetchWithAdminFallback(
+  const res = await fetchWithSelectedCredential(
     fn,
     `${base}/api/stt/config/${encodeURIComponent(params.id)}`,
     { method: "DELETE", cache: "no-store", signal: params.signal },
@@ -371,7 +360,7 @@ export async function testSttProvider(params: SttAuthParams & { payload?: SttTes
   const base = resolveSttHttpBase(params.relayUrl)
   if (!base) throw new Error(t("Relay server address is not configured"))
   const fn = params.fetchImpl ?? fetch
-  const res = await fetchWithAdminFallback(
+  const res = await fetchWithSelectedCredential(
     fn,
     `${base}/api/stt/test`,
     { method: "POST", cache: "no-store", body: JSON.stringify(params.payload ?? {}), signal: params.signal },

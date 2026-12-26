@@ -16,7 +16,7 @@ const WebSocket = require("ws");
 const { startRelay } = require("../relay/server.js");
 const { DEFAULT_CONFIG, loadConfig, sanitizeTypedConfig } = require("../relay/config.js");
 const { purgeSessions } = require("../relay/purge.js");
-const { ARCHIVE_MAX_SESSIONS, storeSessionArchive, broadcastSessionArchive } = require("../relay/sessionArchive.js");
+const { ARCHIVE_MAX_SESSIONS, ArchiveCache, sanitizeArchive } = require("../relay/sessionArchive.js");
 const { keepaliveSweep } = require("../relay/conn.js");
 const { send } = require("../relay/wire.js");
 const { pruneDedupe, dedupeKeyOf } = require("../relay/commands.js");
@@ -94,7 +94,7 @@ function wsClient(port) {
 
 async function authedLocal(relay) {
   const c = await wsClient(relay.localPort);
-  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 4, client: { kind: "extension", version: "4.0.0", platform: "macos" } });
+  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 5, client: { kind: "extension", version: "4.0.0", platform: "macos" } });
   const auth = await c.type("auth_result", (f) => f.ok === true);
   assert.equal(auth.ok, true);
   return c;
@@ -109,7 +109,7 @@ async function localRoom(relay, roomId = ROOM) {
 
 async function authedViewer(relay) {
   const v = await wsClient(relay.viewerPort);
-  v.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 4, caps: ["err.v4", "session.purge"] });
+  v.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 5, caps: ["err.v5", "session.purge"] });
   const auth = await v.type("auth_result");
   assert.equal(auth.ok, true);
   return v;
@@ -140,12 +140,14 @@ function purgeHarness({ roomFileExists, drop } = {}) {
   };
   const room = { id, accountId: "admin", online: false, viewers: new Set([viewer]) };
   const rooms = {
-    viewers: new Set([viewer]),
+    viewers: new Set([viewer]), sessionPolicy: () => ({ revision: "a".repeat(32) }),
     map: new Map([[id, room]]),
     peek(rid) { return this.map.get(rid) || null; },
     broadcastRoomList() { this.listBroadcasts = (this.listBroadcasts || 0) + 1; },
   };
-  const archive = new Map([[id, { id }]]);
+  const device = {};
+  rooms.archiveCache = new ArchiveCache();
+  rooms.archiveCache.put(device, { id, messages: [] }, "revision-1");
   const store = {
     _file(rid) { return path.join(dir, rid + ".jsonl"); },
     drop(rid) {
@@ -155,7 +157,7 @@ function purgeHarness({ roomFileExists, drop } = {}) {
   };
   const indexCalls = [];
   const index = { forgetSession(accountId, deviceId, sid) { indexCalls.push([accountId, deviceId, sid]); return true; } };
-  const devices = new Map([["dev-1", { archives: archive }]]);
+  const devices = new Map([["dev-1", device]]);
   return { dir, id, file, frames, viewer, room, rooms, store, index, indexCalls, devices };
 }
 
@@ -190,7 +192,7 @@ test("relay mid-4: broadcasts and removes index/archive/room only once transcrip
     assert.equal(h.devices.get("dev-1").archives.has(h.id), false);
     assert.deepEqual(h.indexCalls, [["admin", "dev-1", h.id]]);
     assert.equal(h.rooms.map.has(h.id), false);
-    assert.ok(h.frames.some((f) => f.type === "session_removed" && f.ids.includes(h.id)), "broadcasts session_removed");
+    assert.ok(h.frames.some((f) => f.type === "update" && f.op === "sessions.check" && f.data.removed.includes(h.id)), "broadcasts session_removed");
     assert.ok(h.frames.some((f) => f.type === "room_offline"), "marks room offline for viewers first");
     assert.equal(h.rooms.listBroadcasts, 1);
   } finally {
@@ -198,37 +200,53 @@ test("relay mid-4: broadcasts and removes index/archive/room only once transcrip
   }
 });
 
-/* ---------------- relay mid-16: viewer disconnect keeps keyless in-flight onResult ---------------- */
-
-test("relay mid-16: keyless in-flight command still invokes onResult after viewer disconnects", async (t) => {
+test("an accepted delete still commits after its viewer disconnects and cannot run again", async t => {
   const relay = await boot();
-  const dir = relay.cfg.dataDir;
-  t.after(async () => {
-    try { await relay.close(); } catch {}
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
-  const c = await localRoom(relay);
-  const v = await authedViewer(relay);
-  t.after(() => { try { c.close(); } catch {} });
   const target = "sess-deleted-while-offline";
+  const deviceId = "desktop";
+  const host = await authedLocal(relay);
+  const viewer = await authedViewer(relay);
+  t.after(async () => {
+    host.close();
+    viewer.close();
+    await relay.close();
+    fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true });
+  });
+  const { page } = require("./helpers/catalog.cjs");
+  const auth = host.frames.find(frame => frame.type === "auth_result");
+  const { generation } = auth.manifestBatch;
+  host.send({ type: "device_register", device: { sessionAccess: "all", id: deviceId, name: "Private", platform: "linux" } });
+  const fileRevision = "v1";
+  host.send(page(generation, 1, [{ id: target, fileRevision }], { deviceId }));
+  assert.ok((await host.type("session_manifest_applied")).ok);
   relay.store.seedOrMerge(target, [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 }]);
   relay.store.flushAll();
   const file = relay.store._file(target);
-  assert.equal(fs.existsSync(file), true, "transcript written to disk");
-
-  v.send({
-    type: "command", id: "del-offline", room: ROOM, command: "delete_session",
-    args: { sessionPath: `/tmp/1700000000000_${target}.jsonl` },
-  });
-  const fwd = await c.type("command", (f) => f.command === "delete_session");
-  assert.deepEqual(fwd.args, { sessionPath: `/tmp/1700000000000_${target}.jsonl` });
-
-  // Viewer disconnects before result returns (intentionally no dedupeKey)
-  v.close();
-  await until(() => relay.rooms.viewers.size === 0, "viewer removed from room");
-  c.send({ type: "command_result", id: fwd.id, ok: true, data: { status: "deleted" } });
-  await until(() => !fs.existsSync(file), "server copy cleaned up after delete", 4000);
-  assert.equal(relay.store.exists(target), false, "session removed from store");
+  assert.ok(fs.existsSync(file));
+  const intent = {
+    type: "mutation", id: "del", op: "sessions.delete", idempotencyKey: "unique-delete-key",
+    params: { deviceId, sessionId: target, fileRevision, clearedAt: 0, requireTrash: false,
+      accessRevision: relay.index.sessionPolicy("admin", deviceId).revision },
+  };
+  viewer.send(intent);
+  const request = await host.type("session_file");
+  assert.equal(request.op, intent.op);
+  assert.equal(request.sessionId, target);
+  assert.equal(Object.hasOwn(request, "path"), false);
+  viewer.close();
+  await until(() => relay.rooms.viewers.size === 0, "viewer removed");
+  host.send(page(generation, 2, [], { deviceId, removed: [target] }));
+  assert.ok((await host.type("session_manifest_applied")).ok);
+  host.send({ type: "session_file_result", requestId: request.requestId, deviceId, ok: true,
+    data: { deviceId, sessionId: target, fileRevision, method: "unlink" } });
+  await until(() => !fs.existsSync(file), "server copy cleaned up after delete");
+  assert.equal(relay.store.exists(target), false);
+  assert.equal(relay.index.getSession("admin", deviceId, target).deleted, true);
+  const reopened = await authedViewer(relay);
+  t.after(() => reopened.close());
+  reopened.send(intent);
+  assert.ok((await reopened.type("result", f => f.id === intent.id)).ok);
+  assert.equal(host.frames.filter(f => f.type === "session_file").length, 1);
 });
 
 test("a lost viewer before dispatch can verify its exact unsent message, without a lookup ever sending it", async (t) => {
@@ -397,8 +415,8 @@ test("relay low-10: reusing dedupeKey with different command or args does not re
   assert.deepEqual((await v.type("ack", (f) => f.id === "q1")).data, { n: 1 });
 
   // Same key, different command: must forward as new command
-  v.send({ type: "command", id: "q2", room: ROOM, command: "get_sessions", args: {}, dedupeKey: "same" });
-  const f2 = await c.type("command", (f) => f.command === "get_sessions");
+  v.send({ type: "command", id: "q2", room: ROOM, command: "get_session_stats", args: {}, dedupeKey: "same" });
+  const f2 = await c.type("command", (f) => f.command === "get_session_stats");
   c.send({ type: "command_result", id: f2.id, ok: true, data: { n: 2 } });
   const ack2 = await v.type("ack", (f) => f.id === "q2");
   assert.equal(ack2.dedup, undefined, "new command is not a dedupe replay");
@@ -423,40 +441,36 @@ test("relay low-10: reusing dedupeKey with different command or args does not re
 
 test("relay mid-6: session archive enforces LRU cap and refreshes recency on re-push", () => {
   const dev = {};
+  const cache = new ArchiveCache();
   for (let i = 0; i <= ARCHIVE_MAX_SESSIONS; i++) {
-    storeSessionArchive(dev, { id: "s" + i, messages: [] });
+    cache.put(dev, { id: "s" + i, messages: [] });
   }
   assert.equal(dev.archives.size, ARCHIVE_MAX_SESSIONS);
   assert.equal(dev.archives.has("s0"), false, "oldest entry evicted");
   assert.equal(dev.archives.has("s" + ARCHIVE_MAX_SESSIONS), true);
   // Re-push s1 -> becomes most recent; next insert evicts s2 instead
-  storeSessionArchive(dev, { id: "s1", messages: [] });
-  storeSessionArchive(dev, { id: "s-new", messages: [] });
+  cache.put(dev, { id: "s1", messages: [] });
+  cache.put(dev, { id: "s-new", messages: [] });
   assert.equal(dev.archives.has("s1"), true, "refreshed entry is not evicted first");
   assert.equal(dev.archives.has("s2"), false);
 });
 
-test("relay mid-6: live archive broadcast sanitizes extra fields and drops payloads over 200KB", () => {
-  const frames = [];
-  const viewer = { readyState: 1, bufferedAmount: 0, send(data) { frames.push(JSON.parse(data)); } };
-  const rooms = { viewers: new Set([viewer]) };
-  const raw = {
-    id: "s1",
-    internalSecret: "do not broadcast",
-    messages: [{ id: "m1", role: "user", text: "hi", secret: "x" }],
-  };
-  assert.equal(broadcastSessionArchive(rooms, "dev-1", raw, {}), true);
-  assert.equal(frames.length, 1);
-  assert.equal(frames[0].session.id, "s1");
-  assert.equal(frames[0].session.internalSecret, undefined, "extra fields stripped");
-  assert.deepEqual(frames[0].session.messages, [{ id: "m1", role: "user", text: "hi" }]);
-
-  const huge = {
-    id: "s2",
-    messages: Array.from({ length: 30 }, (_, i) => ({ id: "m" + i, role: "user", text: "x".repeat(8000) })),
-  };
-  assert.equal(broadcastSessionArchive(rooms, "dev-1", huge, {}), false, "archives over 200KB are not broadcast");
-  assert.equal(frames.length, 1);
+test("relay mid-6: archive admission rejects private extras and payloads over 200 KiB before caching", () => {
+  const cache = new ArchiveCache();
+  const device = {};
+  const record = { id: "s1", messages: [{ id: "m1", role: "user", text: "hi" }] };
+  assert.ok(cache.put(device, record, "v1"));
+  assert.deepEqual(cache.get(device, "s1", "v1"), record);
+  for (const raw of [
+    { ...record, internalSecret: "do not transmit" },
+    { ...record, messages: [{ ...record.messages[0], secret: "x" }] },
+    { ...record, messages: Array.from({ length: 30 }, (_, i) => ({ id: "m" + i, role: "user", text: "x".repeat(8000) })) },
+  ]) {
+    assert.equal(sanitizeArchive(raw), null);
+    assert.equal(cache.put(device, raw, "v2"), false);
+    assert.equal(cache.get(device, record.id, "v1"), null);
+    assert.equal(cache.bytes, 0);
+  }
 });
 
 /* ---------------- relay mid-7: keepalive guards missing _state ---------------- */
@@ -642,36 +656,40 @@ test("relay mid-15: config.example.json covers all DEFAULT_CONFIG keys", () => {
 
 /* ---------------- relay mid-14: compaction failure must not report write failure ---------------- */
 
-test("relay mid-14: index compaction failure only warns; append succeeds and temp file is cleaned up", async () => {
+test("relay mid-14: roster compaction failure preserves the append and cleans up only its own temporary file", async t => {
   const dir = tmpDir("pi-index-compact-");
   const realWarn = console.warn;
   const warnings = [];
   try {
     const index = new AccountIndex(dir);
-    const file = index._sessionsFile("admin", "dev");
+    const file = index._devicesFile("admin");
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const rows = [];
     for (let i = 0; i < 300; i++) {
-      rows.push(JSON.stringify({ kind: "session", id: "s" + i, name: "x".repeat(900), updatedAt: 1 }));
+      rows.push(JSON.stringify({ kind: "device", id: "s" + i, name: "x".repeat(900), updatedAt: 1 }));
     }
     fs.writeFileSync(file, rows.join("\n") + "\n");
     assert.ok(fs.statSync(file).size >= 256 * 1024, "file exceeds compaction threshold");
 
-    // Force temp file write failure via dangling symlink (fails even as root)
-    const tmp = file + ".tmp";
-    fs.symlinkSync(path.join(dir, "no-such-dir", "target"), tmp);
-    console.warn = (...a) => warnings.push(a.join(" "));
-
-    const res = index.applyManifest("admin", "dev", {
-      sessions: [{ id: "new", name: "New session", updatedAt: Date.now() }],
-      updatedAt: Date.now(),
+    const other = file + ".tmp";
+    fs.writeFileSync(other, "unrelated");
+    let tmp;
+    const rename = fs.renameSync;
+    t.mock.method(fs, "renameSync", (from, to) => {
+      if (to !== file) return rename(from, to);
+      tmp = from;
+      throw Object.assign(new Error("simulated read-only filesystem"), { code: "EROFS" });
     });
+    console.warn = (...a) => warnings.push(a.join(" "));
+    const res = index.upsertDevice("admin", { id: "new", name: "New device" });
     assert.equal(res.ok, true, "row is already appended; must not return write_failed");
     assert.equal(res.reason, undefined);
     // Rewrite is deferred past the write path: yield one event loop tick before asserting
     await new Promise((resolve) => setImmediate(resolve));
     assert.match(warnings.join("\n"), /index compaction failed/);
+    assert.ok(tmp && tmp !== other);
     assert.equal(fs.existsSync(tmp), false, "temp file cleaned up");
+    assert.equal(fs.readFileSync(other, "utf8"), "unrelated");
     const text = fs.readFileSync(file, "utf8");
     assert.match(text, /"id":"new"/, "appended row remains in file");
     assert.ok(text.split("\n").filter(Boolean).length >= 300, "existing rows preserved");
@@ -687,7 +705,7 @@ function usageSnapshot(offsetMinutes = -300) {
   const day = "2026-10-20";
   return {
     v: "usage.activity.v1",
-    generatedAt: Date.now(),
+    generatedAt: Date.parse(day + "T12:00:00Z") - offsetMinutes * 60000,
     deviceId: "dev-usage",
     timezone: { id: offsetMinutes < 0 ? "America/New_York" : "Asia/Shanghai", offsetMinutes },
     range: { firstDay: day, lastDay: day, days: 1 },
@@ -700,7 +718,7 @@ function usageSnapshot(offsetMinutes = -300) {
     summary: {
       totals: { tokens: 10, messagesUser: 1, messagesAssistant: 1, sessions: 1, activeDays: 1 },
       streaks: { current: 1, longest: 1 },
-      peaks: { tokens: { date: day, value: 10 }, messages: { date: day, value: 2 } },
+      peaks: { tokens: { date: day, value: 10 }, messages: { date: day, value: 1 } },
       models: [],
       modelsWindowDays: 30,
     },
@@ -726,6 +744,7 @@ test("purge removes offline session timers, scheduled text and inbox metadata ac
   const accountId = "admin";
   const deviceId = "purge-host";
   const relay = await boot({ dataDir });
+  relay.index.upsertDevice(accountId, { id: deviceId, sessionAccess: "all", platform: "linux" });
   const id = "to-delete";
   const other = "to-keep";
   const ids = [];
@@ -751,7 +770,7 @@ test("purge removes offline session timers, scheduled text and inbox metadata ac
     assert.equal(room.viewers.size, 1);
     const done = purgeSessions({ ...relay, config: relay.cfg, accountId, deviceId, ids: [id] });
     assert.deepEqual(done, [id]);
-    await watcher.type("session_removed");
+    await watcher.type("update", f => f.op === "sessions.check");
     assert.equal(relay.rooms.scheduleText(accountId, ids[0]), null);
     assert.equal(relay.inbox.snapshot().some(x => x.roomId === id), false);
     for (const file of before.keys()) {
@@ -787,15 +806,15 @@ test("purge never drops an offline room owned by a different device", () => {
 });
 
 test("bulk session removal splits notifications at the viewer parser limit", async () => {
-  const { parseSessionRemoved, SESSION_REMOVED_MAX_IDS } = await import("../ui/src/relay/sessionRemoved.ts");
+  const { parseSessionUpdate, SESSION_REMOVED_MAX_IDS } = await import("../ui/src/relay/sessionRemoved.ts");
   const ids = Array.from({ length: 403 }, (_, i) => "old-" + i);
   const h = purgeHarness({ drop() { return true; } });
   try {
     const purged = purgeSessions({ ...h, accountId: "admin", deviceId: "dev-1", ids, config: {} });
     assert.deepEqual(purged, ids);
-    const frames = h.frames.filter(f => f.type === "session_removed");
-    assert.ok(frames.every(f => f.ids.length <= SESSION_REMOVED_MAX_IDS));
-    assert.deepEqual(frames.flatMap(f => parseSessionRemoved(f).ids), ids);
+    const frames = h.frames.filter(f => f.type === "update" && f.op === "sessions.check");
+    assert.ok(frames.every(f => f.data.removed.length <= SESSION_REMOVED_MAX_IDS));
+    assert.deepEqual(frames.flatMap(f => parseSessionUpdate(f).removed), ids);
   } finally { fs.rmSync(h.dir, { recursive: true, force: true }); }
 });
 
@@ -1180,13 +1199,13 @@ test("configuration faults and device key errors do not quote the offending data
   // messages independently of the exact path the user needs to repair.
   const file = path.join(temp, "private input.json");
   const { loadDeviceKeys } = require("../deploy/lib/attach-keys.cjs");
-  for (const raw of ["private-value[invalid", '{"viewerToken":"never-echo-this", "payload": private-value}']) {
+  for (const raw of ["distinctive-user-value[invalid", '{"viewerToken":"never-echo-this", "payload": distinctive-user-value}']) {
     fs.writeFileSync(file, raw);
     for (const parse of [loadConfig, loadDeviceKeys]) {
       assert.throws(() => parse(file), error => {
         const message = error.message.replaceAll(file, "");
         assert.match(message, /parse|corrupted/);
-        assert.doesNotMatch(message, /private|never-echo|viewerToken|payload/);
+        assert.doesNotMatch(message, /distinctive-user|never-echo|viewerToken|payload/);
         return true;
       });
       assert.equal(fs.readFileSync(file, "utf8"), raw);
@@ -1251,7 +1270,7 @@ test("slow viewers recover only live content, preserve command order and honor c
     await relay.close();
     fs.rmSync(relay.cfg.dataDir, { force: true, recursive: true });
   });
-  current.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 4, caps: ["viewer.live-replay"] });
+  current.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 5, caps: ["viewer.live-replay"] });
   assert.ok((await current.type("auth_result")).caps.includes("viewer.live-replay"));
   host.send({ type: "snapshot", room: ROOM, messages: [{ role: "user", content: "hello", timestamp: 1 }] });
   await until(() => relay.store.info(ROOM).seq === 1, "history");
@@ -1423,8 +1442,8 @@ test("an unavailable session index cannot resurrect an erased timer or silently 
   assert(initial.index.forgetSession(accountId, deviceId, "deleted"));
   await initial.close();
   const raw = fs.readFileSync(table);
-  const read = fs.readFileSync;
-  const blocked = t.mock.method(fs, "readFileSync", (name, ...args) => {
+  const read = fs.lstatSync;
+  const blocked = t.mock.method(fs, "lstatSync", (name, ...args) => {
     if (name === indexFile) throw Object.assign(Error("volume not ready"), { code: "EIO" });
     return read(name, ...args);
   });
@@ -1500,12 +1519,15 @@ for (const scenario of ["order", "switch", "readonly", "stop", "write-error"]) {
       release();
       await closing;
     } else if (scenario === "order") {
-      v.send({ id: "abort", type: "abort", room: ROOM });
+      v.send({ id: "abort", type: "command", command: "abort", room: ROOM });
       v.send({ id: "ordered", type: "message", room: ROOM, cid: "next", text: "three" });
       release();
       const f = await host.type("command");
       await host.type("message");
-      assert.deepEqual(host.frames.map(f => f.type).filter(x => ["message", "command", "abort"].includes(x)), ["command", "abort", "message"]);
+      assert.deepEqual(host.frames.filter(f => ["message", "command"].includes(f.type)).map(f => f.command || f.type), ["prompt", "abort", "message"]);
+      const abort = await host.type("command", event => event.command === "abort");
+      host.send({ type: "command_result", room: ROOM, id: abort.id, ok: true });
+      await v.type("ack", x => x.id === "abort" && x.ok);
       host.send({ type: "command_result", room: ROOM, id: f.id, ok: true });
       await v.type("ack", f => f.id === "first" && f.ok);
     } else {

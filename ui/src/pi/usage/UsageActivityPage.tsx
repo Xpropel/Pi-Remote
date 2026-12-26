@@ -1,3 +1,4 @@
+import { USAGE_UNAVAILABLE as REASON_COPY } from "./activityStatus.ts"
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react"
 import "./usage.css"
 import { PiNumberTicker, PiSkeleton, PiSparkline } from "@/components/pi/shared/PiMicroWidgets"
@@ -22,7 +23,7 @@ import { t, tpl } from "../../i18n/index.ts"
 /**
  * P10 "Usage activity" shared page component (contract `usage.activity.v1`).
  *
- * Data: `useUsageActivity({deviceId})` (mock fallback replaced by relay `usage_get/snapshot` with unchanged UI).
+ * Data: the same usage.get query as the settings views.
  * Snapshots pass `validateUsageSnapshot` (no body/path/cost fields).
  * Visuals: dark glass / host skeleton / serif numerals / violet data / terracotta only for today ring + peak;
  * self-contained styles in usage.css (`.pi-usage-root` + `--pu-*`, independent of host tokens); tracks
@@ -90,19 +91,6 @@ export interface UsageActivityPageProps {
   previewReason?: "no_data" | "device_offline" | "unsupported" | "timeout" | "stale"
 }
 
-/** spec v1.3 §7.6: reason -> degradation copy; invalid = UI-side validation failure (not "no activity yet") */
-const REASON_COPY: Record<string, { title: string; body: string }> = {
-  unsupported: {
-    title: t("Usage activity data unavailable"),
-    body: t("The current pi extension / relay version does not support usage activity (usage.activity.v1). Upgrade to view it."),
-  },
-  no_data: { title: t("No usage activity yet"), body: t("Your usage activity will appear here once you start chatting with pi.") },
-  device_offline: { title: t("Device offline; no data to display"), body: t("The device is currently offline, and no cached data is available. It will update automatically when the connection is restored.") },
-  timeout: { title: t("Read timed out"), body: t("Timed out reading local usage data. Please try again later.") },
-  stale: { title: t("Data may not be up to date"), body: t("Showing relay cached data. It will update automatically when the device reconnects.") },
-  invalid: { title: t("Failed to read usage activity data"), body: t("The aggregated data reported by the device failed validation and has been rejected; retry or wait for the device to generate a new snapshot.") },
-}
-
 /** Error summary inside degradation card: single short line only; never expose technical dumps or session body. */
 const ERROR_SUMMARY_MAX = 160
 function errorSummaryOf(error: string | null): string | null {
@@ -116,7 +104,7 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
   const domTheme = useDomTheme()
   const theme = forcedTheme ?? domTheme
   // Live pipeline (arch `useUsageActivity(relay,{deviceId})`); overridden by explicit snapshot in dev/tests
-  const real = useUsageActivityState(relay ?? null, { deviceId })
+  const real = useUsageActivityState(relay ?? null, { deviceId, enabled: !provided })
   const hasSnapshot = !!provided || !!real.snapshot
   const forcedLoading = previewState === "loading"
   const forcedDegradation = previewState === "error" || previewState === "unavailable" || (previewReason != null && previewState !== "loading")

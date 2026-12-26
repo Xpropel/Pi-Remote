@@ -47,6 +47,11 @@ jobs:
       - name: Typecheck the extension
         run: npm run check:types
 
+      - name: Verify both protocols and relay packaging
+        run: |
+          npm run check:protocol
+          npm run check:deploy
+
       - name: Check all test files are registered in package.json
         run: npm run check:tests
 

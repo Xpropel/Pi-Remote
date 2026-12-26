@@ -70,7 +70,7 @@ export function mockUsageSnapshot(deviceId?: string, mode: "full" | "empty" | "s
   const snapshot: UsageSnapshotV1 = {
     v: USAGE_ACTIVITY_VERSION,
     generatedAt: Date.now(),
-    ...(deviceId ? { deviceId } : {}),
+    deviceId: deviceId ?? "preview",
     timezone: { id: Intl.DateTimeFormat().resolvedOptions().timeZone || "local", offsetMinutes: -new Date().getTimezoneOffset() },
     range: { firstDay: days[0]?.date ?? null, lastDay: days[days.length - 1]?.date ?? null, days: days.length },
     days,

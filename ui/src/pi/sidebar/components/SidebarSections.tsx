@@ -1,5 +1,6 @@
+import { SessionRows, type RowPosition } from "./SessionRows"
 import { OlderSessions } from "./OlderSessions"
-import type { ReactNode } from "react"
+import { memo, useMemo, type ReactNode } from "react"
 import { ArchiveIcon, FolderClosedIcon, FolderOpenIcon, InboxIcon, PinIcon, PlusIcon } from "./icons"
 import { PI_SIDEBAR_COPY, type PiSessionTone, type PiSidebarActions, type PiSidebarData, type PiSidebarGroup, type PiSidebarSession } from "../types"
 import { SidebarSessionRow } from "./SidebarSessionRow"
@@ -43,21 +44,9 @@ export function SidebarSections({
 }) {
   const showInbox = typeof data.inboxCount === "number" && !!actions.openInbox
   const inboxCount = data.inboxCount ?? 0
-  const renderRow = (session: PiSidebarSession) => (
-    <SidebarSessionRow
-      key={session.key}
-      session={session}
-      style={data.style}
-      theme={data.theme}
-      archiveView={archiveView}
-      menu={rowMenu ? () => rowMenu(session) : undefined}
-      menuTarget={menuTargetId === session.id}
-      onOpen={() => actions.selectSession(session.key)}
-      onPin={() => actions.togglePin(session.key)}
-      onArchive={() => actions.toggleArchive(session.key)}
-      onHover={onHover}
-    />
-  )
+  const { selectSession, togglePin, toggleArchive, toggleGroup, toggleExpanded, newSessionInGroup } = actions
+  const groupActions = useMemo(() => ({ selectSession, togglePin, toggleArchive, toggleGroup, toggleExpanded, newSessionInGroup }),
+    [selectSession, togglePin, toggleArchive, toggleGroup, toggleExpanded, newSessionInGroup])
   return (
     <div className="sb-sections">
       <div className="sb-plainrows" data-p11-surface="P11-SIDE-05">
@@ -117,95 +106,124 @@ export function SidebarSections({
           <p className="sb-empty-hint">{PI_SIDEBAR_COPY.archiveHint}</p>
         </div>
       ) : null}
-      {data.groups.map((group) => {
-        if (group.kind === "pinned") {
-          return (
-            <div key={group.id} className="sb-groupsection" data-kind={group.kind}>
-              <div className="sb-wsrow sb-wsrow-static" data-p11-surface="P11-SIDE-13">
-                <PinIcon />
-                <span className="sb-wsname sb-wstitle">{group.label}</span>
-              </div>
-              <div className="sb-groupsessions">{group.sessions.map(renderRow)}</div>
-            </div>
-          )
-        }
-        const renderMore = () => (
-          <>
-            {/* D-3: rows past the per-group cap need a visible way in; without
-                this row the sections silently hid every session past row 5. */}
-            {actions.toggleExpanded && group.more != null && group.more > 0 ? (
-              <button type="button" className="sb-groupmore" onClick={() => actions.toggleExpanded?.(group.id)}>{t("More ")}{group.more}
-              </button>
-            ) : null}
-            {actions.toggleExpanded && group.expanded ? (
-              <button type="button" className="sb-groupmore" onClick={() => actions.toggleExpanded?.(group.id)}>{t("Collapse")}</button>
-            ) : null}
-          </>
-        )
-        if (group.kind === "flat") {
-          return (
-            <div key={group.id} className="sb-groupsection" data-kind={group.kind}>
-              {group.sessions.length > 0 ? (
-                <div className="sb-groupsessions">
-                  {group.sessions.map(renderRow)}
-                  {renderMore()}
-                </div>
-              ) : null}
-            </div>
-          )
-        }
-        const tone = group.collapsed ? groupToneOf(group) : "idle"
-        const holdsCurrent = group.collapsed && group.sessions.some((session) => session.selected)
-        const showWorkspaceActions = group.kind === "workspace" && Boolean(group.cwd) && !archiveView && Boolean(workspaceMenu || actions.newSessionInGroup)
-        return (
-          <div key={group.id} className="sb-groupsection" data-kind={group.kind}>
-            <div
-              className="sb-wsrow"
-              data-open={!group.collapsed ? "" : undefined}
-              data-current={holdsCurrent ? "" : undefined}
-              data-p11-surface="P11-SIDE-07"
-            >
-              <button
-                type="button"
-                className="sb-wsrow-main"
-                aria-expanded={!group.collapsed}
-                title={group.cwd || group.label}
-                onClick={() => actions.toggleGroup(group.id)}
-              >
-                {group.collapsed ? <FolderClosedIcon /> : <FolderOpenIcon />}
-                <span className="sb-wsname sb-wstitle">{group.label}</span>
-                {tone !== "idle" ? <span className="sb-wstone" data-tone={tone} role="img" aria-label={GROUP_TONE_LABEL[tone]} /> : null}
-              </button>
-              {showWorkspaceActions ? (
-                <div className="sb-wsacts">
-                  {workspaceMenu ? workspaceMenu(group) : null}
-                  {actions.newSessionInGroup ? (
-                    <button
-                      type="button"
-                      className="sb-iconbtn sb-wsact"
-                      aria-label={tpl`New session in ${group.label}`}
-                      title={t("New session in this directory")}
-                      onClick={(event) => {
-                        event.stopPropagation()
-                        actions.newSessionInGroup?.(group)
-                      }}
-                    >
-                      <PlusIcon />
-                    </button>
-                  ) : null}
-                </div>
-              ) : null}
-            </div>
-            {group.sessions.length > 0 && !group.collapsed ? (
-              <div className="sb-groupsessions">
-                {group.sessions.map(renderRow)}
-                {renderMore()}
-              </div>
-            ) : null}
-          </div>
-        )
-      })}
+      <SessionGroups groups={data.groups} style={data.style} theme={data.theme}
+        actions={groupActions} onHover={onHover} archiveView={archiveView}
+        rowMenu={rowMenu} workspaceMenu={workspaceMenu} menuTargetId={menuTargetId} />
       <OlderSessions data={data} actions={actions} />
     </div>
   )
 }
+
+type GroupProps = Pick<PiSidebarData, "style" | "theme" | "groups"> & {
+  actions: Pick<PiSidebarActions, "selectSession" | "togglePin" | "toggleArchive" | "toggleGroup" | "toggleExpanded" | "newSessionInGroup">
+  onHover?: (sessionKey: string | null) => void
+  archiveView: boolean
+  rowMenu?: (session: PiSidebarSession) => ReactNode
+  workspaceMenu?: (group: PiSidebarGroup) => ReactNode
+  menuTargetId?: string
+}
+
+/** A streamed token, new draft or search keystroke generally changes no
+ * session rows. Keep those events out of the row components. */
+const SessionGroups = memo(function SessionGroups({
+  groups, style, theme, actions, onHover, archiveView, rowMenu, workspaceMenu, menuTargetId,
+}: GroupProps) {
+  const renderRow = (session: PiSidebarSession, position?: RowPosition) => (
+    <SidebarSessionRow
+      key={session.key}
+      session={session}
+      position={position}
+      style={style}
+      theme={theme}
+      archiveView={archiveView}
+      menu={rowMenu ? () => rowMenu(session) : undefined}
+      menuTarget={menuTargetId === session.id}
+      onOpen={() => actions.selectSession(session.key)}
+      onPin={() => actions.togglePin(session.key)}
+      onArchive={() => actions.toggleArchive(session.key)}
+      onHover={onHover}
+    />
+  )
+  return groups.map(group => {
+    if (group.kind === "pinned") {
+      return (
+        <div key={group.id} className="sb-groupsection" data-kind={group.kind}>
+          <div className="sb-wsrow sb-wsrow-static" data-p11-surface="P11-SIDE-13">
+            <PinIcon />
+            <span className="sb-wsname sb-wstitle">{group.label}</span>
+          </div>
+          <SessionRows className="sb-groupsessions" sessions={group.sessions} render={renderRow} />
+        </div>
+      )
+    }
+    const renderMore = () => (
+      <>
+        {/* D-3: rows past the per-group cap need a visible way in; without
+            this row the sections silently hid every session past row 5. */}
+        {actions.toggleExpanded && group.more != null && group.more > 0 ? (
+          <button type="button" className="sb-groupmore" onClick={() => actions.toggleExpanded?.(group.id)}>{t("More ")}{group.more}
+          </button>
+        ) : null}
+        {actions.toggleExpanded && group.expanded ? (
+          <button type="button" className="sb-groupmore" onClick={() => actions.toggleExpanded?.(group.id)}>{t("Collapse")}</button>
+        ) : null}
+      </>
+    )
+    if (group.kind === "flat") {
+      return (
+        <div key={group.id} className="sb-groupsection" data-kind={group.kind}>
+          {group.sessions.length > 0 ? (
+            <SessionRows className="sb-groupsessions" sessions={group.sessions} render={renderRow}>{renderMore()}</SessionRows>
+          ) : null}
+        </div>
+      )
+    }
+    const tone = group.collapsed ? groupToneOf(group) : "idle"
+    const holdsCurrent = group.collapsed && group.sessions.some((session) => session.selected)
+    const showWorkspaceActions = group.kind === "workspace" && Boolean(group.cwd) && !archiveView && Boolean(workspaceMenu || actions.newSessionInGroup)
+    return (
+      <div key={group.id} className="sb-groupsection" data-kind={group.kind}>
+        <div
+          className="sb-wsrow"
+          data-open={!group.collapsed ? "" : undefined}
+          data-current={holdsCurrent ? "" : undefined}
+          data-p11-surface="P11-SIDE-07"
+        >
+          <button
+            type="button"
+            className="sb-wsrow-main"
+            aria-expanded={!group.collapsed}
+            title={group.cwd || group.label}
+            onClick={() => actions.toggleGroup(group.id)}
+          >
+            {group.collapsed ? <FolderClosedIcon /> : <FolderOpenIcon />}
+            <span className="sb-wsname sb-wstitle">{group.label}</span>
+            {tone !== "idle" ? <span className="sb-wstone" data-tone={tone} role="img" aria-label={GROUP_TONE_LABEL[tone]} /> : null}
+          </button>
+          {showWorkspaceActions ? (
+            <div className="sb-wsacts">
+              {workspaceMenu ? workspaceMenu(group) : null}
+              {actions.newSessionInGroup ? (
+                <button
+                  type="button"
+                  className="sb-iconbtn sb-wsact"
+                  aria-label={tpl`New session in ${group.label}`}
+                  title={t("New session in this directory")}
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    actions.newSessionInGroup?.(group)
+                  }}
+                >
+                  <PlusIcon />
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+        {group.sessions.length > 0 && !group.collapsed ? (
+          <SessionRows className="sb-groupsessions" sessions={group.sessions} render={renderRow}>{renderMore()}</SessionRows>
+        ) : null}
+      </div>
+    )
+  })
+})

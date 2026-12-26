@@ -1,0 +1,428 @@
+"use strict";
+const { hash } = require("node:crypto");
+const { safeId } = require("./util");
+const { validate, allows } = require("./sessionAccess");
+const { normalizeSession, tombstone, sameLibrary, observedPath } = require("./catalogRows");
+const { openDatabase, transaction, revision, putRows, unpack, prepareWriter, fileInfo, unavailable } = require("./catalogDatabase");
+
+// One index per computer, with bounded open file handles across profiles.
+// A hot device keeps statements and SQLite's page cache, never an
+// unbounded JS map of every filename, title and previous revision.
+const MAX_OPEN = 16;
+const HEAD_ROWS = 200;
+const HEAD_BYTES = 384 * 1024;
+
+// Match SQLite's binary id ordering (ids are restricted to ASCII).
+function compare(a, b) {
+  return b.updatedAt - a.updatedAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+}
+
+function packed(row, length) {
+  if (row.lastModel) Object.freeze(row.lastModel);
+  if (row.firstMessageEnc) Object.freeze(row.firstMessageEnc);
+  return { row: Object.freeze(row), bytes: length * 2 + 128 };
+}
+const KEEP_DELETIONS_MS = 7 * 24 * 3600 * 1000;
+
+// Retain only a digest of the last verified, exhaustive observation. Never
+// mark an absent file as seen just because the rest of the page matched.
+// Chunking bounds the transient UTF-8 buffer for large offline imports.
+function fingerprint(rows) {
+  if (rows.length < 32 || !rows.every(row => row.fileRevision)) return null;
+  let parts = "";
+  for (let i = 0; i < rows.length; i += 256) {
+    parts += hash("sha256", JSON.stringify(rows.slice(i, i + 256)));
+  }
+  return hash("sha256", parts);
+}
+
+const empty = {
+  revision: "empty", total: 0,
+  read() { return null; },
+  page() { return []; },
+  scan() { return []; },
+  tags() { return []; },
+  search(start) { return { end: start, hits: [] }; },
+  visibleTotal() { return 0; },
+};
+const missing = reason => ({ ok: false, reason });
+
+function invalid(rows, removed) {
+  if (!Array.isArray(rows) || !Array.isArray(removed)) return true;
+  const seen = new Set();
+  const check = id => {
+    if (!safeId(id) || seen.has(id)) return true;
+    seen.add(id);
+    return false;
+  };
+  return rows.some(row => check(row?.id)) || removed.some(check);
+}
+
+class CatalogStore {
+  constructor(file, db) {
+    this.file = file;
+    this.identity = fileInfo(file);
+    this.db = db;
+    this.statements = new Map();
+    this.head = [];
+    this.headBytes = 0;
+    this.writer = prepareWriter(this.db);
+    const state = this.sql("SELECT revision, total, proof, access FROM catalog").get();
+    this.revision = state.revision;
+    this.total = state.total;
+    this.proof = state.proof;
+    this.access = state.access;
+    this.exhaustive = null;
+  }
+
+  check() {
+    const stat = fileInfo(this.file);
+    if (stat?.ino !== this.identity.ino || stat?.dev !== this.identity.dev) throw unavailable("catalog_changed");
+    return this;
+  }
+
+  close() {
+    this.head = [];
+    this.headBytes = 0;
+    this.statements.clear();
+    this.db.close();
+  }
+
+  sql(text) {
+    let statement = this.statements.get(text);
+    if (!statement) this.statements.set(text, statement = this.db.prepare(text));
+    return statement;
+  }
+
+  // Scope and file lifetime are independent. A withheld observation is
+  // retained on disk but invisible to queries, counts, search and edits.
+  // Widening a scope can never revive a hidden session without a new
+  // authenticated observation. If an intermediate policy was not applied
+  // (e.g. a crash), refuse to infer the intersection across that gap.
+  bind(policy) {
+    if (!policy) {
+      if (this.access) throw unavailable("catalog_scope_missing");
+      return this;
+    }
+    validate(policy);
+    if (policy.revision !== this.access) {
+      const tag = revision();
+      transaction(this.db, () => {
+        if (this.access !== policy.previous) {
+          this.sql("UPDATE entries SET visible=0 WHERE visible=1").run();
+        } else {
+          if (this.access) this.sql("UPDATE entries SET visible=0 WHERE visible=1 AND gone=1").run();
+          if (policy.mode === "projects") {
+            const blocked = [];
+            for (const row of this.sql(`SELECT id, json_extract(body,'$.cwd') AS cwd,
+              json_extract(body,'$.fileRevision') AS source FROM entries WHERE visible=1 AND gone=0`).iterate()) {
+              if (!row.source || !allows(policy, row.cwd)) blocked.push(row.id);
+            }
+            if (blocked.length) {
+              this.sql("UPDATE entries SET visible=0 WHERE id IN (SELECT value FROM json_each(?))")
+                .run(JSON.stringify(blocked));
+            }
+            this.sql("UPDATE entries SET visible=0 WHERE visible=1 AND gone=1").run();
+          }
+        }
+        const updated = this.sql(`UPDATE catalog SET access=?, proof=NULL, revision=?,
+          total=(SELECT count(*) FROM entries WHERE visible=1 AND gone=0) WHERE revision=?`)
+          .run(policy.revision, tag, this.revision);
+        if (updated.changes !== 1) throw unavailable("catalog_changed");
+      });
+      this.reload();
+    }
+    this.policy = policy;
+    return this;
+  }
+
+  read(id) {
+    return unpack(this.sql("SELECT id, modified, gone, body FROM entries WHERE id=? AND visible=1").get(id));
+  }
+
+  // Used only to preserve deletion generations across a re-observation
+  // and to reconcile relay-owned state. Never expose this through an API.
+  stored(id) {
+    return this.sql("SELECT id, modified, visible, gone, body FROM entries WHERE id=?").get(id);
+  }
+
+  // Read contiguous spans directly from the ordering index. A pending
+  // cleanup is hidden in every view, including search and change sets.
+  _span(columns, start, limit, hidden, extra = []) {
+    if (hidden) {
+      return this.sql(`SELECT ${columns} FROM entries
+        WHERE visible=1 AND gone=0 AND id NOT IN (SELECT value FROM json_each(?))
+        ORDER BY modified DESC,id LIMIT ? OFFSET ?`).iterate(...extra, hidden, limit, start);
+    }
+    return this.sql(`SELECT ${columns} FROM entries WHERE visible=1 AND gone=0
+      ORDER BY modified DESC,id LIMIT ? OFFSET ?`).iterate(...extra, limit, start);
+  }
+
+  page(start, limit, hidden) {
+    return [...this.scan(start, limit, hidden)];
+  }
+
+  *scan(start, limit, hidden) {
+    // A device retains at most the beginning of its library. A cleanup
+    // filter changes positions, so filtered reads always use the database.
+    const end = Math.min(start + limit, this.total);
+    if (!hidden) {
+      while (start < end && start < this.head.length) yield this.head[start++].row;
+    }
+    if (start >= end) return;
+    for (const record of this._span("body", start, end - start, hidden)) {
+      const row = JSON.parse(record.body);
+      if (!hidden && start === this.head.length && start < HEAD_ROWS) {
+        const item = packed(row, record.body.length);
+        if (this.headBytes + item.bytes <= HEAD_BYTES) {
+          this.head.push(item);
+          this.headBytes += item.bytes;
+        }
+      }
+      start++;
+      yield row;
+    }
+  }
+
+  refreshHead(changed) {
+    if (!this.head.length) return;
+    const prior = this.head;
+    this.head = [];
+    this.headBytes = 0;
+    if (changed.length > 16) return;
+    // Keep only the known prefix. A row moving behind the old boundary
+    // might now follow an unseen file. SQLite fills any resulting gap.
+    const last = prior.at(-1).row;
+    const ids = new Set(changed.map(row => row.id));
+    const candidates = prior.filter(item => !ids.has(item.row.id));
+    for (const row of changed) {
+      if (row.deleted || compare(row, last) > 0) continue;
+      candidates.push(packed(row, JSON.stringify(row).length));
+    }
+    candidates.sort((a, b) => compare(a.row, b.row));
+    for (const item of candidates) {
+      if (this.head.length >= HEAD_ROWS || this.headBytes + item.bytes > HEAD_BYTES) break;
+      this.headBytes += item.bytes;
+      this.head.push(item);
+    }
+  }
+
+  tags(start, limit, hidden) {
+    return this._span("id, tag", start, limit, hidden);
+  }
+
+  // Find the largest affordable window on the compact ordering index.
+  // In the common case SQLite returns one aggregate and only the actual
+  // matches. No JS callback or object allocation per unmatched session.
+  search(start, scan, hidden, needle, maxBytes, limit) {
+    const exclude = hidden ? " AND id NOT IN (SELECT value FROM json_each(?))" : "";
+    const range = `${exclude} ORDER BY modified DESC,id LIMIT ? OFFSET ?`;
+    const extra = hidden ? [hidden] : [];
+    const bounds = this.sql(`SELECT sum(weight) AS bytes, count(*) AS n FROM
+      (SELECT weight FROM entries WHERE visible=1 AND gone=0 ${range})`).get(...extra, scan, start);
+    let size = bounds.n;
+    if (bounds.bytes > maxBytes) {
+      let bytes = 0;
+      size = 0;
+      for (const { weight } of this._span("weight", start, scan, hidden)) {
+        bytes += weight;
+        if (size && bytes > maxBytes) break;
+        size++;
+      }
+    }
+    const hits = this.sql(`SELECT id, modified FROM
+      (SELECT id, modified, words FROM terms WHERE 1 ${range})
+      WHERE instr(words, ?) LIMIT ?`).all(...extra, size, start, needle, limit + 1);
+    return { end: start + size, hits };
+  }
+
+  position({ modified, id }, hidden) {
+    const exclude = hidden ? " AND id NOT IN (SELECT value FROM json_each(?))" : "";
+    const extra = hidden ? [hidden] : [];
+    const newer = this.sql(`SELECT count(*) AS n FROM entries WHERE visible=1 AND gone=0 AND modified>? ${exclude}`)
+      .get(modified, ...extra).n;
+    const before = this.sql(`SELECT count(*) AS n FROM entries WHERE visible=1 AND gone=0 AND modified=? AND id<? ${exclude}`)
+      .get(modified, id, ...extra).n;
+    return newer + before;
+  }
+
+  visibleTotal(hidden) {
+    if (!hidden) return this.total;
+    return this.total - this.sql(`SELECT count(*) AS n FROM entries
+      WHERE visible=1 AND gone=0 AND id IN (SELECT value FROM json_each(?))`).get(hidden).n;
+  }
+
+  commit(rows, delta, now, proof = null) {
+    if (!rows.length) {
+      if (proof && proof !== this.proof) {
+        const saved = this.sql("UPDATE catalog SET proof=? WHERE revision=?").run(proof, this.revision);
+        if (saved.changes !== 1) throw unavailable("catalog_changed");
+        this.proof = proof;
+      }
+      return;
+    }
+    const tag = revision();
+    transaction(this.db, () => this.stage(rows, delta, now, tag, proof));
+    this.exhaustive = null;
+    this.proof = proof;
+    this.total += delta;
+    this.revision = tag;
+    this.refreshHead(rows);
+  }
+
+  // The background writer can stage a large batch while the main
+  // connection serves the previous committed snapshot. The server must
+  // still authorize cleanup and the same device before COMMIT.
+  stage(rows, delta, now, tag, proof = null) {
+    const written = this.sql("UPDATE catalog SET total=total+?, revision=?, proof=? WHERE revision=?")
+      .run(delta, tag, proof, this.revision);
+    if (written.changes !== 1) throw unavailable("catalog_changed");
+    putRows(this.writer, tag, rows);
+    // Bound housekeeping even when a computer reconnects after many
+    // months. Retired identities contain no user-facing metadata.
+    this.sql(`DELETE FROM entries WHERE id IN
+      (SELECT id FROM entries WHERE gone=1 AND modified<? ORDER BY modified LIMIT 256)`)
+      .run(now - KEEP_DELETIONS_MS);
+  }
+
+  reload() {
+    const state = this.sql("SELECT revision, total, proof, access FROM catalog").get();
+    this.proof = state.proof;
+    this.access = state.access;
+    if (state.revision !== this.revision) {
+      this.total = state.total;
+      this.revision = state.revision;
+      this.exhaustive = null;
+      this.head = [];
+      this.headBytes = 0;
+    }
+  }
+
+  forget(ids, at) {
+    const rows = [];
+    let delta = 0;
+    for (const id of new Set(ids)) {
+      if (!safeId(id)) return false;
+      // A prior grant may still have pending cleanup. Scrub its
+      // metadata and preserve the generation without making a withheld
+      // id visible or decrementing the active count a second time.
+      const record = this.stored(id);
+      if (record?.gone || (!record && this.policy?.fenced)) continue;
+      if (record?.visible) delta--;
+      rows.push(tombstone(id, at, unpack(record)));
+    }
+    this.commit(rows, delta, at);
+    return true;
+  }
+
+  observe(manifest, now, scope) {
+    const plan = this.plan(manifest, now, scope);
+    if (!plan.ok) return plan;
+    const { rows, delta, stamp, ...result } = plan;
+    if (result.tombstoned.length && manifest.beforeRemove?.(result.tombstoned) === false) return missing("cleanup_unavailable");
+    this.commit(rows, delta, now, manifest.replacementProof);
+    if (stamp && this.total === manifest.sessions.length) this.exhaustive = stamp;
+    result.changed = rows.filter(row => !row.deleted);
+    return result;
+  }
+
+  plan(manifest, now, scope) {
+    const { sessions, removed = [] } = manifest;
+    if (invalid(sessions, removed)) return missing("bad_sessions");
+    if (this.policy?.mode === "projects" && scope?.coverage !== "listed") return missing("session_outside_root");
+    const full = manifest.full === true && manifest.truncated !== true;
+    const stamp = full && !removed.length ? manifest.stamp ?? fingerprint(sessions) : null;
+    if (stamp && stamp === this.exhaustive && this.total === sessions.length) {
+      return { ok: true, written: 0, tombstoned: [], restored: [], libraryChanged: false, rows: [], delta: 0, stamp };
+    }
+    const fresh = this.total === 0 && !this.sql("SELECT 1 FROM entries LIMIT 1").get();
+    const changed = [], restored = [], deleted = [];
+    const seen = new Set();
+    let delta = 0;
+    let libraryChanged = false;
+    // Stage only changed rows. The durable cleanup intent is written
+    // before the SQLite transaction, so a crash cannot lose a deletion.
+    const retire = (id, previous) => {
+      if (previous?.deleted) return;
+      if (previous) delta--;
+      seen.add(id);
+      deleted.push(id);
+      changed.push(tombstone(id, now, previous));
+      libraryChanged = true;
+    };
+
+    for (const item of sessions) {
+      seen.add(item.id);
+      if (this.policy?.mode === "projects" && !allows(this.policy, item.cwd)) return missing("session_outside_root");
+      const record = fresh ? null : this.stored(item.id);
+      const previous = unpack(record);
+      const withheld = record?.visible === 0;
+      if (manifest.replacementProof && (withheld || !previous || previous.deleted)) return missing("upload_required");
+      const row = normalizeSession(item, previous, now, manifest.updatedAt);
+      if (previous?.deleted) {
+        if (manifest.allowRestore && !manifest.allowRestore(item)) return missing("restore_unavailable");
+        restored.push(row.id);
+      }
+      if (withheld || !previous || previous.deleted) delta++;
+      if (!withheld && record?.body && record.body === JSON.stringify(row)) continue;
+      if (!libraryChanged) libraryChanged = withheld || !sameLibrary(previous, row);
+      changed.push(row);
+    }
+
+    for (const id of removed) {
+      if (manifest.canRemove && !manifest.canRemove(id)) return missing("session_in_use");
+      const previous = this.read(id);
+      if (!previous && this.policy?.fenced) return missing("session_outside_root");
+      retire(id, previous);
+    }
+
+    if (full && sessions.length - delta < this.total) {
+      // A full scan can prove absence at exactly the declared levels.
+      // No transfer page, partial scan or arbitrary ancestor can do so.
+      for (const current of this.sql("SELECT id, body FROM entries WHERE visible=1 AND gone=0").iterate()) {
+        if (seen.has(current.id)) continue;
+        const previous = JSON.parse(current.body);
+        if (observedPath(scope, previous.path) && (!manifest.canRemove || manifest.canRemove(current.id))) {
+          retire(current.id, previous);
+        } else if (previous.active && (!manifest.canRemove || manifest.canRemove(current.id))) {
+          changed.push({ ...previous, active: false });
+        }
+      }
+    }
+
+    return {
+      ok: true, written: changed.length, tombstoned: deleted, restored, libraryChanged, rows: changed, delta, stamp,
+    };
+  }
+}
+
+class Catalogs {
+  constructor() { this.live = new Map(); }
+
+  open(file, account, device, create = false) {
+    let store = this.live.get(file);
+    if (store) {
+      store.check();
+      this.live.delete(file);
+    } else {
+      const db = openDatabase(file, account, device, create);
+      if (!db) return empty;
+      try { store = new CatalogStore(file, db); }
+      catch (error) { db.close(); throw error; }
+    }
+    this.live.set(file, store);
+    if (this.live.size > MAX_OPEN) {
+      const first = this.live.keys().next().value;
+      this.live.get(first).close();
+      this.live.delete(first);
+    }
+    return store;
+  }
+
+  close() {
+    for (const store of this.live.values()) store.close();
+    this.live.clear();
+  }
+}
+
+module.exports = { Catalogs, CatalogStore, MAX_OPEN };

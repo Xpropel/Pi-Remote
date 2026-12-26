@@ -126,8 +126,8 @@ describe("H-17a & M-22a: lazy session retry, delete cleanup, and @file retention
   })
 
   test("sessions_removed cancels active lazy send and clears lazy timers when active lazy session is deleted", () => {
-    const removedStart = relay.indexOf('if (type === "session_removed")')
-    const removedEnd = relay.indexOf('if (type === "error")', removedStart)
+    const removedStart = relay.indexOf("function applyRemoved(")
+    const removedEnd = relay.indexOf("async function reconcileSessions(", removedStart)
     const branch = relay.slice(removedStart, removedEnd)
     assert.match(branch, /cancelLazySendRef\.current\(false\)/)
     assert.match(branch, /clearLazyTimers\(\)/)
@@ -239,10 +239,15 @@ describe("H-15 & L-8: ProviderConfigModal auth.json routing and MCP timeout boun
     assert.equal(editModelsJson.baseUrl, "https://relay.example.com/v1")
   })
 
-  test("ConfigModals validates MCP timeout min 100 ms matching attach.cjs", () => {
-    const modals = read("ui/src/pi/settings/ConfigModals.tsx")
-    assert.match(modals, /n < 100 \|\| n > 600_000/)
-    assert.match(modals, /min=\{100\}/)
+  test("MCP editor validates Pi timeout as seconds without rewriting unchanged values", async () => {
+    const { mcpForm, mcpIntent } = await import("../ui/src/pi/settings/pages/mcpEdits.ts")
+    const row = { name: "sample", transport: "stdio", editable: true, exposure: "direct", enabled: false }
+    const draft = mcpForm(row)
+    for (const timeout of ["1", "60", "86400"]) {
+      assert.deepEqual(mcpIntent({ ...draft, timeout }, row), { kind: "settings", patch: { timeout: Number(timeout) } })
+    }
+    for (const timeout of ["0", "-1", "86401", "1e3", "2.3", " "]) assert.throws(() => mcpIntent({ ...draft, timeout }, row))
+    assert.deepEqual(mcpIntent({ ...draft, enabled: "on" }, row), { kind: "settings", patch: { enabled: true } })
   })
 })
 

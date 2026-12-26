@@ -9,6 +9,7 @@ const { createInterface } = require("node:readline/promises");
 const { check, TeamError } = require("../team/access");
 
 const usage = `Pi Remote · private team
+  npm --silent run team -- schema
   npm run team -- init    --name NAME --admin NAME [--out NEW_FILE]
   npm run team -- serve   [--config FILE] [--listen 127.0.0.1] [--port 8443] [--cert CERT --key KEY]
                           [--public-origin URL] [--allow-origin URL ...] [--trust-proxy]
@@ -21,7 +22,7 @@ const usage = `Pi Remote · private team
   npm run team -- host    --host-dir DIR [--model PROVIDER/ID] [--check]
 
 Use --data DIR to override ~/.pi-remote-team for server commands.
---grant-owner gives the requesting administrator all permissions in this project.
+--grant-owner grants all project permissions and names the requesting administrator as project owner.
 Use a separate host directory and Pi profile for every project. See DOC/90-private-team-mode.md.`;
 
 const allowed = {
@@ -54,16 +55,23 @@ async function oneTimeKey(out, operation) {
     process.stdout.write("Save this member key now. It will not be displayed again.\n" + key + "\n");
     return;
   }
-  require("../team/database").outsideWeb(fs.realpathSync(path.dirname(out)));
+  const { outsideWeb, syncFolder } = require("../team/database");
+  const parent = outsideWeb(fs.realpathSync(path.dirname(out)));
   const fd = fs.openSync(out, "wx", 0o600);
-  let key;
+  let durable = false;
   try {
-    key = await operation();
-    fs.writeFileSync(fd, key + "\n");
-    fs.fsyncSync(fd);
+    // The store calls this before publishing a new database or committing
+    // a credential rotation. A failed write leaves the prior state usable.
+    await operation(key => {
+      fs.writeFileSync(fd, key + "\n");
+      fs.fsyncSync(fd);
+      syncFolder(parent);
+      durable = true;
+    });
+    check(durable, "output_required");
   } finally {
     fs.closeSync(fd);
-    if (!key) fs.unlinkSync(out);
+    if (!durable) fs.unlinkSync(out);
   }
   console.log("Member key written to the requested private file. Keep it offline.");
 }
@@ -80,6 +88,12 @@ function stopOnSignal(instance) {
 
 async function main([command, ...args]) {
   if (!command || ["help","--help","-h"].includes(command)) return console.log(usage);
+  if (command === "schema") {
+    check(args.length === 0, "usage");
+    const { openapi } = require("../team/protocol/openapi.cjs");
+    process.stdout.write(JSON.stringify(openapi, null, 2) + "\n");
+    return;
+  }
   const o = options(command, args);
   const dir = o.data || path.join(os.homedir(), ".pi-remote-team");
   const { createTeam, openTeam, backupTeam, restoreTeam, privateDir } = require("../team/database");
@@ -93,6 +107,7 @@ async function main([command, ...args]) {
         console.log(JSON.stringify({
           team, server, device: project.device, project: project.name, id: project.id, administrator: project.operator,
           sharedSnapshots: files, requireApproval: approval, grantAdministratorFullAccess: grantOwner,
+          projectOwner: grantOwner ? project.operator : null,
         }, null, 2));
         if (o.confirm) return o.confirm === project.id;
         check(process.stdin.isTTY && process.stdout.isTTY, "confirmation_required");
@@ -162,20 +177,20 @@ async function main([command, ...args]) {
   check(o.admin, "usage");
   if (command === "init") {
     check(o.name, "usage");
-    return oneTimeKey(o.out, () => createTeam(dir, o.name, o.admin).key);
+    return oneTimeKey(o.out, save => createTeam(dir, o.name, o.admin, save).key);
   }
   if (command === "restore") {
     check(o.from && o.data, "usage");
-    return oneTimeKey(o.out, async () => (await restoreTeam(dir, o.from, o.admin)).key);
+    return oneTimeKey(o.out, async save => (await restoreTeam(dir, o.from, o.admin, save)).key);
   }
   if (command === "recover") {
     const { acquireDataDirLock, releaseDataDirLock } = require("../relay/dirLock");
     const { TeamStore } = require("../team/jobs");
-    return oneTimeKey(o.out, () => {
+    return oneTimeKey(o.out, save => {
       const lock = acquireDataDirLock(privateDir(dir));
       try {
         const db = openTeam(dir);
-        try { return new TeamStore(db).recover(o.admin); }
+        try { return new TeamStore(db).recover(o.admin, save); }
         finally { db.close(); }
       } finally { releaseDataDirLock(lock); }
     });

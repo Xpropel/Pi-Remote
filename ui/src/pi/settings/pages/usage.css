@@ -739,3 +739,26 @@
     transition: none;
   }
 }
+
+.settings-usage-source {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.settings-usage-source .settings-usage-coverage {
+  margin: 0;
+}
+
+.settings-usage-source .settings-usage-retry {
+  flex-shrink: 0;
+  height: 32px;
+  margin-top: 0;
+  font-size: 13px;
+}
+
+.settings-usage-source .settings-usage-retry:disabled {
+  opacity: .55;
+}

@@ -3,6 +3,7 @@
 // Relay tests run a real relay over real WS; capability advertisement is checked with the UI's authFrame.
 // P7 B4 (plan §6.5, decision 17): the legacy 5 appearance fields belonged only to deleted style/prefs.ts.
 // Relay half (PrefsStore, cleanPrefsSubset, dual viewer, LWW, legacy strip, frame checks, restart, logging) stays intact.
+import { observeRoster, rosterQuery } from "./helpers/observe-roster.cjs"
 import test from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -15,7 +16,7 @@ import { createMobileNavSync } from "../ui/src/relay/mobileNavSync.ts"
 import { authFrame } from "../ui/src/relay/protocol.ts"
 
 const require = createRequire(import.meta.url)
-const proto = require("../protocol/v4.json")
+const proto = require("../protocol/v5.json")
 const { RELAY_CAPS } = require("../relay/wire.js")
 const { PrefsStore, cleanPrefsSubset } = require("../relay/prefs.js")
 const { safeKey } = require("../relay/index.js")
@@ -24,7 +25,7 @@ const { safeKey } = require("../relay/index.js")
 const LOCAL_TOKEN = ["local", "token", "prefs", "sync", "test", "fixture", "alpha"].join("-")
 const VIEWER_TOKEN = ["viewer", "token", "prefs", "sync", "test", "fixture", "beta"].join("-")
 const ADMIN_TOKEN = ["admin", "token", "prefs", "sync", "test", "fixture", "gamma"].join("-")
-const CAPS = ["err.v4", "msg.cid", "device.token", "dialog.respond", "room.attention", "prefs.sync"]
+const CAPS = ["err.v5", "msg.cid", "device.token", "dialog.respond", "room.attention", "prefs.sync"]
 const SUBSET_A = { theme: "sea", chrome: "codex", font: "inter", size: 14, mono: "system" }
 const SUBSET_B = { theme: "rose", chrome: "claude", font: "noto", size: 16, mono: "jetbrains" }
 
@@ -52,8 +53,9 @@ function client(port) {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/`)
   const frames = []
   const waiters = []
+  const observe = observeRoster()
   ws.on("message", (data) => {
-    const msg = JSON.parse(data.toString())
+    const msg = observe(JSON.parse(data.toString()))
     frames.push(msg)
     for (const w of [...waiters]) {
       if (!w.pred(msg)) continue
@@ -105,7 +107,7 @@ function client(port) {
 async function viewer(relay, caps) {
   const c = client(relay.viewerPort)
   await c.opened
-  const hello = { type: "auth", role: "viewer", token: VIEWER_TOKEN }
+  const hello = { type: "auth", proto: 5, role: "viewer", token: VIEWER_TOKEN }
   if (Array.isArray(caps)) hello.caps = caps
   c.send(hello)
   const auth = await c.type("auth_result")
@@ -118,7 +120,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 /* ---------------- Registration parity ---------------- */
 
 test("prefs.sync cap registered consistently across v4.json / RELAY_CAPS / VIEWER_CAPS and limits", () => {
-  assert.ok(proto.caps["prefs.sync"], "protocol/v4.json must register prefs.sync")
+  assert.ok(proto.caps["prefs.sync"], "protocol/v5.json must register prefs.sync")
   assert.equal(proto.limits.prefsSubsetMaxBytes, 2048, "subset frame byte limit must live in limits")
   assert.ok(RELAY_CAPS.includes("prefs.sync"), "relay RELAY_CAPS must declare prefs.sync")
   assert.ok(authFrame("t").caps.includes("prefs.sync"), "UI authFrame handshake must declare prefs.sync")
@@ -466,13 +468,15 @@ test("temporary disk failures: closing the relay retries the latest preferences 
     const key = "sched:retry"
     relay.inbox.upsertScheduleError({ key, accountId: "admin", roomId: "r", at: Date.now() })
     relay.inbox.drainChanges()
+    c.send(rosterQuery("visible"))
+    await c.type("roster", f => f.id === "visible" && f.inbox.some(e => e.key === key))
     const rename = fs.renameSync
     const block = t.mock.method(fs, "renameSync", (from, to) => {
       if (["inbox.json", "prefs.json"].includes(path.basename(to))) throw new Error("temporary disk failure")
       return rename(from, to)
     })
     c.send({ type: "inbox_dismiss", key })
-    await c.type("inbox_update", f => f.removed.includes(key))
+    await c.type("roster", f => f.removed.includes(key))
     const pending = await save("drawer")
     const repeated = await save("drawer")
     assert.equal(pending.rev, repeated.rev)

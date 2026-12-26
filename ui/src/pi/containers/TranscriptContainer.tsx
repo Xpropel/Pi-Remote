@@ -36,7 +36,7 @@ import {
 import { COPY } from "@/relay/devices"
 import { useMessageRetry } from "./useMessageRetry"
 import { lazySendPhaseText } from "@/relay/lazySession"
-import { forkedSessionRow } from "@/relay/useRelay"
+import { sessionIntent } from "../model/sessionActions.ts"
 import { rememberMobileSettingsPage, rememberSettingsPage } from "@/pi/settings/rememberPage"
 import { useSessionLaunching } from "@/pi/model/sessionLaunch"
 import type { Item } from "@/relay/transcript"
@@ -231,22 +231,15 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
   const queueSendNow = relay.queueSendNow
   const queueCancel = relay.queueCancel
   const runCommand = relay.runCommand
-  const forkSessionFile = relay.forkSessionFile
-  const selectListedSession = relay.selectListedSession
   const lazySessionId = relay.lazySession?.id ?? null
   const forkingRef = useRef(false)
   const busyRef = useRef(false)
-  const lazyTargetPath = lazy
-    ? lazy.path || (relay.sessionsByDevice[lazy.deviceId] ?? []).find((s) => s.id === lazy.id)?.path || null
-    : null
-  const lazyTargetPathRef = useRef<string | null>(null)
   const legacy = useLegacyStyle()
   const legacyRef = useRef(legacy)
   useLayoutEffect(() => {
     busyRef.current = relay.busy
-    lazyTargetPathRef.current = lazyTargetPath
     legacyRef.current = legacy
-  }, [relay.busy, lazyTargetPath, legacy])
+  }, [relay.busy, legacy])
   const scope = JSON.stringify([relay.relayUrl, roomId])
   const [picker, setChoices] = useState<{ scope: string; paths: string[] } | null>(null)
   if (picker && picker.scope !== scope) setChoices(null)
@@ -293,25 +286,15 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
       forkReply: async (item) => {
         if (!roomId || forkingRef.current) return
         const selection = relay.captureDraft()
-        if (lazySessionId === roomId) {
-          const targetPath = lazyTargetPathRef.current
-          if (!targetPath) {
-            openPiDialog({ act, variant }, { id: PI_UI_IDS.fork, arg: roomId })
+        if (lazySessionId === roomId && lazy) {
+          const entryId = item.key.startsWith("archive-") ? item.key.slice("archive-".length) : ""
+          if (!entryId) {
+            notify(t("Could not locate this turn in the session tree"), "bad")
             return
           }
-          const archiveEntryId = item.key.startsWith("archive-") ? item.key.slice("archive-".length) : undefined
-          forkingRef.current = true
-          try {
-            const data = await forkSessionFile(targetPath, archiveEntryId ? { entryId: archiveEntryId, position: "at" } : undefined)
-            if (!selection.active()) return
-            const forked = forkedSessionRow(data)
-            if (forked) selectListedSession(forked)
-            notify(t("Branched from here into a new session"))
-          } catch (error) {
-            notify(commandErrorText(error, t("Branching failed")), "bad")
-          } finally {
-            forkingRef.current = false
-          }
+          openPiDialog({ act, variant, relay }, {
+            id: PI_UI_IDS.fork, arg: roomId, session: sessionIntent(relay, lazy, { entryId, position: "at" }),
+          })
           return
         }
         if (busyRef.current) {
@@ -320,7 +303,7 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
         }
         const turn = forkTurnOf(itemsRef.current, item.key)
         if (!turn) {
-          openPiDialog({ act, variant }, { id: PI_UI_IDS.fork, arg: roomId })
+          openPiDialog({ act, variant, relay }, { id: PI_UI_IDS.fork, arg: roomId })
           return
         }
         forkingRef.current = true
@@ -360,7 +343,7 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
         input?.focus()
       },
     }),
-    [act, variant, roomId, lazySessionId, scope, setChoices, retrySend, notify, loadImage, loadMap, itemsRef, queueSendNow, queueCancel, runCommand, forkSessionFile, selectListedSession, relay],
+    [act, variant, roomId, lazySessionId, scope, setChoices, retrySend, notify, loadImage, loadMap, itemsRef, queueSendNow, queueCancel, runCommand, lazy, relay],
   )
 
   // Stream top line: shell notice + local archive / loading snapshot + backfill status

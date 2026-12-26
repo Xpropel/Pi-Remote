@@ -9,7 +9,27 @@ const { fixture, service, cleanup } = require("./helpers/team");
 const { createTeam, openTeam, backupTeam, restoreTeam } = require("../team/database");
 const { TeamStore, CONTEXT_BYTES } = require("../team/jobs");
 const { startTeamServer } = require("../team/server");
-const { permits, checkedMask } = require("../team/access");
+const { permits, checkedMask, issue } = require("../team/access");
+
+// Produce the original on-disk shape without opening a second live writer.
+function asVersion3(db) {
+  db.db.exec(`DROP TRIGGER work_added; DROP TRIGGER work_changed; DROP TRIGGER task_revision;
+    DROP INDEX member_page; DROP INDEX active_administrators; DROP INDEX immediate_queue;
+    DROP INDEX login_order; DROP INDEX project_grants; DROP INDEX project_owners;
+    DROP INDEX approval_counts; DROP INDEX review_grants;
+    DROP INDEX audit_requests; DROP INDEX audit_targets;
+    DROP TABLE member_claims; DROP INDEX login_identity;
+    ALTER TABLE logins DROP COLUMN public_id; ALTER TABLE logins DROP COLUMN platform;
+    ALTER TABLE projects DROP COLUMN owner;
+    ALTER TABLE audit DROP COLUMN related_member; ALTER TABLE audit DROP COLUMN request_id;
+    DROP TABLE deletion_requests; ALTER TABLE members DROP COLUMN work_revision;
+    ALTER TABLE jobs DROP COLUMN revision; ALTER TABLE jobs DROP COLUMN review_id;
+    ALTER TABLE jobs DROP COLUMN rejection_reason;
+    ALTER TABLE jobs DROP COLUMN updated; ALTER TABLE jobs DROP COLUMN issue;
+    ALTER TABLE decision_requests DROP COLUMN task_rev;
+    ALTER TABLE decision_requests DROP COLUMN rejection_hash;
+    PRAGMA user_version=3;`);
+}
 
 test("all seven grants require their prerequisites across all 128 masks", () => {
   const combinations = { view: [1], prompt: [1,2], launch: [1,2,4], files: [1,8], schedule: [1,2,16], approve: [1,2,32], delete: [1,64] };
@@ -36,7 +56,7 @@ test("an audit failure rolls back the sensitive operation and the previous versi
   const body = { version: 1, proof: first.key, name: "New user" };
   db.db.exec("CREATE TRIGGER broken BEFORE INSERT ON audit BEGIN SELECT RAISE(ABORT, 'full'); END");
   assert.throws(() => store.invite(owner, body));
-  assert.equal(store.roster(owner).members.length, 1);
+  assert.equal(store.members(owner).items.length, 1);
   assert.equal(db.team().version, 1);
   db.db.exec("DROP TRIGGER broken");
   const invitation = store.invite(owner, body);
@@ -48,7 +68,7 @@ test("the live writer is exclusive and a second initialization never replaces th
   const { dir, first, owner } = await service(t);
   assert.throws(() => createTeam(dir, "Other", "Other"), { code: "already_initialized" });
   await assert.rejects(() => startTeamServer({ dir, port: 0 }), /in use/);
-  assert.equal((await owner.call("self")).team.id, first.id);
+  assert.equal((await owner.call("me")).team.id, first.id);
   if (process.platform !== "win32") {
     for (const file of fs.readdirSync(dir)) assert.equal(fs.statSync(join(dir, file)).mode & 0o077, 0);
   }
@@ -59,15 +79,15 @@ test("online backup and staged restoration preserve history, rotate identities a
   const { owner, first, root } = f;
   const member = await f.member("Member");
   const p = await f.project("Desktop");
-  const thread = await owner.call("projects/" + p.id + "/sessions", { title: "Archive" });
+  const thread = await owner.start(p.id, { title: "Archive" });
   const h = await f.connect(p.key, true);
-  const send = data => owner.call("sessions/" + thread.id + "/messages", { message: "stored message", request: randomUUID(), ...data });
+  const send = data => owner.submit(thread.id, { message: "stored message", operationId: randomUUID(), ...data });
   const job = await send({});
   await h.wait("offer");
-  h.send({ type: "claim", id: job.id });
+  h.send({ type: "claim", taskId: job.id });
   await h.wait("run");
   const queued = await send({ due: Date.now() + 100000 });
-  const invite = await owner.call("invites", { ...await owner.guard(), name: "New" });
+  const invite = await owner.call("admin/invitations", { ...await owner.guard(), name: "New" });
   const copy = join(root, "copy.sqlite"), dir = join(root, "restored");
   await backupTeam(f.dir, copy);
   await assert.rejects(backupTeam(f.dir, copy), { code: "output_exists" });
@@ -85,15 +105,16 @@ test("online backup and staged restoration preserve history, rotate identities a
     assert.throws(() => store.host(p.key), { code: "bad_key" });
     assert.throws(() => store.join({ name: invite.name, code: invite.code }), { code: "bad_invite" });
     const actor = store.session(store.login({ key: restored.key }).session);
-    assert.deepEqual(store.self(actor).projects, []);
+    assert.deepEqual(store.projects(actor).items, []);
     for (const id of [queued.id, job.id]) assert.equal(db.one("SELECT state FROM jobs WHERE id=?", id).state, "blocked");
-    const ticket = store.renewProject(actor, p.id, { version: db.team().version, proof: restored.key });
-    const enrolled = store.enroll({ project: p.id, code: ticket.code, approval: true, grant: { name: "Owner", bits: 127 } });
-    assert(!store.candidate(store.host(enrolled.key)));
-    assert.deepEqual(store.overview(actor, p.id).files, []);
-    assert.equal(store.history(actor, thread.id).messages[0].body, "stored message");
+    const ticket = store.renewProject(actor, p.id, { projectRevision: p.revision + 1, version: db.team().version, proof: restored.key });
+    const hostKey = issue("host", restored.id);
+    store.enroll({ hostKey, files: [], projectId: p.id, code: ticket.code, approval: true, grantOwner: true });
+    assert(!store.candidate(store.host(hostKey)));
+    assert.deepEqual(store.details(actor, p.id).files, []);
+    assert.equal(store.history(actor, thread.id).items[0].body, "stored message");
   } finally { db.close(); }
-  assert.equal((await owner.call("self")).team.id, first.id);
+  assert.equal((await owner.call("me")).team.id, first.id);
 });
 
 test("startup refuses remote cleartext and rejects untrusted browser origins", async t => {
@@ -101,39 +122,39 @@ test("startup refuses remote cleartext and rejects untrusted browser origins", a
   await assert.rejects(startTeamServer({ dir: setup.dir, host: "0.0.0.0", port: 0 }), { code: "tls_required" });
   const f = await service(t, setup, { allowedOrigins: ["https://personal.example"] });
   for (const origin of ["null","http://personal.example","https://personal.example.invalid"]) {
-    const response = await fetch(f.api + "info", { headers: { Origin: origin } });
+    const response = await fetch(f.api + "service", { headers: { Origin: origin } });
     assert.equal(response.status, 403);
     assert(!response.headers.has("access-control-allow-origin"));
   }
   for (const origin of ["http://localhost","capacitor://localhost","https://personal.example", f.base]) {
-    const res = await fetch(f.api + "login", { method: "OPTIONS", headers: { Origin: origin } });
+    const res = await fetch(f.api + "auth/sessions", { method: "OPTIONS", headers: { Origin: origin } });
     assert.equal(res.status, 204);
     assert.equal(res.headers.get("access-control-allow-origin"), origin);
   }
-  const form = await fetch(f.api + "login", { method: "POST", body: "a=b" });
+  const form = await fetch(f.api + "auth/sessions", { method: "POST", body: "a=b" });
   assert.equal(form.status, 415);
-  await f.anonymous("info?secret=test", undefined, 400);
-  await f.anonymous("login", { key: "x".repeat(205000) }, 413);
+  await f.anonymous("service?secret=test", undefined, 400);
+  await f.anonymous("auth/sessions", { key: "x".repeat(205000) }, 413);
 });
 
 test("dispatch truncates an oversized latest reply on UTF-8 boundaries instead of sending empty history", async t => {
   const f = await service(t);
   const p = await f.project("ContextHost");
-  const thread = await f.owner.call("projects/" + p.id + "/sessions", { title: "Long" });
+  const thread = await f.owner.start(p.id, { title: "Long" });
   const host = await f.connect(p.key, true);
 
-  const firstJob = await f.owner.call("sessions/" + thread.id + "/messages", { message: "prompt", request: randomUUID() });
+  const firstJob = await f.owner.submit(thread.id, { message: "prompt", operationId: randomUUID() });
   await host.wait("offer");
-  host.send({ type: "claim", id: firstJob.id });
+  host.send({ type: "claim", taskId: firstJob.id });
   await host.wait("run");
   // Multi-byte UTF-8 reply exceeding CONTEXT_BYTES (96 KiB) but under RESPONSE_BYTES (192 KiB).
   const longReply = "中".repeat(40_000) + "😀".repeat(100);
   assert(Buffer.byteLength(longReply) > CONTEXT_BYTES);
-  host.send({ type: "result", id: firstJob.id, state: "done", text: longReply });
+  host.send({ type: "result", taskId: firstJob.id, state: "done", text: longReply });
 
-  const nextJob = await f.owner.call("sessions/" + thread.id + "/messages", { message: "follow up", request: randomUUID() });
+  const nextJob = await f.owner.submit(thread.id, { message: "follow up", operationId: randomUUID() });
   await host.wait("offer");
-  host.send({ type: "claim", id: nextJob.id });
+  host.send({ type: "claim", taskId: nextJob.id });
   const run = await host.wait("run");
   assert.equal(run.history.length, 1);
   assert.equal(run.history[0].role, "assistant");
@@ -164,15 +185,15 @@ test("database rejects hardlinked databases and backups on open/restore and acce
 test("migrating v1 preserves messages and a backup does not silently upgrade its source", async t => {
   const f = await service(t);
   const p = await f.project("Old host");
-  const {id} = await f.owner.call("projects/"+p.id+"/sessions",{title:"Before"});
+  const {id} = await f.owner.start(p.id, {title:"Before"});
   const h = await f.connect(p.key,true);
-  const job = await f.owner.call("sessions/"+id+"/messages",{request:randomUUID(),message:"old message"});
+  const job = await f.owner.submit(id, {operationId: randomUUID(),message:"old message"});
   await h.wait("offer");
-  h.send({type:"claim",id:job.id});
+  h.send({type: "claim", taskId:job.id});
   await h.wait("run");
-  h.send({type:"result",id:job.id,state:"done",text:"old reply"});
+  h.send({type: "result", taskId:job.id,state:"done",text:"old reply"});
   const deadline = Date.now() + 5000;
-  while ((await f.owner.call("sessions/"+id)).messages.length < 2) {
+  while ((await f.owner.history(id)).items.length < 2) {
     assert(Date.now() < deadline);
     await new Promise(resolve => setTimeout(resolve,15));
   }
@@ -181,6 +202,7 @@ test("migrating v1 preserves messages and a backup does not silently upgrade its
   await backupTeam(f.dir,join(dir,"team.sqlite"));
   const db = openTeam(dir);
   try {
+    asVersion3(db);
     db.db.exec(`DROP TABLE decision_requests; DROP INDEX session_page; DROP INDEX active_page;
       DROP TABLE thread_requests; ALTER TABLE messages DROP COLUMN stop_reason;
       DROP INDEX approval_page; DROP INDEX history_page; PRAGMA user_version=1;`);
@@ -202,11 +224,11 @@ test("migrating v1 preserves messages and a backup does not silently upgrade its
   } finally { rolledBack.close(); }
   const upgraded = openTeam(dir);
   try {
-    assert.equal(upgraded.one("PRAGMA user_version").user_version,3);
+    assert.equal(upgraded.one("PRAGMA user_version").user_version,4);
     const store = new TeamStore(upgraded);
     const owner = store.session(store.login({key:f.first.key}).session);
-    assert.deepEqual(store.history(owner,id).messages.map(m=>m.body),["old message","old reply"]);
-    const req = {title:"After",request:randomUUID()};
+    assert.deepEqual(store.history(owner,id).items.map(m=>m.body),["old message","old reply"]);
+    const req = {title:"After",projectRevision:1,operationId: randomUUID()};
     assert.equal(store.start(owner,p.id,req).id,store.start(owner,p.id,req).id);
   } finally { upgraded.close(); }
   const restoredDir = join(f.root,"restore-legacy");
@@ -220,23 +242,24 @@ test("thread creation retries survive restarts without merging intentional dupli
   const setup = fixture(t);
   const f = await service(t,setup);
   const p = await f.project("One");
-  const dest = "projects/"+p.id+"/sessions";
-  const body = {title:"Repeat",request:randomUUID()};
+  const dest = "projects/"+p.id+"/threads";
+  const body = {title:"Repeat",projectRevision:1,operationId: randomUUID()};
   const first = await f.owner.call(dest,body);
   await f.app.close();
   const g = await service(t,setup);
   assert.deepEqual(await g.owner.call(dest,body),first);
   await g.owner.call(dest,{...body,title:"Another"},409);
-  assert.notEqual((await g.owner.call(dest,{...body,request:randomUUID()})).id,first.id);
-  await g.owner.call("sessions/"+first.id,{proof:g.owner.key},200,"DELETE");
+  assert.notEqual((await g.owner.call(dest,{...body,operationId: randomUUID()})).id,first.id);
+  await g.owner.remove(first.id);
   await g.owner.call(dest,body,409);
-  assert.equal((await g.owner.call("projects/"+p.id)).threads.length,1);
+  assert.equal((await g.owner.call(dest)).items.length,1);
 });
 
 test("v2 backups remain unchanged while v3 receipts and pagination indexes migrate together", async t => {
   const f = fixture(t);
   const original = openTeam(f.dir);
   try {
+    asVersion3(original);
     original.db.exec(`DROP TABLE decision_requests; DROP INDEX session_page;
       DROP INDEX active_page; PRAGMA user_version=2;`);
   } finally { original.close(); }
@@ -259,9 +282,158 @@ test("v2 backups remain unchanged while v3 receipts and pagination indexes migra
   for (const dir of [f.dir, restoredDir]) {
     const upgraded = openTeam(dir);
     try {
-      assert.equal(upgraded.one("PRAGMA user_version").user_version, 3);
+      assert.equal(upgraded.one("PRAGMA user_version").user_version, 4);
       assert.equal(upgraded.one("SELECT count(*) AS n FROM decision_requests").n, 0);
       assert.equal(upgraded.one("SELECT count(*) AS n FROM sqlite_master WHERE name IN ('active_page','session_page')").n, 2);
     } finally { upgraded.close(); }
   }
+});
+
+test("a failed v3 upgrade changes no table, then v4 preserves grants, credentials, tasks and messages", async t => {
+  const setup = fixture(t);
+  const db = openTeam(setup.dir);
+  const hostKey = issue("host", setup.first.id);
+  let projectId, threadId, queued, originalSession;
+  try {
+    const store = new TeamStore(db);
+    originalSession = store.login({ key: setup.first.key }).session;
+    const owner = store.session(originalSession);
+    const p = store.propose(owner, { proof: setup.first.key, name: "Upgrade", device: "Existing", version: 1 });
+    projectId = p.id;
+    store.enroll({
+      projectId, code: p.code, hostKey, approval: false, grantOwner: true,
+      files: [{ name: "retained.md", content: "Preserved" }],
+    });
+    const next = () => ({ projectRevision: 1, operationId: randomUUID() });
+    threadId = store.start(owner, projectId, { ...next(), title: "Archive" }).id;
+    const previous = store.submit(owner, threadId, { ...next(), message: "Before v4" });
+    const worker = store.host(hostKey);
+    store.dispatch(worker, previous.id);
+    store.finish(worker, previous.id, { state: "done", text: "Stored reply", stopReason: "length" });
+    queued = store.submit(owner, threadId, { ...next(), message: "Pending" });
+    asVersion3(db);
+  } finally { db.close(); }
+  const copy = join(setup.root, "v3.sqlite");
+  await backupTeam(setup.dir, copy);
+  const original = openTeam(setup.dir, { migrate: false });
+  try {
+    assert.equal(original.one("PRAGMA user_version").user_version, 3);
+    original.db.exec("CREATE INDEX project_grants ON jobs(seq)");
+  } finally { original.close(); }
+  assert.throws(() => openTeam(setup.dir), /already exists/);
+  const failed = openTeam(setup.dir, { migrate: false });
+  try {
+    assert.equal(failed.one("PRAGMA user_version").user_version, 3);
+    assert(!failed.one("SELECT 1 FROM pragma_table_info('members') WHERE name='work_revision'"));
+    assert(!failed.one("SELECT 1 FROM pragma_table_info('jobs') WHERE name='revision'"));
+    assert(!failed.one("SELECT 1 FROM sqlite_master WHERE name='deletion_requests'"));
+    failed.db.exec("DROP INDEX project_grants");
+  } finally { failed.close(); }
+  const migrated = openTeam(setup.dir);
+  try {
+    assert.equal(migrated.one("PRAGMA user_version").user_version, 4);
+    assert.equal(migrated.one("PRAGMA integrity_check").integrity_check, "ok");
+    assert.equal(migrated.one("PRAGMA foreign_key_check"), undefined);
+    const store = new TeamStore(migrated);
+    const owner = store.session(originalSession);
+    const details = store.details(owner, projectId);
+    assert.equal(details.project.bits, 127);
+    assert.equal(details.files[0].name, "retained.md");
+    assert.equal(store.candidate(store.host(hostKey)).id, queued.id);
+    assert.equal(store.task(owner, queued.id).revision, 1);
+    assert.equal(store.history(owner, threadId).items.at(-1).stopReason, "length");
+  } finally { migrated.close(); }
+  const restoredDir = join(setup.root, "restored-v3");
+  const restored = await restoreTeam(restoredDir, copy, "Owner");
+  const clean = openTeam(restoredDir);
+  try {
+    assert.equal(clean.one("PRAGMA user_version").user_version, 4);
+    const store = new TeamStore(clean);
+    const owner = store.session(store.login({ key: restored.key }).session);
+    assert.equal(store.projects(owner).total, 0);
+    assert.equal(clean.one("SELECT state FROM jobs WHERE id=?", queued.id).state, "blocked");
+    assert.equal(clean.one("SELECT count(*) AS n FROM messages WHERE thread=?", threadId).n, 2);
+    assert.throws(() => store.host(hostKey), { code: "bad_key" });
+  } finally { clean.close(); }
+});
+
+test("scheduler compares indexed immediate and timed queue heads with a stable sequence tie-break", t => {
+  const setup = fixture(t);
+  const db = openTeam(setup.dir);
+  cleanup(t, () => db.close());
+  const store = new TeamStore(db), hostKey = issue("host", setup.first.id);
+  const owner = store.session(store.login({ key: setup.first.key }).session);
+  const p = store.propose(owner, { proof: setup.first.key, name: "Queue", device: "Clock", version: 1 });
+  store.enroll({ projectId: p.id, code: p.code, hostKey, approval: false, files: [], grantOwner: true });
+  const host = store.host(hostKey);
+  const next = () => ({ projectRevision: 1, operationId: randomUUID() });
+  const thread = store.start(owner, p.id, { ...next(), title: "Order" });
+  const submit = due => store.submit(owner, thread.id, { ...next(), message: "Waiting", due });
+  const timed = submit(Date.now() + 60_000);
+  const immediate = submit();
+  const later = submit();
+  const time = Date.now() - 1000;
+  db.run("UPDATE jobs SET created=? WHERE id IN (?,?)", time, immediate.id, later.id);
+  assert.equal(store.candidate(host).id, immediate.id);
+  db.run("UPDATE jobs SET due=? WHERE id=?", time, timed.id);
+  assert.equal(store.candidate(host).id, timed.id);
+  db.run("UPDATE jobs SET due=? WHERE id=?", time + 1, timed.id);
+  assert.equal(store.candidate(host).id, immediate.id);
+  db.run("UPDATE jobs SET due=? WHERE id=?", time - 15 * 60_000, timed.id);
+  const before = store.members(owner).items[0].impact;
+  assert.deepEqual(store.expire().missed.map(row => row.id), [timed.id]);
+  const after = store.members(owner).items[0].impact;
+  assert.equal(after.revision, before.revision + 1);
+  assert.equal(after.queued, before.queued - 1);
+  assert.equal(store.task(owner, timed.id).state, "missed");
+  assert.deepEqual(store.expire().missed, []);
+  assert.equal(store.auditPage(owner).items.filter(row => row.action === "missed").length, 1);
+});
+
+test("concurrent backups publish exactly one fully verified copy and never attach existing journals", async t => {
+  const f = fixture(t);
+  const dir = join(f.root, "copy");
+  fs.mkdirSync(dir, { mode: 0o700 });
+  const target = join(dir, "team.sqlite");
+  const first = backupTeam(f.dir, target), second = backupTeam(f.dir, target);
+  assert.equal(fs.existsSync(target), false);
+  const attempts = await Promise.allSettled([first, second]);
+  assert.equal(attempts.filter(x => x.status === "fulfilled").length, 1);
+  assert.equal(attempts.find(x => x.status === "rejected").reason.code, "output_exists");
+  assert.deepEqual(fs.readdirSync(dir), ["team.sqlite"]);
+  const db = openTeam(dir);
+  try {
+    assert.equal(db.one("PRAGMA integrity_check").integrity_check, "ok");
+    assert.equal(db.team().id, f.first.id);
+  } finally { db.close(); }
+  const another = join(f.root, "target.sqlite");
+  fs.writeFileSync(another + "-wal", "leftover journal", { mode: 0o600 });
+  await assert.rejects(backupTeam(f.dir, another), { code: "output_exists" });
+  assert.equal(fs.existsSync(another), false);
+  assert.equal(fs.readFileSync(another + "-wal", "utf8"), "leftover journal");
+});
+
+test("expired and interrupted first sign-ins never leave a half-activated member or consume a reusable invitation", t => {
+  const setup = fixture(t);
+  const db = openTeam(setup.dir);
+  cleanup(t, () => db.close());
+  const store = new TeamStore(db);
+  const owner = store.session(store.login({ key: setup.first.key }).session);
+  const ticket = store.invite(owner, { name: "Pending", version: 1, proof: setup.first.key });
+  const input = { name: ticket.name, code: ticket.code };
+  const stale = store.join(input);
+  db.run("UPDATE member_claims SET expires=1 WHERE member=?", ticket.id);
+  assert.throws(() => store.login({ key: stale.key }), { code: "bad_key" });
+  store.expire();
+  assert.equal(db.one("SELECT count(*) AS n FROM member_claims").n, 0);
+  const fresh = store.join(input);
+  db.db.exec("CREATE TRIGGER busy BEFORE INSERT ON audit WHEN new.action='login' BEGIN SELECT RAISE(ABORT,'full'); END");
+  assert.throws(() => store.login({ key: fresh.key }));
+  assert.equal(db.one("SELECT key_hash IS NULL AS empty FROM members WHERE id=?", ticket.id).empty, 1);
+  assert.equal(db.one("SELECT count(*) AS n FROM member_claims").n, 1);
+  assert.equal(db.one("SELECT count(*) AS n FROM invitations WHERE subject=?", ticket.id).n, 1);
+  db.db.exec("DROP TRIGGER busy");
+  assert.equal(store.login({ key: fresh.key }).member.id, ticket.id);
+  assert.equal(db.one("SELECT count(*) AS n FROM member_claims").n, 0);
+  assert.equal(db.one("SELECT count(*) AS n FROM invitations WHERE subject=?", ticket.id).n, 0);
 });

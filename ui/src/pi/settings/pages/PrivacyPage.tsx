@@ -3,7 +3,7 @@
  *
  * Status legend:
  *   o Privacy mode: local pref (prefs.privacyMode), redacts only local render layer, never touches device data;
- *   * Anonymous install telemetry / Block images: writes global settings.json via settings_set (enableInstallTelemetry /
+ *   * Anonymous install telemetry / Block images: writes global settings.json via profile.update (enableInstallTelemetry /
  *      images.blockImages); prompts to restart pi on success, rolls back with reason on failure.
  *   ~ Data location / Delete records with session: still read-only (not in write-bridge allowlist).
  *   o Local history retention / Import settings / Clear local cache: browser-side, effective and persisted immediately.
@@ -54,7 +54,7 @@ export function PrivacyPage() {
   const { p, prefs, act } = useSettings()
   const { relay } = p
   const settingsDoc = useSettingsDocument(relay)
-  const writer = useSettingsWriter(relay)
+  const writer = useSettingsWriter(relay, settingsDoc)
   const writeHint = readOnlyHintOf(settingsDoc, writer)
   const writeDisabled = !writer.canWrite || settingsDoc.phase !== "ready" || writer.saving !== null
   const installTelemetry = effectiveSettingsBoolOf(settingsDoc.data, writer.applied, "enableInstallTelemetry")

@@ -3,6 +3,7 @@
 // real relay, feeds its emitted room_attention frames and room_list snapshots verbatim
 // into the UI seed/merge helpers (same order as useRelay), and asserts attentionItemsOf:
 // live-frame recovery, snapshot recovery, dual-path dedup, and no resurrection after clear.
+import { observeRoster, rosterQuery } from "./helpers/observe-roster.cjs"
 import test from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -54,8 +55,9 @@ function client(port) {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/`)
   const frames = []
   const waiters = []
+  const observe = observeRoster()
   ws.on("message", (data) => {
-    const msg = JSON.parse(data.toString())
+    const msg = observe(JSON.parse(data.toString()))
     frames.push(msg)
     for (const w of [...waiters]) {
       if (!w.pred(msg)) continue
@@ -107,7 +109,7 @@ function client(port) {
 async function local(relay) {
   const c = client(relay.localPort)
   await c.opened
-  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN })
+  c.send({ type: "auth", proto: 5, role: "local", token: LOCAL_TOKEN })
   await c.type("auth_result")
   c.send({ type: "room_register", room: { id: ROOM, label: "t", cwd: "/tmp", epoch: 1, instance: "inst-a" } })
   await c.type("room_registered")
@@ -172,8 +174,8 @@ test("real relay frames -> UI seed merge chain: live frame / snapshot / dual-pat
   trackerA = seedRoomTurnEnds(trackerA, [parsed.seed], CURRENT)
 
   // Roster snapshot from real relay parsed into UI rooms, asserting resulting attention item
-  v.send({ type: "list_rooms" })
-  const list1 = await v.type("room_list")
+  v.send(rosterQuery())
+  const list1 = await v.type("roster")
   const rooms = parseRooms(list1.rooms)
   const itemsA = turnItems(trackerA, rooms)
   assert.equal(itemsA.length, 1, "live frame seed restores one other-room turn end")
@@ -217,8 +219,8 @@ test("real relay frames -> UI seed merge chain: live frame / snapshot / dual-pat
   assert.equal(turnItems(trackerB, rooms).length, 0, "item removed after clear (path B)")
 
   // No resurrection: subsequent roster snapshot has null summary and empty seeds
-  v.send({ type: "list_rooms" })
-  const list2 = await v.type("room_list", f => f.rooms.some(r => r.id === ROOM && r.lastTurnEnd === null))
+  v.send(rosterQuery())
+  const list2 = await v.type("roster", f => f.rooms.some(r => r.id === ROOM && r.lastTurnEnd === null))
   assert.equal(roomTurnSeedsOf(list2.rooms).length, 0, "cleared snapshot yields no seeds")
   trackerA = applyRoster(trackerA, list2.rooms, CURRENT)
   trackerB = applyRoster(trackerB, list2.rooms, CURRENT)
@@ -235,7 +237,7 @@ test("P9 A: web handshake declares room.dialogs; room_waiting reduces into waiti
   // Capability declarations (matching protocol §3.2)
   const caps = authFrame(VIEWER_TOKEN).caps
   assert.ok(caps.includes("room.dialogs"), "web client declares room.dialogs")
-  assert.ok(caps.includes("session.purge"), "web client declares session.purge (P9 B)")
+  assert.equal(authFrame(VIEWER_TOKEN).proto, 5, "deletion updates belong to the v5 protocol")
 
   // Same order as useRelay's room_waiting branch: parseRooms and full-replace room waiting fields
   const applyWaiting = (rooms, frame) => {

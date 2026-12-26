@@ -1,3 +1,4 @@
+import type { PiDeviceListedSession } from "../model/sidebarSource.ts"
 /**
  * P11 unified left sidebar (desktop) shared contract — the single sidebar component, cursor style only (light/dark token sets).
  *
@@ -111,6 +112,9 @@ export interface PiSidebarDevice {
 }
 
 export interface PiSidebarSession {
+  /** The long-press card keeps this exact selection even if the index
+   * refreshes before the user chooses a menu action. */
+  source?: PiDeviceListedSession
   /** Stable local key = deviceId::roomId/sessionId (for pin/archive persistence) */
   key: string
   id: string
@@ -199,12 +203,12 @@ export interface PiSidebarSearchBodyHit {
 /**
  * Body-search block for the search surfaces (A-3): the host runs the search
  * on the selected device and hands down display-ready state. Body search
- * covers that one device's plaintext session files; encrypted rooms are
- * excluded by the relay and surface through the note (partial results).
+ * requires a deliberate action and gives file coverage with each page.
  */
 export interface PiSidebarSearchBody {
   deviceName: string
-  phase: "searching" | "done" | "error"
+  phase: "ready" | "unavailable" | "searching" | "done" | "error"
+  action?: string
   hits: PiSidebarSearchBodyHit[]
   /** Status line: searching / error / partial / truncated / not found. */
   note?: string
@@ -214,7 +218,7 @@ export interface PiSidebarSearchState {
   open: boolean
   query: string
   results?: PiSidebarSearchResult[]
-  older?: "ready" | "loading" | "more" | "done" | "error"
+  older?: "ready" | "loading" | "more" | "done" | "error" | "limit"
   /** A-3: body match blocks (supplied by host after searching bodies on selected device; omitted = no body group) */
   body?: PiSidebarSearchBody
 }
@@ -233,7 +237,7 @@ export interface PiSidebarData {
   online: boolean
   devices: PiSidebarDevice[]
   selectedDeviceId: string | null
-  sessionPage?: { loaded: number; total: number; loading: boolean; hasMore: boolean }
+  sessionPage?: { loaded: number; total: number; loading: boolean; hasMore: boolean; error?: string }
   /** Device menu open state (controlled, host/component state) */
   deviceMenuOpen?: boolean
   groups: PiSidebarGroup[]
@@ -258,6 +262,7 @@ export interface PiSidebarActions {
   newSession: () => void
   selectDevice: (deviceId: string) => void
   loadMoreSessions?: (deviceId: string) => void
+  retrySessions?: (deviceId: string) => void
   toggleDeviceMenu?: (open?: boolean) => void
   addDevice?: () => void
   openDeviceHub?: () => void
@@ -280,6 +285,7 @@ export interface PiSidebarActions {
   closeSearch: () => void
   setSearchQuery?: (query: string) => void
   searchOlderSessions?: () => void
+  searchContent?: () => void
   /** A-3: open a body match (by hit id; host retains last page of hits and navigates to session) */
   selectBodyHit?: (hitId: string) => void
   openSettings: () => void

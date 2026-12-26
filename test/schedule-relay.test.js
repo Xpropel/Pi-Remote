@@ -3,6 +3,7 @@
 // delivery success/failure transitions and inbox ledger updates, offline deferral, restart recovery,
 // and remote_message_failed delivery failure handling.
 "use strict";
+const { observeRoster } = require("./helpers/observe-roster.cjs");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -14,7 +15,7 @@ const { startRelay } = require("../relay/server.js");
 const LOCAL_TOKEN = ["sched", "local", "token"].join("-");
 const VIEWER_TOKEN = ["sched", "viewer", "token"].join("-");
 const R1 = "room-sched-1";
-const CAPS = ["err.v4", "msg.cid", "room.schedule", "room.inbox"];
+const CAPS = ["err.v5", "msg.cid", "room.schedule", "room.inbox"];
 
 function tmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "pi-remote-sched-relay-"));
@@ -41,8 +42,9 @@ function client(port) {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/`);
   const frames = [];
   const waiters = [];
+  const observe = observeRoster()
   ws.on("message", (data) => {
-    const msg = JSON.parse(data.toString());
+    const msg = observe(JSON.parse(data.toString()));
     frames.push(msg);
     for (const w of [...waiters]) {
       if (!w.pred(msg)) continue;
@@ -86,7 +88,7 @@ function client(port) {
 async function extensionRoom(relay, roomId) {
   const c = client(relay.localPort);
   await c.opened;
-  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN });
+  c.send({ type: "auth", proto: 5, role: "local", token: LOCAL_TOKEN });
   await c.type("auth_result");
   c.send({ type: "room_register", room: { id: roomId, label: roomId, cwd: "/tmp", epoch: 1, instance: "inst-" + roomId } });
   await c.type("room_registered");
@@ -96,7 +98,7 @@ async function extensionRoom(relay, roomId) {
 async function viewer(relay, caps) {
   const v = client(relay.viewerPort);
   await v.opened;
-  const hello = { type: "auth", role: "viewer", token: VIEWER_TOKEN };
+  const hello = { type: "auth", proto: 5, role: "viewer", token: VIEWER_TOKEN };
   if (Array.isArray(caps)) hello.caps = caps;
   v.send(hello);
   const auth = await v.type("auth_result");
@@ -119,7 +121,7 @@ test("cap gating: clients without room.schedule get no schedules in room_list an
   t.after(() => relay.close());
   const ext = await extensionRoom(relay, R1);
   t.after(() => ext.close());
-  const old = await viewer(relay, ["err.v4"]);
+  const old = await viewer(relay, ["err.v5"]);
   t.after(() => old.v.close());
   const roomOld = old.auth.rooms.find((r) => r.id === R1);
   assert.ok(roomOld);
@@ -218,7 +220,7 @@ test("delivery failure: failed command ack marks entry failed and writes inbox e
 
   const upd = await v.type("schedule_update", schedUpdateWith((f) => f.schedules.some((s) => s.id === entry.id && s.state === "failed")));
   assert.equal(upd.schedules.find((s) => s.id === entry.id).retireReason, "delivery_failed");
-  const inboxUpd = await v.type("inbox_update", (f) => Array.isArray(f.upserts) && f.upserts.some((e) => e.key === `sched:${entry.id}`));
+  const inboxUpd = await v.type("roster", (f) => Array.isArray(f.upserts) && f.upserts.some((e) => e.key === `sched:${entry.id}`));
   const errEntry = inboxUpd.upserts.find((e) => e.key === `sched:${entry.id}`);
   assert.equal(errEntry.kind, "error");
   assert.equal(errEntry.subkind, "schedule");
@@ -417,7 +419,7 @@ test("final queued prompt stays unconfirmed until the matching injection result"
     }
     if (outcome === "failed") {
       await state((s) => s.state === "failed" && !s.deliveryPending && s.lastError === "Stopped");
-      await v.type("inbox_update", (f) => f.upserts.some((i) => i.key === "sched:" + e.id && i.kind === "error"));
+      await v.type("roster", (f) => f.upserts.some((i) => i.key === "sched:" + e.id && i.kind === "error"));
     } else {
       await state((s) => s.state === "retired" && s.retireReason === "max_fires" && !s.deliveryPending);
     }
@@ -455,7 +457,7 @@ test("restored timers stay bound to the original device when another host opens 
   const register = async (relay, deviceId, id) => {
     const host = client(relay.localPort);
     await host.opened;
-    host.send({ type: "auth", role: "local", token: LOCAL_TOKEN });
+    host.send({ type: "auth", proto: 5, role: "local", token: LOCAL_TOKEN });
     await host.type("auth_result");
     host.send({ type: "room_register", room: { id, deviceId, cwd: "/tmp", epoch: 1, instance: "pi-" + deviceId } });
     await host.type("room_registered");
@@ -571,7 +573,7 @@ test("a lost host receipt acknowledgement can be recovered without a second live
   const host = client(relay.localPort);
   t.after(() => host.close());
   await host.opened;
-  host.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 4, caps: ["msg.cid", "msg.receipts"] });
+  host.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 5, caps: ["msg.cid", "msg.receipts"] });
   assert.ok((await host.type("auth_result")).caps.includes("msg.receipts"));
   host.send({ type: "room_register", room: { id: R1, label: R1, epoch: 1, cwd: "/tmp", instance: "fixture" } });
   await host.type("room_registered");
@@ -621,7 +623,7 @@ for (const transition of ["anonymous-copy", "encrypted", "readonly", "deny"]) {
       if (transition === "anonymous-copy") {
         active = client(relay.localPort);
         await active.opened;
-        active.send({ type: "auth", role: "local", token: LOCAL_TOKEN });
+        active.send({ type: "auth", proto: 5, role: "local", token: LOCAL_TOKEN });
         await active.type("auth_result");
         active.send({ type: "room_register", room: { id: R1, deviceId: "another-machine", cwd: "/tmp", epoch: 1, instance: "copy" } });
         await active.type("room_registered");
@@ -648,7 +650,7 @@ for (const transition of ["anonymous-copy", "encrypted", "readonly", "deny"]) {
 async function reconnectScheduleHost(relay, instance, deviceId = "home-pc") {
   const host = client(relay.localPort);
   await host.opened;
-  host.send({ type: "auth", role: "local", token: LOCAL_TOKEN });
+  host.send({ type: "auth", proto: 5, role: "local", token: LOCAL_TOKEN });
   await host.type("auth_result");
   host.send({ type: "room_register", room: { id: R1, deviceId, cwd: "/tmp", epoch: 1, instance } });
   await host.type("room_registered");
@@ -746,7 +748,7 @@ test("receipt recovery: disk failure withholds host acknowledgement until a succ
     fs.rmSync(dir, { recursive: true, force: true });
   });
   await host.opened;
-  host.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 4, caps: ["msg.cid", "msg.receipts"] });
+  host.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 5, caps: ["msg.cid", "msg.receipts"] });
   await host.type("auth_result");
   host.send({ type: "room_register", room: { id: R1, deviceId: "home-pc", instance: "disk-outage" } });
   await host.type("room_registered");
@@ -783,7 +785,7 @@ async function replayRoom(t) {
     fs.rmSync(dir, { recursive: true, force: true });
   });
   await host.opened;
-  host.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 4, caps: ["msg.cid", "msg.receipts"] });
+  host.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 5, caps: ["msg.cid", "msg.receipts"] });
   await host.type("auth_result");
   host.send({ type: "room_register", room: { id: R1, deviceId: "desktop", instance: "resume", epoch: 2 } });
   await host.type("room_registered");

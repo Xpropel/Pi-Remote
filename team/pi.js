@@ -218,9 +218,9 @@ function runPi({ args, dir, provider, model }, job, onText, signal) {
     const proc = spawn(process.execPath, args, piOptions(dir));
     let answer, result, stopTimer, cutoff = false, size = 0;
     const rpc = body => proc.stdin.write(JSON.stringify(body) + "\n");
-    const finish = (state, text) => {
+    const finish = (state, text, issue) => {
       if (result) return;
-      result = { state, text, ...(state === "done" && cutoff ? { stopReason: "length" } : {}) };
+      result = { state, text, issue, ...(state === "done" && cutoff ? { stopReason: "length" } : {}) };
       if (state !== "done") {
         if (proc.stdin.writable) rpc({ type: "abort" });
         proc.kill("SIGTERM");
@@ -260,7 +260,7 @@ function runPi({ args, dir, provider, model }, job, onText, signal) {
         const text = event.assistantMessageEvent.delta;
         if (typeof text !== "string" || !text) return;
         size += Buffer.byteLength(text);
-        if (size > RESPONSE_BYTES) return finish("failed");
+        if (size > RESPONSE_BYTES) return finish("failed", undefined, "response_too_large");
         onText(text);
       }
       if (event.type === "message_end" && event.message?.role === "assistant") {
@@ -270,7 +270,8 @@ function runPi({ args, dir, provider, model }, job, onText, signal) {
         answer = content.filter(c => c.type === "text").map(c => c.text).join("");
       }
       if (event.type === "agent_settled") {
-        if (event.aborted || !answer?.trim() || Buffer.byteLength(answer) > RESPONSE_BYTES) return finish("failed");
+        if (event.aborted || !answer?.trim()) return finish("failed");
+        if (Buffer.byteLength(answer) > RESPONSE_BYTES) return finish("failed", undefined, "response_too_large");
         finish("done", answer);
       }
     });

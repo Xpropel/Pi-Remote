@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react"
+import { useEffect, useLayoutEffect, useRef } from "react"
 import { usePiFrame, usePiStatic } from "@/components/pi/shared"
 import type { PiTheme } from "@/components/pi/shared/viewport"
 import { hasHubDeepLink, readDeviceHubPicked, shouldAutoOpenDeviceHub } from "@/pi/model/deviceHub"
@@ -21,6 +21,12 @@ import type { PiAppProps, PiVariant } from "./types"
 export function PiAppBody(props: PiAppProps & { variant: PiVariant; theme?: PiTheme }) {
   const { variant, theme, ...app } = props
   const { relay, ui, act } = app
+  const historyEpoch = useRef(relay.historyEpoch)
+  useLayoutEffect(() => {
+    if (historyEpoch.current === relay.historyEpoch) return
+    historyEpoch.current = relay.historyEpoch
+    act.clearSessionViews()
+  }, [relay.historyEpoch, act])
   /** Last processed signal timestamp (dedupes so StrictMode double-effects only call newSession once) */
   const handledPurgeAt = useRef(0)
   // Stale signals are only marked consumed without navigating (low-severity UI bug: late signal hijacking view to new-session).

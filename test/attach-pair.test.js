@@ -104,7 +104,7 @@ async function createPairCode(relay, name) {
   const c = client(relay.viewerPort);
   try {
     await c.opened;
-    c.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN });
+    c.send({ type: "auth", role: "viewer", proto: 5, token: VIEWER_TOKEN });
     assert.equal((await c.type("auth_result")).ok, true);
     c.send({ type: "pair_create", id: "pc-e2e", adminToken: ADMIN_TOKEN, name });
     const ack = await c.type("ack", (f) => f.id === "pc-e2e");
@@ -165,7 +165,7 @@ test("attach --pair with real relay: key pairing persists to disk and key file p
   local.send({
     type: "auth",
     role: "local",
-    proto: 4,
+    proto: 5,
     caps: ["crypto.auth"],
     client: { kind: "attach-test", version: "test" },
     deviceId: cfg.deviceId,
@@ -200,4 +200,94 @@ test("attach --pair with real relay: invalid pairing code exits 1 without writin
   assert.equal(rc, 1);
   assert.match(errs.join("\n"), /pair_invalid/);
   assert.equal(fs.existsSync(envPath), false, "failed pairing must not write a token file");
+});
+
+test("a real paired attach reports its own current key on login, on rotation and on reconnect, then withdraws on loss", async t => {
+  const dir = fs.realpathSync.native(tmpDir());
+  const relay = await startRelay({
+    localHost: "127.0.0.1", viewerHost: "127.0.0.1", localPort: 0, viewerPort: 0,
+    dataDir: path.join(dir, "rooms"), accountsDir: path.join(dir, "accounts"), quiet: true,
+    localToken: LOCAL_TOKEN, viewerToken: VIEWER_TOKEN, adminToken: ADMIN_TOKEN, perMessageDeflate: false,
+  });
+  let ctl;
+  t.after(async () => {
+    ctl?.shutdown();
+    await relay.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const until = async predicate => {
+    const deadline = Date.now() + 3500;
+    while (!predicate()) {
+      if (Date.now() > deadline) assert.fail("The paired host did not acknowledge the current key in time");
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  };
+  const envPath = path.join(dir, ".env");
+  const profile = path.join(dir, "profile");
+  const project = path.join(dir, "work");
+  fs.mkdirSync(profile);
+  fs.mkdirSync(project);
+  const env = { HOME: dir, PI_CODING_AGENT_DIR: profile };
+  const relayUrl = "ws://127.0.0.1:" + relay.localPort;
+  const code = await createPairCode(relay, "test host");
+  const rc = await attach.pairMain({ pair: code, relay: relayUrl }, envPath, {
+    env, WebSocketImpl: WebSocket, writeOut() {}, writeErr() {}, timeoutMs: 3000,
+  });
+  assert.equal(rc, 0);
+  const { deviceId, accountId } = attach.loadConfig(envPath, env);
+  const keyFilePath = path.join(dir, "pi-remote-device.key.json");
+  const deviceKeys = attach.loadDeviceKeys(keyFilePath);
+  const local = () => relay.devices.get(deviceId)?.conn;
+  let reports = 0;
+  ctl = new attach.AttachController({
+    env, accountId, deviceId, relay: relayUrl, projects: [project], sessionAccess: "projects",
+    keyFilePath, deviceKeys, agentDir: profile, attachFile: path.join(profile, "window.json"),
+    exitHome: dir, status: false, writeOut() {}, exit() {}, WebSocketImpl: WebSocket,
+  });
+  const send = ctl.send.bind(ctl);
+  ctl.send = frame => {
+    if (frame.type === "ack_report") {
+      reports++;
+      assert.equal(ctl.authed && ctl.authMode === "key", true);
+      assert.deepEqual(Object.keys(frame).sort(), ["ackFp", "type"]);
+    }
+    return send(frame);
+  };
+  const first = attach.keyFingerprint(deviceKeys.contentKeys[accountId]);
+  ctl.connect();
+  await until(() => local()?._state.ackFp === first);
+  const initial = local();
+  assert.equal(reports, 1);
+  ctl.checkLiveness();
+  ctl.checkLiveness();
+  assert.equal(reports, 1);
+  const fresh = crypto.randomBytes(32);
+  const second = attach.keyFingerprint(fresh);
+  const next = attach.storeAccountAck(keyFilePath, accountId, fresh.toString("base64"));
+  ctl.checkLiveness();
+  await until(() => local()?._state.ackFp === second);
+  assert.equal(local() === initial, true);
+  assert.equal(reports, 2);
+  // Reconnect from scratch on the same identity. This must not reuse a
+  // previous socket's reported state, even when the ACK has not changed.
+  ctl.ws.terminate();
+  await until(() => local() && local() !== initial && local()._state.ackFp === second);
+  assert.equal(reports, 3);
+  const reconnected = local();
+  delete next.contentKeys[accountId];
+  attach.writeDeviceKeyFile(keyFilePath, next);
+  ctl.checkLiveness();
+  await until(() => local() && local() !== reconnected && local()._state.auth === "key");
+  assert.equal(!!local()._state.ackFp, false);
+  assert.equal(ctl.archiveAckKey(), null);
+  assert.equal(reports, 3);
+  attach.storeAccountAck(keyFilePath, accountId, fresh.toString("base64"));
+  ctl.checkLiveness();
+  await until(() => local()?._state.ackFp === second);
+  assert.equal(reports, 4);
+  fs.unlinkSync(keyFilePath);
+  ctl.checkLiveness();
+  await until(() => !local());
+  assert.equal(ctl.closing, true);
+  assert.equal(ctl.archiveAckKey(), null);
 });

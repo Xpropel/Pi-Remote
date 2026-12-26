@@ -133,7 +133,7 @@ test("settings Restart Pi loop wiring: Context / Hooks / feedback bar / rail / c
   assert.match(contextSrc, /export function useOptionalSettings/)
 
   const writeHooksSrc = read("ui/src/pi/settings/pages/settingsWriteHooks.ts")
-  assert.match(writeHooksSrc, /export function clearSettingsOverlayTarget/)
+  assert.match(writeHooksSrc, /profileRestarts\.set\(target, false, startedAt\)/)
   assert.match(writeHooksSrc, /export function notifySettingsPiRestarted/)
   assert.match(writeHooksSrc, /export function useSettingsPendingRestart/)
   assert.match(writeHooksSrc, /SETTINGS_RESTART_APPLIED_TEXT/)
@@ -165,14 +165,15 @@ test("settings Restart Pi loop wiring: Context / Hooks / feedback bar / rail / c
   for (const src of [modelSrc, mobileModelSrc]) {
     assert.match(src, /title=\{t\("Restart Pi"\)\}/)
     assert.match(src, /topWriteHint/)
-    assert.match(src, /!modelsLoading && modelsConfigQuery\.phase !== "loading"/)
-    assert.ok(src.indexOf('title={t("Refresh model catalog")}') < src.indexOf('title={t("Restart Pi")}'))
+    assert.match(src, /<ModelCatalog[\s\S]*?title=\{t\("Restart Pi"\)\}[\s\S]*?<\/ModelCatalog>/)
   }
 
   const extSrc = read("ui/src/pi/settings/pages/ExtensionsPage.tsx")
   const mobileExtSrc = read("ui/src/pi/settings/mobile/pages/ExtensionsPage.tsx")
-  assert.match(extSrc, /<SettingsWriteNote feedback=\{mcpFeedback\} \/>/)
-  assert.match(mobileExtSrc, /<MobileSettingsWriteNote feedback=\{mcpFeedback\} \/>/)
+  for (const source of [extSrc, mobileExtSrc]) assert.match(source, /<McpServers \/>/)
+  const saved = read("ui/src/pi/settings/pages/McpServers.tsx")
+  assert.match(saved, /if \(data\.restartRequired\) profileRestarts\.set\(settingsTargetOf\(relay, target\.deviceId\), true\)/)
+  assert.match(saved, /Saved\. Pi will use these settings on its next load\./)
 
   const devicesSrc = read("ui/src/pi/settings/pages/DevicesPage.tsx")
   assert.match(devicesSrc, /useSettingsPendingRestart/)

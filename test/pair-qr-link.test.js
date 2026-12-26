@@ -109,7 +109,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function authedViewer(relay) {
   const v = client(relay.viewerPort);
   await v.opened;
-  v.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN });
+  v.send({ type: "auth", proto: 5, role: "viewer", token: VIEWER_TOKEN });
   assert.equal((await v.type("auth_result")).ok, true);
   return v;
 }
@@ -118,7 +118,7 @@ async function authedViewer(relay) {
 async function requestLink(relay, device, deviceToken) {
   const c = client(relay.localPort);
   await c.opened;
-  const frame = { type: "pair_request", device };
+  const frame = { type: "pair_request", proto: 5, device };
   if (deviceToken) frame.deviceToken = deviceToken;
   c.send(frame);
   const result = await c.type("pair_request_result");
@@ -166,7 +166,7 @@ test("QR link end-to-end: request -> lookup -> approve -> pair_result, token wor
   const local = client(relay.localPort);
   t.after(() => local.close());
   await local.opened;
-  local.send({ type: "auth", role: "local", deviceId: paired.deviceId, deviceToken: paired.deviceToken });
+  local.send({ type: "auth", proto: 5, role: "local", deviceId: paired.deviceId, deviceToken: paired.deviceToken });
   const auth = await local.type("auth_result");
   assert.equal(auth.ok, true, JSON.stringify(auth));
   assert.equal(auth.auth, "token");
@@ -266,7 +266,7 @@ test("QR link re-pair: rejected with device_mismatch without old token, rotates 
   assert.equal(created.ok, true, JSON.stringify(created));
   const classic = client(relay.localPort);
   await classic.opened;
-  classic.send({ type: "pair", code: created.data.code, device: { id: "dev-qr-repair", name: "Old Host", platform: "darwin" } });
+  classic.send({ type: "pair", proto: 5, code: created.data.code, device: { id: "dev-qr-repair", name: "Old Host", platform: "darwin" } });
   const first = await classic.type("pair_result");
   assert.equal(first.ok, true, JSON.stringify(first));
   const t1 = first.deviceToken;
@@ -316,12 +316,12 @@ test("R-1: empty viewer token is rejected when viewerToken is unconfigured (empt
   const v = client(relay.viewerPort);
   t.after(() => v.close());
   await v.opened;
-  v.send({ type: "auth", role: "viewer", token: "" });
+  v.send({ type: "auth", proto: 5, role: "viewer", token: "" });
   const auth = await v.type("auth_result");
   assert.equal(auth.ok, false, "two empty strings must not authenticate (matches local legacy non-empty guard)");
 });
 
-test("R-2: purge skips session_removed broadcast when forgetSession returns false, then broadcasts on retry", () => {
+test("R-2: purge skips sessions.check broadcast when forgetSession returns false, then broadcasts on retry", () => {
   const dir = tmpDir();
   const id = "sess-r2";
   const file = path.join(dir, id + ".jsonl");
@@ -338,6 +338,7 @@ test("R-2: purge skips session_removed broadcast when forgetSession returns fals
     const rooms = {
       viewers: new Set([viewer]),
       map: new Map([[id, room]]),
+      sessionPolicy() { return { revision: "e".repeat(32) }; },
       peek(rid) { return this.map.get(rid) || null; },
       broadcastRoomList() {},
     };
@@ -354,12 +355,12 @@ test("R-2: purge skips session_removed broadcast when forgetSession returns fals
     const done1 = purgeSessions(args);
     assert.deepEqual(done1, [], "id without tombstone must not be counted in done");
     assert.equal(forgetCalls, 1);
-    assert.equal(frames.some((f) => f.type === "session_removed"), false, "must not broadcast session_removed");
+    assert.equal(frames.some((f) => f.type === "update" && f.op === "sessions.check"), false, "must not broadcast sessions.check");
 
     forgetResult = true;
     const done2 = purgeSessions(args);
     assert.deepEqual(done2, [id], "counted once forgetSession succeeds on retry");
-    assert.ok(frames.some((f) => f.type === "session_removed" && f.ids.includes(id)), "broadcasts only after retry succeeds");
+    assert.ok(frames.some((f) => f.type === "update" && f.op === "sessions.check" && f.data.removed.includes(id)), "broadcasts only after retry succeeds");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -41,9 +41,10 @@ export type ArchiveMessage = {
 
 export type ArchiveSession = {
   id: string
+  clearedAt?: number
   cwd?: string
   name?: string | null
-  firstMessage?: string | null
+  firstMessage?: string | null | { enc: 1; ct: string }
   messageCount?: number
   lastModel?: SessionLastModel | null
   lastThinkingLevel?: string | null

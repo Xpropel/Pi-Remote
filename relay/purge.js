@@ -5,10 +5,11 @@
  * A device confirmation authorizes relay cleanup for this account and
  * device only. Record unfinished work before removing a copy. Reconcile
  * metadata even if transcript storage is temporarily unavailable. Clients
- * receive session_removed only after every store has committed the change.
+ * receive a removal update only after every store has committed the change.
  */
 const fs = require("node:fs");
-const { broadcast, hasCap } = require("./wire");
+const { broadcast } = require("./wire");
+const { announce } = require("./api/lifecycle");
 const { discardPreview, updateWatchers } = require("./previewRequests");
 const { log, safeId } = require("./util");
 
@@ -67,7 +68,7 @@ function purgeSessions({ accountId, deviceId, ids, rooms, store, devices, index,
   // A confirmation also invalidates queued archive replays. An unrelated
   // disk error may keep the transcript on disk for longer.
   if (journal) for (const id of candidates) {
-    deviceRecord?.archives?.delete(id);
+    rooms.archiveCache?.forget(deviceRecord, id);
     discardPreview(deviceRecord?.conn, id);
     if (rooms.viewers) updateWatchers(rooms, accountId, deviceId, id, "cleanup_pending", config);
   }
@@ -98,7 +99,7 @@ function purgeSessions({ accountId, deviceId, ids, rooms, store, devices, index,
       room.viewers.clear();
       rooms.map.delete(id);
     }
-    if (deviceRecord && deviceRecord.archives) deviceRecord.archives.delete(id);
+    rooms.archiveCache?.forget(deviceRecord, id);
     removed.add(id);
   }
   if (!removed.size) return [];
@@ -119,14 +120,12 @@ function purgeSessions({ accountId, deviceId, ids, rooms, store, devices, index,
   }
   if (purgedIds.length) {
     if (!metadataSaved || (journal && !journal.finish(deviceId, purgedIds, accountId))) return [];
-    // Match the viewer's SESSION_REMOVED_MAX_IDS. A full manifest may retire
-    // many more sessions than one viewer frame accepts.
-    const recipients = [...rooms.viewers].filter((viewer) => hasCap(viewer, "session.purge") &&
-      viewer._state?.accountId === accountId);
-    const batchSize = 200;
-    for (let i = 0; i < purgedIds.length; i += batchSize) {
-      broadcast(recipients, { type: "session_removed", deviceId, ids: purgedIds.slice(i, i + batchSize) }, config);
+    let published = purgedIds;
+    if (rooms.sessionPolicy?.(accountId, deviceId)?.fenced) {
+      const catalog = index.sessionCatalog(accountId, deviceId);
+      published = purgedIds.filter(id => catalog.read(id)?.deleted);
     }
+    announce(rooms, config, accountId, deviceId, "removed", published);
     rooms.broadcastRoomList();
   }
   return purgedIds;

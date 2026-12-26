@@ -1,8 +1,7 @@
-// Pi-Remote settings v2 - settings_set write bridge contract tests.
-// Pure Node: imports pure .ts modules directly, guards pages statically (no tsx/React).
-// Covers: key mapping, paired model, get_settings parsing, applied optimistic overlay,
-// save invocation, failure classification & rollback, restart hints, read-only hints,
-// schema defaults, and pending-restart overlay.
+// Personal profile mappers, read-only hints, and migration of local restart reminders.
+// End-to-end query and mutation lifecycles are exercised in ui-profiles.test.mjs.
+import { ProfileRestarts, PROFILE_RESTART_KEY } from "../ui/src/pi/settings/pages/profileRestarts.ts"
+import { isProfilePatch, isProfileData, isProfileUpdate } from "../ui/src/relay/data/contract.generated.ts"
 import test from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -20,14 +19,14 @@ const MOBILE = (name) => stripComments(read(`ui/src/pi/settings/mobile/pages/${n
 
 const DESKTOP_PAGES = {
   GeneralPage: PAGE("GeneralPage.tsx"),
-  ModelPage: PAGE("ModelPage.tsx"),
+  ModelPage: PAGE("ModelPage.tsx") + PAGE("ModelCatalog.tsx"),
   PrivacyPage: PAGE("PrivacyPage.tsx"),
   ExtensionsPage: PAGE("ExtensionsPage.tsx"),
   ApprovalPage: PAGE("ApprovalPage.tsx"),
 }
 const MOBILE_PAGES = {
   GeneralPage: MOBILE("GeneralPage.tsx"),
-  ModelPage: MOBILE("ModelPage.tsx"),
+  ModelPage: MOBILE("ModelPage.tsx") + PAGE("ModelCatalog.tsx"),
   PrivacyPage: MOBILE("PrivacyPage.tsx"),
   ExtensionsPage: MOBILE("ExtensionsPage.tsx"),
   ApprovalPage: MOBILE("ApprovalPage.tsx"),
@@ -90,6 +89,7 @@ test("write bridge allowlist: all 21 unique keys present; page mappers cover eve
     write.extensionsPatch(["/path/to/ext.ts"]),
     write.packagesPatch(["npm:pkg"]),
   ].filter(Boolean)
+  for (const edit of patches) assert.ok(isProfilePatch(edit), "UI mapper emitted a non-contract patch")
   const keys = patches.flatMap((patch) => Object.keys(write.flattenSettingsPatch(patch)))
   for (const key of write.SETTINGS_WRITE_KEYS) assert.ok(keys.includes(key), `mapper missing ${key}`)
 })
@@ -134,7 +134,7 @@ test("write bridge mappers: defaultProvider + defaultModel paired; non-negative 
   assert.equal(write.tokenBudgetPatch("reserveTokens", Number.MAX_SAFE_INTEGER + 1), null)
   assert.equal(write.tokenBudgetPatch("reserveTokens", "16384"), null)
 
-  assert.deepEqual(write.settingsSetArgs({ steeringMode: "all" }), { patch: { steeringMode: "all" } })
+  assert.equal(isProfilePatch({ defaultProvider: "alone" }), false)
 })
 
 /* ------------------------------------------------------------------ */
@@ -164,13 +164,13 @@ test("get_settings parsing: wrapped {settings} and bare object; dotted paths; mi
   assert.deepEqual(write.settingsDocumentOf(wrapped.settings), wrapped.settings, "accepts bare settings object")
   assert.deepEqual(write.settingsDocumentOf(null), {})
   assert.deepEqual(write.settingsDocumentOf("nope"), {})
-  assert.equal(write.isSettingsDocumentResponse(wrapped), true)
-  assert.equal(write.isSettingsDocumentResponse({}), true)
-  assert.equal(write.isSettingsDocumentResponse({ settings: {} }), true)
-  assert.equal(write.isSettingsDocumentResponse(undefined), false, "empty reply must not be treated as empty settings")
-  assert.equal(write.isSettingsDocumentResponse(null), false)
-  assert.equal(write.isSettingsDocumentResponse({ settings: [] }), false)
-
+  const profile = { ...wrapped, workspace: null, projectOverride: null, deviceId: "desk", revision: "f".repeat(32) }
+  assert.equal(isProfileData(profile), false, "a live profile always includes launcher and idle timeout")
+  const complete = { ...profile, settings: { ...wrapped.settings, piRemote: { launcher: "tmux", idleTimeoutMinutes: 30 } } }
+  assert.equal(isProfileData(complete), true)
+  for (const bad of [wrapped, null, [], {}, { ...complete, settings: [] }, { ...complete, revision: undefined }]) {
+    assert.equal(isProfileData(bad), false)
+  }
   assert.equal(write.effectiveSettingsBoolOf(wrapped, {}, "images.autoResize"), false)
   assert.equal(write.effectiveSettingsIntOf(wrapped, {}, "compaction.keepRecentTokens"), 20000)
   assert.equal(write.effectiveSettingsDeliveryModeOf(wrapped, {}, "steeringMode"), "all")
@@ -196,12 +196,13 @@ test("applied optimistic overlay: avoids reverting to stale get_settings after w
   assert.equal(write.effectiveSettingsBoolOf(data, next, "compaction.enabled"), false)
   assert.equal(write.settingsValueOf(data, "images.autoResize"), true, "source data is not mutated")
 
-  // Page captures optimistic snapshot first; hook calls setOptimistic(before) to roll back on error.
+  // A rejected write must reveal the unchanged profile immediately.
   const before = write.mergeSettingsApplied({}, { steeringMode: "all" })
   const optimistic = write.mergeSettingsApplied(before, write.flattenSettingsPatch(write.steeringModePatch("one-at-a-time")))
   assert.equal(optimistic.steeringMode, "one-at-a-time")
   assert.equal(before.steeringMode, "all", "before snapshot stays unchanged")
-  assert.match(HOOK_SOURCE, /setOptimistic\(before\)/, "write failure must restore pre-save snapshot")
+  assert.match(HOOK_SOURCE, /const current = saving && edit\?\.address === address \? edit : null/, "optimistic changes only apply while a save is in flight")
+  assert.match(HOOK_SOURCE, /applied: current\?\.applied \?\? NONE/)
 })
 
 test("missing-key defaults: pi schema defaults are displayed and editable while explicit values win", () => {
@@ -255,7 +256,7 @@ test("missing-key defaults: pi schema defaults are displayed and editable while 
   assert.equal(write.settingsValueOf(empty, "enableSkillCommands"), undefined, "defaults affect display only, not source data")
 })
 
-test("overlay persistence: persists writes and prefers written values when revisiting the page", () => {
+test("restart reminders preserve the original owner even if the active room changes", () => {
   const target = write.settingsOverlayTargetKey({ deviceId: "Mac", roomId: "pi-remote-e2e" })
   // Settings file is device-global: switching rooms on the same device shares overlay; switching devices isolates it.
   assert.equal(
@@ -269,141 +270,73 @@ test("overlay persistence: persists writes and prefers written values when revis
     write.settingsOverlayTargetKey({ roomId: "r2" }),
     "isolates by room when no deviceId is present",
   )
-  const written = { "images.blockImages": false, enableSkillCommands: false, "compaction.reserveTokens": 0 }
-  const book = write.recordSettingsOverlayApplied({}, target, written, { writtenAt: 1234 })
-  assert.deepEqual(write.settingsOverlayAppliedOf(book, target), written)
+})
 
-  // Simulate localStorage serialize/deserialize when leaving and returning to the page.
-  const restored = write.settingsOverlayBookOf(write.settingsOverlayEnvelopeOf(book))
-  assert.deepEqual(restored, book)
-  assert.deepEqual(write.settingsOverlayAppliedOf(restored, target), written)
+function memory() {
+  const data = new Map()
+  return { getItem: key => data.get(key) ?? null, setItem: (key, value) => data.set(key, value) }
+}
 
-  // Running pi reports stale values, but overlay wins for display.
-  const stale = { settings: { images: { blockImages: true }, enableSkillCommands: true, compaction: { reserveTokens: 16384 } } }
-  const applied = write.settingsOverlayAppliedOf(restored, target)
-  assert.equal(write.effectiveSettingsBoolOf(stale, applied, "images.blockImages"), false)
-  assert.equal(write.effectiveSettingsBoolOf(stale, applied, "enableSkillCommands"), false)
-  assert.equal(write.effectiveSettingsIntOf(stale, applied, "compaction.reserveTokens"), 0)
-  // Unwritten keys still come from get_settings.
-  assert.equal(write.effectiveSettingsBoolOf(stale, applied, "images.autoResize"), true)
-
-  // Accept only valid allowlisted values; reject malformed JSON and polluted keys.
-  assert.deepEqual(
-    write.settingsOverlayBookOf(JSON.stringify({ v: 1, entries: { [target]: { applied: { evil: true } } } })),
-    {},
-  )
-  assert.deepEqual(write.settingsOverlayBookOf("not json"), {})
+test("existing pending changes migrate to reminders without storing or reapplying device content", () => {
+  const storage = memory()
+  const target = write.settingsOverlayTargetKey({ relayId: "test", accountId: "one", deviceId: "Mac" })
+  const unrelated = write.settingsOverlayTargetKey({ relayId: "test", accountId: "two", deviceId: "Mac" })
+  const original = JSON.stringify({ v: 1, entries: {
+    [target]: { applied: { "images.blockImages": false, skills: ["/private/test"] }, writtenAt: 5 },
+    [unrelated]: { applied: { "images.blockImages": true }, restartRequired: false, writtenAt: 6 },
+  } })
+  storage.setItem(write.SETTINGS_OVERLAY_STORAGE_KEY, original)
+  const reminders = new ProfileRestarts(() => storage)
+  assert.equal(reminders.pending(target), true)
+  assert.equal(reminders.pending(unrelated), false)
+  assert.equal(storage.getItem(PROFILE_RESTART_KEY), null)
+  reminders.set(unrelated, true, 20)
+  reminders.set(target, false, 25)
+  assert.equal(storage.getItem(write.SETTINGS_OVERLAY_STORAGE_KEY), original)
+  assert.doesNotMatch(storage.getItem(PROFILE_RESTART_KEY), /private|blockImages|skills/)
+  const restored = new ProfileRestarts(() => storage)
+  assert.equal(restored.pending(target), false)
+  assert.equal(restored.pending(unrelated), true)
+  assert.deepEqual(write.settingsOverlayBookOf("not JSON"), {})
   assert.deepEqual(write.settingsOverlayBookOf(null), {})
-  assert.deepEqual(
-    write.settingsOverlayBookOf('{"v":1,"entries":{"__proto__":{"applied":{"enableSkillCommands":false}}}}'),
-    {},
-    "must not pollute prototype with dirty target keys",
-  )
-  assert.deepEqual(
-    write.recordSettingsOverlayApplied({}, target, { "images.blockImages": "no", "compaction.reserveTokens": -1 }),
-    {},
-  )
+  assert.deepEqual(write.settingsOverlayBookOf('{"v":1,"entries":{"__proto__":{"applied":{"enableSkillCommands":false}}}}'), {})
+  assert.deepEqual(write.settingsOverlayBookOf(JSON.stringify({ v: 1, entries: {
+    [target]: { applied: { "images.blockImages": "no", "compaction.reserveTokens": -1, unknown: true } },
+  } })), {})
 })
 
-test("overlay reconciliation: keeps stale pending values and clears on matching get_settings value, default, or version change", () => {
-  const target = write.settingsOverlayTargetKey({ deviceId: "Mac" })
-  const stillOld = { settings: { enableSkillCommands: true, hideThinkingBlock: false } }
-  let book = write.recordSettingsOverlayApplied({}, target, { enableSkillCommands: false })
-  let result = write.reconcileSettingsOverlay({ book, target, data: stillOld })
-  assert.deepEqual(result.pending, ["enableSkillCommands"], "running pi still holds old value -> keep overlay")
-  assert.deepEqual(result.cleared, [])
-  assert.equal(result.book, book, "no change reuses same reference")
-
-  // After pi restart, get_settings returns new value -> clear overlay entry.
-  result = write.reconcileSettingsOverlay({ book, target, data: { settings: { enableSkillCommands: false } } })
-  assert.deepEqual(result.cleared, ["enableSkillCommands"])
-  assert.deepEqual(result.pending, [])
-  assert.deepEqual(result.book, {}, "removes target entry when all keys converge")
-
-  // Written value equals pi default while key absent from get_settings -> converged.
-  book = write.recordSettingsOverlayApplied({}, target, { enableSkillCommands: true, hideThinkingBlock: false })
-  result = write.reconcileSettingsOverlay({ book, target, data: { settings: {} } })
-  assert.deepEqual(result.cleared.sort(), ["enableSkillCommands", "hideThinkingBlock"])
-
-  // Non-default value with key absent -> still pending restart.
-  book = write.recordSettingsOverlayApplied({}, target, { enableSkillCommands: false })
-  result = write.reconcileSettingsOverlay({ book, target, data: { settings: {} } })
-  assert.deepEqual(result.pending, ["enableSkillCommands"])
-
-  // Partial convergence: keep only unconverged keys.
-  book = write.recordSettingsOverlayApplied({}, target, { enableSkillCommands: false, hideThinkingBlock: true })
-  result = write.reconcileSettingsOverlay({
-    book,
-    target,
-    data: { settings: { enableSkillCommands: false, hideThinkingBlock: false } },
-  })
-  assert.deepEqual(result.cleared, ["enableSkillCommands"])
-  assert.deepEqual(result.pending, ["hideThinkingBlock"])
-  assert.deepEqual(result.book[target].applied, { hideThinkingBlock: true })
-
-  // Extension or pi version change -> invalidate entry.
-  book = write.recordSettingsOverlayApplied({}, target, { enableSkillCommands: false }, { hostVersion: "pi:1.3.0|ext:4.0.0" })
-  result = write.reconcileSettingsOverlay({
-    book,
-    target,
-    data: stillOld,
-    hostVersion: "pi:1.3.0|ext:4.0.1",
-  })
-  assert.equal(result.versionChanged, true)
-  assert.deepEqual(result.cleared, ["enableSkillCommands"])
-  assert.deepEqual(result.book, {})
-
-  // Same version: keep pending and persist version for next check.
-  result = write.reconcileSettingsOverlay({
-    book,
-    target,
-    data: stillOld,
-    hostVersion: "pi:1.3.0|ext:4.0.0",
-  })
-  assert.equal(result.versionChanged, false)
-  assert.deepEqual(result.pending, ["enableSkillCommands"])
-  assert.equal(result.book[target].hostVersion, "pi:1.3.0|ext:4.0.0")
-
-  assert.equal(write.settingsHostVersionOf({ piVersion: "1.3.0", extensionVersion: "4.0.0" }), "pi:1.3.0|ext:4.0.0")
-  assert.equal(write.settingsHostVersionOf({}), "")
-  assert.equal(write.settingsReadErrorOf({ settings: {}, error: "boom" }), "boom")
-  assert.equal(write.settingsReadErrorOf({ settings: {} }), "")
+test("a restart that began before a newer edit cannot clear that edit's reminder", () => {
+  const storage = memory()
+  const one = new ProfileRestarts(() => storage)
+  const two = new ProfileRestarts(() => storage)
+  const target = write.settingsOverlayTargetKey({ deviceId: "test" })
+  one.set(target, true, 100)
+  two.set(target, true, 120)
+  one.set(target, false, 110)
+  assert.equal(new ProfileRestarts(() => storage).pending(target), true)
+  one.set(target, false, 130)
+  assert.equal(new ProfileRestarts(() => storage).pending(target), false)
 })
 
-/* ------------------------------------------------------------------ */
-/* Success response / failure codes                                    */
-/* ------------------------------------------------------------------ */
+test("the browser keeps a restart reminder in memory when preferences are unavailable", () => {
+  const reminders = new ProfileRestarts(() => null)
+  const target = write.settingsOverlayTargetKey({ deviceId: "test" })
+  reminders.set(target, true, 1)
+  assert.equal(reminders.pending(target), true)
+  reminders.set(target, false, 2)
+  assert.equal(reminders.pending(target), false)
+})
 
-test("settings_set success response: flat dotted applied, restartRequired, reloadHint; rejects malformed responses", () => {
-  const result = write.settingsSetResultOf({
-    ok: true,
-    applied: { steeringMode: "all", "compaction.reserveTokens": 16384 },
-    restartRequired: true,
-    restartReason: "Running pi reads settings from memory",
-    reloadHint: "Takes effect after restarting pi. Run /reload in the local TUI to reload settings and extensions.",
-  })
-  assert.deepEqual(result, {
-    ok: true,
-    applied: { steeringMode: "all", "compaction.reserveTokens": 16384 },
-    restartRequired: true,
-    restartReason: "Running pi reads settings from memory",
-    reloadHint: "Takes effect after restarting pi. Run /reload in the local TUI to reload settings and extensions.",
-  })
-  assert.equal(write.SETTINGS_WRITE_OK_TEXT, "Saved. Takes effect after restarting pi")
-  assert.match(write.SETTINGS_WRITE_RELOAD_FALLBACK, /Takes effect after restarting pi/)
-  assert.match(write.SETTINGS_WRITE_RELOAD_FALLBACK, /\/reload/)
-
-  // Nested applied is also accepted; missing restartReason/reloadHint are left empty.
-  assert.deepEqual(write.settingsSetResultOf({ ok: true, applied: { compaction: { enabled: false } } }).applied, {
-    "compaction.enabled": false,
-  })
-  const minimal = write.settingsSetResultOf({ ok: true })
-  assert.equal(minimal.restartRequired, false)
-  assert.equal(minimal.restartReason, "")
-  assert.equal(minimal.reloadHint, "")
-
-  for (const bad of [null, undefined, {}, { ok: false }, { ok: "true" }, "ok", []]) {
-    assert.equal(write.settingsSetResultOf(bad), null, `bad response must not count as success: ${JSON.stringify(bad)}`)
+test("a save requires a full profile, flat applied leaves, and explicit restart status", () => {
+  const update = {
+    deviceId: "desk", workspace: null, projectOverride: null, revision: "a".repeat(32),
+    settings: { piRemote: { launcher: "tmux", idleTimeoutMinutes: 20 }, images: { blockImages: true } },
+    applied: { "images.blockImages": true }, restartRequired: false,
+  }
+  assert.equal(isProfileUpdate(update), true)
+  for (const bad of [null, [], { ok: true }, { ...update, restartRequired: undefined }, { ...update, applied: {} },
+    { ...update, applied: { images: { blockImages: true } } }, { ...update, revision: "" }]) {
+    assert.equal(isProfileUpdate(bad), false)
   }
 })
 
@@ -428,7 +361,9 @@ test("failure classification: legacy unknown_command -> extension update require
   assert.match(internal.text, /No changes made/)
   const unknown = write.settingsFailureOf(Object.assign(new Error("lost"), { code: "result_unknown" }))
   assert.equal(unknown.kind, "unknown_result")
-  assert.match(unknown.text, /Restart pi to confirm/)
+  assert.match(unknown.text, /Check the latest settings/)
+  assert.equal(write.settingsFailureOf({ code: "already_applied" }).kind, "already_applied")
+  assert.equal(write.settingsFailureOf({ code: "revision_conflict" }).kind, "conflict")
 
   const plain = write.settingsFailureOf(new Error("Network disconnected"))
   assert.equal(plain.kind, "error")
@@ -468,28 +403,14 @@ test("read-only hint: offline / read error / unsupported / loading; null when wr
 /* Save invocation / page wiring                                       */
 /* ------------------------------------------------------------------ */
 
-test("save invocation: sole entrypoint is settings_set + { patch }, displaying restart note on success", () => {
-  assert.match(HOOK_SOURCE, /settingsRunCommand\(relayRef\.current, "settings_set", settingsSetArgs\(patch\)\)/)
-  assert.match(HOOK_SOURCE, /setFeedback\(\{[\s\S]*SETTINGS_WRITE_OK_TEXT/)
-  assert.match(HOOK_SOURCE, /result\.reloadHint \|\| SETTINGS_WRITE_RELOAD_FALLBACK/)
-  assert.match(HOOK_SOURCE, /settingsSetResultOf\(data\)/)
+test("profile updates use the revision the user saw and only persist restart reminders", () => {
+  assert.match(HOOK_SOURCE, /source\.update\(target, revision, patch\)/)
+  assert.match(HOOK_SOURCE, /if \(result\.restartRequired\) profileRestarts\.set\(restartTarget, true\)/)
+  assert.match(HOOK_SOURCE, /SETTINGS_WRITE_OK_TEXT/)
   assert.match(HOOK_SOURCE, /settingsFailureOf\(error\)/)
   assert.match(HOOK_SOURCE, /useSettingsDocument/)
-  assert.match(HOOK_SOURCE, /run\("get_settings"\)/)
-  // On revisit: non-empty overlay shows pending-restart note rather than silent stale values.
   assert.match(HOOK_SOURCE, /writer\.pendingRestart \? SETTINGS_WRITE_PENDING_RESTART_TEXT : null/)
-  // Overlay uses its own key; local prefs (SETTINGS_STORAGE_KEY) stay in SettingsContext.
-  assert.match(HOOK_SOURCE, /SETTINGS_OVERLAY_STORAGE_KEY/)
-  assert.doesNotMatch(stripComments(HOOK_SOURCE), /SETTINGS_STORAGE_KEY/, "device settings must not write local prefs")
-  // Failure paths (bad_args, offline, etc.) must never persist optimistic values into overlay.
-  const catchStart = HOOK_SOURCE.indexOf("} catch (error: unknown)")
-  const catchEnd = HOOK_SOURCE.indexOf("} finally", catchStart)
-  assert.ok(catchStart > 0 && catchEnd > catchStart, "write failure catch block missing")
-  assert.doesNotMatch(
-    HOOK_SOURCE.slice(catchStart, catchEnd),
-    /commitOverlayApplied|recordSettingsOverlayApplied/,
-    "write failure must not write overlay",
-  )
+  assert.doesNotMatch(stripComments(HOOK_SOURCE), /SETTINGS_STORAGE_KEY|SETTINGS_OVERLAY_STORAGE_KEY|settings_set|get_settings/)
 })
 
 test("desktop five pages: editable items use useSettingsWriter instead of pretending get_state holds settings", () => {
@@ -511,17 +432,17 @@ test("desktop five pages: editable items use useSettingsWriter instead of preten
   for (const [name, needles] of Object.entries(expected)) {
     const source = DESKTOP_PAGES[name]
     for (const needle of needles) assert.ok(source.includes(needle), `${name} missing ${needle}`)
-    assert.match(source, /useSettingsDocument/, `${name} must read values from get_settings`)
+    assert.match(source, /useSettingsDocument/, `${name} must read values from profile.read`)
     assert.doesNotMatch(
       source,
       /setPref\("(steeringMode|followUpMode|enableInstallTelemetry|enableSkillCommands|defaultProjectTrust|defaultModel|defaultThinkingLevel|hideThinkingBlock|compaction)/,
       `${name} must not store device settings in local prefs`,
     )
   }
-  assert.doesNotMatch(DESKTOP_PAGES.GeneralPage, /get_state/, "delivery mode reads get_settings, not current session state")
+  assert.doesNotMatch(DESKTOP_PAGES.GeneralPage, /get_state/, "delivery mode uses the device profile")
   assert.doesNotMatch(DESKTOP_PAGES.ModelPage, /get_state/, "auto-compaction reads compaction.enabled")
-  assert.doesNotMatch(DESKTOP_PAGES.PrivacyPage, /runCommand\("get_settings"\)/, "reads go through useSettingsDocument")
-  assert.doesNotMatch(DESKTOP_PAGES.ExtensionsPage, /runCommand\("get_settings"\)/)
+  assert.doesNotMatch(DESKTOP_PAGES.PrivacyPage, /runCommand\("get_host_diag"\)/, "reads go through useSettingsDocument")
+  assert.doesNotMatch(DESKTOP_PAGES.ExtensionsPage, /runCommand\("get_host_diag"\)/)
   // Current project trust state still comes from get_state; default policy comes from get_settings.
   assert.match(DESKTOP_PAGES.ApprovalPage, /get_state/)
 })
@@ -532,7 +453,7 @@ test("desktop five pages: disabled while saving, success/failure feedback, and n
     assert.match(source, /writeDisabled|trustWriteDisabled/, `${name} needs shared disabled state`)
   }
   // Model page: paired default model, three compaction keys, and two local new-session prefs.
-  assert.match(DESKTOP_PAGES.ModelPage, /defaultModelPatch\(choice\.provider, choice\.modelId\)/)
+  assert.match(DESKTOP_PAGES.ModelPage, /defaultModelPatch\(row\.provider, row\.id\)/)
   assert.match(DESKTOP_PAGES.ModelPage, /tokenBudgetPatch\("reserveTokens"/)
   assert.match(DESKTOP_PAGES.ModelPage, /tokenBudgetPatch\("keepRecentTokens"/)
   assert.match(DESKTOP_PAGES.ModelPage, /act\.setPref\("newSessionMode"/)
@@ -561,7 +482,7 @@ test("mobile five pages: mirror desktop wiring and write-bridge boundaries", () 
   for (const [name, needles] of Object.entries(expected)) {
     const source = MOBILE_PAGES[name]
     for (const needle of needles) assert.ok(source.includes(needle), `mobile ${name} missing ${needle}`)
-    assert.match(source, /useSettingsDocument/, `mobile ${name} must read values from get_settings`)
+    assert.match(source, /useSettingsDocument/, `mobile ${name} must read values from profile.read`)
     assert.doesNotMatch(
       source,
       /setPref\("(steeringMode|followUpMode|enableInstallTelemetry|enableSkillCommands|defaultProjectTrust|defaultModel|defaultThinkingLevel|hideThinkingBlock|compaction)/,
@@ -639,9 +560,9 @@ test("direct device routing: settingsCommandsReady and settingsRunCommand (room 
     },
   }
   assert.equal(write.settingsCommandsReady(relayWithRoom), true)
-  await write.settingsRunCommand(relayWithRoom, "get_settings")
+  await write.settingsRunCommand(relayWithRoom, "get_host_diag")
   await write.settingsRunCommand(relayWithRoom, "set_prevent_sleep", { enabled: true })
-  assert.deepEqual(calls[0], ["room", "get_settings", undefined])
+  assert.deepEqual(calls[0], ["room", "get_host_diag", undefined])
   assert.deepEqual(calls[1], ["device", "dev1", "set_prevent_sleep", { enabled: true }])
 
   calls.length = 0
@@ -662,8 +583,8 @@ test("direct device routing: settingsCommandsReady and settingsRunCommand (room 
     },
   }
   assert.equal(write.settingsCommandsReady(relayDeviceOnly), true)
-  await write.settingsRunCommand(relayDeviceOnly, "get_models_config")
-  assert.deepEqual(calls, [["device", "dev2", "get_models_config", undefined]])
+  await write.settingsRunCommand(relayDeviceOnly, "get_host_diag")
+  assert.deepEqual(calls, [["device", "dev2", "get_host_diag", undefined]])
 
   const relayOffline = {
     authed: true,
@@ -675,7 +596,7 @@ test("direct device routing: settingsCommandsReady and settingsRunCommand (room 
     runDeviceCommand: async () => ({}),
   }
   assert.equal(write.settingsCommandsReady(relayOffline), false)
-  await assert.rejects(() => write.settingsRunCommand(relayOffline, "get_settings"), { code: "device_offline" })
+  await assert.rejects(() => write.settingsRunCommand(relayOffline, "get_host_diag"), { code: "device_offline" })
 })
 
 test("modelData: modelsConfigOf / providerRowsOf custom merge / toggledEnabledModelsOf", () => {
@@ -787,12 +708,12 @@ test("deviceBehavior: parsePreventSleepData and preventSleepViewOf state derivat
   assert.match(offlineView.description, /Requires the default device to be online for reading and writing/)
 })
 
-test("extensionsLogic: splitCommandArgs and formatCommandArgs quote/escape roundtrip", () => {
-  const parsed = extensionsLogic.splitCommandArgs(`--root "/path/with spaces" --label 'a b' --quote "hi \\"mcp\\"" ""`)
-  assert.deepEqual(parsed, ["--root", "/path/with spaces", "--label", "a b", "--quote", 'hi "mcp"', ""])
-  const formatted = extensionsLogic.formatCommandArgs(parsed)
-  assert.deepEqual(extensionsLogic.splitCommandArgs(formatted), parsed)
-  assert.equal(extensionsLogic.formatCommandArgs([]), "")
+test("MCP arguments are entered independently without recreating hidden command-line values", async () => {
+  const { mcpForm, mcpIntent } = await import("../ui/src/pi/settings/pages/mcpEdits.ts")
+  const edit = mcpIntent({ ...mcpForm(), name: "example", command: "test-only", args: "one argument\n\nC:\\directory\\name" })
+  assert.deepEqual(edit.args, ["one argument", "", "C:\\directory\\name"])
+  const existing = { name: "example", transport: "stdio", editable: true, enabled: true, exposure: "direct", hasArgs: true }
+  assert.deepEqual(mcpIntent({ ...mcpForm(existing), enabled: "off" }, existing), { kind: "settings", patch: { enabled: false } })
 })
 
 test("settings commands are bound to the selected computer, relay and session", async () => {
@@ -809,29 +730,18 @@ test("settings commands are bound to the selected computer, relay and session", 
     { roomId: null, selectedDeviceId: null }, { settingsSession: { id: "old", current: () => false } },
   ]) {
     const changed = { ...relay, ...state }
-    assert.equal(write.settingsCommandsReady(changed, "settings_set"),false)
-    await assert.rejects(write.settingsRunCommand(changed, "settings_set"), { code: "device_offline" })
+    assert.equal(write.settingsCommandsReady(changed, "get_host_diag"),false)
+    await assert.rejects(write.settingsRunCommand(changed, "get_host_diag"), { code: "device_offline" })
   }
   assert.deepEqual(calls, [])
-  await write.settingsRunCommand(relay, "get_models_config")
-  await write.settingsRunCommand({ ...relay, selectedDeviceId: "A" }, "get_settings")
-  await write.settingsRunCommand({ ...relay, devices: [B,A], online: false, selectedDeviceId: null }, "get_settings")
+  await write.settingsRunCommand(relay, "get_host_diag")
+  await write.settingsRunCommand({ ...relay, selectedDeviceId: "A" }, "get_host_diag")
+  await write.settingsRunCommand({ ...relay, devices: [B,A], online: false, selectedDeviceId: null }, "get_host_diag")
   assert.deepEqual(calls, [["device","B"],["room","one"],["device","A"]])
   const A1 = { ...relay, sidebarOwner: { relayId: "ws://first/", accountId: "admin" } }
   const A2 = { ...relay, sidebarOwner: { relayId: "ws://second/", accountId: "admin" } }
   const other = { ...relay, sidebarOwner: { relayId: "ws://first/", accountId: "different" } }
   assert.equal(new Set([A1, A2, other].map(r => write.settingsTargetOf(r))).size, 3)
-})
-
-test("a saved setting that needs no restart is reconciled on a new authoritative read", () => {
-  const key = write.settingsOverlayTargetKey({ relayId: "ws://test/", accountId: "admin", deviceId: "A" })
-  const update = { hideThinkingBlock: true }
-  const saved = write.recordSettingsOverlayApplied({}, key, update, { restartRequired: false })
-  const restored = write.settingsOverlayBookOf(write.settingsOverlayEnvelopeOf(saved))
-  assert.equal(restored[key].restartRequired,false)
-  assert.deepEqual(write.settingsOverlayAppliedOf(restored,key),update)
-  const reconciled = write.reconcileSettingsOverlay({ book: restored, target: key, data: { settings: { hideThinkingBlock: false } } })
-  assert.deepEqual(reconciled.book,{})
 })
 
 test("provider and model receipts distinguish an edit, an unconfirmed save, and a failed live refresh", async () => {

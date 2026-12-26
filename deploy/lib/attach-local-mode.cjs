@@ -158,8 +158,8 @@ async function doctorMain(args, envPath, options = {}) {
   // opened here (the live check lives in --upgrade-to-key's verification).
   const posture = authPostureOf({ deviceId: config.deviceId, deviceToken: config.deviceToken, sharedToken: config.token, keyState: keyState.state });
   if (posture.mode === "key") add("ok", "Auth posture", "Key auth (auth=key): uses challenge-response; relay rejects token downgrade for key-registered devices");
-  else if (posture.mode === "token") add("warn", "Auth posture", "Token auth (auth=token): device appears as legacy token login on the relay roster");
-  else if (posture.mode === "legacy") add("warn", "Auth posture", "Shared token only (auth=legacy): no per-device identity; pairing is recommended");
+  else if (posture.mode === "token") add("warn", "Auth posture", "Device token (auth=token) identifies this computer");
+  else if (posture.mode === "shared") add("warn", "Auth posture", "Shared token (auth=shared). Pair for a separate device identity.");
   else add("fail", "Auth posture", "No usable credentials; relay will reject this device");
   if (posture.leftoverToken) add("warn", "Leftover token in .env", "PI_REMOTE_DEVICE_TOKEN is still present even though key auth superseded it (revoked on registration); remove the line, or run " + upgradeHint(platform) + " to clean it up");
   if (posture.upgrade === "eligible") add("info", "Upgrade to key mode", "Ready in one command: " + upgradeHint(platform) + " (generate a new pairing code in the web UI under \"Add or manage devices\" first)");
@@ -379,7 +379,7 @@ async function doctorMain(args, envPath, options = {}) {
  * writes the relay-assigned deviceId into the key file, and self-mints an ACK if first key device.
  */
 function persistPairResult(args, envPath, config, result, keyCtx = null) {
-  const vars = { PI_REMOTE_DEVICE_ID: result.deviceId, PI_REMOTE_DEVICE_TOKEN: result.deviceToken || "" };
+  const vars = { PI_REMOTE_ACCOUNT: result.accountId, PI_REMOTE_DEVICE_ID: result.deviceId, PI_REMOTE_DEVICE_TOKEN: result.deviceToken || "" };
   if (keyCtx) vars[DEVICE_KEY_PATH_VAR] = keyCtx.file;
   if (args.relay && args.relay !== config.relay) vars.PI_REMOTE_RELAY = args.relay;
   if (!config.deviceName || !fs.existsSync(envPath)) vars.PI_REMOTE_DEVICE_NAME = config.deviceName;
@@ -390,6 +390,17 @@ function persistPairResult(args, envPath, config, result, keyCtx = null) {
     keyCtx.keys = syncDeviceKeyId(keyCtx.file, keyCtx.keys, result.deviceId);
     if (result.keyRegistered) finalizePairKeys(keyCtx, result);
   }
+}
+
+// A rejected pairing must leave the previous credential usable. Until
+// the relay confirms this key, it has no device ID and cannot be selected
+// for connection or mistaken for an already-completed token upgrade.
+function preparePairKeys(envPath, env, deviceId) {
+  const ctx = ensureDeviceKeys(envPath, { env });
+  if (deviceId && ctx.keys.deviceId && ctx.keys.deviceId !== deviceId) {
+    throw new Error("This key belongs to another device. Check the selected Pi profile.");
+  }
+  return ctx;
 }
 
 /** --pair: exchange a pairing code for credentials and save to .env (preserving existing device ID). */
@@ -413,7 +424,8 @@ async function pairMain(args, envPath, options = {}) {
   // Identity key (Phase 1): ensure a key exists before pairing; stop loudly if corrupt (never silently fall back to token).
   let keyCtx = null;
   try {
-    keyCtx = ensureDeviceKeys(envPath, { env: options.env || process.env, deviceId: config.deviceId });
+    keyCtx = preparePairKeys(envPath, options.env || process.env, config.deviceId);
+    config.deviceId ||= keyCtx.keys.deviceId;
   } catch (e) {
     error(e && e.message ? e.message : String(e));
     return 1;
@@ -459,7 +471,7 @@ async function pairMain(args, envPath, options = {}) {
  * The mechanics shipped in Phase 1 (a pairing that presents keys + the old
  * token registers the keys and revokes the token row); this command is the
  * productized flow on top: preconditions, ensure keys, one pairing round,
- * old-relay detection, token-line removal, challenge-auth self-check. No
+ * token-line removal and a challenge-auth self-check. No
  * failure path ever deletes the key file — a retry reuses the same key, so
  * the roster never collects orphan fingerprints from aborted attempts. */
 
@@ -528,7 +540,8 @@ async function upgradeMain(args, envPath, options = {}) {
   // orphan fingerprints from aborted attempts (design 3.3 step 6).
   let keyCtx = null;
   try {
-    keyCtx = ensureDeviceKeys(envPath, { env: options.env || process.env, deviceId: config.deviceId });
+    keyCtx = preparePairKeys(envPath, options.env || process.env, config.deviceId);
+    config.deviceId ||= keyCtx.keys.deviceId;
   } catch (e) {
     error(e && e.message ? e.message : String(e));
     return 1;
@@ -552,17 +565,6 @@ async function upgradeMain(args, envPath, options = {}) {
     error(`Upgrade pairing failed (${result.code}): ${result.error}. Key file was kept; retrying will reuse the same key.`);
     return 1;
   }
-  if (!result.keyRegistered) {
-    // Step 4, old-relay detection: the relay ignored the keys field and
-    // issued a fresh token instead of registering the keys. The upgrade did
-    // NOT happen — say so loudly, keep the freshly issued token on disk so
-    // the device stays online exactly as before, and leave the key file in
-    // place for the retry after the relay is upgraded.
-    persistPairResult(args, envPath, config, result, keyCtx);
-    error("Relay version is too old: it ignored the key registration request and issued a device token instead (upgrade did not complete). Device remains online in token mode; upgrade the server relay and re-run.");
-    return 1;
-  }
-
   // Step 5: keys are registered and the relay has revoked the token row.
   // Persist, then remove the token line outright (not blanked), then verify
   // live: a fresh challenge-response auth must come back classified "key".
@@ -1112,8 +1114,6 @@ function requestLinkAttempt({ relay, deviceId, deviceName, deviceToken, deviceKe
     }
     const device = { name: deviceName || defaultDeviceName(platform), platform: platformId(platform) };
     if (deviceId) device.id = deviceId;
-    // Re-linking an existing device requires the old device token (inside and outside `device`, matching pair frame).
-    if (deviceToken) device.deviceToken = String(deviceToken);
     // Key-bearing request (Phase 1): pop must bind a concrete code, so the client supplies frame.code
     // and signs it; relay adopts the code and upgrades check digits to SAS v2.
     const selfCode = deviceKeys ? newDevicePairCode() : "";
@@ -1144,10 +1144,14 @@ function requestLinkAttempt({ relay, deviceId, deviceName, deviceToken, deviceKe
           finish({ ok: false, code: typeof frame.code === "string" && frame.code ? frame.code : "pair_invalid", error: frame.error || "Relay rejected the link request" });
           return;
         }
+        if (frame.proto !== PROTOCOL.proto || frame.ok !== true) {
+          finish({ ok: false, code: "unsupported", error: "A protocol v5 relay is required for device linking." });
+          return;
+        }
         clearTimeout(hardTimer);
         const code = String(frame.code || "").toUpperCase().replace(/[\s-]+/g, "");
         const expiresAt = Number(frame.expiresAt) || 0;
-        if (!code || !expiresAt) {
+        if (!code || (selfCode && selfCode !== code) || !Number.isSafeInteger(expiresAt) || expiresAt <= 0) {
           finish({ ok: false, code: "pair_invalid", error: "Relay returned an incomplete link code" });
           return;
         }
@@ -1169,7 +1173,7 @@ function requestLinkAttempt({ relay, deviceId, deviceName, deviceToken, deviceKe
         return;
       }
       if (frame.type === "pair_result") {
-        const r = pairResultFromMsg(frame);
+        const r = pairResultFromMsg(frame, !!deviceKeys, deviceId);
         if (r && r.ok) finish(r);
         else if ((frame.code || "") === "pair_expired") finish(expiredResult());
         else finish(r);
@@ -1177,7 +1181,7 @@ function requestLinkAttempt({ relay, deviceId, deviceName, deviceToken, deviceKe
       }
       if (frame.type === "error" && typeof frame.code === "string") {
         if (frame.code === "unknown_type") {
-          finish({ ok: false, code: "unsupported", error: "Relay version is too old and does not support QR linking (upgrade the relay on the server first)" });
+          finish({ ok: false, code: "unsupported", error: "A protocol v5 relay is required for device linking." });
         } else if (frame.code === "pair_expired") {
           finish(expiredResult());
         } else {
@@ -1222,7 +1226,8 @@ async function linkMain(args, envPath, options = {}) {
   // Identity key (Phase 1): ensure key exists before displaying QR; fail loudly if corrupt.
   let keyCtx = null;
   try {
-    keyCtx = ensureDeviceKeys(envPath, { env: options.env || process.env, deviceId: config.deviceId });
+    keyCtx = preparePairKeys(envPath, options.env || process.env, config.deviceId);
+    config.deviceId ||= keyCtx.keys.deviceId;
   } catch (e) {
     error(e && e.message ? e.message : String(e));
     return 1;
@@ -1432,7 +1437,7 @@ async function linkMain(args, envPath, options = {}) {
         break;
       }
       error(`Linking failed (${result.code}): ${result.error}`);
-      if (result.code === "unsupported") error("Use manual pairing instead: " + pairHint(platform) + " (generate a code in the web UI under \"Add device\")");
+      if (result.code === "unsupported") error("Update the relay and the computer before pairing again.");
       exitCode = 1;
       break;
     }

@@ -7,7 +7,8 @@ const path = require("node:path");
 const { agentDirectory, piDirectory, normalizeDir, samePinnedDir, unsafePath } = require("./attach-env.cjs");
 const { encodeCwdDir, insideDir, locateForRemoval, readSessionHeader } = require("./attach-launch.cjs");
 const { attachReadJsonObjectFile } = require("./config-bridge.cjs");
-const { listSessionFiles, sessionIdFromFileName } = require("../session-library.cjs");
+const { sessionProjectKey, pinnedSessionProjects } = require("./config-io.cjs");
+const { filesInFolder, sessionFolders, sessionIdFromFileName } = require("../session-library.cjs");
 
 // Match the exact environment passed to new Pi processes. An explicit
 // profile must not fall back to the user's default history.
@@ -27,10 +28,33 @@ function setting(file) {
 
 const absolute = value => path.isAbsolute(value) || /^~(?:[\\/]|$)|^file:\/\//i.test(value);
 
-function folders(ctl, activeCwd, openedFile) {
+function allows(ctl, cwd) {
+  if (ctl.sessionAccess === undefined || ctl.sessionAccess === "all") return true;
+  if (ctl.sessionAccess !== "projects") return false;
+  const key = sessionProjectKey(cwd, ctl.platform);
+  if (!key) return false;
+  const candidates = (ctl.projects || []).filter(dir => sessionProjectKey(dir, ctl.platform) === key);
+  return pinnedSessionProjects(candidates, ctl.platform, fs).has(key);
+}
+
+function folders(ctl, activeCwd, openedFile, selectedProjects = ctl.projects) {
   const root = ctl.sessionRoot();
   const flat = new Map();
   const result = { root, tree: root, flat, excluded: new Set(), incomplete: false, platform: ctl.platform };
+  if (ctl.sessionAccess === "projects") {
+    // Never derive authority from an encoded folder. Two different paths
+    // can produce the same --cwd-- name. Always verify the header as well.
+    result.allowed = pinnedSessionProjects(selectedProjects, ctl.platform, fs);
+    result.directories = new Set();
+    for (const project of result.allowed.values()) {
+      const name = encodeCwdDir(project, ctl.platform);
+      result.directories.add(ctl.platform === "win32" ? name.toLowerCase() : name);
+    }
+    if (!result.allowed.size || (activeCwd && !result.allowed.has(sessionProjectKey(activeCwd, ctl.platform)))) {
+      result.tree = null;
+      return result;
+    }
+  }
   const env = environment(ctl);
   if (String(env.PI_CODING_AGENT_SESSION_DIR || "").trim()) {
     // Retain previous installations which also used project subfolders.
@@ -54,9 +78,18 @@ function folders(ctl, activeCwd, openedFile) {
     return result;
   }
 
+  // An installation that only writes to project directories may never
+  // have created the default tree. An absent root provides no coverage,
+  // not evidence that previously listed files in that root were removed.
+  if (result.tree) {
+    try {
+      if (!fs.lstatSync(result.tree, { throwIfNoEntry: false })) result.tree = null;
+    } catch { result.incomplete = true; result.tree = null; }
+  }
+
   // A missing, unrelated workspace must not stop the verified owner
   // of another project from resuming its own file.
-  const projects = new Set(activeCwd && openedFile ? [activeCwd] : ctl.projects || []);
+  const projects = new Set(activeCwd && openedFile ? [activeCwd] : result.allowed?.values() || selectedProjects || []);
   if (activeCwd) projects.add(activeCwd);
   for (const cwd of projects) {
     if (!cwd || unsafePath(cwd, ctl.platform) || !path.isAbsolute(cwd)) continue;
@@ -88,10 +121,29 @@ function folders(ctl, activeCwd, openedFile) {
         continue;
       }
       if (!flat.has(dir)) flat.set(dir, new Set());
-      flat.get(dir)?.add(normalizeDir(real, ctl.platform));
+      flat.get(dir)?.add(result.allowed ? sessionProjectKey(real, ctl.platform) : normalizeDir(real, ctl.platform));
     } catch { result.incomplete = true; }
   }
   return result;
+}
+
+// A known file can only belong to its own workspace, an explicit flat
+// directory, or a project whose encoded folder name collides with its own.
+// Reevaluate those settings on every read without opening unrelated projects.
+function forRecord(ctl, record) {
+  if (!record || !ctl.projects?.length) return folders(ctl);
+  if (ctl.sessionAccess === "projects") {
+    const cwd = sessionProjectKey(record.row?.cwd, ctl.platform);
+    return folders(ctl, null, null, ctl.projects.filter(project => sessionProjectKey(project, ctl.platform) === cwd));
+  }
+  const fold = value => ctl.platform === "win32" || ctl.platform === "darwin" ? value.toLowerCase() : value;
+  const cwd = fold(record.project || record.row.cwd || "");
+  const dir = fold(path.basename(path.dirname(record.file)));
+  const selected = ctl.projects.filter(project => {
+    const key = fold(project);
+    return key === cwd || "--" + key.replace(/^[\\/]+/, "").replace(/[\\/:]/g, "-") + "--" === dir;
+  });
+  return folders(ctl, null, null, selected);
 }
 
 // A project directory may also hold unrelated files. Require an exact
@@ -102,6 +154,10 @@ function projectOf(file, scope) {
   if (header && header.type !== "session") return null;
   if (!id || header?.type !== "session" || header.id !== id ||
       typeof header.cwd !== "string" || !path.isAbsolute(header.cwd)) return "";
+  if (scope.allowed) {
+    const key = sessionProjectKey(header.cwd, scope.platform);
+    return scope.allowed.has(key) ? key : null;
+  }
   return normalizeDir(header.cwd, scope.platform);
 }
 
@@ -111,45 +167,52 @@ function verified(file, scope, owners) {
   return !!cwd && (!owners || owners.has(cwd));
 }
 
-function files(scope, incomplete) {
-  const found = new Set();
+// Yield each directory separately. A large library can give the socket
+// time between folders, with no second copy of every path in a Set.
+function treeDirectory(scope, dir) {
+  const name = path.basename(dir);
+  return !scope.directories || scope.directories.has(scope.platform === "win32" ? name.toLowerCase() : name);
+}
+
+function* files(scope, incomplete, cache) {
+  function* selectedDirectory(dir) {
+    try {
+      if (scope.allowed && !samePinnedDir(dir, fs.realpathSync.native(dir), scope.platform)) {
+        incomplete();
+        return;
+      }
+      yield* filesInFolder(dir, incomplete, cache);
+    } catch { incomplete(); }
+  }
   if (scope.incomplete) incomplete();
   if (scope.tree) {
     try {
-      for (const file of listSessionFiles(scope.tree, incomplete, scope.excluded)) found.add(file);
-    } catch (error) {
-      if (!scope.flat.size) throw error;
-      incomplete();
-    }
-  }
-  for (const dir of scope.flat.keys()) {
-    try {
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-        if (!entry.name.endsWith(".jsonl")) continue;
-        // Header validation runs in the interruptible scan. An unchanged
-        // document can retain its verified ID and project on the next pass.
-        if (entry.isFile()) found.add(path.join(dir, entry.name));
-        else incomplete();
+      for (const dir of sessionFolders(scope.tree, incomplete, scope.excluded)) {
+        if (scope.flat.has(dir) || !treeDirectory(scope, dir)) continue;
+        yield* selectedDirectory(dir);
       }
     } catch { incomplete(); }
   }
-  return [...found];
+  for (const dir of scope.flat.keys()) yield* selectedDirectory(dir);
 }
 
 // A folder removed from settings was not scanned. Absence from the
 // *new* scope says nothing about files in that earlier folder.
 function covers(scope, record) {
   if (!record?.file || !record.file.endsWith(".jsonl")) return false;
+  if (scope.allowed && !scope.allowed.has(sessionProjectKey(record.row?.cwd, scope.platform))) return false;
   const directory = path.dirname(record.file);
   const owners = scope.flat.get(directory);
   if (owners === null || owners?.has(record.project)) return true;
+  if (record.row?.projectFile) return false;
   if (!scope.tree || !samePinnedDir(path.dirname(directory), scope.tree, scope.platform)) return false;
-  return !scope.excluded.has(path.basename(directory));
+  return treeDirectory(scope, directory) && !scope.excluded.has(path.basename(directory));
 }
 
 // The relay can infer removals only at the exact depths scanned. With
 // excluded projects, prefer individually verified explicit removals.
 function coverage(scope) {
+  if (scope.allowed) return "listed";
   const flat = scope.flat.get(scope.root) === null;
   const tree = scope.tree === scope.root && !scope.excluded.size;
   return tree ? (flat ? "both" : "tree") : flat ? "flat" : "listed";
@@ -157,7 +220,27 @@ function coverage(scope) {
 
 function locate(scope, id, hint, empty = false) {
   const failed = { ok: false, code: "session_switched", error: "Could not verify this session. Check the Pi history folder on the computer." };
-  if (!/^[A-Za-z0-9_-]{1,200}$/.test(id) || scope.incomplete) return failed;
+  if (!/^(?!\.{1,2}$)[A-Za-z0-9._-]{1,128}$/.test(id) || scope.incomplete) return failed;
+  if (scope.allowed) {
+    // Look only in the selected storage directories, then recheck each
+    // matching identity against its actual header. Unrelated projects can
+    // share the flat store, even when their default directories differ.
+    try {
+      let found = null;
+      let incomplete = false;
+      for (const file of files(scope, () => { incomplete = true; })) {
+        if (sessionIdFromFileName(file) !== id) continue;
+        const project = projectOf(file, scope);
+        if (project === null) continue;
+        const owners = scope.flat.get(path.dirname(file));
+        if (!project || (owners && !owners.has(project)) || found) return failed;
+        if (!samePinnedDir(file, fs.realpathSync.native(file), scope.platform)) return failed;
+        found = file;
+      }
+      if (incomplete || (hint && (!found || !samePinnedDir(hint, found, scope.platform)))) return failed;
+      return { ok: true, file: found };
+    } catch { return failed; }
+  }
   if (!scope.flat.size && scope.tree) {
     if (empty && !fs.lstatSync(scope.tree, { throwIfNoEntry: false })) return { ok: true, file: null };
     return locateForRemoval(scope.tree, id, hint, scope.platform, scope.excluded);
@@ -213,8 +296,8 @@ function find(ctl, id) {
   const result = locate(scope, String(id), null);
   if (!result.ok || !result.file) return null;
   const header = readSessionHeader(result.file);
-  if (header?.type !== "session" || header.id !== String(id) || !header.cwd) return null;
+  if (header?.type !== "session" || header.id !== String(id) || !header.cwd || !allows(ctl, header.cwd)) return null;
   return { id: String(id), path: result.file, cwd: String(header.cwd), deleted: false };
 }
 
-module.exports = { environment, folders, files, covers, coverage, locate, flatFile, find, projectOf };
+module.exports = { environment, allows, folders, forRecord, files, covers, coverage, locate, flatFile, find, projectOf };

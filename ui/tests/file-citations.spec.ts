@@ -1,3 +1,4 @@
+import { emptyData, historyGrant, viewerHello } from "./personalFrames"
 import { test, expect, type Page } from "@playwright/test"
 
 const notes = "复审结论.md"
@@ -23,15 +24,16 @@ async function personal(page: Page, native: boolean, content: string | Record<st
   await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, ws => {
     const send = (body: object) => ws.send(JSON.stringify(body))
     ws.onMessage(raw => {
-      const { type, id, room, command, args } = JSON.parse(String(raw))
+      const frame = JSON.parse(String(raw))
+      const { type, id, room, command, args } = frame
       if (type === "auth") {
         send({
-          type: "auth_result", ok: true, proto: 4, accountId: "admin", caps: ["err.v4", "sync.v3", "device.token", "room.label"],
-          devices: [{ id: "pc", name: "Workstation", online: true, platform: "linux" }],
-          rooms: [{ id: "review", deviceId: "pc", label: "Review", cwd: "/project", online: true, busy: false }],
+          ...viewerHello, caps: ["err.v5", "sync.v3", "device.token", "room.label"],
+          devices: [{ ...historyGrant, id: "pc", name: "Workstation", online: true, platform: "linux" }],
+          rooms: [{ id: "review", accountId: "admin", deviceId: "pc", label: "Review", cwd: "/project", online: true, busy: false }],
         })
-      } else if (type === "get_sessions") {
-        send({ type: "session_list", id, deviceId: "pc", sessions: [] })
+      } else if (type === "query") {
+        send(emptyData(frame))
       } else if (type === "subscribe") {
         send({ type: "subscribed", id, room, online: true, busy: false })
         send({ type: "snapshot", room, rev: "first", seq: 0, busy: false, messages: [
@@ -39,6 +41,10 @@ async function personal(page: Page, native: boolean, content: string | Record<st
           ...(Array.isArray(content) ? content : [{ role: "assistant", content, timestamp: Date.now() }]),
         ] })
       } else if (type === "command" && command === "get_file") {
+        expect(frame).toMatchObject({
+          expectedDeviceId: "pc", expectedAccountId: "admin", expectedClearedAt: 0, expectedAccessRevision: historyGrant.accessRevision,
+          args: { sessionId: "review", cwd: "/project" },
+        })
         reads.push(args.path)
         send({ type: "ack", id, ok: true, data: {
           name: args.path.split("/").pop(), data: "Title\nVerified content\nLast line", mimeType: "text/plain",

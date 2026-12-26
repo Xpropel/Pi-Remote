@@ -1,4 +1,5 @@
 "use strict";
+const { observeRoster, rosterQuery } = require("./helpers/observe-roster.cjs");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -20,7 +21,7 @@ const LOCAL_TOKEN = "test-local-token-2f8c1d";
 const VIEWER_TOKEN = "test-viewer-token-7a3b9e";
 const ADMIN_TOKEN = "test-admin-token-4d9c2e";
 
-/** err.v4: failure frames must use a code in the table, retryable must match the table (omitted when false), and error/message stays present. */
+/** err.v5: failure frames must use a code in the table, retryable must match the table (omitted when false), and error/message stays present. */
 function assertCoded(frame, code) {
   assert.equal(frame.code, code, JSON.stringify(frame));
   const def = PROTOCOL.errors[code];
@@ -57,8 +58,9 @@ function client(port, options) {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/`, options);
   const frames = [];
   const waiters = [];
+  const observe = observeRoster()
   ws.on("message", (data) => {
-    const msg = JSON.parse(data.toString());
+    const msg = observe(JSON.parse(data.toString()));
     frames.push(msg);
     for (const w of [...waiters]) {
       if (!w.pred(msg)) continue;
@@ -106,7 +108,7 @@ function client(port, options) {
 async function local(relay, opts = {}) {
   const c = client(relay.localPort);
   await c.opened;
-  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN });
+  c.send({ type: "auth", proto: 5, role: "local", token: LOCAL_TOKEN });
   await c.type("auth_result");
   c.send({ type: "room_register", room: { id: ROOM, label: "t", cwd: "/tmp", epoch: opts.epoch || 1, instance: opts.instance || "inst-a" } });
   const reg = await c.type("room_registered");
@@ -116,7 +118,7 @@ async function local(relay, opts = {}) {
 async function viewer(relay, source, opts = {}) {
   const v = client(relay.viewerPort, source ? { headers: { "x-forwarded-for": source } } : undefined);
   await v.opened;
-  const hello = { type: "auth", role: "viewer", token: VIEWER_TOKEN };
+  const hello = { type: "auth", proto: 5, role: "viewer", token: VIEWER_TOKEN };
   // opts.caps simulates handshake capabilities of the new UI (e.g. dialog.respond); omitted = legacy client without cap gating.
   if (Array.isArray(opts.caps)) hello.caps = opts.caps;
   v.send(hello);
@@ -352,7 +354,7 @@ test("get_file / get_host_diag: allowlisted device commands, forwarded by room v
   assert.equal(diagAck.ok, true);
   assert.deepEqual(diagAck.data, diagData);
 
-  // Failures also preserve protocol code and message verbatim (relay does not rewrite text).
+  // File errors preserve the protocol code but do not echo potentially private paths.
   v.send({ type: "command", id: "f2", room: ROOM, command: "get_file", args: { path: "../etc/passwd" } });
   await v.type("command_accepted", (f) => f.id === "f2");
   const deniedFwd = await c.type("command", (f) => f.command === "get_file" && f.id !== fileFwd.id);
@@ -364,7 +366,7 @@ test("get_file / get_host_diag: allowlisted device commands, forwarded by room v
 
 test("B-4 read-only device commands: reach device directly without an active session; non-readonly still blocked by activeRoom", async (t) => {
   // Allowlist is a security boundary: read-only exemption must be a subset of DEVICE_COMMANDS.
-  for (const cmd of ["get_file", "get_image", "get_host_diag"]) {
+  for (const cmd of ["get_file", "get_host_diag"]) {
     assert.ok(READONLY_DEVICE_COMMANDS.has(cmd), cmd + " should be in read-only device commands");
     assert.ok(DEVICE_COMMANDS.has(cmd), cmd + " must remain in DEVICE_COMMANDS allowlist");
   }
@@ -376,11 +378,11 @@ test("B-4 read-only device commands: reach device directly without an active ses
   const win = client(relay.localPort);
   t.after(() => win.close());
   await win.opened;
-  win.send({ type: "auth", role: "local", token: LOCAL_TOKEN });
+  win.send({ type: "auth", proto: 5, role: "local", token: LOCAL_TOKEN });
   await win.type("auth_result");
   win.send({
     type: "device_register",
-    device: { id: DEV, name: "Mac", platform: "macos", projects: ["/tmp"], windowExpiresAt: Date.now() + 3600_000 },
+    device: { sessionAccess: "all", requiresSealedContent: false, id: DEV, name: "Mac", platform: "macos", projects: ["/tmp"], windowExpiresAt: Date.now() + 3600_000 },
   });
   await win.type("room_list");
   // Key precondition: device is online, with no rooms (activeRoomId = null).
@@ -399,29 +401,24 @@ test("B-4 read-only device commands: reach device directly without an active ses
   assert.equal(diagAck.ok, true);
   assert.deepEqual(diagAck.data, { platform: "macos", recentErrors: [] });
 
-  // get_file / get_image: also sessionless direct forwarding.
-  v.send({ type: "command", id: "f1", deviceId: DEV, command: "get_file", args: { path: "a.md" } });
+  // Folder reads can target the registered device. Image coordinates belong to a specific room.
+  v.send({ type: "command", id: "f1", deviceId: DEV, command: "get_file", args: { path: "a.md", cwd: "/tmp" } });
   await v.type("command_accepted", (f) => f.id === "f1");
   const fileFwd = await win.type("command", (f) => f.command === "get_file");
-  assert.deepEqual(fileFwd.args, { path: "a.md" });
+  assert.deepEqual(fileFwd.args, { path: "a.md", cwd: "/tmp" });
   win.send({ type: "command_result", id: fileFwd.id, ok: true, data: { encoding: "utf8", data: "hi" } });
   assert.equal((await v.type("ack", (f) => f.id === "f1")).ok, true);
 
   v.send({ type: "command", id: "i1", deviceId: DEV, command: "get_image", args: { entryId: "e1", blockIndex: 2 } });
-  await v.type("command_accepted", (f) => f.id === "i1");
-  const imageFwd = await win.type("command", (f) => f.command === "get_image");
-  assert.equal(imageFwd.timeoutMs, 30000);
-  assert.deepEqual(imageFwd.args, { entryId: "e1", blockIndex: 2 });
-  win.send({ type: "command_result", id: imageFwd.id, ok: true, data: { entryId: "e1", blockIndex: 2, mimeType: "image/png", data: "AAAA", compressed: false } });
-  const imageAck = await v.type("ack", (f) => f.id === "i1");
-  assert.equal(imageAck.ok, true);
-  assert.equal(imageAck.data.blockIndex, 2);
+  assertCoded(await v.type("ack", (f) => f.id === "i1"), "bad_args");
+  assert.equal(READONLY_DEVICE_COMMANDS.has("get_image"), false);
+  assert.equal(DEVICE_COMMANDS.has("get_image"), false);
 
-  // Non-readonly device commands still require an active session.
+  // A session switch always requires an explicit source room.
   v.send({ type: "command", id: "s1", deviceId: DEV, command: "switch_session", args: { sessionId: "x" } });
   const denied = await v.type("ack", (f) => f.id === "s1");
   assert.equal(denied.ok, false);
-  assertCoded(denied, "device_no_active_session");
+  assertCoded(denied, "bad_args");
 });
 
 test("B-7 abrupt host disconnect: cached queue/task replay carries timestamp, disconnect synthesizes prompt close and clears caches", async (t) => {
@@ -752,10 +749,10 @@ test("room_list: offline rooms stay listed (viewable) with lastActivity", async 
   t.after(() => v.close());
   v.send({ type: "subscribe", room: ROOM });
   await v.type("subscribed");
-  const online = await v.wait((f) => f.type === "room_list" && f.rooms.some((r) => r.id === ROOM && r.online));
+  const online = await v.wait((f) => f.type === "roster" && f.rooms.some((r) => r.id === ROOM && r.online));
   assert.equal(typeof online.rooms.find((r) => r.id === ROOM).lastActivity, "number");
   c.close();
-  const gone = await v.wait((f) => f.type === "room_list" && f.rooms.some((r) => r.id === ROOM && !r.online));
+  const gone = await v.wait((f) => f.type === "roster" && f.rooms.some((r) => r.id === ROOM && !r.online));
   assert.equal(typeof gone.rooms.find((r) => r.id === ROOM).lastActivity, "number");
 });
 
@@ -797,16 +794,16 @@ test("R3-1 turn summary: persisted in room_list and broadcast via room_attention
   const { v: v2, auth: auth2 } = await viewer(relay, "10.3.1.2", { caps: ["room.attention"] });
   t.after(() => v2.close());
   assert.equal(entryOf(auth2).lastTurnEnd.kind, "done");
-  v2.send({ type: "list_rooms" });
-  const list2 = await v2.type("room_list");
+  v2.send(rosterQuery());
+  const list2 = await v2.type("roster", observation => observation.frame.type === "result");
   assert.equal(entryOf(list2).lastTurnEnd.kind, "done");
 
   // -- Entering the room marks read: any viewer subscribing clears summary and broadcasts null.
   v2.send({ type: "subscribe", room: ROOM });
   await v2.type("subscribed");
   await v.type("room_attention", (f) => f.room === ROOM && f.lastTurnEnd === null);
-  v.send({ type: "list_rooms" });
-  const listAfter = await v.type("room_list");
+  v.send(rosterQuery());
+  const listAfter = await v.type("roster", observation => observation.frame.type === "result");
   assert.equal(entryOf(listAfter).lastTurnEnd, null, "entering clears snapshot summary so it does not revive");
 
   // -- error: settling with error => kind=error.
@@ -824,8 +821,8 @@ test("R3-1 turn summary: persisted in room_list and broadcast via room_attention
   ev({ type: "agent_settled" });
   await new Promise((r) => setTimeout(r, 250));
   assert.equal(pendingAttention().length, 0, "aborted settle does not broadcast");
-  v.send({ type: "list_rooms" });
-  const listFinal = await v.type("room_list");
+  v.send(rosterQuery());
+  const listFinal = await v.type("roster", observation => observation.frame.type === "result");
   assert.equal(entryOf(listFinal).lastTurnEnd, null);
 });
 
@@ -847,8 +844,8 @@ test("R3-1 turn summary error normalization: stopReason=stop with errorMessage s
   ev({ type: "agent_settled" });
   const frame = await v.type("room_attention", (f) => f.room === ROOM && f.lastTurnEnd && f.lastTurnEnd.kind === "error");
   assert.equal(frame.lastTurnEnd.kind, "error");
-  v.send({ type: "list_rooms" });
-  const list = await v.type("room_list");
+  v.send(rosterQuery());
+  const list = await v.type("roster", observation => observation.frame.type === "result");
   assert.equal((list.rooms || []).find((r) => r.id === ROOM).lastTurnEnd.kind, "error", "snapshot summary is also error");
 });
 
@@ -878,19 +875,19 @@ test("A-1 cap gate: viewers without room.attention skip room_attention frames an
 
   // list_rooms unicast path: mark old frames taken so we match this response.
   for (const f of capped.frames) f.__taken = true;
-  capped.send({ type: "list_rooms" });
-  const listCap = await capped.type("room_list");
+  capped.send(rosterQuery());
+  const listCap = await capped.type("roster", observation => observation.frame.type === "result");
   assert.equal(entryOf(listCap).lastTurnEnd.kind, "done", "declared client list includes summary");
   for (const f of plain.frames) f.__taken = true;
-  plain.send({ type: "list_rooms" });
-  const listPlain = await plain.type("room_list");
+  plain.send(rosterQuery());
+  const listPlain = await plain.type("roster", observation => observation.frame.type === "result");
   assert.ok(!("lastTurnEnd" in entryOf(listPlain)), "undeclared client list omits summary field");
   assert.equal(entryOf(listPlain).online, true, "only new field is stripped; existing fields stay intact");
 
   // Broadcast path (broadcastRoomList per cap): rename triggers broadcast, each client gets its own shape.
   c.send({ type: "room_label", room: ROOM, label: "Renamed" });
   await new Promise((r) => setTimeout(r, 250));
-  const lastList = (api) => [...api.frames].reverse().find((f) => f.type === "room_list");
+  const lastList = (api) => [...api.frames].reverse().find((f) => f.type === "roster");
   assert.equal(entryOf(lastList(capped)).lastTurnEnd.kind, "done", "broadcast to declared client includes summary");
   assert.ok(!("lastTurnEnd" in entryOf(lastList(plain))), "broadcast to undeclared client omits summary");
 });
@@ -917,8 +914,8 @@ test("A-2 generation reset clears summary: epoch bump and room_closed both clear
   await c.type("room_registered");
   await v.type("room_attention", (f) => f.room === ROOM && f.lastTurnEnd === null);
   for (const f of v.frames) f.__taken = true;
-  v.send({ type: "list_rooms" });
-  const list1 = await v.type("room_list");
+  v.send(rosterQuery());
+  const list1 = await v.type("roster", observation => observation.frame.type === "result");
   assert.equal((list1.rooms || []).find((r) => r.id === ROOM).lastTurnEnd, null, "snapshot summary is null after epoch bump");
 
   // -- Settle again: room_closed also clears and broadcasts null.
@@ -926,8 +923,8 @@ test("A-2 generation reset clears summary: epoch bump and room_closed both clear
   c.send({ type: "room_closed", room: ROOM });
   await v.type("room_attention", (f) => f.room === ROOM && f.lastTurnEnd === null);
   for (const f of v.frames) f.__taken = true;
-  v.send({ type: "list_rooms" });
-  const list2 = await v.type("room_list");
+  v.send(rosterQuery());
+  const list2 = await v.type("roster", observation => observation.frame.type === "result");
   assert.equal((list2.rooms || []).find((r) => r.id === ROOM).lastTurnEnd, null, "summary cleared after room_closed");
 });
 
@@ -1011,8 +1008,8 @@ test("rate-limit frame echoes request id so queries fail fast instead of timing 
   const { v } = await viewer(relay);
   t.after(() => v.close());
   // Default token bucket burst is 60: sending 70 id-tagged queries guarantees rate_limited responses.
-  for (let i = 0; i < 70; i++) v.send({ type: "get_sessions", id: "q-" + i, deviceId: "no-such" });
-  const err = await v.type("error", (f) => f.code === "rate_limited");
+  for (let i = 0; i < 70; i++) v.send({ type: "query", op: "sessions.list", id: "q-" + i, params: { deviceId: "no-such", accessRevision: "0".repeat(32) } });
+  const err = await v.type("result", f => f.error?.code === "rate_limited");
   assert.match(String(err.id), /^q-/, "rate_limited must echo original request id");
 });
 
@@ -1025,16 +1022,16 @@ test("room_label: rename updates title and broadcasts without full room_register
   t.after(() => v.close());
   v.send({ type: "subscribe", room: ROOM });
   await v.type("subscribed");
-  await v.type("room_list", (f) => f.rooms.some((r) => r.id === ROOM));
+  await v.type("roster", (f) => f.rooms.some((r) => r.id === ROOM));
   const regsBefore = c.frames.filter((f) => f.type === "room_registered").length;
   c.send({ type: "room_label", room: ROOM, label: "New name" });
-  const after = await v.type("room_list", (f) => f.rooms.some((r) => r.id === ROOM && r.label === "New name"));
+  const after = await v.type("roster", (f) => f.rooms.some((r) => r.id === ROOM && r.label === "New name"));
   assert.equal(after.rooms.find((r) => r.id === ROOM).label, "New name");
   assert.equal(c.frames.filter((f) => f.type === "room_registered").length, regsBefore, "rename must not trigger re-registration");
   // Empty label must not wipe the existing title.
   c.send({ type: "room_label", room: ROOM, label: "" });
   await new Promise((r) => setTimeout(r, 60));
-  const last = v.frames.filter((f) => f.type === "room_list").pop();
+  const last = v.frames.filter((f) => f.type === "roster").pop();
   assert.equal(last.rooms.find((r) => r.id === ROOM).label, "New name");
 });
 
@@ -1063,7 +1060,7 @@ test("persistTranscripts=false (production default): offline room stays listed a
   c.send({ type: "event", room: ROOM, event: { type: "message_end", message: asst("b", 2) } });
   await v.type("room_event", (f) => f.event.type === "message_end" && f.seq === 2);
   c.close();
-  const gone = await v.wait((f) => f.type === "room_list" && f.rooms.some((r) => r.id === ROOM && !r.online));
+  const gone = await v.wait((f) => f.type === "roster" && f.rooms.some((r) => r.id === ROOM && !r.online));
   assert.ok(gone.rooms.find((r) => r.id === ROOM), "offline room stays listed");
 
   const { v: late } = await viewer(relay);
@@ -1136,13 +1133,13 @@ test("new attach window replacing old window does not hang viewers waiting for f
   // Production topology: attach window on one connection (device_register), extension on another (room_register with deviceId).
   const win = client(relay.localPort);
   await win.opened;
-  win.send({ type: "auth", role: "local", token: LOCAL_TOKEN });
+  win.send({ type: "auth", proto: 5, role: "local", token: LOCAL_TOKEN });
   await win.type("auth_result");
-  win.send({ type: "device_register", device: { id: DEV, name: "Windows", platform: "windows", projects: ["D:\\work"], windowExpiresAt: Date.now() + 3600_000 } });
+  win.send({ type: "device_register", device: { sessionAccess: "all", id: DEV, name: "Windows", platform: "windows", projects: ["D:\\work"], windowExpiresAt: Date.now() + 3600_000 } });
   t.after(() => win.close());
   const c = client(relay.localPort);
   await c.opened;
-  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN });
+  c.send({ type: "auth", proto: 5, role: "local", token: LOCAL_TOKEN });
   await c.type("auth_result");
   c.send({ type: "room_register", room: { id: ROOM, label: "t", cwd: "/tmp", epoch: 1, instance: "inst-a", deviceId: DEV } });
   await c.type("room_registered");
@@ -1157,10 +1154,10 @@ test("new attach window replacing old window does not hang viewers waiting for f
   // Second attach window registers with same deviceId, replacing the old window.
   const win2 = client(relay.localPort);
   await win2.opened;
-  win2.send({ type: "auth", role: "local", token: LOCAL_TOKEN });
+  win2.send({ type: "auth", proto: 5, role: "local", token: LOCAL_TOKEN });
   await win2.type("auth_result");
   t.after(() => win2.close());
-  win2.send({ type: "device_register", device: { id: DEV, name: "Windows-2", platform: "windows", projects: ["D:\\work"], windowExpiresAt: Date.now() + 3600_000 } });
+  win2.send({ type: "device_register", device: { sessionAccess: "all", id: DEV, name: "Windows-2", platform: "windows", projects: ["D:\\work"], windowExpiresAt: Date.now() + 3600_000 } });
   // device_replaced confirms the replacement path ran (restartResend follows right after).
   await win.type("device_replaced");
 
@@ -1169,17 +1166,17 @@ test("new attach window replacing old window does not hang viewers waiting for f
   assert.equal(snap.snapshotPending, true);
 });
 
-test("v4 handshake: auth_result returns relay proto and implemented capabilities; local connection marked legacy", async (t) => {
+test("v5 handshake: auth_result returns relay proto and implemented capabilities; shared credential is explicit", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const c = client(relay.localPort);
   t.after(() => c.close());
   await c.opened;
-  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 4, caps: ["err.v4", "msg.cid", "no.such.cap"], client: { kind: "extension", version: "4.0.0", platform: "macos" } });
+  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 5, caps: ["err.v5", "msg.cid", "no.such.cap"], client: { kind: "extension", version: "4.0.0", platform: "macos" } });
   const la = await c.type("auth_result");
   assert.equal(la.ok, true);
   assert.equal(la.proto, PROTOCOL.proto);
-  assert.equal(la.auth, "legacy", "shared localToken connections are marked legacy");
+  assert.equal(la.auth, "shared", "shared local token");
   // Protocol caps NOT implemented by the relay itself:
   // - agent.state is reserved (no producer yet);
   // - session.files / session.file_ops / fs.browse are attach-declared device caps forwarded via room_list.devices[].features.
@@ -1195,16 +1192,17 @@ test("v4 handshake: auth_result returns relay proto and implemented capabilities
   const v = client(relay.viewerPort);
   t.after(() => v.close());
   await v.opened;
-  v.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 4, caps: ["err.v4"], client: { kind: "viewer", version: "4.0.0" } });
+  v.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 5, caps: ["err.v5"], client: { kind: "viewer", version: "4.0.0" } });
   const va = await v.type("auth_result");
   assert.equal(va.ok, true);
   assert.equal(va.proto, PROTOCOL.proto);
   assert.deepEqual(va.caps, la.caps);
   assert.equal(va.boot, la.boot, "both channels report the same relay process instance");
-  assert.equal("auth" in va, false, "auth field is local-channel only");
+  assert.equal(va.auth, "token");
+  assert.equal(va.requireAdminForCommands, false);
   assert.ok(Array.isArray(va.rooms) && Array.isArray(va.devices), "v3 fields stay intact");
 
-  // Legacy clients omitting proto still log in and register rooms normally.
+  // A peer with no optional capabilities can register a room.
   const { c: old, reg } = await local(relay);
   t.after(() => old.close());
   assert.equal(reg.room, ROOM);
@@ -1218,7 +1216,7 @@ test("auth failure: auth_result carries code=auth_failed and closes with 4003 (b
     t.after(() => c.close());
     await c.opened;
     const closed = new Promise((resolve) => c.ws.once("close", (code) => resolve(code)));
-    c.send({ type: "auth", role, token: "wrong", proto: 4 });
+    c.send({ type: "auth", role, token: "wrong", proto: 5 });
     const r = await c.type("auth_result");
     assert.equal(r.ok, false);
     assertCoded(r, "auth_failed");
@@ -1245,7 +1243,7 @@ async function failViewerAuth(relay, source) {
   const c = client(relay.viewerPort, { headers: { "x-forwarded-for": source } });
   await c.opened;
   const closed = new Promise((resolve) => c.ws.once("close", (code) => resolve(code)));
-  c.send({ type: "auth", role: "viewer", token: "wrong-token", proto: 4 });
+  c.send({ type: "auth", role: "viewer", token: "wrong-token", proto: 5 });
   const r = await c.type("auth_result");
   assert.equal(r.ok, false);
   assertCoded(r, "auth_failed");
@@ -1310,7 +1308,7 @@ test("viewer unauthenticated connection cap: rejects excess with 1013, frees slo
   rejected.close();
 
   // Successful auth frees the slot immediately.
-  first.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN });
+  first.send({ type: "auth", proto: 5, role: "viewer", token: VIEWER_TOKEN });
   const auth = await first.type("auth_result");
   assert.equal(auth.ok, true);
   const second = client(relay.viewerPort);
@@ -1329,7 +1327,7 @@ test("viewer unauthenticated connection cap: rejects excess with 1013, frees slo
   const third = client(relay.viewerPort);
   await third.opened;
   t.after(() => third.close());
-  third.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN });
+  third.send({ type: "auth", proto: 5, role: "viewer", token: VIEWER_TOKEN });
   assert.equal((await third.type("auth_result")).ok, true, "slot freed after unauthenticated close");
 });
 
@@ -1608,10 +1606,10 @@ test("admin token: pair_create/device_revoke require valid token; failure has no
   const win = client(relay.localPort);
   t.after(() => win.close());
   await win.opened;
-  win.send({ type: "auth", role: "local", token: LOCAL_TOKEN });
+  win.send({ type: "auth", proto: 5, role: "local", token: LOCAL_TOKEN });
   await win.type("auth_result");
-  win.send({ type: "device_register", device: { id: "admin-dev", name: "Windows", platform: "windows", projects: ["D:\\work"], windowExpiresAt: Date.now() + 3600_000 } });
-  await v.type("room_list", (f) => (f.devices || []).some((d) => d.id === "admin-dev" && d.online));
+  win.send({ type: "device_register", device: { sessionAccess: "all", id: "admin-dev", name: "Windows", platform: "windows", projects: ["D:\\work"], windowExpiresAt: Date.now() + 3600_000 } });
+  await v.type("roster", (f) => (f.devices || []).some((d) => d.id === "admin-dev" && d.online));
   assert.equal(relay.devices.has("admin-dev"), true);
 
   const revokedAck = await ackFor({ type: "device_revoke", id: "rv-no-token", deviceId: "admin-dev" });
@@ -1645,7 +1643,7 @@ test("admin token: pair_create/device_revoke require valid token; failure has no
   expectAdminRequired(await offViewer.type("ack", (f) => f.id === "rv-unconfigured"));
 });
 
-test("err.v4: viewer-channel failures carry table codes and matching retryable flags", async (t) => {
+test("err.v5: viewer-channel failures carry table codes and matching retryable flags", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -1658,7 +1656,7 @@ test("err.v4: viewer-channel failures carry table codes and matching retryable f
   assertCoded(await v.type("ack", (f) => f.id === "m-empty"), "bad_args");
   v.send({ type: "command", id: "c-none", room: "no-such-room", command: "get_state", args: {} });
   assertCoded(await v.type("ack", (f) => f.id === "c-none"), "no_room");
-  v.send({ type: "abort", id: "a-none", room: "no-such-room" });
+  v.send({ type: "command", command: "abort", id: "a-none", room: "no-such-room" });
   assertCoded(await v.type("ack", (f) => f.id === "a-none"), "no_room");
   v.send({ type: "history", id: "h1", room: ROOM });
   assertCoded(await v.type("ack", (f) => f.id === "h1"), "unsupported");
@@ -1673,12 +1671,12 @@ test("err.v4: viewer-channel failures carry table codes and matching retryable f
 
   // After host disconnects, room remains viewable: message/command/abort return retryable room_offline.
   c.close();
-  await v.type("room_list", (f) => f.rooms.some((r) => r.id === ROOM && !r.online));
+  await v.type("roster", (f) => f.rooms.some((r) => r.id === ROOM && !r.online));
   v.send({ type: "message", id: "m-off", room: ROOM, text: "hi" });
   assertCoded(await v.type("ack", (f) => f.id === "m-off"), "room_offline");
   v.send({ type: "command", id: "c-off", room: ROOM, command: "get_state", args: {} });
   assertCoded(await v.type("ack", (f) => f.id === "c-off"), "room_offline");
-  v.send({ type: "abort", id: "a-off", room: ROOM });
+  v.send({ type: "command", command: "abort", id: "a-off", room: ROOM });
   assertCoded(await v.type("ack", (f) => f.id === "a-off"), "room_offline");
 });
 
@@ -1715,13 +1713,13 @@ test("message/abort: host send() failure returns retryable error ack instead of 
     // Underlying send throws (wire.send returns false while readyState is still 1): abort must not fake ok.
     const throwing = fakeLocal({ send() { throw new Error("send failed"); } });
     room.local = throwing;
-    v.send({ type: "abort", id: "a-drop", room: ROOM });
+    v.send({ type: "command", command: "abort", id: "a-drop", room: ROOM });
     const aack = await v.type("ack", (f) => f.id === "a-drop");
     assert.equal(aack.ok, false, "abort must not fake ok either");
     assertCoded(aack, "busy");
     assert.match(aack.error, /congested/);
     assert.equal(throwing.terminated, false);
-    assert.equal(c.frames.some((f) => f.type === "abort"), false);
+    assert.equal(c.frames.some((f) => f.type === "command" && f.command === "abort"), false);
 
     // Peer already closed: reliably returns room_offline.
     room.local = fakeLocal({ readyState: 3 });
@@ -1736,12 +1734,15 @@ test("message/abort: host send() failure returns retryable error ack instead of 
   assert.equal(forwarded.room, ROOM);
   const ok = await v.type("ack", (f) => f.id === "m-ok");
   assert.equal(ok.ok, true, "succeeds after recovery");
-  v.send({ type: "abort", id: "a-ok", room: ROOM });
-  await c.type("abort");
+  v.send({ type: "command", command: "abort", id: "a-ok", room: ROOM });
+  const abort = await c.type("command", f => f.command === "abort");
+  await v.type("command_accepted", f => f.id === "a-ok");
+  assert.equal(v.frames.some(f => f.type === "ack" && f.id === "a-ok"), false, "a transport receipt cannot confirm execution");
+  c.send({ type: "command_result", id: abort.id, room: ROOM, ok: true });
   assert.equal((await v.type("ack", (f) => f.id === "a-ok")).ok, true);
 });
 
-test("err.v4: host failure without code (old extension) fills internal keeping message verbatim; coded failure passes through", async (t) => {
+test("err.v5: host failure without code (old extension) fills internal keeping message verbatim; coded failure passes through", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -1768,11 +1769,11 @@ test("local channel: invalid registration returns bad_args, unknown frame preser
   const c = client(relay.localPort);
   t.after(() => c.close());
   await c.opened;
-  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 4 });
+  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 5 });
   await c.type("auth_result");
   c.send({ type: "room_register", room: { id: "../evil" } });
   assertCoded(await c.type("error", (f) => /Invalid room id/.test(f.message)), "bad_args");
-  c.send({ type: "device_register", device: { id: "d1" } });
+  c.send({ type: "device_register", device: { sessionAccess: "all", id: "d1" } });
   assertCoded(await c.type("error", (f) => /Incomplete/.test(f.message)), "bad_args");
   c.send({ type: "room_label_v9", room: ROOM });
   const unknown = await c.type("error", (f) => f.code === "unknown_type");
@@ -1817,7 +1818,7 @@ test("msg.cid: message cid forwards only to extensions declaring msg.cid; invali
   const c = client(relay.localPort);
   t.after(() => c.close());
   await c.opened;
-  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 4, caps: ["msg.cid"] });
+  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 5, caps: ["msg.cid"] });
   await c.type("auth_result");
   c.send({ type: "room_register", room: { id: ROOM, label: "t", cwd: "/tmp", epoch: 1, instance: "inst-a" } });
   await c.type("room_registered");
@@ -1883,10 +1884,10 @@ test("GET /healthz: unauthenticated, returns counts and version only without roo
   const win = client(relay.localPort);
   t.after(() => win.close());
   await win.opened;
-  win.send({ type: "auth", role: "local", token: LOCAL_TOKEN });
+  win.send({ type: "auth", proto: 5, role: "local", token: LOCAL_TOKEN });
   await win.type("auth_result");
-  win.send({ type: "device_register", device: { id: "dev-health", name: "Secret Box", platform: "macos", projects: ["/Users/secret"] } });
-  await v.type("room_list", (f) => (f.devices || []).some((d) => d.id === "dev-health" && d.online));
+  win.send({ type: "device_register", device: { sessionAccess: "all", id: "dev-health", name: "Secret Box", platform: "macos", projects: ["/Users/secret"] } });
+  await v.type("roster", (f) => (f.devices || []).some((d) => d.id === "dev-health" && d.online));
 
   const res = await fetch(`http://127.0.0.1:${relay.viewerPort}/healthz`);
   assert.equal(res.status, 200);
@@ -1984,7 +1985,8 @@ test("room_closed clears pending queues and in-progress bubble; online session s
   late.send({ type: "subscribe", room: ROOM });
   const snap = await late.type("snapshot");
   assert.equal(snap.busy, false);
-  await late.type("room_list");
+  late.send(rosterQuery());
+  await late.type("roster", observation => observation.frame.type === "result");
   assert.equal(late.frames.some((f) => f.type === "room_event" && f.event && f.event.type === "queue_update"), false);
   assert.equal(late.frames.some((f) => f.type === "room_event" && f.event && f.event.type === "message_start"), false);
 });
@@ -2653,7 +2655,8 @@ test("agent_state: room_closed and extension instance replacement clear cache", 
   t.after(() => late.close());
   late.send({ type: "subscribe", room: ROOM });
   await late.type("snapshot");
-  await late.type("room_list");
+  late.send(rosterQuery());
+  await late.type("roster", observation => observation.frame.type === "result");
   assert.equal(late.frames.some((f) => f.type === "room_event" && f.event && f.event.type === "agent_state"), false);
 
   // Re-register (instance replacement), seed again, verify replay, then replace again to verify clear.
@@ -2673,7 +2676,8 @@ test("agent_state: room_closed and extension instance replacement clear cache", 
   t.after(() => after.close());
   after.send({ type: "subscribe", room: ROOM });
   await after.type("snapshot");
-  await after.type("room_list");
+  after.send(rosterQuery());
+  await after.type("roster", observation => observation.frame.type === "result");
   assert.equal(after.frames.some((f) => f.type === "room_event" && f.event && f.event.type === "agent_state"), false);
 });
 
@@ -2869,7 +2873,8 @@ test("task_list_state: room_closed and extension instance replacement clear cach
   t.after(() => late.close());
   late.send({ type: "subscribe", room: ROOM });
   await late.type("snapshot");
-  await late.type("room_list");
+  late.send(rosterQuery());
+  await late.type("roster", observation => observation.frame.type === "result");
   assert.equal(late.frames.some((f) => f.type === "room_event" && f.event && f.event.type === "task_list_state"), false);
 
   // Re-register (instance replacement), seed again, verify replay, then replace again to verify clear.
@@ -2889,7 +2894,8 @@ test("task_list_state: room_closed and extension instance replacement clear cach
   t.after(() => after.close());
   after.send({ type: "subscribe", room: ROOM });
   await after.type("snapshot");
-  await after.type("room_list");
+  after.send(rosterQuery());
+  await after.type("roster", observation => observation.frame.type === "result");
   assert.equal(after.frames.some((f) => f.type === "room_event" && f.event && f.event.type === "task_list_state"), false);
 });
 
@@ -3377,7 +3383,7 @@ test("A-2 mismatched receipt source: ignored and immediately resolves viewer wit
   const other = client(relay.localPort);
   t.after(() => other.close());
   await other.opened;
-  other.send({ type: "auth", role: "local", token: LOCAL_TOKEN });
+  other.send({ type: "auth", proto: 5, role: "local", token: LOCAL_TOKEN });
   await other.type("auth_result");
   other.send({ type: "room_register", room: { id: "room-other", label: "o", cwd: "/tmp", epoch: 1, instance: "inst-b" } });
   await other.type("room_registered");
@@ -3394,7 +3400,7 @@ test("A-2 mismatched receipt source: ignored and immediately resolves viewer wit
 });
 
 /* ======================================================================
- * P9 B: consistent deletion across clients (relay side: routeDeleteSession / purgeSessions / session_removed)
+ * File mutations, visibility and confirmation are covered in session-files-api.test.mjs.
  * P9 C: list_dirs routing / routeHarness browse root allowlist / new devices[] fields
  * ==================================================================== */
 
@@ -3403,27 +3409,14 @@ async function attachWindow(relay, device, caps = []) {
   const w = client(relay.localPort);
   await w.opened;
   w.send({
-    type: "auth", role: "local", token: LOCAL_TOKEN, proto: 4, caps,
+    type: "auth", role: "local", token: LOCAL_TOKEN, proto: 5, caps,
     client: { kind: "attach", version: "4.0.0", platform: device.platform || "macos" },
   });
   await w.type("auth_result");
-  w.send({ type: "device_register", device });
+  w.send({ type: "device_register", device: { sessionAccess: "all", ...device } });
   // Successful device_register emits a room_list to the attach socket used as a sync barrier.
   await w.wait((f) => f.type === "room_list", 3000, "device window room_list");
   return w;
-}
-
-/** Extension side: one socket registering a room (optionally with deviceId). */
-async function extensionRoom(relay, roomId, { deviceId, cwd = "/tmp", label = roomId } = {}) {
-  const c = client(relay.localPort);
-  await c.opened;
-  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN });
-  await c.type("auth_result");
-  const room = { id: roomId, label, cwd, epoch: 1, instance: "inst-" + roomId };
-  if (deviceId) room.deviceId = deviceId;
-  c.send({ type: "room_register", room });
-  const reg = await c.type("room_registered");
-  return { c, reg };
 }
 
 /** Poll until an in-memory condition holds (used in B/C cases to inspect server state). */
@@ -3436,246 +3429,28 @@ async function until(fn, what, ms = 3000) {
   throw new Error("Timed out waiting for: " + what);
 }
 
-/** Seed an index row via full attach manifest (scope:"device" + root uses P9 B reconcile path). */
-async function seedIndexSession(win, deviceId, session, root = "/sessions") {
-  win.send({
-    type: "session_manifest",
-    deviceId,
-    full: true,
-    scope: "device",
-    root,
-    updatedAt: Date.now(),
-    sessions: [session],
-  });
-  await win.wait((f) => f.type === "room_list", 3000, "room_list after manifest");
-}
-
-/** Seed server copies for a session: offline room + transcript file (plus optional archive). Returns file path. */
-async function seedCopies(relay, { sessionId, deviceId, messages = [user("hi", 1)] }) {
-  const room = relay.rooms.get(sessionId); // offline room entry
-  room.label = "S-" + sessionId;
-  room.deviceId = deviceId || null;
-  relay.store.seedOrMerge(sessionId, messages);
-  relay.store.flushAll();
-  const file = relay.store._file(sessionId);
-  assert.equal(fs.existsSync(file), true, "transcript file persisted");
-  return file;
-}
-
-const sessionPathOf = (sessionId, dir = "--proj--") => `/sessions/${dir}/1700000000000_${sessionId}.jsonl`;
-
-test("delete route 1 (attach): with session.files, routes by sessionId, clears all server copies, and broadcasts session_removed", async (t) => {
+test("file operations no longer accept room commands, browser-supplied paths or an arbitrary active room", async t => {
   const relay = await boot();
   t.after(() => relay.close());
-  const DEV = "dev-del-attach";
-  const SID = "session-del-attach";
-  const win = await attachWindow(relay, { id: DEV, name: "Mac", platform: "macos", projects: [] }, ["session.files", "fs.browse"]);
+  const { c } = await local(relay);
+  t.after(() => c.close());
+  const { v } = await viewer(relay);
+  t.after(() => v.close());
+  const deviceId = "desktop";
+  const win = await attachWindow(relay, { id: deviceId, name: "Mac", platform: "macos", projects: ["/tmp"] });
   t.after(() => win.close());
-  await seedIndexSession(win, DEV, {
-    id: SID, path: sessionPathOf(SID), cwd: "/w/proj", name: "S1", firstMessage: "hi", messageCount: 3, updatedAt: Date.now(),
-  });
-  const roomFile = await seedCopies(relay, { sessionId: SID, deviceId: DEV });
-  win.send({ type: "session_archive", deviceId: DEV, session: { id: SID, messages: [{ role: "user", text: "hi" }] } });
-  await until(() => relay.devices.get(DEV).archives && relay.devices.get(DEV).archives.has(SID), "session archive");
-
-  const { v: v1 } = await viewer(relay, null, { caps: ["err.v4", "session.purge"] });
-  const { v: v2 } = await viewer(relay, null, { caps: ["err.v4", "session.purge"] });
-  t.after(() => { v1.close(); v2.close(); });
-  v1.send({ type: "command", id: "del-a1", deviceId: DEV, command: "delete_session", args: { sessionId: SID } });
-  const fwd = await win.type("command", (f) => f.command === "delete_session");
-  assert.deepEqual(fwd.args, { sessionId: SID, pathHint: sessionPathOf(SID) }, "attach route sends sessionId with index path as pathHint (P1-3)");
-  assert.equal(fwd.timeoutMs, 30000, "SESSION_OP_COMMANDS uses 30s timeout");
-  win.send({ type: "command_result", id: fwd.id, ok: true, data: { status: "deleted", method: "trash" } });
-
-  const ack = await v1.type("ack", (f) => f.id === "del-a1");
-  assert.equal(ack.ok, true);
-  assert.deepEqual(ack.data, { status: "deleted", method: "trash" });
-
-  // Verify cleanup: room / in-memory & on-disk transcript / archive / index tombstone.
-  assert.equal(relay.rooms.peek(SID), null, "offline room removed from roster");
-  assert.equal(relay.store.exists(SID), false, "session removed from store");
-  assert.equal(fs.existsSync(roomFile), false, "transcript file deleted from data/rooms");
-  assert.equal(relay.devices.get(DEV).archives.has(SID), false, "session archive removed");
-  const row = relay.index.getSession("admin", DEV, SID);
-  assert.ok(row, "tombstone row kept in index");
-  assert.equal(row.deleted, true);
-  assert.equal(row.name, undefined, "tombstone drops name");
-  assert.equal(row.firstMessage, undefined);
-  assert.equal(row.path, undefined, "tombstone drops path");
-  assert.equal(row.cwd, undefined);
-
-  // Both viewers declaring session.purge receive broadcast; room_list drops the room.
-  for (const v of [v1, v2]) {
-    const removed = await v.type("session_removed", (f) => Array.isArray(f.ids) && f.ids.includes(SID));
-    assert.equal(removed.deviceId, DEV);
+  let i = 0;
+  for (const command of ["delete_session", "rename_session_file", "fork_session_file", "export_session_file"]) {
+    for (const destination of [{ room: ROOM }, { deviceId }]) {
+      const id = "retired-" + ++i;
+      v.send({ type: "command", id, ...destination, command, args: { sessionPath: "/tmp/old.jsonl" } });
+      const ack = await v.type("ack", frame => frame.id === id);
+      assert.equal(ack.ok, false);
+      assert.equal(ack.code, "unknown_command");
+    }
   }
-  const list = await v1.wait((f) => f.type === "room_list" && Array.isArray(f.rooms) && !f.rooms.some((r) => r.id === SID), 3000, "room_list after purge");
-  assert.ok(list);
+  assert.ok(![...c.frames, ...win.frames].some(msg => ["session_file", "command"].includes(msg.type)));
 });
-
-test("delete route 2 (same-cwd room): without session.files, routes to online room in same cwd (legacy R25 path)", async (t) => {
-  const relay = await boot();
-  t.after(() => relay.close());
-  const DEV = "dev-del-room";
-  const SID = "session-del-room";
-  const RUN = "room-running-del";
-  const win = await attachWindow(relay, { id: DEV, name: "Mac", platform: "macos", projects: [] }, []);
-  t.after(() => win.close());
-  const { c: ext } = await extensionRoom(relay, RUN, { deviceId: DEV, cwd: "/w/proj" });
-  t.after(() => ext.close());
-  const pathOf = sessionPathOf(SID, "--w-proj--");
-  await seedIndexSession(win, DEV, { id: SID, path: pathOf, cwd: "/w/proj", name: "S2", updatedAt: Date.now() });
-  const roomFile = await seedCopies(relay, { sessionId: SID, deviceId: DEV });
-
-  const { v } = await viewer(relay, null, { caps: ["err.v4", "session.purge"] });
-  t.after(() => v.close());
-  v.send({ type: "command", id: "del-b1", deviceId: DEV, command: "delete_session", args: { sessionId: SID } });
-  const fwd = await ext.type("command", (f) => f.command === "delete_session");
-  assert.equal(fwd.args.sessionPath, pathOf, "extension route sends sessionPath");
-  assert.equal(fwd.room, RUN, "routed to online room in same cwd");
-  ext.send({ type: "command_result", id: fwd.id, ok: true, data: { status: "deleted", method: "unlink" } });
-  const ack = await v.type("ack", (f) => f.id === "del-b1");
-  assert.equal(ack.ok, true);
-  assert.deepEqual(ack.data, { status: "deleted", method: "unlink" });
-  assert.equal(relay.store.exists(SID), false);
-  assert.equal(fs.existsSync(roomFile), false);
-  assert.equal(relay.index.getSession("admin", DEV, SID).deleted, true);
-  await v.type("session_removed", (f) => f.ids.includes(SID));
-});
-
-test("delete route 3 (offline): returns device_offline; route 4 (old attach): returns device_update_required", async (t) => {
-  const relay = await boot();
-  t.after(() => relay.close());
-  const DEV = "dev-del-offline";
-  const SID = "session-del-offline";
-  const win = await attachWindow(relay, { id: DEV, name: "Mac", platform: "macos", projects: [] }, []);
-  await seedIndexSession(win, DEV, { id: SID, path: sessionPathOf(SID), cwd: "/w/proj", updatedAt: Date.now() });
-  const { v } = await viewer(relay, null, { caps: ["err.v4", "session.purge"] });
-  t.after(() => v.close());
-
-  // 4: device online without session.files and with no same-cwd online room.
-  v.send({ type: "command", id: "del-c1", deviceId: DEV, command: "delete_session", args: { sessionId: SID } });
-  const needUpdate = await v.type("ack", (f) => f.id === "del-c1");
-  assert.equal(needUpdate.ok, false);
-  assertCoded(needUpdate, "device_update_required");
-
-  // 3: device offline.
-  win.close();
-  await until(() => !relay.devices.get(DEV).online, "window offline");
-  v.send({ type: "command", id: "del-c2", deviceId: DEV, command: "delete_session", args: { sessionId: SID } });
-  const offline = await v.type("ack", (f) => f.id === "del-c2");
-  assert.equal(offline.ok, false);
-  assertCoded(offline, "device_offline");
-  assert.equal(relay.store.exists(SID), false, "rejected delete has no side effects");
-  assert.equal(relay.index.getSession("admin", DEV, SID).deleted, false, "index row untouched (no tombstone)");
-});
-
-test("delete: running session (matching online room id) returns session_running without cleanup", async (t) => {
-  const relay = await boot();
-  t.after(() => relay.close());
-  const DEV = "dev-del-running";
-  const SID = "session-running";
-  const { c: ext } = await extensionRoom(relay, SID, { deviceId: DEV, cwd: "/w/proj" });
-  t.after(() => ext.close());
-  const { v } = await viewer(relay, null, { caps: ["err.v4", "session.purge"] });
-  t.after(() => v.close());
-
-  v.send({ type: "command", id: "del-run", deviceId: DEV, command: "delete_session", args: { sessionId: SID } });
-  const ack = await v.type("ack", (f) => f.id === "del-run");
-  assert.equal(ack.ok, false);
-  assertCoded(ack, "session_running");
-  assert.deepEqual(ack.error, PROTOCOL.errors.session_running.message);
-  assert.ok(relay.rooms.peek(SID) && relay.rooms.peek(SID).online, "online room stays untouched");
-});
-
-test("delete (P1-2): missing index row delegates to attach by id first; purges only after already_deleted reply", async (t) => {
-  const relay = await boot();
-  t.after(() => relay.close());
-  const DEV = "dev-del-gone";
-  const SID = "session-gone";
-  const win = await attachWindow(relay, { id: DEV, name: "Mac", platform: "macos", projects: [] }, ["session.files"]);
-  t.after(() => win.close());
-  // Copies exist without an index row (manifest pending or different account): must not assume deleted.
-  const roomFile = await seedCopies(relay, { sessionId: SID, deviceId: DEV });
-  win.send({ type: "session_archive", deviceId: DEV, session: { id: SID, messages: [{ role: "user", text: "hi" }] } });
-  await until(() => { const a = relay.devices.get(DEV).archives; return !!(a && a.has(SID)); }, "session archive");
-  const { v } = await viewer(relay, null, { caps: ["err.v4", "session.purge"] });
-  t.after(() => v.close());
-
-  v.send({ type: "command", id: "del-g1", deviceId: DEV, command: "delete_session", args: { sessionId: SID } });
-  const fwd = await win.type("command", (f) => f.command === "delete_session");
-  assert.deepEqual(fwd.args, { sessionId: SID }, "omits pathHint when row missing, still delegates by id");
-  // Before device replies, server copies must stay intact (core of P1-2 review).
-  assert.equal(relay.store.exists(SID), true, "transcript untouched until deletion confirmed");
-  assert.ok(relay.rooms.peek(SID), "offline room remains");
-  assert.equal(relay.devices.get(DEV).archives.has(SID), true);
-
-  win.send({ type: "command_result", id: fwd.id, ok: true, data: { status: "already_deleted", method: null } });
-  const ack = await v.type("ack", (f) => f.id === "del-g1");
-  assert.equal(ack.ok, true);
-  assert.deepEqual(ack.data, { status: "already_deleted", method: null });
-  // Only after device confirms absence are copies purged and a tombstone written.
-  assert.equal(relay.rooms.peek(SID), null);
-  assert.equal(fs.existsSync(roomFile), false);
-  assert.equal(relay.devices.get(DEV).archives.has(SID), false);
-  assert.equal(relay.index.getSession("admin", DEV, SID).deleted, true, "tombstone added");
-  await v.type("session_removed", (f) => f.ids.includes(SID));
-});
-
-test("delete (P1-2): existing tombstone returns already_deleted and cleans idempotently without contacting device", async (t) => {
-  const relay = await boot();
-  t.after(() => relay.close());
-  const DEV = "dev-del-tomb";
-  const SID = "session-tomb";
-  const win = await attachWindow(relay, { id: DEV, name: "Mac", platform: "macos", projects: [] }, ["session.files"]);
-  t.after(() => win.close());
-  await seedIndexSession(win, DEV, { id: SID, path: sessionPathOf(SID), cwd: "/w/proj", name: "S", updatedAt: Date.now() });
-  // Mark tombstone manually (simulating session removed on device and manifest removal received).
-  assert.equal(relay.index.forgetSession("admin", DEV, SID, Date.now()), true);
-  const roomFile = await seedCopies(relay, { sessionId: SID, deviceId: DEV });
-  const { v } = await viewer(relay, null, { caps: ["err.v4", "session.purge"] });
-  t.after(() => v.close());
-
-  v.send({ type: "command", id: "del-t1", deviceId: DEV, command: "delete_session", args: { sessionId: SID } });
-  const ack = await v.type("ack", (f) => f.id === "del-t1");
-  assert.equal(ack.ok, true);
-  assert.deepEqual(ack.data, { status: "already_deleted", method: null });
-  assert.equal(win.frames.some((f) => f.type === "command"), false, "does not bother device when tombstone exists");
-  assert.equal(relay.rooms.peek(SID), null);
-  assert.equal(fs.existsSync(roomFile), false);
-  await v.type("session_removed", (f) => f.ids.includes(SID));
-});
-
-test("delete: legacy room-addressed delete_session also clears server copies (id derived from sessionPath)", async (t) => {
-  const relay = await boot();
-  t.after(() => relay.close());
-  const DEV = "dev-del-legacy";
-  const SID = "session-legacy";
-  const RUN = "room-legacy-run";
-  const win = await attachWindow(relay, { id: DEV, name: "Mac", platform: "macos", projects: [] }, ["session.files"]);
-  t.after(() => win.close());
-  const { c: ext } = await extensionRoom(relay, RUN, { deviceId: DEV, cwd: "/w/proj" });
-  t.after(() => ext.close());
-  const pathOf = sessionPathOf(SID, "--w-proj--");
-  await seedIndexSession(win, DEV, { id: SID, path: pathOf, cwd: "/w/proj", name: "Old", updatedAt: Date.now() });
-  const roomFile = await seedCopies(relay, { sessionId: SID, deviceId: DEV });
-  const { v } = await viewer(relay, null, { caps: ["err.v4", "session.purge"] });
-  t.after(() => v.close());
-
-  // Legacy web UI: omits deviceId and addresses same-cwd online room.
-  v.send({ type: "command", id: "del-l1", room: RUN, command: "delete_session", args: { sessionPath: pathOf } });
-  const fwd = await ext.type("command", (f) => f.command === "delete_session");
-  assert.equal(fwd.args.sessionPath, pathOf);
-  ext.send({ type: "command_result", id: fwd.id, ok: true, data: { status: "deleted", method: "trash" } });
-  const ack = await v.type("ack", (f) => f.id === "del-l1");
-  assert.equal(ack.ok, true);
-  assert.equal(relay.store.exists(SID), false, "legacy path also purges transcript");
-  assert.equal(fs.existsSync(roomFile), false);
-  assert.equal(relay.index.getSession("admin", DEV, SID).deleted, true);
-  await v.type("session_removed", (f) => f.ids.includes(SID));
-});
-
-/* ---------------- P9 C: list_dirs / routeHarness / devices[] ---------------- */
 
 test("list_dirs: forwards only to attach declaring fs.browse (8s timeout), else returns device_update_required", async (t) => {
   const relay = await boot();
@@ -3685,7 +3460,7 @@ test("list_dirs: forwards only to attach declaring fs.browse (8s timeout), else 
     id: DEV, name: "Mac", platform: "macos", projects: [], trash: true, browse: { roots: ["/Users/me"] },
   }, ["fs.browse"]);
   t.after(() => win.close());
-  const { v, auth } = await viewer(relay, null, { caps: ["err.v4"] });
+  const { v, auth } = await viewer(relay, null, { caps: ["err.v5"] });
   t.after(() => v.close());
 
   // room_list.devices[] exposes device-side capabilities and facts.
@@ -3717,8 +3492,8 @@ test("list_dirs: forwards only to attach declaring fs.browse (8s timeout), else 
   // Once offline, devices[] clears features and browseRoots.
   win.close();
   await until(() => !relay.devices.get(DEV).online, "window offline");
-  v.send({ type: "list_rooms" });
-  const list = await v.wait((f) => f.type === "room_list" && Array.isArray(f.devices) && f.devices.some((x) => x.id === DEV && x.online === false), 3000, "room_list after offline");
+  v.send(rosterQuery());
+  const list = await v.wait((f) => f.type === "roster" && Array.isArray(f.devices) && f.devices.some((x) => x.id === DEV && x.online === false), 3000, "room_list after offline");
   const offlineDev = list.devices.find((x) => x.id === DEV);
   assert.deepEqual(offlineDev.features, [], "offline device has empty features");
   assert.deepEqual(offlineDev.browseRoots, [], "offline device omits browseRoots");
@@ -3747,8 +3522,8 @@ test("devices[].latencyMs: auth_result and room_list include smoothed RTT after 
   assert.ok(serverWs._state._lastPongAt > 0, "_lastPongAt recorded");
 
   // room_list reuses buildDeviceList and exposes integer milliseconds.
-  first.v.send({ type: "list_rooms" });
-  const list = await first.v.wait((f) => f.type === "room_list" && Array.isArray(f.devices) && f.devices.some((d) => d.id === DEV), 3000, "list_rooms reply");
+  first.v.send(rosterQuery());
+  const list = await first.v.wait((f) => f.type === "roster" && Array.isArray(f.devices) && f.devices.some((d) => d.id === DEV), 3000, "list_rooms reply");
   const d = list.devices.find((x) => x.id === DEV);
   assert.equal(Number.isInteger(d.latencyMs), true, "integer ms: " + d.latencyMs);
   assert.ok(d.latencyMs >= 0 && d.latencyMs < 5000, "loopback RTT should be reasonable: " + d.latencyMs);
@@ -3769,7 +3544,7 @@ test("routeHarness: allows cwd under browse roots when device has fs.browse; oth
     id: DEV, name: "Mac", platform: "macos", projects: [], browse: { roots: ["/Users/me"] },
   }, ["fs.browse"]);
   t.after(() => win.close());
-  const { v } = await viewer(relay, null, { caps: ["err.v4"] });
+  const { v } = await viewer(relay, null, { caps: ["err.v5"] });
   t.after(() => v.close());
 
   v.send({ type: "command", id: "h-1", deviceId: DEV, command: "harness_start", args: { cwd: "/Users/me/proj" } });
@@ -3793,111 +3568,6 @@ test("routeHarness: allows cwd under browse roots when device has fs.browse; oth
 });
 
 /* ---------------- P9 round 1 review fixes: P1-2 / P1-3 / P2-1 (D8) ---------------- */
-
-test("delete (P1-2): missing index row and attach without session.files -> session_not_found, server copies untouched", async (t) => {
-  const relay = await boot();
-  t.after(() => relay.close());
-  const DEV = "dev-del-norow";
-  const SID = "session-norow";
-  // Online old attach without session.files.
-  const win = await attachWindow(relay, { id: DEV, name: "Mac", platform: "macos", projects: [] }, []);
-  t.after(() => win.close());
-  const roomFile = await seedCopies(relay, { sessionId: SID, deviceId: DEV });
-  const { v } = await viewer(relay, null, { caps: ["err.v4", "session.purge"] });
-  t.after(() => v.close());
-
-  v.send({ type: "command", id: "del-n1", deviceId: DEV, command: "delete_session", args: { sessionId: SID } });
-  const ack = await v.type("ack", (f) => f.id === "del-n1");
-  assert.equal(ack.ok, false, "cannot report success without proof of deletion");
-  assertCoded(ack, "session_not_found");
-  assert.equal(win.frames.some((f) => f.type === "command"), false, "does not forward without attach capability");
-  assert.equal(relay.store.exists(SID), true, "server copy stays intact");
-  assert.equal(fs.existsSync(roomFile), true);
-  assert.ok(relay.rooms.peek(SID), "offline room remains");
-  assert.equal(v.frames.some((f) => f.type === "session_removed"), false, "no session_removed broadcast");
-});
-
-test("delete (P1-3): attach route passes pathHint from index; session_outside_root preserves server copies", async (t) => {
-  const relay = await boot();
-  t.after(() => relay.close());
-  const DEV = "dev-del-hint";
-  const SID = "session-hint";
-  const pathOf = sessionPathOf(SID, "--p--");
-  const win = await attachWindow(relay, { id: DEV, name: "Mac", platform: "macos", projects: [] }, ["session.files"]);
-  t.after(() => win.close());
-  await seedIndexSession(win, DEV, { id: SID, path: pathOf, cwd: "/w/proj", name: "S", updatedAt: Date.now() });
-  const roomFile = await seedCopies(relay, { sessionId: SID, deviceId: DEV });
-  const { v } = await viewer(relay, null, { caps: ["err.v4", "session.purge"] });
-  t.after(() => v.close());
-
-  v.send({ type: "command", id: "del-h1", deviceId: DEV, command: "delete_session", args: { sessionId: SID } });
-  const fwd = await win.type("command", (f) => f.command === "delete_session");
-  assert.deepEqual(fwd.args, { sessionId: SID, pathHint: pathOf }, "relay forwards index path as pathHint (P1-3)");
-  // Device reports file outside sessions root: returns session_outside_root without purging copies.
-  win.send({ type: "command_result", id: fwd.id, ok: false, error: PROTOCOL.errors.session_outside_root.message, code: "session_outside_root" });
-  const ack = await v.type("ack", (f) => f.id === "del-h1");
-  assert.equal(ack.ok, false);
-  assertCoded(ack, "session_outside_root");
-  assert.equal(ack.error, PROTOCOL.errors.session_outside_root.message);
-  assert.equal(relay.store.exists(SID), true, "failure does not purge transcript");
-  assert.equal(fs.existsSync(roomFile), true);
-  assert.ok(relay.rooms.peek(SID), "room stays intact");
-  assert.equal(relay.index.getSession("admin", DEV, SID).deleted, false, "no tombstone on failure");
-  await new Promise((r) => setTimeout(r, 120));
-  assert.equal(v.frames.some((f) => f.type === "session_removed"), false, "no session_removed broadcast on failure");
-});
-
-test("D8 routing (P2-1): file-path commands route to same-cwd room (not active room); rename updates dev.archives name", async (t) => {
-  const relay = await boot();
-  t.after(() => relay.close());
-  const DEV = "dev-d8";
-  const SID = "session-d8";
-  const pathOf = sessionPathOf(SID, "--w-proj--");
-  const win = await attachWindow(relay, { id: DEV, name: "Mac", platform: "macos", projects: [] }, []);
-  t.after(() => win.close());
-  await seedIndexSession(win, DEV, { id: SID, path: pathOf, cwd: "/w/proj", name: "Old name", updatedAt: Date.now() });
-  // Archive already holds old name (e.g. unloaded session opened earlier).
-  win.send({ type: "session_archive", deviceId: DEV, session: { id: SID, name: "Old name", messageCount: 1, messages: [{ role: "user", text: "hi" }] } });
-  await until(() => { const a = relay.devices.get(DEV).archives; return !!(a && a.get(SID) && a.get(SID).name === "Old name"); }, "session archive");
-
-  // Active room is in a different cwd; target session lives in /w/proj.
-  const { c: extSame } = await extensionRoom(relay, "room-d8-same", { deviceId: DEV, cwd: "/w/proj" });
-  t.after(() => extSame.close());
-  const { c: extOther } = await extensionRoom(relay, "room-d8-other", { deviceId: DEV, cwd: "/w/other" });
-  t.after(() => extOther.close());
-  assert.equal(relay.devices.get(DEV).activeRoomId, "room-d8-other", "active room is not target session cwd");
-
-  const { v } = await viewer(relay, null, { caps: ["err.v4"] });
-  t.after(() => v.close());
-  v.send({ type: "command", id: "rn-1", deviceId: DEV, command: "rename_session_file", args: { sessionPath: pathOf, name: "New name" } });
-  const fwd = await extSame.type("command", (f) => f.command === "rename_session_file");
-  assert.equal(fwd.room, "room-d8-same", "routes to same-cwd room from index row.cwd");
-  assert.deepEqual(fwd.args, { sessionPath: pathOf, name: "New name" }, "args forwarded verbatim");
-  assert.equal(extOther.frames.some((f) => f.type === "command"), false, "must not route to active room");
-  extSame.send({ type: "command_result", id: fwd.id, ok: true, data: { name: "New name" } });
-  const ack = await v.type("ack", (f) => f.id === "rn-1");
-  assert.equal(ack.ok, true);
-  assert.equal(relay.devices.get(DEV).archives.get(SID).name, "New name", "updates archive name after rename succeeds");
-});
-
-test("D8 routing (P2-1): falls back to active room when index has no matching row", async (t) => {
-  const relay = await boot();
-  t.after(() => relay.close());
-  const DEV = "dev-d8-fb";
-  const win = await attachWindow(relay, { id: DEV, name: "Mac", platform: "macos", projects: [] }, []);
-  t.after(() => win.close());
-  const { c: ext } = await extensionRoom(relay, "room-d8-fb", { deviceId: DEV, cwd: "/w/anything" });
-  t.after(() => ext.close());
-  const { v } = await viewer(relay, null, { caps: ["err.v4"] });
-  t.after(() => v.close());
-
-  v.send({ type: "command", id: "rn-fb", deviceId: DEV, command: "rename_session_file", args: { sessionPath: "/sessions/--x--/1700000000000_no-such-session.jsonl", name: "n" } });
-  const fwd = await ext.type("command", (f) => f.command === "rename_session_file");
-  assert.equal(fwd.room, "room-d8-fb", "falls back to active room when row missing");
-  ext.send({ type: "command_result", id: fwd.id, ok: true, data: { name: "n" } });
-  const ack = await v.type("ack", (f) => f.id === "rn-fb");
-  assert.equal(ack.ok, true);
-});
 
 test("queue replay shrinks UTF-8 previews, keeps all pending IDs, marks truncation and preserves the version", () => {
   const frames=[];

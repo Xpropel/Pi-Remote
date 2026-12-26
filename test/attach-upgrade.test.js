@@ -106,7 +106,7 @@ async function createPairCode(relay, name) {
   const c = client(relay.viewerPort);
   try {
     await c.opened;
-    c.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN });
+    c.send({ type: "auth", role: "viewer", proto: 5, token: VIEWER_TOKEN });
     assert.equal((await c.type("auth_result")).ok, true);
     c.send({ type: "pair_create", id: "pc-upg", adminToken: ADMIN_TOKEN, name });
     const ack = await c.type("ack", (f) => f.id === "pc-upg");
@@ -180,8 +180,8 @@ test("authPostureOf: posture matrix (key preferred, leftover token, upgrade elig
   assert.deepEqual(attach.authPostureOf({ deviceId: "d1", keyState: "ok" }), { mode: "key", upgrade: "not-needed", leftoverToken: false });
   assert.deepEqual(attach.authPostureOf({ deviceId: "d1", deviceToken: "t", keyState: "missing" }), { mode: "token", upgrade: "eligible", leftoverToken: false });
   assert.deepEqual(attach.authPostureOf({ deviceId: "d1", deviceToken: "t", keyState: "unregistered" }), { mode: "token", upgrade: "eligible", leftoverToken: false });
-  assert.deepEqual(attach.authPostureOf({ deviceToken: "t", keyState: "missing" }), { mode: "token", upgrade: "needs-pair", leftoverToken: false });
-  assert.deepEqual(attach.authPostureOf({ sharedToken: "s", keyState: "missing" }), { mode: "legacy", upgrade: "needs-pair", leftoverToken: false });
+  assert.deepEqual(attach.authPostureOf({ deviceToken: "t", keyState: "missing" }), { mode: "none", upgrade: "needs-pair", leftoverToken: false });
+  assert.deepEqual(attach.authPostureOf({ sharedToken: "s", keyState: "missing" }), { mode: "shared", upgrade: "needs-pair", leftoverToken: false });
   assert.deepEqual(attach.authPostureOf({ keyState: "missing" }), { mode: "none", upgrade: "needs-pair", leftoverToken: false });
   assert.equal(attach.authPostureOf({ deviceId: "d1", deviceToken: "t", keyState: "mismatch" }).upgrade, "blocked-mismatch");
   assert.equal(attach.authPostureOf({ deviceId: "d1", deviceToken: "t", keyState: "corrupt" }).upgrade, "blocked-corrupt");
@@ -227,7 +227,7 @@ test("--upgrade-to-key against real relay: token device upgrades in one command 
   const pc = client(relay.localPort);
   t.after(() => pc.close());
   await pc.opened;
-  pc.send({ type: "pair", proto: 4, code: attach.normalizePairCode(code1), device: { name: "token-device", platform: "linux" } });
+  pc.send({ type: "pair", proto: 5, code: attach.normalizePairCode(code1), device: { name: "token-device", platform: "linux" } });
   const paired = await pc.type("pair_result");
   assert.equal(paired.ok, true, JSON.stringify(paired));
   assert.equal(typeof paired.deviceToken, "string");
@@ -270,20 +270,20 @@ test("--upgrade-to-key against real relay: token device upgrades in one command 
   const ac = client(relay.localPort);
   t.after(() => ac.close());
   await ac.opened;
-  ac.send({ type: "auth", role: "local", proto: 4, deviceId, deviceToken: oldToken });
+  ac.send({ type: "auth", role: "local", proto: 5, deviceId, deviceToken: oldToken });
   const auth = await ac.type("auth_result");
   assert.equal(auth.ok, false, "revoked old token must be rejected by relay");
   ac.close();
 });
 
-test("--upgrade-to-key against old relay: aborts on unregistered key, keeps device online with explicit message", async () => {
+test("a rejected key upgrade preserves the prior working credential and leaves the new key unregistered", async () => {
   const dir = tmpDir();
   const envPath = path.join(dir, ".env");
   fs.writeFileSync(envPath, "PI_REMOTE_RELAY=ws://relay:7001\nPI_REMOTE_DEVICE_ID=dev-old-1\nPI_REMOTE_DEVICE_TOKEN=old-token-1\n", "utf8");
   // An old relay does not know the keys field: it answers with a fresh
   // token, exactly like today's token branch.
   const { FakeWS, seen } = fakeRelaySocket((frame) =>
-    frame.type === "pair" ? { type: "pair_result", ok: true, accountId: "admin", deviceId: "dev-old-1", deviceToken: "brand-new-token" } : null,
+    frame.type === "pair" ? { type: "pair_result", proto: 5, ok: true, accountId: "admin", deviceId: "dev-old-1", deviceToken: "brand-new-token" } : null,
   );
   const logs = [];
   const errs = [];
@@ -297,13 +297,20 @@ test("--upgrade-to-key against old relay: aborts on unregistered key, keeps devi
   });
   assert.equal(rc, 1);
   const errText = errs.join("\n");
-  assert.match(errText, /Relay version is too old/);
-  assert.match(errText, /upgrade did not complete/);
+  assert.match(errText, /did not confirm registration/);
   assert.doesNotMatch(logs.join("\n"), /Upgrade complete/);
   assert.ok(seen[0].keys && seen[0].keys.pop, "upgrade pair frame carries keys+pop");
   assert.equal(seen[0].deviceToken, "old-token-1", "upgrade pair frame presents old token for takeover check");
   const cfg = attach.loadConfig(envPath, {});
-  assert.equal(cfg.deviceToken, "brand-new-token", "token issued by old relay is persisted so device stays online");
+  assert.equal(cfg.deviceToken, "old-token-1");
+  assert.equal(attach.deviceKeyState(envPath, { env: {}, deviceId: cfg.deviceId }).state, "unregistered");
+  const retry = await attach.upgradeMain({ upgradeToKey: "ABCDEFGH", relay: "" }, envPath, {
+    env: {}, platform: "linux", WebSocketImpl: FakeWS, writeOut() {}, writeErr() {},
+  });
+  assert.equal(retry, 1);
+  assert.equal(seen.length, 2);
+  assert.equal(seen[1].keys.signPub, seen[0].keys.signPub);
+  assert.equal(attach.loadConfig(envPath, {}).deviceToken, "old-token-1");
   assert.ok(fs.existsSync(path.join(dir, "pi-remote-device.key.json")), "key file kept for retry after relay upgrade");
 });
 
@@ -381,7 +388,7 @@ test("--pair auto-detects upgrade: notes token->key upgrade when old token was p
   const envPath = path.join(dir, ".env");
   fs.writeFileSync(envPath, "PI_REMOTE_RELAY=ws://relay:7001\nPI_REMOTE_DEVICE_TOKEN=stale-token\n", "utf8");
   const { FakeWS } = fakeRelaySocket((frame) =>
-    frame.type === "pair" ? { type: "pair_result", ok: true, accountId: "admin", deviceId: "dev-key-9", keyRegistered: true } : null,
+    frame.type === "pair" ? { type: "pair_result", proto: 5, ok: true, accountId: "admin", deviceId: "dev-key-9", keyRegistered: true } : null,
   );
   const lines = [];
   const code = await attach.pairMain({ pair: "ABCDEFGH", relay: "" }, envPath, {
@@ -421,7 +428,7 @@ async function runDoctor(envPath, dir) {
 test("--doctor posture section: token device shows token auth and one-command upgrade eligibility", async (t) => {
   const { dir, envPath } = doctorFixture(t, "PI_REMOTE_RELAY=ws://127.0.0.1:7001\nPI_REMOTE_DEVICE_ID=d1\nPI_REMOTE_DEVICE_TOKEN=tok\nPI_REMOTE_LAUNCHER=tmux\n");
   const text = await runDoctor(envPath, dir);
-  assert.match(text, /Token auth \(auth=token\)/);
+  assert.match(text, /Device token \(auth=token\)/);
   assert.match(text, /Upgrade to key mode.*--upgrade-to-key/);
 });
 

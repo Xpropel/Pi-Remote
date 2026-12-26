@@ -1,14 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react"
 import { noteSlashCommandUsed } from "@/chat/slashUsage"
 import { usePiStatic } from "@/components/pi/shared/layers"
 import { saveLegacyStyle, useLegacyPrefs, useLegacyStyle } from "@/pi/hooks/useLegacyStyle"
 import { modelDefaultOf, modelPillName, modelRowsOf, modelThinkingOptionsOf, thinkingSegmentsOf, type PiModelRow } from "@/pi/model/models"
-import { useAppliedDefaultModel, useAppliedDefaultModelKey } from "@/pi/settings/pages/settingsWriteHooks"
+import { useAppliedDefaultModel } from "@/pi/settings/pages/settingsWriteHooks"
 import { settingsPrefsOf, settingsWritesOf, type PiSettingsPrefs } from "@/pi/model/settingsView"
 import { regenerateTargetOf } from "@/components/pi/composer/regenerateTarget"
 import { roomDeviceId } from "@/relay/devices"
 import { confirmsModel } from "@/relay/initialPrompt"
-import { relayStorageId } from "@/relay/sessionTarget"
+import { settingsSessionKey } from "../settings/pages/useSettingsOperationTarget.ts"
 import { roomTitle } from "@/relay/useRelay"
 import type { PiUiActions } from "@/pi/hooks/usePiUiState"
 import type { PiContainerProps, PiVariant, Relay } from "./types"
@@ -186,30 +186,48 @@ function sessionDeviceIdOf(relay: Pick<Relay, "lazySession" | "rooms" | "roomId"
   return currentRoomDeviceId(relay) ?? (relay.selectedDeviceId || null)
 }
 
-/** Model list and thinking levels (fetched only when menu / sheet opens; room command if loaded, direct device command if unloaded) */
+function canReadComputer(relay: Relay, deviceId: string | null) {
+  return !!deviceId && relay.authed && relay.browserOnline !== false &&
+    relay.devices.some(d => d.id === deviceId && d.online && !d.roomOnly)
+}
+
+function useComputerChoices(relay: Relay, deviceId: string | null, active: boolean): PiCommandData {
+  const { availableModels, models } = relay
+  const version = useSyncExternalStore(
+    useCallback(listener => active ? models.observe(id => { if (id === deviceId) listener() }) : () => {}, [active, models, deviceId]),
+    () => active && deviceId ? models.version(deviceId) : 0,
+    () => 0,
+  )
+  const owner = settingsSessionKey(relay)
+  const [attempt, setAttempt] = useState(0)
+  const reload = useCallback(() => setAttempt(n => n + 1), [])
+  const request = useMemo(() => active && deviceId ? { deviceId, owner, version, attempt } : null,
+    [active, deviceId, owner, version, attempt])
+  const [reply, setReply] = useState<{ request: typeof request; data?: Awaited<ReturnType<typeof availableModels>>; error?: string }>()
+  useEffect(() => {
+    if (!request) return
+    const controller = new AbortController()
+    availableModels(request.deviceId, controller.signal).then(
+      data => { if (!controller.signal.aborted) setReply({ request, data }) },
+      error => { if (!controller.signal.aborted) setReply({ request, error: commandErrorText(error, t("Read failed")) }) },
+    )
+    return () => controller.abort()
+  }, [availableModels, request])
+  const state = request && reply?.request === request ? reply : null
+  return { phase: !request ? "idle" : !state ? "loading" : state.error ? "error" : "ready",
+    data: state?.data, error: state?.error ?? "", reload }
+}
+
+/** A running room owns its live choices. Unloaded and new sessions use
+ * the selected computer, even if a different Pi happens to be running. */
 export function useModelData(relay: Relay, open: boolean) {
   const isStatic = usePiStatic()
-  const relayRef = useRef(relay)
-  relayRef.current = relay
   const deviceId = sessionDeviceIdOf(relay)
-  const roomReady = commandsReady(relay)
-  const deviceOnline =
-    !!deviceId &&
-    relay.authed &&
-    relay.browserOnline !== false &&
-    relay.devices.some((d) => d.id === deviceId && d.online) &&
-    typeof relay.runDeviceCommand === "function"
-  const mode = roomReady ? "room" : deviceOnline ? "device" : "off"
-  const runModels = useCallback((command: string, args?: Record<string, unknown>) => {
-    const cur = relayRef.current
-    if (commandsReady(cur)) return cur.runCommand(command, args)
-    const targetDevice = sessionDeviceIdOf(cur)
-    if (targetDevice && typeof cur.runDeviceCommand === "function") {
-      return cur.runDeviceCommand(targetDevice, command, args)
-    }
-    return Promise.reject(new Error(t("Device not connected")))
-  }, [])
-  const models = useRelayCommand(runModels, open && mode !== "off" ? "get_available_models" : null, { availableOnly: true }, `${relayStorageId(relay.relayUrl || "")}|${mode}|${relay.roomId}|${deviceId ?? ""}`)
+  const mode = commandsReady(relay) ? "room" : canReadComputer(relay, deviceId) ? "device" : "off"
+  const roomModels = useRelayCommand(relay.runCommand, open && mode === "room" ? "get_available_models" : null,
+    { availableOnly: true }, JSON.stringify([settingsSessionKey(relay), relay.roomId, deviceId]))
+  const choices = useComputerChoices(relay, deviceId, open && mode === "device")
+  const models = mode === "room" ? roomModels : choices
   const levels = useRelayCommand(relay.runCommand, open && mode === "room" ? "get_available_thinking_levels" : null, undefined, `${relay.roomId}|${relay.model}`)
   const model = relay.model
   const modelMeta = relay.modelMeta
@@ -242,38 +260,8 @@ export function useModelData(relay: Relay, open: boolean) {
 /** The label and the identity used for launch come from the same response.
  * Never borrow the last device with an identical id on another server. */
 export function useDeviceDefaultModel(relay: Relay, deviceId: string | null): DeviceDefaultModelInfo | null {
-  const relayRef = useRef(relay)
-  relayRef.current = relay
   const applied = useAppliedDefaultModel(relay, deviceId)
-  const appliedDefault = useAppliedDefaultModelKey(relay, deviceId)
-  const roomReady = !!deviceId && currentRoomDeviceId(relay) === deviceId && commandsReady(relay)
-  const deviceOnline =
-    !!deviceId &&
-    relay.authed &&
-    relay.devices.some((d) => d.id === deviceId && d.online) &&
-    typeof relay.runDeviceCommand === "function"
-  const mode = roomReady ? "room" : deviceOnline ? "device" : "off"
-  const runModels = useCallback(
-    (command: string, args?: Record<string, unknown>) => {
-      const cur = relayRef.current
-      if (deviceId && currentRoomDeviceId(cur) === deviceId && commandsReady(cur)) {
-        return cur.runCommand(command, args)
-      }
-      if (deviceId && typeof cur.runDeviceCommand === "function") {
-        return cur.runDeviceCommand(deviceId, command, args)
-      }
-      return Promise.reject(new Error(t("Device offline")))
-    },
-    [deviceId],
-  )
-  const models = useRelayCommand(
-    runModels,
-    mode !== "off" ? "get_available_models" : null,
-    { availableOnly: true },
-    `${relayStorageId(relay.relayUrl || "")}|${mode}|${relay.roomId}|${deviceId ?? ""}|${appliedDefault}`,
-  )
-  return mode !== "off" && (models.phase === "ready" || applied)
-    ? effectiveDeviceDefaultOf(models.data, applied) : null
+  return canReadComputer(relay, deviceId) && applied ? effectiveDeviceDefaultOf(undefined, applied) : null
 }
 
 /** Composer model picker label: model name (stripping "Claude ") · raw thinking level (design: Sonnet 4.5 · medium) */
@@ -327,6 +315,10 @@ export { saveLegacyStyle, useLegacyStyle }
 /** Apply preference changes to their targets (ui.prefs, legacy pi_remote_style, relay.sendMode). Shared by Settings and Display Options */
 export function usePrefsWriter(p: Pick<PiContainerProps, "act" | "relay">) {
   return (patch: Partial<PiSettingsPrefs>) => {
+    if (patch.dialogRemote !== undefined || patch.askUser !== undefined ||
+        patch.approvalGate !== undefined || patch.approvalGateTier !== undefined) {
+      p.relay.updateSwitches(patch)
+    }
     for (const w of settingsWritesOf(patch)) {
       if (w.kind === "pref") (p.act.setPref as (key: string, value: unknown) => void)(w.key, w.value)
       else if (w.kind === "legacy") saveLegacyStyle(w.patch)
@@ -346,7 +338,17 @@ export function usePrefsWriter(p: Pick<PiContainerProps, "act" | "relay">) {
  */
 export function useSettingsPrefs(p: Pick<PiContainerProps, "ui" | "relay">): PiSettingsPrefs {
   const legacy = useLegacyPrefs()
-  return settingsPrefsOf(p.ui.prefs, legacy, p.relay.sendMode)
+  const settings = settingsPrefsOf(p.ui.prefs, legacy, p.relay.sendMode)
+  const report = p.relay.switchSyncView
+  if (report.mode !== "device" || !p.relay.roomId) return settings
+  const tier = report.approvalGateTier
+  return {
+    ...settings,
+    askUser: report.askUserEnabled ?? settings.askUser,
+    dialogRemote: report.dialogRemoteAnswer ?? settings.dialogRemote,
+    approvalGate: report.approvalGateEnabled ?? settings.approvalGate,
+    approvalGateTier: tier === "high-risk" || tier === "all-non-readonly" || tier === "list" ? tier : settings.approvalGateTier,
+  }
 }
 
 /**
@@ -360,37 +362,9 @@ export function useDeviceModelData(
   selected?: { provider: string; modelId: string; name?: string } | null,
 ) {
   const isStatic = usePiStatic()
-  const relayRef = useRef(relay)
-  relayRef.current = relay
   const applied = useAppliedDefaultModel(relay, deviceId)
-  const appliedDefault = useAppliedDefaultModelKey(relay, deviceId)
-  const roomReady = !!deviceId && currentRoomDeviceId(relay) === deviceId && commandsReady(relay)
-  const deviceOnline =
-    !!deviceId &&
-    relay.authed &&
-    relay.browserOnline !== false &&
-    relay.devices.some((d) => d.id === deviceId && d.online) &&
-    typeof relay.runDeviceCommand === "function"
-  const mode = roomReady ? "room" : deviceOnline ? "device" : "off"
-  const runModels = useCallback(
-    (command: string, args?: Record<string, unknown>) => {
-      const cur = relayRef.current
-      if (deviceId && currentRoomDeviceId(cur) === deviceId && commandsReady(cur)) {
-        return cur.runCommand(command, args)
-      }
-      if (deviceId && typeof cur.runDeviceCommand === "function") {
-        return cur.runDeviceCommand(deviceId, command, args)
-      }
-      return Promise.reject(new Error(t("Device not connected")))
-    },
-    [deviceId],
-  )
-  const models = useRelayCommand(
-    runModels,
-    open && mode !== "off" ? "get_available_models" : null,
-    { availableOnly: true },
-    `${relayStorageId(relay.relayUrl || "")}|${mode}|${relay.roomId}|${deviceId ?? ""}|${appliedDefault}`,
-  )
+  const mode = canReadComputer(relay, deviceId) ? "device" : "off"
+  const models = useComputerChoices(relay, deviceId, open && mode === "device")
   const selectedProvider = selected?.provider ?? ""
   const selectedModelId = selected?.modelId ?? ""
   const selectedName = selected?.name ?? ""
@@ -425,4 +399,17 @@ export function useDeviceModelData(
     }
   }
   return { rows, segments, raw: models.data, listPhase, listError, reload: models.reload }
+}
+
+/** Trigger browser text download (delay revoking object URL because synchronous revoke breaks downloads in some browsers) */
+export function downloadText(text: string, filename: string, mime: string) {
+  const blob = new Blob([text], { type: `${mime};charset=utf-8` })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement("a")
+  link.href = url
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  window.setTimeout(() => URL.revokeObjectURL(url), 10_000)
 }

@@ -1,15 +1,15 @@
 {
-  "proto": 4,
-  "minProto": 3,
+  "proto": 5,
+  "minProto": 5,
   "caps": {
-    "err.v4": "All failures carry a code: ack.code / error.code / command_result.code are required",
+    "err.v5": "All failures carry a code: ack.code / error.code / command_result.code are required",
     "command.lookup": "An authenticated viewer may set lookupOnly:true on command retries. Return a cached result or join a matching pending command, fail with result_unknown on a miss and never forward a new command to the host.",
     "msg.receipts": "Local channel. For a terminal remote_message_delivered, remote_message_failed or remote_message_canceled event with a valid cid, the relay replies message_receipt{room,cid,eventType} after saving the terminal receipt. A temporary write failure postpones acknowledgement. Until acknowledged, the extension retains only terminal metadata (up to 200 for 10 minutes). After authentication and same-room registration it can resend these metadata-only events with receiptReplay:true. Known finals are acknowledged without another live event. Prompts and commands are never replayed by this mechanism.",
     "msg.cid": "Remote messages carry a client id (cid): echo, delivery, failure and explicit queue cancellation (remote_message_canceled) correlate by cid. Snapshot finalFrames also accept disposition canceled. If receipt storage becomes readable after subscription, the relay sends delivery_receipts{room,finalFrames} with newly recovered metadata to subscribed msg.cid viewers. While previous outcomes cannot be read, a message with cid and no known result is refused with result_unknown. Before forwarding a viewer message, the relay saves a short-lived digest of its scoped cid to detect replays after restarts. An uncertain handoff never proves delivery. Repetition returns result_unknown unless the original command result can be replayed. Failure to reserve an unseen message returns busy without forwarding.",
     "device.token": "Device token: pairing code exchanges for a deviceToken; local channel authenticates per device",
     "device.pair-status": "For viewers declaring this capability pair_create returns a random pairRef independent of the secret code. Regenerating with replacePairRef retires the matching unused manual code only. The device roster includes pairRef for an active pairing so dialogs can correlate their own request across reconnects. paired includes unrevoked device keys and device tokens. An online key connection has auth=key.",
     "device.qr-link": "QR device linking (device-initiated, phone-approved): pre-auth frame pair_request{device:{id?,name,platform},deviceToken?} on the local channel generates a pairing code in the same table and TTL as pair_create and binds the entry to the requesting connection (entry extended with pending{ws,device,deviceToken?}; disconnecting deletes the code), replying pair_request_result{ok,code,expiresAt,checkDigits} (failure codes: bad_args/rate_limited); pair_lookup{code} on the viewer channel returns pair_lookup_result{name,platform,expiresAt,checkDigits,keyFp?,boxPub?} only for pending entries, returning error{code:pair_invalid|pair_expired} for missing/expired/non-pending codes while counting failures toward source-based pairing rate limits; pair_approve{code,adminToken} passes the admin gate first (same gate as pair_create) and issues via the exact same path as the pair frame (stores token hash only, upsertDevice, deletes code, kicks old token connections, broadcasts roster), sending pair_result{ok,accountId,deviceId,deviceToken} along the pending connection and closing it, and replying ack{ok,data:{deviceId,name}} to the approver; if issuance is rejected (e.g., re-pairing with a pending legacy deviceToken failing checkDeviceToken), replies device_mismatch, sends pair_result{ok:false} to the waiting connection, and deletes the code; if the waiting connection is already closed, replies ack failure code:offline and deletes the code. checkDigits is a 2-digit string deterministically derived by the relay via sha256 over the bare code (pairing.pairCheckDigits) and shown on both terminal and confirmation page for human verification against mis-approval (display clients only render, never compute); on successful pair_lookup, the relay sends pair_claimed along the pending connection to notify the waiting end that it is being processed (sent once per entry; the waiting end does not rely on it for the main flow)",
-    "room.delta": "Viewer roster snapshots in auth_result and room_list may carry rosterRev. A room_delta with a matching baseRev advances rosterRev and replaces individual rows by id (inbox by key). Each changed collection carries upsert, removed and, when needed, order. A gap or invalid delta requires list_rooms for a full snapshot. The relay echoes list_rooms.id (up to 128 characters) and returns retryAfterMs on a temporary rate limit. A full roster without a revision disables deltas until a new baseline. Only send changes after pruning by account and negotiated capabilities.",
+    "room.delta": "Every v5 viewer receives an authenticated, revisioned roster. A roster update is a complete snapshot or changes relative to baseRev. Request roster.get if the base is unavailable.",
     "room.label": "local channel supports lightweight room_label rename frames",
     "room.attention": "Attention recovery channel (R3-1): relay tracks per-room turn summary lastTurnEnd{kind:done|error,at} (outcome normalization shares the same source as the out-of-page notifier: settles on agent_settled using the last terminal assistant message before settlement; aborted is not recorded; cleared when a new turn activity signal arrives); room_list entries include lastTurnEnd (null when there is no unread settlement); on summary change, broadcasts room_attention{room,lastTurnEnd|null} to device-level viewer connections (whitelisted fields only: room and kind/at, never message text or titles); clients with inbox.read clear the exact visible result, legacy viewers clear on subscribe. Reading on one client marks the turn read on all. UI RoomTurnTracker remains the real-time edge engine; this channel only seeds recovery across refreshes/reconnects and merges with existing tracker records per room (first-seen wins)",
     "prefs.sync": "Cross-device preference sync (R4-1): syncs mobileNav and the five legacy shared appearance fields {theme, chrome, font, size, mono} (faces/color are internal skin details; completionSound/queueSend are per-device behavior and excluded). Frames: prefs_set{subset, baseRev} (viewer->relay) / prefs_saved{rev, updatedAt, persisted?:false} (relay->sender receipt, persisted:false indicates a pending disk retry) / prefs_changed{subset, rev, updatedAt} (relay->other viewers on the same account, not echoed to sender); auth_result adds snapshot field prefs{subset, rev, updatedAt} | null. Conflict rule is LWW: relay maintains a per-account monotonic rev and resolves by arrival order (client clocks are ignored); a stale baseRev is not rejected, but the sender must align locally to the returned rev. Per-account relay storage (in-memory plus small file persistence, retrying the latest in-memory revision after temporary disk failures). Viewers that do not declare prefs.sync never receive prefs_changed and auth_result omits prefs (only new surface is stripped)",
@@ -28,23 +28,26 @@
     "schedule.createKey": "The relay accepts an optional creationKey (1-64 ASCII letters, digits, _ or -) on schedule_create. While the schedule is retained, an identical retry on the same account, device and room returns its current status, even after relay restart or cancellation. Different targets or settings for the same account and key are rejected. The key is persisted with the schedule and omitted from all viewer responses.",
     "room.storage": "Viewers requesting this capability receive writePending:true on room list entries when a transcript append or file sync needs a retry. A writePending entry may also carry writeConflict:true when an active transcript was removed or replaced. Never send a local path as the reason. Successful recovery clears both flags. A room with unreadable history has historyIncomplete:true in the roster and snapshot. Existing transcript files are preserved, new content is kept only in memory, and incremental history requests receive a truncated full view. Existing dropped and fileCapped fields still describe lost records and capacity limits. The optional receiptState is pending while delivery receipts need a write retry and unavailable while stored receipts cannot be verified. It clears after recovery and is independent of transcript storage.",
     "room.schedule": "Scheduled/heartbeat prompts (design D section 3): schedule table is owned by the relay (persisted per-account to data/accounts/<safeKey>/schedules.json via tmp+fsync+rename, 0600; on restart, relay restores all armed entries and computes nextAt, scanning on a coarse 5-second tick); frames: schedule_create{roomId,creationKey?,text,segment:steer|follow_up,kind:once|every,at?|intervalMs?,maxFires?,expireAt?} / schedule_cancel{scheduleId} / schedule_list{roomId} (all three are viewer->relay local commands answered via ack, never forwarded to the bridge; scheduleId is its own field rather than occupying the frame id receipt slot); room_list entries include schedules: ScheduleEntry[] (all armed plus retired/failed within 24h) for connections declaring this cap, and changes broadcast schedule_update{room,schedules} (full replacement per room, same audience rule as room_waiting); ScheduleEntry={id:sch_<rand>,accountId,roomId,deviceId,textPreview,hasText,segment,kind,at?/intervalMs?,nextAt,firedCount,maxFires?,expireAt,state:armed|retired|failed,retireReason?:canceled|session_ended|expired|max_fires|missed|delivery_failed|confirmed_late,createdAt,stateAt,lastFiredAt?,lastError?,deliveryPending?:true,deliveryUnknown?:true}. A failed create or cancel write returns server_error. A failed cancellation pauses dispatch locally while the relay retries persistence. A queued or started prompt may set deliveryPending until injection is confirmed. While armed, no additional copies are dispatched. If a tick was missed while pending, the interval restarts one interval after confirmation or explicit cancellation of the queued run. A retired timer never restarts. Stopping the timer does not withdraw a prompt already in the host queue. A matching remote_message_delivered clears the flag and a matching remote_message_failed marks the entry failed. A prompt still awaiting a receipt after 10 minutes stops the timer and reports deliveryUnknown. A later matching confirmation corrects its count and clears the alert without restarting stopped intervals. A firing interrupted before its outcome is saved is not automatically repeated. Firing dispatches a normal prompt{text,streamingBehavior:steer|followUp,cid:sch_<id>_<tick>} over the existing command channel (always specifies a lane, queues without interrupting; queue entries carry cid so queue cards can label the source tick); stop conditions: manual cancel / explicit session end or branch reset (a temporary disconnect, idle sweep or relay restart does not end a device-bound schedule) / delivery failure (command ack failure, remote_message_failed matched by cid, or full queue busy -- both once and every stop and record an error entry sched:<id> in the inbox ledger) / maxFires / expireAt (API default createdAt+24h. The UI sets an explicit one-time deadline one millisecond past the grace interval. The earlier of the missed window or explicit expiry determines the result after a long outage); offline rules: once gets a 15-minute grace window from original at before expiring (missed + inbox alert), while every skips missed ticks and resumes at recovery time + intervalMs; every advances on schedule as nextAt=max(now,prevTick)+intervalMs without catching up; phase 1 supports plain text only (creating with images is rejected with bad_args); limits are defined in the schedule* entries under limits",
-    "session.batch": "Local channel. A negotiated manifestBatch policy in auth_result limits the size of each page and a complete scan. An attach window may send a complete scoped library as contiguous session_manifest frames with full:true, truncated:true and batch:{id,index,count,total}. Index is zero-based. Only a verified last part can reconcile missing files under that root. The coverage field selects tree (one project subdirectory), flat (direct files), both or listed (no implicit removals). The relay confirms the committed batch with session_manifest_applied{deviceId,batchId}. A missing tail triggers the existing fresh-scan recovery. Separate removals require a new observation after confirmation. A verified projectFile row can restore a previously removed file under the registered project during discovery or a complete scan. Aborted, invalid, superseded and partial scans never imply deletion. A bridge can send additional upsert-only truncated pages to cover sessions beyond the legacy first 200.",
-    "session.changes": "Viewer additive to session.pages. An initial get_sessions with ifRevision and loaded (the original number of cached rows) may receive a session_list with changes:{baseRevision,baseCount,removed,upsert} instead of sessions. Discard removed IDs and all upsert IDs from the base, then insert each upsert {index,session} at its final zero-based position. Unchanged rows keep their order. A complete window stays complete, otherwise preserve the smaller of the old depth and new total. nextCursor follows the resulting window. An unavailable or oversized diff returns a regular first page. Reject a mismatched base and reread without a condition.",
-    "session.search": "Viewer additive to session.pages. search_sessions{id,deviceId,query,cursor?,limit?} matches a literal case-insensitive string on title, working directory and unsealed first-message preview. An ordinary page cursor can start a search after already loaded rows. Continue with the same query and the next cursor from session_matches{id,deviceId,revision,sessions,truncated,nextCursor}. The cursor advances by rows scanned, including on an empty page. A stale_cursor requires a new search. This read never opens a transcript, starts Pi or changes the ordinary page window.",
-    "session.pages": "get_sessions accepts limit (1 to 200), and either cursor or ifRevision. session_list includes revision, total, truncated and nextCursor (null at the end). The first page with a matching ifRevision omits sessions and carries unchanged:true. A stale_cursor error requires a clean first page. Near the socket rate limit, nextReadAfterMs gives the recommended delay for another page read. On rate_limited the relay may include retryAfterMs, in milliseconds, before a declined read can be retried. Continuations cover only the authenticated account and device, ordered by decreasing updatedAt then id. Rows may include lastModel and lastThinkingLevel. No change to legacy session_list.",
-    "session.resync": "Local channel. On a session index read or write failure, the relay asks the authenticated source to refresh with session_resync{deviceId,resyncId}. The host observes current metadata and echoes the 32 character lowercase hexadecimal resyncId on the final session_manifest page with full:true. Any failed page invalidates that request. Normal truncation and removal rules still apply. The relay coalesces failures and backs off until a matching complete report or disconnection.",
+    "mcp.settings": "Read one global or registered project scope with mcp.servers and a current accessRevision. Write one entry with mcp.update using ifRevision and an idempotency key. Commands, addresses, arguments and credentials are write-only in a bound content-key envelope. Reports describe configuration, never inferred connection state. Runtime tool namespaces are available on request from live rooms.",
+    "profile.settings": "Read device defaults or one registered project with profile.read. Save one scope with profile.update, ifRevision and a fresh idempotencyKey. Settings never depend on selecting a Pi room. A profile update invalidates other open settings pages.",
+    "session.content": "sessions.searchContent explicitly requests a bounded page of user and assistant text matches from an attached computer. Both directions use sealed content when required. The relay stores neither queries nor results.",
+    "session.batch": "Only the registered computer publishes its session catalog. Each receipt confirms one generation, sequence and batch ID. A complete scan with at least 256 records may revalidate an exact acknowledged baseline. A session_catalog_patch replaces up to 64 existing records atomically. A missing proof requires a full upload at the same sequence. A partial scan never proves removal.",
+    "session.changes": "sessions.list with ifRevision and loaded may return the bounded positional changes to a known raw window. An unknown base returns a page. A client validates positions and identities before publishing the window.",
+    "session.search": "sessions.search scans literal terms in titles, canonical working directories and unsealed first-message previews. A cursor starts at the first unread raw row. Continue a sparse search with its own cursor, independent from list paging.",
+    "session.pages": "sessions.list starts or continues a revisioned page, or revalidates a known revision. The kind is page, changes or unchanged. A stale_cursor requires starting over. A busy connection can recommend the nextReadAfterMs before reading another page.",
+    "session.resync": "An attach rescan asks the sole catalog writer to re-observe current files. The sender waits for every commit receipt before changing its observation baseline.",
     "session.launch": "On a new directory launch the device may return a temporary launchId with the start result. A matching Pi extension echoes it on its first session registration and reconnects. Online room entries carry this ID in memory only. Match device, directory, launchId and any reported room ID before sending a first message. A start result can also include tmuxSession for the user to inspect a prompt on the host. Validate the name before showing a local attach command. The name alone never confirms readiness.",
-    "session.preview-status": "Additive to session.preview. Watch with session_preview{id,deviceId,sessionId}. Cancel only that watch with session_preview{id}. A viewer receives session_preview_status{id,deviceId,sessionId,state:loading|unavailable,code?} or session_archive{id,deviceId,session}. Shared device reads use a separate previewId. Hosts can return session_preview_result{previewId,deviceId,sessionId,ok:false,code:not_found|server_error} and accept session_preview_cancel when the last reader leaves. No prompts, commands or launches.",
-    "session.preview": "Preview one unloaded session by deviceId and sessionId without launching Pi. A new selection replaces the previous one. The device resolves only paths from its own scanned library. The existing session_archive frame carries the result.",
-    "session.cleanup": "Viewers may check up to 200 identifiers on one device with session_check after reconnect. A confirmed removal returns session_removed to that viewer. A restored session carries a relay-owned clearedAt generation in session_generations, room headers and directory rows. Queued commands bind expectedClearedAt before replay. Pending cleanup never implies success. The relay announces verified restorations with session_restored.",
+    "session.preview-status": "sessions.preview sends an initial result followed by correlated updates for the selected session. The states are loading, unavailable and ready. Cancel by request ID and operation.",
+    "session.preview": "A single selected file preview is read on demand without launching Pi. The host echoes the requested fileRevision and previewId. Viewers share a host read until the final cancellation.",
+    "session.cleanup": "sessions.check queries up to 200 owned session IDs and always completes with removed, restored and pending arrays or a typed error. Absence is not confirmation of deletion.",
     "session.purge": "Post-delete server copy purge (P9 B): once the device confirms deletion succeeded, the relay removes all copies of that session (offline room in roster, in-memory and on-disk transcripts, session store content, leaving only a minimal tombstone in the index) and broadcasts session_removed{deviceId,ids} to all online viewers declaring this cap",
     "session.files": "Device-level session file commands (P9 B, declared by attach): attach can execute delete_session by sessionId across the device's entire session root directory, returning data{status:deleted|already_deleted,method:trash|unlink|null} on success",
     "session.file_ops": "Device-level unloaded session file ops (declared by attach): rename_session_file / export_session_file / fork_session_file can reach the device connection directly when no extension room is active or no room for the target project is online",
     "fs.browse": "Device folder browsing (P9 C, declared by attach): attach can execute list_dirs{path?,showHidden?,after?}, returning directory names inside allowed roots with data{root,path,parent,entries,truncated,nextAfter?}. Each page is capped at dirListMax. When nextAfter is present, request the same path and showHidden value with after set to that last name. Earlier clients and devices retain first-page behavior.",
     "device.ops": "On devices advertising device.ops, get_pi_update_info and get_operation_status are read-only. harness_restart, update_pi, restart_host and update_components are addressed to deviceId and return acceptance only. When operationStatusById is true, pass the returned operationId to get_operation_status and match both ID and kind. operationUnavailable means the outcome is unknown. For update_pi send expectedVersion to confirm a specific release. A change is refused with update_version_changed. A completed installation can report installedVersion and result {restarted, failed} separately from the overall status. Use supervised and launchedPiCount from the update-info reply when a room supplies the diagnostic reply.",
     "agent.state": "agent_state full-snapshot event capability bit (reserved for subagent pill: protocol and channel ready ahead of any producer)",
-    "usage.cancel": "An authenticated viewer can withdraw its usage_get with usage_cancel{deviceId,requestId}. Only that socket's matching reader is removed. The relay cancels the extension's usage_refresh using its own device-scoped requestId only after the last reader leaves or the read expires. Cancelled scans never replace the cache or emit a snapshot. No command, prompt, or model run is affected.",
-    "usage.activity.v1": "Usage activity aggregation (P10): extension reads local pi session jsonl read-only, aggregates daily tokens/messages/sessions, model distribution, active/streak days, and peaks (local-timezone day buckets, role=user basis, excluding cost), and reports usage_snapshot{deviceId,requestId,snapshot} over the local channel; relay validates and caches per account+device, serving viewer usage_get{deviceId,requestId,force} -> usage_snapshot{available,reason?,snapshot?,receivedAt?,stale?}; snapshots carry aggregate counts only (no bodies, titles, cwds, or costs). Legacy compatibility: relays without this cap return unknown_type for usage_get (UI empty state), legacy extensions ignore or return unknown_type for usage_refresh (relay degrades to unsupported/timeout), and new relays never proactively send usage frames to viewers without this cap",
+    "usage.cancel": "The final cancelled usage.get request withdraws the active scan. A cancelled or late response cannot populate the aggregate cache.",
+    "usage.activity.v1": "usage.get returns only validated aggregate daily counters. No message bodies, paths, titles, provider keys or prices are allowed in a snapshot.",
     "viewer.live-replay": "After skipping streaming updates for a slow viewer, send a bounded room_event.live_preview to replace only the current live assistant content and replay cached tool progress. Existing full and incremental snapshots are unchanged. A partial flag marks an incomplete preview. Oversized snapshots omit older whole records and set transportLimited and truncated. A limited snapshot always replaces the transcript. An oversized command response reports result_unknown when the device may have completed the operation.",
     "viewer.controllers": "Online remote controller roster and deployment access origins (v2.2.2): relay tracks all authenticated remote controller connections for the current account (Web / Phone / Tablet, native Android/iOS App or browser, platform/browser summary, connected time, current session, and self flag, excluding IPs and tokens), and aggregates reachable deployment origins (publicUrl / live temporary tunnel URL / LAN IPs, filtering out fake 198.18.0.0/15 IPs); viewers fetch the full snapshot controllers_state{controllers,counts,access} via controllers_get, and connections declaring this cap receive live controllers_update pushes when controllers connect/disconnect or tunnel origins change, powering the Pi remote controller list and Add Controller QR code on web/App Devices pages",
     "crypto.auth": "Device/viewer identity (encryption foundation, design A section 3; both phase 1 device-side and phase 2 viewer-side implemented): once declared, pair/pair_request may carry keys{signPub, boxPub, pop} to register device public keys (device signing key DIK is Ed25519, box key is P-256; length caps in limits signPubKeyBytes/boxPubKeyBytes; pop signs the bare pairing code), and QR check digits bind the handshake transcript (SAS v2); local channel auth with keyFp+clientNonce runs challenge-signature: relay sends auth_challenge{nonce, expiresAt} (nonce length in authNonceBytes), peer replies auth_response{sig} (signing input concatenates domain string pi-remote-auth-v1, identity id, and both nonces; signature cap in signatureMaxBytes), reusing auth_failed/device_revoked/device_mismatch without new error codes; viewer identity (phase 2): both VIK and VBK are P-256 (spki cap uses boxPubKeyBytes; signPubKeyBytes=44 is Ed25519 spki length and does not apply to viewers); new frame viewer_register{viewerId, name?, signPub, boxPub (or keys{signPub, boxPub}), admin?} passes the admin gate to register viewer public keys in viewers.jsonl (re-keying an active unrevoked viewerId is rejected until viewer_revoke runs; a revoked signing key may not be re-registered under the same viewerId), returning ack data {viewerId, keyFp, admin}; viewer channel auth with viewerId+keyFp+clientNonce uses the same challenge-signature flow (identity id is viewerId, VIK verified with ECDSA P-256/SHA-256 in IEEE P1363 encoding), adding auth:\"key\" and viewerId to auth_result; viewers without roster keys may still sign in with viewerToken (auth:\"token\", existing auth_result surface byte-identical), though token auth never grants admin privileges; admin frames (pair_create/pair_approve/device_revoke/viewer_revoke/list_viewers) pass a dual-track admin gate: either adminToken or adminSig. adminSig is produced by an active, unrevoked, admin:true VIK signing utf8(\"pi-remote-admin-v1\") || utf8(frame type) || utf8(canonical JSON), where canonical JSON serializes the frame minus adminSig/adminToken/type/id with recursively sorted object keys, preserved array order, and no whitespace (id is a transport correlation handle stamped after signing and excluded from management intent); signature is ECDSA P-256/SHA-256, IEEE P1363 (r||s), base64; signer is named by adminBy (defaults to the connection's bound viewerId; viewer_revoke's viewerId is the revocation target, not the signer), and a key-bound connection may only sign as itself; invalid signatures fail like missing adminToken with ack code=admin_required; new frame list_viewers (admin gate) replies viewer_list{viewers:[{viewerId, name, keyFp, admin, createdAt, revokedAt, online}]}; viewer_revoke{viewerId} (admin gate) records revokedAt on the roster row and disconnects all key connections for that viewer, returning ack data {closed, ackRotationRequired:true, hint} -- revocation cuts off access only, since the revoked viewer still holds an ACK copy, so cryptographic removal requires rotating and redistributing the ACK to retained clients; auth_result on key connections adds ackFp (the account's agreed content key fingerprint, contentKeyFpChars hex chars, or null when unknown/diverged) for client reconciliation; new frame ack_report{ackFp} lets keyed clients report their ACK fingerprint after auth (relay stores fingerprints only in memory and never touches the ACK itself), sending error code=key_mismatch with conflicting ackFps whenever reported fingerprints diverge and clearing automatically once they agree; new frames content_key_request/content_key_grant route wrapped ACK delivery by fingerprint (passthrough only, never persisted, wrapped cap in wrappedKeyMaxBytes): keyed viewers and devices act as mutual peers, and relay forcibly stamps from (sender keyFp) and fromBoxPub (sender roster box public key) on forward while ignoring sender-supplied values; new frame key_update rotates registration signed by the old DIK; device roster rows may carry keys{sign{alg,pub,addedAt,revokedAt?}, box{alg,pub}} and prevKeyFps[], while viewer rows live in viewers.jsonl (public keys only); key-mode pair_result includes keyRegistered:true and hasKeyHolder (boolean indicating whether another device on this account already had an active registered public key prior to this registration, acting as a proxy signal for an existing key holder since relay never holds the ACK itself; devices use this to avoid generating a conflicting ACK and instead fetch via content_key_request once online; token-mode pair_result omits hasKeyHolder); pair_approve may carry contentKeyGrant, shape-checked and forwarded verbatim into pair_result without parsing or persistence",
@@ -221,7 +224,7 @@
       "retryable": false
     },
     "session_outside_root": {
-      "message": "This session is not in the device's session directory. Please delete it in pi.",
+      "message": "This session is outside the folders shared by this computer.",
       "retryable": false
     },
     "device_update_required": {
@@ -263,6 +266,90 @@
     "server_error": {
       "message": "Server error",
       "retryable": true
+    },
+    "unsupported_protocol": {
+      "message": "Update all Pi Remote components to protocol 5 before connecting.",
+      "retryable": false
+    },
+    "unknown_operation": {
+      "message": "Unknown data operation.",
+      "retryable": false
+    },
+    "admin_required": {
+      "message": "Administrator access is required for this operation.",
+      "retryable": false
+    },
+    "revision_conflict": {
+      "message": "The selected version changed. Reload it and review your changes before continuing.",
+      "retryable": false
+    },
+    "idempotency_conflict": {
+      "message": "The same operation key was already used for a different change.",
+      "retryable": false
+    },
+    "trash_unavailable": {
+      "message": "The trash is unavailable. No file was deleted.",
+      "retryable": false
+    },
+    "already_applied": {
+      "message": "This change was saved. Reload the current settings.",
+      "retryable": false
+    },
+    "invalid_response": {
+      "message": "The computer returned incomplete or invalid data.",
+      "retryable": false
+    },
+    "catalog_unavailable": {
+      "message": "The session index needs attention on the relay. Check storage and run the catalog check.",
+      "retryable": false
+    },
+    "duplicate_request": {
+      "message": "This request ID is already in use on this connection.",
+      "retryable": false
+    },
+    "stale_generation": {
+      "message": "The device connection has been replaced.",
+      "retryable": false
+    },
+    "out_of_order": {
+      "message": "The catalog sequence does not match the last committed change.",
+      "retryable": true
+    },
+    "invalid_manifest": {
+      "message": "The computer sent an invalid session catalog transaction.",
+      "retryable": false
+    },
+    "credential_locked": {
+      "message": "This credential must be managed on the computer.",
+      "retryable": false
+    },
+    "model_in_use": {
+      "message": "Select a different default model before editing this one.",
+      "retryable": false
+    },
+    "provider_unavailable": {
+      "message": "The provider could not return a usable model list.",
+      "retryable": true
+    },
+    "provider_denied": {
+      "message": "The model provider rejected the saved credentials.",
+      "retryable": false
+    },
+    "upload_required": {
+      "message": "Send the complete session catalog to confirm this change.",
+      "retryable": false
+    },
+    "name_conflict": {
+      "message": "A server already uses this name or tool namespace. Choose another name.",
+      "retryable": false
+    },
+    "invalid_session_access": {
+      "message": "Select all sessions or a valid list of exact project folders on the computer.",
+      "retryable": false
+    },
+    "access_changed": {
+      "message": "The shared projects changed. Refresh the computer and review the selected session.",
+      "retryable": false
     }
   },
   "limits": {
@@ -333,6 +420,94 @@
     "signatureMaxBytes": 128,
     "wrappedKeyMaxBytes": 512,
     "authNonceBytes": 32,
-    "contentKeyFpChars": 16
+    "contentKeyFpChars": 16,
+    "modelPageMax": 100,
+    "modelImportMax": 200,
+    "modelDataBytes": 262144,
+    "catalogReplacements": 64,
+    "catalogPatchBytes": 98304,
+    "catalogMinCheck": 256
+  },
+  "commands": {
+    "room": {
+      "read": [
+        "export_session",
+        "get_active_tools",
+        "get_all_tools",
+        "get_approval_policy",
+        "get_available_models",
+        "get_available_thinking_levels",
+        "get_children",
+        "get_commands",
+        "get_context_usage",
+        "get_entries",
+        "get_entry",
+        "get_file",
+        "get_flags",
+        "get_fork_messages",
+        "get_git_branch",
+        "get_host_diag",
+        "get_image",
+        "get_labels",
+        "get_last_assistant_text",
+        "get_mcp_runtime",
+        "get_messages",
+        "get_projection",
+        "get_routing",
+        "get_scoped_models",
+        "get_session_stats",
+        "get_state",
+        "get_system_prompt",
+        "get_tree",
+        "queue_get"
+      ],
+      "write": [
+        "abort",
+        "abort_bash",
+        "bash",
+        "clone",
+        "compact",
+        "follow_up",
+        "fork",
+        "navigate_tree",
+        "new_session",
+        "prompt",
+        "queue_cancel",
+        "queue_edit",
+        "queue_send",
+        "regenerate",
+        "set_active_tools",
+        "set_approval_policy",
+        "set_model",
+        "set_session_name",
+        "set_thinking_level",
+        "shell_close",
+        "shell_input",
+        "shell_open",
+        "shell_resize",
+        "steer",
+        "switch_session"
+      ]
+    },
+    "device": {
+      "read": [
+        "get_file",
+        "get_host_diag",
+        "get_operation_status",
+        "get_pi_update_info",
+        "get_prevent_sleep",
+        "list_dirs"
+      ],
+      "write": [
+        "harness_start"
+      ],
+      "admin": [
+        "harness_restart",
+        "restart_host",
+        "set_prevent_sleep",
+        "update_components",
+        "update_pi"
+      ]
+    }
   }
 }

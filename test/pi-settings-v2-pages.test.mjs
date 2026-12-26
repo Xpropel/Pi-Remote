@@ -166,7 +166,7 @@ test("model page: numbers and compaction toggle (thousands separator / missing f
 })
 
 test("model page: design book §4 copy present item-by-item, no ◐ badges, refresh wired to real commands", () => {
-  const source = stripComments(PAGES.model)
+  const source = stripComments(PAGES.model + read("ui/src/pi/settings/pages/ModelCatalog.tsx"))
   assert.match(source, /data-settings-page="model"/)
   assert.match(source, /<SettingsPageTitle title=\{t\("Models & sessions"\)\} \/>/)
 
@@ -199,8 +199,9 @@ test("model page: design book §4 copy present item-by-item, no ◐ badges, refr
   // Writable items (default model / thinking / per-model enable & thinking / provider & model CRUD / compaction) are unlocked; two new-session options write local prefs.
   const bridge = (source.match(/status="bridge"/g) ?? []).length
   assert.equal(bridge, 0, `model page is fully unlocked, no ◐ badges should remain (found ${bridge})`)
-  assert.doesNotMatch(source, /<SettingsRow key=\{model\.key\} title=\{<span style=\{MONO\}>\{model\.label\}<\/span>\} status="bridge">/, "model rows no longer show bridge badges")
-  assert.match(source, /<SettingsRow key=\{model\.key\} title=\{<span style=\{MONO\}>\{model\.label\}<\/span>\}>/, "model rows mount per-model controls and edit/delete actions")
+  assert.match(source, /data-model-id=\{item\.id\}/, "each model has its own edit target")
+  assert.match(source, /enabledModelsPatch\(next\)/)
+  assert.match(source, /modelThinkingLevelsPatch\(next\)/)
   assert.match(source, /ProviderConfigModal/, "model page mounts provider add/edit modal")
   assert.match(source, /ModelConfigModal/, "model page mounts model add/edit modal")
   assert.doesNotMatch(source, /status="reserved"/, "compaction token budgets are now writable and no longer reserved")
@@ -213,26 +214,15 @@ test("model page: design book §4 copy present item-by-item, no ◐ badges, refr
   assert.match(source, /act\.setPref\("newSessionAutoTitle"/)
   assert.doesNotMatch(source, /localStorage/, "page must not read/write storage directly")
 
-  // Refresh model catalog: actually re-sends get_available_models; loading / error / ready=false all have states
-  const refreshRow = source.match(/Refresh model catalog[\s\S]{0,260}?\/>/)?.[0] ?? ""
-  assert.match(refreshRow, /reloadAllCatalog/, "refresh button must trigger full catalog reload")
-  assert.match(source, /modelsQuery\.reload\(\)/, "full catalog reload must re-send modelsQuery")
-  assert.doesNotMatch(refreshRow, /status="reserved"/, "refresh is no longer reserved")
-  assert.match(refreshRow, /disabled=\{!refreshReady \|\| modelsLoading\}/, "disabled when not ready / device offline / loading")
-  assert.match(source, /setLastModels\(\{ key: targetKey, data: modelsQuery\.data \}\)/, "successful response snapshots the current target")
-  assert.match(source, /lastModelsData/, "fall back to snapshot during loading / error")
-  assert.match(source, /still showing the last retrieved list/, "preserve old data and show hint on failure")
-  assert.match(source, /Reading model list/, "loading state shows reading copy")
-
-  // Real commands (Appendix A): get_settings goes through useSettingsDocument; still reads provider / model catalog.
-  for (const command of ["get_provider_auth", "get_available_models"]) {
-    assert.ok(source.includes(command), `model page is missing ${command}`)
-  }
-  assert.match(source, /useSettingsDocument/)
-  assert.match(source, /settings_set|useSettingsWriter/)
-  assert.match(source, /settingsCommandsReady/)
-  assert.doesNotMatch(source, /set_active_tools|set_model|set_thinking_level/, "model page does not write active session model / tools")
-  assert.match(source, /SettingsStatusDot/)
+  // The settings catalog does not contact providers on its own.
+  const pages = read("ui/src/pi/settings/pages/useComputerModels.ts")
+  assert.match(source, /disabled=\{data\.loading\} onClick=\{data\.reload\}/)
+  assert.match(source, /Reading model list/)
+  assert.match(pages, /client\.providers\(target/)
+  assert.match(pages, /client\.list\(target/)
+  assert.match(pages, /extendCatalog\(before, page\)/)
+  assert.doesNotMatch(pages, /\.discover\(/)
+  assert.doesNotMatch(source, /get_provider_auth|get_available_models|get_models_config|set_model|set_thinking_level/)
   assert.match(source, /SettingsSwitch/)
   assert.match(source, /SettingsRadioGroup/)
   assert.doesNotMatch(source, /SettingsPlaceholder/, "placeholder component should be retired")

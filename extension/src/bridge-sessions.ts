@@ -1,308 +1,13 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import * as crypto from "node:crypto";
-import { StringDecoder } from "node:string_decoder";
-import { NAME_SCAN_FILES, PROTOCOL, RemoteError, relayUrlOf } from "./constants";
-import { attachDiagState, caseInsensitivePaths, deviceIdentity, log, readFdBytes, samePath } from "./diag";
+import { NAME_SCAN_FILES, RemoteError, relayUrlOf } from "./constants";
+import { attachDiagState, deviceIdentity, log, readFdBytes } from "./diag";
 import { setWindowControl, stopAttachWindow } from "./auto-online";
 import { msgText, shrinkEntryDeep } from "./event-projection";
-import { settingsFilePath, settingsReadFile } from "./config-bridge";
-import { SESSION_FILE_EXPORT_DEFAULT_BYTES, SESSION_FILE_EXPORT_MAX_BYTES, SESSION_FILE_TEXT_READ_MAX_BYTES, SESSION_INFO_NAME_MAX, activeSessionPathFromScan, appendSessionInfo, fallbackConversationText, formatBytes, normalizeSessionEntry, pathFromScan, readAllSync, readSessionFileStrict, readSessionHeaderLine, scanSessionFile, sessionIdFromPath, sessionFileError, sessionParentPathOf, writeAllSync } from "./session-files";
-import type { SessionEntryMeta, SessionFileScan } from "./session-files";
-
-/** Rename an unloaded session: append a pi-semantic session_info entry to the target .jsonl file.
- *  Does not switch sessions or rename the file/id; active sessions must use set_session_name (to keep the in-memory leaf in sync). */
-export async function bridgeCmdRenameSessionFile(bridge: any, args: any) {
-  const p = bridge.jailInactiveSessionPath(String(args.sessionPath || ""));
-  const name = String(args.name == null ? "" : args.name).replace(/[\r\n]+/g, " ").trim();
-  if (!name) throw new RemoteError("bad_args", "rename_session_file requires name");
-  if (name.length > SESSION_INFO_NAME_MAX) throw new RemoteError("bad_args", "Session name is too long (limit: " + SESSION_INFO_NAME_MAX + " chars)");
-  const cur = bridge.currentSessionFile();
-  if (cur && samePath(p, cur, bridge.platform)) {
-    throw new RemoteError("bad_args", "Use set_session_name to rename the active session (cannot rename a file currently in use)");
-  }
-
-  // Pure file implementation: streaming scan extracts only header/leaf/previous name/message count without loading the whole file or pi package.
-  const scan = scanSessionFile(p, "Rename");
-  if (args.sessionId && args.sessionId !== scan.header.id) {
-    throw new RemoteError("session_switched", "The selected session file has changed. Refresh the list and try again.");
-  }
-  const headerId = String(scan.header.id);
-  const cwd = String(scan.header.cwd || "");
-  const previousName = scan.latestSessionName;
-  const knownMessageCount = scan.messageCount;
-  const entryId = crypto.randomUUID().replace(/-/g, "").slice(0, 8);
-  const entry = {
-    type: "session_info",
-    id: entryId,
-    parentId: scan.lastId,
-    timestamp: new Date().toISOString(),
-    name,
-  };
-  // Append a newline first if the file doesn't end with one, avoiding concatenating onto the previous JSON line.
-  const prefix = scan.endsWithNewline ? "" : "\n";
-  try {
-    appendSessionInfo(p, scan.stat, prefix + JSON.stringify(entry) + "\n");
-  } catch (e: any) {
-    throw sessionFileError(e, "Rename");
-  }
-
-  // Immediate manifest update without waiting for SessionManager.list to rescan this directory.
-  const one = bridge.parseSessionFile(p, null) || {};
-  const row = normalizeSessionEntry({
-    ...one,
-    id: headerId,
-    path: p,
-    cwd,
-    name,
-    messageCount: knownMessageCount != null ? knownMessageCount : one.messageCount,
-    updatedAt: Date.now(),
-  }, cwd || bridge.cwd || "", bridge.platform);
-  if (row) {
-    bridge.indexCache.set(row.id, row);
-    bridge.enqueueManifest({ ids: [row.id], rows: [row] });
-  }
-  return {
-    ok: true,
-    id: headerId,
-    sessionPath: p.replace(/\\/g, "/"),
-    name,
-    previousName: previousName || null,
-    entryId,
-    session: row || null,
-  };
-}
-
-/** Export an unloaded session directly from disk. JSONL verbatim; text converts from that file's active leaf.
- *  Fails explicitly over size caps instead of returning a truncated export. */
-export async function bridgeCmdExportSessionFile(bridge: any, args: any) {
-  const p = bridge.jailInactiveSessionPath(String(args.sessionPath || ""));
-  const format = args.format === "jsonl" ? "jsonl" : args.format === "text" || args.format == null ? "text" : "";
-  if (!format) throw new RemoteError("bad_args", "export_session_file format must be text or jsonl");
-  const requested = Number(args.maxBytes);
-  const maxBytes = Math.max(16 * 1024, Math.min(
-    SESSION_FILE_EXPORT_MAX_BYTES,
-    Number.isFinite(requested) && requested > 0 ? Math.floor(requested) : SESSION_FILE_EXPORT_DEFAULT_BYTES,
-  ));
-  let st: any;
-  try { st = fs.statSync(p); } catch (e: any) { throw sessionFileError(e, "Export"); }
-  if (format === "jsonl" && st.size > maxBytes) {
-    throw new RemoteError("payload_too_large", "Session file is " + formatBytes(st.size) + ", exceeding the JSONL export limit of " + formatBytes(maxBytes) + ". Open " + p + " on the host or raise the export limit (up to " + formatBytes(SESSION_FILE_EXPORT_MAX_BYTES) + ").");
-  }
-  if (format === "text" && st.size > SESSION_FILE_TEXT_READ_MAX_BYTES) {
-    throw new RemoteError("payload_too_large", "Session file is " + formatBytes(st.size) + ", exceeding the text export read limit of " + formatBytes(SESSION_FILE_TEXT_READ_MAX_BYTES) + ". Open " + p + " on the host or use JSONL instead (limit: " + formatBytes(maxBytes) + ").");
-  }
-
-  const info = readSessionFileStrict(p, "Export");
-  if (args.sessionId && args.sessionId !== info.header.id) {
-    throw new RemoteError("session_switched", "The selected session file has changed. Refresh the list and try again.");
-  }
-  let text = "";
-  if (format === "jsonl") {
-    text = info.text;
-  } else {
-    const pkg = await bridge.loadPiPackage();
-    if (pkg && typeof pkg.buildSessionContext === "function" && typeof pkg.convertToLlm === "function" && typeof pkg.serializeConversation === "function") {
-      try {
-        const ctx = pkg.buildSessionContext(info.entries, info.entries.length ? info.entries[info.entries.length - 1].id : null);
-        text = String(pkg.serializeConversation(pkg.convertToLlm(ctx.messages || [])) || "");
-      } catch (e: any) {
-        log("pi session text conversion failed; falling back to built-in converter:", e?.message);
-        text = fallbackConversationText(info.entries);
-      }
-    } else {
-      text = fallbackConversationText(info.entries);
-    }
-  }
-  const bytes = Buffer.byteLength(text, "utf8");
-  if (bytes > maxBytes) {
-    throw new RemoteError("payload_too_large", "Export result is " + formatBytes(bytes) + ", exceeding the limit of " + formatBytes(maxBytes) + ". Raise maxBytes (up to " + formatBytes(SESSION_FILE_EXPORT_MAX_BYTES) + ") or export on the host.");
-  }
-  return {
-    format,
-    sessionId: String(info.header.id),
-    sessionPath: p.replace(/\\/g, "/"),
-    text,
-    chars: text.length,
-    bytes,
-    totalBytes: st.size,
-    truncated: false,
-  };
-}
-
-/** Cold fork: pure file implementation copying the root->leaf active branch into a new session file.
- *  Does not launch pi, alter the active session, or depend on the pi package; streams the source file without buffering full bodies. */
-export async function bridgeCmdForkSessionFile(bridge: any, args: any) {
-  const p = bridge.jailInactiveSessionPath(String(args.sessionPath || ""));
-  const targetDir = path.dirname(p);
-  const entryId = typeof args.entryId === "string" ? args.entryId.trim() : "";
-  if (args.position != null && args.position !== "at" && args.position !== "before") {
-    throw new RemoteError("bad_args", "fork_session_file position must be at or before");
-  }
-  const position: "at" | "before" | undefined = args.position === "before" ? "before" : args.position === "at" ? "at" : undefined;
-
-  // Strictly scan source first so corrupt lines, missing headers, escapes, or permission errors fail cleanly before creating any file.
-  const scan = scanSessionFile(p, "Fork", { entries: true });
-  if (args.sessionId && args.sessionId !== scan.header.id) {
-    throw new RemoteError("session_switched", "The selected session file has changed. Refresh the list and try again.");
-  }
-  let pathEntries: SessionEntryMeta[];
-  let allowEmptyBefore = false;
-  if (entryId) {
-    const entry = scan.byId ? scan.byId.get(entryId) : null;
-    if (!entry) throw new RemoteError("not_found", "Fork node not found: " + entryId);
-    if (position === "before") {
-      allowEmptyBefore = true;
-      pathEntries = entry.parentId ? pathFromScan(scan, entry.parentId) : [];
-    } else {
-      pathEntries = pathFromScan(scan, entry.id);
-    }
-  } else {
-    pathEntries = activeSessionPathFromScan(scan);
-  }
-
-  if (!allowEmptyBefore) {
-    if (!pathEntries.length) {
-      const anyMessage = scan.byId
-        ? [...scan.byId.values()].some((e) => e.type === "message" && (e.role === "user" || e.role === "assistant"))
-        : false;
-      if (!anyMessage) throw new RemoteError("bad_args", "This session has no user or assistant messages to fork");
-      throw new RemoteError("bad_args", "This session has no active branch");
-    }
-    const canFork = pathEntries.some((e) => e.type === "message" && (e.role === "user" || e.role === "assistant"));
-    if (!canFork) throw new RemoteError("bad_args", "This session has no user or assistant messages to fork");
-  }
-
-  const newFile = bridge.forkSessionFileReadOnly(p, targetDir, scan, pathEntries, { allowEmpty: allowEmptyBefore });
-  // Re-verify the generated path stays within the allowed session jail.
-  const safe = bridge.jailInactiveSessionPath(newFile);
-  const created = readSessionHeaderLine(safe, "Read fork result");
-  const one = bridge.parseSessionFile(safe, null) || {};
-  const cwd = String(created.cwd || scan.header.cwd || bridge.cwd || "");
-  const messageCount = pathEntries.filter((e) => e.type === "message").length;
-  const row = normalizeSessionEntry({
-    ...one,
-    id: String(created.id),
-    path: safe,
-    cwd,
-    messageCount,
-    updatedAt: Date.now(),
-  }, cwd, bridge.platform);
-  if (row) {
-    bridge.indexCache.set(row.id, row);
-    bridge.enqueueManifest({ ids: [row.id], rows: [row] });
-  }
-  log("Cold fork completed:", p, "->", safe);
-  return {
-    ok: true,
-    id: String(created.id),
-    sessionPath: safe.replace(/\\/g, "/"),
-    parentSession: p.replace(/\\/g, "/"),
-    cwd,
-    name: (row && row.name) || null,
-    firstMessage: (row && row.firstMessage) || null,
-    session: row || null,
-  };
-}
-
-/** Pure-file cold fork: copies root->target following pi's createBranchedSession rules, stripping labels and relinking.
- *  First streaming pass built the id->{parentId,offset,length} index; copy line by line so peak memory is one entry.
- *  Fails explicitly if the source file is mutated or truncated mid-copy. */
-export function bridgeForkSessionFileReadOnly(bridge: any, sourcePath: string, dir: string, scan: SessionFileScan, customPath?: SessionEntryMeta[], opts?: { allowEmpty?: boolean }): string {
-  const byId = scan.byId;
-  if (!byId) throw new RemoteError("internal", "Cold fork is missing streaming index");
-  const pathEntries = customPath !== undefined ? customPath : activeSessionPathFromScan(scan);
-  if (!pathEntries.length && !opts?.allowEmpty) throw new RemoteError("bad_args", "This session has no active branch");
-
-  // Match pi: label entries on the branch aren't part of model context; record all labels and re-append
-  // labels whose target remains on the active chain at the tail.
-  const labels = scan.labels || new Map<string, { label: string; timestamp?: string }>();
-  const kept: SessionEntryMeta[] = [];
-  const replacementByLabelId = new Map<string, string>();
-  const pendingLabelIds: string[] = [];
-  let parentId: string | null = null;
-  for (const entry of pathEntries) {
-    if (entry.type === "label") {
-      pendingLabelIds.push(entry.id);
-      continue;
-    }
-    for (const lid of pendingLabelIds) replacementByLabelId.set(lid, entry.id);
-    pendingLabelIds.length = 0;
-    kept.push(entry);
-    parentId = entry.id;
-  }
-  const pathIds = new Set(kept.map((e) => e.id));
-  const extraLabels: any[] = [];
-  for (const [targetId, label] of labels) {
-    if (!pathIds.has(targetId)) continue;
-    let lid = crypto.randomUUID().replace(/-/g, "").slice(0, 8);
-    while (pathIds.has(lid)) lid = crypto.randomUUID().replace(/-/g, "").slice(0, 8);
-    pathIds.add(lid);
-    extraLabels.push({
-      type: "label",
-      id: lid,
-      parentId,
-      timestamp: label.timestamp || new Date().toISOString(),
-      targetId,
-      label: label.label,
-    });
-    parentId = lid;
-  }
-
-  const newId = crypto.randomUUID();
-  const timestamp = new Date().toISOString();
-  const name = timestamp.replace(/[:.]/g, "-") + "_" + newId + ".jsonl";
-  const newFile = path.join(dir, name);
-  const header = {
-    type: "session",
-    version: Number(scan.header.version) || 3,
-    id: newId,
-    timestamp,
-    cwd: scan.header.cwd || bridge.cwd || process.cwd(),
-    parentSession: sourcePath,
-  };
-  let srcFd: any = null;
-  let outFd: any = null;
-  let created = false;
-  try {
-    srcFd = fs.openSync(sourcePath, "r");
-    outFd = fs.openSync(newFile, "wx", 0o600);
-    created = true;
-    writeAllSync(outFd, JSON.stringify(header) + "\n");
-    let nextParent: string | null = null;
-    for (const meta of kept) {
-      const buf = readAllSync(srcFd, meta.length, meta.offset);
-      if (!buf) throw new RemoteError("internal", "Fork failed: source session was truncated during the operation (entry " + meta.id + ")");
-      let entry: any;
-      try { entry = JSON.parse(buf.toString("utf8")); } catch {
-        throw new RemoteError("internal", "Fork failed: source session was modified or corrupted during the operation (near byte " + (meta.offset + 1) + ")");
-      }
-      if (!entry || entry.id !== meta.id) {
-        throw new RemoteError("internal", "Fork failed: source session was modified during the operation (entry " + meta.id + " changed)");
-      }
-      const copy: any = { ...entry, parentId: nextParent };
-      if (entry.type === "compaction") {
-        if (entry.firstKeptEntryId === entry.id) copy.firstKeptEntryId = entry.id;
-        else copy.firstKeptEntryId = replacementByLabelId.get(String(entry.firstKeptEntryId)) || entry.firstKeptEntryId;
-      }
-      writeAllSync(outFd, JSON.stringify(copy) + "\n");
-      nextParent = meta.id;
-    }
-    for (const label of extraLabels) writeAllSync(outFd, JSON.stringify(label) + "\n");
-    fs.fsyncSync(outFd);
-  } catch (e: any) {
-    // Close handle before deleting partial file (open files cannot be unlinked on Windows).
-    if (outFd !== null) { try { fs.closeSync(outFd); } catch {} outFd = null; }
-    if (created) {
-      try { fs.unlinkSync(newFile); } catch {}
-    }
-    throw sessionFileError(e, "Write new session");
-  } finally {
-    if (srcFd !== null) { try { fs.closeSync(srcFd); } catch {} }
-    if (outFd !== null) { try { fs.closeSync(outFd); } catch {} }
-  }
-  return newFile;
-}
+import { modelPreferences } from "./config-bridge";
+import { canShareSession, previewTarget, readSessionHeaderLine, sessionIdFromPath, sessionProjects } from "./session-files";
+import { sessionProjectKey } from "./config-io";
+import { sessionFileStamp, sessionContentTag, sessionFileRevision } from "./read-file";
 
 /** Overridable in tests: returns the pi package to use official SessionManager / branch summary, or null for explicit fallback paths. */
 export async function bridgeLoadPiPackage(bridge: any): Promise<any> {
@@ -314,13 +19,6 @@ export async function bridgeLoadPiPackage(bridge: any): Promise<any> {
   }
 }
 
-export function bridgeCurrentSessionFile(bridge: any): string | null {
-  const sm = bridge.ctx && bridge.ctx.sessionManager;
-  return bridge.safeRead(() => (sm && typeof sm.getSessionFile === "function" && sm.getSessionFile() ? String(sm.getSessionFile()) : null), null);
-}
-
-/** Parse a single session file: head 256 KB + tail 64 KB.
- *  Tail scan is required because session_info (rename) entries usually land near the end of the file. */
 export function bridgeParseSessionFile(bridge: any, p: string, cur: string | null): any {
   let fd: any = null;
   try {
@@ -385,273 +83,6 @@ export function bridgeParseSessionFile(bridge: any, p: string, cur: string | nul
   } finally {
     if (fd !== null) { try { fs.closeSync(fd); } catch {} }
   }
-}
-
-/** ================= Read-only: session list / fork points / tree / stats (callable with event ctx) ================= */
-export async function bridgeCmdListSessions(bridge: any, args: any) {
-  // Prefer official API: SessionManager.list(cwd) (probe11: returns 10 accurate fields per item); fall back to fs scan.
-  const sm0 = bridge.ctx && bridge.ctx.sessionManager;
-  try {
-    const pkg: any = await import("@earendil-works/pi-coding-agent");
-    if (pkg && pkg.SessionManager && typeof pkg.SessionManager.list === "function") {
-      const dir = bridge.sessionDir();
-      // Pi takes the project first, then the actual storage directory.
-      // Omitting the latter can list another profile's default history.
-      const list = dir ? (await pkg.SessionManager.list(bridge.cwd || process.cwd(), dir)) || [] : [];
-      const cur0 = bridge.safeRead(() => {
-        const file = sm0?.getSessionFile?.();
-        return file ? path.resolve(file) : null;
-      }, null);
-      const limit2 = Math.max(1, Math.min(200, Number(args && args.limit) || 30));
-      let out2: any[] = list.map((x: any) => ({
-        id: x.id,
-        path: String(x.path).replace(/\\/g, "/"),
-        name: x.name ?? null,
-        firstMessage: x.firstMessage ? String(x.firstMessage).slice(0, 80) : null,
-        created: x.created ?? null,
-        modified: x.modified ?? null,
-        size: null,
-        messageCount: Number(x.messageCount) || 0,
-        truncated: false,
-        parentSession: sessionParentPathOf(x),
-        current: samePath(x.path, cur0, bridge.platform),
-      }));
-      const q2 = args && args.query ? String(args.query).trim().toLowerCase() : "";
-      if (args && args.namedOnly) out2 = out2.filter((x: any) => !!x.name);
-      if (q2) out2 = out2.filter((x: any) => String(x.name || "").toLowerCase().includes(q2) || String(x.firstMessage || "").toLowerCase().includes(q2) || String(x.id || "").toLowerCase().includes(q2));
-      return { sessions: out2.slice(0, limit2), total: list.length, matched: out2.length, sessionDir: dir, source: "SessionManager.list" };
-    }
-  } catch (e: any) {
-    log("SessionManager.list unavailable; falling back to fs scan:", e?.message);
-  }
-  const sm = bridge.ctx && bridge.ctx.sessionManager;
-  const dir = sm && typeof sm.getSessionDir === "function" ? sm.getSessionDir() : null;
-  // Single-file mode: used by resolveSession name lookup to avoid full readdir + stat
-  if (args && typeof args.only === "string" && dir) {
-    // Jail `only` as well so `../` cannot escape the session directory
-    let p = "";
-    try {
-      p = bridge.jailSessionPath(path.join(dir, args.only));
-    } catch {
-      return { sessions: [], total: 0, sessionDir: dir };
-    }
-    const cur0 = sm && sm.sessionFile ? String(sm.sessionFile).replace(/\\/g, "/") : null;
-    const one = bridge.parseSessionFile(p, cur0);
-    return { sessions: one ? [one] : [], total: one ? 1 : 0, sessionDir: dir };
-  }
-  // Default 30, hard cap 200 (previous 100/500 could synchronously read 500 * 256 KB = 128 MB)
-  const limit = Math.max(1, Math.min(200, Number(args && args.limit) || 30));
-  // Stale runtime sessionManager getters can throw; read safely so directory listing can still succeed.
-  const cur = bridge.safeRead(() => (sm && sm.sessionFile ? String(sm.sessionFile).replace(/\\/g, "/") : null), null);
-  let out: any[] = [];
-  let total = 0;
-  if (dir && fs.existsSync(dir)) {
-    let ents: any[] = [];
-    try {
-      ents = fs
-        .readdirSync(dir, { withFileTypes: true })
-        .filter((e: any) => e.isFile() && e.name.endsWith(".jsonl"))
-        .map((e: any) => {
-          try { return { name: e.name, mtimeMs: fs.statSync(path.join(dir, e.name)).mtimeMs }; } catch { return null; }
-        })
-        .filter(Boolean)
-        .sort((a: any, b: any) => b.mtimeMs - a.mtimeMs);
-    } catch { ents = []; }
-    total = ents.length;
-    for (const ent of ents.slice(0, limit)) {
-      const one = bridge.parseSessionFile(path.join(dir, ent.name), cur);
-      if (one) out.push({ ...one, modified: new Date(ent.mtimeMs).toISOString() });
-    }
-  }
-  // query / namedOnly filters (extension enhancement for UI picker search)
-  const q = args && args.query ? String(args.query).trim().toLowerCase() : "";
-  const namedOnly = !!(args && args.namedOnly);
-  let filtered = out;
-  if (namedOnly) filtered = filtered.filter((x: any) => !!x.name);
-  if (q) filtered = filtered.filter((x: any) => String(x.name || "").toLowerCase().includes(q) || String(x.firstMessage || "").toLowerCase().includes(q) || String(x.id || "").toLowerCase().includes(q));
-  return { sessions: filtered, total, matched: filtered.length, sessionDir: dir };
-}
-
-/** Read-only: session body search (R4-2). Scans .jsonl files strictly within sessionDir on the host — results go
- *  only in the command reply to the requesting viewer; relay never persists or indexes bodies. Budgets come from
- *  PROTOCOL.limits (files / bytes / deadline / line cap / per-session caps / total cap); hitting any stops with truncated:true. */
-export async function bridgeCmdSearchSessionBodies(bridge: any, args: any) {
-  const L: any = PROTOCOL.limits as any;
-  const query = typeof (args && args.query) === "string" ? args.query.trim() : "";
-  if (query.length < L.bodySearchQueryMin) throw new RemoteError("bad_args", "Search query must be at least " + L.bodySearchQueryMin + " characters");
-  if (query.length > L.bodySearchQueryMax) throw new RemoteError("bad_args", "Search query is too long (limit: " + L.bodySearchQueryMax + " chars)");
-  const needle = query.toLowerCase();
-  const resultsMax = Math.max(1, Math.min(L.bodySearchResultsMax, Number(args && args.limit) || L.bodySearchResultsMax));
-  const dir = bridge.sessionDir();
-  if (!dir) return { query, results: [], truncated: false, scannedFiles: 0, totalFiles: 0 };
-  let ents: { name: string; mtimeMs: number }[] = [];
-  try {
-    ents = fs
-      .readdirSync(dir, { withFileTypes: true })
-      .filter((e: any) => e.isFile() && e.name.endsWith(".jsonl"))
-      .map((e: any) => {
-        try { return { name: e.name, mtimeMs: fs.statSync(path.join(dir, e.name)).mtimeMs }; } catch { return null; }
-      })
-      .filter((entry): entry is { name: string; mtimeMs: number } => entry !== null)
-      .sort((a, b) => b.mtimeMs - a.mtimeMs);
-  } catch { ents = []; }
-  const totalFiles = ents.length;
-  const deadline = Date.now() + L.bodySearchDeadlineMs;
-  const results: any[] = [];
-  let scannedFiles = 0;
-  let scannedBytes = 0;
-  let truncated = false;
-  const budgetHit = () => scannedBytes >= L.bodySearchBytesMax || Date.now() >= deadline;
-  for (const ent of ents) {
-    if (results.length >= resultsMax || scannedFiles >= L.bodySearchFilesMax || budgetHit()) { truncated = true; break; }
-    const p = path.join(dir, ent.name);
-    const hit = await bridge.scanSessionBody(p, needle, budgetHit, (n: number) => { scannedBytes += n; });
-    if (hit.stopped) truncated = true;
-    // Count only fully scanned files (partially scanned files due to budget/deadline/error are excluded so scannedFiles matches truncated honestly)
-    else scannedFiles++;
-    if (hit.id && hit.matchCount > 0) {
-      results.push({
-        session: p.replace(/\\/g, "/"),
-        id: hit.id,
-        title: hit.name || hit.firstMessage || hit.id || path.basename(ent.name, ".jsonl"),
-        cwd: hit.cwd || "",
-        mtime: ent.mtimeMs,
-        matchCount: hit.matchCount,
-        snippets: hit.snippets,
-      });
-    }
-  }
-  if (scannedFiles < totalFiles) truncated = true;
-  return { query, results, truncated, scannedFiles, totalFiles };
-}
-
-/** Scan a single session file: stream raw byte chunks and split lines with StringDecoder, extracting message text via msgText
- *  (capped at bodySearchEntryTextMax per entry). Records single-line snippets up to bodySearchSnippetChars (~60 chars before hit).
- *  Hitting byte/deadline budget or read error sets stopped=true so caller marks truncated. Lines exceeding bodySearchLineMaxBytes
- *  are discarded up to the next newline and set lineSkipped (folded into stopped) so skipped lines are never falsely reported as searched. */
-export async function bridgeScanSessionBody(bridge: any, p: string, needle: string, budgetHit: () => boolean, addBytes: (n: number) => void): Promise<any> {
-  const L: any = PROTOCOL.limits as any;
-  const lineMax = typeof L.bodySearchLineMaxBytes === "number" && L.bodySearchLineMaxBytes > 0 ? L.bodySearchLineMaxBytes : 4194304;
-  let id: string | null = null;
-  let cwd = "";
-  let name: string | null = null;
-  let firstMessage: string | null = null;
-  let matchCount = 0;
-  const snippets: { text: string; entryId?: string }[] = [];
-  let stopped = false;
-  let lineSkipped = false;
-  let finished = false; // Early exit after saturating results (not a truncated stop)
-
-  // Process one line: return false when results are already complete.
-  const handleLine = (line: string): boolean => {
-    if (!line.trim()) return true;
-    let e: any;
-    try { e = JSON.parse(line); } catch { return !!id; }
-    if (!id) {
-      // A custom directory may also contain unrelated JSONL logs. Never
-      // include their message-shaped entries or infer a session from a name.
-      if (e?.type !== "session" || typeof e.id !== "string" || !e.id) return false;
-      id = e.id;
-      if (typeof e.cwd === "string") cwd = e.cwd;
-      return true;
-    }
-    if (!e || typeof e !== "object") return true;
-    if (e.type === "session") { stopped = true; return false; }
-    if (e.type === "session_info") {
-      if (e.name) name = String(e.name).trim() || name;
-      return true;
-    }
-    if (e.type !== "message" && e.type !== "custom_message") return true;
-    const raw = e.type === "message" ? msgText(e.message) : msgText(e);
-    if (!raw) return true;
-    if (!firstMessage && e.type === "message" && e.message && e.message.role === "user") {
-      const t = raw.trim();
-      if (t) firstMessage = t.slice(0, 80);
-    }
-    const text = raw.length > L.bodySearchEntryTextMax ? raw.slice(0, L.bodySearchEntryTextMax) : raw;
-    const at = text.toLowerCase().indexOf(needle);
-    if (at < 0) return true;
-    if (matchCount < L.bodySearchMatchesPerSession) matchCount++;
-    if (snippets.length < L.bodySearchSnippetsPerSession) {
-      let start = Math.max(0, at - 60);
-      if (at - start + needle.length > L.bodySearchSnippetChars) start = Math.max(0, at + needle.length - L.bodySearchSnippetChars);
-      const snippet = text.slice(start, start + L.bodySearchSnippetChars).replace(/\s+/g, " ").trim();
-      if (snippet) snippets.push(typeof e.id === "string" && e.id ? { text: snippet, entryId: e.id } : { text: snippet });
-    }
-    // Stop early once match count, snippets, and session name are all filled (continue if name is missing since session_info is often near the tail).
-    if (name && matchCount >= L.bodySearchMatchesPerSession && snippets.length >= L.bodySearchSnippetsPerSession) return false;
-    return true;
-  };
-
-  const stream = fs.createReadStream(p);
-  const decoder = new StringDecoder("utf8");
-  let pending = "";        // Decoded bytes accumulated for the current line
-  let pendingBytes = 0;    // Byte length of pending (compared against lineMax)
-  let discarding = false;  // Current line exceeded lineMax; drop bytes until next newline
-  try {
-    for await (const chunk of stream) {
-      addBytes((chunk as Buffer).length);
-      if (budgetHit()) { stopped = true; break; }
-      let rest: string = decoder.write(chunk as Buffer);
-      for (;;) {
-        const nl = rest.indexOf("\n");
-        if (discarding) {
-          if (nl < 0) { rest = ""; break; }
-          discarding = false;
-          rest = rest.slice(nl + 1);
-          continue;
-        }
-        if (nl < 0) {
-          if (rest) {
-            const n = Buffer.byteLength(rest, "utf8");
-            if (pendingBytes + n > lineMax) {
-              lineSkipped = true;
-              discarding = true;
-              pending = "";
-              pendingBytes = 0;
-            } else {
-              pending += rest;
-              pendingBytes += n;
-            }
-          }
-          break;
-        }
-        const seg = rest.slice(0, nl);
-        rest = rest.slice(nl + 1);
-        if (pendingBytes + Buffer.byteLength(seg, "utf8") > lineMax) {
-          lineSkipped = true;
-          pending = "";
-          pendingBytes = 0;
-          continue;
-        }
-        let line = pending + seg;
-        pending = "";
-        pendingBytes = 0;
-        if (line.endsWith("\r")) line = line.slice(0, -1); // Match readline(crlfDelay) handling of \r\n
-        if (!handleLine(line)) { finished = true; break; }
-      }
-      if (finished) break;
-    }
-    if (!stopped && !finished) {
-      // EOF: flush decoder remainder and trailing line without newline
-      const tail = decoder.end();
-      if (!discarding) {
-        if (tail) {
-          const n = Buffer.byteLength(tail, "utf8");
-          if (pendingBytes + n > lineMax) { lineSkipped = true; pending = ""; pendingBytes = 0; }
-          else { pending += tail; pendingBytes += n; }
-        }
-        if (pending) handleLine(pending);
-      }
-    }
-  } catch {
-    // File removed/replaced mid-read: return matches found so far, but mark stopped so caller sets truncated.
-    stopped = true;
-  } finally {
-    try { stream.destroy(); } catch {}
-  }
-  if (lineSkipped) stopped = true;
-  return { id, cwd, name, firstMessage, matchCount, snippets, stopped };
 }
 
 export function bridgeCmdGetForkMessages(bridge: any) {
@@ -735,69 +166,50 @@ export function bridgeSessionDir(bridge: any): string | null {
   }
 }
 
-export function bridgeResolveSessionJailPath(bridge: any, p: string, allowSiblingProjects: boolean): string {
+/** One Pi process belongs to one workspace. Flat custom folders can
+ * contain unrelated projects, even when both are individually shared. */
+export function bridgeJailSessionPath(bridge: any, p: string): string {
   const base = bridge.sessionDir();
-  if (!base) throw new RemoteError("not_ready", "Could not determine session directory; refusing to switch session");
+  if (!base) throw new RemoteError("not_ready", "Could not determine the session directory");
+  if (typeof p !== "string" || !p || /[\x00-\x1f\x7f]/.test(p) || !path.isAbsolute(p) || !/\.jsonl$/i.test(p)) {
+    throw new RemoteError("bad_args", "An absolute JSONL session path is required");
+  }
   const abs = path.resolve(p);
-  const b = path.resolve(base);
-  // Windows and macOS paths are case-insensitive; normalize case before comparing so valid paths aren't rejected.
-  const ci = caseInsensitivePaths(bridge.platform);
-  const eqOrInside = (candidate: string, dir: string) => {
-    const c = ci ? candidate.toLowerCase() : candidate;
-    const d = ci ? dir.toLowerCase() : dir;
-    return c === d || c.startsWith(d + path.sep.toLowerCase());
-  };
-  const isProjectFolder = (dirPath: string) => {
-    const name = path.basename(dirPath);
-    const parent = path.basename(path.dirname(dirPath));
-    return name.startsWith("--") && (ci ? parent.toLowerCase() === "sessions" : parent === "sessions");
-  };
-  const inSiblingProject = (candidate: string, baseDir: string, useRealRoot: boolean) => {
-    if (!allowSiblingProjects || !isProjectFolder(baseDir)) return false;
-    const rootRaw = path.dirname(baseDir);
-    const sessionsRoot = useRealRoot ? fs.realpathSync(rootRaw) : rootRaw;
-    const parent = path.dirname(candidate);
-    const folder = path.basename(parent);
-    const grandParent = path.dirname(parent);
-    if (!folder.startsWith("--") || !folder.endsWith("--") || folder.length <= 4) return false;
-    return ci
-      ? grandParent.toLowerCase() === sessionsRoot.toLowerCase()
-      : grandParent === sessionsRoot;
-  };
-
-  if (!eqOrInside(abs, b) && !inSiblingProject(abs, b, false)) {
-    throw new RemoteError("bad_args", "Session path is out of bounds (must be inside " + base + ")");
+  const key = (dir: any) => sessionProjectKey(dir, bridge.platform);
+  const bound = key(base);
+  const denied = () => new RemoteError("not_found", "This session is not shared");
+  if (!bound || key(path.dirname(abs)) !== bound) {
+    throw new RemoteError("bad_args", "Session path is out of bounds");
   }
-  if (!abs.toLowerCase().endsWith(".jsonl")) throw new RemoteError("bad_args", "Only .jsonl session files are supported");
-  // existsSync masks EACCES as ENOENT: stat first so permission errors propagate accurately.
-  let st: any;
-  try { st = fs.statSync(abs); } catch (e: any) {
-    if (e && e.code === "ENOENT") throw new RemoteError("not_found", "Session file not found: " + abs);
-    throw sessionFileError(e, "Read session file");
-  }
-  if (!st.isFile()) throw new RemoteError("bad_args", "Not a regular session file: " + abs);
-  // Check realpath as well so symlinks inside sessionDir cannot escape the jail.
+  const allowed = sessionProjects(bridge);
+  const cwd = key(previewTarget(bridge, {}));
+  if (!cwd || (allowed && !allowed.has(cwd))) throw denied();
   try {
-    const realAbs = fs.realpathSync(abs);
-    const realBase = fs.realpathSync(b);
-    if (!eqOrInside(realAbs, realBase) && !inSiblingProject(realAbs, b, true)) {
-      throw new RemoteError("bad_args", "Session path is out of bounds (symlink points to " + realAbs + ")");
+    const st = fs.lstatSync(abs);
+    if (!st.isFile() || st.nlink !== 1 || key(fs.realpathSync.native(abs)) !== key(abs)) throw denied();
+    const header = readSessionHeaderLine(abs, "Switch");
+    if (key(header.cwd) !== cwd) throw denied();
+    if (!/^(?!\.{1,2}$)[A-Za-z0-9._-]{1,128}$/.test(header.id) ||
+        (allowed && header.id !== sessionIdFromPath(abs))) {
+      throw new RemoteError("session_switched", "The selected session file has changed");
     }
   } catch (e: any) {
     if (e instanceof RemoteError) throw e;
-    throw sessionFileError(e, "Check session path");
+    if (e?.code === "EACCES" || e?.code === "EPERM") throw new RemoteError("fs_denied", "Access to this session was denied");
+    throw denied();
   }
   return abs;
 }
 
-/** Path jail: resolve any input to an absolute .jsonl path inside sessionDir, or throw */
-export function bridgeJailSessionPath(bridge: any, p: string): string {
-  return bridge.resolveSessionJailPath(p, false);
-}
-
-/** Path jail for unloaded session file operations: allows current sessionDir, or sibling --*-- project dirs when under sessions/--cwd-- */
-export function bridgeJailInactiveSessionPath(bridge: any, p: string): string {
-  return bridge.resolveSessionJailPath(p, true);
+/** Recheck both the identity and the source file after waiting for an
+ * active reply to stop. Even a valid replacement in this project is not
+ * the session the user selected. */
+function switchRevision(bridge: any, file: string) {
+  try {
+    const stamp = sessionFileStamp(fs.lstatSync(file, { bigint: true }));
+    const tag = sessionContentTag(bridge.accountAck(), !!bridge.deviceKey || bridge.relayAuth === "key");
+    return sessionFileRevision(file, stamp, tag);
+  } catch { throw new RemoteError("session_switched", "The selected session file has changed"); }
 }
 
 /** Lightweight session resolver (id or name -> path): match filenames first, then bounded content scan */
@@ -830,7 +242,9 @@ export function bridgeResolveSession(bridge: any, q: string): any {
       .sort((a: any, b: any) => b.m - a.m)
       .slice(0, NAME_SCAN_FILES);
     for (const ent of ents) {
-      const one = bridge.parseSessionFile(path.join(dir, ent.f), null);
+      let file;
+      try { file = bridge.jailSessionPath(path.join(dir, ent.f)); } catch { continue; }
+      const one = bridge.parseSessionFile(file, null);
       if (one && one.name === q) return one;
     }
   } catch {}
@@ -840,17 +254,23 @@ export function bridgeResolveSession(bridge: any, q: string): any {
 /** Normalize session-op args: **remote commands and manual /pi-remote share one path** so defaults/validation never drift. */
 export function bridgeNormalizeOpArgs(bridge: any, kind: string, raw: any): any {
   const a = raw || {};
-  if (kind === "new_session") return a.parentSession ? { parentSession: String(a.parentSession) } : {};
+  if (kind === "new_session") return a.parentSession ? { parentSession: bridge.jailSessionPath(a.parentSession) } : {};
   if (kind === "switch_session") {
+    if ((a.sessionPath !== undefined && a.path !== undefined && a.sessionPath !== a.path) ||
+        (a.sessionId !== undefined && a.id !== undefined && a.sessionId !== a.id) ||
+        [a.sessionId, a.id, a.sessionPath, a.path].some(x => x !== undefined && (typeof x !== "string" || !x.trim()))) {
+      throw new RemoteError("bad_args", "Conflicting or invalid session selectors");
+    }
     let p = String(a.sessionPath || a.path || a.sessionId || a.id || "").trim();
-    if (!p) throw new RemoteError("bad_args", "switch_session requires sessionPath (use list_sessions first to get paths)");
+    if (!p) throw new RemoteError("bad_args", "Choose a session to switch to.");
     if (!/\.jsonl$/i.test(p)) {
       const hit = bridge.resolveSession(p);
-      if (!hit) throw new RemoteError("not_found", "Session not found: " + p + " (use list_sessions for available sessions)");
+      if (!hit) throw new RemoteError("not_found", "The session is unavailable.");
       p = hit.path;
     }
     const sessionPath = bridge.jailSessionPath(p);
-    if (a.sessionId && (a.sessionPath || a.path) && readSessionHeaderLine(sessionPath, "Switch").id !== a.sessionId) {
+    const requested = a.sessionId ?? a.id;
+    if (requested && readSessionHeaderLine(sessionPath, "Switch").id !== requested) {
       throw new RemoteError("session_switched", "The selected session file has changed. Refresh the list and try again.");
     }
     return { sessionPath };
@@ -992,30 +412,11 @@ async function applySessionModelAfterOp(bridge: any, kind: string, sm: any): Pro
   if (!bridge.pi || typeof bridge.pi.setModel !== "function") return;
   let desiredModel: { provider?: string; modelId: string } | null = null;
   let desiredThinking: string | null = null;
-  const defaultDef = (() => {
-    const fromBridge = typeof bridge._defaultModelSetting === "function" ? bridge._defaultModelSetting() : null;
-    if (fromBridge && fromBridge.provider && fromBridge.id) {
-      return { provider: String(fromBridge.provider), modelId: String(fromBridge.id) };
-    }
-    return null;
-  })();
-  const defaultThinking = (() => {
-    try {
-      const fp = settingsFilePath();
-      if (fp && fs.existsSync(fp)) {
-        const st = fs.statSync(fp);
-        const startedAt = typeof bridge._startedAt === "number" ? bridge._startedAt : Infinity;
-        if (st.mtimeMs > startedAt) {
-          const disk = settingsReadFile(fp).settings || {};
-          if (typeof disk.defaultThinkingLevel === "string" && disk.defaultThinkingLevel.trim()) {
-            return disk.defaultThinkingLevel.trim();
-          }
-        }
-      }
-    } catch {}
-    const lvl = typeof bridge._settingOr === "function" ? bridge._settingOr("defaultThinkingLevel", null) : null;
-    return typeof lvl === "string" && lvl.trim() ? lvl.trim() : null;
-  })();
+  const defaults = modelPreferences(bridge);
+  const defaultDef = defaults.defaultModel
+    ? { provider: defaults.defaultModel.provider, modelId: defaults.defaultModel.id }
+    : null;
+  const defaultThinking = defaults.defaultThinkingLevel ?? null;
 
   if (kind === "new_session") {
     desiredModel = defaultDef;
@@ -1055,7 +456,19 @@ export async function bridgeRunSessionOp(bridge: any, kind: string, args: any, c
   const opArgs = bridge.normalizeOpArgs(kind, args || {});
   const sm: any = bridge.ctx && bridge.ctx.sessionManager;
   if (!sm) throw new RemoteError("not_ready", "Current context is unavailable (runtime may be stale). Please try again.");
+  const access = bridge.shareGeneration || 0;
+  const socket = bridge.ws;
+  const room = bridge.roomId;
+  const target = opArgs.sessionPath || opArgs.parentSession;
+  const revision = target && switchRevision(bridge, target);
+  if (kind === "switch_session" && args?.fileRevision !== undefined && args.fileRevision !== revision) {
+    throw new RemoteError("revision_conflict", "The selected session changed. Refresh the list and try again.");
+  }
   await bridge.settleBeforeSessionOp(kind);
+  if (room !== bridge.roomId || (!commandCtx && (socket !== bridge.ws ||
+      access !== (bridge.shareGeneration || 0) || !canShareSession(bridge)))) {
+    throw new RemoteError("session_switched", "The target session is no longer shared.");
+  }
   const before = bridge.safeRead(() => (sm.getSessionFile ? String(sm.getSessionFile()) : null), null);
   const norm = (p: any) => (p ? String(p).replace(/\\/g, "/") : null);
   const readSessionId = () => {
@@ -1103,6 +516,9 @@ export async function bridgeRunSessionOp(bridge: any, kind: string, args: any, c
     return { ok: true, cancelled: false, kind, sessionFile: norm(before), sessionId: readSessionId(), summarize: true, ...extra };
   }
 
+  if (target && (bridge.jailSessionPath(target) !== target || switchRevision(bridge, target) !== revision)) {
+    throw new RemoteError("session_switched", "The selected session file has changed");
+  }
   bridge.snapshotPreSwitchContext(sm);
   let newFile: string | null = null;
   let forkText: string | null = null;

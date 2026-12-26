@@ -3,12 +3,11 @@
 const crypto = require("node:crypto");
 const { log } = require("./util");
 const { send, ackFrame } = require("./wire");
+const { commands } = require("./protocol.json");
 
 /* ---------------- Command timeout table (relay is sole authority; forwarded to extension and viewer) ---------------- */
-const SESSION_OP_COMMANDS = new Set(["new_session", "switch_session", "fork", "clone", "navigate_tree", "delete_session"]);
-const SLOW_READ_COMMANDS = new Set(["export_session", "list_sessions", "get_entries", "get_projection", "get_tree", "get_session_stats", "get_file", "get_image", "search_session_bodies", "fetch_provider_models"]);
-/** Session file ops allowed on a target .jsonl even with no active room (rename/export/cold fork). */
-const INACTIVE_SESSION_COMMANDS = new Set(["rename_session_file", "export_session_file", "fork_session_file"]);
+const SESSION_OP_COMMANDS = new Set(["new_session", "switch_session", "fork", "clone", "navigate_tree"]);
+const SLOW_READ_COMMANDS = new Set(["export_session", "get_entries", "get_projection", "get_tree", "get_session_stats", "get_file", "get_image"]);
 /** Mutating system operations (device.ops): attach executes them fire-and-track,
  *  so the command timeout only covers the acceptance reply, never the work.
  *  get_pi_update_info and get_operation_status are the read-only members of
@@ -37,7 +36,7 @@ function commandTimeoutMs(command, args, harnessStartTimeoutMs) {
   if (command === "get_pi_update_info") return 20000;
   if (command === "get_operation_status") return 10000;
   if (DEVICE_OPERATION_COMMANDS.has(command)) return 15000;
-  if (SESSION_OP_COMMANDS.has(command) || SLOW_READ_COMMANDS.has(command) || INACTIVE_SESSION_COMMANDS.has(command)) return 30000;
+  if (SESSION_OP_COMMANDS.has(command) || SLOW_READ_COMMANDS.has(command)) return 30000;
   if (command === "abort") return 20000;
   return 15000;
 }
@@ -47,49 +46,14 @@ const MESSAGE_COMMANDS = new Set(["prompt", "steer", "follow_up"]);
 /** Remote message events carrying cid: echo, delivered, failed */
 const REMOTE_MESSAGE_EVENTS = new Set(["remote_message", "remote_message_delivered", "remote_message_failed", "remote_message_canceled"]);
 
-/** Device-level command allowlist. Message-sending commands must go through a room and never appear here. */
-const DEVICE_COMMANDS = new Set([
-  "switch_session", "new_session", "fork", "clone", "get_state", "get_sessions", "harness_start",
-  "get_file", "get_image", "get_host_diag", "search_session_bodies", "list_dirs",
-  "get_pi_update_info", "get_operation_status", ...DEVICE_OPERATION_COMMANDS,
-  ...INACTIVE_SESSION_COMMANDS,
-  "get_settings", "settings_set", "get_available_models", "get_provider_auth",
-  "get_models_config", "upsert_model_provider", "delete_model_provider",
-  "upsert_provider_model", "upsert_provider_models", "delete_provider_model",
-  "fetch_provider_models",
-  "get_mcp_servers", "upsert_mcp_server", "toggle_mcp_server", "delete_mcp_server",
-  "get_commands", "get_prevent_sleep", "set_prevent_sleep",
-]);
-
-/** Read-only device commands: allowed straight to the device even without an active session (diagnostics/files are needed most when no session is open).
- *  Still a subset of DEVICE_COMMANDS: allowlist and online checks still apply; message commands never belong here. */
-const READONLY_DEVICE_COMMANDS = new Set(["get_file", "get_image", "get_host_diag", "get_pi_update_info", "get_operation_status"]);
-
-/** Host-mutating configuration and system commands gated by adminToken / adminSig when config.requireAdminForCommands is true.
- *  Default is false in personal mode for convenience; operators can opt in via relay/config.json or PI_REMOTE_REQUIRE_ADMIN_FOR_COMMANDS=1. */
-const ADMIN_ONLY_COMMANDS = new Set([
-  "settings_set",
-  "upsert_model_provider", "delete_model_provider",
-  "upsert_provider_model", "upsert_provider_models", "delete_provider_model",
-  "upsert_mcp_server", "toggle_mcp_server", "delete_mcp_server",
-  "set_prevent_sleep",
-  "harness_restart", "update_pi", "restart_host", "update_components",
-]);
-
-/** Device-level commands always routed straight to attach (bypassing the active room extension): prevent-sleep state lives in attach. */
-const DIRECT_DEVICE_COMMANDS = new Set(["get_prevent_sleep", "set_prevent_sleep"]);
-
-/** Config and read-only commands allowed to fall back directly to attach when no room is active (message commands always use a room). */
-const FALLBACK_DEVICE_COMMANDS = new Set([
-  ...READONLY_DEVICE_COMMANDS,
-  "get_settings", "settings_set",
-  "get_available_models", "get_provider_auth", "get_models_config",
-  "upsert_model_provider", "delete_model_provider",
-  "upsert_provider_model", "upsert_provider_models", "delete_provider_model",
-  "fetch_provider_models",
-  "get_mcp_servers", "upsert_mcp_server", "toggle_mcp_server", "delete_mcp_server",
-  ...DIRECT_DEVICE_COMMANDS,
-]);
+// Room and computer endpoints have different authority. A room write
+// never targets a computer's arbitrary "most recent" running session.
+// This inventory is also shipped with the extension for parity checks.
+const MUTATING_ROOM_COMMANDS = new Set(commands.room.write);
+const ROOM_COMMANDS = new Set([...commands.room.read, ...MUTATING_ROOM_COMMANDS]);
+const READONLY_DEVICE_COMMANDS = new Set(commands.device.read);
+const ADMIN_ONLY_COMMANDS = new Set(commands.device.admin);
+const DEVICE_COMMANDS = new Set([...commands.device.read, ...commands.device.write, ...commands.device.admin]);
 
 const DEVICE_ERRORS = {
   no_device: "This device has never connected",
@@ -159,7 +123,7 @@ const EVICTED_RESULT = {
 
 function repeatableRead(command) {
   return /^(get_|list_)/.test(command) || SLOW_READ_COMMANDS.has(command) ||
-    command === "queue_get" || command === "export_session_file";
+    command === "queue_get";
 }
 
 /** Completed entries retain neither the room graph, the host socket, nor post-hook closures. */
@@ -176,6 +140,7 @@ function rememberCommandResult(rooms, entry, result, config) {
   }
   rooms.dedupe.set(entry.key, {
     wireId: entry.wireId, done: true, result, at: Date.now(), waiters: [], read, resultBytes: size,
+    accessDevice: entry.deviceId || entry.room?.deviceId,
   });
   pruneDedupe(rooms, config);
 }
@@ -311,4 +276,4 @@ function pruneDedupe(rooms, config) {
   }
 }
 
-module.exports = { rememberCommandResult, DEDUPE_CACHE_MAX_BYTES, commandTimeoutMs, MESSAGE_COMMANDS, REMOTE_MESSAGE_EVENTS, DEVICE_COMMANDS, READONLY_DEVICE_COMMANDS, ADMIN_ONLY_COMMANDS, DIRECT_DEVICE_COMMANDS, FALLBACK_DEVICE_COMMANDS, DEVICE_OPERATION_COMMANDS, INACTIVE_SESSION_COMMANDS, DEVICE_ERRORS, HARNESS_BUSY, HARNESS_ARGS, COMMAND_RECONCILE_GRACE_MS, finishWaiter, hostDisconnected, settleEntry, armWaiter, armReconcileCleanup, pruneDedupe, stableJson, argsDigest, dedupeKeyOf };
+module.exports = { rememberCommandResult, DEDUPE_CACHE_MAX_BYTES, commandTimeoutMs, MESSAGE_COMMANDS, REMOTE_MESSAGE_EVENTS, DEVICE_COMMANDS, READONLY_DEVICE_COMMANDS, ADMIN_ONLY_COMMANDS, ROOM_COMMANDS, MUTATING_ROOM_COMMANDS, DEVICE_OPERATION_COMMANDS, DEVICE_ERRORS, HARNESS_BUSY, HARNESS_ARGS, COMMAND_RECONCILE_GRACE_MS, finishWaiter, hostDisconnected, settleEntry, armWaiter, armReconcileCleanup, pruneDedupe, stableJson, argsDigest, dedupeKeyOf };

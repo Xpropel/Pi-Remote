@@ -24,7 +24,7 @@ class MessageDispatch {
 
   handle(socket, frame, bytes, route) {
     const command = frame.type === "command" && !String(frame.deviceId ?? "").trim();
-    if (!socket._state.authed || !frame.room || !(command || frame.type === "message" || frame.type === "abort")) {
+    if (!socket._state.authed || !frame.room || !(command || frame.type === "message")) {
       return route(frame);
     }
     const id = String(frame.room);

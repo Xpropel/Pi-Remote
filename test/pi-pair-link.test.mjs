@@ -118,10 +118,10 @@ test("error mapping: known codes map to explicit kinds, unknown codes fall back 
   assert.deepEqual(pairLinkError(new Error("boom")), { kind: "generic", text: "boom" })
 })
 
-test("pair links use the relay's dedicated query result with the same cancellation path as session queries", () => {
+test("pair links use dedicated action results outside the shared query cache", () => {
   const ops = readFileSync(new URL("../ui/src/relay/useRelayConnectionOps.ts", import.meta.url), "utf8")
   const relay = readFileSync(new URL("../ui/src/relay/useRelay.ts", import.meta.url), "utf8")
-  assert.match(ops, /await sendQuery\(pairLookupFrame\(code\)\)/)
+  assert.match(ops, /await sendAction\(pairLookupFrame\(code\)\)/)
   assert.doesNotMatch(ops, /channel\.raw\(pairLookupFrame/)
-  assert.match(relay, /type === "pair_lookup_result"\) \{\s*settleQuery\(typeof msg.id/)
+  assert.match(relay, /type === "pair_lookup_result"\) \{\s*settleAction\(typeof msg.id/)
 })

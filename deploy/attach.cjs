@@ -18,7 +18,10 @@
  *   Windows console, macOS Terminal and tmux on Linux or macOS.
  *
  * Domain modules under deploy/lib/:
- *   - config-bridge.cjs      device-level settings/models/auth/mcp/keep-awake read/write validation
+ *   - config-bridge.cjs      device settings and keep-awake validation
+ *   - attach-mcp.cjs         scoped, versioned MCP configuration
+ *   - attach-models.cjs      saved provider and model management
+ *   - attach-profile.cjs     versioned global and workspace settings
  *   - attach-env.cjs         platform/paths/allowlist/.env/safety guard/locale/exit codes
  *   - attach-keys.cjs        device identity keys, challenge-response auth, pairing, auth posture
  *   - attach-launch.cjs      session discovery/deletion/sealing, tmux/Terminal/Windows launch & status
@@ -45,21 +48,23 @@ if (require.main === module) {
   }
 }
 
-const { isLegacyExtension, recoverManagedPi, checkRestart, restartSession, matchManagedRooms, stopTmuxProcess, stopWindowProcess } = require("./lib/managed-pi.cjs");
+const { recoverManagedPi, checkRestart, restartSession, matchManagedRooms, stopTmuxProcess, stopWindowProcess } = require("./lib/managed-pi.cjs");
 const history = require("./lib/session-folders.cjs");
 const library = require("./lib/attach-library.cjs");
-const {
-  renameSessionFileAsync,
-  exportSessionFileOnDisk,
-  forkSessionFileAsync,
-} = require("./session-library.cjs");
+const profile = require("./lib/attach-profile.cjs");
+const models = require("./lib/attach-models.cjs");
+const mcp = require("./lib/attach-mcp.cjs");
+const usage = require("./lib/attach-usage.cjs");
+const search = require("./lib/attach-search.cjs");
+const sessionFiles = require("./lib/attach-sessions.cjs");
 
 const { redactDiagnosticText, appendPrivateLog } = require("./lib/diagnostic-text.cjs");
 const envMod = require("./lib/attach-env.cjs");
 const keysMod = require("./lib/attach-keys.cjs");
 const launchMod = require("./lib/attach-launch.cjs");
 const configBridge = require("./lib/config-bridge.cjs");
-const { readFileInRoot } = require("./lib/read-file.cjs");
+const { FileReadError, readFileInRoot, previewReply } = require("./lib/read-file.cjs");
+const { pinnedSessionProjects, sessionProjectKey } = require("./lib/config-io.cjs");
 const sysopsMod = require("./lib/attach-sysops.cjs");
 const localModeMod = require("./lib/attach-local-mode.cjs");
 
@@ -218,30 +223,9 @@ const {
 } = launchMod;
 
 const {
-  AttachCommandError,
   attachIsObject,
   resolveConfigAgentDir,
   attachReadJsonObjectFile,
-  attachRedactDeep,
-  attachWriteSettingsPatch,
-  attachModelsReadConfig,
-  attachLoadPiModule,
-  attachProjectRegistryModel,
-  attachReadDefaultModel,
-  attachReadThinkingSettings,
-  attachAvailableThinkingLevels,
-  attachGetAvailableModelsFallback,
-  attachGetProviderAuthFallback,
-  attachUpsertModelProvider,
-  attachDeleteModelProvider,
-  attachUpsertProviderModel,
-  attachUpsertProviderModels,
-  attachDeleteProviderModel,
-  attachFetchProviderModels,
-  attachMcpReadConfigList,
-  attachUpsertMcpServer,
-  attachToggleMcpServer,
-  attachDeleteMcpServer,
   readPreventSleepPref,
   writePreventSleepPref,
 } = configBridge;
@@ -380,9 +364,11 @@ class AttachController {
     this.deviceKeys = options.deviceKeys || null;
     /** Key file path (Phase 3): lets archive sealing re-read the file so an ACK the extension persisted after this window started is still picked up. */
     this.keyFilePath = options.keyFilePath || "";
+    this.keyObservation = null;
+    this.reportedAckFp = "";
     /** Per-connection clientNonce sent in auth; signed when auth_challenge arrives. */
     this.pendingClientNonce = "";
-    /** Auth mode reported by relay: token (device token) / legacy (shared token); null on older relays. */
+    /** Authenticated credential type for the active connection. */
     this.authMode = null;
     this.accountId = options.accountId || "admin";
     this.deviceId = options.deviceId || "";
@@ -429,19 +415,35 @@ class AttachController {
     /** tmux client locale probed once; undefined = unprobed, "" = no usable UTF-8 locale found. */
     this.tmuxLocale = undefined;
     this._tmuxEnv = null;
+    this.sessionAccess = envMod.sessionAccess(options.sessionAccess !== undefined
+      ? options.sessionAccess : options.childEnv?.PI_REMOTE_SESSION_ACCESS ?? this.env.PI_REMOTE_SESSION_ACCESS);
     this.projects = pinDirectories(options.projects, this.platform);
+    if (this.sessionAccess === "projects") {
+      this.projects = [...pinnedSessionProjects(this.projects, this.platform, fs).values()];
+    }
     /**
      * P9 C: browse roots allowed for web folder browsing and new sessions. Defaults to [] when
      * constructing AttachController directly (tests / Linux device.cjs) so home is never exposed accidentally.
      */
     this.browseRoots = pinDirectories(options.browseRoots, this.platform).slice(0, BROWSE_ROOTS_MAX);
-    /** P9 B: reverse-sync state -- last published session ids, mtimes, and rescan timer. */
+    // Only records confirmed by the relay are eligible for a preview.
     this.publishedFiles = new Map();
-    this.publishedPaths = new Map();
-    this.publishedIds = new Set();
-    this.publishedMtimes = new Map();
-    /** P1-1: timestamp of last session_archive send per session id (throttled to 10 min). */
-    this.archiveSentAt = new Map();
+    this.publishedSessions = new Map();
+    this.uncertainSessions = new Set();
+    this.previewReads = new Map();
+    this.usageRead = null;
+    this.contentReads = new Map();
+    this.modelRequests = new Map();
+    this.sessionFiles = new Map();
+    this.sessionWrites = new Map();
+    this.sessionCommits = new Map();
+    this.startingSessionId = null;
+    this.manifestBatch = null;
+    this.catalogStarted = false;
+    this.libraryScan = null;
+    this.libraryRequest = null;
+    this.pendingLibraryAck = null;
+    this.libraryRetryDelay = 0;
     this.rescanTimer = null;
     const rescanRaw = Number(options.libraryRescanMs);
     this.libraryRescanMs = Number.isFinite(rescanRaw) && rescanRaw > 0 ? Math.max(LIBRARY_RESCAN_MIN_MS, rescanRaw) : LIBRARY_RESCAN_MS;
@@ -451,6 +453,10 @@ class AttachController {
     // Env handed to every pi this window launches (piChildEnv); empty in the
     // default layout, where start-pi reads the same env file attach did.
     this.childEnv = options.childEnv && typeof options.childEnv === "object" ? { ...options.childEnv } : {};
+    if (this.sessionAccess === "projects") {
+      this.childEnv.PI_REMOTE_SESSION_ACCESS = "projects";
+      this.childEnv.PI_REMOTE_PROJECTS = this.projects.join(";");
+    }
     if (options.agentDir) {
       // Keep the child in the same explicit profile as the settings editor.
       this.childEnv.PI_CODING_AGENT_DIR = path.resolve(options.agentDir);
@@ -561,14 +567,16 @@ class AttachController {
   }
 
   registerFrame() {
-    this.advertisedTrash = hasTrashCommand(this.platform);
+    this.advertisedTrash = hasTrashCommand(this.platform, this.env);
     return deviceRegisterFrame({
       accountId: this.accountId,
       deviceId: this.deviceId,
       deviceName: this.deviceName,
       projects: this.projects,
+      sessionAccess: this.sessionAccess,
       // P9 B/C: web UI uses `trash` for delete wording and `browse` to toggle folder browsing.
       trash: this.advertisedTrash,
+      requiresSealedContent: this.authMode === "key" || !!this.deviceKeys || !!this.archiveAckKey(),
       features: CLIENT_CAPS.filter(
         (cap) => cap === "session.files" || cap === "fs.browse" || cap === "device.ops" || cap === "session.file_ops",
       ),
@@ -585,6 +593,8 @@ class AttachController {
       accountId: this.accountId,
       relay: this.relay,
       startedAt: this.startedAt,
+      sessionAccess: this.sessionAccess,
+      ...(this.sessionAccess === "projects" && { projects: this.projects }),
       ...(this.verifyLocal ? { verifyLocal: true } : {}),
       ...(this.windowLease ? { windowId: this.windowLease.id, birth: this.windowLease.birth } : {}),
       ...(this.mode ? { mode: this.mode } : {}),
@@ -822,10 +832,6 @@ class AttachController {
     }
     // P9 B: stop reverse-sync scanning on shutdown.
     this.stopRescan();
-    if (this.libraryTimer) {
-      clearTimeout(this.libraryTimer);
-      this.libraryTimer = null;
-    }
     for (const entry of this.claimGraces.values()) clearTimeout(entry.timer);
     this.claimGraces.clear();
   }
@@ -887,6 +893,8 @@ class AttachController {
         check = null;
         return onOpen();
       }
+      if (!this.authed && !["auth_challenge", "auth_result", "error"].includes(frame?.type)) return;
+      if (this.authed && (frame?.type === "auth_challenge" || frame?.type === "auth_result")) return;
       this.handleMessage(frame);
     };
     const onClose = () => {
@@ -935,8 +943,15 @@ class AttachController {
     clearTimeout(this.verifyTimer);
     this.connected = false;
     this.authed = false;
+    this.authMode = null;
+    this.reportedAckFp = "";
+    this.pendingClientNonce = "";
     this.ws = null;
     library.cancelLibrary(this);
+    usage.cancel(this);
+    search.cancel(this);
+    models.cancel(this);
+    sessionFiles.cancel(this);
     // Online rooms are stale immediately on disconnect; clear before reconnecting.
     this.onlineRooms = [];
     if (this.launchWaiters.size) this.abandonLaunchWaiters();
@@ -972,6 +987,7 @@ class AttachController {
       this.dropConnection(`no traffic from relay for ${Math.round(silent / 1000)}s`);
       return "dead";
     }
+    if (!this.refreshKeyReport()) return "idle";
     if (silent >= SILENCE_PING_MS && typeof this.ws.ping === "function") {
       try {
         this.ws.ping();
@@ -995,13 +1011,8 @@ class AttachController {
     this.onSocketClose();
   }
 
-  /** Scan local pi sessions once connected. Failures log one line without interrupting the window. */
   scheduleLibrary() {
-    if (this.libraryTimer) clearTimeout(this.libraryTimer);
-    this.libraryTimer = setTimeout(() => {
-      this.libraryTimer = null;
-      this.publishLibrary();
-    }, 400);
+    library.schedule(this, true);
   }
 
   /** Local session root: honors PI_CODING_AGENT_SESSION_DIR (matches pi and the extension, P9 §4.5.2). */
@@ -1009,50 +1020,80 @@ class AttachController {
     return sessionRootFromEnv(history.environment(this));
   }
 
-  /**
-   * Crypto Phase 3: the ACK this window can seal session archives with, as
-   * a 32-byte Buffer, or null when the device holds no content key. A fresh
-   * read of the key file wins over the startup snapshot: the extension may
-   * have received the account ACK (content_key_grant) and persisted it after
-   * this window started, and the file is the shared source of truth. A
-   * missing or unreadable file falls back to the snapshot; a stored value
-   * that is not a 32-byte key counts as "no ACK" (legacy plaintext form).
-   */
+  /** Use a fresh identity observation, including a post-read check. A Pi
+   * extension can receive or rotate the account key while attach runs.
+   * Repeated activity on an unchanged key file needs only one stat. */
   archiveAckKey() {
-    let keys = this.deviceKeys;
-    if (this.keyFilePath) {
-      try {
-        keys = loadDeviceKeys(this.keyFilePath) || keys;
-      } catch {
-        // A broken key file was already reported loudly at startup; sealing
-        // simply falls back to whatever the snapshot holds.
+    const read = keys => {
+      const raw = accountAckOf(keys, this.accountId);
+      const key = raw && Buffer.from(raw, "base64");
+      return key && key.length === 32 && key.toString("base64") === raw ? key : null;
+    };
+    if (!this.keyFilePath) return read(this.deviceKeys);
+    const stamp = () => {
+      const stat = fs.lstatSync(this.keyFilePath, { bigint: true });
+      if (!stat.isFile() || stat.nlink !== 1n) throw new Error("Invalid identity file");
+      return [this.keyFilePath, this.accountId, this.deviceId, stat.dev, stat.ino,
+        stat.ctimeNs, stat.mtimeNs, stat.size].join("\0");
+    };
+    try {
+      const observed = stamp();
+      if (this.keyObservation?.stamp === observed) return this.keyObservation.key;
+      const keys = loadDeviceKeys(this.keyFilePath);
+      if (keys?.deviceId === this.deviceId && (!this.deviceKeys ||
+          (keys.sign.pub === this.deviceKeys.sign?.pub && keys.box.pub === this.deviceKeys.box?.pub)) && stamp() === observed) {
+        const key = read(keys);
+        this.keyObservation = { stamp: observed, key };
+        return key;
       }
+    } catch {}
+    this.keyObservation = null;
+    return null;
+  }
+
+  /** An ACK report belongs to this authenticated socket alone. If a
+   * previously reported key disappears, reconnect to clear relay state.
+   * A missing or replaced identity must never reconnect from memory. */
+  refreshKeyReport() {
+    if (!this.authed || this.authMode !== "key" || !this.deviceKeys) return true;
+    const ack = this.archiveAckKey();
+    if (this.keyFilePath && !this.keyObservation) {
+      this.shutdown("The device identity changed or is unavailable. Check the local identity file before restarting attach.", 1);
+      return false;
     }
-    const b64 = accountAckOf(keys, this.accountId);
-    if (!b64) return null;
-    const buf = Buffer.from(b64, "base64");
-    return buf.length === 32 ? buf : null;
+    if (!ack) {
+      if (!this.reportedAckFp) return true;
+      this.dropConnection("the account content key is no longer available");
+      return false;
+    }
+    const fp = keyFingerprint(ack);
+    if (this.reportedAckFp === fp) return true;
+    if (!this.send({ type: "ack_report", ackFp: fp })) {
+      this.dropConnection("unable to confirm the account content key");
+      return false;
+    }
+    this.reportedAckFp = fp;
+    if (this.manifestBatch && this.publishedSessions.size) this.scheduleLibrary();
+    return true;
   }
 
-  /** session_archive payloads leave sealed whenever this device holds the account ACK. */
-  archiveWire(archive, maxBytes) {
-    return archiveWireBody(archive, this.archiveAckKey(), maxBytes);
+  archiveWire(archive, maxBytes, key = this.archiveAckKey()) {
+    if (!key && (this.deviceKeys || this.authMode === "key")) throw new Error("Content key unavailable");
+    return archiveWireBody(archive, key, maxBytes);
   }
 
-  /** session_manifest rows leave with sealed previews whenever this device holds the account ACK. */
-  manifestWire(archive) {
-    return manifestWireRow(archive, this.archiveAckKey());
+  manifestWire(archive, key = this.archiveAckKey()) {
+    // A paired device awaiting its account key can publish metadata,
+    // but never a plaintext excerpt, even for file command responses.
+    const locked = !key && (this.deviceKeys || this.authMode === "key");
+    return manifestWireRow(locked ? { ...archive, firstMessage: null } : archive, key);
   }
 
   publishLibrary() {
     return library.runScan(this, true);
   }
 
-  /**
-   * P9 B reverse sync: started on auth, stopped on shutdown.
-   * Scans session root every ${libraryRescanMs}ms: emits removed ids and metadata rows for changes.
-   * P1-1: sends full session_archive payloads only for newly seen or offline sessions, at most once per 10 min.
-   */
+  /** Periodic reconciliation covers external writes and unobserved files. */
   startRescan() {
     if (this.rescanTimer) return;
     this.rescanTimer = setInterval(() => {
@@ -1063,6 +1104,10 @@ class AttachController {
 
   stopRescan() {
     library.cancelLibrary(this);
+    usage.cancel(this);
+    search.cancel(this);
+    models.cancel(this);
+    sessionFiles.cancel(this);
     if (!this.rescanTimer) return;
     clearInterval(this.rescanTimer);
     this.rescanTimer = null;
@@ -1070,10 +1115,6 @@ class AttachController {
 
   async rescanOnce() {
     return library.runScan(this, false);
-  }
-
-  sendRemoved(ids) {
-    return library.sendRemoved(this, ids);
   }
 
   send(obj) {
@@ -1101,7 +1142,7 @@ class AttachController {
       return;
     }
     if (frame.type === "auth_result") {
-      if (!frame.ok) {
+      if (frame.ok !== true) {
         if (frame.code === "server_error" && frame.retryable === true) {
           this.writeOut("Device records are temporarily unavailable. The connection will retry.");
           this.ws?.close();
@@ -1112,14 +1153,19 @@ class AttachController {
         this.shutdown(repair ? `${reason}. Generate a pairing code in the web UI and run: ${pairHint(this.platform)}` : reason, 1);
         return;
       }
+      const expected = this.deviceKeys ? "key" : this.deviceId && this.deviceToken ? "token" : "shared";
+      if (frame.proto !== PROTOCOL.proto || typeof frame.boot !== "string" || !/^[a-f0-9]{12}$/.test(frame.boot) ||
+          !Array.isArray(frame.caps) || !frame.caps.every(cap => typeof cap === "string") ||
+          frame.accountId !== this.accountId || frame.auth !== expected ||
+          frame.deviceId !== (expected === "shared" ? undefined : this.deviceId) || !library.authenticate(this, frame)) {
+        this.shutdown("This relay or account does not match this computer. Check the personal installation.", 1);
+        return;
+      }
       this.authed = true;
-      this.trackLaunch = Array.isArray(frame.caps) && frame.caps.includes("session.launch");
-      this.resyncEnabled = Array.isArray(frame.caps) && frame.caps.includes("session.resync");
-      this.previewOnDemand = Array.isArray(frame.caps) && frame.caps.includes("session.preview");
-      this.previewStatus = this.previewOnDemand && frame.caps.includes("session.preview-status");
-      this.manifestBatch = Array.isArray(frame.caps) && frame.caps.includes("session.batch") ? frame.manifestBatch : null;
-      this.legacyPreviews = false;
-      this.authMode = typeof frame.auth === "string" ? frame.auth : null;
+      this.authMode = frame.auth;
+      this.pendingClientNonce = "";
+      this.reportedAckFp = "";
+      if (!this.refreshKeyReport()) return;
       // Write state on initial auth; on reconnect only overwrite if missing or owned by this window.
       if (!this.stateWritten || this.ownsStateFile() || !fs.existsSync(this.attachFile)) {
         this.writeState();
@@ -1159,17 +1205,36 @@ class AttachController {
       library.confirmed(this, frame);
       return;
     }
-    if (frame.type === "session_resync" && this.authed && this.resyncEnabled) {
-      if (frame.deviceId === this.deviceId && typeof frame.resyncId === "string" && /^[a-f0-9]{32}$/.test(frame.resyncId) &&
-          !this.libraryScan) void library.runScan(this, true, frame.resyncId);
+    if (frame.type === "session_resync" && this.authed) {
+      if (frame.deviceId === this.deviceId && typeof frame.resyncId === "string" && /^[a-f0-9]{32}$/.test(frame.resyncId)) {
+        void library.runScan(this, true, frame.resyncId);
+      }
       return;
     }
-    if (frame.type === "session_preview_cancel" && this.authed && this.previewStatus) {
+    if (this.authMode === "key" && ["models_request", "mcp_request", "session_file", "content_search",
+        "session_preview", "command"].includes(frame.type) && !this.refreshKeyReport()) return;
+    if (frame.type === "models_request") return models.handle(this, frame);
+    if (frame.type === "mcp_request") return mcp.handle(this, frame);
+    if (frame.type === "models_cancel") return models.cancel(this, frame);
+    if (frame.type === "session_file") return sessionFiles.handle(this, frame);
+    if (frame.type === "session_file_cancel") return sessionFiles.cancel(this, frame);
+    if (frame.type === "content_search") return search.search(this, frame);
+    if (frame.type === "content_cancel") return search.cancel(this, frame);
+    if (frame.type === "usage_refresh") return usage.refresh(this, frame);
+    if (frame.type === "usage_cancel") return usage.cancel(this, frame);
+    if (frame.type === "profile_read" || frame.type === "profile_update") {
+      return profile.respond(this, frame);
+    }
+    if (frame.type === "session_changed" && this.authed) {
+      if (frame.deviceId === this.deviceId) library.changed(this, frame.sessionId);
+      return;
+    }
+    if (frame.type === "session_preview_cancel" && this.authed) {
       library.cancelPreview(this, frame);
       return;
     }
-    if (frame.type === "session_preview" && this.authed && this.previewOnDemand) {
-      library.preview(this, frame);
+    if (frame.type === "session_preview" && this.authed) {
+      void library.preview(this, frame);
       return;
     }
     if (frame.type === "error" && frame.code === "profile_mismatch") {
@@ -1201,10 +1266,6 @@ class AttachController {
       // P9 §4.5.3: dispatch by command name; always reply to unknown commands so relay doesn't time out.
       const name = String(frame.command || "");
       if (name === "harness_start") return void this.onHarness(frame);
-      if (name === "delete_session") return void this.onDeleteSession(frame);
-      if (name === "rename_session_file") return void this.onRenameSessionFile(frame);
-      if (name === "export_session_file") return void this.onExportSessionFile(frame);
-      if (name === "fork_session_file") return void this.onForkSessionFile(frame);
       if (name === "list_dirs") return void this.onListDirs(frame);
       if (name === "get_file") return void this.onGetFile(frame);
       // System operations: device-level, reachable with no active session.
@@ -1216,21 +1277,6 @@ class AttachController {
       if (name === "restart_host") return void this.onRestartHost(frame);
       if (name === "update_components") return void this.onUpdateComponents(frame);
       // Device-level configuration fallback (reachable with no active session, and direct prevent-sleep control).
-      if (name === "get_settings") return void this.onGetSettings(frame);
-      if (name === "settings_set") return void this.onSettingsSet(frame);
-      if (name === "get_models_config") return void this.onGetModelsConfig(frame);
-      if (name === "get_available_models") return void this.onGetAvailableModels(frame);
-      if (name === "get_provider_auth") return void this.onGetProviderAuth(frame);
-      if (name === "upsert_model_provider") return void this.onUpsertModelProvider(frame);
-      if (name === "delete_model_provider") return void this.onDeleteModelProvider(frame);
-      if (name === "upsert_provider_model") return void this.onUpsertProviderModel(frame);
-      if (name === "upsert_provider_models") return void this.onUpsertProviderModels(frame);
-      if (name === "delete_provider_model") return void this.onDeleteProviderModel(frame);
-      if (name === "fetch_provider_models") return void this.onFetchProviderModels(frame);
-      if (name === "get_mcp_servers") return void this.onGetMcpServers(frame);
-      if (name === "upsert_mcp_server") return void this.onUpsertMcpServer(frame);
-      if (name === "toggle_mcp_server") return void this.onToggleMcpServer(frame);
-      if (name === "delete_mcp_server") return void this.onDeleteMcpServer(frame);
       if (name === "get_prevent_sleep") return void this.onGetPreventSleep(frame);
       if (name === "set_prevent_sleep") return void this.onSetPreventSleep(frame);
       this.reply(frame.id, { ok: false, code: "unknown_command", error: "This device's attach window does not support " + name });
@@ -1239,7 +1285,7 @@ class AttachController {
     if (frame.type === "error" && frame.code === "unknown_type") {
       if (!this._unknownLogged) {
         this._unknownLogged = true;
-        this.writeOut("Relay does not recognize this device frame yet (window stays open pending relay upgrade): " + (frame.message || ""));
+        this.writeOut("This relay rejected a device operation. Check that all components use protocol v5.");
       }
     }
   }
@@ -1271,7 +1317,7 @@ class AttachController {
       waiter.resolve({ pending: true });
     }, timeoutMs);
     this.launchWaiters.add(waiter);
-    return { promise, fail: (why) => waiter.resolve({ failed: why }), ready: roomId => waiter.resolve({ roomId }) };
+    return { promise, fail: (why) => waiter.resolve({ failed: why }) };
   }
 
   /** On room_list arrival, resolve matching launch waiters with their room id. */
@@ -1356,6 +1402,9 @@ class AttachController {
         else this.spawnedByCwd.delete(cwd);
       }
     }
+    const changed = new Set(this.onlineRooms.map(room => room.id));
+    for (const room of online) if (!changed.delete(room.id)) changed.add(room.id);
+    for (const id of changed) library.changed(this, id);
     this.onlineRooms = online;
     if (this.launchWaiters.size) this.settleLaunchWaiters(online);
     // Room arrived within grace period: cancel the pending claim-release timer.
@@ -1445,224 +1494,6 @@ class AttachController {
       if (src.code) frame.data.code = src.code;
     }
     this.send(frame);
-  }
-
-  /**
-   * P9 B: device-level session deletion (works even when no pi process is running).
-   * Never trusts remote paths: resolves by sessionId under sessionRoot, checks realpath jail,
-   * and deletes like pi (trash preferred).
-   */
-  async onDeleteSession(frame) {
-    const sessionId = String((frame.args && frame.args.sessionId) || "").trim();
-    if (!/^[A-Za-z0-9_-]{1,200}$/.test(sessionId)) {
-      return this.reply(frame.id, { ok: false, code: "bad_args", error: "Invalid session id" });
-    }
-    // Same as pi: refuse to delete a currently active session.
-    if ((this.onlineRooms || []).some((room) => String(room && room.id) === sessionId)) {
-      return this.reply(frame.id, { ok: false, code: "session_running", error: "Session is running and can’t be deleted" });
-    }
-    const scope = history.folders(this);
-    const hint = typeof frame.args?.pathHint === "string" ? frame.args.pathHint.trim() : "";
-    if (hint && !history.flatFile(scope, hint) && this.pathHintOutsideRoot(hint, sessionId, scope.root)) {
-      return this.reply(frame.id, { ok: false, code: "session_outside_root", error: PROTOCOL.errors.session_outside_root.message });
-    }
-    const found = history.locate(scope, sessionId, hint);
-    if (!found.ok) return this.reply(frame.id, found);
-    const file = found.file;
-    if (!file) {
-      this.sendRemoved([sessionId]);
-      return this.reply(frame.id, { ok: true, status: "already_deleted", data: { method: null } });
-    }
-    const response = deleteLikePi(file, this.platform, process.env, this.advertisedTrash || frame.args?.requireTrash === true);
-    if (!response.ok) return this.reply(frame.id, { ok: false, code: "internal", error: response.error });
-    this.writeOut("Deleted session " + sessionId + " (" + response.method + ")");
-    this.sendRemoved([sessionId]);
-    this.reply(frame.id, { ok: true, status: "deleted", data: { method: response.method } });
-  }
-
-  /** Resolve and validate that a session file sits inside sessionRoot (lexical check, stat, then realpath). */
-  resolveSessionFileInRoot(rawPath) {
-    const raw = typeof rawPath === "string" ? rawPath.trim() : "";
-    if (!raw) return { ok: false, code: "bad_args", error: "Missing sessionPath" };
-    if (unsafePath(raw, this.platform)) return { ok: false, code: "bad_args", error: "Session path contains disallowed characters" };
-    const abs = path.resolve(raw);
-    if (!abs.toLowerCase().endsWith(".jsonl")) return { ok: false, code: "bad_args", error: "Only .jsonl session files are supported" };
-    const scope = history.folders(this);
-    if (history.flatFile(scope, abs)) return { ok: true, file: abs, realFile: fs.realpathSync.native(abs) };
-    const root = scope.tree;
-    if (!root || scope.flat.has(path.dirname(abs))) {
-      return { ok: false, code: "bad_args", error: "Session path is out of bounds" };
-    }
-    const rootAbs = path.resolve(root);
-    let realRoot;
-    try {
-      realRoot = fs.realpathSync.native(root);
-    } catch {
-      realRoot = rootAbs;
-    }
-    if (!insideDir(abs, rootAbs, this.platform) && !insideDir(abs, realRoot, this.platform)) {
-      return { ok: false, code: "bad_args", error: "Session path is out of bounds" };
-    }
-    let st;
-    try {
-      st = fs.statSync(abs);
-    } catch (e) {
-      if (e && e.code === "ENOENT") return { ok: false, code: "not_found", error: "Session file not found: " + abs };
-      return { ok: false, code: "internal", error: "Failed to read session file: " + (e && e.message ? e.message : e) };
-    }
-    if (!st.isFile()) return { ok: false, code: "bad_args", error: "Not a regular session file: " + abs };
-    let realFile;
-    try {
-      realFile = fs.realpathSync.native(abs);
-    } catch (e) {
-      return { ok: false, code: "internal", error: "Failed to read session path: " + (e && e.message ? e.message : e) };
-    }
-    const [folder] = path.relative(realRoot, realFile).split(path.sep);
-    if (!insideDir(realFile, realRoot, this.platform) || scope.excluded.has(folder)) {
-      return { ok: false, code: "bad_args", error: "Session path is out of bounds" };
-    }
-    return { ok: true, file: abs, realFile };
-  }
-
-  /** Push an incremental manifest + archive update after file ops and schedule a rescan so the UI updates immediately. */
-  pushSessionFileUpdate(res) {
-    if (!res) return null;
-    const wireSession = res.archive ? this.manifestWire(res.archive) : res.session;
-    if (wireSession?.id) this.libraryScan?.changed.add(wireSession.id);
-    if (wireSession) library.sendUpdate(this, wireSession);
-    if (res.archive) library.sendArchiveBody(this, res.archive);
-    this.scheduleLibrary();
-    return wireSession;
-  }
-
-  async onRenameSessionFile(frame) {
-    const args = frame && frame.args && typeof frame.args === "object" ? frame.args : {};
-    const resolved = this.resolveSessionFileInRoot(args.sessionPath);
-    if (!resolved.ok) return this.reply(frame.id, { ok: false, code: resolved.code, error: resolved.error });
-    const header = readSessionHeader(resolved.realFile);
-    const idCandidates = new Set(
-      [args.sessionId, header && header.id, sessionIdFromFileName(resolved.file)]
-        .filter((v) => typeof v === "string" && v.trim())
-        .map((v) => String(v).trim()),
-    );
-    if ((this.onlineRooms || []).some((room) => room && idCandidates.has(String(room.id)))) {
-      return this.reply(frame.id, { ok: false, code: "session_running", error: "Session is running and cannot be renamed directly" });
-    }
-    let res;
-    try {
-      const owner = this.ws;
-      res = await renameSessionFileAsync(resolved.realFile, args.name, {
-        sessionId: args.sessionId || header?.id,
-        ensureCurrent: () => {
-          if (this.ws !== owner || (this.onlineRooms || []).some(room => idCandidates.has(room?.id))) {
-            throw Object.assign(new Error("Session is running and cannot be renamed directly"), { code: "session_running" });
-          }
-        },
-      });
-    } catch (e) {
-      return this.reply(frame.id, { ok: false, code: (e && e.code) || "internal", error: (e && e.message) || String(e) });
-    }
-    const wireSession = this.pushSessionFileUpdate(res);
-    this.reply(frame.id, {
-      ok: true,
-      status: "renamed",
-      data: {
-        id: res.id,
-        sessionPath: res.sessionPath,
-        name: res.name,
-        previousName: res.previousName,
-        entryId: res.entryId,
-        session: wireSession || res.session,
-      },
-    });
-  }
-
-  async onExportSessionFile(frame) {
-    const args = frame && frame.args && typeof frame.args === "object" ? frame.args : {};
-    const resolved = this.resolveSessionFileInRoot(args.sessionPath);
-    if (!resolved.ok) return this.reply(frame.id, { ok: false, code: resolved.code, error: resolved.error });
-    let res;
-    try {
-      res = exportSessionFileOnDisk(resolved.realFile, args.format, { maxBytes: args.maxBytes, sessionId: args.sessionId });
-    } catch (e) {
-      return this.reply(frame.id, { ok: false, code: (e && e.code) || "internal", error: (e && e.message) || String(e) });
-    }
-    this.reply(frame.id, {
-      ok: true,
-      status: "exported",
-      data: {
-        format: res.format,
-        sessionId: res.sessionId,
-        sessionPath: res.sessionPath,
-        text: res.text,
-        chars: res.chars,
-        bytes: res.bytes,
-        totalBytes: res.totalBytes,
-        truncated: res.truncated,
-      },
-    });
-  }
-
-  async onForkSessionFile(frame) {
-    const args = frame && frame.args && typeof frame.args === "object" ? frame.args : {};
-    const resolved = this.resolveSessionFileInRoot(args.sessionPath);
-    if (!resolved.ok) return this.reply(frame.id, { ok: false, code: resolved.code, error: resolved.error });
-    let res;
-    try {
-      const owner = this.ws;
-      res = await forkSessionFileAsync(resolved.realFile, {
-        sessionId: args.sessionId,
-        ensureCurrent: () => {
-          if (this.ws !== owner) throw Object.assign(new Error("Session changed"), { code: "session_switched" });
-        },
-        entryId: typeof args.entryId === "string" ? args.entryId : undefined,
-        position: args.position,
-      });
-    } catch (e) {
-      return this.reply(frame.id, { ok: false, code: (e && e.code) || "internal", error: (e && e.message) || String(e) });
-    }
-    const wireSession = this.pushSessionFileUpdate(res);
-    const data = {
-      id: res.id,
-      sessionPath: res.sessionPath,
-      parentSession: res.parentSession,
-      cwd: res.cwd,
-      name: res.name,
-      firstMessage: wireSession ? wireSession.firstMessage : res.firstMessage,
-      session: wireSession || res.session,
-    };
-    if (res.text) data.text = res.text;
-    this.reply(frame.id, { ok: true, status: "forked", data });
-  }
-
-  /**
-   * P1-3: check whether pathHint points to an existing file matching sessionId outside sessionRoot.
-   * Used solely to choose the error code; never deletes from pathHint.
-   */
-  pathHintOutsideRoot(hintPath, sessionId, root) {
-    if (!hintPath || unsafePath(hintPath, this.platform)) return false;
-    let st;
-    try {
-      st = fs.statSync(hintPath);
-    } catch {
-      return false;
-    }
-    if (!st.isFile()) return false;
-    const name = pathApi(this.platform).basename(hintPath);
-    if (name !== `${sessionId}.jsonl` && !name.endsWith(`_${sessionId}.jsonl`)) return false;
-    let realHint;
-    try {
-      realHint = fs.realpathSync.native(hintPath);
-    } catch {
-      return false;
-    }
-    let realRoot;
-    try {
-      realRoot = fs.realpathSync.native(root);
-    } catch {
-      realRoot = root;
-    }
-    return !insideDir(realHint, realRoot, this.platform);
   }
 
   /**
@@ -1764,72 +1595,59 @@ class AttachController {
     return this.reply(id, { ok: false, code: "internal", error: "Failed to read folder: " + (e && e.message ? e.message : e) });
   }
 
-  /**
-   * Device-level read-only file preview (get_file) for archived/unloaded sessions or when no room is active.
-   * Root selection (strict jail):
-   *   1. With sessionId: use cwd from the real local session header (must match cwd if also provided)
-   *   2. Otherwise with cwd: must pass launchAllowed (projects allowlist or browseRoots)
-   *   3. Neither provided: match an allowed root enclosing absolute path, else fall back to projects[0]
-   */
+  /** An archive target must still refer to its exact Pi header. A directory
+   * target must name an allowed root. Never guess a folder from the file
+   * name, the first registered project or another running session. */
   async onGetFile(frame) {
-    const args = frame && frame.args && typeof frame.args === "object" ? frame.args : {};
-    const targetPath = typeof args.path === "string" ? args.path.trim() : "";
-    if (!targetPath) {
-      return this.reply(frame.id, { ok: false, code: "bad_args", error: "get_file requires path" });
+    const args = frame.args || {};
+    const id = frame.id;
+    const socket = this.ws;
+    const fail = (code, error) => this.reply(id, { ok: false, code, error });
+    const outside = () => fail("cwd_not_allowed", "The selected workspace is unavailable");
+    const key = dir => sessionProjectKey(dir, this.platform);
+    const { sessionId, cwd, path: file } = args;
+    if (typeof file !== "string" || !file.trim() || file.length > 4096 || (!sessionId && !cwd) ||
+        (sessionId !== undefined && (typeof sessionId !== "string" || !/^(?!\.{1,2}$)[A-Za-z0-9._-]{1,128}$/.test(sessionId))) ||
+        (cwd !== undefined && (!key(cwd) || cwd.length > 4096)) ||
+        (frame.deviceId !== undefined && frame.deviceId !== this.deviceId)) {
+      return fail("bad_args", "Select a file in an exact workspace or session");
     }
-    const wantSessionId = typeof args.sessionId === "string" ? args.sessionId.trim() : "";
-    const wantCwd = typeof args.cwd === "string" ? args.cwd.trim() : "";
-    let root = "";
-
-    if (wantSessionId) {
-      let found = null;
-      try {
-        found = await this.sessionLookup(wantSessionId, this.projects);
-      } catch {
-        found = null;
-      }
-      if (!found || found.deleted || !found.cwd) {
-        return this.reply(frame.id, { ok: false, code: "session_not_found", error: "This session does not exist on this device" });
-      }
-      if (found && !found.deleted && found.cwd) {
-        if (wantCwd && normalizeDir(wantCwd, this.platform) !== normalizeDir(found.cwd, this.platform)) {
-          return this.reply(frame.id, { ok: false, code: "cwd_not_allowed", error: "This path is outside the current session directory" });
-        }
-        root = String(found.cwd);
-      }
-    }
-
-    if (!root && wantCwd) {
-      if (unsafePath(wantCwd, this.platform) || !this.launchAllowed(wantCwd)) {
-        return this.reply(frame.id, { ok: false, code: "cwd_not_allowed", error: "This path is outside the current session directory" });
-      }
-      root = wantCwd;
-    }
-
-    if (!root && !wantSessionId && !wantCwd) {
-      const pApi = pathApi(this.platform);
-      if (pApi.isAbsolute(targetPath) && !unsafePath(targetPath, this.platform)) {
-        const parentDir = pApi.dirname(targetPath);
-        if (this.launchAllowed(parentDir)) {
-          root = matchedRoot(realDir(parentDir, this.platform), [...(this.projects || []), ...(this.browseRoots || [])], this.platform) || parentDir;
-        }
-      }
-      if (!root && this.projects.length && this.launchAllowed(this.projects[0])) root = this.projects[0];
-    }
-
-    if (!root) {
-      return this.reply(frame.id, { ok: false, code: "not_ready", error: "Current session has no working directory; cannot read file" });
-    }
-
     try {
-      const data = readFileInRoot(root, targetPath, this.platform);
-      this.reply(frame.id, { ok: true, status: "ok", data });
-    } catch (e) {
-      this.reply(frame.id, {
-        ok: false,
-        code: (e && e.code) || "internal",
-        error: (e && e.message) ? String(e.message) : String(e),
+      const ack = this.archiveAckKey();
+      const reply = previewReply("get_file", args, this.deviceId, this.authMode === "key" || !!this.deviceKeys || !!ack,
+        this.authMode === "key" && ack, sealAckText);
+      if (cwd && !history.allows(this, cwd)) return outside();
+      let root = cwd;
+      if (sessionId) {
+        let row;
+        try {
+          const found = this.sessionLookup(sessionId, this.projects);
+          row = found && typeof found.then === "function" ? await found : found;
+        } catch {}
+        if (this.closing || this.ws !== socket) return;
+        if (!row || row.deleted || row.id !== sessionId || !key(row.cwd) || !history.allows(this, row.cwd)) {
+          return fail("session_not_found", "The selected session is unavailable on this computer");
+        }
+        if (cwd && key(cwd) !== key(row.cwd)) return outside();
+        root = row.cwd;
+      } else {
+        const project = key(cwd);
+        const sep = pathApi(this.platform).sep;
+        const allowed = this.projects.some(dir => key(dir) === project) || this.browseRoots.some(dir => {
+          const name = key(dir);
+          return name && (project === name || project.startsWith(name.endsWith(sep) ? name : name + sep));
+        });
+        if (!allowed || !this.launchAllowed(cwd)) return outside();
+      }
+      if (!history.allows(this, root) || !pinnedSessionProjects([root], this.platform, fs).has(key(root))) return outside();
+      const data = readFileInRoot(root, file, this.platform, {
+        agentDir: this.configAgentDir(), deployRoot: this.deployRoot, env: { ...this.env, ...this.childEnv },
+        keyFilePath: this.keyFilePath, attachFile: this.attachFile,
       });
+      this.send({ type: "command_result", id, deviceId: this.deviceId, ok: true, data: reply(data) });
+    } catch (error) {
+      if (error instanceof FileReadError) return fail(error.code, error.message);
+      return fail("internal", "The selected file cannot be previewed");
     }
   }
 
@@ -1838,6 +1656,7 @@ class AttachController {
     // Tests injecting a mock existsDir control missing-dir spawn_failed checks in planLaunch,
     // not allowlist membership; activeDirectories still rejects real dangling symlinks.
     const allowMissing = this._customExistsDir ? () => true : null;
+    if (!history.allows(this, cwd)) return false;
     if (cwdAllowed(cwd, activeDirectories(this.projects, this.platform, allowMissing), this.platform)) return true;
     const roots = activeDirectories(this.browseRoots, this.platform, allowMissing);
     if (!roots.length) return false;
@@ -1864,7 +1683,7 @@ class AttachController {
     if (parsed.sessionId) {
       // Check online rooms by sessionId first so another room in the same cwd does not shadow this session.
       const byId = (this.onlineRooms || []).find((r) => String(r && r.id) === String(parsed.sessionId));
-      if (byId) return { ok: true, status: "already_running", roomId: String(byId.id) };
+      if (byId && history.allows(this, byId.cwd)) return { ok: true, status: "already_running", roomId: String(byId.id) };
       let found = null;
       try {
         if (resume) {
@@ -1887,6 +1706,9 @@ class AttachController {
       }
     } else if (source !== "cli" && !this.launchAllowed(targetCwd)) {
       return { ok: false, code: "cwd_not_allowed", error: "This directory isn't on this device's allowlist" };
+    }
+    if (!history.allows(this, targetCwd)) {
+      return { ok: false, code: "cwd_not_allowed", error: "This folder is not shared with remote Pi sessions." };
     }
     if (!targetCwd || unsafePath(targetCwd, this.platform) || (sessionPath && unsafePath(sessionPath, this.platform))) {
       return { ok: false, code: "spawn_failed", error: "Failed to start local device: path contains disallowed characters" };
@@ -1967,19 +1789,17 @@ class AttachController {
   async launch({ cwd, sessionId, source, resume, replyBy = Infinity }) {
     // Return harness_busy so the web UI can prompt retry while a tmux launch settles (~1.5s).
     if (this.starting) return { ok: false, code: "harness_busy", error: "Another session is starting. Please wait." };
+    if (sessionId && this.sessionWrites.has(sessionId)) return { ok: false, code: "busy", error: "This session is being edited" };
+    this.startingSessionId = sessionId || null;
     this.starting = true;
     try {
       const plan = await this.planLaunch({ cwd, sessionId, source, resume });
       if (!plan.ok || plan.status !== "spawn") return plan;
       // Terminal waits for room arrival; tmux waits for new-session and early-exit settle.
-      const track = this.trackLaunch && source === "remote" && !plan.sessionId;
-      const legacy = track && isLegacyExtension(this.extensionSyncTargetPath());
-      const launchId = track && !legacy ? randomBytes(16).toString("hex") : null;
-      const spawned = await this.spawnPlanned(plan, { launchId, replyBy, legacy });
-      if (spawned?.unconfirmed) {
-        return { ok: false, code: "result_unknown",
-          error: "Pi started but its session could not be confirmed. Check the session list and update the Pi extension." };
-      }
+      // A new remote session must be matched to this exact launch. A
+      // sibling Pi in the same directory cannot confirm that it started.
+      const launchId = plan.source === "remote" && !plan.sessionId ? randomBytes(16).toString("hex") : null;
+      const spawned = await this.spawnPlanned(plan, { launchId, replyBy });
       if (spawned?.failed) return { ok: false, code: "spawn_failed", error: "Failed to start local device: " + spawned.failed };
       const data = { ...(launchId ? { launchId } : {}), ...tmuxHint(spawned?.tmuxSession) };
       return { ok: true, status: "started", roomId: spawned?.roomId || undefined, ...(launchId || data.tmuxSession ? { data } : {}) };
@@ -1987,6 +1807,7 @@ class AttachController {
       return { ok: false, code: "spawn_failed", error: "Failed to start local device: " + (e && e.message ? e.message : e) };
     } finally {
       this.starting = false;
+      this.startingSessionId = null;
     }
   }
 
@@ -2014,7 +1835,7 @@ class AttachController {
   }
 
   /** Returns null when launched immediately, or a Promise<{failed?}|{roomId?}> for async launchers. */
-  spawnPlanned(plan, { launchId = null, replyBy = Infinity, legacy = false } = {}) {
+  spawnPlanned(plan, { launchId = null, replyBy = Infinity } = {}) {
     // A different Pi process may have saved the preference since attach started.
     const saved = attachReadJsonObjectFile(path.join(this.configAgentDir(), "settings.json"), "settings.json").data;
     this.refreshLauncher(saved.piRemote);
@@ -2041,10 +1862,6 @@ class AttachController {
       // wx: fail if file already exists rather than following a planted symlink.
       fs.writeFileSync(spec.script.path, spec.script.text, { mode: spec.script.mode, flag: "wx" });
     }
-    // An older installed extension cannot echo launchId. For a hidden
-    // child ask that exact Pi over RPC, never infer the target from cwd.
-    const probe = spec.hidden && legacy;
-    if (probe) spec.options.stdio = ["ignore", "ignore", "ignore", "ipc"];
     const bySession = !!plan.sessionId;
     const key = bySession ? String(plan.sessionId) : normalizeDir(plan.cwd, this.platform);
     const claims = bySession ? this.spawnedBySession : this.spawnedByCwd;
@@ -2085,10 +1902,10 @@ class AttachController {
     };
     // A successful spawn does not imply readiness. If the command budget
     // runs out first, the viewer continues watching for the matching room.
-    const wait = Math.min(this.launchWaitMs || (probe ? 8000 : 0), Math.max(1, Math.floor(replyBy - performance.now())));
+    const wait = Math.min(this.launchWaitMs, Math.max(1, Math.floor(replyBy - performance.now())));
     const waiter = (spec.hidden || spec.script || this.platform === "win32")
       ? this.armLaunchWaiter(bySession ? "session" : "cwd", key, wait, {
-          launchId: probe ? "awaiting-rpc" : launchId,
+          launchId,
           timeoutIsFailure: !spec.hidden && this.platform === "win32" && wait >= this.launchWaitMs,
           timeoutMessage: "Session did not come online. Check the new console for errors.",
         })
@@ -2104,14 +1921,6 @@ class AttachController {
       throw e;
     }
     if (child && typeof child.unref === "function") child.unref();
-    if (probe) {
-      child.once("message", message => {
-        const id = message?.sessionId;
-        if (typeof id !== "string" || !/^[A-Za-z0-9_-]{1,200}$/.test(id)) return;
-        claim.roomId = claim.sessionId = id;
-        waiter?.ready(id);
-      });
-    }
     if (spec.hidden && Number.isInteger(child?.pid) && child.pid > 0) claim.runnerPid = child.pid;
     if (key) claims.set(key, claim);
     if (spec.tmuxSession) {
@@ -2144,7 +1953,7 @@ class AttachController {
       if (out?.pending) {
         if (!released && claims.get(key) === claim) this.scheduleClaimGrace(plan);
         this.writeOut("Pi launch requested. Waiting for the session to appear in the web UI.");
-        return { roomId: null, pending: true, ...(probe ? { unconfirmed: true } : {}) };
+        return { roomId: null, pending: true };
       }
       return { roomId: out?.roomId || null };
     });
@@ -2721,301 +2530,6 @@ class AttachController {
     return resolveConfigAgentDir(this.env, this.agentDir, this.explicitAgentDir);
   }
 
-  runConfigCommand(frame, fn) {
-    const onError = (e) => {
-      if (e instanceof AttachCommandError) {
-        this.reply(frame.id, { ok: false, code: e.code, error: e.message });
-      } else {
-        this.reply(frame.id, { ok: false, code: "internal", error: "Failed to execute configuration command on device" });
-      }
-    };
-    try {
-      const result = fn();
-      if (result && typeof result.then === "function") {
-        Promise.resolve(result).then(
-          (data) => this.reply(frame.id, { ok: true, status: "ok", data }),
-          onError,
-        );
-        return;
-      }
-      this.reply(frame.id, { ok: true, status: "ok", data: result });
-    } catch (e) {
-      onError(e);
-    }
-  }
-
-  async loadPiModelRegistry(agentDir) {
-    const detected = typeof this.detectPiInstallation === "function" ? this.detectPiInstallation() : null;
-    const pkgDir = detected && typeof detected.packageDir === "string" ? detected.packageDir : "";
-    if (!pkgDir) return null;
-    const entry = path.join(pkgDir, "dist", "index.js");
-    if (!fs.existsSync(entry)) return null;
-    const mod = await attachLoadPiModule(entry);
-    if (!mod || typeof mod.ModelRuntime?.create !== "function" || typeof mod.ModelRegistry !== "function") {
-      return null;
-    }
-    const runtime = await mod.ModelRuntime.create({
-      authPath: path.join(agentDir, "auth.json"),
-      modelsPath: path.join(agentDir, "models.json"),
-      modelsStorePath: path.join(agentDir, "models-store.json"),
-      allowModelNetwork: false,
-    });
-    const registry = new mod.ModelRegistry(runtime);
-    return { runtime, registry };
-  }
-
-  onGetSettings(frame) {
-    this.runConfigCommand(frame, () => {
-      const dir = this.configAgentDir();
-      const raw = attachReadJsonObjectFile(path.join(dir, "settings.json"), "settings.json").data;
-      const saved = raw && raw.piRemote && typeof raw.piRemote === "object" && !Array.isArray(raw.piRemote) ? raw.piRemote : {};
-      const override = this.refreshLauncher(saved);
-      const idleTimeoutMinutes = override.idleTimeoutMinutes ??
-        (Number.isSafeInteger(saved.idleTimeoutMinutes) && saved.idleTimeoutMinutes >= 0 && saved.idleTimeoutMinutes <= 1440
-          ? saved.idleTimeoutMinutes : 0);
-      const merged = {
-        ...attachRedactDeep(raw),
-        piRemote: {
-          idleTimeoutMinutes,
-          launcher: this.launcher,
-          ...(override.idleTimeoutMinutes !== undefined ? { idleTimeoutLocked: true } : {}),
-          ...(override.launcher ? { launcherLocked: true } : {}),
-        },
-      };
-      return { settings: merged, fallbackSource: "device" };
-    });
-  }
-
-  onSettingsSet(frame) {
-    this.runConfigCommand(frame, () => {
-      const dir = this.configAgentDir();
-      const res = attachWriteSettingsPatch(dir, frame.args || {}, this.runtimeEnv());
-      const appliedKeys = Object.keys(res.applied || {});
-      const onlyPiRemote = appliedKeys.length > 0 && appliedKeys.every((k) => k.startsWith("piRemote."));
-      if (typeof res.applied["piRemote.launcher"] === "string") {
-        this.refreshLauncher({ launcher: res.applied["piRemote.launcher"] });
-      }
-      const hasLiveRooms = this.activeSessionCount() > 0;
-      return {
-        ok: true,
-        applied: res.applied,
-        restartRequired: onlyPiRemote ? false : hasLiveRooms,
-        restartReason: onlyPiRemote
-          ? "pi-remote settings saved; idle timeout applies immediately to running background sessions and launcher applies to newly opened sessions"
-          : hasLiveRooms
-            ? "Running pi reads settings from memory; writing settings.json will take effect the next time pi starts"
-            : "No active pi sessions; newly opened sessions will read the saved settings directly",
-        reloadHint: onlyPiRemote
-          ? "No restart required."
-          : "Takes effect in new sessions; run /reload or restart existing pi sessions in the terminal",
-      };
-    });
-  }
-
-  onGetModelsConfig(frame) {
-    this.runConfigCommand(frame, () => attachModelsReadConfig(this.configAgentDir()));
-  }
-
-  onGetAvailableModels(frame) {
-    this.runConfigCommand(frame, async () => {
-      const dir = this.configAgentDir();
-      const fb = attachGetAvailableModelsFallback(dir);
-      let loaded = null;
-      try {
-        loaded = await this.loadPiModelRegistry(dir);
-      } catch {
-        loaded = null;
-      }
-      const compact = frame.args?.availableOnly === true;
-      if (!loaded || !loaded.registry) return compact ? { ...fb, models: [] } : fb;
-      const regAll = !compact && typeof loaded.registry.getAll === "function" ? loaded.registry.getAll() : [];
-      const regAvail = typeof loaded.registry.getAvailable === "function" ? loaded.registry.getAvailable() : [];
-      const allMap = new Map();
-      const availMap = new Map();
-      for (const raw of regAll) {
-        const proj = attachProjectRegistryModel(raw);
-        if (!proj) continue;
-        allMap.set(`${proj.provider}\0${proj.id}`, proj);
-      }
-      for (const proj of compact ? [] : fb.models) {
-        const key = `${proj.provider}\0${proj.id}`;
-        if (!allMap.has(key)) allMap.set(key, proj);
-      }
-      for (const raw of regAvail) {
-        const proj = attachProjectRegistryModel(raw);
-        if (!proj) continue;
-        availMap.set(`${proj.provider}\0${proj.id}`, {
-          ...proj,
-          thinkingLevels: attachAvailableThinkingLevels(raw),
-        });
-      }
-      for (const proj of fb.available) {
-        const key = `${proj.provider}\0${proj.id}`;
-        if (!availMap.has(key)) availMap.set(key, proj);
-      }
-      const defaultModel = attachReadDefaultModel(dir) || fb.defaultModel || null;
-      const thinkingPrefs = attachReadThinkingSettings(dir);
-      return {
-        models: Array.from(allMap.values()),
-        available: Array.from(availMap.values()),
-        ...(defaultModel ? { defaultModel } : {}),
-        ...thinkingPrefs,
-      };
-    });
-  }
-
-  onGetProviderAuth(frame) {
-    this.runConfigCommand(frame, async () => {
-      const dir = this.configAgentDir();
-      const fb = attachGetProviderAuthFallback(dir);
-      let loaded = null;
-      try {
-        loaded = await this.loadPiModelRegistry(dir);
-      } catch {
-        loaded = null;
-      }
-      if (!loaded || !loaded.registry) return fb;
-      const reg = loaded.registry;
-      const rt = loaded.runtime;
-      const regAll = typeof reg.getAll === "function" ? reg.getAll() : [];
-      const registeredIds = new Set(typeof reg.getRegisteredProviderIds === "function" ? reg.getRegisteredProviderIds() : []);
-      const modelCounts = new Map();
-      for (const raw of regAll) {
-        if (!attachIsObject(raw) || typeof raw.provider !== "string" || !raw.provider) continue;
-        modelCounts.set(raw.provider, (modelCounts.get(raw.provider) || 0) + 1);
-      }
-      const fbById = new Map(fb.providers.map((p) => [p.id, p]));
-      const orderedIds = [];
-      const seen = new Set();
-      for (const p of fb.providers) {
-        if (!seen.has(p.id)) {
-          seen.add(p.id);
-          orderedIds.push(p.id);
-        }
-      }
-      for (const id of registeredIds) {
-        if (typeof id === "string" && id && !seen.has(id)) {
-          seen.add(id);
-          orderedIds.push(id);
-        }
-      }
-      for (const id of modelCounts.keys()) {
-        if (!seen.has(id)) {
-          seen.add(id);
-          orderedIds.push(id);
-        }
-      }
-      const providers = orderedIds.map((id) => {
-        const fbItem = fbById.get(id);
-        const rawStatus = typeof reg.getProviderAuthStatus === "function" ? reg.getProviderAuthStatus(id) : null;
-        const oauth = typeof reg.isUsingOAuth === "function" ? Boolean(reg.isUsingOAuth(id)) : false;
-        const subscription = typeof rt?.isUsingSubscription === "function" ? Boolean(rt.isUsingSubscription(id)) : false;
-        const regConfigured = Boolean(rawStatus && rawStatus.configured);
-        const regSource = rawStatus && typeof rawStatus.source === "string" ? rawStatus.source : null;
-        const configured = regConfigured || Boolean(fbItem && fbItem.configured);
-        const authSource = regConfigured ? regSource : (fbItem && fbItem.configured ? fbItem.authSource : null);
-        const displayName = (typeof reg.getProviderDisplayName === "function" && reg.getProviderDisplayName(id)) || (fbItem && fbItem.displayName) || id;
-        const models = Math.max(modelCounts.get(id) || 0, fbItem ? fbItem.models : 0);
-        const registered = Boolean((fbItem && fbItem.registered) || registeredIds.has(id));
-        const status = {
-          configured,
-          source: authSource,
-          ...(oauth ? { oauth: true } : {}),
-          ...(subscription ? { subscription: true } : {}),
-        };
-        return {
-          id,
-          displayName,
-          registered,
-          models,
-          configured,
-          authSource,
-          oauth,
-          subscription,
-          status,
-        };
-      });
-      return { providers };
-    });
-  }
-
-  onUpsertModelProvider(frame) {
-    this.runConfigCommand(frame, () => {
-      const dir = this.configAgentDir();
-      const res = attachUpsertModelProvider(dir, frame.args || {});
-      const restartRequired = this.activeSessionCount() > 0;
-      return { ...res, refreshed: false, restartRequired, config: attachModelsReadConfig(dir) };
-    });
-  }
-
-  onDeleteModelProvider(frame) {
-    this.runConfigCommand(frame, () => {
-      const dir = this.configAgentDir();
-      const res = attachDeleteModelProvider(dir, frame.args || {});
-      const restartRequired = this.activeSessionCount() > 0;
-      return { ...res, refreshed: false, restartRequired, config: attachModelsReadConfig(dir) };
-    });
-  }
-
-  onUpsertProviderModel(frame) {
-    this.runConfigCommand(frame, () => {
-      const dir = this.configAgentDir();
-      const res = attachUpsertProviderModel(dir, frame.args || {});
-      const restartRequired = this.activeSessionCount() > 0;
-      return { ...res, refreshed: false, restartRequired, config: attachModelsReadConfig(dir) };
-    });
-  }
-
-  onUpsertProviderModels(frame) {
-    this.runConfigCommand(frame, () => {
-      const dir = this.configAgentDir();
-      const res = attachUpsertProviderModels(dir, frame.args || {});
-      const restartRequired = this.activeSessionCount() > 0;
-      return { ...res, refreshed: false, restartRequired, config: attachModelsReadConfig(dir) };
-    });
-  }
-
-  onFetchProviderModels(frame) {
-    this.runConfigCommand(frame, () => {
-      const dir = this.configAgentDir();
-      return attachFetchProviderModels(dir, frame.args || {}, { env: this.env });
-    });
-  }
-
-  onDeleteProviderModel(frame) {
-    this.runConfigCommand(frame, () => {
-      const dir = this.configAgentDir();
-      const res = attachDeleteProviderModel(dir, frame.args || {});
-      const restartRequired = this.activeSessionCount() > 0;
-      return { ...res, refreshed: false, restartRequired, config: attachModelsReadConfig(dir) };
-    });
-  }
-
-  onGetMcpServers(frame) {
-    this.runConfigCommand(frame, () => ({ servers: attachMcpReadConfigList(this.configAgentDir()) }));
-  }
-
-  onUpsertMcpServer(frame) {
-    this.runConfigCommand(frame, () => ({
-      ...attachUpsertMcpServer(this.configAgentDir(), frame.args || {}),
-      restartRequired: true,
-    }));
-  }
-
-  onToggleMcpServer(frame) {
-    this.runConfigCommand(frame, () => ({
-      ...attachToggleMcpServer(this.configAgentDir(), frame.args || {}),
-      restartRequired: true,
-    }));
-  }
-
-  onDeleteMcpServer(frame) {
-    this.runConfigCommand(frame, () => ({
-      ...attachDeleteMcpServer(this.configAgentDir(), frame.args || {}),
-      restartRequired: true,
-    }));
-  }
-
   onGetPreventSleep(frame) {
     const supported = this.platform === "darwin" || this.platform === "linux";
     const tool = this.platform === "darwin" ? "caffeinate" : this.platform === "linux" ? "systemd-inhibit" : null;
@@ -3050,11 +2564,12 @@ class AttachController {
       const child = this.awakeChild;
       if (child && typeof child.once === "function") {
         await new Promise((resolve) => {
-          let settled = false;
+          let settled = false, afterSpawn;
           const finish = () => {
             if (settled) return;
             settled = true;
-            clearTimeout(timer);
+            clearTimeout(deadline);
+            clearTimeout(afterSpawn);
             if (typeof child.removeListener === "function") {
               child.removeListener("spawn", onSpawn);
               child.removeListener("error", onFail);
@@ -3062,13 +2577,11 @@ class AttachController {
             }
             resolve();
           };
-          const onSpawn = () => {
-            const t = setTimeout(finish, 40);
-            if (typeof t.unref === "function") t.unref();
-          };
-          const onFail = () => finish();
-          const timer = setTimeout(finish, 80);
-          if (typeof timer.unref === "function") timer.unref();
+          // These timers complete the command reply. The helper process
+          // itself is unref'ed and may be the only other handle.
+          const onSpawn = () => { afterSpawn = setTimeout(finish, 40); };
+          const onFail = finish;
+          const deadline = setTimeout(finish, 80);
           child.once("spawn", onSpawn);
           child.once("error", onFail);
           child.once("exit", onFail);
@@ -3569,6 +3082,8 @@ class AttachController {
     this.ws = null;
     this.connected = false;
     this.authed = false;
+    this.reportedAckFp = "";
+    this.keyObservation = null;
     if (ws) {
       try {
         ws.close();
@@ -3696,7 +3211,7 @@ async function main(argv) {
     return 0;
   }
   let config = loadConfig(envPath);
-  // Auto-background first-run convenience: if legacy relay+token are set in .env but PI_REMOTE_DEVICE_ID was never initialized, initialize it once automatically.
+  // Auto-background first-run convenience: if relay and a shared token are set in .env but PI_REMOTE_DEVICE_ID was never initialized, initialize it once automatically.
   if (args.autoBackground && !config.deviceId && config.relay && config.token && fs.existsSync(envPath)) {
     const initRes = initEnvFile(envPath, { deviceName: macComputerName() });
     if (initRes && initRes.deviceId) {
@@ -3734,7 +3249,14 @@ async function main(argv) {
     console.error("Missing PI_REMOTE_DEVICE_ID. Pair first: " + pairHint() + ", or QR link: " + linkHint() + " (or " + initHint() + ")");
     return 1;
   }
-  if (!config.relay || (!config.token && !config.deviceToken && !hasUsableDeviceKey(envPath, config.deviceId))) {
+  const identity = deviceKeyState(envPath, { deviceId: config.deviceId });
+  if (identity.state === "corrupt" || identity.state === "mismatch") {
+    console.error(identity.error?.message ||
+      "The identity file belongs to another device. Select the matching profile or restore its identity before reconnecting.");
+    return 1;
+  }
+  const deviceKeys = identity.state === "ok" ? identity.keys : null;
+  if (!config.relay || (!config.token && !config.deviceToken && !deviceKeys)) {
     console.error("Missing PI_REMOTE_RELAY, or neither PI_REMOTE_TOKEN nor a device token/key is configured. Pair first: " + pairHint() + ", or QR link: " + linkHint());
     return 1;
   }
@@ -3864,13 +3386,6 @@ async function main(argv) {
     } finally { cancelBoot(); }
     process.on("exit", () => keeper.killAllSync());
   }
-  // Identity key (Phase 1): use challenge-response auth if intact; warn loudly and fall back to token if corrupt.
-  let deviceKeys = null;
-  try {
-    deviceKeys = loadDeviceKeys(deviceKeyFilePath(envPath));
-  } catch (e) {
-    console.error("Device key file unavailable; falling back to token auth for this window: " + (e && e.message ? e.message : e));
-  }
   ctl = new AttachController({
     windowLease,
     now: windowLease.at,
@@ -3879,11 +3394,12 @@ async function main(argv) {
     token: config.token,
     deviceToken: config.deviceToken,
     deviceKeys,
-    keyFilePath: deviceKeyFilePath(envPath),
+    keyFilePath: identity.file,
     accountId: config.accountId,
     deviceId: config.deviceId,
     deviceName: config.deviceName,
     projects: config.projects,
+    sessionAccess: config.sessionAccess,
     // P9 B/C: reverse-sync and folder browsing config from loadConfig.
     browseRoots: config.browseRoots,
     libraryRescanMs: config.libraryRescanMs,
@@ -4071,12 +3587,6 @@ module.exports = {
   pickReleaseAsset,
   extractZipArchive,
   readPreventSleepPref,
-  attachModelsReadConfig,
-  attachMcpReadConfigList,
-  attachWriteSettingsPatch,
-  attachProjectRegistryModel,
-  attachGetAvailableModelsFallback,
-  attachGetProviderAuthFallback,
 };
 
 if (require.main === module) {

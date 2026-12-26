@@ -3,24 +3,27 @@
 const crypto = require("node:crypto");
 const { WebSocketServer } = require("ws");
 const { rememberAssistantStart, rememberAssistantDelta } = require("./liveDraft");
-const { manifestRecovery } = require("./manifestRecovery");
-const { manifestBatch, batchPolicy } = require("./manifestBatch");
+const { openCatalog } = require("./catalog");
+const { isMcpRuntime } = require("./api/contract.mjs");
+const { register: registerAccess } = require("./accessChange");
+const { allows } = require("./sessionAccess");
+const { bindWriter } = require("./transcriptTarget");
+const { protectedFile, fileReply } = require("./fileProtection");
 const { cleanCid } = require("./store");
 const PROTOCOL = require("./protocol.json");
 const { safeId, safeEqual, log, keyFingerprint } = require("./util");
 const { normalizeAccount } = require("./config");
 const { isAllowedPrivateSource, isLoopbackIp } = require("./access");
-const { RELAY_CAPS, parseHello, helloVersionError, helloText, hasCap, failureCode, errorFrame, send, broadcast, ackFrame, snapshotBodyFrom, snapshotFrame } = require("./wire");
+const { RELAY_CAPS, parseHello, rejectIncompatible, singleCredential, helloText, hasCap, failureCode, errorFrame, send, broadcast, ackFrame, snapshotBodyFrom, snapshotFrame } = require("./wire");
 const { attachCommon, keepalive } = require("./conn");
 const { PAIR_CODES_MAX, sha256hex, newPairCode, formatPairCode, normalizePairCode, pairCheckDigits, pairCheckDigitsV2, b64buf, verifyEd25519, cleanPubKeys, cleanPairKeys, popPayload, authPayload, keyUpdatePayload, p256PubKey, pairSourceBlocked, notePairFailure, requestSource, checkDeviceToken } = require("./pairing");
 const { REMOTE_MESSAGE_EVENTS, finishWaiter, hostDisconnected, rememberCommandResult, settleEntry } = require("./commands");
-const { MAX_DEVICE_NAME, normalizePlatform, canonicalCwd, normPath, underRoots, cleanProjects, blankDevice, boundAccount } = require("./devices");
+const { MAX_DEVICE_NAME, normalizePlatform, canonicalCwd, cleanProjects, blankDevice, boundAccount } = require("./devices");
 const { inspectLiveHistory, queuePreview, cancelResend, restartResend, sendCachedAssistant, sendCachedAutoRetry, sendCachedUiPrompt, sendCachedDialogs, sendCachedExtStatus, sendCachedCompaction, sendCachedTools, sendCachedToolEnds, broadcastToolEndMeta, sendCachedTaskList, sendCachedAgentState, DROPPABLE_LOCAL_EVENTS, shrinkImagesDeep, ownRoom, clearSessionState, pushDialogGate, observeRoomTurnEvent, broadcastRoomAttention, broadcastRoomWaiting, snapshotBodyWithFinalFrames } = require("./rooms");
 const { ackTrackerOf, isAckFp } = require("./acktrack");
 const { createNotifier } = require("./notify");
-const { acceptPreview, storeSessionArchive, broadcastSessionArchive, refreshPreviews, warmLegacy } = require("./sessionArchive");
-const { dropPreviewHost, updateWatchers } = require("./previewRequests");
-const { purgeSessions, canRemove } = require("./purge");
+const { receiveArchive, refreshPreviews } = require("./sessionArchive");
+const { dropPreviewHost } = require("./previewRequests");
 
 /** Subset of attach capabilities relevant to the relay (P9 B/C): gates device-level session.files and folder browsing */
 /* device.ops joins the passthrough set: the roster entry's features are how the
@@ -1076,10 +1079,10 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     const issued = issueForPairEntry({ code, entry, cleaned, presentedToken: frame.deviceToken, exceptWs: socket, keys });
     if (!issued.ok) return fail(issued.code, issued.error);
     if (issued.keyRegistered) {
-      reply({ type: "pair_result", ok: true, accountId: issued.accountId, deviceId: issued.deviceId, keyRegistered: true, hasKeyHolder: !!issued.hasKeyHolder });
+      reply({ type: "pair_result", proto: PROTOCOL.proto, ok: true, accountId: issued.accountId, deviceId: issued.deviceId, keyRegistered: true, hasKeyHolder: !!issued.hasKeyHolder });
       return;
     }
-    reply({ type: "pair_result", ok: true, accountId: issued.accountId, deviceId: issued.deviceId, deviceToken: issued.deviceToken });
+    reply({ type: "pair_result", proto: PROTOCOL.proto, ok: true, accountId: issued.accountId, deviceId: issued.deviceId, deviceToken: issued.deviceToken });
   };
 
   /**
@@ -1170,7 +1173,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     const digits = keys ? pairCheckDigitsV2(code, keys.signPub, keys.boxPub) : pairCheckDigits(code);
     // Never log the pairing code itself; derived checkDigits are safe to log.
     log("device requested QR link code:", cleaned.name, cleaned.platform, "checkDigits", digits, "expires", new Date(expiresAt).toISOString());
-    send(socket, { type: "pair_request_result", ok: true, code: formatPairCode(code), expiresAt, checkDigits: digits }, config);
+    send(socket, { type: "pair_request_result", proto: PROTOCOL.proto, ok: true, code: formatPairCode(code), expiresAt, checkDigits: digits }, config);
   };
 
   const hasPlainHistory = (info) => !info.enc && (info.msgCount > 0 || info.indexing || info.indexFailed);
@@ -1197,6 +1200,11 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
    *  evicted with a crypto_required frame — they must never receive ciphertext
    *  snapshots, and re-subscribing hits the same gate in viewer.js. */
   const evictIncapableViewers = (room) => {
+    const device = devices.get(room.deviceId);
+    if (device && device.accountId === room.accountId && device.online) {
+      rooms.archiveCache.forget(device, room.id);
+      refreshPreviews(device, rooms, [], config, index, store);
+    }
     for (const viewerSocket of [...room.viewers]) {
       if (hasCap(viewerSocket, "crypto.content")) continue;
       send(viewerSocket, { type: "error", code: "crypto_required", retryable: false, room: room.id }, config);
@@ -1384,15 +1392,16 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
   }
 
   wss.on("connection", (socket, request) => {
-    const catalog = manifestRecovery(socket, config);
-    const batch = manifestBatch(manifestBudget, catalog);
+    const catalog = openCatalog(socket, manifestBudget, { rooms, store, devices, index, config });
     const greeting = require("./readiness").socketGreeting(request, "local", config);
     if (greeting) send(socket, greeting, config);
     const source = requestSource(request);
     attachCommon(socket, config, {
-      onMessage(frame, frameBytes) {
+      onMessage(frame, frameBytes, wireBytes) {
         const state = socket._state;
         if (!state.authed) {
+          if ((frame.type === "auth" || frame.type === "pair" || frame.type === "pair_request") &&
+              rejectIncompatible(socket, frame, config)) return;
           if (frame.type === "pair") {
             handlePair(socket, frame, source);
             return;
@@ -1420,11 +1429,6 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               log("key auth signature verification failed:", pend.deviceId);
               return fail("auth_failed", "Invalid signature");
             }
-            const protoError = helloVersionError(pend.hello);
-            if (protoError) {
-              log("local protocol version too low, rejecting handshake:", protoError.message, "source:", source);
-              return fail(protoError.code, protoError.message);
-            }
             state.authed = true;
             state.stream = true;
             Object.assign(state, parseHello(pend.hello));
@@ -1432,12 +1436,12 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             state.auth = "key";
             state.boundDeviceId = pend.deviceId;
             state.accountId = pend.accountId;
-            const authResult = { type: "auth_result", ok: true, proto: PROTOCOL.proto, caps: RELAY_CAPS, boot: rooms.boot, auth: "key", deviceId: pend.deviceId };
+            const authResult = { type: "auth_result", ok: true, proto: PROTOCOL.proto, caps: RELAY_CAPS, boot: rooms.boot, accountId: pend.accountId, auth: "key", deviceId: pend.deviceId };
             // §7: key-authed connections learn the account's currently agreed ackFp
             // (null while unknown or diverged) so the end can reconcile its own copy.
             authResult.ackFp = ackTrackerOf(relayContext).knownAckFp(pend.accountId);
             if (config.serverName) authResult.serverName = config.serverName;
-            authResult.manifestBatch = batchPolicy(socket, config);
+            authResult.manifestBatch = catalog.policy;
             send(socket, authResult, config);
             log("local authenticated key", pend.deviceId, helloText(state));
             return;
@@ -1458,7 +1462,9 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             }
             return;
           }
-          if (frame.type !== "auth" || frame.role !== "local") return fail("auth_failed", "Incorrect token");
+          if (frame.type !== "auth" || frame.role !== "local" || state.keyAuth || !singleCredential(frame, "local")) {
+            return fail("auth_failed", "Use one valid computer credential");
+          }
           if (typeof frame.keyFp === "string" && frame.keyFp) {
             const deviceId = typeof frame.deviceId === "string" ? frame.deviceId.trim() : "";
             if (!deviceId || !safeId(deviceId)) return fail("device_mismatch", "Key authentication requires a valid deviceId");
@@ -1501,24 +1507,19 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             state.boundDeviceId = deviceId;
             state.accountId = tokenCheck.accountId;
           } else if (config.allowLegacyLocal !== false && config.localToken && safeEqual(frame.token, config.localToken)) {
-            state.auth = "legacy";
+            state.auth = "shared";
+            state.accountId = normalizeAccount(config.accountId);
           } else {
             return fail("auth_failed", config.allowLegacyLocal === false ? "Relay only accepts device tokens obtained through pairing. Please pair first." : "Incorrect token");
-          }
-          // low-12: check protocol version after auth; explicitly too-low versions must be rejected.
-          const protoError = helloVersionError(frame);
-          if (protoError) {
-            log("local protocol version too low, rejecting handshake:", protoError.message, "source:", source);
-            return fail(protoError.code, protoError.message);
           }
           state.authed = true;
           state.stream = true;
           Object.assign(state, parseHello(frame));
           clearTimeout(state.authTimer);
-          const authResult = { type: "auth_result", ok: true, proto: PROTOCOL.proto, caps: RELAY_CAPS, boot: rooms.boot, auth: state.auth };
+          const authResult = { type: "auth_result", ok: true, proto: PROTOCOL.proto, caps: RELAY_CAPS, boot: rooms.boot, accountId: state.accountId || normalizeAccount(config.accountId), auth: state.auth };
           if (config.serverName) authResult.serverName = config.serverName;
           if (state.boundDeviceId) authResult.deviceId = state.boundDeviceId;
-          authResult.manifestBatch = batchPolicy(socket, config);
+          authResult.manifestBatch = catalog.policy;
           send(socket, authResult, config);
           log("local authenticated", state.auth, state.boundDeviceId || "", helloText(state));
           return;
@@ -1539,11 +1540,12 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             const id = device && typeof device.id === "string" ? device.id.trim() : "";
             const name = device && typeof device.name === "string" ? device.name.trim().slice(0, MAX_DEVICE_NAME) : "";
             const platform = normalizePlatform(device && device.platform);
-            if (!id || !name || !platform) {
+            if (!safeId(id) || !name || !platform || !["all", "projects"].includes(device.sessionAccess)) {
               send(socket, errorFrame("bad_args", "Incomplete device registration fields"), config);
               return;
             }
-            if (state.boundDeviceId && id !== state.boundDeviceId) {
+            if ((state.boundDeviceId && id !== state.boundDeviceId) ||
+                (socket._deviceId && (socket._deviceId !== id || devices.get(id)?.conn !== socket))) {
               mismatch(socket, "device_register", id);
               return;
             }
@@ -1561,32 +1563,23 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             const accountId = state.accountId || resolvedAccount;
             const claimed = typeof frame.accountId === "string" ? frame.accountId.trim() : "";
             if (claimed && claimed !== accountId) log("device_register reported mismatched accountId (ignored):", id, "claimed=" + claimed, "bound=" + accountId);
-            let dev = devices.get(id);
-            if (!dev) {
-              dev = blankDevice(accountId, id);
-              devices.set(id, dev);
+            const dev = devices.get(id) || blankDevice(accountId, id);
+            const lastAttachAt = Date.now();
+            const projects = device.sessionAccess === "projects" ? device.projects : cleanProjects(device.projects);
+            if (!registerAccess({ ...relayContext, rooms, store, config }, socket, dev, {
+              id, name, platform, projects, sessionAccess: device.sessionAccess, lastAttachAt,
+              pairedAt: state.boundDeviceId ? lastAttachAt : undefined,
+            })) {
+              if (dev.accessFailed) devices.set(id, dev);
+              return;
             }
+            devices.set(id, dev);
             if (dev.conn && dev.conn !== socket) {
               const old = dev.conn;
-              dropPreviewHost(old, rooms, config);
+              relayContext.host.disconnect(old);
+              dropPreviewHost(old, rooms, config, dev);
               try { send(old, { type: "device_replaced" }, config); } catch {}
               try { old.close(4009, "device replaced"); } catch {}
-            }
-            if (socket._deviceId && socket._deviceId !== id) {
-              const prev = devices.get(socket._deviceId);
-              if (prev && prev.conn === socket) {
-                batch.discard();
-                catalog.cancel();
-                dropPreviewHost(socket, rooms, config);
-                prev.conn = null;
-                prev.online = false;
-              }
-              // Rebinding device: cancel old device's activeRoomId and trigger restartResend (not cancelResend)
-              // so viewers waiting for the first snapshot stay attached and recover from the extension socket.
-              if (prev && prev.activeRoomId) {
-                restartResend(config, store, rooms.peek(prev.activeRoomId));
-                prev.activeRoomId = null;
-              }
             }
             // Replaced window socket: restart only its resend request without dropping waiting viewers
             if (dev.activeRoomId && dev.conn && dev.conn !== socket) {
@@ -1595,16 +1588,24 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             dev.accountId = accountId;
             dev.name = name;
             dev.platform = platform;
-            dev.projects = cleanProjects(device.projects);
+            dev.projects = dev.sessionPolicy.mode === "projects" ? dev.sessionPolicy.projects : projects;
             // P9 B/C: attach features, trash availability on PATH, and allowed browse roots (capped by browseRootsMax).
             dev.features = DEVICE_FEATURES.filter((feature) => hasCap(socket, feature));
             dev.trash = device.trash === true;
-            dev.browseRoots = cleanProjects(device.browse && device.browse.roots)
+            const sameConnection = dev.conn === socket;
+            const previousPolicy = dev.requiresSealedContent;
+            dev.requiresSealedContent = state.auth === "key" || device.requiresSealedContent !== false;
+            if (previousPolicy !== dev.requiresSealedContent) relayContext.fileCache?.withdraw(accountId, id);
+            if (sameConnection && previousPolicy !== dev.requiresSealedContent) {
+              rooms.archiveCache.drop(dev);
+              refreshPreviews(dev, rooms, [], config, index, store);
+            }
+            dev.browseRoots = dev.sessionPolicy.mode === "projects" ? [] : cleanProjects(device.browse && device.browse.roots)
               .slice(0, (PROTOCOL.limits && PROTOCOL.limits.browseRootsMax) || 8);
             dev.windowExpiresAt = device.windowExpiresAt != null && device.windowExpiresAt !== "" && Number.isFinite(Number(device.windowExpiresAt)) && Number(device.windowExpiresAt) > 0 ? Number(device.windowExpiresAt) : null;
             dev.conn = socket;
             dev.online = true;
-            dev.lastAttachAt = Date.now();
+            dev.lastAttachAt = lastAttachAt;
             if (!dev.activeRoomId || !(rooms.peek(dev.activeRoomId) && rooms.peek(dev.activeRoomId).online && rooms.peek(dev.activeRoomId).deviceId === id)) {
               dev.activeRoomId = null;
               for (const candidate of rooms.map.values()) {
@@ -1612,193 +1613,31 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               }
             }
             socket._deviceId = id;
-            try {
-              index.touchAccount(accountId, dev.lastAttachAt);
-              index.upsertDevice(accountId, {
-                id,
-                name,
-                platform,
-                projects: dev.projects,
-                lastAttachAt: dev.lastAttachAt,
-                // Backfill irreversible pairedAt for token-authed devices missing it on legacy rows.
-                pairedAt: state.boundDeviceId ? dev.lastAttachAt : undefined,
-                updatedAt: dev.lastAttachAt,
-              });
-            } catch (rosterWriteError) {
-              log("failed to write device roster:", rosterWriteError.message);
-            }
-            if ([...rooms.viewers].some(v => v._state?.accountId === accountId && !hasCap(v, "session.preview"))) warmLegacy(dev, config);
+            socket._lastDeviceRoster = null;
             log("device registered:", accountId, id, name);
             rooms.broadcastRoomList();
             break;
           }
-          case "session_manifest": {
-            const deviceId = typeof frame.deviceId === "string" ? frame.deviceId.trim() : "";
-            if (!deviceId) {
-              log("dropped session_manifest: missing deviceId");
-              return;
-            }
-            if (state.boundDeviceId && deviceId !== state.boundDeviceId) {
-              mismatch(socket, "session_manifest", deviceId);
-              return;
-            }
-            if (!state.boundDeviceId && legacyPaired(boundAccount(index, devices, deviceId, config.accountId), deviceId)) {
-              rejectLegacyPaired(socket, "session_manifest", deviceId);
-              return;
-            }
-            const dev = devices.get(deviceId);
-            // Account is bound server-side (window -> dev.accountId, room -> index lookup, else config.accountId).
-            const resolvedAccount = boundAccount(index, devices, deviceId, config.accountId);
-            if (state.accountId && state.accountId !== resolvedAccount) {
-              mismatch(socket, "session_manifest", deviceId);
-              return;
-            }
-            const accountId = state.accountId || resolvedAccount;
-            const fromWindow = socket._deviceId === deviceId && dev && dev.conn === socket;
-            let fromRoom = false;
-            if (!fromWindow) {
-              for (const candidate of rooms.map.values()) {
-                if (candidate.online && candidate.deviceId === deviceId && candidate.local === socket) { fromRoom = true; break; }
-              }
-            }
-            if (!fromWindow && !fromRoom) {
-              log("dropped session_manifest: connection does not belong to device", deviceId);
-              return;
-            }
-            try {
-              const batchId = frame.batch?.id;
-              frame = batch.accept(frame, frameBytes, fromWindow && batchPolicy(socket, config),
-                () => index.sessionRevision(accountId, deviceId));
-              if (!frame) return;
-              // P9 B: full manifests from attach include scope:"device" + root so relay reconciles missing rows under root.
-              const deviceScope = fromWindow && frame.scope === "device" && typeof frame.root === "string" && frame.root
-                ? { root: frame.root, platform: dev ? dev.platform : "",
-                    coverage: hasCap(socket, "session.batch") ? frame.coverage ?? "listed" : undefined }
-                : null;
-              // Normalize cwd to device platform form (older extensions emit forward slashes on Windows).
-              const platform = dev ? dev.platform : "";
-              const observedProjects = new Map();
-              if (fromWindow && hasCap(socket, "session.batch") && !frame.truncated && Array.isArray(frame.sessions) &&
-                  (deviceScope && frame.full || frame.discovered === true && frame.sessions.length === 1)) {
-                const projects = new Set(dev.projects.map(cwd => normPath(cwd, platform)));
-                for (const item of frame.sessions) {
-                  if (item?.projectFile !== true || !safeId(item.id) || typeof item.cwd !== "string" ||
-                      typeof item.path !== "string" || !item.path.endsWith(".jsonl")) continue;
-                  if (projects.has(normPath(item.cwd, platform)) && underRoots([item.cwd], item.path, platform)) {
-                    observedProjects.set(item.id, item.path);
-                  }
-                }
-              }
-              let confirmed;
-              const result = index.applyManifest(accountId, deviceId, {
-                canRemove: id => canRemove(rooms, accountId, deviceId, id),
-                beforeRemove: ids => {
-                  if (rooms.cleanup && !rooms.cleanup.begin(accountId, deviceId, ids)) return false;
-                  confirmed = ids;
-                  return true;
-                },
-                allowRestore: (row, restored) => {
-                  if (rooms.cleanup?.has(accountId, deviceId, row.id)) return false;
-                  if (restored || observedProjects.get(row.id) === row.path) return true;
-                  if (fromWindow && frame.discovered === true && frame.truncated !== true &&
-                      frame.sessions.length === 1 && typeof frame.root === "string" && frame.root &&
-                      typeof row.path === "string" && row.path) {
-                    return underRoots([frame.root], row.path, platform);
-                  }
-                  const active = rooms.peek(row.id);
-                  return !!(active?.online && active.local === socket && active.deviceId === deviceId);
-                },
-                full: frame.full === true,
-                updatedAt: frame.updatedAt,
-                sessions: Array.isArray(frame.sessions)
-                  ? frame.sessions.map((row) => (row && typeof row.cwd === "string" ? { ...row, cwd: canonicalCwd(row.cwd, platform) } : row))
-                  : frame.sessions,
-                removed: frame.removed,
-                truncated: frame.truncated === true,
-              }, Date.now(), deviceScope);
-              if (result?.ok) {
-                catalog.published(frame);
-                if (batchId) send(socket, { type: "session_manifest_applied", deviceId, batchId }, config);
-              } else if (batchId || result?.reason === "write_failed" || result?.reason === "cleanup_unavailable" ||
-                  (result?.stale && (frame.resyncId || (frame.full && frame.truncated && hasCap(socket, "session.batch"))))) {
-                catalog.failed(deviceId);
-              }
-              if (result && result.stale) log("manifest_stale", deviceId, frame.updatedAt);
-              else if (result && !result.ok) log("dropped session_manifest:", result.reason || "", deviceId);
-              // Stop the timers and clear stale replays even if the append
-              // failed after recording the device's confirmation.
-              const gone = confirmed || result?.tombstoned;
-              if (gone?.length) purgeSessions({ accountId, deviceId, ids: gone, rooms, store, devices, index, config });
-              if (result?.ok && fromWindow && (result.written || frame.full)) refreshPreviews(dev, rooms, frame.sessions, config);
-              if (result?.libraryChanged && dev) dev.libraryRev = (dev.libraryRev || 0) + 1;
-              if (result?.restored?.length) {
-                for (const roomId of result.restored) {
-                  const room = rooms.peek(roomId);
-                  if (room?.accountId === accountId && room.deviceId === deviceId && rooms.receipts.attach(room)) rooms.invalidate(roomId);
-                }
-                const viewers = [...rooms.viewers].filter(peer => peer._state?.accountId === accountId && hasCap(peer, "session.cleanup"));
-                for (let i = 0; i < result.restored.length; i += 200) {
-                  broadcast(viewers, { type: "session_restored", deviceId, ids: result.restored.slice(i, i + 200) }, config);
-                }
-              }
-              if (result?.ok || confirmed) rooms.broadcastRoomList();
-            } catch (archiveWriteError) {
-              batch.discard();
-              catalog.failed(deviceId);
-              log("session_manifest write failed (forwarding unaffected):", archiveWriteError.message);
-            }
+          case "session_catalog_patch":
+          case "session_catalog_check":
+          case "session_manifest":
+            catalog.receive(frame, frameBytes, wireBytes);
             break;
-          }
-          case "usage_snapshot": {
-            // P10: extension aggregate usage snapshot -> validate, cache, and forward to waiting viewers
-            const deviceId = typeof frame.deviceId === "string" ? frame.deviceId.trim() : "";
-            if (!deviceId) { log("dropped usage_snapshot: missing deviceId"); return; }
-            if ((socket._deviceId && deviceId !== socket._deviceId) || (state.boundDeviceId && deviceId !== state.boundDeviceId)) {
-              mismatch(socket, "usage_snapshot", deviceId);
-              return;
-            }
-            const dev = devices.get(deviceId);
-            const accountId = state.accountId || (dev && dev.accountId) || normalizeAccount(config.accountId);
-            try { relayContext.usage && relayContext.usage.onSnapshot(deviceId, accountId, frame, socket); } catch (usageError) { log("usage_snapshot handling failed:", usageError && usageError.message); }
+          case "session_changed":
+            catalog.changed(frame);
             break;
-          }
-          case "session_preview_result": {
-            const { deviceId, sessionId, previewId } = frame;
-            const device = devices.get(deviceId);
-            if (!hasCap(socket, "session.preview-status") || device?.conn !== socket || socket._deviceId !== deviceId ||
-                frame.ok !== false || typeof sessionId !== "string" || typeof previewId !== "string" ||
-                !acceptPreview(socket, sessionId, frame)) return;
-            const code = ["not_found", "payload_too_large"].includes(frame.code) ? frame.code : "server_error";
-            updateWatchers(rooms, device.accountId, deviceId, sessionId, code, config);
+          case "usage_snapshot":
+          case "session_file_result":
+          case "mcp_result":
+          case "models_result":
+          case "profile_result":
+          case "content_result":
+            relayContext.host.receive(socket, frame);
             break;
-          }
-          case "session_archive": {
-            const deviceId = typeof frame.deviceId === "string" ? frame.deviceId.trim() : "";
-            if (!deviceId) return;
-            if (state.boundDeviceId && deviceId !== state.boundDeviceId) {
-              mismatch(socket, "session_archive", deviceId);
-              return;
-            }
-            const dev = devices.get(deviceId);
-            const fromWindow = socket._deviceId === deviceId && dev && dev.conn === socket;
-            let fromRoom = false;
-            if (!fromWindow) {
-              for (const candidate of rooms.map.values()) {
-                if (candidate.online && candidate.deviceId === deviceId && candidate.local === socket) { fromRoom = true; break; }
-              }
-            }
-            if (!fromWindow && !fromRoom) return;
-            const archiveAccountId = state.accountId || (dev && dev.accountId) || boundAccount(index, devices, deviceId, config.accountId);
-            const sessionId = typeof frame.session?.id === "string" ? frame.session.id.trim() : "";
-            if (!sessionId || rooms.cleanup?.unavailable || rooms.cleanup?.has(archiveAccountId, deviceId, sessionId)) return;
-            try { if (index.getSession(archiveAccountId, deviceId, sessionId)?.deleted) return; }
-            catch { return; }
-            if (!acceptPreview(socket, sessionId, frame)) return;
-            const body = storeSessionArchive(dev, frame.session);
-            if (body) broadcastSessionArchive(rooms, deviceId, body, config, archiveAccountId);
-            else updateWatchers(rooms, archiveAccountId, deviceId, sessionId, "payload_too_large", config);
+          case "session_preview_result":
+          case "session_archive":
+            receiveArchive(socket, frame, { devices, rooms, config, index, store });
             break;
-          }
           case "room_register": {
             if (socket._deviceId) {
               log("rejected room_register: connection is already a device window");
@@ -1835,6 +1674,15 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               mismatch(socket, "room_register", claimedDevice);
               return;
             }
+            const grant = claimedDevice ? index.sessionPolicy(resolvedRoomAccount, claimedDevice) : null;
+            if (devices.get(claimedDevice)?.accessFailed ||
+                (grant && !allows(grant, frame.room.cwd, frame.room.platform)) ||
+                (existing?.deviceId && existing.deviceId !== claimedDevice &&
+                 index.sessionPolicy(resolvedRoomAccount, existing.deviceId)?.fenced)) {
+              send(socket, errorFrame("session_outside_root"), config);
+              socket.close(4003, "Project is not shared");
+              return;
+            }
             if (!state.boundDeviceId) {
               // Check ownership via peek (avoid creating an offline room for a rejected register).
               const owner = (existing && existing.deviceId) || claimedDevice;
@@ -1842,6 +1690,11 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
                 rejectLegacyPaired(socket, "room_register", owner);
                 return;
               }
+            }
+            if (!bindWriter({ index, store }, resolvedRoomAccount, claimedDevice, frame.room, existing, grant)) {
+              send(socket, errorFrame("session_switched", "A different copy owns this session", { room: rid }), config);
+              socket.close(4003, "Session copy changed");
+              return;
             }
             // D-4: registration must not renew the idle clock (see
             // Rooms.get); the offline paths stamp it when the session ends.
@@ -1882,6 +1735,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             if (room.local !== socket || !room.hostRevision) room.hostRevision = crypto.randomBytes(8).toString("hex");
             room.local = socket;
             room.lastLocal = socket;
+            room.contentKeyHost = state.auth === "key";
             room.online = true;
             // A replacement process must never inherit its predecessor's
             // launch association, even if it reuses the same room ID.
@@ -2305,15 +2159,15 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             // Ephemeral in-memory pre-upload for model-referenced files: 5 min TTL, never persisted, skips enc rooms.
             const room = ownRoom(socket, frame);
             if (!room || !relayContext.fileCache) return;
-            if (store.encInfo(room.id)) return;
+            if (protectedFile(devices.get(room.deviceId), room, store.encInfo(room.id))) return;
             const devId = String(room.deviceId || "");
             const devRec = devId ? devices.get(devId) : null;
             const scope = {
               accountId: boundAccount(index, devices, devId, config.accountId),
               deviceId: devId,
               roomId: room.id,
-              cwd: room.cwd || (typeof frame.cwd === "string" ? frame.cwd : ""),
-              platform: (devRec && devRec.platform) || "",
+              cwd: room.cwd || "",
+              platform: devRec?.platform || room.platform || "",
             };
             relayContext.fileCache.put(scope, {
               path: frame.path,
@@ -2332,8 +2186,8 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               accountId: boundAccount(index, devices, devId, config.accountId),
               deviceId: devId,
               roomId: room.id,
-              cwd: room.cwd || (typeof frame.cwd === "string" ? frame.cwd : ""),
-              platform: (devRec && devRec.platform) || "",
+              cwd: room.cwd || "",
+              platform: devRec?.platform || room.platform || "",
             };
             relayContext.fileCache.invalidate(scope, Array.isArray(frame.paths) ? frame.paths : []);
             break;
@@ -2350,14 +2204,23 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               log("command_result source mismatch, dropped:", frame.room, wireId);
               return;
             }
-            log("command_result:", entry.room && entry.room.id, wireId, entry.command, !!frame.ok, frame.ok ? "ok" : String(frame.error || ""));
+            log("command_result:", entry.room && entry.room.id, wireId, entry.command, !!frame.ok);
             // low-20: late result after relay timeout -- still settle, run onResult, and update dedupe table.
             if (entry._timedOut && !entry.done) log("late command_result received after timeout (reconciling):", entry.room && entry.room.id, wireId, entry.command, !!frame.ok);
-            let result = frame.ok
-              ? { ok: true, data: frame.data === undefined ? null : frame.data }
-              : { ok: false, error: String(frame.error || "Local execution failed"), code: failureCode(frame.code) };
+            let result;
+            if (entry.fileGrant) {
+              result = fileReply(entry, frame, entry.waiters[0]?.ws, { devices, store, config });
+            } else if (entry.command === "get_mcp_runtime") {
+              const code = frame.ok === false && Object.hasOwn(PROTOCOL.errors, frame.code) ? frame.code : "invalid_response";
+              result = frame.ok === true && isMcpRuntime(frame.data) && frame.data.sessionId === entry.room?.id &&
+                entry.room?.local === socket ? { ok: true, data: frame.data } : { ok: false, code };
+            } else {
+              result = frame.ok
+                ? { ok: true, data: frame.data === undefined ? null : frame.data }
+                : { ok: false, error: String(frame.error || "Local execution failed"), code: failureCode(frame.code) };
+            }
             // Shrink images in command replies too so large base64 payloads don't blow viewer frame limits
-            if (result.ok && result.data) shrinkImagesDeep(result.data);
+            if (result.ok && result.data && !entry.fileGrant) shrinkImagesDeep(result.data);
             entry.done = true;
             entry.result = result;
             entry.at = Date.now();
@@ -2366,10 +2229,6 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               try {
                 entry.onResult(result);
               } catch (onResultError) {
-                if (result.ok && entry.command === "delete_session") {
-                  result = { ok: false, code: "cleanup_pending", error: PROTOCOL.errors.cleanup_pending.message };
-                  entry.result = result;
-                }
                 log("command result post-hook failed:", entry.command, onResultError.message);
               }
             }
@@ -2515,6 +2374,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               return;
             }
             const accountId = state.accountId || boundAccount(index, devices, state.boundDeviceId, config.accountId);
+            state.ackFp = frame.ackFp;
             ackTrackerOf(relayContext).report(accountId, "device:" + state.boundDeviceId + "#" + state.connId, frame.ackFp, (reportFrame) => send(socket, reportFrame, config));
             break;
           }
@@ -2573,10 +2433,9 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
 
     socket.on("close", () => {
       if (socket._room?.local === socket) socket._room.replays?.flush();
-      batch.discard();
-      catalog.cancel();
-      dropPreviewHost(socket, rooms, config);
-      relayContext.usage?.hostDisconnected(socket);
+      catalog.discard();
+      dropPreviewHost(socket, rooms, config, devices.get(socket._deviceId));
+      relayContext.host.disconnect(socket);
       // A disconnected keyed end no longer counts in ackFp reconciliation.
       const cs = socket._state;
       if (cs) {

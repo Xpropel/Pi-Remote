@@ -1,15 +1,10 @@
-// P9 B (F-R7 + F-2): consistent deletion across client/relay/device. Web side:
-// - sessionDeleteRouteOf precedence: running -> device (session.purge + session.files) -> online room in same cwd ->
-//   device offline -> modern relay with old attach / legacy relay keeps R25 reason;
-// - sessionMenuOf disables delete item using via/reason; sessionDeleteErrorText recognizes three new codes;
-// - three confirmation copy variants (legacy relay / new relay+trash / new relay without trash);
-// - wiring: SessionMenuContainer calls relay.deleteSession, useRelay.deleteSession prefers device command on session.purge
-//   else falls back to deleteSessionFile; purge path skips localStorage hidden map (D6, server broadcasts session_removed).
+// A v5 deletion names a computer, session and generation. Browser-only
+// hiding remains a local preference independent of device availability.
 import test, { describe } from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
 import { PI_MENU_REASON, sessionDeleteErrorText, sessionDeleteRouteOf, sessionMenuOf } from "../ui/src/pi/model/sessionMenu.ts"
-import { RelayError, UNREGISTERED_DEVICE_ID } from "../ui/src/relay/devices.ts"
+import { RelayError } from "../ui/src/relay/devices.ts"
 import {
   DELETED_SESSIONS_KEY,
   DELETED_SESSION_TTL_MS,
@@ -22,66 +17,33 @@ import {
 const read = (p) => fs.readFileSync(new URL(`../ui/src/${p}`, import.meta.url), "utf8")
 const room = (id, cwd, lastActivity, extra = {}) => ({ id, cwd, lastActivity, online: true, deviceId: "mac", ...extra })
 const target = (id, cwd, extra = {}) => ({ id, cwd, deviceId: "mac", ...extra })
-/** Device fixture: online + attach features (P9 B checks features for device-level deletion) */
-const device = (extra = {}) => ({ online: true, features: ["session.files"], ...extra })
-const noDevice = null
-
-describe("sessionDeleteRouteOf (P9 B precedence)", () => {
-  test("1. target has its own online room = running (via=null; sessionMenuOf applies deleteRunning)", () => {
-    const rooms = [room("s1", "/w/proj", 5), room("s2", "/w/proj", 1)]
-    assert.deepEqual(sessionDeleteRouteOf(target("s1", "/w/proj"), rooms, "s2", device(), true), {
-      running: true,
-      via: null,
-      roomId: null,
+const device = (extra = {}) => ({ online: true, ...extra })
+describe("sessionDeleteRouteOf", () => {
+  const selected = target("notes", "/work")
+  test("a running session cannot be deleted even when the same device has file access", () => {
+    const current = room("notes", "/work", 1)
+    assert.deepEqual(sessionDeleteRouteOf(selected, [current], device()), { running: true, via: null })
+    assert.equal(sessionDeleteRouteOf(selected, [{ ...current, online: false }], device()).running, false)
+  })
+  test("a copied ID on another computer is distinct", () => {
+    const remote = room("notes", "/work", 3, { deviceId: "linux" })
+    assert.deepEqual(sessionDeleteRouteOf(selected, [remote], device()), { running: false, via: "device" })
+  })
+  test("the owning computer handles deletion without requiring any running session", () => {
+    assert.deepEqual(sessionDeleteRouteOf(selected, [], device()), { running: false, via: "device" })
+  })
+  test("an online sibling in the same directory cannot substitute for missing file access", () => {
+    const siblings = [room("a", "/work", 2), room("b", "/work", 10)]
+    assert.deepEqual(sessionDeleteRouteOf(selected, siblings, device({ roomOnly: true })), {
+      running: false, via: null, reason: PI_MENU_REASON.deleteDeviceOffline,
     })
-    assert.equal(sessionDeleteRouteOf(target("s1", "/w/proj"), [room("s1", "/w/proj", 5, { online: false }), room("s2", "/w/proj", 1)], "s2", device(), true).running, false, "offline room does not count as running")
   })
-  test("2. relay has session.purge, device online with session.files -> device-level command (no sibling room needed)", () => {
-    assert.deepEqual(sessionDeleteRouteOf(target("old", "/w/proj"), [], "", device(), true), { running: false, via: "device", roomId: null })
-    // Device online without session.files (older attach): cannot use device route
-    assert.equal(sessionDeleteRouteOf(target("old", "/w/proj"), [], "", device({ features: [] }), true).via, null)
-    // Device offline: cannot use device route
-    assert.equal(sessionDeleteRouteOf(target("old", "/w/proj"), [], "", device({ online: false }), true).via, null)
-  })
-  test("3. no device capability but online room in same cwd -> R25 room route (current room first, else most active)", () => {
-    const rooms = [room("cur", "/w/proj", 1), room("hot", "/w/proj", 900)]
-    assert.deepEqual(sessionDeleteRouteOf(target("old", "/w/proj"), rooms, "cur", device({ features: [] }), true), {
-      running: false,
-      via: "room",
-      roomId: "cur",
-    })
-    const other = [room("cur", "/w/proj", 999), room("a", "/w/proj2", 10), room("b", "/w/proj2", 30), room("c", "/w/proj2", 30)]
-    assert.equal(sessionDeleteRouteOf(target("old", "/w/proj2"), other, "cur", device({ features: [] }), true).roomId, "c", "later room wins tie")
-    // Offline rooms and rooms on other devices are ignored
-    const mixed = [room("off", "/w/proj2", 5, { online: false }), room("other", "/w/proj2", 9, { deviceId: "linux" })]
-    assert.equal(sessionDeleteRouteOf(target("old", "/w/proj2"), mixed, "", device({ features: [] }), true).via, null)
-  })
-  test("4. device offline and no sibling room -> deleteDeviceOffline", () => {
-    const route = sessionDeleteRouteOf(target("old", "/w/proj"), [], "", device({ online: false }), true)
-    assert.deepEqual(route, { running: false, via: null, roomId: null, reason: "Device not connected; connect before deleting" })
-    assert.equal(route.reason, PI_MENU_REASON.deleteDeviceOffline)
-    assert.equal(sessionDeleteRouteOf(target("old", "/w/proj"), [], "", noDevice, true).reason, PI_MENU_REASON.deleteDeviceOffline, "missing device counts as offline")
-  })
-  test("5. device online without session.files or sibling room -> deleteNeedsUpdate on new relay, deleteNoRoom on legacy", () => {
-    assert.deepEqual(sessionDeleteRouteOf(target("old", "/w/proj"), [], "", device({ features: [] }), true), {
-      running: false,
-      via: null,
-      roomId: null,
-      reason: "The attach window for this device needs updating",
-    })
-    assert.equal(sessionDeleteRouteOf(target("old", "/w/proj"), [], "", device({ features: [] }), true).reason, PI_MENU_REASON.deleteNeedsUpdate)
-    assert.equal(sessionDeleteRouteOf(target("old", "/w/proj"), [], "", device(), false).reason, PI_MENU_REASON.deleteNoRoom, "legacy relay without session.purge unchanged")
-  })
-  test("directory comparison matches hasRunningRoom (normalizes slashes, trailing slashes, and case)", () => {
-    assert.equal(sessionDeleteRouteOf(target("old", "/w/Proj/"), [room("r", "/w/proj", 1)], "", device({ features: [] }), true).roomId, "r")
-    assert.equal(sessionDeleteRouteOf(target("old", "C:\\w\\proj"), [room("r", "c:/w/proj", 1)], "", device({ features: [] }), true).roomId, "r")
-    assert.equal(sessionDeleteRouteOf(target("old", ""), [room("r", "/w/proj", 1)], "", device({ features: [] }), true).roomId, null)
-    assert.equal(sessionDeleteRouteOf(target("old", "/w/proj"), [room("r", null, 1)], "", device({ features: [] }), true).roomId, null)
-  })
-  test("rooms without deviceId map to UNREGISTERED_DEVICE_ID via roomDeviceId", () => {
-    const legacy = { id: "lg", cwd: "/w/proj", lastActivity: 1, online: true }
-    assert.equal(sessionDeleteRouteOf({ id: "old", cwd: "/w/proj", deviceId: UNREGISTERED_DEVICE_ID }, [legacy], "", device({ features: [] }), true).roomId, "lg")
-    assert.equal(sessionDeleteRouteOf(target("old", "/w/proj"), [legacy], "", device({ features: [] }), true).roomId, null)
+  test("an absent or offline computer cannot delete files", () => {
+    for (const host of [undefined, null, device({ online: false })]) {
+      assert.deepEqual(sessionDeleteRouteOf(selected, [room("other", "/work", 1)], host), {
+        running: false, via: null, reason: PI_MENU_REASON.deleteDeviceOffline,
+      })
+    }
   })
 })
 
@@ -96,38 +58,39 @@ describe("sessionMenuOf availability (items.delete)", () => {
     deviceMode: true,
     deviceOnline: true,
     onSelectedDevice: true,
-    deleteRoute: { running: false, via: "room", roomId: "r2" },
+    deleteRoute: { running: false, via: "device" },
   }
   const del = (patch) => sessionMenuOf({ ...base, ...patch }).items.delete
-  test("with route (device or room) and not running: delete is enabled regardless of current session/device", () => {
+  test("a device-bound deletion needs the selected computer, not an active room", () => {
     assert.deepEqual(del({}), { disabled: false })
-    assert.deepEqual(del({ deleteRoute: { running: false, via: "device", roomId: null } }), { disabled: false })
+    assert.deepEqual(del({ deleteRoute: { running: false, via: "device" } }), { disabled: false })
     assert.deepEqual(del({ online: false, lazySessionId: "cur" }), { disabled: false })
-    assert.deepEqual(del({ onSelectedDevice: false }), { disabled: false }, "sessions on other devices still route to their device")
+    assert.deepEqual(del({ onSelectedDevice: false }), { disabled: true, reason: PI_MENU_REASON.otherDevice })
   })
   test("running target reports deleteRunning even when path is absent", () => {
-    assert.deepEqual(del({ deleteRoute: { running: true, via: null, roomId: null } }), { disabled: true, reason: "Session is running and can’t be deleted" })
-    assert.equal(del({ deleteRoute: { running: true, via: null, roomId: null } }).reason, PI_MENU_REASON.deleteRunning)
+    assert.deepEqual(del({ deleteRoute: { running: true, via: null } }), { disabled: true, reason: "Session is running and can’t be deleted" })
+    assert.equal(del({ deleteRoute: { running: true, via: null } }).reason, PI_MENU_REASON.deleteRunning)
     // P9 round 1 review B3: running sessions are active rooms whose list row may omit path.
     // "running" must take precedence over "no file path".
     assert.deepEqual(
-      del({ row: { id: "run", openable: false, path: "", cwd: "" }, deleteRoute: { running: true, via: null, roomId: null } }),
+      del({ row: { id: "run", openable: false, path: "", cwd: "" }, deleteRoute: { running: true, via: null } }),
       { disabled: true, reason: "Session is running and can’t be deleted" },
       "running session without path still reports running",
     )
   })
-  test("via=null uses route.reason (offline / update / legacy no room), falling back to deleteNoRoom", () => {
-    const reason = (route) => del({ deleteRoute: { running: false, via: null, roomId: null, ...route } }).reason
+  test("via=null uses route.reason (offline / unavailable), falling back to deleteNoRoom", () => {
+    const reason = (route) => del({ deleteRoute: { running: false, via: null, ...route } }).reason
     assert.equal(reason({ reason: PI_MENU_REASON.deleteDeviceOffline }), "Device not connected; connect before deleting")
-    assert.equal(reason({ reason: PI_MENU_REASON.deleteNeedsUpdate }), "The attach window for this device needs updating")
     assert.equal(reason({ reason: PI_MENU_REASON.deleteNoRoom }), "No pi is running in this project; can’t delete it right now")
     assert.equal(reason({}), PI_MENU_REASON.deleteNoRoom)
   })
-  test("higher-precedence guards remain: current session, missing path, link down", () => {
+  test("deletion uses the file revision and never a client-provided path", () => {
     assert.equal(del({ row: { ...base.row, id: "cur" } }).reason, PI_MENU_REASON.deleteCurrent)
-    assert.equal(del({ row: { ...base.row, path: undefined } }).reason, PI_MENU_REASON.noPath)
+    assert.deepEqual(del({ row: { ...base.row, path: undefined } }), { disabled: false })
+    const fileActions = sessionMenuOf({ ...base, row: { ...base.row, path: undefined } }).items
+    for (const action of ["fork","rename","export"]) assert.equal(fileActions[action].disabled, false)
     assert.equal(del({ authed: false }).reason, PI_MENU_REASON.linkDown)
-    assert.equal(del({ authed: false, deleteRoute: { running: true, via: null, roomId: null } }).reason, PI_MENU_REASON.linkDown)
+    assert.equal(del({ authed: false, deleteRoute: { running: true, via: null } }).reason, PI_MENU_REASON.linkDown)
   })
 })
 
@@ -215,64 +178,20 @@ describe("localStorage record for deleted sessions' offline rooms", () => {
 })
 
 describe("wiring (source checks)", () => {
-  test("SessionMenuContainer: subtitle and delete copy adapt to cross-device context", () => {
+  test("SessionMenuContainer keeps the device in the subtitle for a cross-device context", () => {
     const src = read("pi/containers/SessionMenuContainer.tsx")
     assert.match(src, /crossDevice: sessionMenuCrossDeviceOf\(row\.deviceId, relay\.selectedDeviceId\)/, "derives crossDevice from row vs selected device")
     assert.match(src, /const subtitle = sessionMenuSubtitleOf\(\{/, "phone sheet subtitle uses sessionMenuSubtitleOf")
     assert.match(src, /subtitle=\{subtitle \?\? undefined\}/)
     assert.doesNotMatch(src, /\[t\.device\?\.name, t\.row\.cwd/, "legacy unconditional device/cwd join removed")
-    assert.match(src, /const deleteDeviceName = t\.crossDevice \? t\.device\?\.name \|\| __piT\("This device"\) : __piT\("This device"\)/, "success notice matches single vs cross-device rule")
-    assert.match(src, /deviceName=\{t\.crossDevice \? t\.device\?\.name : undefined\}/, "confirmation dialog drops device name in single-device context")
   })
-  test("SessionMenuContainer: routes via sessionDeleteRouteOf(...device, serverPurge) and differentiates trash vs unlink toast", () => {
-    const src = read("pi/containers/SessionMenuContainer.tsx")
-    assert.match(src, /const serverPurge = relay\.serverCaps\.includes\("session\.purge"\)/)
-    assert.match(src, /const deleteRoute = sessionDeleteRouteOf\(row, relay\.rooms, relay\.roomId, device, serverPurge\)/)
-    assert.match(src, /deleteRoute,\n\s*\}\)/, "sessionMenuOf reuses same route for disabled state")
-    assert.match(src, /await relay\.deleteSession\(\{ deviceId: t\.row\.deviceId, sessionId: t\.row\.id, sessionPath: t\.row\.path, roomId: route\.roomId \?\? "", requireTrash: !!t\.device\?\.trash, clearedAt: t\.row\.clearedAt \}\)/)
-    assert.match(src, /throw new Error\(sessionDeleteErrorText\(error\)\)/)
-    assert.match(src, /data\?\.method === "trash" \? tpl`Moved to the trash on \$\{deleteDeviceName\}` : tpl`Deleted from \$\{deleteDeviceName\}`/)
-    assert.match(src, /serverPurge=\{serverPurge\}/)
-    assert.match(src, /trash=\{!!t\.device\?\.trash\}/)
-    assert.doesNotMatch(src, /runCommand\("delete_session"/, "no longer pinned to current room")
-  })
-  test("useRelay.deleteSession: uses device delete_session with session.purge (D6: no localStorage hidden map); else falls back to deleteSessionFile", () => {
-    const src = read("relay/useRelay.ts")
-    const at = src.indexOf("const deleteSession = useCallback(")
-    assert.ok(at > 0)
-    // Slice only deleteSession body so subsequent listeners are excluded
-    const fn = src.slice(at, src.indexOf("\n  )\n", at))
-    assert.match(fn, /if \(hasCap\(serverRef\.current, "session\.purge"\)\)/)
-    assert.match(fn, /const args = \{ sessionId: id, expectedClearedAt: clearedAt \|\| 0, .*requireTrash: true/)
-    assert.match(fn, /channel\.deviceCommand\(target, "delete_session", args,/)
-    assert.match(fn, /await deleteSessionFile\(\{ sessionId: id, sessionPath, roomId \}\)/)
-    assert.doesNotMatch(fn, /rememberDeletedSession\(/, "D6: purge path does not write hidden map")
-    assert.doesNotMatch(fn, /setSessionsByDevice\(/, "D6: purge path waits for session_removed frame")
-  })
-  test("useRelay: session_removed runs before room filtering, clears caches/drafts, switches away with notice if active", () => {
-    const src = read("relay/useRelay.ts")
-    const at = src.indexOf('if (type === "session_removed") {')
-    assert.ok(at > 0, "session_removed branch exists")
-    const branch = src.slice(at, src.indexOf('if (type === "error")', at))
-    assert.match(branch, /parseSessionRemoved\(msg\)/)
-    assert.match(branch, /withoutRemovedSessions\(known, gone\)/)
-    assert.match(branch, /withoutRemovedRooms\(roomsRef\.current, removed\.deviceId, gone\)/)
-    assert.match(branch, /archiveKeysOf\(removed\.deviceId, removed\.ids\)/)
-    assert.match(branch, /purgeSessionDrafts\(removed\.ids, owner, gone\)/)
-    assert.match(branch, /purgeOutbox\(removed, gone, undefined, owner\?\.accountId\)/)
-    assert.match(branch, /const target = removalTargetOf\(known, knownRoomIds, gone\)/)
-    assert.match(branch, /else setPurgedRoom\(\{ deviceId: removed\.deviceId, id: current \|\| lazy, at: Date\.now\(\) \}\)/, "signals container to open new-session view when no fallback remains")
-    assert.match(branch, /setNotice\(\{ text: t\("This session has been deleted"\), tone: "warn" \}\)/)
-    const filterAt = src.indexOf("if (msg.room && msg.room !== roomRef.current) return", at)
-    assert.ok(filterAt > at, "session_removed runs before room filter (account-level frame)")
-  })
-  test("delete confirmation copy has three accurate variants without inaccurate 'permanently delete'", () => {
+  test("confirmation distinguishes browser-only hiding, trash and direct deletion", () => {
     const src = read("components/pi/shell/PiDeleteDialog.tsx")
-    const shown = src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "")
-    assert.doesNotMatch(shown, /permanently delete/i)
-    assert.match(src, /const body = !serverPurge\n\s*\? tpl`The session files for “\$\{title\}” will be deleted from \$\{device\}\. There is no trash\. Cached copies on the server will not be deleted\.`/)
-    assert.match(src, /: trash\n\s*\? tpl`“\$\{title\}” will be moved to \$\{device\}’s Trash, just like deleting it in pi\. The server record and copies will also be deleted\.`/)
-    assert.match(src, /: tpl`The session files for “\$\{title\}” will be deleted from \$\{device\}\. This device has no Trash, so they cannot be recovered after deletion\. The server record and copies will also be deleted\.`/)
+    assert.doesNotMatch(src, /serverPurge|Cached copies on the server will not be deleted/)
+    assert.match(src, /will be removed from the current browser’s list/)
+    assert.match(src, /will be moved to .* Trash, just like deleting it in pi/)
+    assert.match(src, /This device has no Trash, so they cannot be recovered after deletion/)
+    assert.match(src, /Browsers will also clear drafts and queued messages/)
     // Interactive gallery (#/play lane a) matches new relay + trash wording
     const play = read("pi/dev/play/a.tsx")
     assert.match(play, /will be moved to Trash on \{deviceName\}, just like deleting in pi\. Server records and copies will be cleared as well\./)

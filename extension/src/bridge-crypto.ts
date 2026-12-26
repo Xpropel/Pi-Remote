@@ -1,12 +1,9 @@
 import * as crypto from "node:crypto";
-import { hasDeviceTokenOf } from "./constants";
 import { deviceIdentity, log } from "./diag";
 import { msgText } from "./event-projection";
 import { canonicalJsonOf, contentKeyCandidates, contentKeyFingerprint, encryptTextBlocksDeep, encryptTextCt, heldContentKey, installContentKeyInKeyFile, remoteEchoMatchesText, remoteHashOf, sealBody, shrinkImagesWithBudget, storeRoomKeyInKeyFile, unwrapAckGrant, unwrapRoomKey, wrapAckGrant, wrapRoomKey } from "./crypto";
 
 export function bridgeApplyRelayCaps(bridge: any, msg: any) {
-  bridge.manifestPageBytes = Number.isSafeInteger(msg.manifestBatch?.pageBytes) && msg.manifestBatch.pageBytes > 0
-    ? msg.manifestBatch.pageBytes : undefined;
   if (!Array.isArray(msg.caps)) {
     bridge.relayCaps = null;
     bridge.relayAuth = null;
@@ -14,10 +11,7 @@ export function bridgeApplyRelayCaps(bridge: any, msg: any) {
   }
   bridge.relayCaps = new Set(msg.caps.map((c: any) => String(c)));
   bridge.relayAuth = typeof msg.auth === "string" ? msg.auth : null;
-  // Explicit caps remove the need to guess: sync.v3 -> use lightweight sync directly; without room.label, always rename with full room_register
-  if (bridge.relayCaps.has("sync.v3")) bridge.relayV3 = true;
-  bridge.noRoomLabel = !bridge.relayCaps.has("room.label");
-  if (bridge.relayAuth === "legacy" && hasDeviceTokenOf(process.env)) log("relay did not accept the device token and logged in with the shared token instead (check PI_REMOTE_DEVICE_ID / PI_REMOTE_DEVICE_TOKEN)");
+
 }
 
 /** ACK self-custody reconciliation after key auth succeeds (encryption phase 1, section 3.2):
@@ -130,6 +124,7 @@ export function bridgeAcceptContentKeyGrant(bridge: any, msg: any) {
   // content encryption (re-wrap cached room keys under it, offer room
   // meta for an empty room, or kick off a deferred migration).
   try { bridge.maybeContentBecameReady(); } catch {}
+  bridge.sessionChanged();
 }
 
 /** Answer a content_key_request (Phase 2, design sections 3.2/7): when this

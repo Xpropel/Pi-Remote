@@ -13,7 +13,6 @@ const stream = require("./lib/session-stream.cjs");
 const TEXT_BUDGET = 140_000;
 const PER_MESSAGE = 8_000;
 const SESSION_FILE_EXPORT_DEFAULT_BYTES = 512 * 1024;
-const SESSION_FILE_EXPORT_MAX_BYTES = 2 * 1024 * 1024;
 const SESSION_FILE_TEXT_READ_MAX_BYTES = 8 * 1024 * 1024;
 const SESSION_INFO_NAME_MAX = 200;
 
@@ -32,13 +31,6 @@ function fsToDiskError(err, action) {
   if (code === "EACCES" || code === "EPERM") return diskError("internal", action + " failed: permission denied (" + detail + ")");
   if (code === "EISDIR") return diskError("bad_args", action + " failed: target is a directory");
   return diskError("internal", action + " failed: " + detail);
-}
-
-function formatBytes(n) {
-  const v = Number(n) || 0;
-  if (v >= 1048576) return (v / 1048576).toFixed(1) + " MB";
-  if (v >= 1024) return Math.round(v / 1024) + " KB";
-  return v + " B";
 }
 
 function writeAllSync(fd, chunk) {
@@ -81,7 +73,7 @@ function plainTextOf(message) {
  * strict=false is used for fault-tolerant scanning in readArchive.
  */
 function parseSessionRaw(raw, { strict = false, action = "read session" } = {}) {
-  const lines = String(raw || "").split(/\r?\n/);
+  const lines = String(raw || "").replace(/^\uFEFF/, "").split(/\r?\n/);
   let header = null;
   let sawFirst = false;
   let name = "";
@@ -148,12 +140,8 @@ function parseSessionRaw(raw, { strict = false, action = "read session" } = {}) 
 }
 
 function parseTimestampMs(raw) {
-  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
-  if (typeof raw === "string" && raw.trim()) {
-    const ms = Date.parse(raw);
-    if (Number.isFinite(ms)) return ms;
-  }
-  return undefined;
+  const ms = typeof raw === "number" ? Math.trunc(raw) : typeof raw === "string" ? Date.parse(raw) : NaN;
+  return Number.isSafeInteger(ms) && ms >= 0 ? ms : undefined;
 }
 
 /** Only non-session_info body/tree entries with parentId make a session tree-structured;
@@ -214,7 +202,7 @@ function traceBranchToId(byId, targetId) {
 function* readStrictFile(file, action) {
   let stat;
   try {
-    stat = fs.statSync(file);
+    stat = fs.lstatSync(file);
   } catch (err) {
     throw fsToDiskError(err, action);
   }
@@ -227,7 +215,7 @@ function* readStrictFile(file, action) {
   }
   let raw;
   try {
-    raw = fs.readFileSync(file, "utf8");
+    raw = yield* stream.contents(file, stat, true);
   } catch (err) {
     throw fsToDiskError(err, action);
   }
@@ -288,6 +276,10 @@ function readArchive(file, options = {}) {
   return stream.collect(archiveSteps(file, options));
 }
 
+function readLibraryMetadata(file, current) {
+  return stream.collectAsync(archiveSteps(file, { requireHeader: true, metadataOnly: true }), current);
+}
+
 function readLibraryPreview(file, current) {
   return stream.collectAsync(archiveSteps(file, { requireHeader: true }), current);
 }
@@ -295,10 +287,11 @@ function readLibraryPreview(file, current) {
 function* archiveSteps(file, options) {
   const budget = options.textBudget || TEXT_BUDGET;
   const perMessage = options.perMessage || PER_MESSAGE;
-  const stat = fs.statSync(file);
+  const stat = fs.lstatSync(file);
+  if (!stat.isFile()) throw diskError("bad_args", "Not a regular session file");
   const parsed = stat.size > stream.LARGE
     ? yield* stream.scan(file, stat, { strict: false, textOf, clipPreview, perMessage })
-    : parseSessionRaw(fs.readFileSync(file, "utf8"), { strict: false });
+    : parseSessionRaw(yield* stream.contents(file, stat), { strict: false });
   const { header, entries, byId, leafId, name } = parsed;
   if (options.requireHeader && (!header || header.type !== "session" || typeof header.id !== "string" || !header.id)) {
     throw diskError("bad_args", "Missing Pi session header");
@@ -306,7 +299,7 @@ function* archiveSteps(file, options) {
   const branch = buildActiveBranch(entries, { byId, leafId });
   const { lastModel, lastThinkingLevel } = extractSessionModelMeta(branch);
   const messages = [];
-  let firstMessage = null;
+  let messageCount = 0, firstMessage = null;
   for (const entry of branch) {
     if (entry?.type !== "message" || !entry.message) continue;
     const role = entry.message.role;
@@ -315,8 +308,29 @@ function* archiveSteps(file, options) {
     const length = parsed.streamed ? entry.chars : text.length;
     if (!length) continue;
     if (role === "user" && !firstMessage) firstMessage = parsed.streamed ? entry.summary : clipPreview(text, 80);
-    messages.push({ id: String(entry.id || messages.length), role, entry, text, length });
+    messageCount++;
+    if (!options.metadataOnly) messages.push({ id: String(entry.id || messages.length), role, entry, text, length });
   }
+  const idFromName = sessionIdFromFileName(file);
+  const headerTs = header ? parseTimestampMs(header.timestamp) : undefined;
+  const metadata = {
+    id: header && header.id ? String(header.id) : idFromName,
+    path: file,
+    cwd: header && header.cwd ? String(header.cwd) : "",
+    name: name || null,
+    firstMessage,
+    messageCount,
+    modified: new Date(stat.mtimeMs).toISOString(),
+    updatedAt: stat.mtimeMs,
+    sizeBytes: stat.size,
+    createdAt: headerTs !== undefined ? headerTs : stat.mtimeMs,
+    parentSession: header && header.parentSession ? String(header.parentSession) : null,
+    ...(lastModel ? { lastModel } : {}),
+    ...(lastThinkingLevel ? { lastThinkingLevel } : {}),
+  };
+  // Metadata walks use only the branch index and its first message.
+  // A large session needs a second disk pass only for an actual preview.
+  if (options.metadataOnly) return JSON.parse(JSON.stringify(metadata));
   let used = 0;
   let start = messages.length;
   for (let index = messages.length - 1; index >= 0; index -= 1) {
@@ -326,70 +340,36 @@ function* archiveSteps(file, options) {
     start = index;
   }
   const kept = [];
-  const fd = parsed.streamed ? fs.openSync(file, "r") : null;
+  const fd = parsed.streamed ? stream.open(file, stat) : null;
   try {
     if (fd !== null) stream.check(fd, stat);
     for (let n = start; n < messages.length; n++) {
       const { id, role, entry, text } = messages[n];
       const body = fd === null ? text : clipPreview(textOf(stream.readEntry(fd, entry).message).trim(), perMessage);
-      kept.push({ id, role, text: body, timestamp: parseTimestampMs(entry.timestamp) });
+      const timestamp = parseTimestampMs(entry.timestamp);
+      kept.push({ id, role, text: body, ...(timestamp !== undefined && { timestamp }) });
       if (fd !== null) yield;
     }
     if (fd !== null) stream.check(fd, stat);
   } finally { if (fd !== null) fs.closeSync(fd); }
-  const idFromName = sessionIdFromFileName(file);
-  const headerTs = header ? parseTimestampMs(header.timestamp) : undefined;
   return {
-    id: header && header.id ? String(header.id) : idFromName,
-    path: file,
-    cwd: header && header.cwd ? String(header.cwd) : "",
-    name: name || null,
-    firstMessage,
-    messageCount: messages.length,
-    modified: new Date(stat.mtimeMs).toISOString(),
-    updatedAt: stat.mtimeMs,
-    sizeBytes: stat.size,
-    createdAt: headerTs !== undefined ? headerTs : stat.mtimeMs,
-    parentSession: header && header.parentSession ? String(header.parentSession) : null,
-    ...(lastModel ? { lastModel } : {}),
-    ...(lastThinkingLevel ? { lastThinkingLevel } : {}),
+    ...metadata,
     truncated: start > 0,
     omitted: start,
     messages: kept,
   };
 }
 
+// Text export is the visible conversation. Tool payloads, attachments,
+// internal instructions and summaries belong only in an explicit raw export.
 function conversationTextFromEntries(branch) {
   const parts = [];
   for (const entry of branch) {
-    if (!entry) continue;
-    if (entry.type === "message" && entry.message) {
-      const message = entry.message;
-      const role = message.role;
-      if (role === "user") {
-        const text = plainTextOf(message);
-        if (text) parts.push("[User]: " + text);
-      } else if (role === "assistant") {
-        const text = plainTextOf(message);
-        if (text) parts.push("[Assistant]: " + text);
-        const calls = Array.isArray(message.content)
-          ? message.content.filter((b) => b && b.type === "toolCall").map((b) => {
-            const args = b.arguments && typeof b.arguments === "object"
-              ? Object.entries(b.arguments).map(([k, v]) => k + "=" + JSON.stringify(v)).join(", ")
-              : "";
-            return String(b.name || "tool") + "(" + args + ")";
-          })
-          : [];
-        if (calls.length) parts.push("[Assistant tool calls]: " + calls.join("; "));
-      } else if (role === "toolResult") {
-        const text = plainTextOf(message);
-        if (text) parts.push("[Tool result]: " + text);
-      }
-    } else if (entry.type === "branch_summary" && entry.summary) {
-      parts.push("[Branch summary]: " + String(entry.summary));
-    } else if (entry.type === "compaction" && entry.summary) {
-      parts.push("[Compaction summary]: " + String(entry.summary));
-    }
+    if (entry?.type !== "message") continue;
+    const role = entry.message?.role;
+    if (role !== "user" && role !== "assistant") continue;
+    const text = plainTextOf(entry.message);
+    if (text) parts.push((role === "user" ? "[User]: " : "[Assistant]: ") + text);
   }
   return parts.join("\n\n");
 }
@@ -422,12 +402,16 @@ function appendSessionInfo(file, stat, line) {
     written = fs.writeSync(fd, data, 0, data.length);
     if (written !== data.length) throw new Error("Incomplete session name write");
     fs.fsyncSync(fd);
+    const after = fs.fstatSync(fd);
+    if (after.size !== stat.size + written || !stream.sameVersion(after, fs.lstatSync(file))) {
+      throw diskError("result_unknown", "Another process changed the file during the write");
+    }
   } catch (error) {
     // On a short write or sync error undo only a verifiable suffix from
     // this operation. Never truncate through another writer's append.
     if (written > 0) {
       try {
-        verifyAndTruncateAppended(fd, stat, data, written);
+        if (!verifyAndTruncateAppended(fd, stat, data, written)) throw new Error("Session changed");
       } catch {
         // On Windows, ftruncateSync (or positioned read) on an O_APPEND handle can fail.
         // Close it and retry on a non-append read/write ("r+") handle after re-verifying identity and bytes.
@@ -436,7 +420,9 @@ function appendSessionInfo(file, stat, line) {
         let truncFd = null;
         try {
           truncFd = fs.openSync(file, fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW || 0));
-          verifyAndTruncateAppended(truncFd, stat, data, written);
+          if (!verifyAndTruncateAppended(truncFd, stat, data, written)) throw new Error("Session changed");
+        } catch {
+          throw diskError("result_unknown", "The session write could not be verified");
         } finally {
           if (truncFd !== null) { try { fs.closeSync(truncFd); } catch {} }
         }
@@ -453,7 +439,7 @@ function renameSessionFileOnDisk(file, rawName, options = {}) {
 }
 
 function renameSessionFileAsync(file, rawName, options = {}) {
-  return stream.collectAsync(renameSteps(file, rawName, options));
+  return stream.collectAsync(renameSteps(file, rawName, options), options.current);
 }
 
 function* renameSteps(file, rawName, options) {
@@ -481,6 +467,7 @@ function* renameSteps(file, rawName, options) {
   } catch (err) {
     throw fsToDiskError(err, "rename");
   }
+  if (options.committed) return options.committed(parsed.header.id, file);
   const archive = yield* archiveSteps(file, {});
   archive.name = name;
   const session = manifestRow(archive);
@@ -497,66 +484,31 @@ function* renameSteps(file, rawName, options) {
 }
 
 function exportSessionFileOnDisk(file, rawFormat = "text", options = {}) {
-  const format = rawFormat === "jsonl" ? "jsonl" : rawFormat === "text" || rawFormat == null ? "text" : "";
-  if (!format) throw diskError("bad_args", "export_session_file format must be text or jsonl");
-  const requested = Number(options.maxBytes);
-  const maxBytes = Math.max(
-    16 * 1024,
-    Math.min(
-      SESSION_FILE_EXPORT_MAX_BYTES,
-      Number.isFinite(requested) && requested > 0 ? Math.floor(requested) : SESSION_FILE_EXPORT_DEFAULT_BYTES,
-    ),
-  );
-  let stat;
-  try {
-    stat = fs.statSync(file);
-  } catch (err) {
-    throw fsToDiskError(err, "export");
-  }
-  if (!stat.isFile()) throw diskError("bad_args", "export failed: not a regular file");
-  if (format === "jsonl" && stat.size > maxBytes) {
-    throw diskError(
-      "payload_too_large",
-      "Session file is " + formatBytes(stat.size) + ", exceeding the JSONL export limit of " + formatBytes(maxBytes) + "; increase the limit (max " + formatBytes(SESSION_FILE_EXPORT_MAX_BYTES) + ")",
-    );
-  }
-  if (format === "text" && stat.size > SESSION_FILE_TEXT_READ_MAX_BYTES) {
-    throw diskError(
-      "payload_too_large",
-      "Session file is " + formatBytes(stat.size) + ", exceeding the text export read limit of " + formatBytes(SESSION_FILE_TEXT_READ_MAX_BYTES) + "; use JSONL instead (limit " + formatBytes(maxBytes) + ")",
-    );
-  }
-  let raw;
-  try {
-    raw = fs.readFileSync(file, "utf8");
-  } catch (err) {
-    throw fsToDiskError(err, "export");
-  }
+  return stream.collect(exportSteps(file, rawFormat, options));
+}
+
+function exportSessionFileAsync(file, format, options) {
+  return stream.collectAsync(exportSteps(file, format, options), options.current);
+}
+
+function* exportSteps(file, format = "text", options) {
+  if (format !== "text" && format !== "jsonl") throw diskError("bad_args", "Choose text or JSONL");
+  const stat = fs.lstatSync(file);
+  if (!stat.isFile()) throw diskError("bad_args", "Not a regular session file");
+  const limit = format === "jsonl" ? SESSION_FILE_EXPORT_DEFAULT_BYTES : SESSION_FILE_TEXT_READ_MAX_BYTES;
+  if (stat.size > limit) throw diskError("payload_too_large", "Session exceeds the export limit");
+  const raw = yield* stream.contents(file, stat, true);
   const parsed = parseSessionRaw(raw, { strict: true, action: "export" });
   if (options.sessionId && options.sessionId !== parsed.header.id) {
-    throw diskError("session_switched", "The selected session file has changed. Refresh the list and try again.");
+    throw diskError("session_switched", "The selected session changed");
   }
   const text = format === "jsonl"
     ? raw
     : conversationTextFromEntries(buildActiveBranch(parsed.entries, { byId: parsed.byId, leafId: parsed.leafId }));
   const bytes = Buffer.byteLength(text, "utf8");
-  if (bytes > maxBytes) {
-    throw diskError(
-      "payload_too_large",
-      "Export result is " + formatBytes(bytes) + ", exceeding the limit of " + formatBytes(maxBytes) + "; increase maxBytes (max " + formatBytes(SESSION_FILE_EXPORT_MAX_BYTES) + ")",
-    );
-  }
-  return {
-    ok: true,
-    format,
-    sessionId: String(parsed.header.id),
-    sessionPath: file.replace(/\\/g, "/"),
-    text,
-    chars: text.length,
-    bytes,
-    totalBytes: stat.size,
-    truncated: false,
-  };
+  if (bytes > SESSION_FILE_EXPORT_DEFAULT_BYTES) throw diskError("payload_too_large", "Export exceeds 512 KiB");
+  options.ensureCurrent?.();
+  return { format, text, chars: text.length, bytes };
 }
 
 function forkSessionFileOnDisk(file, options = {}) {
@@ -564,7 +516,7 @@ function forkSessionFileOnDisk(file, options = {}) {
 }
 
 function forkSessionFileAsync(file, options = {}) {
-  return stream.collectAsync(forkSteps(file, options));
+  return stream.collectAsync(forkSteps(file, options), options.current);
 }
 
 // Only completed forks have .jsonl names. A scan or a concurrent Pi launch
@@ -672,8 +624,7 @@ function* forkSteps(file, options) {
   let outFd = null;
   let created = false;
   try {
-    sourceFd = fs.openSync(file, "r");
-    stream.check(sourceFd, stat);
+    sourceFd = stream.open(file, stat);
     if (position === "before" && targetEntry?.message?.role === "user") {
       targetEntry = stream.readEntry(sourceFd, targetEntry);
     }
@@ -711,6 +662,7 @@ function* forkSteps(file, options) {
     if (outFd !== null) { try { fs.closeSync(outFd); } catch {} }
   }
 
+  if (options.committed) return options.committed(newId, newFile);
   const archive = yield* archiveSteps(newFile, {});
   const session = manifestRow(archive);
   let forkText = null;
@@ -735,28 +687,52 @@ function* forkSteps(file, options) {
 function sessionIdFromFileName(file) {
   const base = String(file || "").split(/[\\/]/).pop().replace(/\.jsonl$/i, "");
   const id = base.replace(/^(?:\d+|\d{4}-\d{2}-\d{2}(?:T[\d:.-]+Z?)?)_/, "");
-  return /^[A-Za-z0-9_-]{1,200}$/.test(id) ? id : "";
+  return /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,128}$/.test(id) ? id : "";
 }
 
-function listSessionFiles(root, onIncomplete, excluded) {
-  const out = [];
+// Directory timestamps cache *names* only. Session content revisions
+// still come from the file on every pass. A second independent enumeration
+// is required before a scan may infer that an existing ID disappeared.
+function filesInFolder(dir, onIncomplete, cache) {
+  const readStamp = () => {
+    const stat = fs.lstatSync(dir, { bigint: true });
+    if (!stat.isDirectory()) throw diskError("bad_args", "Invalid history folder");
+    return [stat.dev, stat.ino, stat.mtimeNs, stat.ctimeNs].join("/");
+  };
+  const previous = cache?.previous?.get(dir);
+  const version = cache && readStamp();
+  if (previous && previous.version === version) {
+    cache.next.set(dir, previous);
+    return previous.files;
+  }
+  const files = [];
+  let valid = true;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.name.endsWith(".jsonl")) continue;
+    if (!entry.isFile()) { valid = false; onIncomplete?.(); continue; }
+    files.push(path.join(dir, entry.name));
+  }
+  if (cache && valid && readStamp() === version) cache.next.set(dir, { version, files });
+  return files;
+}
+
+function* sessionFolders(root, onIncomplete, excluded) {
   if (!root) throw diskError("bad_args", "No session directory");
   for (const dir of fs.readdirSync(root, { withFileTypes: true })) {
     if (excluded?.has(dir.name)) continue;
     if (dir.isSymbolicLink()) { onIncomplete?.(); continue; }
-    if (!dir.isDirectory()) continue;
-    const abs = path.join(root, dir.name);
-    let entries;
-    try { entries = fs.readdirSync(abs, { withFileTypes: true }); }
-    catch (error) {
+    if (dir.isDirectory()) yield path.join(root, dir.name);
+  }
+}
+
+function listSessionFiles(root, onIncomplete, excluded) {
+  const out = [];
+  for (const dir of sessionFolders(root, onIncomplete, excluded)) {
+    try {
+      for (const file of filesInFolder(dir, onIncomplete)) out.push(file);
+    } catch (error) {
       if (!onIncomplete) throw error;
       onIncomplete();
-      continue;
-    }
-    for (const entry of entries) {
-      if (!entry.name.endsWith(".jsonl")) continue;
-      if (!entry.isFile()) { onIncomplete?.(); continue; }
-      out.push(path.join(abs, entry.name));
     }
   }
   return out;
@@ -776,8 +752,8 @@ function manifestRow(archive) {
     firstMessage: archive.firstMessage,
     messageCount: archive.messageCount,
     sizeBytes: archive.sizeBytes,
-    createdAt: archive.createdAt,
-    updatedAt: archive.updatedAt,
+    createdAt: Math.max(0, Math.trunc(archive.createdAt || 0)),
+    updatedAt: Math.max(0, Math.trunc(archive.updatedAt || 0)),
     parentSession: archive.parentSession,
     ...(archive.lastModel ? { lastModel: archive.lastModel } : {}),
     ...(archive.lastThinkingLevel ? { lastThinkingLevel: archive.lastThinkingLevel } : {}),
@@ -789,8 +765,11 @@ module.exports = {
   TEXT_BUDGET,
   extractSessionModelMeta,
   readLibraryPreview,
+  readLibraryMetadata,
   readArchive,
   listSessionFiles,
+  filesInFolder,
+  sessionFolders,
   sessionIdFromFileName,
   defaultSessionRoot,
   manifestRow,
@@ -798,5 +777,6 @@ module.exports = {
   forkSessionFileAsync,
   renameSessionFileOnDisk,
   exportSessionFileOnDisk,
+  exportSessionFileAsync,
   forkSessionFileOnDisk,
 };

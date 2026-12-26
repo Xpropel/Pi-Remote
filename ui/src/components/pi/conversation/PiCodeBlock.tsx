@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState } from "react"
+import { Fragment, memo, useEffect, useRef, useState } from "react"
 import { GhostIconButton, SyntaxHighlight } from "@/components/kit"
 import { Check, Copy } from "@/components/kit/icons"
 import { cn } from "@/lib/utils"
@@ -61,21 +61,53 @@ export function PiHighlightTokens({ line }: { line: HighlightLine }) {
   )
 }
 
+// Stop scanning at the peek line. A long streaming fence can append thousands
+// of hidden lines while its entire visible prefix stays unchanged.
+function foldedCode(text: string, rows: number): string | null {
+  let start = 0
+  for (let i = 0; i < rows; i++) {
+    const line = text.indexOf("\n", start)
+    if (line < 0) return null
+    start = line + 1
+  }
+  if (start >= text.length) return null
+  const end = text.indexOf("\n", start)
+  return end < 0 ? text : text.slice(0, end)
+}
+
+const CodeLines = memo(function CodeLines({ text, lang, streaming }: { text: string; lang: string; streaming?: boolean }) {
+  const route = highlightRouteOf(lang)
+  // Minified files and very large expanded fences are still selectable and
+  // searchable. Avoid creating a DOM element for every token on a phone.
+  const highlight = text.length <= 32 * 1024
+  const viaShiki = route.via === "shiki" && !streaming && highlight
+  const shiki = useCachedHighlightLines(viaShiki ? text : null, viaShiki ? route.lang : null)
+  if (highlight && route.via === "kit") return <SyntaxHighlight block code={text} lang={route.lang} />
+  if (!shiki) return <code className={PLAIN_CODE}>{text}</code>
+  return (
+    <code data-highlight="shiki" className={PLAIN_CODE}>
+      {shiki.map((line, i) => (
+        <Fragment key={i}>
+          {i > 0 && "\n"}
+          <PiHighlightTokens line={line} />
+        </Fragment>
+      ))}
+    </code>
+  )
+})
+
 /**
  * Fenced code block inside replies (D07; composed from kit SyntaxHighlight and GhostIconButton).
  * Card geometry matches diff and terminal cards (PiCard): header = language label + copy button; collapses past 12 lines with expand chevron strip at bottom (inferred).
  * Code never wraps and scrolls horizontally (on phone too, preserving exact layout).
  */
-export function PiCodeBlock({ code, lang = "plain", foldAfter = 12, copied: copiedProp, static: staticProp, streaming, className }: PiCodeBlockProps) {
+export function PiCodeBlock({ code: text, lang = "plain", foldAfter = 12, copied: copiedProp, static: staticProp, streaming, className }: PiCodeBlockProps) {
   const isStatic = usePiStatic(staticProp)
-  const lines = code.replace(/\n$/, "").split("\n")
-  const foldable = lines.length > foldAfter
+  const peek = foldedCode(text, foldAfter)
+  const foldable = peek !== null
   const [open, setOpen] = useState(false)
   const clipped = foldable && !open
   const route = highlightRouteOf(lang)
-  const text = lines.join("\n")
-  const viaShiki = route.via === "shiki" && !streaming
-  const shiki = useCachedHighlightLines(viaShiki ? text : null, viaShiki ? route.lang : null)
   // Interactive: copy writes to clipboard (P5.4, P4 handoff) with checkmark for 1.2s; static reads `copied` prop only.
   const [copiedNow, setCopiedNow] = useState(false)
   const timer = useRef<number | undefined>(undefined)
@@ -111,20 +143,7 @@ export function PiCodeBlock({ code, lang = "plain", foldAfter = 12, copied: copi
           className={CODE_SCROLL}
           style={clipped ? { maxHeight: `calc(8px + ${foldAfter} * var(--cw-leading-code) + ${CARD_PEEK}px)`, overflowY: "hidden" } : undefined}
         >
-          {route.via === "kit" ? (
-            <SyntaxHighlight block code={text} lang={route.lang} />
-          ) : shiki ? (
-            <code data-highlight="shiki" className={PLAIN_CODE}>
-              {shiki.map((line, i) => (
-                <Fragment key={i}>
-                  {i > 0 && "\n"}
-                  <PiHighlightTokens line={line} />
-                </Fragment>
-              ))}
-            </code>
-          ) : (
-            <code className={PLAIN_CODE}>{text}</code>
-          )}
+          <CodeLines text={clipped ? peek : text} lang={lang} streaming={streaming} />
         </div>
         {clipped && <PiCardPeekFade />}
       </div>

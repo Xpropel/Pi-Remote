@@ -3,6 +3,8 @@
  * Builds on `settings`: room commands return settings docs, providers, models, MCP servers, skills, and templates, while getUsage returns a seeded ~1-year snapshot
  * so "Models & Sessions", "Extensions", and "Usage Activity" all show realistic content; dates anchor "today" to MOCK_NOW (+08:00) for deterministic screenshots.
  */
+import type { ProfileSettings } from "../../../../relay/data/contract.generated.ts"
+import { previewProfiles } from "../../../settings/dev/previewProfiles.ts"
 import { addDaysToDayKey } from "../../../usage/format.ts"
 import type { UsageDay, UsageSnapshotV1 } from "../../../usage/types.ts"
 import { BASE, MBP } from "../shared.ts"
@@ -91,24 +93,24 @@ function usageSnapshot(): UsageSnapshotV1 {
 
 const SNAPSHOT = usageSnapshot()
 
+const previewSettings = {
+  piRemote: { launcher: "hidden" as const, idleTimeoutMinutes: 0 },
+  defaultProvider: "anthropic",
+  defaultModel: "claude-sonnet-4-5",
+  defaultThinkingLevel: "medium",
+  hideThinkingBlock: false,
+  enableSkillCommands: true,
+  enableInstallTelemetry: true,
+  steeringMode: "one-at-a-time",
+  followUpMode: "one-at-a-time",
+  images: { blockImages: false, autoResize: true },
+  compaction: { enabled: true, reserveTokens: 16384, keepRecentTokens: 24576 },
+  modelThinkingLevels: { "claude-sonnet-4-5": "medium" },
+  packages: [],
+  extensions: [],
+} satisfies ProfileSettings
+
 const RESPONSES: Record<string, unknown> = {
-  get_settings: {
-    settings: {
-      defaultProvider: "anthropic",
-      defaultModel: "claude-sonnet-4-5",
-      defaultThinkingLevel: "medium",
-      hideThinkingBlock: false,
-      enableSkillCommands: true,
-      enableInstallTelemetry: true,
-      steeringMode: "one-at-a-time",
-      followUpMode: "one-at-a-time",
-      images: { blockImages: false, autoResize: true },
-      compaction: { enabled: true, reserveTokens: 16384, keepRecentTokens: 24576 },
-      modelThinkingLevels: { "claude-sonnet-4-5": "medium" },
-      packages: [],
-      extensions: [],
-    },
-  },
   get_provider_auth: {
     providers: [
       { id: "anthropic", displayName: "Anthropic", models: 3, configured: true, authSource: "stored" },
@@ -123,12 +125,6 @@ const RESPONSES: Record<string, unknown> = {
       { provider: "anthropic", id: "claude-haiku-4-5" },
       { provider: "39api", id: "deepseek-v4.1-flash" },
       { provider: "39api", id: "deepseek-v4.1" },
-    ],
-  },
-  get_mcp_servers: {
-    servers: [
-      { name: "github", transport: "stdio", exposure: "direct", enabled: true, connected: true, toolCount: 12 },
-      { name: "filesystem", transport: "stdio", exposure: "search", enabled: true, connected: false, toolCount: 5 },
     ],
   },
   get_commands: {
@@ -159,9 +155,10 @@ const fixture: PiLiveFixture = {
   note: "Populated Settings state: room commands return settings / providers / models / MCP / skills, getUsage returns a ~1-year snapshot; all demo values.",
   relay: {
     ...BASE,
+    ...previewProfiles(MBP.id, previewSettings),
     runCommand: async (command: string) => RESPONSES[command] ?? {},
     runDeviceCommand: async (_deviceId: string, command: string) => RESPONSES[command] ?? {},
-    getUsage: async (deviceId: string) => ({ type: "usage_snapshot", deviceId, available: true, snapshot: SNAPSHOT }),
+    getUsage: async (deviceId: string) => ({ deviceId, available: true, receivedAt: SNAPSHOT.generatedAt, stale: false, snapshot: { ...SNAPSHOT, deviceId } }),
   },
 }
 export default fixture

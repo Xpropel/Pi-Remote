@@ -291,6 +291,112 @@ describe("extension + attach.cjs: cwd suffix lookup and device-level get_file fo
     assert.throws(() => ext.readFileInRoot(root, "../secret.txt"), (e) => e.code === "cwd_not_allowed")
   })
 
+  test("extension and attach protect the current installation and actual private files, with ordinary templates and project names still readable", t => {
+    const root = fs.realpathSync.native(tmpDir("pi-private-files-"))
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+    const save = (name, content = "fixture") => {
+      const file = path.join(root, name)
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      fs.writeFileSync(file, content)
+      return file
+    }
+    const options = {
+      env: {}, deployRoot: root, agentDir: path.join(root, "custom-profile"),
+      keyFilePath: save("custom.identity"), envFile: save("private.profile"),
+    }
+    const blocked = [
+      "custom.identity", "private.profile", ".env", ".env.local", ".env.production", ".npmrc",
+      ".ssh/id_ed25519", ".aws/credentials", ".git/config", "relay/config.json", "data/rooms/notes.txt",
+      "custom-profile/auth.json", "custom-profile/settings.json", "custom-profile/models.json", "custom-profile/mcp.json",
+      "custom-profile/auth.json.bak", ".pi/settings.json", ".pi/mcp.json", ".pi/agent/models.json",
+      "pi-remote-credentials-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.tmp",
+    ]
+    const ordinary = ["config.json", "auth.json", "models.json", "docs/settings.json", "docs/relay/config.json",
+      "logs/report.jsonl", ".env.example", ".env.sample", ".env.template", "version.txt"]
+    for (const item of [...blocked, ...ordinary]) save(item)
+    save("history/mixed.jsonl", JSON.stringify({ type: "session", id: "mixed", cwd: root }) + "\n")
+    blocked.push("history/mixed.jsonl")
+    if (process.platform !== "win32") {
+      fs.symlinkSync(options.keyFilePath, path.join(root, "alias.txt"))
+      fs.symlinkSync(path.join(root, "custom-profile"), path.join(root, "another"))
+      fs.linkSync(options.keyFilePath, path.join(root, "linked.txt"))
+      fs.symlinkSync(save("other.txt"), path.join(root, "auth-link"))
+      options.attachFile = path.join(root, "auth-link")
+      blocked.push("alias.txt", "another/auth.json", "linked.txt", "other.txt")
+    }
+    for (const reader of [readFileCjs, ext.readFileInRoot]) {
+      const read = name => reader(root, name, process.platform, options)
+      for (const name of blocked) {
+        assert.throws(() => read(name), e => e.code === "fs_denied" && !e.message.includes(root), name)
+      }
+      for (const name of ordinary) assert.equal(read(name).data, "fixture", name)
+      save("a/same.txt")
+      save("b/same.txt")
+      assert.throws(() => read("same.txt"), { code: "not_found" })
+      assert.equal(read("a/same.txt").data, "fixture")
+      if (process.platform === "linux") assert.throws(() => read("Version.txt"), { code: "not_found" })
+    }
+  })
+
+  test("file preview refuses pipes before opening and rejects replacements during a read", { skip: process.platform === "win32" }, t => {
+    const root = fs.realpathSync.native(tmpDir("pi-file-race-"))
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+    const target = path.join(root, "note.txt")
+    const pipe = path.join(root, "pipe")
+    assert.equal(require("node:child_process").spawnSync("mkfifo", [pipe]).status, 0)
+    for (const reader of [readFileCjs, ext.readFileInRoot]) assert.throws(() => reader(root, pipe), { code: "unsupported" })
+    fs.writeFileSync(target, "old")
+    const original = fs.readSync
+    let swapped = false
+    fs.readSync = function (...args) {
+      const n = original.apply(this, args)
+      if (!swapped) {
+        swapped = true
+        fs.renameSync(target, target + ".old")
+        fs.writeFileSync(target, "new")
+      }
+      return n
+    }
+    try {
+      assert.throws(() => readFileCjs(root, "note.txt"), { code: "revision_conflict" })
+      assert.equal(swapped, true)
+    } finally { fs.readSync = original }
+    assert.equal(readFileCjs(root, "note.txt").data, "new")
+  })
+
+  test("prefetch respects protected paths, socket changes and same-size edits with restored mtime", async t => {
+    const root = fs.realpathSync.native(tmpDir("pi-private-prefetch-"))
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+    const note = path.join(root, "note.txt")
+    fs.writeFileSync(note, "first")
+    fs.writeFileSync(path.join(root, ".env"), "private contents")
+    fs.utimesSync(note, 50, 50)
+    const sent = []
+    const bridge = {
+      cwd: root, roomId: "session", authed: true, ws: {}, platform: process.platform,
+      roomKeyCache: new Map(), contentReady: () => false, send: frame => sent.push(frame),
+    }
+    const prefetch = async content => {
+      ext.bridgePrefetchMessageFiles(bridge, { role: "assistant", content })
+      await new Promise(resolve => setTimeout(resolve, 90))
+    }
+    const stale = prefetch("\x60note.txt\x60")
+    bridge.ws = {}
+    await stale
+    assert.equal(sent.length, 0)
+    await prefetch("\x60.env\x60 and \x60note.txt\x60")
+    assert.deepEqual(sent.map(frame => frame.file?.data), ["first"])
+    fs.writeFileSync(note, "other")
+    fs.utimesSync(note, 50, 50)
+    await prefetch("\x60note.txt\x60")
+    assert.deepEqual(sent.map(frame => frame.file?.data), ["first", "other"])
+    ext.bridgeInvalidateFileCacheForTool(bridge, { toolName: "write", args: { path: ".env" } })
+    assert.deepEqual(sent.at(-1).paths, [])
+    bridge.relayAuth = "key"
+    await prefetch("\x60note.txt\x60")
+    assert.equal(sent.length, 3, "a missing ACK must not enable plaintext prefetch")
+  })
+
   test("deploy/lib/read-file.cjs and attach.cjs onGetFile: allowlisted cwd, archived sessionId dir, and strict rejection", async (t) => {
     const projectDir = tmpDir("pi-proj-")
     const archivedDir = tmpDir("pi-arch-")
@@ -416,7 +522,7 @@ describe("relay/viewer.js: cwd/sessionId-aware get_file routing", () => {
     async function connect(role) {
       const client = wsClient(role === "local" ? relay.localPort : relay.viewerPort)
       await client.opened
-      client.send({ type: "auth", role, token: role === "local" ? relay.cfg.localToken : relay.cfg.viewerToken })
+      client.send({ type: "auth", proto: 5, role, token: role === "local" ? relay.cfg.localToken : relay.cfg.viewerToken })
       assert.equal((await client.wait((f) => f.type === "auth_result")).ok, true)
       return client
     }
@@ -427,7 +533,7 @@ describe("relay/viewer.js: cwd/sessionId-aware get_file routing", () => {
       return host
     }
     const attach = await connect("local")
-    attach.send({ type: "device_register", device: { id: deviceId, name: "host", platform: "linux", projects: [cwd] } })
+    attach.send({ type: "device_register", device: { sessionAccess: "all", requiresSealedContent: false, id: deviceId, name: "host", platform: "linux", projects: [cwd] } })
     await attach.wait((f) => f.type === "room_list")
     const a = await join("room-a")
     const viewer = await connect("viewer")
@@ -503,15 +609,15 @@ describe("relay/viewer.js: cwd/sessionId-aware get_file routing", () => {
     })
     await Promise.all([attachConn.opened, roomConn.opened, viewerConn.opened])
 
-    attachConn.send({ type: "auth", role: "local", token: LOCAL_TOK })
+    attachConn.send({ type: "auth", proto: 5, role: "local", token: LOCAL_TOK })
     await attachConn.wait((f) => f.type === "auth_result")
     attachConn.send({
       type: "device_register",
-      device: { id: DEV, name: "Workstation", platform: "darwin", projects: ["/work/a", "/work/b"], windowExpiresAt: Date.now() + 3600_000 },
+      device: { sessionAccess: "all", requiresSealedContent: false, id: DEV, name: "Workstation", platform: "darwin", projects: ["/work/a", "/work/b"], windowExpiresAt: Date.now() + 3600_000 },
     })
     await attachConn.wait((f) => f.type === "room_list")
 
-    roomConn.send({ type: "auth", role: "local", token: LOCAL_TOK })
+    roomConn.send({ type: "auth", proto: 5, role: "local", token: LOCAL_TOK })
     await roomConn.wait((f) => f.type === "auth_result")
     roomConn.send({
       type: "room_register",
@@ -519,9 +625,12 @@ describe("relay/viewer.js: cwd/sessionId-aware get_file routing", () => {
     })
     await roomConn.wait((f) => f.type === "room_registered")
 
-    viewerConn.send({ type: "auth", role: "viewer", token: VIEWER_TOK })
+    viewerConn.send({ type: "auth", proto: 5, role: "viewer", token: VIEWER_TOK })
     await viewerConn.wait((f) => f.type === "auth_result")
 
+    const row = { id: "sess-b", cwd: "/work/b", path: "/home/u/.pi/sessions/sess-b.jsonl",
+      name: "Archived", updatedAt: Date.now(), fileRevision: "confirmed" }
+    assert.equal(relay.index.applyManifest("admin", DEV, { full: true, sessions: [row], updatedAt: row.updatedAt }).ok, true)
     // 1. Request file in /work/b (no online room) -> routes to attachConn, never room-a
     viewerConn.send({
       type: "command",
@@ -594,7 +703,7 @@ describe("UI wiring contracts: PiProse / PiFilePane / PaneContainer / Transcript
     const transcript = readSource("ui/src/pi/containers/TranscriptContainer.tsx")
     assert.match(transcript, /fileRefChoices\(path, itemsRef\.current, origin\)/)
 
-    const relay = readSource("ui/src/relay/useRelay.ts")
+    const relay = readSource("ui/src/relay/useRelayFilePreview.ts")
     assert.match(relay, /runDeviceCommand\(deviceId, "get_file", args\)/)
   })
 })
@@ -760,7 +869,7 @@ describe("relay 5-minute ephemeral file cache and auto-prefetch (relay/fileCache
     t.after(() => { localConn.close(); viewerConn.close() })
     await Promise.all([localConn.opened, viewerConn.opened])
 
-    localConn.send({ type: "auth", role: "local", token: LOCAL_TOK })
+    localConn.send({ type: "auth", proto: 5, role: "local", token: LOCAL_TOK })
     await localConn.wait((f) => f.type === "auth_result")
     localConn.send({
       type: "room_register",
@@ -768,7 +877,7 @@ describe("relay 5-minute ephemeral file cache and auto-prefetch (relay/fileCache
     })
     await localConn.wait((f) => f.type === "room_registered")
 
-    viewerConn.send({ type: "auth", role: "viewer", token: VIEWER_TOK })
+    viewerConn.send({ type: "auth", proto: 5, role: "viewer", token: VIEWER_TOK })
     await viewerConn.wait((f) => f.type === "auth_result")
 
     // 1. Auto-prefetch file referenced by model (file_cache_put)

@@ -15,6 +15,7 @@ class ScheduleStore {
   constructor(accountsDir, opts = {}) {
     this.dir = accountsDir ? path.resolve(accountsDir) : null;
     this._isDeleted = opts.isDeleted;
+    this._access = opts.access;
     this._now = typeof opts.now === "function" ? opts.now : Date.now;
     /** accountId -> Map<id, entry>, lazy-loaded */
     this._accounts = new Map();
@@ -57,6 +58,13 @@ class ScheduleStore {
         this._pendingWrites.add(accountId);
         continue;
       }
+      // Scope changes can be committed just before a stop or crash.
+      // Reconcile the persisted target before considering any delivery.
+      if (this._applyAccess(entry, now)) this._pendingWrites.add(accountId);
+      if (entry.retireReason === "access_changed") {
+        bucket.set(entry.id, entry);
+        continue;
+      }
       // The relay can finish reading this table after a device has already
       // returned. A past heartbeat still belongs to the offline interval.
       if (entry.kind === "every" && entry.state === "armed" && !entry.deliveryPending && entry.nextAt < now) {
@@ -93,6 +101,7 @@ class ScheduleStore {
       const record = persistOf(entry);
       // Only the store needs a retry key. Never include it in lists, updates or acks.
       if (entry.creationKey) record.creationKey = entry.creationKey;
+      if (entry._accessRevision) record.accessRevision = entry._accessRevision;
       // Disk only. A crash or a failed post-dispatch write must not replay a
       // prompt that may already have reached the host.
       if (entry._unconfirmedFire) record.unconfirmedFire = entry._unconfirmedFire;
@@ -274,6 +283,11 @@ class ScheduleStore {
       createdAt: now,
       stateAt: now,
     };
+    if (this._access && entry.deviceId) {
+      const access = this._access(entry);
+      if (!access.shared) return null;
+      if (access.revision) entry._accessRevision = access.revision;
+    }
     if (fields.creationKey) entry.creationKey = fields.creationKey;
     if (fields.kind === "once") entry.at = fields.at;
     else entry.intervalMs = fields.intervalMs;
@@ -300,14 +314,14 @@ class ScheduleStore {
 
   findCreation(accountId, key, now) {
     for (const entry of this._load(accountId).values()) {
-      if (entry.creationKey === key && !pastRetention(entry, now)) return entry;
+      if (entry.retireReason !== "access_changed" && entry.creationKey === key && !pastRetention(entry, now)) return entry;
     }
     return null;
   }
 
   get(accountId, id) {
     const entry = this._load(accountId).get(id);
-    return entry && !pastRetention(entry, this._now()) ? entry : null;
+    return entry && entry.retireReason !== "access_changed" && !pastRetention(entry, this._now()) ? entry : null;
   }
 
   /** Look up a schedule across all loaded accounts (for remote_message_failed correlation / room retirement). */
@@ -317,6 +331,37 @@ class ScheduleStore {
       if (entry) return entry;
     }
     return null;
+  }
+
+  // Keep a withdrawn job only for the normal terminal retention period.
+  // Never expose its body, revive an old handoff, or reinterpret a wider
+  // project list as consent to run a prompt queued under an earlier grant.
+  _applyAccess(entry, now) {
+    if (!this._access || entry.retireReason === "access_changed") return false;
+    const access = this._access(entry);
+    if (access.shared && (!access.fenced || !entry._accessRevision ||
+        entry._accessRevision === access.revision || entry._accessRevision === access.previous)) {
+      if (!access.revision || entry._accessRevision === access.revision) return false;
+      entry._accessRevision = access.revision;
+      return true;
+    }
+    entry.state = "retired";
+    entry.retireReason = "access_changed";
+    entry.stateAt = now;
+    entry._firing = null;
+    for (const flag of ["deliveryPending", "_checkReceiptUntil", "_restoreAlert", "_interrupted",
+      "_unconfirmedFire", "_canceledFire", "_confirmedFire", "_cancelPending"]) delete entry[flag];
+    return true;
+  }
+
+  restrict(accountId, deviceId) {
+    const now = this._now();
+    let changed = false;
+    for (const entry of this._load(accountId).values()) {
+      if (entry.deviceId && entry.deviceId !== deviceId) continue;
+      if (this._applyAccess(entry, now)) changed = true;
+    }
+    if (changed) this.saveUpdate(accountId);
   }
 
   /** Drop all matching entries in one write. A late command callback must not restore a purged timer. */
@@ -356,7 +401,7 @@ class ScheduleStore {
     const bucket = this._load(accountId);
     const out = [];
     for (const entry of bucket.values()) {
-      if (entry.roomId !== roomId) continue;
+      if (entry.roomId !== roomId || entry.retireReason === "access_changed") continue;
       if (pastRetention(entry, now)) continue;
       out.push(wireOf(entry));
     }
@@ -369,6 +414,7 @@ class ScheduleStore {
     const out = [];
     for (const accountId of this._knownAccounts()) {
       for (const entry of this._accounts.get(accountId).values()) {
+        if (entry.retireReason === "access_changed") continue;
         if (entry.state === "armed" || (includePending && entry.deliveryPending) || (includeRecovery && (entry._checkReceiptUntil || entry._restoreAlert))) out.push(entry);
       }
     }

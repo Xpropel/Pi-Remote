@@ -32,9 +32,33 @@ export function isDesktopBreakpoint(bp: Breakpoint): bp is DesktopBreakpoint {
   return bp === "md" || bp === "lg" || bp === "xl" || bp === "2xl"
 }
 
+// React may verify a snapshot many times during one streaming update.
+// Reading innerWidth at each verification can synchronously lay out the
+// entire conversation. Refresh once per resize while readers are active.
+const widthListeners = new Set<() => void>()
+let observedWidth: number | undefined
+const widthSnapshot = () => observedWidth ?? window.innerWidth
+
+function resized() {
+  const next = window.innerWidth
+  if (next === observedWidth) return
+  observedWidth = next
+  for (const listener of widthListeners) listener()
+}
+
 const WIDTH_SUBSCRIBE = (listener: () => void) => {
-  window.addEventListener("resize", listener)
-  return () => window.removeEventListener("resize", listener)
+  if (!widthListeners.size) {
+    observedWidth = window.innerWidth
+    window.addEventListener("resize", resized)
+  }
+  widthListeners.add(listener)
+  return () => {
+    widthListeners.delete(listener)
+    if (!widthListeners.size) {
+      window.removeEventListener("resize", resized)
+      observedWidth = undefined
+    }
+  }
 }
 
 const COMPACT_HEIGHT_QUERY = "(max-height: 559px)"
@@ -52,7 +76,7 @@ const HEIGHT_SUBSCRIBE = (listener: () => void) => {
 export function useViewport(): { width: number; bp: Breakpoint; desktop: boolean; compactHeight: boolean } {
   const width = useSyncExternalStore(
     WIDTH_SUBSCRIBE,
-    () => window.innerWidth,
+    widthSnapshot,
     () => 1280,
   )
   const compactHeight = useSyncExternalStore(
@@ -68,7 +92,7 @@ export function useViewport(): { width: number; bp: Breakpoint; desktop: boolean
 export function useDesktop(): boolean {
   const desktop = useSyncExternalStore(
     WIDTH_SUBSCRIBE,
-    () => isDesktop(window.innerWidth),
+    () => isDesktop(widthSnapshot()),
     () => true,
   )
   return desktop
@@ -76,6 +100,6 @@ export function useDesktop(): boolean {
 
 /** Derived value depending only on width; refreshes snapshot when dependency changes. */
 export function useWidthValue<T>(read: (width: number) => T): T {
-  const getSnapshot = useCallback(() => read(window.innerWidth), [read])
+  const getSnapshot = useCallback(() => read(widthSnapshot()), [read])
   return useSyncExternalStore(WIDTH_SUBSCRIBE, getSnapshot, () => read(1280))
 }

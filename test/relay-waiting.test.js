@@ -2,6 +2,7 @@
 // Boots a real relay on port 0 and verifies room_list fields, room_waiting broadcast and cap gating,
 // same-tick coalescing, offline clearing, ui_prompt fallback, auth_result.rooms, and stripped device-window views.
 "use strict";
+const { observeRoster, rosterQuery } = require("./helpers/observe-roster.cjs");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -15,8 +16,8 @@ const LOCAL_TOKEN = "test-local-token-2f8c1d";
 const VIEWER_TOKEN = "test-viewer-token-7a3b9e";
 const R1 = "room-wait-1";
 const R2 = "room-wait-2";
-// Modern web viewer handshake caps: room.dialogs, dialog.respond, plus existing err.v4
-const NEW_CAPS = ["err.v4", "msg.cid", "dialog.respond", "room.dialogs"];
+// Modern web viewer handshake caps: room.dialogs, dialog.respond, plus existing err.v5
+const NEW_CAPS = ["err.v5", "msg.cid", "dialog.respond", "room.dialogs"];
 
 function tmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "pi-remote-waiting-"));
@@ -43,8 +44,9 @@ function client(port) {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/`);
   const frames = [];
   const waiters = [];
+  const observe = observeRoster()
   ws.on("message", (data) => {
-    const msg = JSON.parse(data.toString());
+    const msg = observe(JSON.parse(data.toString()));
     frames.push(msg);
     for (const w of [...waiters]) {
       if (!w.pred(msg)) continue;
@@ -93,7 +95,7 @@ function client(port) {
 async function extensionRoom(relay, roomId, { deviceId, label = roomId, cwd = "/tmp" } = {}) {
   const c = client(relay.localPort);
   await c.opened;
-  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN });
+  c.send({ type: "auth", proto: 5, role: "local", token: LOCAL_TOKEN });
   await c.type("auth_result");
   const room = { id: roomId, label, cwd, epoch: 1, instance: "inst-" + roomId };
   if (deviceId) room.deviceId = deviceId;
@@ -106,7 +108,7 @@ async function extensionRoom(relay, roomId, { deviceId, label = roomId, cwd = "/
 async function viewer(relay, caps) {
   const v = client(relay.viewerPort);
   await v.opened;
-  const hello = { type: "auth", role: "viewer", token: VIEWER_TOKEN };
+  const hello = { type: "auth", proto: 5, role: "viewer", token: VIEWER_TOKEN };
   if (Array.isArray(caps)) hello.caps = caps;
   v.send(hello);
   const auth = await v.type("auth_result");
@@ -118,9 +120,9 @@ async function viewer(relay, caps) {
 async function deviceWindow(relay, device) {
   const w = client(relay.localPort);
   await w.opened;
-  w.send({ type: "auth", role: "local", token: LOCAL_TOKEN });
+  w.send({ type: "auth", proto: 5, role: "local", token: LOCAL_TOKEN });
   await w.type("auth_result");
-  w.send({ type: "device_register", device });
+  w.send({ type: "device_register", device: { sessionAccess: "all", ...device } });
   return w;
 }
 
@@ -257,7 +259,7 @@ test("legacy viewer without room.dialogs receives no room_waiting and no new ros
   t.after(() => relay.close());
   const r1 = await extensionRoom(relay, R1);
   t.after(() => r1.close());
-  const { v, auth } = await viewer(relay, ["err.v4"]); // legacy viewer
+  const { v, auth } = await viewer(relay, ["err.v5"]); // legacy viewer
   t.after(() => v.close());
 
   const authed = auth.rooms.find((r) => r.id === R1);
@@ -265,8 +267,8 @@ test("legacy viewer without room.dialogs receives no room_waiting and no new ros
   assert.equal(Object.prototype.hasOwnProperty.call(authed, "waiting"), false);
   assert.equal(Object.prototype.hasOwnProperty.call(authed, "waitingPrompt"), false);
 
-  v.send({ type: "list_rooms" });
-  const list = await v.type("room_list");
+  v.send(rosterQuery());
+  const list = await v.type("roster");
   const listed = list.rooms.find((r) => r.id === R1);
   assert.ok(listed);
   assert.equal(Object.prototype.hasOwnProperty.call(listed, "waiting"), false);
@@ -282,7 +284,7 @@ test("viewer without dialog.respond has waiting[].answerable stripped in both li
   t.after(() => relay.close());
   const r1 = await extensionRoom(relay, R1);
   t.after(() => r1.close());
-  const { v, auth } = await viewer(relay, ["err.v4", "room.dialogs"]); // summaries only, no respond cap
+  const { v, auth } = await viewer(relay, ["err.v5", "room.dialogs"]); // summaries only, no respond cap
   t.after(() => v.close());
 
   r1.send({ type: "event", room: R1, event: dialogOpen("dlg-ro", { answerable: true }) });
@@ -291,10 +293,9 @@ test("viewer without dialog.respond has waiting[].answerable stripped in both li
   assert.equal("answerable" in w.waiting[0], false, "omit answerable without dialog.respond");
 
   r1.send({ type: "event", room: R1, event: dialogOpen("dlg-ro2", { answerable: false }) });
-  await new Promise((resolve) => setTimeout(resolve, 100));
-  // Lists (auth_result / list_rooms) also filter by connection caps
-  v.send({ type: "list_rooms" });
-  const list = await v.type("room_list");
+  await v.type("room_waiting", f => f.waiting?.length === 2);
+  v.send(rosterQuery("both"));
+  const list = await v.type("roster", f => f.id === "both");
   const listed = list.rooms.find((r) => r.id === R1);
   assert.equal(listed.waiting.length, 2);
   for (const item of listed.waiting) assert.equal("answerable" in item, false);
@@ -405,16 +406,17 @@ test("room.storage: retry status follows the viewer capability without sharing i
   const target = msg => msg.rooms.find(r => r.id === R1);
   assert.equal(target(compat.auth).writePending, undefined);
   assert.equal(target(next.auth).writePending, true);
-  relay.rooms.broadcastRoomList();
-  const compatList = await compat.v.type("room_list");
-  const nextList = await next.v.type("room_list");
+  compat.v.send(rosterQuery());
+  next.v.send(rosterQuery());
+  const compatList = await compat.v.type("roster");
+  const nextList = await next.v.type("roster");
   assert.equal(target(compatList).writePending, undefined);
   assert.ok(Array.isArray(compatList.inbox));
   assert.equal(target(nextList).writePending, true);
-  assert.equal(nextList.inbox, undefined);
+  assert.deepEqual(nextList.inbox, []);
   store._appendBatch = original;
   store.flushAll();
-  await next.v.type("room_list", msg => !target(msg)?.writePending);
+  await next.v.type("roster", msg => !target(msg)?.writePending);
 });
 
 test("receipt warnings follow the affected room and clear on retry even with transcripts disabled", async t => {
@@ -445,7 +447,7 @@ test("receipt warnings follow the affected room and clear on retry even with tra
     return rename(from, to);
   };
   report("unsaved");
-  const pending = await v.type("room_list", f => row(f)?.receiptState === "pending");
+  const pending = await v.type("roster", f => row(f)?.receiptState === "pending");
   assert.equal(row(pending, R2).receiptState, undefined);
   assert.equal(row(pending).writePending, undefined);
   const compat = await viewer(relay, ["room.inbox"]);
@@ -455,15 +457,15 @@ test("receipt warnings follow the affected room and clear on retry even with tra
   assert.equal(row(modern.auth).receiptState, "pending");
   fs.renameSync = rename;
   receipts.retry();
-  await v.type("room_list", f => row(f) && !row(f).receiptState);
+  await v.type("roster", f => row(f) && !row(f).receiptState);
   const saved = fs.readFileSync(file);
   fs.writeFileSync(file, "{incomplete");
   report("unreadable");
-  await v.type("room_list", f => row(f)?.receiptState === "unavailable");
+  await v.type("roster", f => row(f)?.receiptState === "unavailable");
   assert.equal(fs.readFileSync(file, "utf8"), "{incomplete");
   fs.writeFileSync(file, saved);
   receipts.retry();
-  await v.type("room_list", f => row(f) && !row(f).receiptState);
+  await v.type("roster", f => row(f) && !row(f).receiptState);
   assert.equal(JSON.parse(fs.readFileSync(file)).entries.length, 2);
   assert.ok(compat.v.frames.filter(f => f.rooms).every(f => !row(f)?.receiptState));
 });

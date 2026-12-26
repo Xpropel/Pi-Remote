@@ -4,7 +4,7 @@
  */
 import { useCallback, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from "react"
 import { watchRelaySocket } from "./heartbeat.ts"
-import type { RelayQueries, SendRelayQuery } from "./relayQueries.ts"
+import type { RelayActions, SendRelayAction } from "./relayActions.ts"
 import type { CommandChannel } from "./commands.ts"
 import {
   RelayError,
@@ -36,7 +36,7 @@ export interface UseRelayConnectionOpsArgs {
   devicesRef: MutableRefObject<Device[]>
   expectedSessionFileRef: MutableRefObject<string | null>
   switchTicketRef: MutableRefObject<number>
-  queriesRef: MutableRefObject<RelayQueries>
+  actionsRef: MutableRefObject<RelayActions>
   identityCoreRef: MutableRefObject<ViewerIdentityCore | null>
   keyAuthBlockedFpRef: MutableRefObject<string | null>
   pairLookupStashRef: MutableRefObject<{ code: string; info: PairLookupInfo } | null>
@@ -61,7 +61,7 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
     roomRef,
     expectedSessionFileRef,
     switchTicketRef,
-    queriesRef,
+    actionsRef,
     identityCoreRef,
     keyAuthBlockedFpRef,
     pairLookupStashRef,
@@ -73,17 +73,17 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
     setNotice,
   } = args
 
-  const settleQuery = useCallback(
-    (id: string, msg: Record<string, unknown> | null, error: Error | null) => queriesRef.current.settle(id, msg, error),
-    [queriesRef],
+  const settleAction = useCallback(
+    (id: string, msg: Record<string, unknown> | null, error: Error | null) => actionsRef.current.settle(id, msg, error),
+    [actionsRef],
   )
-  const rejectQueries = useCallback(
-    (error: Error, onlyId?: string) => queriesRef.current.reject(error, onlyId),
-    [queriesRef],
+  const rejectActions = useCallback(
+    (error: Error) => actionsRef.current.reject(error),
+    [actionsRef],
   )
-  const sendQuery: SendRelayQuery = useCallback(
-    (frame, signal) => queriesRef.current.send(authedRef.current ? wsRef.current : null, channel, frame, signal),
-    [authedRef, channel, queriesRef, wsRef],
+  const sendAction: SendRelayAction = useCallback(
+    (frame, signal) => actionsRef.current.send(authedRef.current ? wsRef.current : null, channel, frame, signal),
+    [authedRef, channel, actionsRef, wsRef],
   )
 
   const socketWatchRef = useRef<ReturnType<typeof watchRelaySocket> | null>(null)
@@ -120,9 +120,8 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
       clearLiveState()
       // Suspend in-flight commands: same relay process returns result via dedupeKey after reconnect without re-executing
       channel.disconnected()
-      // Fail pending queries (get_sessions, etc.) immediately instead of waiting 10s to time out
-      // and misclassifying an empty device list as a legacy relay
-      rejectQueries(new RelayError("offline", t("Connection disconnected")))
+      // An interrupted write has an unknown outcome.
+      rejectActions(new RelayError("offline", t("Connection disconnected")))
       if (!tokenRef.current) {
         setStatus(t("Not connected"))
         setRetryAt(null)
@@ -142,7 +141,7 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
       reconnectRef.current = window.setTimeout(() => connectRef.current(), wait)
     }
     socketWatchRef.current = watchRelaySocket(ws, () => authedRef.current, disconnected)
-  }, [authedRef, backoffRef, channel, connectRef, genRef, rejectQueries, setAuthed,
+  }, [authedRef, backoffRef, channel, connectRef, genRef, rejectActions, setAuthed,
     setRetryAt, setRetryCount, setStatus, setTrying, stopRef, tokenRef, wsRef])
 
   const reconnect = useCallback(
@@ -192,13 +191,13 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
       pairLookupStashRef.current = null
       const seq = ++pairLookupSeq.current
       const generation = genRef.current
-      const data = await sendQuery(pairLookupFrame(code))
+      const data = await sendAction(pairLookupFrame(code))
       if (seq !== pairLookupSeq.current || generation !== genRef.current) throw new RelayError("closed", t("Connection closed"))
       const info = parsePairLookup(data)
       pairLookupStashRef.current = { code, info }
       return info
     },
-    [genRef, sendQuery, pairLookupStashRef],
+    [genRef, sendAction, pairLookupStashRef],
   )
 
   const enableViewerIdentity = useCallback(async (registrationToken?: string) => {
@@ -231,9 +230,9 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
   )
 
   return {
-    settleQuery,
-    rejectQueries,
-    sendQuery,
+    settleAction,
+    rejectActions,
+    sendAction,
     reconnect, bindDisconnect, clearConnectionHandlers, suspendConnection,
     reconnectNow,
     checkSwitchedRoom,

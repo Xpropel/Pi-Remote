@@ -192,7 +192,7 @@ function canonicalJson(value) {
 
 /**
  * adminSig payload (design §7; the canonicalization is fixed here and documented in
- * protocol/v4.json under crypto.auth): utf8("pi-remote-admin-v1") || utf8(frame.type) ||
+ * protocol/v5.json under crypto.auth): utf8("pi-remote-admin-v1") || utf8(frame.type) ||
  * utf8(canonicalJson(frame without the adminSig / adminToken / type / id fields)).
  * The id field is excluded because it is a transport correlation handle, not
  * management intent: the web transports stamp the request id onto the frame AFTER
@@ -291,4 +291,4 @@ function checkDeviceToken(index, devices, config, deviceId, token) {
   return { ok: true, accountId };
 }
 
-module.exports = { PAIR_FAIL_WINDOW_MS, PAIR_FAIL_MAX, PAIR_FAIL_SOURCES_MAX, PAIR_CODES_MAX, sha256hex, newPairCode, formatPairCode, normalizePairCode, pairCheckDigits, pairCheckDigitsV2, b64buf, ed25519PubKey, p256PubKey, verifyEd25519, verifyP256, cleanPubKeys, cleanPairKeys, cleanViewerPubKeys, popPayload, authPayload, keyUpdatePayload, adminPayload, pairSourceBlocked, notePairFailure, requestSource, checkDeviceToken };
+module.exports = { canonicalJson, PAIR_FAIL_WINDOW_MS, PAIR_FAIL_MAX, PAIR_FAIL_SOURCES_MAX, PAIR_CODES_MAX, sha256hex, newPairCode, formatPairCode, normalizePairCode, pairCheckDigits, pairCheckDigitsV2, b64buf, ed25519PubKey, p256PubKey, verifyEd25519, verifyP256, cleanPubKeys, cleanPairKeys, cleanViewerPubKeys, popPayload, authPayload, keyUpdatePayload, adminPayload, pairSourceBlocked, notePairFailure, requestSource, checkDeviceToken };

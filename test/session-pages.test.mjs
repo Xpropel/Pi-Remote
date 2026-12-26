@@ -2,13 +2,24 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { openDataRelay, sessionRows } from "./helpers/data-relay.mjs"
 
+import { isResultFrame } from "../protocol/personal.mts"
+
+const readIndex = peer => async (params = {}) => {
+  const op = Object.hasOwn(params, "query") ? "sessions.search" : "sessions.list"
+  const reply = await peer.request(op, { deviceId: "pc", ...params })
+  assert.ok(isResultFrame(reply), "typed " + op + " result")
+  assert.equal(reply.op, op)
+  assert.ok(reply.id)
+  return reply.ok ? reply.data : reply.error
+}
+
 async function setup(t, count = 257, options = {}) {
   const fixture = await openDataRelay(options)
   t.after(fixture.close)
   const rows = sessionRows(count)
   fixture.populate(rows, 1)
-  const viewer = await fixture.connect(["session.pages"])
-  return { ...fixture, rows, viewer, query: viewer.query }
+  const viewer = await fixture.connect()
+  return { ...fixture, rows, viewer, query: readIndex(viewer) }
 }
 
 test("viewer pages traverse every tied row once and revalidate without a payload", async t => {
@@ -35,19 +46,18 @@ test("viewer pages traverse every tied row once and revalidate without a payload
   assert.equal(page.nextCursor, null)
   assert.deepEqual(ids, rows.map(row => row.id))
   const unchanged = await query({ ifRevision: first.revision })
-  assert.equal(unchanged.unchanged, true)
+  assert.equal(unchanged.kind, "unchanged")
   assert.equal(unchanged.nextCursor, first.nextCursor)
   assert.equal(unchanged.total, first.total)
   assert.ok(!("sessions" in unchanged))
-  const legacy = await connect()
-  const old = await legacy.query({ cursor: first.nextCursor, limit: 3 })
-  assert.deepEqual(Object.keys(old).sort(), ["deviceId", "id", "sessions", "truncated", "type"])
-  assert.equal(old.sessions.length, 200)
-  assert.equal(old.truncated, true)
-  assert.ok(!("lastModel" in old.sessions[0]))
+  const next = await readIndex(await connect())({ cursor: first.nextCursor, limit: 3 })
+  assert.equal(next.kind, "page")
+  assert.equal(next.sessions.length, 3)
+  assert.equal(next.truncated, true)
+  assert.deepEqual(next.sessions[0].lastModel, rows[200].lastModel)
 })
 
-test("pending removal does not consume a page slot, even with the old protocol", async t => {
+test("pending removal does not consume a page slot for either viewer", async t => {
   const { rows, relay, query, connect } = await setup(t, 5, { maxSessionsListed: 2 })
   const before = await query()
   const ids = [rows[0].id, rows[2].id]
@@ -59,7 +69,7 @@ test("pending removal does not consume a page slot, even with the old protocol",
   const after = await query({ ifRevision: before.revision })
   assert.equal(after.total, 3)
   assert.deepEqual(after.sessions.map(r => r.id), [rows[1].id, rows[3].id])
-  assert.deepEqual((await (await connect()).query()).sessions.map(r => r.id), [rows[1].id, rows[3].id])
+  assert.deepEqual((await readIndex(await connect())()).sessions.map(r => r.id), [rows[1].id, rows[3].id])
   assert.equal(cleanup.finish("pc", ids, "admin"), true)
   assert.equal((await query({ cursor: after.nextCursor })).code, "stale_cursor")
   assert.equal((await query()).total, 5)
@@ -69,14 +79,13 @@ test("only a committed change invalidates the cached order, including removals, 
   const { rows, relay, query } = await setup(t, 5)
   const { index, rooms } = relay
   const first = await query({ limit: 2 })
-  const sorted = index.orderedSessions("admin", "pc")
-  assert.ok(Object.isFrozen(sorted))
+  const sorted = index.sessionRevision("admin", "pc")
   const update = row => index.applyManifest("admin", "pc", { sessions: [row], updatedAt: 100001 })
   assert.equal(update(rows[1]).written, 0)
-  assert.equal(index.orderedSessions("admin", "pc"), sorted)
-  assert.ok((await query({ ifRevision: first.revision })).unchanged)
+  assert.equal(index.sessionRevision("admin", "pc"), sorted)
+  assert.ok((await query({ ifRevision: first.revision })).kind === "unchanged")
   assert.equal(update({ ...rows[4], updatedAt: 100001, name: "Moved" }).written, 1)
-  assert.notEqual(index.orderedSessions("admin", "pc"), sorted)
+  assert.notEqual(index.sessionRevision("admin", "pc"), sorted)
   assert.equal((await query({ cursor: first.nextCursor })).code, "stale_cursor")
   const moved = await query({ ifRevision: first.revision, limit: 2 })
   assert.equal(moved.sessions[0].name, "Moved")
@@ -95,10 +104,12 @@ test("only a committed change invalidates the cached order, including removals, 
 })
 
 test("cursors are device-scoped, the socket owns the account and query failures stay correlated", async t => {
-  const { populate, relay, rows, query } = await setup(t, 5)
+  const { populate, relay, rows, query, viewer } = await setup(t, 5)
   populate(rows, 0, "phone")
+  await viewer.call("roster.get")
   populate([{ id: "private", name: "other account" }], 0, "pc", "other")
-  const first = await query({ limit: 1, accountId: "other" })
+  assert.equal((await query({ limit: 1, accountId: "other" })).code, "bad_args")
+  const first = await query({ limit: 1 })
   assert.equal(first.sessions[0].id, rows[0].id)
   assert.equal((await query({ deviceId: "phone", cursor: first.nextCursor })).code, "stale_cursor")
   assert.equal((await query({ deviceId: "absent" })).code, "no_device")
@@ -106,17 +117,15 @@ test("cursors are device-scoped, the socket owns the account and query failures 
     { cursor: {} }, { cursor: first.nextCursor, ifRevision: first.revision }, { ifRevision: 123 }]) {
     const error = await query(invalid)
     assert.equal(error.code, "bad_args")
-    assert.equal(error.deviceId, "pc")
-    assert.ok(error.id)
+    assert.equal(error.retryable, false)
   }
   const get = relay.index.getDeviceRow
   relay.index.getDeviceRow = () => { throw new Error("do not expose disk path") }
   const failure = await query()
   relay.index.getDeviceRow = get
-  assert.equal(failure.type, "error")
   assert.equal(failure.code, "server_error")
   assert.equal(failure.retryable, true)
-  assert.equal(failure.deviceId, "pc")
+  assert.ok(!("deviceId" in failure))
   assert.doesNotMatch(failure.message, /disk path/)
   assert.equal((await query()).total, 5)
 })
@@ -124,15 +133,15 @@ test("cursors are device-scoped, the socket owns the account and query failures 
 test("byte-limited pages advance from the first unsent UTF-8 row, with a terminal error for an indivisible row", async t => {
   const { relay, query, rows, connect } = await setup(t, 27, { viewerMaxBufferBytes: 4800 })
   relay.index.applyManifest("admin", "pc", { sessions: rows.map(r => ({ ...r, name: "你好".repeat(128) })), updatedAt: 100001 })
-  const old = await (await connect()).query()
-  assert.equal(old.type, "session_list")
+  const old = await readIndex(await connect())()
+  assert.equal(old.kind, "page")
   assert.equal(old.truncated, true)
   assert.ok(old.sessions.length > 0 && Buffer.byteLength(JSON.stringify(old)) <= 4800)
   const seen = []
   let cursor
   do {
     const page = await query({ cursor })
-    assert.equal(page.type, "session_list")
+    assert.equal(page.kind, "page")
     assert.ok(Buffer.byteLength(JSON.stringify(page)) <= 4800)
     assert.ok(page.sessions.length > 0 && page.sessions.length < rows.length)
     seen.push(...page.sessions.map(row => row.id))
@@ -143,7 +152,7 @@ test("byte-limited pages advance from the first unsent UTF-8 row, with a termina
   relay.index.applyManifest("admin", "pc", { sessions: [{ ...rows[0], name: "太长".repeat(1500) }], updatedAt: 100002 })
   const oversize = await query()
   assert.equal(oversize.code, "payload_too_large")
-  assert.equal(oversize.deviceId, "pc")
+  assert.equal(oversize.retryable, false)
 })
 
 test("a burst above the viewer budget returns a correlated read delay without weakening the limit", async t => {
@@ -151,24 +160,18 @@ test("a burst above the viewer budget returns a correlated read delay without we
   t.after(close)
   populate(sessionRows(5))
   const viewer = await connect(["room.delta", "session.pages"])
-  const busy = await viewer.query()
+  const busy = await readIndex(viewer)()
   assert.equal(busy.code, "rate_limited")
-  assert.equal(busy.deviceId, "pc")
   assert.ok(Number.isInteger(busy.retryAfterMs) && busy.retryAfterMs > 0 && busy.retryAfterMs <= 500)
-  viewer.send({ type: "usage_get", requestId: "activity", deviceId: "pc" })
-  const usage = await viewer.next(msg => msg.id === "activity")
-  assert.equal(usage.code, "rate_limited")
-  assert.equal(usage.deviceId, "pc")
-  viewer.send({ type: "list_rooms", id: "reload" })
-  const retry = await viewer.next(msg => msg.id === "reload")
-  assert.equal(retry.code, "rate_limited")
-  await new Promise(resolve => setTimeout(resolve, retry.retryAfterMs + 10))
-  viewer.send({ type: "list_rooms", id: "reload" })
-  assert.equal((await viewer.next(msg => msg.id === "reload")).type, "room_list")
-  const old = await connect()
-  const legacy = await old.query()
-  assert.equal(legacy.code, "rate_limited")
-  assert.ok(!("retryAfterMs" in legacy))
+  for (const [op, params] of [["usage.get", { deviceId: "pc" }], ["roster.get", {}]]) {
+    const result = await viewer.request(op, params)
+    assert.ok(isResultFrame(result))
+    assert.equal(result.error.code, "rate_limited")
+    assert.ok(result.error.retryAfterMs > 0)
+  }
+  const burst = await readIndex(await connect())()
+  assert.equal(burst.code, "rate_limited")
+  assert.ok(burst.retryAfterMs > 0)
 })
 
 const activeCaps = ["session.pages", "session.changes"]
@@ -189,7 +192,7 @@ function mergeChanges(rows, result) {
 
 test("a change to one of 6301 indexed sessions costs one small read, without retaining any old metadata", async t => {
   const { relay, rows, connect } = await setup(t, 6301)
-  const { query } = await connect(activeCaps)
+  const query = readIndex(await connect(activeCaps))
   let page = await query()
   const loaded = [...page.sessions]
   while (page.nextCursor) {
@@ -213,7 +216,7 @@ test("a change to one of 6301 indexed sessions costs one small read, without ret
   assert.ok(Buffer.byteLength(JSON.stringify(changed)) < 1200)
   const updated = mergeChanges(loaded, changed)
   assert.deepEqual(updated.map(r => r.id), relay.index.orderedSessions("admin", "pc").map(r => r.id))
-  assert.ok((await query({ ifRevision: changed.revision, loaded: updated.length })).unchanged)
+  assert.ok((await query({ ifRevision: changed.revision, loaded: updated.length })).kind === "unchanged")
   assert.equal(relay.index.forgetSession("admin", "pc", last.id, 200001), true)
   const removed = await query({ ifRevision: changed.revision, loaded: updated.length })
   assert.deepEqual(removed.changes.removed, [last.id])
@@ -228,17 +231,17 @@ test("different viewer depths stay consistent across inserts, boundary moves, on
   const { relay, connect, rows } = await setup(t, 284)
   const a = await connect(activeCaps)
   const b = await connect(activeCaps)
-  const openA = await a.query({ limit: 50 })
-  const openB = await b.query({ limit: 200 })
-  const moreB = await b.query({ cursor: openB.nextCursor })
+  const openA = await readIndex(a)({ limit: 50 })
+  const openB = await readIndex(b)({ limit: 200 })
+  const moreB = await readIndex(b)({ cursor: openB.nextCursor })
   const full = [...openB.sessions, ...moreB.sessions]
   const update = { ...rows.at(-1), updatedAt: 100010 }
   const inserted = { ...rows.at(-1), id: "inserted", path: "/sessions/added.jsonl", updatedAt: 100010 }
   relay.index.applyManifest("admin", "pc", { updatedAt: 100010, sessions: [update, inserted] })
   relay.rooms.peek(rows[0].id).online = false
   const [partial, complete] = await Promise.all([
-    a.query({ ifRevision: openA.revision, loaded: 50, limit: 50 }),
-    b.query({ ifRevision: openB.revision, loaded: full.length }),
+    readIndex(a)({ ifRevision: openA.revision, loaded: 50, limit: 50 }),
+    readIndex(b)({ ifRevision: openB.revision, loaded: full.length }),
   ])
   assert.equal(partial.revision, complete.revision)
   assert.equal(complete.nextCursor, null)
@@ -251,19 +254,19 @@ test("different viewer depths stay consistent across inserts, boundary moves, on
   assert.equal(all.length, 285)
   assert.equal(head[2].online, false)
   assert.deepEqual(head, all.slice(0, 50))
-  assert.deepEqual((await a.query({ cursor: partial.nextCursor, limit: 11 })).sessions, all.slice(50, 61))
+  assert.deepEqual((await readIndex(a)({ cursor: partial.nextCursor, limit: 11 })).sessions, all.slice(50, 61))
   assert.ok(relay.rooms.cleanup.begin("admin", "pc", [inserted.id]))
-  const filtered = await a.query({ ifRevision: partial.revision, loaded: 50 })
+  const filtered = await readIndex(a)({ ifRevision: partial.revision, loaded: 50 })
   assert.deepEqual(mergeChanges(head, filtered), all.slice(1, 51))
   assert.ok(relay.rooms.cleanup.finish("pc", [inserted.id], "admin"))
-  const restored = await a.query({ ifRevision: filtered.revision, loaded: 50 })
+  const restored = await readIndex(a)({ ifRevision: filtered.revision, loaded: 50 })
   assert.deepEqual(mergeChanges(all.slice(1, 51), restored), head)
 })
 
-test("changes require both capabilities, a known account and device prefix, and small bounded edits", async t => {
+test("changes require a served prefix in the same account and computer and small bounded edits", async t => {
   const { relay, connect, viewer, rows, populate } = await setup(t, 204)
   populate(rows, 0, "another")
-  const { query } = await connect(activeCaps)
+  const query = readIndex(await connect(activeCaps))
   const base = await query()
   assert.equal((await query({ loaded: 10 })).code, "bad_args")
   assert.equal((await query({ ifRevision: base.revision, loaded: 0 })).code, "bad_args")
@@ -273,8 +276,8 @@ test("changes require both capabilities, a known account and device prefix, and 
   publish([{ ...rows[0], name: "Renamed" }], 100010)
   const unserved = await query({ ifRevision: base.revision, loaded: 204 })
   assert.ok(unserved.sessions && !unserved.changes)
-  const legacy = await viewer.query({ ifRevision: base.revision, loaded: 200 })
-  assert.ok(legacy.sessions && !legacy.changes)
+  const peer = await readIndex(viewer)({ ifRevision: base.revision, loaded: 200 })
+  assert.equal(peer.kind, "changes")
   publish(rows.slice(0, 102).map(row => ({ ...row, name: "Many updates" })), 100020)
   const many = await query({ ifRevision: unserved.revision, loaded: 200 })
   assert.ok(many.sessions && !many.changes)
@@ -291,8 +294,8 @@ test("only paged readers near the connection budget receive a bounded refill hin
   const { sessionList } = await import("../relay/sessionPages.js")
   const { relay } = await setup(t, 7)
   const config = { ...relay.cfg, rateBurst: 60, ratePerSec: 20 }
-  const query = (tokens, overrides, frame) => sessionList({ id: "probe", deviceId: "pc", limit: 2, ...frame }, {
-    accountId: "admin", index: relay.index, rooms: relay.rooms, paged: true, config, tokens, ...overrides,
+  const query = (tokens, overrides, frame) => sessionList({ id: "probe", op: "sessions.list", params: { deviceId: "pc", limit: 2, ...frame } }, {
+    accountId: "admin", index: relay.index, rooms: relay.rooms, config, tokens, ...overrides,
   })
   const first = query(3)
   assert.equal(first.sessions.length, 2)
@@ -302,21 +305,20 @@ test("only paged readers near the connection budget receive a bounded refill hin
   assert.equal(next.sessions.length, 2)
   const cached = query(2.5, {}, { ifRevision: first.revision })
   assert.equal(cached.nextReadAfterMs, 25)
-  assert.equal(cached.unchanged, true)
+  assert.equal(cached.kind, "unchanged")
   assert.equal(query(0, { config: { ...config, ratePerSec: 1 } }).nextReadAfterMs, 1000)
   assert.equal(query(0, { config: { ...config, rateBurst: 1 } }).nextReadAfterMs, 50)
-  assert.ok(!("nextReadAfterMs" in query(0, { paged: false })))
 })
 
 const searchCaps = [...activeCaps, "session.search"]
 test("a targeted search crosses 63 pages without growing the browser's normal session window", async t => {
   const { rows, relay, connect, populate, viewer } = await setup(t, 6301)
   populate([{ id: "foreign", name: "Notes for session 6300" }], 0, "pc", "another-account")
-  const { query } = await connect(searchCaps)
+  const query = readIndex(await connect(searchCaps))
   const first = await query({ limit: 100 })
-  const request = { type: "search_sessions", cursor: first.nextCursor, query: "  NOTES FOR SESSION 6300 " }
-  const found = await query({ ...request, accountId: "another-account" })
-  assert.equal(found.type, "session_matches")
+  const request = { cursor: first.nextCursor, query: "  NOTES FOR SESSION 6300 " }
+  assert.equal((await query({ ...request, accountId: "another-account" })).code, "bad_args")
+  const found = await query(request)
   assert.equal(found.revision, first.revision)
   assert.equal(found.truncated, false)
   assert.equal(found.nextCursor, null)
@@ -325,13 +327,12 @@ test("a targeted search crosses 63 pages without growing the browser's normal se
   assert.ok(Buffer.byteLength(JSON.stringify(found)) < 800)
   assert.equal(relay.rooms.sessionChanges.count, 100)
   assert.equal((await query({ cursor: first.nextCursor, limit: 100 })).sessions[0].id, rows[100].id)
-  assert.equal((await viewer.query(request)).code, "unsupported")
-  assert.equal((await (await connect(["session.search"])).query(request)).code, "unsupported")
+  assert.deepEqual((await readIndex(viewer)(request)).sessions, found.sessions)
+  assert.deepEqual((await readIndex(await connect([]))(request)).sessions, found.sessions)
   for (const invalid of [{ query: null }, { query: "  " }, { query: "x".repeat(101) }, { limit: 41 },
     { ifRevision: first.revision, cursor: undefined }, { loaded: 10 }, { cursor: "bad" }]) {
     const bad = await query({ ...request, ...invalid })
     assert.equal(bad.code, "bad_args")
-    assert.equal(bad.deviceId, "pc")
   }
   relay.index.applyManifest("admin", "pc", { updatedAt: 100001, sessions: [{ ...rows[0], name: "Changed" }] })
   assert.equal((await query(request)).code, "stale_cursor")
@@ -345,8 +346,8 @@ test("metadata search respects cleanup, sealed previews, Unicode and transport-s
     ...(i === 0 ? { firstMessage: null, firstMessageEnc: { enc: 1, ct: "RU5W" } } : {}),
   }))
   populate(rows)
-  const { query } = await connect(searchCaps)
-  const search = (text, cursor) => query({ type: "search_sessions", query: text, cursor })
+  const query = readIndex(await connect(searchCaps))
+  const search = (text, cursor) => query({ query: text, cursor })
   assert.deepEqual((await search("RU5W")).sessions, [])
   assert.deepEqual((await search("file-not-present")).sessions, [])
   assert.ok((await search("/WORK/PROJECT-2")).sessions.length)
@@ -356,7 +357,7 @@ test("metadata search respects cleanup, sealed previews, Unicode and transport-s
   let cursor
   do {
     const reply = await search("资料 [A.*]", cursor)
-    assert.equal(reply.type, "session_matches")
+    assert.equal(reply.deviceId, "pc")
     assert.ok(Buffer.byteLength(JSON.stringify(reply)) <= 4100)
     assert.ok(reply.sessions.length > 0)
     ids.push(...reply.sessions.map(s => s.id))
@@ -370,8 +371,8 @@ test("metadata search respects cleanup, sealed previews, Unicode and transport-s
 
 test("a sparse search advances through a bounded empty page", async t => {
   const { connect, rows } = await setup(t, 8200)
-  const { query } = await connect(searchCaps)
-  const frame = { type: "search_sessions", query: "Notes for session 8199" }
+  const query = readIndex(await connect(searchCaps))
+  const frame = { query: "Notes for session 8199" }
   const first = await query(frame)
   assert.deepEqual(first.sessions, [])
   assert.equal(first.truncated, true)
@@ -387,8 +388,8 @@ test("the search work limit advances across large unmatched previews without ski
     ...row, firstMessage: i === 5 ? "Final phrase" : "a".repeat(1024 * 1024),
   }))
   assert.ok(relay.index.applyManifest("admin", "pc", { updatedAt: 100002, sessions: rows }).ok)
-  const { query } = await connect(searchCaps)
-  const find = { type: "search_sessions", query: "Final phrase" }
+  const query = readIndex(await connect(searchCaps))
+  const find = { query: "Final phrase" }
   const first = await query(find)
   assert.deepEqual(first.sessions, [])
   assert.ok(first.nextCursor)

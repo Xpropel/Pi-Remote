@@ -286,7 +286,7 @@ test("answer: plaintext answers keep the pre-(b+) path exactly (unsealed dialog,
 
 const LOCAL_TOKEN = "s2-local-" + "l".repeat(40)
 const VIEWER_TOKEN = "s2-viewer-" + "v".repeat(40)
-const FULL_CAPS = ["err.v4", "msg.cid", "dialog.respond", "dialog.multiselect", "room.dialogs", "room.inbox", "crypto.dialog"]
+const FULL_CAPS = ["err.v5", "msg.cid", "dialog.respond", "dialog.multiselect", "room.dialogs", "room.inbox", "crypto.dialog"]
 const TEXT_ENC = { enc: 1, ct: "S2-TEXT-CT" }
 const TITLE_ENC = { enc: 1, ct: "S2-TITLE-CT" }
 
@@ -338,13 +338,13 @@ function wsClient(port) {
 async function relayRoom(relay, roomId, openEvent) {
   const c = wsClient(relay.localPort)
   await c.opened
-  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN })
+  c.send({ type: "auth", proto: 5, role: "local", token: LOCAL_TOKEN })
   await c.type("auth_result")
   c.send({ type: "room_register", room: { id: roomId, label: roomId, cwd: "/tmp", epoch: 1, instance: "inst-" + roomId } })
   await c.type("room_registered")
   const v = wsClient(relay.viewerPort)
   await v.opened
-  v.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN, caps: FULL_CAPS })
+  v.send({ type: "auth", proto: 5, role: "viewer", token: VIEWER_TOKEN, caps: FULL_CAPS })
   const auth = await v.type("auth_result")
   assert.equal(auth.ok, true)
   v.send({ type: "subscribe", room: roomId })

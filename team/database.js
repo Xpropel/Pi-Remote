@@ -3,6 +3,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { DatabaseSync, backup } = require("node:sqlite");
 const { check, text, identity, issue, digest, opaqueId } = require("./access");
+const { limits, required, taskIssues } = require("./protocol/models.mjs");
 
 const schema = `
   CREATE TABLE team(
@@ -93,6 +94,66 @@ const version3 = `
   PRAGMA user_version=3;
 `;
 
+// A queue length alone is an unsafe precondition for administrative actions.
+// If task A finishes and B starts between screens the counts may be identical.
+// Track the identities affected by each transition, including the reviewer.
+const version4 = `
+  ALTER TABLE members ADD COLUMN work_revision INTEGER NOT NULL DEFAULT 1;
+  CREATE TABLE member_claims(
+    member TEXT PRIMARY KEY REFERENCES members(id), member_rev INTEGER NOT NULL,
+    invite TEXT NOT NULL UNIQUE REFERENCES invitations(hash) ON DELETE CASCADE,
+    key_hash TEXT NOT NULL UNIQUE, expires INTEGER NOT NULL
+  ) STRICT;
+  CREATE INDEX claim_expiry ON member_claims(expires);
+  ALTER TABLE logins ADD COLUMN public_id TEXT;
+  ALTER TABLE logins ADD COLUMN platform TEXT NOT NULL DEFAULT 'other';
+  UPDATE logins SET public_id=lower(hex(randomblob(16)));
+  CREATE UNIQUE INDEX login_identity ON logins(public_id);
+  ALTER TABLE projects ADD COLUMN owner TEXT REFERENCES members(id);
+  ALTER TABLE audit ADD COLUMN request_id TEXT;
+  ALTER TABLE audit ADD COLUMN related_member TEXT REFERENCES members(id);
+  ALTER TABLE jobs ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;
+  ALTER TABLE jobs ADD COLUMN updated INTEGER;
+  ALTER TABLE jobs ADD COLUMN issue TEXT CHECK(issue IN (${taskIssues.map(issue => "'" + issue + "'").join(",")}));
+  ALTER TABLE jobs ADD COLUMN review_id TEXT;
+  ALTER TABLE jobs ADD COLUMN rejection_reason TEXT;
+  UPDATE jobs SET review_id=lower(hex(randomblob(16)))
+    WHERE state='approval' AND length(CAST(prompt AS BLOB))>${limits.taskPreviewBytes};
+  ALTER TABLE decision_requests ADD COLUMN task_rev INTEGER CHECK(task_rev>0);
+  ALTER TABLE decision_requests ADD COLUMN rejection_hash TEXT;
+  CREATE TABLE deletion_requests(
+    member TEXT NOT NULL REFERENCES members(id), request TEXT NOT NULL, member_rev INTEGER NOT NULL,
+    project_rev INTEGER NOT NULL, thread TEXT NOT NULL UNIQUE REFERENCES threads(id),
+    PRIMARY KEY(member, request)
+  ) STRICT;
+  CREATE INDEX member_page ON members(created,id);
+  CREATE INDEX active_administrators ON members(id) WHERE role='admin' AND active=1 AND key_hash IS NOT NULL;
+  CREATE INDEX immediate_queue ON jobs(project,created,seq) WHERE state='queued' AND due IS NULL;
+  CREATE INDEX login_order ON logins(member);
+  CREATE INDEX project_grants ON grants(project,member);
+  CREATE INDEX review_grants ON grants(project,member) WHERE (bits&${required.approve})=${required.approve};
+  CREATE INDEX approval_counts ON jobs(project,project_rev,member) WHERE state='approval';
+  CREATE INDEX project_owners ON projects(owner) WHERE owner IS NOT NULL;
+  CREATE INDEX audit_requests ON audit(request_id) WHERE request_id IS NOT NULL;
+  CREATE INDEX audit_targets ON audit(target) WHERE target IS NOT NULL;
+  CREATE TRIGGER task_revision AFTER UPDATE OF state ON jobs WHEN old.state!=new.state
+  BEGIN
+    UPDATE jobs SET revision=old.revision+1,updated=max(coalesce(old.updated,old.created),
+      coalesce(new.dispatched,new.created),CAST(round(unixepoch('subsec')*1000) AS INTEGER)) WHERE seq=new.seq;
+  END;
+  CREATE TRIGGER work_added AFTER INSERT ON jobs WHEN new.state IN ('queued','approval','running')
+  BEGIN
+    UPDATE members SET work_revision=work_revision+1 WHERE id IN (new.member,new.approver);
+  END;
+  CREATE TRIGGER work_changed AFTER UPDATE OF state,approver ON jobs
+  WHEN (old.state!=new.state OR old.approver IS NOT new.approver)
+    AND (old.state IN ('queued','approval','running') OR new.state IN ('queued','approval','running'))
+  BEGIN
+    UPDATE members SET work_revision=work_revision+1 WHERE id IN (old.member,old.approver,new.approver);
+  END;
+  PRAGMA user_version=4;
+`;
+
 function privateDir(folder) {
   const absolute = path.resolve(folder);
   fs.mkdirSync(absolute, { recursive: true, mode: 0o700 });
@@ -121,11 +182,23 @@ class TeamDatabase {
   constructor(filename) {
     this.db = new DatabaseSync(filename, { allowExtension: false });
     this.db.exec("PRAGMA busy_timeout=3000; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;");
+    this.statements = new Map();
   }
-  one(sql, ...args) { return this.db.prepare(sql).get(...args); }
-  all(sql, ...args) { return this.db.prepare(sql).all(...args); }
+  // The hot path rechecks live grants, credentials and jobs. Cache compiled
+  // SQL only. Rows and authority are deliberately never cached here.
+  statement(sql) {
+    let statement = this.statements.get(sql);
+    if (!statement) {
+      if (this.statements.size >= 128) this.statements.delete(this.statements.keys().next().value);
+      statement = this.db.prepare(sql);
+      this.statements.set(sql, statement);
+    }
+    return statement;
+  }
+  one(sql, ...args) { return this.statement(sql).get(...args); }
+  all(sql, ...args) { return this.statement(sql).all(...args); }
   iterate(sql, ...args) { return this.db.prepare(sql).iterate(...args); }
-  run(sql, ...args) { return this.db.prepare(sql).run(...args); }
+  run(sql, ...args) { return this.statement(sql).run(...args); }
   write(fn) {
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -138,32 +211,77 @@ class TeamDatabase {
     }
   }
   team() { return this.one("SELECT id,name,version FROM team WHERE singleton=1"); }
-  audit(actor, action, target = null) {
-    this.run("INSERT INTO audit(created,actor,action,target,version) VALUES(?,?,?,?,(SELECT version FROM team))", Date.now(), actor, action, target);
+  // Only the synchronous request transaction owns this identifier. No
+  // browser-supplied ID, key, proof, prompt or body enters the audit trail.
+  withinRequest(requestId, fn) {
+    const previous = this.requestId;
+    this.requestId = requestId;
+    try { return fn(); } finally { this.requestId = previous; }
   }
-  auditPage(before) {
-    return this.all(`SELECT a.seq,a.created,a.action,a.target,a.version,m.name AS actor
-      FROM audit a LEFT JOIN members m ON a.actor=m.id WHERE a.seq<? ORDER BY a.seq DESC LIMIT 50`, before);
+  audit(actor, action, target = null, relatedMember = null) {
+    this.run(`INSERT INTO audit(created,actor,action,target,version,request_id,related_member)
+      VALUES(?,?,?,?,(SELECT version FROM team),?,?)`, Date.now(), actor, action, target, this.requestId ?? null, relatedMember);
   }
-  close() { this.db.close(); }
+  close() { this.statements.clear(); this.db.close(); }
 }
 
-function createTeam(dir, name, adminName) {
-  const file = databaseFile(dir);
-  check(!fs.existsSync(file), "already_initialized");
+function syncFolder(dir) {
+  if (process.platform === "win32") return;
+  const fd = fs.openSync(dir, "r");
+  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+}
+
+function unused(target, code) {
+  // Never attach an orphaned SQLite journal to a newly published database.
+  for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+    check(!fs.lstatSync(target + suffix, { throwIfNoEntry: false }), code);
+  }
+}
+
+// A private file is complete and closed before the destination name can
+// become visible. A hard link is exclusive even if two publishers race.
+function publish(file, target, code) {
+  const fd = fs.openSync(file, "r+");
+  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  unused(target, code);
+  try { fs.linkSync(file, target); }
+  catch (error) {
+    check(error.code !== "EEXIST", code);
+    throw error;
+  }
+  fs.unlinkSync(file);
+  syncFolder(path.dirname(target));
+}
+
+function verifyDatabase(db) {
+  check(db.prepare("PRAGMA integrity_check").get().integrity_check === "ok" &&
+    !db.prepare("PRAGMA foreign_key_check").get(), "unsafe_database");
+}
+
+function createTeam(dir, name, adminName, saveKey) {
+  const target = databaseFile(dir);
+  unused(target, "already_initialized");
   const teamId = opaqueId(), member = opaqueId(), key = issue("member", teamId);
   const owner = text(adminName), title = text(name);
-  fs.closeSync(fs.openSync(file, "wx", 0o600));
-  const db = new TeamDatabase(file);
+  const stage = fs.mkdtempSync(path.join(path.dirname(target), ".initialize-"));
   try {
-    db.write(() => {
-      db.db.exec(schema + version2 + version3);
-      db.run("INSERT INTO team VALUES(1,?,?,1)", teamId, title);
-      db.run("INSERT INTO members VALUES(?,?,?,'admin',1,1,?,?)", member, owner, identity(owner), digest(key), Date.now());
-      db.audit(null, "initialize", member);
-    });
+    const file = databaseFile(stage);
+    fs.closeSync(fs.openSync(file, "wx", 0o600));
+    const db = new TeamDatabase(file);
+    try {
+      db.write(() => {
+        db.db.exec(schema + version2 + version3 + version4);
+        db.run("INSERT INTO team VALUES(1,?,?,1)", teamId, title);
+        db.run("INSERT INTO members(id,name,login,role,active,revision,key_hash,created) VALUES(?,?,?,'admin',1,1,?,?)",
+          member, owner, identity(owner), digest(key), Date.now());
+        db.audit(null, "initialize", member);
+      });
+      db.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    } finally { db.close(); }
+    saveKey?.(key);
+    publish(file, target, "already_initialized");
     return { id: teamId, member, key };
-  } finally { db.close(); }
+  } finally { fs.rmSync(stage, { recursive: true, force: true }); }
 }
 
 function openTeam(dir, { migrate = true } = {}) {
@@ -174,11 +292,12 @@ function openTeam(dir, { migrate = true } = {}) {
   const db = new TeamDatabase(file);
   try {
     const version = () => db.one("PRAGMA user_version").user_version;
-    check([1, 2, 3].includes(version()) && db.team(), "unsupported_database");
-    if (migrate && version() < 3) db.write(() => {
+    check([1, 2, 3, 4].includes(version()) && db.team(), "unsupported_database");
+    if (migrate && version() < 4) db.write(() => {
       if (version() === 1) db.db.exec(version2);
       if (version() === 2) db.db.exec(version3);
-      check(version() === 3, "unsupported_database");
+      if (version() === 3) db.db.exec(version4);
+      check(version() === 4, "unsupported_database");
     });
     return db;
   } catch (error) {
@@ -188,23 +307,30 @@ function openTeam(dir, { migrate = true } = {}) {
 }
 
 async function backupTeam(dir, dest) {
-  outsideWeb(fs.realpathSync(path.dirname(dest)));
-  const db = openTeam(dir, { migrate: false });
+  const parent = outsideWeb(fs.realpathSync(path.dirname(dest)));
+  const target = path.join(parent, path.basename(dest));
+  unused(target, "output_exists");
+  const stage = fs.mkdtempSync(path.join(parent, ".team-backup-"));
   try {
-    check(!fs.existsSync(dest), "output_exists");
-    fs.closeSync(fs.openSync(dest, "wx", 0o600));
-    try { await backup(db.db, dest); }
-    catch (err) { fs.unlinkSync(dest); throw err; }
-  } finally { db.close(); }
+    const file = databaseFile(stage);
+    fs.closeSync(fs.openSync(file, "wx", 0o600));
+    const source = openTeam(dir, { migrate: false });
+    try { await backup(source.db, file); } finally { source.close(); }
+    const copy = new DatabaseSync(file, { readOnly: true, allowExtension: false });
+    try {
+      copy.exec("PRAGMA trusted_schema=OFF");
+      verifyDatabase(copy);
+    } finally { copy.close(); }
+    publish(file, target, "output_exists");
+  } finally { fs.rmSync(stage, { recursive: true, force: true }); }
 }
-
 
 // Restore into a private staging directory. The destination only becomes a
 // runnable database after every previous credential and grant is invalidated.
-async function restoreTeam(dir, src, adminName) {
+async function restoreTeam(dir, src, adminName, saveKey) {
   const target = databaseFile(dir);
   const parent = path.dirname(target);
-  check(!fs.existsSync(target), "already_initialized");
+  unused(target, "already_initialized");
   const stat = fs.lstatSync(src);
   check(stat.isFile() && stat.nlink === 1 && (process.platform === "win32" || (stat.uid === process.getuid() && !(stat.mode & 0o077))), "unsafe_database");
   const stage = fs.mkdtempSync(path.join(parent, ".restore-"));
@@ -218,28 +344,32 @@ async function restoreTeam(dir, src, adminName) {
     const db = openTeam(stage);
     const id = opaqueId(), key = issue("member", id);
     try {
-      check(db.one("PRAGMA integrity_check").integrity_check === "ok" && !db.one("PRAGMA foreign_key_check"), "unsafe_database");
+      verifyDatabase(db.db);
       db.write(() => {
         const owner = db.one("SELECT id FROM members WHERE login=? AND role='admin' AND active=1 AND key_hash IS NOT NULL", identity(adminName));
         check(owner, "missing", 404);
         db.run("UPDATE team SET id=?, version=version+1", id);
         db.run("DELETE FROM thread_requests");
         db.run("DELETE FROM decision_requests");
+        db.run("DELETE FROM deletion_requests");
         db.run("DELETE FROM logins");
         db.run("DELETE FROM invitations");
         db.run("DELETE FROM grants");
         db.run("DELETE FROM files");
-        db.run("UPDATE projects SET host_hash=NULL, revision=revision+1");
+        db.run("UPDATE projects SET host_hash=NULL, owner=NULL, revision=revision+1");
         db.run("UPDATE members SET active=0, role='member', key_hash=NULL, revision=revision+1");
         db.run("UPDATE members SET active=1,role='admin',key_hash=? WHERE id=?", digest(key), owner.id);
-        db.run("UPDATE jobs SET state='blocked',prompt='' WHERE state IN ('running','approval','queued')");
+        db.run("UPDATE jobs SET state='blocked',prompt='',review_id=NULL WHERE state IN ('running','approval','queued')");
+        db.run("UPDATE jobs SET rejection_reason=NULL WHERE rejection_reason IS NOT NULL");
         db.audit(null, "restore", owner.id);
       });
+      verifyDatabase(db.db);
       db.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
     } finally { db.close(); }
-    fs.linkSync(file, target);
+    saveKey?.(key);
+    publish(file, target, "already_initialized");
     return { id, key };
   } finally { fs.rmSync(stage, { recursive: true, force: true }); }
 }
 
-module.exports = { createTeam, openTeam, backupTeam, privateDir, databaseFile, outsideWeb, restoreTeam };
+module.exports = { createTeam, openTeam, backupTeam, privateDir, databaseFile, outsideWeb, restoreTeam, syncFolder };

@@ -1,0 +1,51 @@
+.profile-access {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  margin-bottom: 20px;
+  padding: 10px 14px;
+  border: 1px solid var(--st-divider);
+  border-radius: var(--st-radius-card, 14px);
+  background-color: var(--st-tint-bg);
+  color: var(--st-text-2);
+  font-size: 14px;
+  line-height: 1.45;
+}
+.profile-access.is-phone {
+  margin: 12px 14px 0;
+  padding: 12px;
+}
+.profile-access form {
+  display: grid;
+  gap: 8px;
+}
+.profile-access strong {
+  font-weight: 500;
+  color: var(--st-text-1);
+}
+.profile-access small {
+  color: var(--st-text-3);
+  font-size: 13px;
+}
+.profile-access-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  min-width: 0;
+}
+.profile-access-row > button {
+  min-height: 32px;
+  padding: 4px 10px;
+  border: 1px solid var(--st-divider);
+  border-radius: var(--st-radius-row, 9px);
+  background: var(--st-raised-bg);
+  color: var(--st-text-1);
+  font-weight: 500;
+  cursor: pointer;
+}
+.profile-access.is-phone .profile-access-row > button { min-height: 44px; }
+.profile-access-row > button:disabled { cursor: default; opacity: .55; }
+.profile-access-row > button:focus-visible { outline: 2px solid var(--st-accent); }
+.profile-access-row > button:not(:disabled):hover { background: var(--st-tint-hover); }

@@ -2,7 +2,7 @@
  * Mobile settings - Data & Privacy (compact mobile layout).
  *
  *   o Privacy mode: local pref (prefs.privacyMode), redacts only local render layer, never touches device data;
- *   * Anonymous install telemetry / Block images: writes global settings.json via settings_set;
+ *   * Anonymous install telemetry / Block images: writes global settings.json via profile.update;
  *   ~ Data location / Delete records with session: still read-only (not in write-bridge allowlist);
  *   o Local history retention / Export / Import / Clear local cache: browser-side, saves immediately.
  *
@@ -49,7 +49,7 @@ export function PrivacyPage() {
   const { p, prefs, act } = useSettings()
   const { relay } = p
   const settingsDoc = useSettingsDocument(relay)
-  const writer = useSettingsWriter(relay)
+  const writer = useSettingsWriter(relay, settingsDoc)
   const writeHint = readOnlyHintOf(settingsDoc, writer)
   const writeDisabled = !writer.canWrite || settingsDoc.phase !== "ready" || writer.saving !== null
   const telemetry = effectiveSettingsBoolOf(settingsDoc.data, writer.applied, "enableInstallTelemetry")

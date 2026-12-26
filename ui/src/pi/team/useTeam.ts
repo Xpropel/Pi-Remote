@@ -1,17 +1,11 @@
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react"
-import { describe, TeamError, type TeamClient } from "./api"
+import { describe, TeamError, type Resource, type TeamClient, type ViewerMutation } from "./api"
+import type { Body, Params } from "./generated/contract"
+import { sockets, viewerEvent, viewerReady, type Change, type Subscribe } from "./generated/events"
+import { TeamPreview } from "./stream"
 
-type Reader<T> = {
-  read?: (signal: AbortSignal, previous?: T) => Promise<T>
-  missing?: () => void
-}
-type Snapshot<T> = {
-  client: TeamClient; path: string; connection: number; generation: number; data?: T; error?: string
-}
-
-// The server may already have committed a create/delete when a grant is
-// withdrawn. A delayed response must not change the next project's selection.
-// Composer submissions deliberately keep their separate per-draft lifecycle.
+// Abort a view's mutations when it leaves the screen. Composer submissions
+// deliberately follow their separate, per-draft lifecycle.
 export function useViewAction(client: TeamClient) {
   const scope = useRef<AbortController>(null)
   useLayoutEffect(() => {
@@ -19,90 +13,116 @@ export function useViewAction(client: TeamClient) {
     scope.current = controller
     return () => controller.abort()
   }, [client])
-  return useCallback(<T>(path: string, data: object, method = "POST") =>
-    client.call<T>(path, data, method, scope.current?.signal), [client])
+  return useCallback(<K extends ViewerMutation>(operation: K, params: Params<K>, body: Body<K>) =>
+    client.write(operation, params, body, scope.current?.signal), [client])
 }
 
-// Each resource has one outstanding read and one coalesced follow-up. Cancelling
-// every pending read on a busy project would starve slower phones of updates.
+type Snapshot<T> = {
+  client: TeamClient; key: string; connection: number; generation: number; data?: T; error?: string
+}
+type ReadOptions<T> = {
+  onData?: (value: T) => void
+  onMissing?: () => void
+  connection?: number
+  paused?: boolean
+  observe?: (read: () => void) => () => void
+}
+
+// Keep one in-flight read plus one coalesced follow-up for each resource.
+// View changes cancel obsolete reads before any new view can display them.
 export function useTeamData<T>(
-  client: TeamClient, path: string, generation: number, onData?: (value: T) => void,
-  connection = 0, reader?: Reader<T>,
+  client: TeamClient, resource: Resource<T> | undefined, generation: number,
+  { onData, onMissing, connection = 0, paused = false, observe }: ReadOptions<T> = {},
 ): { data?: T; error?: string; generation?: number } {
+  const key = resource?.key
   const update = useEffectEvent((value: T) => onData?.(value))
-  const missing = useEffectEvent(() => reader?.missing?.())
-  const read = useEffectEvent((signal: AbortSignal, previous?: T) =>
-    reader?.read ? reader.read(signal, previous) : client.call<T>(path, undefined, "GET", signal))
+  const missing = useEffectEvent(() => onMissing?.())
+  const read = useEffectEvent((signal: AbortSignal, previous?: T) => resource!.read(signal, previous))
   const [snapshot, setSnapshot] = useState<Snapshot<T>>()
+  if (snapshot && (snapshot.client !== client || snapshot.key !== key || snapshot.connection !== connection)) {
+    setSnapshot(undefined)
+  }
   const request = useRef<(generation: number) => void>(() => {})
-  useEffect(() => {
-    if (!path) return
+  useLayoutEffect(() => {
+    if (!key) return
     const controller = new AbortController()
     const { signal } = controller
-    let pending = false
-    let requested = 0
+    let pending = false, requested: number | undefined
     let previous: T | undefined
     request.current = async revision => {
+      if (signal.aborted) return
       requested = revision
       if (pending) return
       pending = true
       do {
         const current = requested
+        requested = undefined
         try {
           const data = await read(signal, previous)
           if (signal.aborted) return
           previous = data
           update(data)
-          setSnapshot({ client, path, connection, generation: current, data })
+          setSnapshot({ client, key, connection, generation: current, data })
         } catch (err) {
           if (signal.aborted) return
           if (err instanceof TeamError && [401, 403, 404].includes(err.status)) {
             previous = undefined
-            if (err.status === 404) missing()
+            if (err.status === 403 || err.status === 404) missing()
           }
-          if (requested === current) {
-            setSnapshot({ client, path, connection, generation: current, data: previous, error: describe(err) })
+          if (requested === undefined) {
+            setSnapshot({ client, key, connection, generation: current, data: previous, error: describe(err) })
           }
         }
-        if (requested === current) break
-      } while (!signal.aborted)
+      } while (requested !== undefined && !signal.aborted)
       pending = false
     }
-    return () => { controller.abort() }
-  }, [client, path, connection])
+    return () => controller.abort()
+  }, [client, key, connection])
   useEffect(() => {
-    if (path) request.current(generation)
-  }, [client, path, generation, connection])
-  return snapshot?.client === client && snapshot.path === path && snapshot.connection === connection ? snapshot : {}
+    if (!key || paused) return
+    const read = () => request.current(generation)
+    read()
+    return observe?.(read)
+  }, [client, key, generation, connection, paused, observe])
+  return snapshot?.client === client && snapshot.key === key && snapshot.connection === connection ? snapshot : {}
 }
 
-type Scope = "admin" | "presence" | "sessions" | "tasks" | "messages" | "removed" | "project"
-type Revisions = { revision: number; policy: number; sessions: number; tasks: number; messages: number }
-type Stream = { thread: string; id: string; text: string; bytes: number; interrupted?: boolean }
-const encoder = new TextEncoder()
-const initial = { revision: 0, policy: 0, sessions: 0, tasks: 0, messages: 0 }
-const all = Object.keys(initial) as (keyof Revisions)[]
+type Selection = { project: string; thread: string; admin: boolean; devices: boolean }
+const initial = { home: 0, project: 0, directory: 0, audit: 0, threads: 0, tasks: 0, messages: 0, logins: 0 }
+type Revision = keyof typeof initial
+const all = Object.keys(initial) as Revision[]
 
-export function useTeamChannel(client: TeamClient, project: string, thread: string, admin: boolean, onRevoke: (ids: string[]) => void) {
+export function useTeamChannel(
+  client: TeamClient, project: string, thread: string, admin: boolean, devices: boolean,
+  onRevoke: (projectId: string) => void, onRemoved: (threadId: string) => void,
+) {
   const revoke = useEffectEvent(onRevoke)
+  const removed = useEffectEvent(onRemoved)
   const [connection, setConnection] = useState(0)
-  const [access, setAccess] = useState(0)
   const [connected, setConnected] = useState(false)
   const [disconnected, setDisconnected] = useState(false)
+  const [confirmed, setConfirmed] = useState<Selection>()
+  const [revisions, setRevisions] = useState(initial)
+  const [preview] = useState(() => new TeamPreview())
+  const selection = useRef({ project, thread, admin, devices })
   const tryAgain = useRef<() => void>(() => {})
-  const [revisions, setRevisions] = useState<Revisions>(initial)
-  const [stream, setStream] = useState<Stream>()
-  const activeProject = useRef(project)
-  const activeThread = useRef(thread)
-  const administration = useRef(admin)
-  const changedWatch = useRef(false)
-  const current = useRef<WebSocket | null>(null)
-  const watching = useRef<{ socket: WebSocket; thread: string }>(null)
-  const dirty = useRef(new Set<keyof Revisions>())
+  const subscribe = useRef<() => void>(() => {})
+  const dirty = useRef(new Set<Revision>())
   const batch = useRef<number | undefined>(undefined)
+  const transcript = useRef<number | undefined>(undefined)
+  const readMessages = useRef<(() => void) | undefined>(undefined)
+  const observeMessages = useCallback((read: () => void) => {
+    readMessages.current = read
+    return () => { if (readMessages.current === read) readMessages.current = undefined }
+  }, [])
+
   const flush = useCallback(() => {
     window.clearTimeout(batch.current)
     batch.current = undefined
+    if (dirty.current.has("messages")) {
+      window.clearTimeout(transcript.current)
+      transcript.current = undefined
+    }
     const keys = [...dirty.current]
     dirty.current.clear()
     setRevisions(old => {
@@ -115,117 +135,151 @@ export function useTeamChannel(client: TeamClient, project: string, thread: stri
     all.forEach(key => dirty.current.add(key))
     flush()
   }, [flush])
-  const changed = useCallback((id?: string, scope?: Scope, session?: string, tasks = true) => {
+  const changed = useCallback((id: string, resource: Change["resource"], session?: string, tasks = true) => {
     const keys = dirty.current
-    if (administration.current) keys.add("revision")
-    if (scope === "removed" && session) {
-      client.drafts.prune((p, path) => p !== id || path !== "sessions/" + session)
-      setStream(prev => prev?.thread === session ? undefined : prev)
+    const active = selection.current
+    if (resource === "removed" && session) {
+      client.drafts.prune((p, target) => p !== id || target !== session)
+      if (preview.get()?.threadId === session) preview.clear()
+      if (!active.project && !active.admin && tasks) keys.add("home")
     }
-    if (scope === "presence") keys.add("policy")
-    else if (scope !== "admin") {
-      if (!scope || !id) all.forEach(key => keys.add(key)) // legacy unscoped invalidation
-      else if (id === activeProject.current) {
-        if (scope !== "tasks") keys.add("sessions")
-        if (scope !== "sessions" && tasks) keys.add("tasks")
-        if (scope === "project" || (session && session === activeThread.current)) keys.add("messages")
+    if (resource === "logins") keys.add("logins")
+    else if (resource === "directory" || resource === "audit") {
+      if (active.admin) {
+        keys.add("audit")
+        if (resource === "directory") keys.add("directory")
+      }
+    } else if (resource === "projects") keys.add("home")
+    else if (id === active.project) {
+      if (resource === "project" || resource === "threads" || resource === "tasks") keys.add(resource)
+      else {
+        keys.add("threads")
+        if (tasks) keys.add("tasks")
+        if (resource === "messages" && session === active.thread) {
+          // Start the active transcript read without waiting for a workspace
+          // render. A burst during that read still produces one follow-up.
+          transcript.current ??= window.setTimeout(() => {
+            transcript.current = undefined
+            readMessages.current?.()
+          }, 4)
+        }
       }
     }
     if (keys.size) batch.current ??= window.setTimeout(flush, 65)
-  }, [client, flush])
-  const resume = useCallback(() => {
-    const socket = current.current
-    const thread = activeThread.current
-    if (socket?.readyState === WebSocket.OPEN && (watching.current?.socket !== socket || watching.current.thread !== thread)) {
-      socket.send(JSON.stringify({ type: "watch", thread: thread || null }))
-      watching.current = { socket, thread }
-    }
-  }, [])
+  }, [client, flush, preview])
 
   useLayoutEffect(() => {
-    activeProject.current = project
-    administration.current = admin
-    if (activeThread.current && activeThread.current !== thread) changedWatch.current = true
-    activeThread.current = thread
-    if (connected) resume()
-  }, [connected, resume, thread, project, admin])
+    if (project !== selection.current.project || thread !== selection.current.thread) {
+      window.clearTimeout(transcript.current)
+      transcript.current = undefined
+      preview.clear()
+    }
+    selection.current = { project, thread, admin, devices }
+    subscribe.current()
+  }, [project, thread, admin, devices, preview])
 
   useEffect(() => {
-    let stopped = false, dropped = false, retry = 400, lastFrame = Date.now()
+    let stopped = false, retry = 400, lastFrame = Date.now()
     let timer: number | undefined
+    let current: WebSocket | undefined
     function connect() {
       if (stopped || !client.active) return
-      const socket = new WebSocket(client.origin.replace(/^http/, "ws") + "/team/v1/events")
-      current.current = socket
-      let phase = "hello"
-      const timeout = window.setTimeout(() => socket.close(), 12000)
+      const socket = current = new WebSocket(client.origin.replace(/^http/, "ws") + sockets.viewer)
+      let phase: "hello" | "auth" | "ready" = "hello"
+      let seq = 0, watchId = 0, first = true
+      let timeout = window.setTimeout(() => socket.close(), 12000)
+      const schedule = () => {
+        window.clearTimeout(timeout)
+        timeout = window.setTimeout(() => socket.close(), 12000)
+      }
+      subscribe.current = () => {
+        if (socket.readyState !== WebSocket.OPEN || phase !== "ready") return
+        const { project, thread, admin, devices } = selection.current
+        const stream = preview.get()
+        const request: Subscribe = {
+          type: "subscribe", watchId: ++watchId, projectId: project || null, threadId: thread || null, administration: admin,
+          ...(devices ? { devices: true } : {}),
+        }
+        if (stream && stream.threadId === thread && stream.projectId === project) {
+          request.resume = { taskId: stream.id, offset: stream.bytes }
+        }
+        schedule()
+        socket.send(JSON.stringify(request))
+      }
       socket.onmessage = event => {
-        if (stopped || current.current !== socket || !client.active) return
+        if (stopped || current !== socket || !client.active || socket.readyState !== WebSocket.OPEN) return
         try {
+          const frame: unknown = JSON.parse(event.data)
           lastFrame = Date.now()
-          const frame = JSON.parse(event.data)
-          if (phase === "hello" && frame.type === "hello") {
+          if (phase === "hello") {
             phase = "auth"
             client.authorize(socket, frame)
-          } else if (phase === "auth" && frame.type === "ready") {
-            phase = "ready"
-            retry = 400
-            window.clearTimeout(timeout)
-            // Subscribe before announcing reconnection. A fast worker can
-            // already be streaming by the time a passive React effect runs.
-            resume()
-            setDisconnected(false)
-            setConnection(n => n + 1)
-            setConnected(true)
-            refresh()
-          } else if (phase === "ready" && frame.type === "delta" && frame.thread === activeThread.current) {
-            const switched = changedWatch.current
-            const hadGap = dropped || switched
-            dropped = changedWatch.current = false
-            setStream(prev => {
-              const prior = prev && prev.id === frame.id && prev.thread === frame.thread ? prev : undefined
-              const expected = prior?.bytes ?? 0
-              const offset = Number.isSafeInteger(frame.offset) ? frame.offset : expected
-              const missing = offset !== expected || Boolean(prior && switched && !Number.isSafeInteger(frame.offset))
-              const text = (prior?.text ?? "") + (missing ? "\n\n…\n\n" : "") + frame.text
-              const bytes = offset + encoder.encode(frame.text).byteLength
-              const interrupted = missing || Boolean(prior && (prior.interrupted || hadGap))
-              return { id: frame.id, thread: frame.thread, text, interrupted, bytes }
-            })
-          } else if (phase === "ready" && (frame.type === "policy" || frame.type === "refresh")) {
-            if (frame.type === "policy" && Array.isArray(frame.revoked)) {
-              if (frame.revoked.length) {
-                client.drafts.prune(id => !frame.revoked.includes(id))
-                if (frame.revoked.includes(activeProject.current)) setStream(undefined)
-                revoke(frame.revoked)
-                setAccess(value => value + 1)
-                changed(undefined, "admin")
-              } else changed(undefined, "presence")
-            } else changed(frame.project, frame.scope, frame.thread, frame.tasks)
+            return
           }
-        } catch { socket.close() }
+          if (phase === "auth") {
+            if (!viewerReady.is(frame)) throw new Error("Invalid team handshake")
+            phase = "ready"
+            subscribe.current()
+            return
+          }
+          if (!viewerEvent.is(frame) || frame.seq !== ++seq) throw new Error("Team event gap")
+          const active = selection.current
+          if (frame.type === "subscribed") {
+            if (frame.watchId !== watchId) return
+            if (frame.threadId !== (active.thread || null) || frame.projectId !== (active.project || null)) {
+              throw new Error("Unexpected subscription")
+            }
+            window.clearTimeout(timeout)
+            if (frame.preview) {
+              if (!frame.available || !frame.threadId || !frame.projectId) throw new Error("Unexpected preview")
+              preview.append(frame.projectId, frame.threadId, frame.preview, true)
+            } else if (preview.get()?.threadId === active.thread) preview.clear()
+            setConfirmed(active)
+            if (first) {
+              first = false
+              retry = 400
+              setDisconnected(false)
+              setConnected(true)
+              setConnection(n => n + 1)
+              refresh()
+            } else if (!frame.available) refresh()
+          } else if (frame.type === "progress") {
+            if (frame.watchId !== watchId) return
+            if (frame.threadId !== active.thread || frame.projectId !== active.project) throw new Error("Unexpected progress")
+            preview.append(frame.projectId, frame.threadId, frame, false)
+          } else if (frame.type === "access") {
+            if (frame.revoked) {
+              client.drafts.prune(id => id !== frame.projectId)
+              if (preview.get()?.projectId === frame.projectId) preview.clear()
+              revoke(frame.projectId)
+            }
+            changed("", "projects")
+          } else if (frame.type === "change") {
+            if (frame.resource === "removed") removed(frame.threadId)
+            changed("projectId" in frame ? frame.projectId : "", frame.resource,
+              "threadId" in frame ? frame.threadId : undefined, "tasks" in frame ? frame.tasks : true)
+          }
+        } catch { socket.close(4002) }
       }
       socket.onclose = event => {
         window.clearTimeout(timeout)
-        if (stopped || current.current !== socket || !client.active) return
+        if (stopped || current !== socket || !client.active) return
         setConnected(false)
         setDisconnected(true)
         if (event.code === 4001) {
-          dropped = false
-          setStream(undefined)
+          preview.clear()
           return client.onExpired?.()
         }
-        dropped = true
-        setStream(prev => (prev ? { ...prev, interrupted: true } : prev))
-        timer = window.setTimeout(connect, retry)
+        timer = window.setTimeout(connect, retry + Math.floor(Math.random() * 200))
         retry = Math.min(12000, retry * 2)
       }
     }
     function wake() {
       if (document.hidden || stopped || !client.active) return
-      if (current.current?.readyState === WebSocket.OPEN) {
-        refresh()
-      } else if (!current.current || current.current.readyState === WebSocket.CLOSED) {
+      if (current?.readyState === WebSocket.OPEN) {
+        if (Date.now() - lastFrame > 75000) current.close()
+        else refresh()
+      } else if (!current || current.readyState === WebSocket.CLOSED) {
         clearTimeout(timer)
         connect()
       }
@@ -233,13 +287,11 @@ export function useTeamChannel(client: TeamClient, project: string, thread: stri
     const offline = () => {
       setConnected(false)
       setDisconnected(true)
-      current.current?.close()
+      current?.close()
     }
     tryAgain.current = wake
-    // WebViews can resume with a half-open socket. The server sends an
-    // authenticated pulse even if the project has no events or time limits.
     const monitor = window.setInterval(() => {
-      if (current.current?.readyState === WebSocket.OPEN && Date.now() - lastFrame > 75000) offline()
+      if (current?.readyState === WebSocket.OPEN && Date.now() - lastFrame > 75000) offline()
     }, 15000)
     connect()
     window.addEventListener("online", wake)
@@ -250,14 +302,22 @@ export function useTeamChannel(client: TeamClient, project: string, thread: stri
       clearTimeout(timer)
       clearTimeout(batch.current)
       batch.current = undefined
+      clearTimeout(transcript.current)
+      transcript.current = undefined
       clearInterval(monitor)
-      current.current?.close()
+      current?.close()
       window.removeEventListener("online", wake)
       window.removeEventListener("offline", offline)
       document.removeEventListener("visibilitychange", wake)
     }
-  }, [client, changed, refresh, resume])
-  return { connected, connection, access, disconnected, retry: () => tryAgain.current(), ...revisions, refresh, changed, stream: stream?.thread === thread ? stream : undefined }
+  }, [client, changed, refresh, preview])
+  const projectReady = confirmed?.project === project && confirmed.admin === admin
+  return {
+    connected, connection, disconnected, projectReady, threadReady: projectReady && confirmed.thread === thread,
+    devicesReady: connected && !!confirmed?.devices,
+    retry: () => tryAgain.current(), ...revisions, refresh, changed,
+    preview, observeMessages,
+  }
 }
 
 export type Channel = ReturnType<typeof useTeamChannel>

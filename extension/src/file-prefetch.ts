@@ -6,12 +6,13 @@
  *   - At most 8 files prefetched per reply, max 512 KB per file (larger files are fetched on demand via get_file, up to 5 MB);
  *   - Strictly goes through the resolveFileInRoot / readFileInRoot path jail; only uploads regular UTF-8 text or small images inside cwd, skipping out-of-bounds or binary files;
  *   - Never prefetches plaintext to the relay for encrypted rooms (contentReady / roomKeyCache);
- *   - Deduplicates locally by (roomId, realPath, mtimeMs, size) for 4 minutes to avoid re-uploading unchanged files;
+ *   - Deduplicates locally by (roomId, realPath, file identity and revision) for 4 minutes to avoid re-uploading unchanged files;
  *   - Sends file_cache_invalidate immediately after write/edit tools finish so stale content is not served within the 5-minute TTL.
  */
 
 import * as fs from "node:fs";
-import { resolveFileInRoot, readFileInRoot } from "./diag";
+import { fileReadContext, resolveFileInRoot, readFileInRoot } from "./diag";
+import { previewTarget } from "./session-files";
 
 export const PREFETCH_MAX_FILES_PER_MSG = 8;
 export const PREFETCH_MAX_BYTES = 512 * 1024;
@@ -213,7 +214,7 @@ function resolveRefWithToolHints(refPath: string, toolPaths: string[]): string {
 }
 
 function isRoomEncryptedOnBridge(bridge: any): boolean {
-  if (!bridge) return true;
+  if (!bridge || bridge.deviceKey || bridge.relayAuth === "key" || bridge.relayEncRooms?.has(bridge.roomId)) return true;
   if (typeof bridge.contentReady === "function" && bridge.contentReady()) return true;
   if (bridge.roomId && bridge.roomKeyCache && bridge.roomKeyCache.has(bridge.roomId)) return true;
   return false;
@@ -242,7 +243,7 @@ function extractAssistantTextAndToolPaths(message: any): { text: string; toolPat
  * When an assistant message finishes, asynchronously prefetch referenced files into the relay's 5-minute in-memory cache.
  */
 export function bridgePrefetchMessageFiles(bridge: any, message: any) {
-  if (!bridge || bridge.noFileCache) return;
+  if (!bridge) return;
   if (!bridge.authed || !bridge.roomId || !bridge.cwd) return;
   if (!message || message.role !== "assistant") return;
   if (isRoomEncryptedOnBridge(bridge)) return;
@@ -255,38 +256,47 @@ export function bridgePrefetchMessageFiles(bridge: any, message: any) {
   const roomId = String(bridge.roomId);
   const cwd = String(bridge.cwd);
   const platform = bridge.platform || process.platform;
-  const dedupeMap: Map<string, { mtimeMs: number; size: number; uploadedAt: number }> =
+  const socket = bridge.ws;
+  const generation = bridge.shareGeneration;
+  const epoch = bridge.gen;
+  const current = () => bridge.authed && bridge.ws === socket && !bridge.shareBlocked &&
+    bridge.shareGeneration === generation && bridge.gen === epoch && bridge.roomId === roomId &&
+    bridge.cwd === cwd && !isRoomEncryptedOnBridge(bridge);
+  const dedupeMap: Map<string, { revision: string; uploadedAt: number }> =
     bridge.prefetchedFiles || (bridge.prefetchedFiles = new Map());
 
   refs.forEach((rawRef, idx) => {
     const timer = setTimeout(() => {
-      if (!bridge.authed || bridge.noFileCache || bridge.roomId !== roomId || bridge.cwd !== cwd) return;
-      if (isRoomEncryptedOnBridge(bridge)) return;
+      if (!current()) return;
       const targetRef = resolveRefWithToolHints(rawRef, toolPaths);
       let real: string;
-      let st: fs.Stats;
+      let revision: string;
+      let context;
       try {
-        real = resolveFileInRoot(cwd, targetRef, platform);
-        st = fs.statSync(real);
+        previewTarget(bridge, { sessionId: roomId, cwd });
+        context = { ...fileReadContext(bridge), maxBytes: PREFETCH_MAX_BYTES };
+        real = resolveFileInRoot(cwd, targetRef, platform, context);
+        const st = fs.lstatSync(real, { bigint: true });
+        if (!st.isFile() || st.nlink !== 1n || st.size > PREFETCH_MAX_BYTES) return;
+        revision = [st.dev, st.ino, st.ctimeNs, st.mtimeNs, st.size].join("/");
       } catch {
         return;
       }
-      if (!st.isFile() || st.size > PREFETCH_MAX_BYTES) return;
       const cacheKey = `${roomId}\0${real}`;
       const now = Date.now();
       const prev = dedupeMap.get(cacheKey);
-      if (prev && prev.mtimeMs === st.mtimeMs && prev.size === st.size && now - prev.uploadedAt < PREFETCH_DEDUPE_MS) {
+      if (prev && prev.revision === revision && now - prev.uploadedAt < PREFETCH_DEDUPE_MS) {
         return;
       }
       let file: any;
       try {
-        file = readFileInRoot(cwd, targetRef, platform);
+        file = readFileInRoot(cwd, targetRef, platform, context);
       } catch {
         return;
       }
       // Re-check connection state after reading from disk.
-      if (!bridge.authed || bridge.noFileCache || bridge.roomId !== roomId) return;
-      bridge.send({
+      if (!current()) return;
+      const sent = bridge.send({
         type: "file_cache_put",
         room: roomId,
         cwd,
@@ -294,11 +304,12 @@ export function bridgePrefetchMessageFiles(bridge: any, message: any) {
         ...(file && file.resolvedPath ? { resolvedPath: file.resolvedPath } : {}),
         file,
       });
+      if (sent === false) return;
       if (dedupeMap.size >= PREFETCH_LOCAL_CACHE_MAX) {
         const oldestKey = dedupeMap.keys().next().value;
         if (oldestKey !== undefined) dedupeMap.delete(oldestKey);
       }
-      dedupeMap.set(cacheKey, { mtimeMs: st.mtimeMs, size: st.size, uploadedAt: now });
+      dedupeMap.set(cacheKey, { revision, uploadedAt: now });
     }, idx * PREFETCH_STAGGER_MS);
     if (typeof (timer as any).unref === "function") (timer as any).unref();
   });
@@ -308,8 +319,9 @@ export function bridgePrefetchMessageFiles(bridge: any, message: any) {
  * Immediately notify the relay to invalidate the 5-minute temporary cache for files modified by local write/edit tools.
  */
 export function bridgeInvalidateFileCacheForTool(bridge: any, event: any) {
-  if (!bridge || bridge.noFileCache || !bridge.authed || !bridge.roomId || !bridge.cwd) return;
-  if (!event || event.isError) return;
+  if (!bridge || !bridge.authed || !bridge.roomId || !bridge.cwd) return;
+  if (!event || event.isError || isRoomEncryptedOnBridge(bridge)) return;
+  try { previewTarget(bridge, { sessionId: bridge.roomId, cwd: bridge.cwd }); } catch { return; }
   const toolName = String(event.toolName || event.name || "").trim().toLowerCase();
   if (!MUTATING_FILE_TOOLS.has(toolName)) return;
   const paths = [
@@ -318,19 +330,24 @@ export function bridgeInvalidateFileCacheForTool(bridge: any, event: any) {
   ];
   if (!paths.length) return;
   const dedupeMap: Map<string, any> | undefined = bridge.prefetchedFiles;
-  if (dedupeMap && dedupeMap.size > 0) {
-    const platform = bridge.platform || process.platform;
-    for (const p of paths) {
-      try {
-        const real = resolveFileInRoot(bridge.cwd, p, platform);
-        dedupeMap.delete(`${bridge.roomId}\0${real}`);
-      } catch {}
+  const platform = bridge.platform || process.platform;
+  let invalidate = paths;
+  for (const p of paths) {
+    try {
+      const real = resolveFileInRoot(bridge.cwd, p, platform, { ...fileReadContext(bridge), exactPathOnly: true });
+      dedupeMap?.delete(bridge.roomId + "\0" + real);
+    } catch {
+      // A removed, moved, or private path need not cross the wire.
+      // Invalidate the workspace as a whole, including previous aliases.
+      dedupeMap?.clear();
+      invalidate = [];
+      break;
     }
   }
   bridge.send({
     type: "file_cache_invalidate",
     room: bridge.roomId,
     cwd: bridge.cwd,
-    paths,
+    paths: invalidate,
   });
 }

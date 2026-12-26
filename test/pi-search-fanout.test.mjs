@@ -1,177 +1,168 @@
-// P8 8.1b: concurrent per-room body search fan-out (extension of F-R6).
-// Target selection (one online room per cwd; device fallback only when none online) and result merging
-// (dedupe by session path, partial results) are pure functions tested directly here, plus source wiring checks.
-import test, { describe } from "node:test"
+// A search uses at most one paged query per computer, regardless of how
+// many rooms and projects are open. All data here is synthetic.
+import test from "node:test"
 import assert from "node:assert/strict"
-import fs from "node:fs"
-import { bodySearchTargetsOf, mergeBodySearchReplies } from "../ui/src/relay/bodySearch.ts"
-import { RelayError, UNREGISTERED_DEVICE_ID } from "../ui/src/relay/devices.ts"
-import { bodySearchErrorText, bodySearchPageOf, bodySearchPartialText, bodySearchTruncatedText } from "../ui/src/shell/searchModel.ts"
+import { setImmediate as flush } from "node:timers/promises"
+import { readContentPage, appendContentPage } from "../ui/src/relay/data/contentSearch.ts"
+import { isQueryFrame, isResultFrame } from "../ui/src/relay/data/contract.generated.ts"
+import { QueryClient } from "../ui/src/relay/data/queryClient.ts"
+import { SessionLibrary } from "../ui/src/relay/data/sessionLibrary.ts"
+import { sealCtText, decryptCtText } from "../ui/src/relay/contentDecrypt.ts"
 
-const read = (p) => fs.readFileSync(new URL(`../ui/src/${p}`, import.meta.url), "utf8")
-const room = (id, cwd, lastActivity, extra = {}) => ({ id, cwd, lastActivity, online: true, deviceId: "mac", ...extra })
-const hit = (session, mtime, matchCount = 1, extra = {}) => ({ session, id: session, title: session, cwd: "", mtime, matchCount, snippets: [{ text: "x" }], ...extra })
-const page = (results, extra = {}) => ({ query: "STG", results, truncated: false, scannedFiles: 3, totalFiles: 3, ...extra })
-const ok = (target, data) => ({ target, ok: true, data })
-const bad = (target, error) => ({ target, ok: false, error })
-const T1 = { kind: "room", roomId: "r1", cwd: "/tmp/proj" }
-const T2 = { kind: "room", roomId: "r2", cwd: "/tmp/proj2" }
-const T3 = { kind: "room", roomId: "r3", cwd: "/tmp/proj3" }
+const revision = "x".repeat(16)
+const hit = {
+  id: "target", session: "/sample/target.jsonl", cwd: "/sample", title: "Example",
+  mtime: 1, clearedAt: 0, fileRevision: "example", matchCount: 2,
+  snippets: [{ text: "An amethyst sample", entryId: "entry" }],
+}
+const page = (extra = {}) => ({
+  deviceId: "desk", revision, nextCursor: null, scannedFiles: 1, totalFiles: 1,
+  truncated: false, partialFiles: 0, skippedFiles: 0, results: [hit], ...extra,
+})
+const accessRevision = "a".repeat(32)
+const request = (extra = {}) => ({ accessRevision, deviceId: "desk", query: " amethyst ", signal: new AbortController().signal, ...extra })
+const access = (extra = {}) => ({ keyAuth: false, requiresSealedContent: false, key: null, current: () => true, ...extra })
+const makeKey = () => crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"])
+const assertInvalid = task => assert.rejects(task, { code: "invalid_response" })
 
-describe("target selection bodySearchTargetsOf", () => {
-  test("picks one online room per distinct cwd (most recently active); ignores offline and other devices", () => {
-    const rooms = [
-      room("a1", "/tmp/proj", 100),
-      room("a2", "/tmp/proj", 300),
-      room("b1", "/tmp/proj2", 200),
-      room("off", "/tmp/proj3", 900, { online: false }),
-      room("other", "/tmp/proj4", 999, { deviceId: "linux" }),
-    ]
-    assert.deepEqual(bodySearchTargetsOf("mac", rooms), [
-      { kind: "room", roomId: "a2", cwd: "/tmp/proj" },
-      { kind: "room", roomId: "b1", cwd: "/tmp/proj2" },
-    ])
-  })
-  test("open room wins within its cwd group and sorts first; others sort by lastActivity descending", () => {
-    const rooms = [room("a1", "/tmp/proj", 100), room("a2", "/tmp/proj", 300), room("b1", "/tmp/proj2", 500), room("c1", "/tmp/proj3", 50)]
-    assert.deepEqual(
-      bodySearchTargetsOf("mac", rooms, "a1").map((t) => t.roomId),
-      ["a1", "b1", "c1"],
-    )
-    // Offline open room is ignored; group still picks its most active online room.
-    const offlineOpen = [room("a1", "/tmp/proj", 100, { online: false }), room("a2", "/tmp/proj", 300)]
-    assert.deepEqual(bodySearchTargetsOf("mac", offlineOpen, "a1").map((t) => t.roomId), ["a2"])
-  })
-  test("equal lastActivity picks the later entry (matches pickEntryRoom)", () => {
-    assert.deepEqual(bodySearchTargetsOf("mac", [room("x", "/p", 0), room("y", "/p", 0)]).map((t) => t.roomId), ["y"])
-  })
-  test("directory equality respects device platform via pathKeyOf", () => {
-    const rooms = [room("a", "/tmp/proj", 1), room("b", "/tmp/proj/", 2), room("c", "\\tmp\\proj", 3), room("d", "/tmp/Proj", 4)]
-    const targets = (platform) => bodySearchTargetsOf("mac", rooms, null, platform).map((t) => [t.roomId, t.cwd])
-    assert.deepEqual(targets("macos"), [
-      ["d", "/tmp/Proj"],
-      ["c", "\\tmp\\proj"],
-    ])
-    assert.deepEqual(targets("linux"), [
-      ["d", "/tmp/Proj"],
-      ["c", "\\tmp\\proj"],
-      ["b", "/tmp/proj/"],
-    ])
-    assert.deepEqual(targets("windows"), [["d", "/tmp/Proj"]])
-    assert.deepEqual(targets(undefined), [["d", "/tmp/Proj"]], "unknown platform uses lenient matching")
-  })
-  test("rooms without cwd (legacy extension) each become their own target", () => {
-    const rooms = [room("n1", null, 1), room("n2", null, 2)]
-    assert.deepEqual(bodySearchTargetsOf("mac", rooms), [
-      { kind: "room", roomId: "n2", cwd: "" },
-      { kind: "room", roomId: "n1", cwd: "" },
-    ])
-  })
-  test("falls back to device-addressed target when device has no online rooms", () => {
-    assert.deepEqual(bodySearchTargetsOf("mac", []), [{ kind: "device", deviceId: "mac" }])
-    assert.deepEqual(bodySearchTargetsOf("mac", [room("off", "/p", 1, { online: false }), room("l", "/p", 1, { deviceId: "linux" })]), [{ kind: "device", deviceId: "mac" }])
-  })
-  test("rooms without deviceId map to UNREGISTERED_DEVICE_ID via roomDeviceId", () => {
-    const legacy = { id: "old", cwd: "/p", lastActivity: 1, online: true }
-    assert.deepEqual(bodySearchTargetsOf(UNREGISTERED_DEVICE_ID, [legacy]), [{ kind: "room", roomId: "old", cwd: "/p" }])
-    assert.deepEqual(bodySearchTargetsOf("mac", [legacy]), [{ kind: "device", deviceId: "mac" }])
-  })
+test("one read covers all registered projects and an empty page retains the continuation cursor", async () => {
+  const calls = []
+  const first = await readContentPage(async (op, params) => {
+    calls.push({ op, params })
+    return page({ nextCursor: revision + ".200", scannedFiles: 191, partialFiles: 7, skippedFiles: 2,
+      truncated: true, totalFiles: 201, results: [] })
+  }, request(), access())
+  assert.deepEqual(calls, [{ op: "sessions.searchContent", params: { accessRevision, deviceId: "desk", query: "amethyst", limit: 20 } }])
+  const last = await readContentPage(async (_, params) => {
+    assert.equal(params.cursor, first.nextCursor)
+    return page({ totalFiles: 201 })
+  }, request({ cursor: first.nextCursor }), access())
+  const all = appendContentPage(first, last)
+  assert.equal(all.truncated, true, "skipped or partial files are still visible after the last page")
+  assert.equal(all.nextCursor, null)
+  assert.deepEqual([all.scannedFiles, all.partialFiles, all.skippedFiles], [192, 7, 2])
+  assert.deepEqual(all.results, [hit])
+  assert.deepEqual(first.results, [])
+  assert.equal((await readContentPage(async () => page({ scannedFiles: 0, totalFiles: 0, results: [] }), request(), access())).results.length, 0)
 })
 
-describe("result merging mergeBodySearchReplies", () => {
-  test("merges hits sorted by mtime desc, sums scanned/total, marks truncated if any page truncated", () => {
-    const merged = mergeBodySearchReplies("STG", [
-      ok(T1, page([hit("/s/proj/a.jsonl", 10), hit("/s/proj/b.jsonl", 30)], { scannedFiles: 2, totalFiles: 2 })),
-      ok(T2, page([hit("/s/proj2/c.jsonl", 20)], { truncated: true, scannedFiles: 5, totalFiles: 9 })),
-    ])
-    assert.equal(merged.ok, true)
-    assert.deepEqual(merged.page.results.map((h) => h.session), ["/s/proj/b.jsonl", "/s/proj2/c.jsonl", "/s/proj/a.jsonl"])
-    assert.equal(merged.page.scannedFiles, 7)
-    assert.equal(merged.page.totalFiles, 11)
-    assert.equal(merged.page.truncated, true)
-    assert.equal(merged.page.query, "STG")
-    assert.equal(merged.page.unanswered, undefined, "no unanswered when every target replied")
-    assert.equal(bodySearchTruncatedText(merged.page), "Scanned 7/11 session files; results may be incomplete")
-  })
-  test("dedupes identical session paths across targets by matchCount, mtime, then arrival order", () => {
-    const merged = mergeBodySearchReplies("STG", [
-      ok(T1, page([hit("/s/x.jsonl", 10, 1, { title: "Fewer" }), hit("/s/y.jsonl", 10, 2, { title: "First" }), hit("/s/z.jsonl", 5, 1, { title: "Old" })])),
-      ok(T2, page([hit("\\s\\x.jsonl", 10, 3, { title: "More" }), hit("/s/y.jsonl", 10, 2, { title: "Later" }), hit("/s/z.jsonl", 8, 1, { title: "New" })])),
-    ])
-    assert.equal(merged.page.results.length, 3)
-    const title = (path) => merged.page.results.find((h) => h.session.replace(/\\/g, "/") === path).title
-    assert.equal(title("/s/x.jsonl"), "More")
-    assert.equal(title("/s/y.jsonl"), "First")
-    assert.equal(title("/s/z.jsonl"), "New")
-  })
-  test("timed-out rooms produce partial results with unanswered metadata", () => {
-    const merged = mergeBodySearchReplies("STG", [
-      ok(T1, page([hit("/s/a.jsonl", 1)])),
-      bad(T2, new RelayError("timeout", "Command timed out")),
-      bad(T3, new RelayError("result_unknown", "No response from command")),
-    ])
-    assert.equal(merged.ok, true)
-    assert.equal(merged.page.results.length, 1)
-    assert.deepEqual(merged.page.unanswered, [
-      { cwd: "/tmp/proj2", code: "timeout" },
-      { cwd: "/tmp/proj3", code: "result_unknown" },
-    ])
-    assert.equal(bodySearchPartialText(merged.page), "Partial results: proj2,proj3 No response in time")
-  })
-  test("malformed target reply counts as bad_reply failure", () => {
-    const merged = mergeBodySearchReplies("STG", [ok(T1, page([hit("/s/a.jsonl", 1)])), ok(T2, { nope: true })])
-    assert.deepEqual(merged.page.unanswered, [{ cwd: "/tmp/proj2", code: "bad_reply" }])
-    assert.equal(bodySearchPartialText(merged.page), "Partial results: proj2 Search failed")
-  })
-  test("all failed returns the first error preserving protocol code", () => {
-    const first = new RelayError("timeout", "Command timed out")
-    const merged = mergeBodySearchReplies("STG", [bad(T1, first), bad(T2, new RelayError("no_room", "Session not found"))])
-    assert.equal(merged.ok, false)
-    assert.equal(merged.error, first)
-    assert.equal(bodySearchErrorText(merged.error.code, merged.error.message), "Search timed out. The host did not respond in time. Please try again.")
-    const shapes = mergeBodySearchReplies("STG", [ok(T1, null)])
-    assert.equal(shapes.ok, false)
-    assert.equal(shapes.error.code, "bad_reply")
-    assert.equal(bodySearchErrorText(shapes.error.code, shapes.error.message), "Unexpected response format for message search. Please try again")
-  })
-  test("bodySearchPageOf preserves unanswered on merged pages and omits it on single replies", () => {
-    const merged = mergeBodySearchReplies("STG", [ok(T1, page([hit("/s/a.jsonl", 1)])), bad(T2, new RelayError("unsupported", "Unsupported"))])
-    const again = bodySearchPageOf(JSON.parse(JSON.stringify(merged.page)))
-    assert.deepEqual(again.unanswered, [{ cwd: "/tmp/proj2", code: "unsupported" }])
-    assert.equal(bodySearchPartialText(again), "Partial results: proj2 does not support content search")
-    const single = bodySearchPageOf(page([hit("/s/a.jsonl", 1)]))
-    assert.equal("unanswered" in single, false)
-    assert.equal(bodySearchPartialText(single), null)
-  })
-  test("mixed reasons format separately; missing cwd labels as 'One project'", () => {
-    const text = bodySearchPartialText(
-      page([], {
-        unanswered: [
-          { cwd: "/w/api", code: "timeout" },
-          { cwd: "", code: "no_room" },
-          { cwd: "C:\\w\\web", code: "timeout" },
-        ],
-      }),
-    )
-    assert.equal(text, "Partial results: api,web No response in time; One project Search failed")
-  })
+test("sealed search protects the term and replies are bound to the exact request, scope and schema", async () => {
+  const key = await makeKey()
+  const seen = new Set()
+  let old
+  const run = async (edit = body => body, replay = false) => readContentPage(async (op, params) => {
+    assert.ok(isQueryFrame({ type: "query", id: "example", op, params }))
+    assert.equal(JSON.stringify(params).includes("amethyst"), false)
+    const data = JSON.parse(await decryptCtText(key, params.query.ct))
+    assert.equal(data.type, "search.query")
+    assert.equal(data.deviceId, "desk")
+    assert.equal(data.text, "amethyst")
+    assert.match(data.binding, /^[a-f0-9]{32}$/)
+    assert.equal(seen.has(data.binding), false)
+    seen.add(data.binding)
+    const body = edit({ type: "search.results", deviceId: data.deviceId, binding: data.binding, results: [hit] })
+    const ct = replay ? old : await sealCtText(key, JSON.stringify(body))
+    old ??= ct
+    return page({ results: { enc: 1, ct } })
+  }, request(), access({ keyAuth: true, key }))
+  assert.deepEqual((await run()).results, [hit])
+  await assertInvalid(run(undefined, true))
+  for (const patch of [
+    { type: "search.query" }, { deviceId: "elsewhere" }, { binding: "another" }, { extra: "unexpected" },
+    { results: [{ ...hit, session: "" }] }, { results: [{ ...hit, fileRevision: undefined }] },
+    { results: [{ ...hit, snippets: [{ text: "x".repeat(161) }] }] },
+  ]) await assertInvalid(run(body => ({ ...body, ...patch })))
 })
 
-describe("wiring (source checks)", () => {
-  test("useRelay.searchSessionBodies selects targets, fans out by room, merges, and throws first error when all fail", () => {
-    const src = read("relay/useRelay.ts")
-    const at = src.indexOf("const searchSessionBodies = useCallback(")
-    const fn = src.slice(at, src.indexOf("const sessionNameForPath", at))
-    assert.match(fn, /const platform = devicePlatformOf\(devicesRef\.current, deviceId\)/, "uses device platform for path matching")
-    assert.match(fn, /bodySearchTargetsOf\(deviceId, authedRef\.current \? roomsRef\.current : \[\], roomRef\.current, platform\)/, "skips room targets when unauthenticated")
-    assert.match(fn, /Promise\.allSettled\(\s*roomTargets\.map\(\(target\) => channel\.command\(target\.roomId, "search_session_bodies", \{ query \}/)
-    assert.match(fn, /mergeBodySearchReplies\(\s*query,/)
-    assert.match(fn, /if \(!merged\.ok\) throw merged\.error\s*return merged\.page/)
-  })
-  test("SearchContainer renders partial result summary with role=status", () => {
-    const src = read("pi/containers/SearchContainer.tsx")
-    assert.match(src, /const partial = bodySearchPartialText\(body\.page\)/)
-    assert.match(src, /truncated \|\| partial \|\| bodyRows\.length === 0/)
-    assert.match(src, /\{partial \? <span role="status">\{partial\}<\/span> : null\}/)
-  })
+test("sealed, key-authenticated and unspecified policies never fall back to plaintext", async () => {
+  let calls = 0
+  const read = async () => { calls++; return page() }
+  for (const policy of [{ keyAuth: true }, { requiresSealedContent: true }, { requiresSealedContent: undefined }]) {
+    await assert.rejects(readContentPage(read, request(), access(policy)), { code: "crypto_required" })
+  }
+  assert.equal(calls, 0)
+  const key = await makeKey()
+  await assert.rejects(readContentPage(read, request(), access({ key, requiresSealedContent: true })), { code: "crypto_required" })
+  assert.equal(calls, 1)
+  await assert.rejects(readContentPage(async () => page({ results: { enc: 1, ct: "wrong" } }), request(), access()), { code: "crypto_required" })
+})
+
+test("cancelled and superseded searches cannot send or surface a late result", async () => {
+  const aborted = new AbortController()
+  aborted.abort()
+  await assert.rejects(readContentPage(assert.fail, request({ signal: aborted.signal }), access()), { name: "AbortError" })
+  const key = await makeKey()
+  let current = true
+  const task = readContentPage(assert.fail, request(), access({ keyAuth: true, key, current: () => current }))
+  current = false
+  await assert.rejects(task, { name: "AbortError" })
+  current = true
+  await assert.rejects(readContentPage(async () => {
+    current = false
+    return page()
+  }, request(), access({ current: () => current })), { name: "AbortError" })
+})
+
+test("a stale cursor, malformed counters, extra fields or a generation mismatch cannot invent complete results", async () => {
+  const op = "sessions.searchContent"
+  const frame = { id: "test", type: "result", ok: true, op }
+  for (const data of [page({ results: [{ ...hit, clearedAt: -1 }] }), page({ unsafe: true }),
+    page({ results: [{ ...hit, id: "../file" }] }), page({ results: [{ ...hit, snippets: [] }] })]) {
+    assert.equal(isResultFrame({ ...frame, data }), false)
+  }
+  for (const invalid of [
+    { deviceId: "other" }, { scannedFiles: 0 }, { scannedFiles: 2 }, { partialFiles: 1 }, { skippedFiles: 1 },
+    { totalFiles: 2 }, { nextCursor: revision + ".1" },
+    { totalFiles: 2, truncated: true, nextCursor: revision + ".2" },
+    { totalFiles: 2, nextCursor: revision + ".1", truncated: false },
+    { totalFiles: 2, scannedFiles: 2, results: [hit, hit] },
+    { totalFiles: 1, scannedFiles: 0, skippedFiles: 1, truncated: true },
+  ]) await assertInvalid(readContentPage(async () => page(invalid), request(), access()))
+  const previous = page({ totalFiles: 2, nextCursor: revision + ".1", truncated: true })
+  assert.throws(() => appendContentPage(previous, page({ totalFiles: 2 })), { code: "invalid_response" })
+  assert.throws(() => appendContentPage(previous, page({ totalFiles: 2, results: [], revision: "new" })), { code: "invalid_response" })
+  let calls = 0
+  const failure = Object.assign(new Error("Please refresh"), { code: "stale_cursor" })
+  await assert.rejects(readContentPage(async () => { calls++; throw failure }, request({ cursor: previous.nextCursor }), access()), failure)
+  assert.equal(calls, 1, "never automatically restart a message scan")
+})
+
+test("protect ordinary reads while at most two body searches are active and cancel each abandoned host request", async () => {
+  const frames = []
+  const socket = { readyState: 1, send: wire => frames.push(JSON.parse(wire)) }
+  const client = new QueryClient()
+  client.connect(socket, { acceptsFrame: () => true })
+  const controller = new AbortController()
+  const jobs = ["one", "two", "three"].map(deviceId =>
+    client.query("sessions.searchContent", { accessRevision, deviceId, query: "test" }, { signal: controller.signal }))
+  const urgent = client.query("sessions.check", { accessRevision, deviceId: "desk", ids: ["open"] })
+  assert.deepEqual(frames.map(frame => frame.op), ["sessions.searchContent", "sessions.searchContent", "sessions.check"])
+  controller.abort()
+  await Promise.all(jobs.map(job => assert.rejects(job, { name: "AbortError" })))
+  const sent = frames.filter(frame => frame.type === "query" && frame.op === "sessions.searchContent")
+  assert.equal(sent.length, 2, "an abandoned waiting reader never reaches the host")
+  const withdrawn = frames.filter(frame => frame.type === "cancel")
+  assert.deepEqual(withdrawn.map(item => item.id).sort(), sent.map(item => item.id).sort())
+  client.disconnect()
+  await assert.rejects(urgent, { code: "offline" })
+})
+
+test("the account library projects hidden, purged and restored rows onto content matches", async () => {
+  const query = async op => op === "sessions.list" ? {
+    deviceId: "desk", kind: "page", revision, sessions: [], total: 0, nextCursor: null, truncated: false,
+  } : page()
+  const library = new SessionLibrary(query)
+  library.connect({ loginId: "a", accountId: "a", relayId: "local" }, new Map([[hit.id, Date.now() + 10000]]))
+  library.roster([{ id: "desk", sessionAccess: "all", accessRevision, online: true }], "desk")
+  await flush()
+  const search = () => library.searchContent(request(), access())
+  assert.deepEqual((await search()).results, [])
+  library.setHidden(new Map())
+  assert.deepEqual((await search()).results, [hit])
+  const update = { deviceId: "desk", ids: [hit.id] }
+  library.invalidate(update)
+  assert.deepEqual((await search()).results, [])
+  library.invalidate(update, true)
+  assert.deepEqual((await search()).results, [hit])
+  library.reset()
 })

@@ -1,3 +1,4 @@
+import type { RowPosition } from "./SessionRows.tsx"
 import { useEffect, useRef, useState, type FocusEvent, type ReactNode } from "react"
 import { PiMenu } from "@/components/pi/shared/PiOverlay"
 import { encBadgeLabelOf } from "../../../relay/devices.ts"
@@ -17,6 +18,7 @@ let hoverWarmUntil = 0
  */
 export function SidebarSessionRow({
   session,
+  position,
   style,
   theme,
   selected,
@@ -29,6 +31,7 @@ export function SidebarSessionRow({
   onHover,
 }: {
   session: PiSidebarSession
+  position?: RowPosition
   style: PiSidebarStyle
   theme?: PiSidebarTheme
   selected?: string
@@ -179,6 +182,7 @@ export function SidebarSessionRow({
   return (
     <div
       ref={wrapRef}
+      {...position}
       className="sb-rowwrap"
       onMouseEnter={() => {
         scheduleOpen()

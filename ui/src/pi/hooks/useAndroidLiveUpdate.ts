@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react"
-import { sidebarSessionsOf } from "@/pi/model/sidebarSource"
 import { attentionRoomTitle } from "@/relay/attention"
 import { contextReadout } from "@/relay/contextUsage"
 import { isNativeApp } from "@/relay/relayEndpoint"
@@ -159,7 +158,7 @@ export function useAndroidLiveUpdate(relay: Relay, enabled = true): void {
 
     // Build roomId -> conversation title lookup matching the exact top-bar session name
     const sessionTitlesByRoom: Record<string, string> = {}
-    const listedSessions = sidebarSessionsOf(relay.devices, relay.rooms, relay.sessionsByDevice)
+    const listedSessions = relay.sessionDirectory.sessions
     for (const s of listedSessions) {
       if (s.id && s.title) sessionTitlesByRoom[s.id] = s.title
     }

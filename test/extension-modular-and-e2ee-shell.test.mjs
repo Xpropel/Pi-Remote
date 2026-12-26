@@ -143,7 +143,11 @@ test("all extension/src/*.ts modules exist, are cleanly sized (<= 1500 lines), a
   assert.equal(typeof ext.default, "function", "pi-remote-sync.ts must default-export extension factory");
 
   const srcExports = Object.keys(srcMod);
-  assert.ok(srcExports.length >= 150, `expected >= 150 exports from src/index.ts, got ${srcExports.length}`);
+  assert.equal("settingsWritePatch" in srcMod, false, "profile changes are owned by attach");
+  assert.equal("modelsReadConfig" in srcMod, false, "provider credentials stay on the computer");
+  assert.equal("usageScanSnapshot" in srcMod, false, "device usage is owned by attach");
+  assert.equal("mcpReadConfigList" in srcMod, false, "saved MCP settings remain on the computer");
+  assert.equal(typeof srcMod.Bridge.prototype.cmdGetMcpRuntime, "function");
   for (const key of srcExports) {
     assert.ok(key in ext, `assembled extension/pi-remote-sync.ts missing export "${key}"`);
   }
@@ -163,10 +167,7 @@ test("all extension/src/*.ts modules exist, are cleanly sized (<= 1500 lines), a
     "projectEvent",
     "buildDialogOpen",
     "approvalGateDecision",
-    "settingsWritePatch",
-    "modelsReadConfig",
-    "mcpReadConfigList",
-    "usageScanSnapshot",
+    "modelPreferences",
     "PY_PTY_SCRIPT",
     "buildShellEnv",
     "resolveInteractiveShell",
@@ -403,6 +404,6 @@ test("Windows PTY shell hides console window and tears down entire process tree 
   const ptySrc = fs.readFileSync(path.join(REPO, "extension", "src", "pty-shell.ts"), "utf8");
   assert.match(ptySrc, /spawn\(shell,\s*\["-NoLogo"\],\s*\{[^}]*windowsHide:\s*true/);
   assert.match(ptySrc, /spawnSync\("taskkill",\s*\["\/PID",\s*String\(s\.proc\.pid\),\s*"\/T",\s*"\/F"\],\s*\{[^}]*windowsHide:\s*true/);
-  const diagSrc = fs.readFileSync(path.join(REPO, "extension", "src", "diag.ts"), "utf8");
-  assert.match(diagSrc, /timeout:\s*10000,\s*env:\s*environ,\s*windowsHide:\s*true/);
+  const launchSrc = fs.readFileSync(path.join(REPO, "deploy", "lib", "attach-launch.cjs"), "utf8");
+  assert.match(launchSrc, /timeout:\s*10000,\s*env:\s*environ,\s*windowsHide:\s*true/);
 });

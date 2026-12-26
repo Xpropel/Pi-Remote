@@ -1,5 +1,4 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
-import { ModeGate } from "./team/ModeGate"
 import { PiSettingsHost } from "@/pi/hooks/PiSettingsHost"
 import { usePiDevice } from "@/pi/hooks/usePiDevice"
 import { useFormFactor } from "@/pi/tablet/useFormFactor"
@@ -43,7 +42,7 @@ export default function PiApp() {
       delete document.documentElement.dataset.piPlatform
     }
   }, [])
-  return <ModeGate><PersonalApp formFactorState={formFactorState} /></ModeGate>
+  return <PersonalApp formFactorState={formFactorState} />
 }
 
 function PersonalApp({ formFactorState }: { formFactorState: ReturnType<typeof useFormFactor> }) {

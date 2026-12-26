@@ -133,7 +133,7 @@ export function forkMessagesOf(data: unknown): { id: string; text: string }[] {
   )
 }
 
-/* ---------------- Export (export_session / export_session_file, G12) ---------------- */
+/* ---------------- Live session export ---------------- */
 
 /** Single export size limit (extension enforces 512KB; errors instead of exporting half a file). */
 export const EXPORT_MAX_BYTES = 512 * 1024
@@ -154,7 +154,7 @@ export function bytesLabel(n: number): string {
   return `${n} B`
 }
 
-/* ---------------- Host Settings / Inspect (get_settings etc., G14 / G18) ---------------- */
+/* ---------------- Host Settings / Inspect (profile.read etc., G14 / G18) ---------------- */
 
 /** Full JSON text (<= 200k chars; truncated and flagged beyond that). */
 export function jsonTextOf(value: unknown): { text: string; clipped: boolean } {
@@ -168,16 +168,33 @@ export function jsonTextOf(value: unknown): { text: string; clipped: boolean } {
   return { text, clipped: false }
 }
 
-/** Settings object inside `get_settings` response (`{ settings }` or the object directly). */
+/** Settings object inside `profile.read` response (`{ settings }` or the object directly). */
 export function settingsOf(data: unknown): unknown {
   return isRecord(data) && "settings" in data ? data.settings : data
+}
+
+/** Inspector output is a projection of the live room. Configuration
+ * values, extension paths and raw server errors never enter the viewer. */
+export function mcpRuntimeOf(value: unknown, roomId: string) {
+  const name = (item: unknown): item is string => typeof item === "string" && /^[A-Za-z0-9_-]{1,120}$/.test(item)
+  if (!isRecord(value) || value.sessionId !== roomId || typeof value.available !== "boolean" ||
+      typeof value.truncated !== "boolean" || !Array.isArray(value.registrations) || !Array.isArray(value.namespaces)) return null
+  const namespaces = value.namespaces.slice(0, 100).flatMap(row =>
+    isRecord(row) && name(row.name) && typeof row.toolCount === "number" && Number.isSafeInteger(row.toolCount) && row.toolCount >= 0
+      ? [{ name: row.name, toolCount: row.toolCount }] : [])
+  const registrations = value.registrations.slice(0, 100).filter(name)
+  return {
+    sessionId: roomId, available: value.available,
+    projectTrusted: typeof value.projectTrusted === "boolean" ? value.projectTrusted : null,
+    namespaces, registrations,
+    truncated: value.truncated || namespaces.length !== value.namespaces.length || registrations.length !== value.registrations.length,
+  }
 }
 
 /** Tab definitions for inspecting host info (mirrors INSPECT in dialogs.tsx). */
 export const INSPECT_PAGES: readonly { id: string; label: string; command: string; args?: Record<string, unknown> }[] = [
   { id: "tools", label: t("Full tool list"), command: "get_all_tools" },
-  { id: "auth", label: t("Provider authentication"), command: "get_provider_auth" },
-  { id: "mcp", label: "MCP", command: "get_mcp_servers" },
+  { id: "mcp", label: "MCP", command: "get_mcp_runtime" },
   { id: "scoped", label: t("Model scope"), command: "get_scoped_models" },
   { id: "routing", label: t("Virtual routing"), command: "get_routing" },
   { id: "flags", label: t("Extension flags"), command: "get_flags", args: { names: [] } },

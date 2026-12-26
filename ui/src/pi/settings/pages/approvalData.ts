@@ -2,7 +2,7 @@
  * Settings > Approval & Execution - pure data adapter (no React / no DOM / no side effects), directly loadable by node --test.
  *
  *   - When to ask / scope / high-risk unlock / allowlist: synced live to current session (set_approval_policy);
- *   - Project trust: current project trust read from get_state.projectTrusted; default policy written to settings_set.defaultProjectTrust;
+ *   - Project trust: current project trust read from get_state.projectTrusted; default policy written to profile.update.defaultProjectTrust;
  *   - Available tools: read via get_active_tools + get_all_tools, write via set_active_tools,
  *     **scoped to current session** (writes defaultTools when no session is open).
  */

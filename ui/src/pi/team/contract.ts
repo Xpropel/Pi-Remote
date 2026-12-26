@@ -1,186 +1,165 @@
-export const rights = { view: 1, prompt: 2, launch: 4, files: 8, schedule: 16, approve: 32, delete: 64 }
-export type Right = keyof typeof rights
-const prerequisites = { view: 1, prompt: 3, launch: 7, files: 9, schedule: 19, approve: 35, delete: 65 }
-export function has(bits: number, right: Right) {
-  return (bits & prerequisites[right]) === prerequisites[right]
-}
-export function adjust(bits: number, right: Right, on: boolean) {
-  if (on) return bits | prerequisites[right]
-  for (const key of Object.keys(rights) as Right[]) {
-    if (prerequisites[key] & rights[right]) bits &= ~rights[key]
-  }
-  return bits
-}
+import { operations, type Operation, type Result } from "./generated/contract.ts"
+import {
+  activeStates, credentialKinds, has, historyStates, limits, receipt, rights, type Granted, type Member, type Page,
+  type Right, type TaskItem,
+} from "./generated/models.ts"
+import { objectValue, utf8Length } from "./generated/schema.ts"
 
-export type Capabilities = {
-  pagedProjects?: boolean; incrementalHistory?: boolean; decisionRequests?: boolean; projectRevision?: boolean
+type Context = {
+  team?: string
+  account?: Member
+  params: Record<string, string>
+  query: Record<string, string>
+  body?: Record<string, unknown> | null
 }
+type Validate<K extends Operation> = (data: Result<K>, context: Context) => boolean
 
-export type ReplyContext = {
-  team?: string; account?: { id: string; role: string; revision: number }; capabilities?: Capabilities
+function grant(project: Pick<Granted, "bits">, allowNone = false) {
+  return (allowNone || project.bits > 0) &&
+    (Object.keys(rights) as Right[]).every(right => !(project.bits & rights[right]) || has(project.bits, right))
 }
-type Row = Record<string, unknown>
-const record = (v: unknown): v is Row => typeof v === "object" && v !== null && !Array.isArray(v)
-const id = (v: unknown): v is string => typeof v === "string" && /^[a-f0-9]{32}$/.test(v)
-const name = (v: unknown): v is string => typeof v === "string" && v.trim().length > 0
-const count = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0
-const positive = (v: unknown): v is number => count(v) && v > 0
-const optionalTime = (v: unknown) => v === null || positive(v)
-const grant = (bits: unknown) => positive(bits) && bits <= 127 &&
-  (Object.keys(rights) as Right[]).every(right => !(bits & rights[right]) || has(bits, right))
-const member = (v: unknown): v is Row => record(v) && id(v.id) && name(v.name) &&
-  (v.role === "member" || v.role === "admin") && positive(v.revision)
-const project = (p: Row) => id(p.id) && name(p.name) && name(p.device) && positive(p.revision) &&
-  typeof p.online === "boolean" && typeof p.approval === "boolean"
-const active = new Set(["queued", "approval", "running"])
-const history = new Set(["interrupted", "failed", "rejected", "missed"])
-const knownStates = new Set([...active, ...history, "blocked", "done", "cancelled", "dismissed"])
-
-function rows(value: unknown, check: (row: Row) => boolean, max = Infinity): value is Row[] {
-  if (!Array.isArray(value) || value.length > max) return false
-  const seen = new Set<string>()
-  for (const row of value) {
-    if (!record(row) || !id(row.id) || seen.has(row.id) || !check(row)) return false
-    seen.add(row.id)
+function unique(rows: { id: string }[]) {
+  return new Set(rows.map(row => row.id)).size === rows.length
+}
+function pageValid(data: { items: unknown[]; page: Page; total?: number }, { query }: Context) {
+  const { previous, next } = data.page
+  if (!data.items.length && (next || previous)) return false
+  if ((query.before && query.before === next) || (query.after && query.after === previous)) return false
+  if (data.total !== undefined) {
+    if (data.total < data.items.length) return false
+    if (!query.before && !query.after && (data.total > data.items.length) !== !!next) return false
   }
   return true
 }
-
-// Sequence numbers belong to the database, so a valid page can have gaps.
-// Reject duplicate, reversed and out-of-window rows before merging any of it.
-function ordered(value: unknown, query: URLSearchParams, ascending: boolean, max: number): value is Row[] {
-  const before = Number(query.get("before") ?? Number.MAX_SAFE_INTEGER)
-  const after = Number(query.get("after") ?? 0)
-  if (!Array.isArray(value) || value.length > max) return false
-  let previous = ascending ? after : before
-  for (const row of value) {
-    if (!record(row) || !positive(row.seq) || row.seq <= after || row.seq >= before ||
-      (ascending ? row.seq <= previous : row.seq >= previous)) return false
-    previous = row.seq
+function descending(rows: { seq: number }[]) {
+  return rows.every((item, i) => !i || item.seq < rows[i - 1].seq)
+}
+function tasks<K extends "active" | "reviews" | "history">(section: K): Validate<K> {
+  return (data, c) => {
+    if (data.projectId !== c.params.projectId || !pageValid(data, c) || !unique(data.items) || !descending(data.items)) return false
+    return data.items.every((row: TaskItem) => {
+      if (row.own !== (row.memberId === c.account?.id)) return false
+      if (row.rejectionReason && (section !== "history" || !row.own || row.state !== "rejected")) return false
+      const size = utf8Length(row.preview)
+      if (row.promptBytes <= limits.taskPreviewBytes ? size !== row.promptBytes : size < limits.taskPreviewBytes - 3) return false
+      if (section === "reviews") return !row.own && row.state === "approval"
+      return row.own && (section === "active" ? activeStates : historyStates).some(state => state === row.state)
+    })
   }
-  return true
 }
-
-function validHistory(page: Row, session: string, query: URLSearchParams) {
-  const { thread, messages, running, more } = page
-  return record(thread) && thread.id === session && id(thread.project) && name(thread.title) &&
-    (running === null || id(running)) && typeof more === "boolean" &&
-    ordered(messages, query, true, 40) && (!more || !!messages.length) &&
-    messages.every(m => (m.role === "user" || m.role === "assistant") && id(m.job) &&
-      name(m.author) && positive(m.created) && typeof m.body === "string" &&
-      (m.stopReason === undefined || (m.role === "assistant" && m.stopReason === "length")))
-}
-
-function validSessions(page: Row, query: URLSearchParams) {
-  const { threads, files, previous, next } = page
-  if (!rows(files, item => name(item.name), 16) || !rows(threads, item => name(item.title) && positive(item.updated), 40)) return false
-  const cursor = (row: Row) => row.updated + "." + row.id
-  // IDs have fixed width. Compare timestamp lengths before lexical order.
-  const older = (a: string, b: string) => a.length === b.length ? a < b : a.length < b.length
-  const before = query.get("before"), after = query.get("after")
-  let upper = before
-  for (const row of threads) {
-    const current = cursor(row)
-    if ((upper && !older(current, upper)) || (after && !older(after, current))) return false
-    upper = current
-  }
-  return (previous === null || (threads.length > 0 && previous === cursor(threads[0]))) &&
-    (next === null || (threads.length > 0 && next === cursor(threads[threads.length - 1])))
-}
-
-function validSummary(page: Row) {
-  const { pending, pendingTotal, reviews, history } = page
-  return rows(pending, row => id(row.thread) && typeof row.state === "string" && active.has(row.state), 100) &&
-    count(pendingTotal) && record(reviews) && count(reviews.total) && record(history) && count(history.total) &&
-    pendingTotal === pending.length + reviews.total + history.total
-}
-
-function task(row: Row) {
-  return id(row.thread) && typeof row.state === "string" && (active.has(row.state) || history.has(row.state)) &&
-    typeof row.own === "boolean" && name(row.author) && name(row.title) && typeof row.prompt === "string" && optionalTime(row.due)
-}
-
-function validTasks(page: Row, section: string, query: URLSearchParams, context: ReplyContext) {
-  const { items, total, previous, next } = page
-  if (!rows(items, task, 40) || !ordered(items, query, false, 40) || !count(total) || total < items.length) return false
-  if (!query.size && (total > items.length) !== (next !== null)) return false
-  if (next !== null && (!items.length || next !== items.at(-1)?.seq)) return false
-  if ((context.capabilities?.pagedProjects || previous !== undefined) && previous !== null &&
-    (!items.length || previous !== items[0].seq)) return false
-  return items.every(row => {
-    if (!id(row.member) || !positive(row.created)) return false
-    if (context.account && row.own !== (row.member === context.account.id)) return false
-    if (section === "reviews") return !row.own && row.state === "approval"
-    return row.own && (section === "active" ? active : history).has(String(row.state))
-  })
-}
-
-function legacyPage(info: unknown) {
-  return info === undefined || (record(info) && count(info.total) && (info.next === null || positive(info.next)))
-}
-
-function credential(value: unknown, prefix: string, team?: string) {
-  if (typeof value !== "string" || !team) return false
+function credential(value: string, prefix: string, team?: string) {
   const [kind, issuer, code, ...rest] = value.split(".")
   return !rest.length && kind === prefix && issuer === team && /^[a-zA-Z0-9_-]{43}$/.test(code)
 }
 
-export function validReply(path: string, method: string, body: unknown, context: ReplyContext): boolean {
-  if (!record(body)) return false
-  const [route, search] = path.split("?")
-  const [resource, target, section, child] = route.split("/")
-  const query = new URLSearchParams(search)
-  const { team, account, capabilities } = context
-  if (route === "info") {
-    const flags = body.capabilities
-    return body.mode === "team" && body.version === 1 && id(body.id) &&
-      (flags === undefined || (record(flags) && ["pagedProjects","incrementalHistory","decisionRequests","projectRevision"]
-        .every(key => flags[key] === undefined || typeof flags[key] === "boolean")))
-  }
-  if (route === "login") return credential(body.session, "pts1", team) && member(body.member)
-  if (route === "join") return credential(body.key, "ptm1", team) && name(body.name)
-  if (method === "GET") {
-    if (route === "self") return record(body.team) && body.team.id === team && name(body.team.name) &&
-      member(body.member) && (!account || (body.member.id === account.id && body.member.role === account.role &&
-        body.member.revision === account.revision)) &&
-      rows(body.projects, p => project(p) && grant(p.bits))
-    if (route === "members") return positive(body.version) &&
-      rows(body.members, m => member(m) && typeof m.active === "boolean" && typeof m.activated === "boolean" &&
-        optionalTime(m.expires) && count(m.queued) && count(m.running) && record(m.grants) &&
-        Object.entries(m.grants).every(([key, bits]) => id(key) && grant(bits))) &&
-      rows(body.projects, p => project(p) && typeof p.enrolled === "boolean" && optionalTime(p.expires))
-    if (route === "audit") return ordered(body.entries, query, false, 50) && body.entries.every(row =>
-      name(row.action) && positive(row.created) && positive(row.version) && (row.actor === null || name(row.actor)) &&
-      (row.target === null || name(row.target)))
-    if (resource === "sessions") return validHistory(body, target, query)
-    if (resource !== "projects") return false
-    if ((body.project !== undefined || (section && capabilities?.pagedProjects)) && body.project !== target) return false
-    switch (section) {
-      case undefined:
-        return rows(body.threads, item => name(item.title) && positive(item.updated)) &&
-          rows(body.files, item => name(item.name), 16) && rows(body.pending, task) &&
-          (body.pendingTotal === undefined || (count(body.pendingTotal) && body.pendingTotal >= body.pending.length)) &&
-          legacyPage(body.reviews) && legacyPage(body.history)
-      case "files":
-        return (body.id === child || (!capabilities?.pagedProjects && body.id === undefined)) &&
-          name(body.name) && typeof body.content === "string"
-      case "sessions": return validSessions(body, query)
-      case "tasks": return validSummary(body)
-      case "active":
-      case "reviews":
-      case "history": return validTasks(body, section, query, context)
+// Committed rows are immutable. Reuse the exact byte count from wire
+// validation when advancing the visible history without retaining old rows.
+type Message = Result<"messages">["items"][number]
+const sizes = new WeakMap<Message, { body: string; bytes: number }>()
+export function messageBytes(row: Message) {
+  const known = sizes.get(row)
+  if (known?.body === row.body) return known.bytes
+  const bytes = utf8Length(row.body)
+  sizes.set(row, { body: row.body, bytes })
+  return bytes
+}
+
+// The generated wire validators enforce shapes. These checks bind a valid
+// object to its particular request, account and visible position.
+const checks: Partial<{ [K in Operation]: Validate<K> }> = {
+  login: (data, c) => credential(data.session, credentialKinds.session, c.team),
+  logins: data => unique(data.items) && data.items.filter(row => row.current).length === 1,
+  revokeLogin: (data, c) => data.id === c.params.sessionId,
+  join: (data, c) => credential(data.key, credentialKinds.member, c.team),
+  me: ({ team, member }, c) => team.id === c.team && member.id === c.account?.id &&
+    member.revision === c.account.revision && member.role === c.account.role,
+  projects: (data, c) => {
+    if (!pageValid(data, c) || !unique(data.items)) return false
+    const shown = data.items.reduce((n, row) => n + (row.reviews ?? 0), 0)
+    if (data.reviews < shown || (c.query.reviews && data.total > data.reviews)) return false
+    if (!c.query.q && !c.query.before && !c.query.after && !data.page.next && data.reviews !== shown) return false
+    return data.items.every(row => grant(row) && (row.reviews ? row.approval && has(row.bits, "approve") : !c.query.reviews))
+  },
+  project: ({ project, files }, c) => project.id === c.params.projectId && grant(project) && unique(files) &&
+    (project.reviewerAvailable !== null) === (project.approval && has(project.bits, "prompt")) &&
+    (!files.length || has(project.bits, "files")),
+  file: (data, c) => data.id === c.params.fileId && data.projectId === c.params.projectId,
+  threads: (data, c) => data.projectId === c.params.projectId && pageValid(data, c) && unique(data.items) &&
+    data.items.every((row, i, items) => !i || row.updated < items[i - 1].updated ||
+      (row.updated === items[i - 1].updated && row.id < items[i - 1].id)),
+  createThread: (data, c) => data.projectId === c.params.projectId &&
+    typeof c.body?.title === "string" && data.title === c.body.title.trim().normalize("NFC"),
+  deleteThread: (data, c) => data.id === c.params.threadId,
+  messages: (data, c) => {
+    if (data.thread.id !== c.params.threadId || !pageValid(data, c)) return false
+    const { items, page } = data
+    if (page.next && page.next !== String(items[0]?.seq)) return false
+    if (page.previous && page.previous !== String(items.at(-1)?.seq)) return false
+    if (c.query.since && page.previous) return false
+    const upper = Number(c.query.before ?? Number.MAX_SAFE_INTEGER)
+    let previous = Number(c.query.since ?? c.query.after ?? 0), bytes = 0
+    const seen = new Set<string>()
+    for (const row of items) {
+      const key = row.taskId + row.role
+      const size = messageBytes(row)
+      bytes += size
+      if (seen.has(key) || row.seq <= previous || row.seq >= upper || bytes > limits.historyBytes) return false
+      if (row.role === "user" && (row.stopReason !== undefined || size > limits.promptBytes)) return false
+      seen.add(key)
+      previous = row.seq
+    }
+    return true
+  },
+  summary: (data, c) => data.projectId === c.params.projectId && unique(data.pending) &&
+    data.total === data.pending.length + data.reviews + data.history,
+  active: tasks("active"),
+  reviews: tasks("reviews"),
+  history: tasks("history"),
+  task: (data, c) => data.id === c.params.taskId,
+  taskPrompt: (data, c) => data.taskId === c.params.taskId && data.revision === Number(c.query.revision),
+  decideTask: (data, c) => {
+    if (data.id !== c.params.taskId || data.revision !== Number(c.body?.taskRevision) + 1) return false
+    switch (c.body?.action) {
+      case "approve": return data.state === "queued"
+      case "reject": return data.state === "rejected"
+      case "dismiss": return data.state === "dismissed"
+      case "cancel": return data.state === "cancelled" || data.state === "interrupted"
       default: return false
     }
-  }
+  },
+  members: (data, c) => pageValid(data, c) && unique(data.items) &&
+    data.items.filter(row => row.role === "admin" && row.active && row.activated).length <= data.administrators,
+  grants: (data, c) => data.member.id === c.params.memberId && pageValid(data, c) && unique(data.items) &&
+    data.items.every(row => grant(row, c.query.access !== "granted")),
+  grant: (data, c) => data.member.id === c.params.memberId && data.project.id === c.params.projectId &&
+    grant(data.project, true) && (data.member.active || data.project.bits === 0),
+  devices: (data, c) => pageValid(data, c) && unique(data.items) &&
+    data.items.every(row => (row.reviewers !== null) === (row.approval && row.enrolled)),
+  projectMembers: (data, c) => data.projectId === c.params.projectId &&
+    pageValid(data, c) && unique(data.items) && data.items.every(row => grant(row)),
+  assignOwner: (data, c) => data.projectId === c.params.projectId && (data.owner?.id ?? null) === c.body?.ownerId,
+  audit: (data, c) => pageValid(data, c) && descending(data.items),
+  invite: (data, c) => credential(data.code, credentialKinds.invite, c.team),
+  editMember: ({ invitation }, c) => !invitation || (invitation.id === c.params.memberId && credential(invitation.code, credentialKinds.invite, c.team)),
+  resetMember: (data, c) => data.id === c.params.memberId && credential(data.code, credentialKinds.invite, c.team),
+  registerProject: (data, c) => credential(data.code, credentialKinds.enrollment, c.team),
+  renewProject: (data, c) => data.id === c.params.projectId && credential(data.code, credentialKinds.enrollment, c.team),
+  replaceHost: (data, c) => data.id === c.params.projectId && credential(data.code, credentialKinds.enrollment, c.team),
+}
 
-  // DELETE and an ordinary member update intentionally acknowledge with {}.
-  if (method === "DELETE" || (method === "PATCH" && !Object.keys(body).length)) return true
-  if (resource === "projects" && section === "sessions") {
-    return id(body.id) && name(body.title) && (body.project === target || (!capabilities?.pagedProjects && body.project === undefined))
+export function validReply<K extends Operation>(
+  operation: K, value: unknown, context: Context,
+): value is { ok: true; requestId: string; data: Result<K> } {
+  const spec = operations[operation]
+  if (!spec.success.is(value)) return false
+  if (spec.durable) {
+    const data: unknown = value.data
+    const ticket = "receipt" in value ? value.receipt : undefined
+    if (!receipt.is(ticket) || !objectValue(data) ||
+      ticket.operationId !== context.body?.operationId || ticket.resourceId !== data.id) return false
+    if (operation === "submitTask" && !ticket.replayed &&
+      (data.revision !== 1 || (data.state !== "queued" && data.state !== "approval"))) return false
   }
-  if (resource === "sessions" && section === "messages") return id(body.id) && typeof body.state === "string" && knownStates.has(body.state)
-  if (resource === "jobs") return typeof body.state === "string" && ["queued","rejected","cancelled","interrupted","dismissed"].includes(body.state)
-  const registration = resource === "projects"
-  return credential(body.code, registration ? "pte1" : "pti1", team) && name(body.name) && positive(body.expires) &&
-    (!registration || (id(body.id) && (!target || target === body.id) && name(body.device)))
+  const check = checks[operation] as Validate<K> | undefined
+  return !check || check(value.data as Result<K>, context)
 }

@@ -121,7 +121,7 @@ export function PiSessionMenu({ variant, session, deleteArmed = false, highlight
       session.openable
         ? { key: "open", icon: <MessageSquare />, label: t("Open session") }
         : { key: "open", icon: <Play />, label: t("Enable session") },
-      { key: "rename", icon: <Pencil />, label: t("Renaming…"), disabled: !!ops },
+      { key: "rename", icon: <Pencil />, label: t("Rename"), disabled: !!ops },
       { key: "fork", icon: <GitFork />, label: session.openable ? t("Fork from message…") : t("Fork session (not loaded)…"), disabled: !!ops },
       { key: "clone", icon: <CopyPlus />, label: t("Clone current branch…"), disabled: !!ops },
       { key: "export", icon: <Download />, label: t("Export session…") },

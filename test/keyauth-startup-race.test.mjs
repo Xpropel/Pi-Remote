@@ -143,7 +143,7 @@ const popFor = (keys, code) => crypto.sign(null, Buffer.from(normalizePairCode(c
 async function authedViewer() {
   const v = client(relay.viewerPort);
   await v.opened;
-  v.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 4 });
+  v.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 5 });
   const res = await v.type("auth_result");
   assert.equal(res.ok, true);
   return v;
@@ -159,7 +159,7 @@ async function adminPairCode(v, id) {
 async function pairWithCode({ code, device, keys, pop, deviceToken }) {
   const c = client(relay.localPort);
   await c.opened;
-  const frame = { type: "pair", code, device };
+  const frame = { type: "pair", proto: 5, code, device };
   if (keys) frame.keys = { signPub: keys.signPub, boxPub: keys.boxPub, pop };
   if (deviceToken) frame.deviceToken = deviceToken;
   c.send(frame);
@@ -197,7 +197,7 @@ const ext = await jiti.import(new URL("../extension/pi-remote-sync.ts", import.m
 /** The attach window the extension's gate reads: unexpired, owned by this test
  *  process, and bound to the device the env names. */
 function openWindow(deviceId) {
-  fs.writeFileSync(attachFile, JSON.stringify({ pid: process.pid, deviceId, accountId: "admin", expiresAt: Date.now() + 3600e3 }));
+  fs.writeFileSync(attachFile, JSON.stringify({ pid: process.pid, deviceId, accountId: "admin", sessionAccess: "all", expiresAt: Date.now() + 3600e3 }));
 }
 
 function bridgeCtx(room) {
@@ -306,7 +306,7 @@ test("relay: business frames pipelined during the key challenge are dropped; aut
   c.send({
     type: "auth",
     role: "local",
-    proto: 4,
+    proto: 5,
     caps: ["crypto.auth"],
     deviceId,
     keyFp: keyFingerprint(keys.signPub),

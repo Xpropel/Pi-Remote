@@ -1,7 +1,7 @@
 /**
  * UI-side shapes and pure functions for scheduled/heartbeat runs (design D §3.7): relay owns the schedule table; this file handles
  * inbound sanitization (schedules inside room_list entries / schedule_update frames), status-line copy,
- * and source-label parsing for queued entry cids. Create/cancel commands call sendQuery in useRelay.
+ * and source-label parsing for queued entry cids. Create/cancel commands call sendAction in useRelay.
  */
 
 import { localizeServerMessage } from "../i18n/serverMessages.ts"

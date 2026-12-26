@@ -1,25 +1,21 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import type { UsageSnapshotFrame } from "@/pi/usage/types"
-import { bodySearchTargetsOf, mergeBodySearchReplies, type BodySearchReply } from "./bodySearch"
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import { adminAccess, authorizeWrites } from "./adminAccess.ts"
+import { ComputerProfiles, profileOwner } from "./data/computerProfiles.ts"
+import type { RosterData, SessionCheck } from "./data/contract.generated.ts"
+import { useRelayFilePreview } from "./useRelayFilePreview.ts"
+import { QueryClient } from "./data/queryClient.ts"
+import { historyRevision, retiredHistory } from "./data/sessionAccess.ts"
+import { toEntry } from "./sessionPages.ts"
+import { SessionLibrary } from "./data/sessionLibrary.ts"
+import type { ContentRequest } from "./data/contentSearch.ts"
 import { incompleteHistoryText, rosterLimitText } from "./flowNotice"
 import { createRoomTraffic } from "./roomTraffic"
 import { CommandChannel, payloadLimitMessage, type CodedError } from "./commands"
-import { clearHidden, hiddenFor, readDeletedSessions, withoutDeletedRooms, withoutDeletedSessions } from "./deletedSessions"
+import { clearHidden, readDeletedSessions, withoutDeletedRooms } from "./deletedSessions"
 import { composerFactsOf } from "./composerFacts"
 import { sessionTitleOf } from "./titleText"
 import { archiveView, rememberSessionArchive, touchSessionArchive, type ArchiveSession } from "./sessionArchive"
-import {
-  archiveKeysOf,
-  createPurgedSessionTable,
-  parseSessionRemoved,
-  purgedIdsOf,
-  restoreSessions,
-  rememberPurgedSessions,
-  removalTargetOf,
-  withoutPurgedSessions,
-  withoutRemovedRooms,
-  withoutRemovedSessions,
-} from "./sessionRemoved"
+import { archiveKeysOf, removalTargetOf, withoutRemovedRooms, type SessionRemoved } from "./sessionRemoved"
 import {
   COPY,
   DEVICE_COMMAND_TIMEOUT_MS,
@@ -34,7 +30,6 @@ import {
   devicesFromRoomList,
   findStartedRoom,
   folderAllowed,
-  isUnknownType,
   isViaTunnelHostname,
   mergeDeviceSessions,
   parseDirList,
@@ -55,7 +50,6 @@ import {
   startIdOf,
   type PendingStart,
   type RoomInfo,
-  type SessionEntry,
 } from "./devices"
 import {
   SEND_MODE_KEY,
@@ -65,7 +59,6 @@ import {
   type ModelMeta,
   type SendMode,
 } from "@/chat/composerTools"
-import { setRemoteImageLoader } from "@/conversation/remoteImage"
 import { ACK_TIMEOUT_MS, createSendLock } from "@/chat/composerMachine"
 import { OFFLINE_SEND_COPY } from "@/chat/composer/composerPlan"
 import { autoRetryActivityText, autoRetryStateOf, compactionErrorNotice, legacyNoticeInput, NOTICE_LINK_DOWN_SCOPE, noticeChannel } from "@/chat/composer/noticeBridge"
@@ -95,9 +88,9 @@ import {
   type RoomTurnEvent,
   type RoomTurnTracker,
 } from "@/relay/attention"
-import { applyInboxUpdate, inboxTurnSeedsOf, parseInboxEntries, type InboxEntry } from "@/relay/inbox"
+import { inboxTurnSeedsOf, parseInboxEntries, type InboxEntry } from "@/relay/inbox"
 import { parseScheduleEntries, type ScheduleEntry } from "@/relay/schedule"
-import { useAskGatePrefs, useLegacyStyle } from "@/pi/hooks/useLegacyStyle"
+import type { PiSettingsPrefs } from "@/pi/model/settingsView"
 import { switchSyncAfterPush, switchSyncEntryInit, switchSyncShouldPush } from "@/pi/model/switchSync"
 import {
   TOOL_END_META_MAX,
@@ -114,6 +107,7 @@ import {
   lazyRoomFromRow,
   lazySendCryptoBlocked,
   lazySendPhaseText,
+  restoreLazyDraft,
   serializeLazySelection,
   stageLazyModel,
   stageLazyThinking,
@@ -127,7 +121,7 @@ import {
 import { prepareInitialPrompt, expectedChoice, type InitialPrompt } from "./initialPrompt"
 import { useRelayModelSync } from "./useRelayModelSync"
 import { localViewerCheck, rememberLocalRelay } from "./localVerification"
-import { V3_SERVER, ackReportFrame, authFrame, contentKeyRequestFrame, frameWithAdminToken, hasCap, isCid, newCid, serverInfo, viewerAuthFrame, type ServerInfo } from "./protocol"
+import { SIGNED_OUT_SERVER, ackReportFrame, authFrame, contentKeyRequestFrame, frameWithAdminToken, hasCap, isCid, newCid, viewerHandshake, viewerAuthFrame, type ServerInfo } from "./protocol"
 import type { PairLookupInfo } from "./pairLink"
 import { setViewerIdentityTransport, viewerIdentity as viewerIdentityFacade } from "./viewerIdentity"
 import { useViewerIdentityBinding } from "./useViewerIdentityBinding"
@@ -144,9 +138,9 @@ import { createMobileNavSync, navStatusText, type NavStatus } from "./mobileNavS
 import type { PiMobileNavMode } from "@/pi/mobile/types"
 import { emptyRemoteQueue, parseRemoteQueueState, type RemoteQueueState } from "./remoteQueue"
 import { compactionNumbersOf } from "./compactionResult"
-import { bindNewSessionDraft, clearDraftImages, clearTabDrafts, dropSentDraftImages, readEditorDraft, purgeSessionDrafts, sessionDraftKey } from "./drafts"
+import { bindNewSessionDraft, clearDraftImages, clearTabDrafts, dropSentDraftImages, readEditorDraft, purgeSessionDrafts, sessionDraftKey, sessionDraftOwner } from "./drafts"
 import { mergeForkDraft } from "../chat/slashParse"
-import { relayStorageId, roomTarget, sameTarget } from "./sessionTarget"
+import { expectedSession, relayStorageId, roomTarget, sameTarget } from "./sessionTarget"
 import { useRelayDrafts } from "./useRelayDrafts"
 import {
   OUTBOX_DELIVERY_CONFIRM_MS,
@@ -177,7 +171,6 @@ import {
 import {
   acceptSocketFrame,
   backfillInfoOf,
-  createDeviceRequestTickets,
   type AgentMessage,
   type AssistantEvent,
   type SendImage,
@@ -211,7 +204,6 @@ import {
   clearNoticeCode,
   cwdLabel,
   deletedStorage,
-  forkedSessionRow,
   hasNoticeCode,
   headerLine,
   isRecord,
@@ -225,7 +217,6 @@ import {
   resultText,
   roomGroups,
   safeStore,
-  upsertSortedSessionRow,
   wsUrl,
   removeActiveToolCall,
   upsertActiveToolCall,
@@ -255,13 +246,15 @@ import {
 import { useFileLimit } from "./useFileLimit"
 import { useRelayCrypto } from "./useRelayCrypto"
 import { decryptShellOutputEvent, useRelayShellCrypto } from "./useRelayShellCrypto"
-import { createRosterSync } from "./rosterSync.ts"
-import { SessionPageLoader, sessionChangesEnabled, readSessionMatches, type SessionLoad, type SessionPageState } from "./sessionPages.ts"
-import { RelayQueries } from "./relayQueries.ts"
-import { sendUsageQueryFrame } from "./useRelayUsage"
+import { RosterSync } from "./rosterSync.ts"
+import { RelayActions, type SendRelayAction, type SwitchAction } from "./relayActions.ts"
 import { useRelayTranscriptBatch } from "./useRelayTranscriptBatch"
 import { useRelaySwitchSync } from "./useRelaySwitchSync"
 import { useRelayDialogsAndSchedules } from "./useRelayDialogsAndSchedules"
+import { changedFile, type FileAccess, type SessionReference } from "./data/sessionFiles"
+import { ComputerMcp } from "./data/computerMcp.ts"
+import { ComputerModels } from "./data/computerModels"
+import { sessionDirectoryOf } from "../pi/model/sidebarSource"
 import { useRelayFileCommands } from "./useRelayFileCommands"
 import { purgeSidebar } from "../pi/sidebar/useSidebarLocal"
 import { retireOldVersions, useRelayCleanupNotice, useRelaySessionCheck, useSessionPreview } from "./useRelaySessionCheck"
@@ -282,7 +275,7 @@ import { t, tpl } from "../i18n/index.ts"
 
 export type { Device, ListedSession, PendingStart, RoomInfo, SessionEntry } from "./devices"
 export type { RoomCryptoStatus, SessionRecordInput, UsageState }
-export { composerGate, cwdLabel, forkedSessionRow, headerLine, roomGroups, rosterActive }
+export { composerGate, cwdLabel, headerLine, roomGroups, rosterActive }
 
 type Notice = { text: string; tone: "warn" | "bad"; codes?: NoticeCode[]; scope?: string; context?: string } | null
 /** Assistant turn completion signal: monotonic seq consumed once by UI; error distinguishes success/error badge. */
@@ -371,32 +364,34 @@ export function useRelay(landing?: RelayLanding) {
   const [trying, setTrying] = useState(false)
   const [authError, setAuthError] = useState("")
   /** Protocol version and capabilities announced by relay in auth_result; UI gates features on caps (DOC/71 §1) */
-  const [server, setServer] = useState<ServerInfo>(V3_SERVER)
+  const [server, setServer] = useState<ServerInfo>(SIGNED_OUT_SERVER)
   // Each server update is distinct, even if a peer switches back to the last received mode.
   const [syncedMobileNav, setSyncedMobileNav] = useState<{ mode: PiMobileNavMode } | null>(null)
   const [navStatus, setNavStatus] = useState<NavStatus>("ready")
   const relayId = useMemo(() => relayStorageId(targetUrl), [targetUrl])
   const [rooms, setRooms] = useState<RoomInfo[]>([])
   const [devices, setDevices] = useState<Device[]>([])
-  // A restored lazy selection also restores its device as the initial
-  // selection guess; applyRoster re-picks if that device is gone. A stored
-  // live room ("pi_room") wins over the lazy copy: the two are written
-  // mutually exclusively, and the live room's restore path owns the view.
-  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(() =>
-    safeStore.session.get("pi_room") ? null : readStoredLazySelection()?.deviceId ?? null,
-  )
+  // Never display a saved session or hydrate its drafts before authentication.
+  // These locators are consumed once, when a fresh roster proves ownership.
+  const [savedLocation] = useState(() => {
+    const room = safeStore.session.get("pi_room")
+    return { room, lazy: room ? null : readStoredLazySelection() }
+  })
+  const restoreRef = useRef<typeof savedLocation | null>(savedLocation)
+  const [historyEpoch, setHistoryEpoch] = useState(0)
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null)
   const [deviceMode, setDeviceMode] = useState(false)
-  const [sessionsByDevice, setSessionsByDevice] = useState<Record<string, SessionEntry[]>>({})
-  /** Ref mirror of sessionsByDevice: onmessage closure (useCallback([])) needs latest list for session_removed. */
-  const sessionsByDeviceRef = useRef(sessionsByDevice)
-  useEffect(() => {
-    sessionsByDeviceRef.current = sessionsByDevice
-  }, [sessionsByDevice])
-  // Keep deletion fences for this connection. Only a verified restore
-  // can reopen the id while prior replies are still arriving.
-  const purgedSessionsRef = useRef(createPurgedSessionTable())
-  const [sessionsLoading, setSessionsLoading] = useState(false)
-  const [truncatedByDevice, setTruncatedByDevice] = useState<Record<string, boolean>>({})
+  const [dataClient] = useState(() => new QueryClient())
+  const [library] = useState(() => new SessionLibrary(dataClient.query))
+  const [profiles] = useState(() => new ComputerProfiles(dataClient.query, dataClient.mutate))
+  const [models] = useState(() => new ComputerModels(dataClient))
+  const [mcp] = useState(() => new ComputerMcp(dataClient))
+  const { sessionsByDevice, sessionPages } = useSyncExternalStore(library.subscribe, library.snapshot)
+  const selectedPage = selectedDeviceId ? sessionPages[selectedDeviceId] : undefined
+  const sessionsLoading = !!selectedPage?.loading
+  const sessionsTruncated = !!selectedPage?.hasMore
+  const rosterRef = useRef<RosterSync | null>(null)
+  const refreshRoster = useCallback(() => rosterRef.current?.refresh(), [])
   // Room-scoped history cursor and scroll anchor counters.
   const [history, setHistory] = useState<HistoryState>({
     room: "",
@@ -423,7 +418,7 @@ export function useRelay(landing?: RelayLanding) {
   const [pendingStarts, setPendingStarts] = useState<Record<string, PendingStart>>({})
   const [commandInFlight, setCommandInFlight] = useState<Record<string, number>>({})
   const [snapshotPending, setSnapshotPending] = useState(false)
-  const [roomId, setRoomId] = useState(() => safeStore.session.get("pi_room") || readStoredLazySelection()?.id || "")
+  const [roomId, setRoomId] = useState("")
   const [selectionNonce, setSelectionNonce] = useState(0)
   /**
    * P9 B (spec §4.7.1 item 5): one-shot signal when active session is purged and no sibling session remains on that device.
@@ -454,8 +449,7 @@ export function useRelay(landing?: RelayLanding) {
   /** Other-room turn completions (B-1): turnEnd tracks active room only; other rooms are recorded by RoomTurnTracker
    *  before room filtering drops frames, from busy edges and other-room events (see attention.ts). */
   const [roomTurnEnds, setRoomTurnEnds] = useState<TurnEnd[]>([])
-  /** Local copy of inbox ledger (design D §1): replaced by auth/room_list snapshots, updated incrementally by inbox_update;
-   *  stays empty on legacy relay without this surface; attention derives other-room waiting from slice presence. */
+  /** The inbox follows the roster revision, including after reconnect. */
   const [inbox, setInbox] = useState<InboxEntry[]>([])
   const inboxRef = useRef<InboxEntry[]>([])
   const [remoteControllers, setRemoteControllers] = useState<RemoteControllersState>(EMPTY_CONTROLLERS_STATE)
@@ -524,13 +518,8 @@ export function useRelay(landing?: RelayLanding) {
   const [model, setModel] = useState("")
   /** Full model identity (provider/modelId/name). Composer prefers modelId, full string in tooltip. */
   const [modelMeta, setModelMeta] = useState<ModelMeta>({})
-  /** Selected but not-yet-loaded session; public roomId points to it, while roomRef stays empty (no subscribe/start).
-   *  The initial value restores from sessionStorage (C-D1): after a reload /
-   *  shell switch the record the user had open comes back, not a live room.
-   *  A stored "pi_room" suppresses the restore (see selectedDeviceId). */
-  const [lazySession, setLazySessionState] = useState<LazySelection | null>(() =>
-    safeStore.session.get("pi_room") ? null : readStoredLazySelection(),
-  )
+  /** An authorized unloaded selection has no active room subscription. */
+  const [lazySession, setLazySessionState] = useState<LazySelection | null>(null)
   /** Send queue awaiting local room start after user hits send (at most one entry). */
   const [lazySend, setLazySendState] = useState<LazySend | null>(null)
   const [thinkingLevel, setThinkingLevel] = useState("")
@@ -540,7 +529,7 @@ export function useRelay(landing?: RelayLanding) {
   }, [setNotice])
   const {
     draft, draftKey, setDraft, setDraftTracked, captureDraft, holdQueuedDraft, setDraftOwner, draftRef, draftOwnerRef, draftHydratedRef, persistDraftNow, resetDraftBaseline,
-  } = useRelayDrafts(roomId, selectionNonce, lazySession ? sessionDraftKey(lazySession.id, roomTarget(lazySession, relayId)) : undefined, noteDraftConflict)
+  } = useRelayDrafts(roomId, selectionNonce, noteDraftConflict)
   /**
    * Cids of optimistic bubbles sent by this tab (UI low-risk: queue-sync scanned 10k transcript items per frame).
    * remote_queue_state only updates pending bubbles originated here; hits enter transcript reducer,
@@ -608,7 +597,7 @@ export function useRelay(landing?: RelayLanding) {
     applyTerminalEventNow, scheduleTerminalUpdate, consumeToolEndMeta, settleTerminalsNow, resetTerminals,
   } = useRelayTerminals()
 
-  const serverRef = useRef<ServerInfo>(V3_SERVER)
+  const serverRef = useRef<ServerInfo>(SIGNED_OUT_SERVER)
   const tokenRef = useRef(token)
   /** Mirror of the admin token for socket-side closures (identity transport). */
   const adminTokenRef = useRef(adminToken)
@@ -632,7 +621,7 @@ export function useRelay(landing?: RelayLanding) {
   const profileStore = useMemo(() => adaptStorage(safeStore), [])
   const roomsRef = useRef<RoomInfo[]>([])
   const commandTarget = useCallback((id: string) => roomTarget(roomsRef.current.find(item => item.id === id), ""), [])
-  const [channel] = useState(() => new CommandChannel({ getAdminToken: () => adminTokenRef.current }))
+  const [channel] = useState(() => new CommandChannel())
 
   /* ---------------- content decryption & E2EE shell crypto (Phase 3 + E2EE PTY) ---------------- */
   const {
@@ -656,6 +645,7 @@ export function useRelay(landing?: RelayLanding) {
     previewInbox,
     previewSessionsByDevice,
     resetLoginCrypto,
+    retireRoomCrypto,
   } = useRelayCrypto({
     currentRoom: roomId,
     roomKeyCacheRef,
@@ -845,13 +835,13 @@ export function useRelay(landing?: RelayLanding) {
   }, [failurePulse])
 
   const selectedDeviceRef = useRef<string | null>(null)
-  const queriesRef = useRef(new RelayQueries())
+  const actionsRef = useRef(new RelayActions())
   const connectRef = useRef<() => void>(() => {})
 
   const {
-    settleQuery,
-    rejectQueries,
-    sendQuery,
+    settleAction,
+    rejectActions,
+    sendAction: submitAction,
     reconnect, bindDisconnect, clearConnectionHandlers, suspendConnection,
     reconnectNow,
     checkSwitchedRoom,
@@ -871,7 +861,7 @@ export function useRelay(landing?: RelayLanding) {
     devicesRef,
     expectedSessionFileRef: expectedSessionFile,
     switchTicketRef,
-    queriesRef,
+    actionsRef,
     identityCoreRef,
     keyAuthBlockedFpRef,
     pairLookupStashRef,
@@ -882,6 +872,17 @@ export function useRelay(landing?: RelayLanding) {
     setAuthed,
     setNotice,
   })
+
+  const sendAction: SendRelayAction = useCallback((frame, signal) => {
+    const roster = rosterRef.current
+    return submitAction(frame, signal).catch(error => {
+      if (roster && rosterRef.current === roster && "expectedDeviceId" in frame) {
+        if (errorCode(error) === "access_changed") roster.withdraw(frame.expectedDeviceId, frame.expectedAccessRevision)
+        else if (errorCode(error) === "session_switched") roster.refresh()
+      }
+      throw error
+    })
+  }, [submitAction])
 
   const {
     dialogSyncRef,
@@ -911,7 +912,7 @@ export function useRelay(landing?: RelayLanding) {
     setSchedulesByRoom,
     setDialogReceipts,
     awaitRoomKey,
-    sendQuery,
+    sendAction,
     pushNotice,
   })
 
@@ -932,7 +933,6 @@ export function useRelay(landing?: RelayLanding) {
     [checkSwitchedRoom, setNotice],
   )
   const deviceModeRef = useRef(false)
-  const legacyRef = useRef(false)
   /** Seq gap detected while disconnected: trigger backfill subscribe once socket recovers */
   const pendingResyncRef = useRef<{ since: boolean; room: string } | null>(null)
   /** Rooms actually subscribed on this socket. Relay subscriptions are per-socket: resubscribe on reconnect,
@@ -941,23 +941,12 @@ export function useRelay(landing?: RelayLanding) {
   const socketRoomRef = useRef<string | null>(null)
   /** Throttle get_state pulls: calling on every subscribed/resync would saturate the command channel */
   const lastStatePullRef = useRef<{ room: string; at: number }>({ room: "", at: 0 })
-  const loadSessionsRef = useRef<(deviceId: string, mode?: SessionLoad) => void>(() => {})
-  const sessionBootRef = useRef("")
-  const sessionReadAt = useRef(new Map<string, number>())
-  const [pageLoader] = useState(() => new SessionPageLoader())
-  const [sessionPages, setSessionPages] = useState<Record<string, SessionPageState>>({})
-  const updatePages = useCallback(() => {
-    setSessionPages(pageLoader.snapshot())
-    setSessionsLoading(pageLoader.loading)
-  }, [pageLoader])
+  const openStoredRef = useRef<(row: SessionRecordInput) => void>(() => {})
   const clearPendingRef = useRef<(deviceId: string, keepResolved?: boolean) => void>(() => {})
-  const lazySessionRef = useRef<LazySelection | null>(safeStore.session.get("pi_room") ? null : readStoredLazySelection())
+  const lazySessionRef = useRef<LazySelection | null>(null)
   const thinkingLevelRef = useRef("")
   const lazyPendingModelRef = useRef<LazyPendingModel | null>(null)
   const lazyCatalogRef = useRef<{ deviceId: string; items: LazyCatalogItem[] } | null>(null)
-  const runDeviceCommandRef = useRef<(deviceId: string, command: string, args?: Record<string, unknown>) => Promise<unknown>>(
-    () => Promise.reject(new RelayError("offline", t("Connection lost. Try again later"))),
-  )
   const lazySendRef = useRef<LazySend | null>(null)
   const lazyTokenSeq = useRef(0)
   /** Launch accepted by beginHarness; cancel/failure clears only its own entry without touching other device commands */
@@ -968,48 +957,6 @@ export function useRelay(landing?: RelayLanding) {
   const lazyReadyTimerRef = useRef<number | null>(null)
   /** Abandoned session starts after user navigates away: never auto-open even if room comes up. Key: deviceId:sessionId */
   const suppressStartedRoomsRef = useRef(new Set<string>())
-  const sessionTickets = useRef(createDeviceRequestTickets())
-  const sessionRefreshTimersRef = useRef<Set<number>>(new Set())
-  // Collapse a burst of library changes per device without postponing the
-  // first refresh indefinitely or losing changes on a background device.
-  const refreshSessionsSoon = useCallback((deviceId: string) => {
-    if (deviceId !== selectedDeviceRef.current && !sessionsByDeviceRef.current[deviceId] && !sessionReadAt.current.has(deviceId)) return
-    sessionReadAt.current.set(deviceId, 0)
-    if (!pageLoader.schedule(deviceId)) return
-    const timer = window.setTimeout(() => {
-      sessionRefreshTimersRef.current.delete(timer)
-      const ids = pageLoader.takeScheduled()
-      if (authedRef.current) for (const id of ids) loadSessionsRef.current(id)
-    }, 160)
-    sessionRefreshTimersRef.current.add(timer)
-  }, [pageLoader])
-  const scheduleSessionRefresh = useCallback((deviceId: string, delay: number) => {
-    sessionReadAt.current.set(deviceId, 0)
-    const generation = genRef.current
-    const timer = window.setTimeout(() => {
-      sessionRefreshTimersRef.current.delete(timer)
-      if (generation === genRef.current && authedRef.current) loadSessionsRef.current(deviceId)
-    }, delay)
-    sessionRefreshTimersRef.current.add(timer)
-  }, [])
-  const refreshAfterFileChange = useCallback((deviceId: string) => {
-    // A pre-rename or pre-fork reply cannot replace a newly committed row.
-    pageLoader.cancel(deviceId)
-    updatePages()
-    refreshSessionsSoon(deviceId)
-  }, [pageLoader, updatePages, refreshSessionsSoon])
-  const resetSessionIndex = useCallback(() => {
-    for (const timer of sessionRefreshTimersRef.current) window.clearTimeout(timer)
-    sessionRefreshTimersRef.current.clear()
-    sessionReadAt.current.clear()
-    sessionBootRef.current = ""
-    sessionTickets.current = createDeviceRequestTickets()
-    pageLoader.reset()
-    sessionsByDeviceRef.current = {}
-    setSessionsByDevice({})
-    setTruncatedByDevice({})
-    updatePages()
-  }, [pageLoader, updatePages])
   /** Record an abandoned start key; append-only map capped by insertion order (most keys are consumed when room appears). */
   const suppressStartedRoom = useCallback((key: string) => {
     suppressStartedRoomsRef.current.delete(key)
@@ -1060,9 +1007,16 @@ export function useRelay(landing?: RelayLanding) {
     transcriptRef,
     dispatch,
   })
-  const { preview, previewStatus, retrySessionPreview } = useSessionPreview(wsRef, authed, server, lazySession, lazySessionRef)
-  const deferSessionCheck = useRelaySessionCheck(wsRef, authed, server, relayId, outboxState)
-  const noteCleanup = useRelayCleanupNotice(noticeStack, selectedDeviceRef, loadSessionsRef)
+  const storePreview = useCallback((deviceId: string, session: ArchiveSession) => {
+    const clearedAt = lazySessionRef.current?.clearedAt
+    rememberSessionArchive(archivesRef.current, `${deviceId}\n${session.id}`, { ...session, clearedAt })
+    setArchiveTick(n => n + 1)
+  }, [])
+  const { preview, previewStatus, retrySessionPreview } = useSessionPreview(
+    dataClient, library, wsRef, authed, server, lazySession, lazySessionRef, decryptArchive, storePreview,
+  )
+  const checks = useRelaySessionCheck(dataClient.query, authed, server, relayId, outboxState, draftOwnerRef, archivesRef)
+  const noteCleanup = useRelayCleanupNotice(noticeStack, selectedDeviceRef, library.refresh)
   const noteDirectAwaiting = useCallback((roomId: string, cid: string) => {
     if (!cid || directAwaitingRef.current.has(cid)) return
     if (roomId && outboxOf(outboxRef.current, roomId).some((entry) => entry.cid === cid)) return
@@ -1107,13 +1061,14 @@ export function useRelay(landing?: RelayLanding) {
   }, [transcript, terminalMetaRevision, terminalEndMetaRef, terminalHistoryIdsRef, terminalHistoryPendingRef, setTerminalItems])
 
   const setLazySelection = useCallback((selection: LazySelection | null) => {
+    restoreRef.current = null
     lazySessionRef.current = selection
     setLazySessionState(selection)
     // Persist next to "pi_room" so a reload / shell switch restores this
     // selection (C-D1); clearing the selection clears the stored copy.
-    if (selection) safeStore.session.set(LAZY_SESSION_STORAGE_KEY, serializeLazySelection(selection))
+    if (selection) safeStore.session.set(LAZY_SESSION_STORAGE_KEY, serializeLazySelection(selection, loginSession.id, relayId))
     else safeStore.session.remove(LAZY_SESSION_STORAGE_KEY)
-  }, [])
+  }, [loginSession, relayId])
   const setLazySend = useCallback((send: LazySend | null) => {
     lazySendRef.current = send
     setLazySendState(send)
@@ -1135,7 +1090,7 @@ export function useRelay(landing?: RelayLanding) {
   } = useRelayModelSync({
     authed, authedRef, devices, devicesRef, roomsRef, roomId, roomRef, selectedDeviceRef,
     lazySession, lazySessionRef, lazyPendingModelRef, lazyCatalogRef, archivesRef, archiveTick,
-    sessionsByDevice, sessionsByDeviceRef, thinkingLevelRef, setModel, setModelMeta, setThinkingLevel, runDeviceCommandRef,
+    sessionsByDevice, library, profiles, thinkingLevelRef, setModel, setModelMeta, setThinkingLevel, models,
   })
 
   const handleEvent = useCallback(
@@ -1517,6 +1472,19 @@ export function useRelay(landing?: RelayLanding) {
     handleEventRef.current = handleEvent
   }, [handleEvent])
 
+  const subscribeSocket = useCallback((ws: WebSocket, id: string, since: boolean) => {
+    const target = commandTarget(id)
+    if (!target || !authedRef.current || roomRef.current !== id || wsRef.current !== ws) return
+    const sync = syncRef.current
+    const frame = {
+      type: "subscribe", room: id, ...expectedSession(target),
+      ...(since && sync.rev && sync.room === id && { since: { rev: sync.rev, seq: sync.seq } }),
+    }
+    const current = () => wsRef.current === ws && roomRef.current === id && authedRef.current && sameTarget(target, commandTarget(id))
+    traffic.subscribe(ws, frame, current)
+    socketRoomRef.current = id
+  }, [commandTarget, traffic])
+
   /** Same-room resubscribe backfill: `since` fetches only incremental events after seq (no blanking), otherwise full rebuild */
   const sendResync = useCallback((since: boolean, room: string = roomRef.current) => {
     const id = room
@@ -1531,11 +1499,8 @@ export function useRelay(landing?: RelayLanding) {
       return
     }
     pendingResyncRef.current = null
-    const sync = syncRef.current
-    const frame = since && sync.rev && sync.room === id ? { type: "subscribe", room: id, since: { rev: sync.rev, seq: sync.seq } } : { type: "subscribe", room: id }
-    traffic.subscribe(ws, frame, () => wsRef.current === ws && roomRef.current === id && authedRef.current)
-    socketRoomRef.current = id
-  }, [traffic])
+    subscribeSocket(ws, id, since)
+  }, [subscribeSocket])
   const resync = useCallback((since: boolean) => {
     const room = roomRef.current
     if (!room) return
@@ -1555,6 +1520,7 @@ export function useRelay(landing?: RelayLanding) {
   }, [sendResync])
 
   const clearRoom = useCallback(function clearRoom() {
+    restoreRef.current = null
     noteFileCapped("", false)
     if (roomRef.current) retractNoticeStack(`room:${roomRef.current}`)
     // Draft persistence (P3-3): flush draft to its owner slot before clearing room ownership.
@@ -1720,7 +1686,7 @@ export function useRelay(landing?: RelayLanding) {
         }
         if (requireKey) { ws.close(); return }
         authModeRef.current = "token"
-        // v4 handshake: legacy relays ignore proto/caps/client and authenticate by token as usual
+        // The transport becomes usable only after a validated v5 handshake.
         try {
           ws.send(JSON.stringify(authFrame(connectingToken, clientMeta)))
         } catch {
@@ -1737,7 +1703,7 @@ export function useRelay(landing?: RelayLanding) {
     // can contain an unrelated project even on the same computer.
     let waitingForRoom = ""
     function leaveRoster() {
-      resetSessionIndex()
+      library.reset()
       deviceModeRef.current = false
       setDeviceMode(false)
       devicesRef.current = []
@@ -1745,18 +1711,8 @@ export function useRelay(landing?: RelayLanding) {
       selectedDeviceRef.current = null
       setSelectedDeviceId(null)
     }
-    /** Enter device-roster mode only when `devices` array exists; fallback to room list on legacy relays to avoid empty device panel. */
-    function applyRoster(list: RoomInfo[], devicesField: unknown) {
-      if (legacyRef.current || !Array.isArray(devicesField)) {
-        if (deviceModeRef.current || devicesRef.current.length || selectedDeviceRef.current) leaveRoster()
-        return
-      }
+    function applyRoster(list: RoomInfo[], nextDevices: Device[]) {
       const prevDevices = devicesRef.current
-      const nextDevices = devicesFromRoomList(devicesField, list)
-      if (!nextDevices.length && list.length) {
-        leaveRoster()
-        return
-      }
       const prevSelected = selectedDeviceRef.current
       let selected = prevSelected
       if (waitingForRoom && (roomRef.current !== waitingForRoom || lazySessionRef.current)) waitingForRoom = ""
@@ -1768,28 +1724,14 @@ export function useRelay(landing?: RelayLanding) {
         setSelectedDeviceId(selected)
       }
       devicesRef.current = nextDevices
-      const current = new Map(nextDevices.filter(device => !device.roomOnly).map(device => [device.id, device]))
-      for (const previous of prevDevices) {
-        const id = previous.id
-        const next = current.get(id)
-        if (!next && sessionReadAt.current.has(id)) {
-          pageLoader.forget(id)
-          sessionTickets.current.issue(id)
-          sessionReadAt.current.delete(id)
-          const { [id]: _removed, ...kept } = sessionsByDeviceRef.current
-          sessionsByDeviceRef.current = kept
-          setSessionsByDevice(prev => { const next = { ...prev }; delete next[id]; return next })
-          setTruncatedByDevice(prev => { const next = { ...prev }; delete next[id]; return next })
-          updatePages()
-        } else if (next && id !== selected && (next.libraryRev !== previous.libraryRev || (next.online && !previous.online))) {
-          refreshSessionsSoon(id)
-        }
-      }
+      profiles.roster(nextDevices)
+      models.roster(nextDevices)
+      mcp.roster(nextDevices)
+      checks.roster(nextDevices)
+      library.roster(nextDevices, selected)
       if (selected) {
         const prevDev = prevDevices.find((device) => device.id === selected)
         const nextDev = nextDevices.find((device) => device.id === selected)
-        if (selected === prevSelected && prevDev && nextDev && !nextDev.roomOnly && (prevDev.roomOnly || (!prevDev.online && nextDev.online))) loadSessionsRef.current(selected)
-        else if (selected === prevSelected && nextDev?.online && nextDev.libraryRev !== prevDev?.libraryRev) refreshSessionsSoon(selected)
         if (prevDev?.online && nextDev && !nextDev.online) {
           clearPendingRef.current(selected)
           // Device dropped: queued lazy send can no longer deliver; restore draft and report real reason
@@ -1799,7 +1741,7 @@ export function useRelay(landing?: RelayLanding) {
       setDevices(nextDevices)
       // Attach disconnect clears active room; reconnect last viewed session once both device and room return.
       // Check on every update, not just offline->online edge: device may come online before room registers.
-      if (!roomRef.current && selected) {
+      if (!roomRef.current && selected && !lazySessionRef.current) {
         const dev = nextDevices.find((device) => device.id === selected)
         const last = lastRoomRef.current
         const lastRoom = last ? list.find((room) => room.id === last && room.online) : null
@@ -1956,10 +1898,13 @@ export function useRelay(landing?: RelayLanding) {
       enqueueRoomCryptoTask(roomId, async () => {
         try {
           if (held.snapshot) await processEncSnapshot(held.snapshot)
-          for (const frame of held.events) await processEncRoomEvent(frame)
+          for (const frame of held.events) {
+            if (roomCryptoRef.current.get(roomId) !== entry || !currentConnection()) break
+            await processEncRoomEvent(frame)
+          }
         } finally {
           entry.drainingDeferred = false
-          if (entry.deferred && entry.status === "ready") drainDeferredCrypto(roomId)
+          if (roomCryptoRef.current.get(roomId) === entry && entry.deferred && entry.status === "ready") drainDeferredCrypto(roomId)
         }
       })
     }
@@ -1972,8 +1917,11 @@ export function useRelay(landing?: RelayLanding) {
     const processEncSnapshot = async (msg: Record<string, unknown>): Promise<void> => {
       const roomId = typeof msg.room === "string" ? msg.room : roomRef.current
       if (!roomId) return
+      const owner = roomCryptoEntryOf(roomId)
+      const current = () => currentConnection() && owner === roomCryptoRef.current.get(roomId)
       const key = await awaitRoomKey(roomId, false)
-      if (!key && roomCryptoEntryOf(roomId).status === "waiting-ack") {
+      if (!current()) return
+      if (!key && owner.status === "waiting-ack") {
         deferEncSnapshot(roomId, msg)
         wakeRoomKeyWaiters(roomId)
         return
@@ -1981,6 +1929,7 @@ export function useRelay(landing?: RelayLanding) {
       if (key) drainDeferredCrypto(roomId)
       const raw = Array.isArray(msg.messages) ? msg.messages : []
       const { messages, failures } = await decryptSnapshotMessages(key, raw)
+      if (!current()) return
       noteDecryptFailures(roomId, failures)
       wakeRoomKeyWaiters(roomId)
       if (roomRef.current !== roomId) return
@@ -1992,31 +1941,406 @@ export function useRelay(landing?: RelayLanding) {
       const roomId = typeof msg.room === "string" ? msg.room : roomRef.current
       if (!roomId) return
       const rawEvent = isRecord(msg.event) ? msg.event : {}
+      const owner = roomCryptoEntryOf(roomId)
+      const current = () => currentConnection() && owner === roomCryptoRef.current.get(roomId)
       const key = await awaitRoomKey(roomId, true)
-      if (!key && roomCryptoEntryOf(roomId).status === "waiting-ack" && !isKeylessDeliveryReceipt(rawEvent)) {
+      if (!current()) return
+      if (!key && owner.status === "waiting-ack" && !isKeylessDeliveryReceipt(rawEvent)) {
         deferEncRoomEvent(roomId, msg)
         return
       }
       if (key) drainDeferredCrypto(roomId)
       const shellDec = await decryptShellOutputEvent(key, rawEvent)
+      if (!current()) return
       noteDecryptFailures(roomId, shellDec.failures)
       if (shellDec.drop) return
       const { event, failures, drop } = await decryptRoomEvent(key, shellDec.event)
+      if (!current()) return
       noteDecryptFailures(roomId, failures)
       if (drop) return
       const core = identityCoreRef.current ?? (await ensureIdentityReady())
       const ackKey = core?.ackCryptoKey(core.accountId()) ?? null
-      const blockedReason = roomCryptoEntryOf(roomId).status === "waiting-ack" ? "waiting" : "failed"
+      if (!current()) return
+      const blockedReason = owner.status === "waiting-ack" ? "waiting" : "failed"
       const resolved = await resolveDialogEvent({ roomKey: key, ackKey, blockedReason }, event)
+      if (!current()) return
       noteDecryptFailures(roomId, resolved.failures)
       if (roomRef.current !== roomId) return
       processRoomEventFrame(msg, resolved.event as { type?: string })
     }
 
-    const syncRoster = createRosterSync((id) => {
-      if (wsRef.current !== ws || ws.readyState !== WebSocket.OPEN || !signedIn) return
-      try { ws.send(JSON.stringify({ type: "list_rooms", id })) } catch { ws.close() }
+    const currentConnection = () => genRef.current === gen && wsRef.current === ws && signedIn && !stopRef.current
+    /** End all use of a withdrawn scope before publishing its replacement.
+     * Missing rows can represent an unavailable device or a capped roster.
+     * Neither event authorizes deleting user input. */
+    function retireAccess(list: RoomInfo[], devices: Device[], limited: boolean) {
+      const retired = retiredHistory(devicesRef.current, devices)
+      const id = roomRef.current
+      const before = roomsRef.current.find(room => room.id === id)
+      const after = list.find(room => room.id === id)
+      const lazy = lazySessionRef.current
+      const editor = id && sessionDraftOwner(draftOwnerRef.current, id, relayId, serverRef.current.accountId)
+      const activeDevice = lazy?.deviceId || (editor && editor.deviceId) || before?.deviceId || selectedDeviceRef.current
+      const old = editor || before
+      const ownerChanged = !!(old && after && (old.deviceId !== after.deviceId ||
+        (old.clearedAt || 0) !== (after.clearedAt || 0)))
+      const unverified = !!(id && !after && (limited || !historyRevision(devices.find(d => d.id === activeDevice))))
+      const withdraw = ownerChanged || unverified || !!(activeDevice && retired.has(activeDevice))
+      const expired = new Set<string>()
+      if (retired.size || ownerChanged || unverified) {
+        for (const room of roomsRef.current) if (retired.has(roomDeviceId(room))) expired.add(room.id)
+        if (withdraw && id) expired.add(id)
+        for (const deviceId of retired) {
+          dataClient.retireHistory(deviceId)
+          channel.retireHistory(deviceId)
+          preview.forget(deviceId)
+          clearPendingRef.current(deviceId)
+        }
+        for (const key of archivesRef.current.keys()) {
+          if (retired.has(key.slice(0, key.indexOf("\n")))) archivesRef.current.delete(key)
+        }
+        setArchiveTick(n => n + 1)
+        const ciphertexts = new Set<string>()
+        for (const room of roomsRef.current) {
+          if (!expired.has(room.id)) continue
+          if (room.firstMessageEnc) ciphertexts.add(room.firstMessageEnc)
+          if (room.waitingPrompt?.titleEnc) ciphertexts.add(room.waitingPrompt.titleEnc)
+          for (const item of room.waiting ?? []) if (item.titleEnc) ciphertexts.add(item.titleEnc)
+        }
+        for (const id of retired) {
+          for (const row of library.snapshot().sessionsByDevice[id] ?? []) {
+            if (row.firstMessageEnc) ciphertexts.add(row.firstMessageEnc)
+          }
+        }
+        for (const item of inboxRef.current) {
+          if (item.titleEnc && (expired.has(item.roomId) || (item.deviceId && retired.has(item.deviceId)))) ciphertexts.add(item.titleEnc)
+        }
+        retireRoomCrypto(expired, ciphertexts)
+        let tracker = roomTurnTrackerRef.current
+        for (const roomId of expired) {
+          dialogSyncRef.current.delete(roomId)
+          gateSyncRef.current.delete(roomId)
+          askSyncRef.current.delete(roomId)
+          retractNoticeStack('room:' + roomId)
+          tracker = forgetRoomTurnEnd(tracker, roomId)
+        }
+        commitRoomTurnTracker(tracker)
+      }
+      if (!withdraw) return false
+      if (id) {
+        try { ws.send(JSON.stringify({ type: "unsubscribe" })) } catch {}
+      }
+      // Stop every pending navigation and send, even if a new grant
+      // immediately returns the same session ID and workspace.
+      cancelOffline()
+      cancelLazySendRef.current(true)
+      clearLazyTimers()
+      lazyPendingModelRef.current = null
+      lazyCatalogRef.current = null
+      pendingBackfillRef.current = null
+      lastRoomRef.current = ""
+      socketRoomRef.current = null
+      waitingForRoom = ""
+      lastStatePullRef.current = { room: "", at: 0 }
+      historyGenRef.current++
+      historyFlightRef.current = false
+      historyCursorRef.current = null
+      clearRoom()
+      setDraft("")
+      clearPendingImages()
+      clearPendingFiles()
+      setUsage(null)
+      setQueue({ steering: [], followUp: [] })
+      dispatch({ type: "reset" })
+      setSelectionNonce(n => n + 1)
+      setHistoryEpoch(n => n + 1)
+      setNotice({ text: t("Session access changed. Review the list and try again."), tone: "warn" })
+      return true
+    }
+
+    /** Publish all three collections from one verified roster revision.
+     * Only currently online rooms may be used without a history policy. */
+    function publishRoster(roster: RosterData) {
+      const hidden = readDeletedSessions(deletedStorage(), Date.now())
+      const owner = { relayId, accountId: serverRef.current.accountId }
+      const parsed = parseRooms(roster.rooms)
+      const nextDevices = devicesFromRoomList(roster.devices, parsed)
+      const allowed = new Map<string, string>()
+      for (const device of nextDevices) {
+        device.accountId = owner.accountId
+        const revision = historyRevision(device)
+        if (revision) allowed.set(device.id, revision)
+      }
+      const list = withoutDeletedRooms(parsed, hidden, roomRef.current || null, owner)
+        .filter(room => room.online || (allowed.has(roomDeviceId(room)) && !library.isRemoved(roomDeviceId(room), room.id)))
+      const visible = new Map<string, string>()
+      for (const room of list) {
+        room.accessRevision = allowed.get(roomDeviceId(room))
+        visible.set(room.id, roomDeviceId(room))
+      }
+      const rawRooms = list.length === roster.rooms.length ? roster.rooms : roster.rooms.filter(room => visible.has(room.id))
+      const previous = roomsRef.current.find(room => room.id === roomRef.current)
+      const withdrawn = retireAccess(list, nextDevices, !!roster.transportLimited)
+      roomsRef.current = list
+      setRooms(list)
+      noteRoomsCrypto(list)
+      const openCapped = list.find(room => room.id === roomRef.current)
+      if (openCapped) noteFileCapped(openCapped.id, openCapped.fileCapped === true)
+      const entries = parseInboxEntries(roster.inbox).filter(entry => {
+        const roomDevice = visible.get(entry.roomId)
+        if (entry.accountId !== owner.accountId) return false
+        return roomDevice ? !entry.deviceId || entry.deviceId === roomDevice : !!entry.deviceId && allowed.has(entry.deviceId)
+      })
+      const keys = new Set(entries.map(item => item.key))
+      const removed = inboxRef.current.map(item => item.key).filter(key => !keys.has(key))
+      inboxRef.current = entries
+      setInbox(entries)
+      let tracker = trackRoomListEdges(roomTurnTrackerRef.current, list, roomRef.current, Date.now(), true)
+      tracker = seedRoomTurnEnds(tracker, roomTurnSeedsOf(rawRooms), roomRef.current)
+      tracker = seedRoomTurnEnds(tracker, inboxTurnSeedsOf(entries), roomRef.current)
+      for (const { roomId, at } of parseRemovedTurnKeys(removed)) {
+        const prior = tracker.ends.get(roomId)
+        if (prior && prior.at <= at) tracker = forgetRoomTurnEnd(tracker, roomId)
+      }
+      commitRoomTurnTracker(tracker)
+      if (!applySchedulesSnapshot(rawRooms)) {
+        schedulesRef.current = {}
+        setSchedulesByRoom({})
+      }
+      return { list, previous, openCapped, nextDevices, withdrawn }
+    }
+    function applyRosterUpdate(msg: RosterData) {
+      if (!currentConnection()) return
+      if (msg.transportLimited) setNotice({ text: t("Some session previews were left out to fit the connection."), tone: "warn" })
+      noteCleanup(msg.cleanupPending)
+      const { list, previous, nextDevices, withdrawn } = publishRoster(msg)
+      applyRoster(list, nextDevices)
+      if (withdrawn) return
+      const started = takePendingRooms(list)
+      if (started.length) {
+        // Finding new room in roster settles start as success: keep settled flag if harness_start ack is still pending (see clearPending)
+        for (const item of started) clearPendingRef.current(item.deviceId, true)
+        // New pi's session list waits for extension manifest report; refresh shortly so remote-created sessions appear
+        for (const item of started) library.schedule(item.deviceId, 2500)
+        const selectedDevice = devicesRef.current.find((device) => device.id === selectedDeviceRef.current)
+        const queued = lazySendRef.current
+        // Lazy send matched this exact room: subscribe and let subscribed/snapshot flush once.
+        // Must not take subscribe()'s normal open branch, which would cancel queue as navigating away.
+        const lazyStarted = queued ? started.find((item) => item.deviceId === queued.deviceId && item.room.id === queued.sessionId) : null
+        if (lazyStarted && selectedDevice?.online) {
+          openLazyRoomRef.current(lazyStarted.room.id)
+          setNotice({ text: lazySendPhaseText("waiting"), tone: "warn", codes: ["progress"] })
+          return
+        }
+        const picked = started.find(
+          (item) => item.deviceId === selectedDeviceRef.current && !suppressStartedRoomsRef.current.has(`${item.deviceId}:${item.room.id}`),
+        )
+        if (picked && selectedDevice?.online) {
+          subscribeRef.current(picked.room.id, true)
+          setNotice({ text: tpl`Switched to “${roomTitle(picked.room)}”`, tone: "warn", context: `room:${picked.room.id}` })
+          return
+        }
+        // Abandoned old start: room came up anyway, do not auto-open or send
+        for (const item of started) suppressStartedRoomsRef.current.delete(`${item.deviceId}:${item.room.id}`)
+      }
+      const expectedOnline = expectedRoomId.current
+        ? list.find((room) => room.online && room.id === expectedRoomId.current && room.id !== roomRef.current &&
+          (!switchDeviceRef.current || roomDeviceId(room) === switchDeviceRef.current))
+        : undefined
+      if (expectedOnline) {
+        completeRoomSwitch(expectedOnline)
+        return
+      }
+      const current = list.find((room) => room.id === roomRef.current)
+      if (waitingForRoom) {
+        // A delayed copy in the same working directory is not evidence
+        // that the user switched sessions. A manual choice takes priority.
+        if (roomRef.current === waitingForRoom && !current?.online && !lazySessionRef.current &&
+            !pendingSwitchRef.current && !expectedRoomId.current && !expectedSessionFile.current) return
+        waitingForRoom = ""
+      }
+      // A second computer can register a copy without changing the room id.
+      // Invalidate the socket subscription before accepting the new owner.
+      if (current && sessionDraftKey(current.id, roomTarget(current, relayId)) !== draftOwnerRef.current) socketRoomRef.current = null
+      if (current?.online && socketRoomRef.current !== current.id && !lazySessionRef.current) {
+        // Room was offline at reconnect so auth_result skipped resubscribe: catch up with `since` now (no blanking),
+        // otherwise view freezes pre-disconnect and replayed outbox messages hang on "Sending..." (integration test L19)
+        subscribeRef.current(current.id, true)
+      }
+      if (current?.online) {
+        cancelOffline()
+        onlineRef.current = true
+        setOnline(true)
+        setRoomDown(false)
+        setNotice(clearConnectivity)
+        if (!current.busy) {
+          if (current.turnStopped === true) {
+            stopRequestedRef.current = true
+            turnErrorRef.current = false
+          }
+          finishTurn()
+          setBusy(false)
+          setActivity("")
+        }
+        return
+      }
+      const switchDecision = pickAutoSwitchRoom({
+        list,
+        devices: devicesRef.current,
+        currentRoomId: roomRef.current,
+        deviceId: switchDeviceRef.current ?? (current || previous ? roomDeviceId(current ?? previous) : selectedDeviceRef.current),
+        cwd: current?.cwd || previous?.cwd,
+        pendingSwitch: pendingSwitchRef.current,
+        expectedRoomId: expectedRoomId.current,
+        expectedSessionFile: expectedSessionFile.current,
+        knownRoomIds: knownRoomIds.current,
+      })
+      if (switchDecision.kind === "wait-offline") {
+        if (current) scheduleOffline(current.id)
+        return
+      }
+      if (switchDecision.kind === "ambiguous") {
+        resetRoomSwitch()
+        setNotice({ text: t("Multiple online sessions detected. Select which one to view manually."), tone: "warn" })
+        return
+      }
+      if (switchDecision.kind === "switch") {
+        knownRoomIds.current.add(switchDecision.room.id)
+        capGrowingSet(knownRoomIds.current, KNOWN_ROOM_IDS_MAX)
+        completeRoomSwitch(switchDecision.room)
+        return
+      }
+      if (current) {
+        scheduleOffline(current.id)
+        return
+      }
+      if (roomRef.current) {
+        onlineRef.current = false
+        setOnline(false)
+        setBusy(false)
+        setActivity("")
+        setUiPrompt(null)
+        setDialogs([])
+        setExtStatus(null)
+        resetTurn()
+        setTurnEnd(null)
+        setNotice({ text: t("This session has ended. Its history is still available."), tone: "warn", codes: ["connectivity"] })
+        return
+      }
+      const anyOnline = list.find((room) => room.online)
+      if (anyOnline && !lazySessionRef.current && !(deviceModeRef.current && !pendingSwitchRef.current && !expectedRoomId.current && !expectedSessionFile.current)) {
+        subscribeRef.current(anyOnline.id)
+      }
+      return
+    }
+    const syncRoster = new RosterSync(dataClient.query, applyRosterUpdate, () => {
+      if (currentConnection()) ws.close()
     })
+    function discardPreviews(removed: SessionRemoved) {
+      preview.forget(removed.deviceId, removed.ids)
+      for (const key of archiveKeysOf(removed.deviceId, removed.ids)) archivesRef.current.delete(key)
+      setArchiveTick(n => n + 1)
+    }
+
+    // Broadcasts and verified answers to sessions.check have exactly the
+    // same authority. An absent index row alone has none of these effects.
+    function applyRemoved(removed: SessionRemoved): Promise<boolean> {
+      const { deviceId, ids } = removed
+      const gone = new Set(ids)
+      const known = library.snapshot().sessionsByDevice[deviceId] ?? []
+      library.invalidate(removed)
+      const current = roomRef.current
+      const selection = lazySessionRef.current
+      const room = roomsRef.current.find(item => item.id === current)
+      const active = selection?.id || current
+      const editor = sessionDraftOwner(draftOwnerRef.current, active, relayId, serverRef.current.accountId)
+      const activeDevice = selection?.deviceId || editor?.deviceId || room?.deviceId
+      const retireSelection = active && activeDevice === deviceId && gone.has(active)
+      const keptRooms = withoutRemovedRooms(roomsRef.current, deviceId, gone)
+      if (keptRooms !== roomsRef.current) {
+        roomsRef.current = keptRooms
+        setRooms(keptRooms)
+      }
+      discardPreviews(removed)
+      // Protect bare (pre-binding) draft and outbox IDs still in use by a
+      // different computer. Device-bound copies remain independent.
+      const legacy = new Set(gone)
+      for (const kept of keptRooms) if (roomDeviceId(kept) !== deviceId) legacy.delete(kept.id)
+      if (selection && selection.deviceId !== deviceId) legacy.delete(selection.id)
+      const owner = { deviceId, accountId: serverRef.current.accountId, relayId }
+      const draftsCleared = purgeSessionDrafts(ids, owner, legacy)
+      const hiddenCleared = clearHidden(deletedStorage(), owner, ids, legacy)
+      if (hiddenCleared) library.setHidden(readDeletedSessions(deletedStorage(), Date.now()))
+      const sidebarCleared = purgeSidebar(owner, deviceId, ids)
+      const cleared = purgeOutbox(removed, legacy, undefined, owner.accountId)
+      if (retireSelection) {
+        draftHydratedRef.current = false
+        cancelLazySendRef.current(false)
+        clearLazyTimers()
+        lazyPendingModelRef.current = null
+        lastRoomRef.current = ""
+        clearRoom()
+        setDraft("")
+        clearPendingFiles()
+        clearPendingImages()
+        dispatch({ type: "reset" })
+        const rooms = new Set(keptRooms.filter(item => roomDeviceId(item) === deviceId).map(item => item.id))
+        const target = removalTargetOf(known, rooms, gone)
+        const sibling = target.kind === "switch" ? known.find(row => row.id === target.id) : undefined
+        if (sibling && rooms.has(sibling.id)) subscribeRef.current(sibling.id, true)
+        else if (sibling && devicesRef.current.some(device => device.id === deviceId && device.online)) {
+          openStoredRef.current({ ...sibling, deviceId, accessRevision: library.accessRevision(deviceId) })
+        } else setPurgedRoom({ deviceId, id: active, at: Date.now() })
+        setNotice({ text: t("This session has been deleted"), tone: "warn" })
+      }
+      return cleared.then(done => {
+        const ok = draftsCleared && sidebarCleared && hiddenCleared !== null && done
+        if (!ok && currentConnection()) setNotice({ text: t("Could not clear all local data for deleted sessions. Check browser storage."), tone: "warn" })
+        return ok
+      })
+    }
+
+    async function reconcileSessions(result: SessionCheck, pushed: boolean) {
+      if (!currentConnection() || result.accessRevision !== library.accessRevision(result.deviceId)) return true
+      const { deviceId, removed, restored } = result
+      const deleted = removed.length ? applyRemoved({ deviceId, ids: removed }) : true
+      const versions = new Map(restored)
+      if (restored.length) {
+        const listed = library.snapshot().sessionsByDevice[deviceId] ?? []
+        const obsoleteRows = new Set(listed.filter(row => (versions.get(row.id) || 0) > (row.clearedAt || 0)).map(row => row.id))
+        for (const [id] of restored) if (library.isRemoved(deviceId, id)) obsoleteRows.add(id)
+        if (obsoleteRows.size) library.invalidate({ deviceId, ids: [...obsoleteRows] }, true)
+        else if (pushed) library.refresh(deviceId)
+      }
+      const obsolete = restored.filter(([id, version]) => {
+        const cached = archivesRef.current.get(`${deviceId}\n${id}`)
+        return cached && (cached.clearedAt || 0) < version
+      }).map(([id]) => id)
+      if (obsolete.length) {
+        for (const key of archiveKeysOf(deviceId, obsolete)) archivesRef.current.delete(key)
+        setArchiveTick(n => n + 1)
+      }
+      const lazy = lazySessionRef.current
+      const active = lazy?.id || roomRef.current
+      const editor = lazy || sessionDraftOwner(draftOwnerRef.current, active, relayId, serverRef.current.accountId)
+      if (editor?.deviceId === deviceId && (versions.get(active) || 0) > (editor.clearedAt || 0)) {
+        preview.forget(deviceId, [active])
+        // A revived ID belongs to a new file. The old preview, staged
+        // sends and unsaved editor cannot become input to the new copy.
+        draftHydratedRef.current = false
+        cancelLazySendRef.current(false)
+        lazyPendingModelRef.current = null
+        clearRoom()
+        setDraft("")
+        clearPendingFiles()
+        clearPendingImages()
+        dispatch({ type: "reset" })
+        setNotice({ text: t("This session was replaced. Open it again to see the latest copy."), tone: "warn" })
+      }
+      const retired = retireOldVersions(result, relayId, serverRef.current.accountId, purgeOutbox)
+      const [removedOk, restoredOk] = await Promise.all([deleted, retired])
+      return removedOk && restoredOk
+    }
     ws.addEventListener("close", syncRoster.dispose, { once: true })
     ws.onmessage = (ev) => {
       // Generation guard must run before parsing/dispatch: late frames from an old socket (especially room_event)
@@ -2050,18 +2374,29 @@ export function useRelay(landing?: RelayLanding) {
       }
       if (!signedIn && msg.type !== "auth_result" && msg.type !== "auth_challenge" && msg.type !== "error") return
       if (msg.type === "auth_result" && (signedIn || typeof msg.ok !== "boolean")) return
-      const decoded = syncRoster(msg)
-      if (!decoded) return
-      msg = decoded
+      if (signedIn && (dataClient.receive(ws, msg) || profiles.receive(msg) || models.receive(msg) || mcp.receive(msg) || syncRoster.receive(msg) ||
+          checks.receive(msg, deviceId => devicesRef.current.some(item => item.id === deviceId && !item.roomOnly &&
+            item.accountId === serverRef.current.accountId)))) return
       const type = msg.type
       if (type === "auth_result" && !msg.ok && msg.code === "payload_too_large") {
         return rejectViewerToken(rosterLimitText(), true)
       }
-      if ((type === "room_list" || type === "auth_result") && msg.transportLimited === true) {
+      if (type === "auth_result" && msg.transportLimited === true) {
         setNotice({ text: t("Some session previews were left out to fit the connection."), tone: "warn" })
       }
       if (type === "auth_result") {
+        if (!msg.ok && msg.code === "protocol_mismatch") {
+          return rejectViewerToken(t("Update the app and relay to the same version, then reconnect."), true)
+        }
         if (msg.ok) {
+          const handshake = viewerHandshake(msg, authModeRef.current)
+          if (!handshake || (handshake.server.auth === "key" &&
+              (!msg.viewerId || msg.viewerId !== identityCoreRef.current?.snapshot().viewerId))) {
+            return rejectViewerToken(msg.proto === 5
+              ? t("Incomplete server response. Please try again.")
+              : t("Update the app and relay to the same version, then reconnect."), true)
+          }
+          const { server: info, roster } = handshake
           // A fresh socket has no subscriptions, including during sign-in.
           socketRoomRef.current = null
           if (msg.localCheck === true && authModeRef.current === "token") rememberLocalRelay(activeWsUrl, safeStore)
@@ -2072,7 +2407,7 @@ export function useRelay(landing?: RelayLanding) {
             connectRef.current()
             return
           }
-          bindNewSessionDraft(relayId, typeof msg.accountId === "string" ? msg.accountId : "admin")
+          bindNewSessionDraft(relayId, info.accountId)
           authedRef.current = true
           signedIn = true
           endpointRotation.current.authenticated(activeWsUrl)
@@ -2090,11 +2425,12 @@ export function useRelay(landing?: RelayLanding) {
           if (msg.metadataReadPending === true) {
             setNotice({ text: t("Some saved settings, reminders or schedules are unavailable. The relay will retry automatically."), tone: "warn" })
           }
-          const info = serverInfo(msg)
-          if (hasCap(info, "usage.cancel")) queriesRef.current.enableUsageCancel(ws)
           const ownerChanged = serverRef.current.accountId !== info.accountId
-          const pagesChanged = hasCap(serverRef.current, "session.pages") !== hasCap(info, "session.pages") ||
-            sessionChangesEnabled(serverRef.current) !== sessionChangesEnabled(info)
+          if (serverRef.current.accountId && (ownerChanged || info.auth !== serverRef.current.auth ||
+              info.requireAdminForCommands !== serverRef.current.requireAdminForCommands)) {
+            adminTokenRef.current = ""
+            setAdminToken("")
+          }
           if (ownerChanged) {
             if (serverRef.current.accountId) {
               channel.dispose(t("Connection closed"))
@@ -2102,11 +2438,9 @@ export function useRelay(landing?: RelayLanding) {
               archivesRef.current.clear()
               setArchiveTick(n => n + 1)
             }
-            resetSessionIndex()
+            library.reset()
           }
-          purgedSessionsRef.current = createPurgedSessionTable()
           serverRef.current = info
-          noteCleanup(msg.cleanupPending === true)
           setServer(info)
           if (authModeRef.current === "token" || loginSession.verifiedEntry) acceptLogin(targetUrl, connectingToken, info.serverName || undefined)
           // Viewer identity post-auth (crypto Phase 2, design 3.2/3.5): once
@@ -2156,56 +2490,89 @@ export function useRelay(landing?: RelayLanding) {
           pendingResyncRef.current = null
           let resubscribed = false
           // Commands suspended while disconnected: resend with dedupeKey if relay process stayed up to retrieve result
-          channel.attach(ws, commandTarget)
-          channel.connected(typeof msg.boot === "string" ? msg.boot : "", hasCap(info, "command.lookup"), msg.maxPayloadBytes)
-          legacyRef.current = false
-          // Sessions deleted in this browser (P8 R25): exclude their offline rooms from roster (deletedSessions.ts)
-          const list = withoutDeletedRooms(parseRooms(msg.rooms), readDeletedSessions(deletedStorage(), Date.now()), roomRef.current || null, { relayId, accountId: serverRef.current.accountId || "admin" })
-          roomsRef.current = list
-          setRooms(list)
-          noteRoomsCrypto(list)
-          const openCapped = list.find((room) => room.id === roomRef.current)
-          if (openCapped) noteFileCapped(openCapped.id, openCapped.fileCapped === true)
-          // B-1: feed roster edges to attention tracker (other rooms finished while disconnected settle here)
-          // R3-1: immediately seed relay turn summaries from the same roster (primary refresh/reconnect recovery path)
-          commitRoomTurnTracker(
-            seedRoomTurnEnds(trackRoomListEdges(roomTurnTrackerRef.current, list, roomRef.current, Date.now(), Array.isArray(msg.inbox)), roomTurnSeedsOf(msg.rooms), roomRef.current),
+          channel.attach(ws, commandTarget, id => historyRevision(devicesRef.current.find(device => device.id === id)), syncRoster.withdraw)
+          const authorize = authorizeWrites(
+            info, () => currentConnection() && serverRef.current === info && authedRef.current,
+            () => identityCoreRef.current, () => adminTokenRef.current,
           )
-          // Inbox ledger snapshot (D-§1): replace local copy when `inbox` field present and seed turn entries into tracker gaps;
-          // legacy relay without field clears copy (attention falls back to room.waiting summary).
-          if (Array.isArray(msg.inbox)) {
-            const entries = parseInboxEntries(msg.inbox)
-            inboxRef.current = entries
-            setInbox(entries)
-            commitRoomTurnTracker(seedRoomTurnEnds(roomTurnTrackerRef.current, inboxTurnSeedsOf(entries), roomRef.current))
+          dataClient.connect(ws, channel, authorize, syncRoster.withdraw)
+          const owner = profileOwner(relayId, info.accountId, login)
+          profiles.connect(owner)
+          const currentKey = () => {
+            const core = identityCoreRef.current
+            if (info.auth !== "key" || core?.accountId() !== info.accountId || core.snapshot().keyMismatch) return null
+            return core.ackCryptoKey(info.accountId)
+          }
+          models.connect(owner, currentKey)
+          mcp.connect(owner, currentKey)
+          checks.connect(reconcileSessions)
+          syncRoster.seed(roster, info.accountId)
+          rosterRef.current = syncRoster
+          library.connect({ relayId, accountId: info.accountId, loginId: login }, readDeletedSessions(deletedStorage(), Date.now()))
+          const { list, openCapped, nextDevices, withdrawn } = publishRoster(roster)
+          // An established tab may wait for the host to rejoin. A reloaded tab
+          // has only a locator, so it cannot hydrate a draft until verified.
+          const saved = restoreRef.current
+          const stored = saved?.lazy
+          let restoring = false
+          if (saved?.room && !withdrawn) {
+            restoreRef.current = null
+            const id = saved.room
+            const address = safeStore.session.get("pi_room_login")
+            const room = list.find(r => r.id === id)
+            const device = nextDevices.find(d => address === JSON.stringify(
+              [login, id, relayId, info.accountId, d.id, room?.clearedAt || 0, historyRevision(d)]))
+            if (device && (room ? roomDeviceId(room) === device.id : historyRevision(device) && !roster.transportLimited)) {
+              selectedDeviceRef.current = device.id
+              setSelectedDeviceId(device.id)
+              roomRef.current = id
+              setRoomId(id)
+              if (!room?.online) waitingForRoom = id
+            } else if (address) {
+              // A different computer or access revision cannot take over a
+              // saved location, even when it claims the same session ID.
+              safeStore.session.remove("pi_room")
+              safeStore.session.remove("pi_room_login")
+              restoring = true
+            }
+          } else if (stored && !withdrawn) {
+            restoring = true
+            const { deviceId, id, accessRevision } = stored
+            if (stored.loginId === login && stored.relayId === relayId && stored.accountId === info.accountId &&
+                historyRevision(nextDevices.find(device => device.id === deviceId)) === accessRevision) {
+              selectedDeviceRef.current = deviceId
+              setSelectedDeviceId(deviceId)
+              const active = () => currentConnection() && restoreRef.current === saved &&
+                selectedDeviceRef.current === deviceId && library.accessRevision(deviceId) === accessRevision
+              void dataClient.query("sessions.get", { deviceId, sessionId: id, accessRevision }).then(result => {
+                if (!active()) return
+                restoreRef.current = null
+                safeStore.session.remove(LAZY_SESSION_STORAGE_KEY)
+                if (result.deviceId !== deviceId || result.session.id !== id ||
+                    (result.session.clearedAt ?? 0) !== stored.clearedAt || library.isRemoved(deviceId, id)) return
+                openStoredRef.current({ ...toEntry(result.session), deviceId, accessRevision })
+              }).catch(() => {
+                if (!active()) return
+                restoreRef.current = null
+                safeStore.session.remove(LAZY_SESSION_STORAGE_KEY)
+                setNotice({ text: t("Could not reopen this session. Choose a session from the list."), tone: "warn" })
+              })
+            } else {
+              restoreRef.current = null
+              safeStore.session.remove(LAZY_SESSION_STORAGE_KEY)
+            }
           } else {
-            inboxRef.current = []
-            setInbox([])
+            restoreRef.current = null
+            if (!lazySessionRef.current) safeStore.session.remove(LAZY_SESSION_STORAGE_KEY)
           }
-          // Schedule snapshot (D-§3): replace schedule copy on new connection; legacy relay without field clears (hides section).
-          if (!applySchedulesSnapshot(msg.rooms)) {
-            schedulesRef.current = {}
-            setSchedulesByRoom({})
-          }
-          // Keep an established tab on the session it was editing. A bare
-          // id (old bookmarks, a different login) retains the normal entry
-          // fallback. Do not hydrate a draft until its device is verified.
           const viewed = roomRef.current
-          if (viewed && !lazySessionRef.current && !openCapped?.online &&
-              (lastRoomRef.current === viewed || safeStore.session.get("pi_room_login") === JSON.stringify([loginSession.id, viewed]))) {
-            waitingForRoom = viewed
-          }
-          // Revalidate every previously loaded device after a relay restart,
-          // capability change or interrupted read, even on a quick reconnect.
-          const boot = typeof msg.boot === "string" ? msg.boot : ""
-          const restarted = !boot || sessionBootRef.current !== boot || pagesChanged
-          sessionBootRef.current = boot
-          const priorSelection = selectedDeviceRef.current
-          applyRoster(list, msg.devices)
-          if (ownerChanged && priorSelection && priorSelection === selectedDeviceRef.current) loadSessionsRef.current(priorSelection, "ensure")
-          for (const [id, at] of sessionReadAt.current) {
-            if (restarted || Date.now() - at > 10_000) loadSessionsRef.current(id, "ensure")
-          }
+          if (viewed && !lazySessionRef.current && !openCapped?.online && lastRoomRef.current === viewed) waitingForRoom = viewed
+          applyRoster(list, nextDevices)
+          // Command replay must see the new roster and all withdrawn
+          // grants, including a restart that reuses the previous boot ID.
+          channel.connected(info.boot, hasCap(info, "command.lookup"), msg.maxPayloadBytes, authorize)
+          noteCleanup(roster.cleanupPending)
+          if (withdrawn || restoring) return
           if (lazySessionRef.current) {
             // User only previewed an unloaded session: do not auto-subscribe another room on reconnect and clobber selection.
             // Queued send attaches via room_list/subscribed matching target sessionId.
@@ -2218,7 +2585,7 @@ export function useRelay(landing?: RelayLanding) {
               setOnline(true)
             }
           } else if (waitingForRoom && waitingForRoom === roomRef.current) {
-            if (openCapped) {
+            if (list.some(item => item.id === waitingForRoom)) {
               // An offline session with history can already be read.
               subscribeRef.current(waitingForRoom, true)
               resubscribed = true
@@ -2227,13 +2594,6 @@ export function useRelay(landing?: RelayLanding) {
             setOnline(false)
             setBusy(false)
             scheduleOffline(waitingForRoom)
-          } else if (!deviceModeRef.current) {
-            const saved = list.find((room) => room.id === roomRef.current)
-            const pick = saved || list.find((room) => room.online) || list[0]
-            if (pick) {
-              subscribeRef.current(pick.id, true)
-              resubscribed = true
-            } else clearRoom()
           } else {
             const device = devicesRef.current.find((item) => item.id === selectedDeviceRef.current)
             const openId = pickLoginRoom(list, selectedDeviceRef.current, roomRef.current, !!device?.online)
@@ -2320,158 +2680,7 @@ export function useRelay(landing?: RelayLanding) {
         handleViewerListFrame(msg, viewerListWaitersRef.current)
         return
       }
-      if (type === "room_list") {
-        if (typeof msg.cleanupPending === "boolean") noteCleanup(msg.cleanupPending)
-        // Sessions deleted in this browser (P8 R25): exclude their offline rooms from roster (deletedSessions.ts)
-        const list = withoutDeletedRooms(parseRooms(msg.rooms), readDeletedSessions(deletedStorage(), Date.now()), roomRef.current || null, { relayId, accountId: serverRef.current.accountId || "admin" })
-        const previous = roomsRef.current.find((room) => room.id === roomRef.current)
-        roomsRef.current = list
-        setRooms(list)
-        noteRoomsCrypto(list)
-        // Storage cap: the roster flag covers caps that latched while this
-        // page was connected (the relay rebroadcasts on the transition).
-        const openCapped = list.find((room) => room.id === roomRef.current)
-        if (openCapped) noteFileCapped(openCapped.id, openCapped.fileCapped === true)
-        // B-1: feed roster edges to attention tracker (other room busy true->false = turn settled)
-        // R3-1: immediately seed relay turn summaries from the same roster (primary refresh/reconnect recovery path)
-        commitRoomTurnTracker(
-          seedRoomTurnEnds(trackRoomListEdges(roomTurnTrackerRef.current, list, roomRef.current, Date.now(), Array.isArray(msg.inbox)), roomTurnSeedsOf(msg.rooms), roomRef.current),
-        )
-        // Inbox ledger snapshot (D-§1): room_list broadcasts full inbox snapshot to declared viewers -- replace local
-        // copy (self-heals dropped deltas on next broadcast); leave untouched if absent (legacy relay).
-        if (Array.isArray(msg.inbox)) {
-          const entries = parseInboxEntries(msg.inbox)
-          inboxRef.current = entries
-          setInbox(entries)
-          commitRoomTurnTracker(seedRoomTurnEnds(roomTurnTrackerRef.current, inboxTurnSeedsOf(entries), roomRef.current))
-        }
-        // Schedule snapshot (D-§3): replace each room's bucket from room_list broadcast (self-heals dropped deltas).
-        applySchedulesSnapshot(msg.rooms)
-        applyRoster(list, msg.devices)
-        const started = takePendingRooms(list)
-        if (started.length) {
-          // Finding new room in roster settles start as success: keep settled flag if harness_start ack is still pending (see clearPending)
-          for (const item of started) clearPendingRef.current(item.deviceId, true)
-          // New pi's session list waits for extension manifest report; refresh shortly so remote-created sessions appear
-          for (const item of started) scheduleSessionRefresh(item.deviceId, 2500)
-          const selectedDevice = devicesRef.current.find((device) => device.id === selectedDeviceRef.current)
-          const queued = lazySendRef.current
-          // Lazy send matched this exact room: subscribe and let subscribed/snapshot flush once.
-          // Must not take subscribe()'s normal open branch, which would cancel queue as navigating away.
-          const lazyStarted = queued ? started.find((item) => item.deviceId === queued.deviceId && item.room.id === queued.sessionId) : null
-          if (lazyStarted && selectedDevice?.online) {
-            openLazyRoomRef.current(lazyStarted.room.id)
-            setNotice({ text: lazySendPhaseText("waiting"), tone: "warn", codes: ["progress"] })
-            return
-          }
-          const picked = started.find(
-            (item) => item.deviceId === selectedDeviceRef.current && !suppressStartedRoomsRef.current.has(`${item.deviceId}:${item.room.id}`),
-          )
-          if (picked && selectedDevice?.online) {
-            subscribeRef.current(picked.room.id, true)
-            setNotice({ text: tpl`Switched to “${roomTitle(picked.room)}”`, tone: "warn", context: `room:${picked.room.id}` })
-            return
-          }
-          // Abandoned old start: room came up anyway, do not auto-open or send
-          for (const item of started) suppressStartedRoomsRef.current.delete(`${item.deviceId}:${item.room.id}`)
-        }
-        const expectedOnline = expectedRoomId.current
-          ? list.find((room) => room.online && room.id === expectedRoomId.current && room.id !== roomRef.current &&
-            (!switchDeviceRef.current || roomDeviceId(room) === switchDeviceRef.current))
-          : undefined
-        if (expectedOnline) {
-          completeRoomSwitch(expectedOnline)
-          return
-        }
-        const current = list.find((room) => room.id === roomRef.current)
-        if (waitingForRoom) {
-          // A delayed copy in the same working directory is not evidence
-          // that the user switched sessions. A manual choice takes priority.
-          if (roomRef.current === waitingForRoom && !current?.online && !lazySessionRef.current &&
-              !pendingSwitchRef.current && !expectedRoomId.current && !expectedSessionFile.current) return
-          waitingForRoom = ""
-        }
-        // A second computer can register a copy without changing the room id.
-        // Invalidate the socket subscription before accepting the new owner.
-        if (current && sessionDraftKey(current.id, roomTarget(current, relayId)) !== draftOwnerRef.current) socketRoomRef.current = null
-        if (current?.online && socketRoomRef.current !== current.id && !lazySessionRef.current) {
-          // Room was offline at reconnect so auth_result skipped resubscribe: catch up with `since` now (no blanking),
-          // otherwise view freezes pre-disconnect and replayed outbox messages hang on "Sending..." (integration test L19)
-          subscribeRef.current(current.id, true)
-        }
-        if (current?.online) {
-          cancelOffline()
-          onlineRef.current = true
-          setOnline(true)
-          setRoomDown(false)
-          setNotice(clearConnectivity)
-          if (!current.busy) {
-            if (current.turnStopped === true) {
-              stopRequestedRef.current = true
-              turnErrorRef.current = false
-            }
-            finishTurn()
-            setBusy(false)
-            setActivity("")
-          }
-          return
-        }
-        const switchDecision = pickAutoSwitchRoom({
-          list,
-          devices: devicesRef.current,
-          currentRoomId: roomRef.current,
-          deviceId: switchDeviceRef.current ?? (current || previous ? roomDeviceId(current ?? previous) : selectedDeviceRef.current),
-          cwd: current?.cwd || previous?.cwd,
-          pendingSwitch: pendingSwitchRef.current,
-          expectedRoomId: expectedRoomId.current,
-          expectedSessionFile: expectedSessionFile.current,
-          knownRoomIds: knownRoomIds.current,
-        })
-        if (switchDecision.kind === "wait-offline") {
-          if (current) scheduleOffline(current.id)
-          return
-        }
-        if (switchDecision.kind === "ambiguous") {
-          resetRoomSwitch()
-          setNotice({ text: t("Multiple online sessions detected. Select which one to view manually."), tone: "warn" })
-          return
-        }
-        if (switchDecision.kind === "switch") {
-          knownRoomIds.current.add(switchDecision.room.id)
-          capGrowingSet(knownRoomIds.current, KNOWN_ROOM_IDS_MAX)
-          completeRoomSwitch(switchDecision.room)
-          return
-        }
-        if (current) {
-          scheduleOffline(current.id)
-          return
-        }
-        if (roomRef.current) {
-          onlineRef.current = false
-          setOnline(false)
-          setBusy(false)
-          setActivity("")
-          setUiPrompt(null)
-          setDialogs([])
-          setExtStatus(null)
-          resetTurn()
-          setTurnEnd(null)
-          setNotice({ text: t("This session has ended. Its history is still available."), tone: "warn", codes: ["connectivity"] })
-          return
-        }
-        const anyOnline = list.find((room) => room.online)
-        if (anyOnline && !lazySessionRef.current && !(deviceModeRef.current && !pendingSwitchRef.current && !expectedRoomId.current && !expectedSessionFile.current)) {
-          subscribeRef.current(anyOnline.id)
-        }
-        return
-      }
       if (type === "buffer_replay" || type === "history") return
-      // P10 Usage activity: relay reply frame (settle by request id; ignore unsolicited frames, legacy relay never sends)
-      if (type === "usage_snapshot") {
-        const rid = typeof msg.requestId === "string" ? msg.requestId : ""
-        if (rid && queriesRef.current.has(rid)) settleQuery(rid, msg, null)
-        return
-      }
       if (type === "controllers_state" || type === "controllers_update") {
         const normalized = normalizeControllersPayload(msg)
         setRemoteControllers(normalized)
@@ -2490,12 +2699,12 @@ export function useRelay(landing?: RelayLanding) {
       // ack / command_accepted are room-independent and must run **before** room filtering:
       // session may have swapped rooms (roomRef updated while ack still carries old room id).
       if (type === "ack") {
-        // Frames sent via sendQuery (dialog_answer, etc., id prefixed `q`) also return ack: settle query first or it times out
+        // Frames sent via sendAction (dialog_answer, etc., id prefixed `q`) also return ack: settle query first or it times out
         // and wrongly shows "Failed to send answer" despite succeeding (L3 L38)
         const ackId = typeof msg.id === "string" ? msg.id : ""
-        if (ackId && queriesRef.current.has(ackId)) {
-          if (msg.ok === false) settleQuery(ackId, null, new RelayError(typeof msg.code === "string" && msg.code ? msg.code : "error", typeof msg.error === "string" && msg.error ? localizeServerMessage(msg.error) : t("Request failed")))
-          else settleQuery(ackId, msg, null)
+        if (ackId && actionsRef.current.has(ackId)) {
+          if (msg.ok === false) settleAction(ackId, null, new RelayError(typeof msg.code === "string" && msg.code ? msg.code : "error", typeof msg.error === "string" && msg.error ? localizeServerMessage(msg.error) : t("Request failed")))
+          else settleAction(ackId, msg, null)
           return
         }
         if (!channel.ack(msg) && ackId && msg.ok === false) {
@@ -2510,141 +2719,27 @@ export function useRelay(landing?: RelayLanding) {
         channel.accepted(msg.id, msg.timeoutMs, msg)
         return
       }
-      if (type === "session_list" || type === "session_matches" || type === "pair_lookup_result") {
-        settleQuery(typeof msg.id === "string" ? msg.id : "", msg, null)
-        return
-      }
-      if (type === "session_generations") {
-        void retireOldVersions(msg, relayId, serverRef.current.accountId || "", purgeOutbox).then(ok => {
-          if (!ok && gen === genRef.current) deferSessionCheck()
-        })
-        return
-      }
-      if (type === "session_check_deferred") {
-        deferSessionCheck()
-        return
-      }
-      if (type === "session_restored") {
-        const restored = parseSessionRemoved(msg)
-        if (!restored) return
-        sessionTickets.current.issue(restored.deviceId)
-        purgedSessionsRef.current = restoreSessions(purgedSessionsRef.current, restored)
-        pageLoader.invalidate(restored.deviceId, sessionChangesEnabled(serverRef.current) ? restored.ids : undefined)
-        preview.forget(restored.deviceId, restored.ids)
-        for (const key of archiveKeysOf(restored.deviceId, restored.ids)) archivesRef.current.delete(key)
-        setArchiveTick(n => n + 1)
-        updatePages()
-        refreshSessionsSoon(restored.deviceId)
-        return
-      }
-      if (preview.handle(ws, msg)) return
-      if (type === "session_archive") {
-        void preview.archive(ws, serverRef.current, msg,
-          (deviceId, id) => gen === genRef.current && wsRef.current === ws && !purgedIdsOf(purgedSessionsRef.current, deviceId)?.has(id),
-          decryptArchive, (deviceId, session) => {
-            rememberSessionArchive(archivesRef.current, `${deviceId}\n${session.id}`, session)
-            setArchiveTick((n) => n + 1)
-          })
-        return
-      }
-      // Session purged on server (P9 B, session.purge): after device confirms delete, relay clears copies and
-      // broadcasts session_removed{deviceId,ids}. Account-level frame like session_archive (no room),
-      // so must run before room filtering ("another session is gone; remove its sidebar row").
-      if (type === "session_removed") {
-        const removed = parseSessionRemoved(msg)
-        if (!removed) return
-        const gone = new Set(removed.ids)
-        // B1: record purged ids for this device first. In-flight get_sessions may land after this frame;
-        // filtering against this set prevents deleted rows from reappearing (see loadSessions .then).
-        purgedSessionsRef.current = rememberPurgedSessions(purgedSessionsRef.current, removed.deviceId, removed.ids)
-        sessionTickets.current.issue(removed.deviceId)
-        pageLoader.invalidate(removed.deviceId, sessionChangesEnabled(serverRef.current) ? removed.ids : undefined)
-        updatePages()
-        refreshSessionsSoon(removed.deviceId)
-        // 1) Session list: drop rows on this device (keep same id on other devices)
-        const known = sessionsByDeviceRef.current[removed.deviceId] ?? []
-        const keptSessions = withoutRemovedSessions(known, gone)
-        if (keptSessions !== known) {
-          // Multiple chunks can arrive before React commits a new session list.
-          sessionsByDeviceRef.current = { ...sessionsByDeviceRef.current, [removed.deviceId]: keptSessions as SessionEntry[] }
-          setSessionsByDevice((prev) => ({ ...prev, [removed.deviceId]: keptSessions as SessionEntry[] }))
-        }
-        // 2) Roster: drop offline rooms for deleted sessions on this device (keep online rooms -- relay never purges running sessions)
-        const keptRooms = withoutRemovedRooms(roomsRef.current, removed.deviceId, gone)
-        if (keptRooms !== roomsRef.current) {
-          roomsRef.current = keptRooms
-          setRooms(keptRooms)
-        }
-        // 3) Session archive cache: keyed by `${deviceId}\n${id}`
-        preview.forget(removed.deviceId, removed.ids)
-        for (const key of archiveKeysOf(removed.deviceId, removed.ids)) archivesRef.current.delete(key)
-        setArchiveTick((n) => n + 1)
-        // 4) Drafts and queued sends use room IDs. Preserve a matching ID
-        // still owned by another device, including an unloaded selection.
-        for (const room of keptRooms) {
-          if (roomDeviceId(room) !== removed.deviceId) gone.delete(room.id)
-        }
-        const selection = lazySessionRef.current
-        if (selection && selection.deviceId !== removed.deviceId) gone.delete(selection.id)
-        const device = devicesRef.current.find(item => item.id === removed.deviceId)
-        const owner = roomTarget({ deviceId: removed.deviceId, accountId: device?.accountId || serverRef.current.accountId }, relayId)
-        const draftsCleared = purgeSessionDrafts(removed.ids, owner, gone)
-        const hiddenCleared = !owner || clearHidden(deletedStorage(), owner, removed.ids, gone) !== null
-        const sidebarCleared = !owner || purgeSidebar(owner, removed.deviceId, removed.ids)
-        const cleared = purgeOutbox(removed, gone, undefined, owner?.accountId)
-        // 5) Active (or previewed unloaded) session was deleted: switch to sibling on same device, or clear room and
-        //    emit one-shot purgedRoom -- PiAppBody navigates to new-session page (spec §4.7.1 item 5).
-        //    Disable draftHydrated first so clearRoom does not write composer text back to the purged session.
-        const current = roomRef.current
-        const lazy = lazySessionRef.current?.id ?? ""
-        if ((current && gone.has(current)) || (lazy && gone.has(lazy))) {
-          draftHydratedRef.current = false
-          if (current && gone.has(current)) clearRoom()
-          else {
-            cancelLazySendRef.current(false)
-            clearLazyTimers()
-            lazyPendingModelRef.current = null
-            lazySessionRef.current = null
-            setLazySelection(null)
-            setRoomId("")
-            setDraftOwner("")
-            safeStore.session.remove("pi_room")
-            safeStore.session.remove("pi_room_login")
-          }
-          // Clear the deleted draft before subscribing. The new room restores
-          // its own draft synchronously and must own the last update.
-          setDraft("")
-          const knownRoomIds = new Set(roomsRef.current.map((room) => room.id))
-          const target = removalTargetOf(known, knownRoomIds, gone)
-          if (target.kind === "switch") subscribeRef.current(target.id, true)
-          else setPurgedRoom({ deviceId: removed.deviceId, id: current || lazy, at: Date.now() })
-          setNotice({ text: t("This session has been deleted"), tone: "warn" })
-        }
-        void cleared.then(done => {
-          if ((!draftsCleared || !sidebarCleared || !hiddenCleared || !done) && gen === genRef.current) setNotice({ text: t("Could not clear all local data for deleted sessions. Check browser storage."), tone: "warn" })
-        })
+      if (type === "pair_lookup_result") {
+        settleAction(typeof msg.id === "string" ? msg.id : "", msg, null)
         return
       }
       if (type === "error") {
         const code = typeof msg.code === "string" ? msg.code : ""
         const message = localizeServerMessage(String(msg.message || msg.code || t("Something went wrong")))
         const qid = typeof msg.id === "string" ? msg.id : typeof msg.requestId === "string" ? msg.requestId : ""
-        if (qid && queriesRef.current.retired(qid)) return
+        if (qid && actionsRef.current.retired(qid)) return
         if (code === "payload_too_large" && msg.room && msg.room !== roomRef.current && !qid) return
         if (code === "payload_too_large" && msg.room === roomRef.current && msg.refresh === true) resync(false)
         if (navSync.rejected(qid, code)) return
         if (traffic.handled(qid, code)) return
-        // Only legacy relays without `proto` infer "no device roster" from unknown_type and degrade globally;
-        // v4 gates UI by caps, so a rejected request only fails itself (settled by id below)
-        if (code === "unknown_type" && serverRef.current.proto < 4 && queriesRef.current.kind(qid) === "get_sessions") {
-          legacyRef.current = true
-          deviceModeRef.current = false
-          setDeviceMode(false)
-          rejectQueries(new RelayError("unknown_type", message), qid)
+        if (qid.startsWith("sub-") && (code === "access_changed" || code === "session_switched")) {
+          const target = commandTarget(roomRef.current)
+          if (code === "access_changed" && target) syncRoster.withdraw(target.deviceId, target.accessRevision ?? undefined)
+          else syncRoster.refresh()
           return
         }
-        if (qid && queriesRef.current.has(qid)) {
-          settleQuery(qid, msg, new RelayError(code || "error", message, msg.retryAfterMs))
+        if (qid && actionsRef.current.has(qid)) {
+          settleAction(qid, msg, new RelayError(code || "error", message, msg.retryAfterMs))
           return
         }
         // Command rejected (rate_limited, etc. with request id): fail matching command immediately instead of timing out
@@ -2698,7 +2793,7 @@ export function useRelay(landing?: RelayLanding) {
       if (type === "usage_state") {
         // Live terminal footer data (contract §4.7.1): sent on subscribe, suppressed when unchanged -> zero polling.
         // Active room only: old room's usage_state arriving mid-switch would make cost "jump backward".
-        if (!msg.room || msg.room === roomRef.current) setUsage((msg.usage as UsageState) || null)
+        if (msg.room && msg.room === roomRef.current) setUsage((msg.usage as UsageState) || null)
         return
       }
       // P11 prefs-sync: account-level frame, room-independent, handled before room filtering. Consumes mobileNav only (additive);
@@ -2715,7 +2810,7 @@ export function useRelay(landing?: RelayLanding) {
       // cleared (read elsewhere / new turn / read here by relay), cleared locally via forget.
       if (type === "room_attention") {
         const parsed = roomAttentionSeedOf(msg.room, msg.lastTurnEnd)
-        if (parsed) {
+        if (parsed && roomsRef.current.some(room => room.id === parsed.roomId)) {
           commitRoomTurnTracker(
             parsed.seed
               ? seedRoomTurnEnds(roomTurnTrackerRef.current, [parsed.seed], roomRef.current)
@@ -2732,26 +2827,9 @@ export function useRelay(landing?: RelayLanding) {
         setRooms(next)
         return
       }
-      if (type === "inbox_update") {
-        const upserts = parseInboxEntries(msg.upserts)
-        const removed = Array.isArray(msg.removed) ? msg.removed.filter((k): k is string => typeof k === "string") : []
-        const next = applyInboxUpdate(inboxRef.current, upserts, removed)
-        if (next !== inboxRef.current) {
-          inboxRef.current = next as InboxEntry[]
-          setInbox(next as InboxEntry[])
-        }
-        if (upserts.length) {
-          commitRoomTurnTracker(seedRoomTurnEnds(roomTurnTrackerRef.current, inboxTurnSeedsOf(upserts), roomRef.current))
-        }
-        for (const { roomId: turnRoomId, at } of parseRemovedTurnKeys(removed)) {
-          const prev = roomTurnTrackerRef.current.ends.get(turnRoomId)
-          if (prev && prev.at <= at) commitRoomTurnTracker(forgetRoomTurnEnd(roomTurnTrackerRef.current, turnRoomId))
-        }
-        return
-      }
       if (type === "schedule_update") {
         const roomId = typeof msg.room === "string" ? msg.room : ""
-        if (roomId) {
+        if (roomId && roomsRef.current.some(room => room.id === roomId)) {
           const next = { ...schedulesRef.current, [roomId]: parseScheduleEntries(msg.schedules) }
           schedulesRef.current = next
           setSchedulesByRoom(next)
@@ -2760,6 +2838,15 @@ export function useRelay(landing?: RelayLanding) {
       }
       if (type === "room_offline") {
         const offlineId = String(msg.room || "")
+        const offlineRoom = roomsRef.current.find(room => room.id === offlineId)
+        if (!offlineRoom) return
+        if (!offlineRoom.accessRevision) {
+          const visible = roomsRef.current.filter(room => room.id !== offlineId)
+          retireAccess(visible, devicesRef.current, false)
+          roomsRef.current = visible
+          setRooms(visible)
+          return
+        }
         setRooms((list) => patchRoomOffline(list, offlineId))
         roomsRef.current = patchRoomOffline(roomsRef.current, offlineId)
         commitRoomTurnTracker(trackRoomOfflineEdge(roomTurnTrackerRef.current, offlineId))
@@ -2779,6 +2866,7 @@ export function useRelay(landing?: RelayLanding) {
       // B-1: feed other-room event frames to attention edge tracker before dropping -- rise, error, and fall
       // edges of other rooms can only be recorded here before handleEvent restricts to active room.
       if (type === "room_event" && msg.room && msg.room !== roomRef.current) {
+        if (!roomsRef.current.some(room => room.id === msg.room)) return
         commitRoomTurnTracker(
           trackRoomEventEdge(roomTurnTrackerRef.current, String(msg.room), (msg.event || {}) as RoomTurnEvent, roomRef.current),
         )
@@ -2875,7 +2963,7 @@ export function useRelay(landing?: RelayLanding) {
         roomsRef.current = []
         setRooms([])
         dispatch({ type: "reset" })
-      } else resetSessionIndex()
+      } else library.reset()
       archivesRef.current.clear()
       setArchiveTick(n => n + 1)
       authedRef.current = false
@@ -2905,8 +2993,12 @@ export function useRelay(landing?: RelayLanding) {
     bindDisconnect(ws, gen, () => {
       syncRoster.dispose()
       closeViewerRequests(viewerListWaitersRef.current, true)
-      for (const id of pageLoader.interrupt()) sessionReadAt.current.set(id, 0)
-      updatePages()
+      dataClient.disconnect()
+      profiles.disconnect()
+      models.disconnect()
+      mcp.disconnect()
+      checks.disconnect()
+      library.disconnect()
       if (!signedIn && (!check || !verifying)) endpointRotation.current.failedBeforeAuth(activeWsUrl)
       traffic.reset()
       navSync.disconnect()
@@ -2921,10 +3013,10 @@ export function useRelay(landing?: RelayLanding) {
       setExtStatus(null)
     })
   }, [
-    pageLoader, scheduleSessionRefresh, resetSessionIndex, updatePages, profileStore, navSync, traffic, bindDisconnect, clearConnectionHandlers, scheduleOffline, cancelOffline, takePendingRooms, completeRoomSwitch, resync, sendResync, channel, dispatch, finishTurn, resetTurn, purgeOutbox, targetUrl, commandTarget, relayId, acceptLogin, forgetLogin, loginSession, setToken, keyAuthBlockedFpRef, identityCoreRef, resetLoginCrypto,
-    commitFlight, draftHydratedRef, draftOwnerRef, setDraftOwner, setDraft, setNotice, setLazySelection, startTurn, retractNoticeStack, rejectQueries,
-    clearLazyTimers, applySnapshotModel, applySchedulesSnapshot, settleQuery, clearRoom, resetRoomSwitch, wakeRoomKeyWaiters, deferEncSnapshot,
-    preview, decryptArchive, deferSessionCheck, noteCleanup, refreshSessionsSoon, ensureIdentityReady, noteRoomsCrypto, syncIdentityState, roomCryptoEntryOf, deferEncRoomEvent,
+    dataClient, profiles, models, mcp, library, checks, clearPendingFiles, clearPendingImages, profileStore, navSync, traffic, bindDisconnect, clearConnectionHandlers, scheduleOffline, cancelOffline, takePendingRooms, completeRoomSwitch, resync, sendResync, channel, dispatch, finishTurn, resetTurn, purgeOutbox, targetUrl, commandTarget, relayId, acceptLogin, forgetLogin, loginSession, setToken, setAdminToken, keyAuthBlockedFpRef, identityCoreRef, resetLoginCrypto,
+    commitFlight, draftHydratedRef, draftOwnerRef, setDraftOwner, setDraft, setNotice, setLazySelection, startTurn, retractNoticeStack, rejectActions,
+    clearLazyTimers, applySnapshotModel, applySchedulesSnapshot, settleAction, clearRoom, resetRoomSwitch, wakeRoomKeyWaiters, deferEncSnapshot,
+    preview, noteCleanup, ensureIdentityReady, noteRoomsCrypto, retireRoomCrypto, dialogSyncRef, gateSyncRef, askSyncRef, syncIdentityState, roomCryptoEntryOf, deferEncRoomEvent,
     noteDecryptFailures, noteRoomKeyInfo, noteRoomCryptoStatus, cryptoDrainRef, roomCryptoRef, noteFileCapped, awaitRoomKey, enqueueRoomCryptoTask, terminalHistoryPendingRef,
   ])
 
@@ -2935,6 +3027,8 @@ export function useRelay(landing?: RelayLanding) {
   const subscribe = useCallback((id: string, force = false) => {
     if (!id) return
     const room = roomsRef.current.find((item) => item.id === id)
+    if (!room) return
+    restoreRef.current = null
     const key = sessionDraftKey(id, roomTarget(room, relayId))
     const sameOwner = key === draftOwnerRef.current
     // Any real switch to another room cancels unloaded-session send queue first
@@ -2975,7 +3069,7 @@ export function useRelay(landing?: RelayLanding) {
     setRoomId(id)
     // Persistence failure does not affect subscribe (safeStore silently no-ops in private mode)
     safeStore.session.set("pi_room", id)
-    safeStore.session.set("pi_room_login", JSON.stringify([loginSession.id, id]))
+    safeStore.session.set("pi_room_login", JSON.stringify([loginSession.id, id, relayId, room.accountId, roomDeviceId(room), room.clearedAt || 0, room.accessRevision]))
     onlineRef.current = !!room?.online
     setOnline(!!room?.online)
     setBusy(!!room?.busy)
@@ -3045,127 +3139,49 @@ export function useRelay(landing?: RelayLanding) {
     resyncAtRef.current = Date.now()
     const ws = wsRef.current
     if (ws && ws.readyState === WebSocket.OPEN) {
-      const frame = resume ? { type: "subscribe", room: id, since: { rev: sync.rev, seq: sync.seq } } : { type: "subscribe", room: id }
-      traffic.subscribe(ws, frame, () => wsRef.current === ws && roomRef.current === id && authedRef.current)
-      socketRoomRef.current = id
+      subscribeSocket(ws, id, resume)
     }
-  }, [traffic, cancelOffline, clearPendingFiles, clearPendingImages, dispatch, resetTurn, resetTerminals, seedSessionModel, setDraftOwner, draftRef, draftOwnerRef, draftHydratedRef, setDraft, persistDraftNow, setNotice, roomCryptoRef, resetSendState, setLazySelection, relayId, loginSession])
+  }, [subscribeSocket, cancelOffline, clearPendingFiles, clearPendingImages, dispatch, resetTurn, resetTerminals, seedSessionModel, setDraftOwner, draftRef, draftOwnerRef, draftHydratedRef, setDraft, persistDraftNow, setNotice, roomCryptoRef, resetSendState, setLazySelection, relayId, loginSession])
 
   useEffect(() => {
     subscribeRef.current = subscribe
   }, [subscribe])
 
-  /* ---- Dialog answering (O2): switch forwarding (device-side switch state owned by useRelaySwitchSync) ---- */
-  const legacyStyle = useLegacyStyle()
-
-  // Forward switch change (final channel: UI -> relay command -> bridge) only when local value diverges from baseline (explicit user
-  // change); relay stores current value and re-applies on bridge reconnect. Depend on extStatus to re-evaluate when device reports arrive.
-  useEffect(() => {
-    if (!authed || !roomId) return
-    const entry = dialogSyncRef.current.get(roomId) ?? switchSyncEntryInit()
-    dialogSyncRef.current.set(roomId, entry)
-    const current = String(legacyStyle.dialogRemoteAnswer)
-    if (!switchSyncShouldPush(entry, current)) return
-    const ws = wsRef.current
-    if (!ws || ws.readyState !== WebSocket.OPEN) return
-    try {
-      ws.send(JSON.stringify({ type: "dialog_answer_switch", room: roomId, enabled: legacyStyle.dialogRemoteAnswer }))
-      dialogSyncRef.current.set(roomId, switchSyncAfterPush(entry, current))
-    } catch {}
-  }, [authed, roomId, legacyStyle.dialogRemoteAnswer, extStatus, dialogSyncRef])
-
-  /* ---- G1/G2 switch pushes share one road and one discipline (switchSync:
-   * the device owns the state; a frame is sent only when the local value
-   * deviates from the baseline; the relay stores the value and re-sends it
-   * when the bridge reconnects). ---- */
-  const askGate = useAskGatePrefs()
-  // ask_user push, same discipline as remote-answer / approval-gate: never
-  // on connect or room entry, only on an explicit user change. extStatus is
-  // a dependency so the push is re-evaluated when a device report lands
-  // (mode / baseline change).
-  useEffect(() => {
-    if (!authed || !roomId) return
-    const entry = askSyncRef.current.get(roomId) ?? switchSyncEntryInit()
-    askSyncRef.current.set(roomId, entry)
-    const current = String(askGate.askUserEnabled)
-    if (!switchSyncShouldPush(entry, current)) return
-    const ws = wsRef.current
-    if (!ws || ws.readyState !== WebSocket.OPEN) return
-    try {
-      ws.send(JSON.stringify({ type: "ask_user_switch", room: roomId, enabled: askGate.askUserEnabled }))
-      askSyncRef.current.set(roomId, switchSyncAfterPush(entry, current))
-    } catch {}
-  }, [authed, roomId, askGate.askUserEnabled, extStatus, askSyncRef])
-
-  // Approval gate follows the same switchSync rule: device is owner, do not send unless diverged from baseline.
-  useEffect(() => {
-    if (!authed || !roomId) return
-    const entry = gateSyncRef.current.get(roomId) ?? switchSyncEntryInit()
-    gateSyncRef.current.set(roomId, entry)
-    const current = String(askGate.approvalGateEnabled) + "|" + askGate.approvalGateTier
-    if (!switchSyncShouldPush(entry, current)) return
-    const ws = wsRef.current
-    if (!ws || ws.readyState !== WebSocket.OPEN) return
-    try {
-      ws.send(JSON.stringify({ type: "approval_gate_switch", room: roomId, enabled: askGate.approvalGateEnabled, tier: askGate.approvalGateTier }))
-      gateSyncRef.current.set(roomId, switchSyncAfterPush(entry, current))
-    } catch {}
-  }, [authed, roomId, askGate.approvalGateEnabled, askGate.approvalGateTier, extStatus, gateSyncRef])
-
-  const loadSessions = useCallback((deviceId: string, mode: SessionLoad = "refresh") => {
-    if (!authedRef.current || !deviceId || legacyRef.current || deviceId === UNREGISTERED_DEVICE_ID) return
-    if (!devicesRef.current.some(device => device.id === deviceId && !device.roomOnly)) return
-    const read = pageLoader.begin(deviceId, mode, hasCap(serverRef.current, "session.pages"), sessionChangesEnabled(serverRef.current))
-    if (!read) return
-    const generation = genRef.current
-    const tickets = sessionTickets.current
-    const ticket = tickets.issue(deviceId)
-    const current = () => generation === genRef.current && tickets === sessionTickets.current &&
-      tickets.isCurrent(deviceId, ticket) && !read.controller.signal.aborted
-    sessionReadAt.current.set(deviceId, 0)
-    updatePages()
-    void pageLoader.fetch(read, sendQuery)
-      .then((msg) => {
-        if (!current() || legacyRef.current) return
-        pageLoader.commit(read, msg, purgedIdsOf(purgedSessionsRef.current, deviceId))
-        sessionReadAt.current.set(deviceId, Date.now())
-        const owner = { deviceId, relayId, accountId: serverRef.current.accountId || "admin" }
-        const fetched = withoutDeletedSessions(msg.sessions, hiddenFor(readDeletedSessions(deletedStorage(), Date.now()), owner))
-        const visible = withoutPurgedSessions(fetched, purgedIdsOf(purgedSessionsRef.current, deviceId)) as SessionEntry[]
-        setSessionsByDevice((prev) => current() ? { ...prev, [deviceId]: visible } : prev)
-        setTruncatedByDevice((prev) => current() ? { ...prev, [deviceId]: msg.truncated === true } : prev)
+  // The same-origin preference store is shared across tabs, accounts
+  // and computers. Neither a storage event nor another device's report
+  // can authorize a write. Only the user's settings action reaches here.
+  const updateSwitches = useCallback((patch: Partial<PiSettingsPrefs>) => {
+    if (!roomId || roomId !== roomRef.current || lazySessionRef.current || !onlineRef.current ||
+        !authedRef.current || wsRef.current?.readyState !== WebSocket.OPEN || draftKey !== draftOwnerRef.current) return
+    const target = commandTarget(roomId)
+    if (!target) return
+    const push = (store: typeof dialogSyncRef, current: string, frame: SwitchAction) => {
+      const entry = store.current.get(roomId) ?? switchSyncEntryInit()
+      if (!switchSyncShouldPush(entry, current)) return
+      const submitted = switchSyncAfterPush(entry, current)
+      store.current.set(roomId, submitted)
+      void sendAction({ ...frame, room: roomId, ...expectedSession(target) }).catch(error => {
+        // Re-enable an explicit retry. Never replay a rejected or uncertain
+        // setting, even after the same room returns to a different grant.
+        if (store.current.get(roomId) !== submitted || !sameTarget(target, commandTarget(roomId))) return
+        store.current.set(roomId, entry)
+        if (roomRef.current === roomId && errorCode(error) !== "access_changed") setNotice({ text: deviceErrorText(error), tone: "warn" })
       })
-      .catch((error: unknown) => {
-        if (!current()) return
-        const code = errorCode(error)
-        if (code === "closed") return
-        if (serverRef.current.proto < 4 && (isUnknownType(error) || (code === "timeout" && devicesRef.current.length === 0))) {
-          legacyRef.current = true
-          deviceModeRef.current = false
-          setDeviceMode(false)
-          return
-        }
-        setNotice({ text: deviceErrorText(error), tone: "bad" })
-      })
-      .finally(() => {
-        const queued = pageLoader.finish(read)
-        if (!current()) return
-        if (queued) loadSessionsRef.current(deviceId, queued)
-        updatePages()
-      })
-  }, [pageLoader, updatePages, sendQuery, setNotice, relayId])
-  const searchOlderSessions = useCallback(async (deviceId: string, query: string, cursor: string, signal: AbortSignal) => {
-    const valid = () => !signal.aborted && authedRef.current && selectedDeviceRef.current === deviceId &&
-      serverRef.current === server && hasCap(server, "session.search") && hasCap(server, "session.pages")
-    if (!valid()) throw new DOMException("Aborted", "AbortError")
-    const matches = await readSessionMatches(sendQuery, deviceId, query, cursor, signal)
-    if (!valid()) throw new DOMException("Aborted", "AbortError")
-    const owner = { deviceId, relayId, accountId: server.accountId || "admin" }
-    const visible = withoutDeletedSessions(matches.sessions, hiddenFor(readDeletedSessions(deletedStorage(), Date.now()), owner))
-    const sessions = withoutPurgedSessions(visible, purgedIdsOf(purgedSessionsRef.current, deviceId)) as SessionEntry[]
-    return { ...matches, sessions }
-  }, [sendQuery, relayId, server])
-  const loadMoreSessions = useCallback((deviceId: string) => loadSessions(deviceId, "more"), [loadSessions])
+    }
+    if (patch.dialogRemote !== undefined) push(dialogSyncRef, String(patch.dialogRemote),
+      { type: "dialog_answer_switch", enabled: patch.dialogRemote })
+    if (patch.askUser !== undefined) push(askSyncRef, String(patch.askUser),
+      { type: "ask_user_switch", enabled: patch.askUser })
+    if (patch.approvalGate !== undefined || patch.approvalGateTier !== undefined) {
+      const entry = gateSyncRef.current.get(roomId)
+      const baseline = entry?.pushed ?? entry?.sent
+      if (!baseline) return
+      const [prior, level] = baseline.split("|")
+      const enabled = patch.approvalGate ?? prior === "true"
+      const tier = patch.approvalGateTier ?? level
+      push(gateSyncRef, String(enabled) + "|" + tier, { type: "approval_gate_switch", enabled, tier })
+    }
+  }, [roomId, draftKey, draftOwnerRef, commandTarget, sendAction, setNotice, dialogSyncRef, askSyncRef, gateSyncRef])
 
   const clearPending = useCallback((deviceId: string, keepResolved = false) => {
     // Start cancelled / timed out: drop entry from resolvedArmingAt since no room_list will settle it (append-only, UI low-risk).
@@ -3190,14 +3206,12 @@ export function useRelay(landing?: RelayLanding) {
   }, [])
 
   useEffect(() => {
-    loadSessionsRef.current = loadSessions
     clearPendingRef.current = clearPending
-  }, [loadSessions, clearPending])
+  }, [clearPending])
 
   useEffect(() => {
-    if (!deviceMode || !selectedDeviceId) return
-    loadSessions(selectedDeviceId, "ensure")
-  }, [deviceMode, selectedDeviceId, loadSessions])
+    library.select(selectedDeviceId)
+  }, [library, selectedDeviceId])
 
   // On auto/manual device switch, clear unloaded selection if owned by previous device to avoid sending old session via new device composer
   useEffect(() => {
@@ -3212,7 +3226,6 @@ export function useRelay(landing?: RelayLanding) {
     if (!token) return
     stopRef.current = false
     connectRef.current()
-    const refreshTimers = sessionRefreshTimersRef.current
     const rosterRequests = viewerListWaitersRef.current
     const stopHeartbeat = watchRelayHeartbeat(
       () => wsRef.current, () => authedRef.current, () => receivedRef.current, reconnect, suspendConnection,
@@ -3228,19 +3241,24 @@ export function useRelay(landing?: RelayLanding) {
       // Main effect unmount: clear lazy send / send ack / session refresh timers so nothing calls setState after unmount
       clearLazyTimers()
       clearSendAckTimer()
-      for (const timer of refreshTimers) window.clearTimeout(timer)
-      refreshTimers.clear()
-      pageLoader.interrupt()
+      rosterRef.current?.dispose()
+      rosterRef.current = null
+      dataClient.disconnect()
+      profiles.disconnect()
+      models.disconnect()
+      mcp.disconnect()
+      checks.disconnect()
+      library.disconnect()
       closeViewerRequests(rosterRequests)
       setRetryAt(null)
       cancelOffline()
       channel.dispose(t("Connection closed"))
-      rejectQueries(new RelayError("closed", t("Connection closed")))
+      rejectActions(new RelayError("closed", t("Connection closed")))
       authedRef.current = false
       wsRef.current?.close()
       wsRef.current = null
     }
-  }, [pageLoader, navSync, traffic, token, relayUrl, cancelOffline, channel, reconnect, suspendConnection, clearConnectionHandlers, clearLazyTimers, clearSendAckTimer, rejectQueries])
+  }, [dataClient, profiles, models, mcp, library, checks, navSync, traffic, token, relayUrl, cancelOffline, channel, reconnect, suspendConnection, clearConnectionHandlers, clearLazyTimers, clearSendAckTimer, rejectActions])
 
   /** Clear transient state on logout, server switch or a matching sign-out in another tab. */
   const resetLogin = useCallback(() => {
@@ -3255,15 +3273,22 @@ export function useRelay(landing?: RelayLanding) {
     relayInstanceIdRef.current = null
     setTransport(null)
     resetLoginCrypto()
-    resetSessionIndex()
+    rosterRef.current?.dispose()
+    rosterRef.current = null
+    dataClient.disconnect()
+    profiles.reset()
+    models.disconnect()
+    mcp.disconnect()
+    checks.disconnect()
+    library.reset()
     pendingWatchRef.current = {}
     armingRef.current = {}
     resolvedArmingAt.current.clear()
     suppressStartedRoomsRef.current.clear()
     setCommandInFlight({})
     setPendingStarts({})
-    serverRef.current = V3_SERVER
-    setServer(V3_SERVER)
+    serverRef.current = SIGNED_OUT_SERVER
+    setServer(SIGNED_OUT_SERVER)
     inboxRef.current = []
     setInbox([])
     schedulesRef.current = {}
@@ -3319,7 +3344,7 @@ export function useRelay(landing?: RelayLanding) {
     // outbox belongs to this login: clear on logout so switching tokens never sends prior account's queued messages
     bindNewSessionDraft("", "")
     clearLoginOutbox()
-  }, [resetSessionIndex, clearConnectionHandlers, navSync, traffic, clearPendingFiles, clearPendingImages, dispatch, setToken, setAdminToken, resetLoginCrypto, clearLoginOutbox, setDraft, resetDraftBaseline, setNotice, clearRoom, clearLazyTimers, resetModelState])
+  }, [dataClient, profiles, models, mcp, library, checks, clearConnectionHandlers, navSync, traffic, clearPendingFiles, clearPendingImages, dispatch, setToken, setAdminToken, resetLoginCrypto, clearLoginOutbox, setDraft, resetDraftBaseline, setNotice, clearRoom, clearLazyTimers, resetModelState])
 
   const logout = useCallback(() => {
     forgetLogin(tokenRef.current, true)
@@ -3432,7 +3457,7 @@ export function useRelay(landing?: RelayLanding) {
         return
       }
       const roomId = roomRef.current
-      if (!target) {
+      if (!target?.accessRevision) {
         setNotice({ text: OFFLINE_SEND_COPY, tone: "warn" })
         return
       }
@@ -3585,7 +3610,7 @@ export function useRelay(landing?: RelayLanding) {
         const access = roomCryptoRef.current.get(roomId)?.status
         if (access && access !== "ready") return
         const target = targetOf(roomId)
-        if (!target || !await flushPurges()) return
+        if (!target?.accessRevision || !await flushPurges()) return
         const owner = outboxOwnerRef.current
         const candidate: OutboxEntry | null = nextReplay(outboxRef.current, roomId, target)
         if (!candidate) return
@@ -3719,22 +3744,15 @@ export function useRelay(landing?: RelayLanding) {
     if (!room || stopFlightRef.current) return
     const flight = Symbol()
     const target = commandTarget(room)
-    const active = () => stopFlightRef.current === flight && roomRef.current === room
+    if (!target) return
+    const active = () => stopFlightRef.current === flight && roomRef.current === room && sameTarget(target, commandTarget(room))
     stopFlightRef.current = flight
     // Suppress a completion badge immediately. The host still owns busy state
     // until the stop succeeds or a terminal event ends this turn.
     stopRequestedRef.current = true
     clearRetryFallback(false)
     try {
-      try {
-        await commandSendRef.current("abort")
-      } catch (error) {
-        if (!active()) return
-        const legacy = errorCode(error) === "unknown_command" ||
-          (!hasCap(serverRef.current, "err.v4") && error instanceof Error && /unknown command/i.test(error.message))
-        if (!legacy) throw error
-        await channel.raw({ type: "abort", room, expectedDeviceId: target?.deviceId, expectedAccountId: target?.accountId, expectedClearedAt: target ? target.clearedAt || 0 : undefined })
-      }
+      await commandSendRef.current("abort")
       if (!active()) return
       turnActiveRef.current = false
       turnEmittedRef.current = true
@@ -3748,7 +3766,7 @@ export function useRelay(landing?: RelayLanding) {
     } finally {
       if (active()) stopFlightRef.current = null
     }
-  }, [channel, commandTarget, clearRetryFallback, setNotice])
+  }, [commandTarget, clearRetryFallback, setNotice])
 
   /** Restore the fork draft whether the command or the subscription arrives first. */
   const restoreDraftAfterSwitch = useCallback((originRoom: string, text: string, notice = "", targetRoomId?: string) => {
@@ -3768,21 +3786,25 @@ export function useRelay(landing?: RelayLanding) {
 
   const runDeviceCommand = useCallback(async (deviceId: string, command: string, args?: Record<string, unknown>) => {
     if (deviceId === UNREGISTERED_DEVICE_ID || devicesRef.current.some(device => device.id === deviceId && device.roomOnly)) {
-      const room = roomsRef.current.find(item => item.id === roomRef.current && item.online && roomDeviceId(item) === deviceId)
-      if (room && command === "get_available_models") return channel.command(room.id, command, args)
       throw new RelayError("no_device", t("Connect the device to use this action. Active chats remain available."))
     }
     const harness = command === "harness_start"
     const timeout = harness ? HARNESS_START_TIMEOUT_MS : DEVICE_COMMAND_TIMEOUT_MS
     const lost = harness ? t("No response received. Check whether a new session appears in the session list to confirm success") : t("Command did not respond")
-    const data = await channel.deviceCommand(deviceId, command, args, timeout, lost)
-    if (command === "get_available_models" && devicesRef.current.some(device => device.id === deviceId)) recordDeviceModels(deviceId, data)
-    return data
-  }, [channel, recordDeviceModels])
+    return channel.deviceCommand(deviceId, command, args, timeout, lost)
+  }, [channel])
 
-  useEffect(() => {
-    runDeviceCommandRef.current = runDeviceCommand
-  }, [runDeviceCommand])
+  const availableModels = useCallback(async (deviceId: string, signal?: AbortSignal) => {
+    const data = await models.available(deviceId, { signal })
+    signal?.throwIfAborted()
+    recordDeviceModels(deviceId, data)
+    const defaults = profiles.current(deviceId)
+    return {
+      ...data,
+      defaultThinkingLevel: defaults?.defaultThinkingLevel,
+      modelThinkingLevels: defaults?.modelThinkingLevels,
+    }
+  }, [models, profiles, recordDeviceModels])
 
   const runCommand = useCallback(async (command: string, args?: Record<string, unknown>, targetRoomId?: string) => {
     const pinnedRoomId = targetRoomId || pinnedCommandRoomRef.current || undefined
@@ -3802,11 +3824,11 @@ export function useRelay(landing?: RelayLanding) {
           if (!lazyDevice?.online) throw new RelayError("device_offline", COPY.deviceOffline)
         }
         if (command === "get_available_models") {
-          return runDeviceCommand(lazy.deviceId, "get_available_models", args)
+          return availableModels(lazy.deviceId)
         }
         if (command === "get_available_thinking_levels") {
           if (lazyCatalogRef.current?.deviceId !== lazy.deviceId) {
-            await runDeviceCommand(lazy.deviceId, "get_available_models", { availableOnly: true })
+            await availableModels(lazy.deviceId)
           }
           const items = lazyCatalogRef.current?.deviceId === lazy.deviceId ? lazyCatalogRef.current.items : []
           const staged = lazyPendingModelRef.current?.sessionId === lazy.id ? lazyPendingModelRef.current.model : undefined
@@ -3853,7 +3875,6 @@ export function useRelay(landing?: RelayLanding) {
       throw new RelayError("room_offline", t("This session has ended; cannot execute"))
     }
     // Expected target applies only to room-switching commands and must be recorded after preflight validation:
-    // delete_session also carries sessionPath; recording early breaks clearRoom guard and hangs UI on "Switching session..."
     if (switchesRoom) resetRoomSwitch()
     const ticket = switchTicketRef.current
     if (switchesRoom) {
@@ -3894,9 +3915,9 @@ export function useRelay(landing?: RelayLanding) {
       }
     }
     applyCommandModelResult(command, data, effectiveRoomId, current)
-    if (command === "delete_session" || command === "fork" || command === "clone" || command === "switch_session") {
+    if (command === "fork" || command === "clone" || command === "switch_session") {
       const deviceId = selectedDeviceRef.current
-      if (deviceId) loadSessionsRef.current(deviceId)
+      if (deviceId) library.refresh(deviceId)
     }
     if (current("name", roomRef.current) && (command === "set_session_name" || command === "get_state") && data && typeof data === "object") {
       const name = command === "set_session_name" ? args?.name : (data as { sessionName?: unknown }).sessionName
@@ -3905,7 +3926,7 @@ export function useRelay(landing?: RelayLanding) {
       }
     }
     return data
-  }, [traffic, channel, commandTarget, completeRoomSwitch, resetRoomSwitch, runDeviceCommand, replyOrder, applyCommandModelResult, modelSourceRef])
+  }, [library, traffic, channel, commandTarget, completeRoomSwitch, resetRoomSwitch, availableModels, replyOrder, applyCommandModelResult, modelSourceRef])
 
   useEffect(() => {
     commandSendRef.current = runCommand
@@ -3941,7 +3962,7 @@ export function useRelay(landing?: RelayLanding) {
   }, [runCommand])
 
   /** Called on selection/device switch or user cancel: void queue immediately so even a completed start never auto-opens or sends. */
-  const cancelLazySend = useCallback((_restore = false) => {
+  const cancelLazySend = useCallback((restore = false) => {
     const current = lazySendRef.current
     if (!current) return
     clearLazyTimers()
@@ -3949,8 +3970,11 @@ export function useRelay(landing?: RelayLanding) {
     suppressStartedRoom(`${current.deviceId}:${current.sessionId}`)
     // User navigated away before submit: clear pending/arming too so no ghost "Starting" remains in list.
     // Commands already in `sending` cannot be recalled; let command channel settle them.
-    if (current.phase !== "sending") clearPendingRef.current(current.deviceId)
-  }, [clearLazyTimers, setLazySend, suppressStartedRoom])
+    if (current.phase !== "sending") {
+      clearPendingRef.current(current.deviceId)
+      if (restore) setDraft(restoreLazyDraft(draftRef.current, current.text))
+    }
+  }, [clearLazyTimers, setLazySend, suppressStartedRoom, draftRef, setDraft])
 
   /** Start/wait failed: keep failure on the bubble only; do not write text/images back to composer (Ch 5 §5.2.4). */
   const failLazySend = useCallback((error: string, _restore = true) => {
@@ -3974,18 +3998,18 @@ export function useRelay(landing?: RelayLanding) {
   /** Select an unloaded session: updates local selection only, never calls harness_start or subscribes. */
   const selectListedSession = useCallback((row: ListedSession | SessionRecordInput) => {
     if (!row?.id) return
-    const targetDeviceId =
-      "deviceId" in row && typeof row.deviceId === "string" && row.deviceId ? row.deviceId : selectedDeviceRef.current
-    // An explicitly selected device may have disappeared since rendering.
-    // Only legacy rows without a device ID inherit the current selection.
+    const targetDeviceId = "deviceId" in row ? row.deviceId : undefined
     const device = devicesRef.current.find((item) => item.id === targetDeviceId)
-    if (!device?.online) {
-      // An offline relay room is readable without launching Pi. An
-      // unlisted manifest row alone still needs its original device.
-      if (device && roomsRef.current.some(r => r.id === row.id && roomDeviceId(r) === device.id)) {
-        resetRoomSwitch()
-        subscribeRef.current(row.id, true)
-      } else setNotice({ text: COPY.deviceOffline, tone: "bad" })
+    const room = roomsRef.current.find(r => r.id === row.id && roomDeviceId(r) === targetDeviceId)
+    const liveOnly = !row.accessRevision && !!room?.online && !room.accessRevision
+    if (!device || (!liveOnly && (!row.accessRevision || historyRevision(device) !== row.accessRevision)) ||
+        (room && (room.clearedAt ?? 0) !== (row.clearedAt ?? 0)) || library.isRemoved(device.id, row.id)) {
+      setNotice({ text: t("Session access changed. Review the list and try again."), tone: "warn" })
+      return
+    }
+    if (room && (!device.online || liveOnly)) {
+      resetRoomSwitch()
+      subscribeRef.current(row.id, true)
       return
     }
     if (selectedDeviceRef.current !== device.id) {
@@ -4001,9 +4025,13 @@ export function useRelay(landing?: RelayLanding) {
     cancelLazySend(false)
     clearLazyTimers()
     if (selected?.deviceId !== device.id || lazyPendingModelRef.current?.sessionId !== row.id) lazyPendingModelRef.current = null
-    const known = (sessionsByDeviceRef.current[device.id] ?? []).find((s) => s.id === row.id)
+    const known = (library.snapshot().sessionsByDevice[device.id] ?? []).find((s) => s.id === row.id)
+    if (known && (known.clearedAt || 0) !== (row.clearedAt || 0)) {
+      setNotice({ text: t("This session was replaced. Open it again to see the latest copy."), tone: "warn" })
+      return
+    }
     const listed = buildListedSession(row, known)
-    const selection: LazySelection = { ...listed, deviceId: device.id, accountId: device.accountId }
+    const selection: LazySelection = { ...listed, deviceId: device.id, accountId: device.accountId, accessRevision: row.accessRevision }
     setLazySelection(selection)
     setSelectionNonce((n) => n + 1)
     // Switching away from a real room: unsubscribe first so old room events stop entering onmessage
@@ -4019,9 +4047,9 @@ export function useRelay(landing?: RelayLanding) {
     safeStore.session.remove("pi_room")
     safeStore.session.remove("pi_room_login")
     setRoomId(row.id)
-    // Synthetic room online flag keeps composer interactive; composerGate still checks real device.online
-    onlineRef.current = true
-    setOnline(true)
+    // An authorized cached row can be previewed while the computer is offline.
+    onlineRef.current = device.online
+    setOnline(device.online)
     setRoomDown(false)
     setBusy(false)
     busyRef.current = false
@@ -4055,11 +4083,14 @@ export function useRelay(landing?: RelayLanding) {
     clearPendingFiles()
     resetSendState()
     dispatch({ type: "reset" })
-  }, [traffic, cancelLazySend, clearLazyTimers, clearPendingFiles, clearPendingImages, resetSendState, seedSessionModel, setLazySelection, dispatch, resetTerminals, setDraftOwner, draftHydratedRef, setDraft, persistDraftNow, setNotice, resetTurn, clearRetryFallback, relayId, resetRoomSwitch])
+  }, [library, traffic, cancelLazySend, clearLazyTimers, clearPendingFiles, clearPendingImages, resetSendState, seedSessionModel, setLazySelection, dispatch, resetTerminals, setDraftOwner, draftHydratedRef, setDraft, persistDraftNow, setNotice, resetTurn, clearRetryFallback, relayId, resetRoomSwitch])
 
-  const selectRoom = useCallback((id: string) => {
-    // Do not subscribe synthetic unloaded-session tabs/rows as real rooms
-    if (lazySessionRef.current?.id === id) return
+  const selectRoom = useCallback((id: string, expected?: ListedSession & { deviceId: string }) => {
+    // Do not subscribe synthetic unloaded-session tabs/rows as real rooms.
+    const room = roomsRef.current.find(room => room.id === id)
+    if (!room || (expected && (roomDeviceId(room) !== expected.deviceId ||
+        room.accessRevision !== expected.accessRevision || (room.clearedAt || 0) !== (expected.clearedAt || 0)))) return
+    if (lazySessionRef.current?.id === id && lazySessionRef.current.deviceId === roomDeviceId(room)) return
     if (id !== expectedRoomId.current) resetRoomSwitch()
     subscribeRef.current(id, true)
   }, [resetRoomSwitch])
@@ -4078,37 +4109,11 @@ export function useRelay(landing?: RelayLanding) {
     return result
   }, [runDeviceCommand])
 
-  /** File-level operations on unloaded sessions route only via device roster (needs deviceId + path); unavailable on legacy relays. */
-  const requireFileDevice = useCallback((): string => {
-    if (!deviceModeRef.current) throw new RelayError("unsupported", t("Current server does not support file operations for unloaded sessions (device roster required)"))
-    // Check auth state, not active room online: unloaded sessions have no room.
-    if (!authedRef.current) throw new RelayError("offline", t("Connection lost. Try again later"))
-    const deviceId = selectedDeviceRef.current
-    if (!deviceId) throw new RelayError("no_device", COPY.noDevice)
-    const device = devicesRef.current.find((item) => item.id === deviceId)
-    if (!device?.online) throw new RelayError("device_offline", COPY.deviceOffline)
-    return deviceId
-  }, [])
+  useEffect(() => { openStoredRef.current = selectListedSession }, [selectListedSession])
 
-  /** Merge session row from extension response into list immediately (rename/cold fork show before manifest arrives). */
-  const upsertSessionRow = useCallback((deviceId: string, row: SessionEntry | null) => {
-    if (!row) return
-    // B1: write commands (rename / cold fork) may also land after purge; never re-add purged sessions
-    if (purgedIdsOf(purgedSessionsRef.current, deviceId)?.has(row.id)) return
-    setSessionsByDevice((prev) => ({ ...prev, [deviceId]: upsertSortedSessionRow(prev[deviceId], row) }))
-  }, [])
-
-  const { deleteSessionFile, hideSession, showHiddenSessions } = useRelaySessionOps({
-    relayId, accountId: server.accountId || "admin", socket: wsRef,
-    channel,
-    authedRef,
-    roomRef,
-    roomsRef,
-    devicesRef,
-    setRooms,
-    setSessionsByDevice,
-    loadSessionsRef,
-    scheduleSessionRefresh,
+  const { hideSession, showHiddenSessions } = useRelaySessionOps({
+    relayId, accountId: server.accountId, library, refreshRoster,
+    roomRef, roomsRef, devicesRef, setRooms,
     pendingStarts,
     setPendingStarts,
     pendingWatchRef,
@@ -4120,67 +4125,55 @@ export function useRelay(landing?: RelayLanding) {
     setNotice,
   })
 
-  /**
-   * Delete session (P9 B, F-R7): when relay supports session.purge, sends device-level delete_session -- after device confirms,
-   * relay deletes all copies and broadcasts session_removed, which updates list / roster / archive cache here without manual deletion
-   * or localStorage hide tables (D6). Falls back to R25 deleteSessionFile (same-cwd online room + local hide table) on legacy relays.
-   * Uses DEVICE_COMMAND_TIMEOUT_MS as initial wait cap (relay ack resets timer via timeoutMs).
-   */
-  const deleteSession = useCallback(
-    async ({ deviceId, sessionId, sessionPath, roomId, requireTrash, clearedAt }: { deviceId: string; sessionId: string; sessionPath: string; roomId: string; requireTrash?: boolean; clearedAt?: number }) => {
-      const id = typeof sessionId === "string" ? sessionId.trim() : ""
-      if (!id) throw new RelayError("bad_args", t("Missing session ID"))
-      if (!authedRef.current) throw new RelayError("offline", t("Connection lost. Try again later"))
-      if (hasCap(serverRef.current, "session.purge")) {
-        const target = typeof deviceId === "string" ? deviceId.trim() : ""
-        if (!target) throw new RelayError("bad_args", t("Missing device ID"))
-        const args = { sessionId: id, expectedClearedAt: clearedAt || 0, ...(requireTrash ? { requireTrash: true } : {}) }
-        const data = await channel.deviceCommand(target, "delete_session", args, DEVICE_COMMAND_TIMEOUT_MS, COPY.requestTimeout)
-        // data = { status: "deleted" | "already_deleted", method: "trash" | "unlink" | null }
-        return (data && typeof data === "object" ? data : {}) as { status?: string; method?: string | null }
-      }
-      await deleteSessionFile({ sessionId: id, sessionPath, roomId })
-      return { status: "deleted", method: null } as { status?: string; method?: string | null }
-    },
-    [channel, deleteSessionFile],
-  )
+  const fileAccess = useCallback((ref: SessionReference): FileAccess => {
+    if (!authedRef.current) throw new RelayError("offline", t("Connection lost. Try again later"))
+    const { deviceId, sessionId } = ref
+    const device = devicesRef.current.find(row => row.id === deviceId)
+    if (!device?.online || device.roomOnly) throw new RelayError("device_offline", COPY.deviceOffline)
+    if (!ref.accessRevision || historyRevision(device) !== ref.accessRevision) {
+      throw new RelayError("access_changed", t("Session access changed. Review the list and try again."))
+    }
+    const generation = genRef.current
+    const core = identityCoreRef.current
+    const key = core?.ackCryptoKey(core.accountId()) ?? null
+    const policy = device.requiresSealedContent
+    const row = library.snapshot().sessionsByDevice[deviceId]?.find(item => item.id === sessionId)
+    const room = roomsRef.current.find(item => item.id === sessionId && roomDeviceId(item) === deviceId)
+    const sealed = authModeRef.current === "key" || policy !== false || !!row?.firstMessageEnc || !!room?.enc
+    const current = () => {
+      const target = devicesRef.current.find(item => item.id === deviceId)
+      return generation === genRef.current && authedRef.current && selectedDeviceRef.current === deviceId &&
+        relayId === ref.relayId && loginSession.id === ref.loginId && serverRef.current.accountId === ref.accountId &&
+        !!target?.online && historyRevision(target) === ref.accessRevision && target.requiresSealedContent === policy && target.trash === device.trash &&
+        core === identityCoreRef.current && (core?.ackCryptoKey(core.accountId()) ?? null) === key &&
+        !library.isRemoved(deviceId, sessionId)
+    }
+    if (!current()) throw changedFile()
+    return { current, key, sealed, trash: !!device.trash }
+  }, [identityCoreRef, library, loginSession, relayId])
 
-  const { renameSessionFile, exportSessionFile, forkSessionFile } = useRelayFileCommands({
-    requireFileDevice, runDeviceCommand, upsertSessionRow, refreshSessionsSoon: refreshAfterFileChange,
-    devicesRef, setRooms, setSessionsByDevice, sessionsByDeviceRef,
+  const { renameSessionFile, exportSessionFile, refreshSessionFile, forkSessionFile, deleteSession } = useRelayFileCommands({
+    dataClient, access: fileAccess, library, lazySessionRef, setLazySelection,
   })
 
-  /** Session body search (R4-2): read-only command scanning session .jsonl bodies on host; UI normalizes result.
-   *  Offline / no active session / timeout errors bubble up with protocol codes for honest UI states.
-   *  F-R6 -> P8 8.1b: extension scans only its own project's session dir (grouped by cwd), and addressing by deviceId hits only
-   *  the device's most recently connected room. Pick one online room per cwd, query concurrently, and merge/dedup by file path;
-   *  include `unanswered` on partial failures, or report first failure if all fail (relay/bodySearch.ts).
-   *  Falls back to device-level addressing only when unauthenticated or no online room exists. */
-  const searchSessionBodies = useCallback(
-    async (query: string) => {
-      const deviceId = selectedDeviceRef.current
-      if (!deviceId) throw new RelayError("no_device", COPY.noDevice)
-      const platform = devicePlatformOf(devicesRef.current, deviceId)
-      const targets = bodySearchTargetsOf(deviceId, authedRef.current ? roomsRef.current : [], roomRef.current, platform)
-      const roomTargets = targets.flatMap((target) => (target.kind === "room" ? [target] : []))
-      if (!roomTargets.length) return runDeviceCommand(deviceId, "search_session_bodies", { query })
-      const settled = await Promise.allSettled(
-        roomTargets.map((target) => channel.command(target.roomId, "search_session_bodies", { query }, t("Command did not respond"))),
-      )
-      const merged = mergeBodySearchReplies(
-        query,
-        settled.map((result, i): BodySearchReply =>
-          result.status === "fulfilled"
-            ? { target: roomTargets[i], ok: true, data: result.value }
-            : { target: roomTargets[i], ok: false, error: result.reason },
-        ),
-        platform,
-      )
-      if (!merged.ok) throw merged.error
-      return merged.page
-    },
-    [channel, runDeviceCommand],
-  )
+  const searchSessionBodies = useCallback(async (request: ContentRequest) => {
+    const { deviceId } = request
+    const device = devicesRef.current.find(row => row.id === deviceId)
+    if (!device?.online || device.roomOnly || !authedRef.current) throw new RelayError("device_offline", COPY.deviceOffline)
+    const generation = genRef.current
+    const core = identityCoreRef.current
+    const key = core?.ackCryptoKey(core.accountId()) ?? null
+    const policy = device.requiresSealedContent
+    return library.searchContent(request, {
+      keyAuth: authModeRef.current === "key", requiresSealedContent: policy, key,
+      current: () => {
+        const target = devicesRef.current.find(row => row.id === deviceId)
+        return generation === genRef.current && authedRef.current && !!target?.online && historyRevision(target) === request.accessRevision &&
+          target.requiresSealedContent === policy && core === identityCoreRef.current &&
+          (core?.ackCryptoKey(core.accountId()) ?? null) === key
+      },
+    })
+  }, [identityCoreRef, library])
 
   const sessionNameForPath = useCallback((target: string): string => {
     const deviceId = selectedDeviceRef.current
@@ -4190,55 +4183,20 @@ export function useRelay(landing?: RelayLanding) {
     return hit?.name || ""
   }, [sessionsByDevice])
 
-  /** P10 usage activity: request usage.activity.v1 snapshot for a device from relay (honest empty state on disconnect/timeout/legacy relay). */
   const getUsage = useCallback(
-    (deviceId: string, opts: { force?: boolean; signal?: AbortSignal } = {}): Promise<UsageSnapshotFrame> =>
-      sendUsageQueryFrame({ type: "usage_get", deviceId, force: opts.force || undefined }, sendQuery, opts.signal),
-    [sendQuery],
+    async (deviceId: string, opts: { accessRevision: string; force?: boolean; signal?: AbortSignal }) => {
+      if (library.accessRevision(deviceId) !== opts.accessRevision) {
+        throw new RelayError("access_changed", t("Session access changed. Review the list and try again."))
+      }
+      return dataClient.query("usage.get", { deviceId, accessRevision: opts.accessRevision, ...(opts.force && { force: true }) }, { signal: opts.signal })
+    },
+    [dataClient, library],
   )
 
-  const getFile = useCallback(async (path: string, opts?: { forceRefresh?: boolean }) => {
-    const target = typeof path === "string" ? path.trim() : ""
-    if (!target) throw new RelayError("path_required", t("Enter a file path"))
-    const force = opts?.forceRefresh === true
-    const lazy = lazySessionRef.current
-    const currentRoom = roomRef.current ? roomsRef.current.find((r) => r.id === roomRef.current) : null
-    if (!lazy && currentRoom?.online) {
-      return force ? runCommand("get_file", { path: target, forceRefresh: true }) : runCommand("get_file", { path: target })
-    }
-    const deviceId = lazy?.deviceId || currentRoom?.deviceId || selectedDeviceRef.current
-    const device = deviceId ? devicesRef.current.find((item) => item.id === deviceId) : null
-    if (deviceId && device?.online) {
-      const cwd =
-        lazy?.cwd ||
-        currentRoom?.cwd ||
-        (lazy ? (sessionsByDeviceRef.current[deviceId] ?? []).find((s) => s.id === lazy.id)?.cwd : undefined) ||
-        ""
-      const sessionId = lazy?.id || currentRoom?.id || ""
-      const args: Record<string, unknown> = { path: target }
-      if (cwd) args.cwd = cwd
-      if (sessionId) args.sessionId = sessionId
-      if (force) args.forceRefresh = true
-      return runDeviceCommand(deviceId, "get_file", args)
-    }
-    return force ? runCommand("get_file", { path: target, forceRefresh: true }) : runCommand("get_file", { path: target })
-  }, [runCommand, runDeviceCommand])
-
-  /**
-   * get_image (on-demand fetch for omitted images): entryId + blockIndex must come from projection/history; rejects locally if missing,
-   * never guessing by content. Backend bypasses 128KB downgrade to read original; returns compressed placeholder if over frame cap.
-   */
-  const getImage = useCallback(async (entryId: string, blockIndex: number) => {
-    const id = typeof entryId === "string" ? entryId.trim() : ""
-    if (!id) throw new RelayError("bad_args", t("Missing image locator (entryId)"))
-    if (!Number.isInteger(blockIndex) || blockIndex < 0) throw new RelayError("bad_args", t("Invalid image position (blockIndex)"))
-    return runCommand("get_image", { entryId: id, blockIndex })
-  }, [runCommand])
-
-  // Lightbox does not receive relay via props: register active session's loader channel, unregister on unmount/relay change.
-  useEffect(() => {
-    return setRemoteImageLoader((ref) => getImage(ref.entryId, ref.blockIndex))
-  }, [getImage])
+  const { getFile, getImage } = useRelayFilePreview({
+    roomId, draftKey, draftOwnerRef, lazySessionRef, roomsRef, roomRef, selectedDeviceRef, devicesRef,
+    wsRef, authModeRef, authedRef, serverRef, identityCoreRef, onlineRef, captureDraft, runCommand, runDeviceCommand,
+  })
 
   /**
    * History backfill (R2-5 / P3-7): page older entries along active branch and prepend to transcript.
@@ -4362,7 +4320,7 @@ export function useRelay(landing?: RelayLanding) {
       return runDeviceCommand(deviceId, "get_host_diag")
     }
     return runCommand("get_host_diag")
-  }, [runCommand, runDeviceCommand])
+  }, [library, runCommand, runDeviceCommand])
 
   const selectDevice = useCallback((id: string) => {
     if (selectedDeviceRef.current === id) return
@@ -4628,7 +4586,7 @@ export function useRelay(landing?: RelayLanding) {
     if (!authedRef.current) { setNotice({ text: COPY.composerLinkDown, tone: "warn" }); return false }
     const device = devicesRef.current.find((item) => item.id === selection.deviceId)
     if (!device?.online) { setNotice({ text: COPY.deviceOffline, tone: "bad" }); return false }
-    if (lazySendRef.current) return false
+    if (lazySendRef.current || !selection.accessRevision || historyRevision(device) !== selection.accessRevision) return false
     const attachedPlan = planSendImages(fromDraft ? [...pendingImagesRef.current] : opts?.retryImages ?? [])
     if (attachedPlan.notice) {
       setNotice({ text: attachedPlan.notice, tone: "warn" })
@@ -4679,8 +4637,8 @@ export function useRelay(landing?: RelayLanding) {
 
   const refreshSessions = useCallback(() => {
     const deviceId = selectedDeviceRef.current
-    if (deviceId) loadSessions(deviceId, "ensure")
-  }, [loadSessions])
+    if (deviceId) library.refresh(deviceId)
+  }, [library])
 
   const enableSession = useCallback((sessionId: string) => {
     void beginHarness("session", sessionId, { sessionId })
@@ -4746,11 +4704,10 @@ export function useRelay(landing?: RelayLanding) {
   const listedSessions = useMemo(
     () =>
       selectedDevice
-        ? mergeDeviceSessions(selectedDevice, previewRooms, previewSessionsByDevice[selectedDevice.id] || [], !!truncatedByDevice[selectedDevice.id])
+        ? mergeDeviceSessions(selectedDevice, previewRooms, previewSessionsByDevice[selectedDevice.id] || [], sessionsTruncated)
         : [],
-    [selectedDevice, previewRooms, previewSessionsByDevice, truncatedByDevice],
+    [selectedDevice, previewRooms, previewSessionsByDevice, sessionsTruncated],
   )
-  const sessionsTruncated = selectedDeviceId ? !!truncatedByDevice[selectedDeviceId] : false
   const pendingStart = selectedDeviceId ? pendingStarts[selectedDeviceId] ?? null : null
   const resolvedLazySession = useMemo(
     () => resolveLazySessionWithCache(lazySession, sessionsByDevice),
@@ -4768,6 +4725,10 @@ export function useRelay(landing?: RelayLanding) {
   /** Synthetic room for previewed unloaded sessions across all three skins (no subscribe, no start) */
   const lazyRoom = useMemo(() => (resolvedLazySession ? lazyRoomFromRow(resolvedLazySession) : null), [resolvedLazySession])
   const shownRooms = useMemo(() => withLazyRoom(previewRooms, lazyRoom), [previewRooms, lazyRoom])
+
+  const sessionDirectory = useMemo(() => sessionDirectoryOf(devices, shownRooms, previewSessionsByDevice,
+    selectedDevice && !lazyRoom ? { deviceId: selectedDevice.id, rows: listedSessions } : undefined),
+  [devices, shownRooms, previewSessionsByDevice, selectedDevice, lazyRoom, listedSessions])
 
   /** Single source of truth for composer facts: components read this object instead of deriving canSend/canType/placeholder.
    *  Defined in relay/composerFacts.ts (also used by gallery fixtures): unloaded session on online device counts as online and sends via lazySend. */
@@ -4805,7 +4766,7 @@ export function useRelay(landing?: RelayLanding) {
 
   return {
     token,
-    /** Admin token (localStorage only): used only for pair_create / device_revoke, masked in UI, excluded from auth frame */
+    /** An in-memory grant for this tab, never persisted or included in viewer authentication. */
     adminToken,
     setAdminToken,
     authed,
@@ -4822,12 +4783,17 @@ export function useRelay(landing?: RelayLanding) {
     logout,
     authError,
     serverProto: server.proto,
+    canSealCredentials: server.auth === "key" && selectedDevice?.auth === "key" && viewerIdentity.hasAck && !viewerIdentity.keyMismatch,
+    sealedSearch: server.auth !== "token" || selectedDevice?.requiresSealedContent !== false,
     serverCaps: server.caps,
     /** Relay declared device.token: roster includes auth/paired, supports pair/revoke */
     canManageDevices: hasCap(server, "device.token"),
+    requireAdminForCommands: authed && server.requireAdminForCommands,
+    adminAccess: adminAccess(server, viewerIdentity, adminToken),
     // Include synthetic unloaded room so headers/empty states across all three skins find it by roomId;
     // internal subscriptions still read roomsRef (real relay rooms only), so this never triggers loading.
     rooms: shownRooms,
+    sessionDirectory,
     devices,
     selectedDeviceId,
     selectedDevice,
@@ -4835,8 +4801,9 @@ export function useRelay(landing?: RelayLanding) {
     sessionsByDevice: previewSessionsByDevice,
     sessionsLoading,
     sessionPages,
-    loadMoreSessions,
-    searchOlderSessions: authed && hasCap(server, "session.search") ? searchOlderSessions : undefined,
+    loadMoreSessions: library.more,
+    retrySessions: library.retry,
+    searchOlderSessions: authed ? library.search : undefined,
     sessionsTruncated,
     pendingStarts,
     pendingStart,
@@ -4848,6 +4815,7 @@ export function useRelay(landing?: RelayLanding) {
     roomCryptoStatus: roomId ? roomCryptoStatuses[roomId] ?? null : null,
     decryptFailureCount: roomId ? decryptFailures[roomId] ?? 0 : 0,
     listedSessions,
+    historyEpoch,
     lazySession: resolvedLazySession,
     previewStatus,
     retrySessionPreview,
@@ -4856,7 +4824,8 @@ export function useRelay(landing?: RelayLanding) {
       if (archiveTick < 0) return null
       const selected = resolvedLazySession?.id === sessionId ? resolvedLazySession : null
       const deviceId = selected?.deviceId ?? selectedDeviceRef.current
-      if (!deviceId || !sessionId || (selected && previewStatus?.state === "unavailable")) return null
+      if (!deviceId || !sessionId || (selected && previewStatus?.state === "unavailable" &&
+          ["not_found", "crypto_required", "invalid_response", "access_changed", "session_outside_root"].includes(previewStatus.code || ""))) return null
       // touch: reading bumps LRU position so the currently viewed archive is not evicted.
       return archiveView(touchSessionArchive(archivesRef.current, `${deviceId}\n${sessionId}`))
     },
@@ -4893,6 +4862,7 @@ export function useRelay(landing?: RelayLanding) {
     fetchScheduleText,
     extStatus,
     /** Current room's device-owned switch sync view (settings surfaces). */
+    updateSwitches,
     switchSyncView,
     adoptedSwitches,
     activity,
@@ -5002,11 +4972,13 @@ export function useRelay(landing?: RelayLanding) {
       remoteControllers?: RemoteControllersState
       refreshRemoteControllers?: () => boolean
     }),
-    /** P10 usage activity: usage_get -> usage_snapshot (honest empty state on disconnect/timeout/legacy relay). */
     getUsage,
-    /** P11 identity row: custom relay server name (null on legacy relay -> UI falls back to hostname) */
+    profiles,
+    models,
+    mcp,
+    availableModels,
     settingsSession: { id: loginId, current: () => loginSession.id === loginId && !stopRef.current },
-    sidebarOwner: server !== V3_SERVER && relayId ? { accountId: server.accountId || selectedDevice?.accountId || "admin", relayId } : undefined,
+    sidebarOwner: server.accountId && relayId ? { accountId: server.accountId, relayId } : undefined,
     serverName: server?.serverName ?? null,
     syncedMobileNav,
     mobileNavMessage: navStatusText(navStatus),
@@ -5021,14 +4993,11 @@ export function useRelay(landing?: RelayLanding) {
     /** P9 C: list subdirectories within browseable scope on this device (fs.browse list_dirs). */
     listDirs,
     searchSessionBodies,
-    /** Delete session file: sent to an online room sharing the target's cwd (P8 R25). */
-    deleteSessionFile,
-    /** Delete session (P9 B): uses device-level command + session_removed when session.purge exists; else falls back to deleteSessionFile. */
     deleteSession,
     /** Hide session from this browser's list only (keeps file on device disk). */
     showHiddenSessions,
     hideSession,
-    /** Unloaded sessions: rename / export / cold fork (all via device channel, no load required). */
+    refreshSessionFile,
     renameSessionFile,
     exportSessionFile,
     forkSessionFile,

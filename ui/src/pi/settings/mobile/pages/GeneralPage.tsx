@@ -4,7 +4,7 @@
  * Contract matches desktop GeneralPage:
  *   ○ Local items write immediately to pi_remote_pi_settings_v2 (open destination / persistent search / send key /
  *     auto-scroll / auto-archive / voice / dictation key);
- *   ● Steering / follow-up / auto-resize images: device-side pi settings written to global settings.json via settings_set;
+ *   ● Steering / follow-up / auto-resize images: device-side pi settings written to global settings.json via profile.update;
  *     requires pi restart (success notice includes reloadHint); stays read-only when unsupported/offline;
  *   ● Conversation (ask_user / dialog forwarding / approval gate): shares cShared read/write contract with desktop;
  *   ● Connection status / server URL / diagnostics / re-pair: backed by real relay (re-pair opens existing pairing flow).
@@ -112,7 +112,7 @@ export function GeneralPage() {
   const switchesPending = relay.switchSyncView.mode === "pending" && !!relay.roomId
   const identityRequired = switchDisplayStateOf(relay.switchSyncView, relay.viewerIdentity) === "identity-required"
   const settingsDoc = useSettingsDocument(relay)
-  const writer = useSettingsWriter(relay)
+  const writer = useSettingsWriter(relay, settingsDoc)
   const native = isNativeApp()
   const connected = relay.authed && relay.browserOnline
   const connectionText = connected
@@ -368,7 +368,7 @@ export function GeneralPage() {
         relay={relay}
         document={settingsDoc}
         platform={relay.selectedDevice?.platform ?? null}
-        notify={act.notify}
+        writer={writer}
       />
 
       <MobileGeneralRestartGroup relay={relay} notify={act.notify} onOpenDevices={() => setPage("devices")} />

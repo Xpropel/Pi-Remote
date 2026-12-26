@@ -111,7 +111,7 @@ function startPoller({
     window.clearInterval(timer)
     setEntry(deviceId, { phase, error, startedAt })
     if (phase === "succeeded") {
-      notifySettingsPiRestarted(deviceId, roomId, latestRelay?.sidebarOwner)
+      notifySettingsPiRestarted(deviceId, roomId, latestRelay?.sidebarOwner, startedAt)
       latestNotify?.(t("Pi has restarted. Saved settings are now in effect"))
     } else if (error) {
       latestNotify?.(error, "bad")

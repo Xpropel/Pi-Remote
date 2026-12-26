@@ -319,18 +319,30 @@ export function browserShortcutConflictOf(keys: readonly string[], platform: PiS
   return BROWSER_RESERVED[platform].some((reserved) => chordSignature(reserved) === signature)
 }
 
-/**
- * Match a keydown event to a preferred shortcut; return null if none.
- * Ignores IME composition / key repeat / lone modifiers; matches normalized signature so stored modifier order does not matter.
- */
-export function shortcutHitOf(map: SettingsShortcutMap, event: PiShortcutEvent, platform: PiShortcutPlatform): PiShortcutHit | null {
+/** Resolve shortcuts once per preference change. The app executes this
+ * lookup on every keydown, including ordinary typing in the composer. */
+export function shortcutIndex(map: SettingsShortcutMap, platform: PiShortcutPlatform) {
+  const bindings = new Map<string, PiShortcutHit>()
+  for (const item of shortcutBindingsOf(map)) {
+    if (bindings.has(item.signature)) continue
+    bindings.set(item.signature, { ...item, browserConflict: browserShortcutConflictOf(item.keys, platform) })
+  }
+  // The platform default is Ctrl+K on Linux and Windows. Respect any
+  // explicit binding that already occupies that shortcut.
+  const command = bindings.get(chordSignature(["⌘", "K"]))
+  const keys = ["Ctrl", "K"]
+  const signature = chordSignature(keys)
+  if (platform === "other" && command?.id === "globalSearch" && !bindings.has(signature)) {
+    bindings.set(signature, { ...command, keys, signature, browserConflict: false })
+  }
+  return bindings
+}
+
+export function shortcutHitOf(map: SettingsShortcutMap, event: PiShortcutEvent, platform: PiShortcutPlatform,
+  index?: ReadonlyMap<string, PiShortcutHit>): PiShortcutHit | null {
   if (event.isComposing || event.keyCode === 229 || event.repeat) return null
   const chord = chordOf(event)
-  if (!chord) return null
-  const signature = chordSignature(chord)
-  const binding = shortcutBindingsOf(map).find((item) => item.signature === signature)
-  if (!binding) return null
-  return { ...binding, browserConflict: browserShortcutConflictOf(binding.keys, platform) }
+  return chord ? (index ?? shortcutIndex(map, platform)).get(chordSignature(chord)) ?? null : null
 }
 
 /** Whether combo contains a strong modifier (Cmd / Ctrl / Alt); Shift alone does not count -- Shift+Enter etc. are input editing keys. */

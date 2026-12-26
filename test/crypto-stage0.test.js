@@ -3,7 +3,7 @@
  * Encryption foundation phase 0 (Design A §8): foundation only, zero behavior change.
  * This file pins four things:
  *  1) Protocol registry: caps crypto.auth/crypto.content, error codes crypto_required/key_mismatch,
- *     and six crypto limits are in protocol/v4.json; RELAY_CAPS tracks implementation phases:
+ *     and six crypto limits are in protocol/v5.json; RELAY_CAPS tracks implementation phases:
  *     phase 0 declares neither; after phase 1 device identity lands, crypto.auth is included,
  *     and crypto.content (phase 3 content encryption) is included once implemented.
  *  2) Roster: device row keys/prevKeyFps round-trip intact (write, plain upsert inherits, reload
@@ -22,7 +22,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
-const proto = require("../protocol/v4.json");
+const proto = require("../protocol/v5.json");
 const { RELAY_CAPS } = require("../relay/wire.js");
 const { AccountIndex, safeKey } = require("../relay/index.js");
 const { RoomStore } = require("../relay/store.js");

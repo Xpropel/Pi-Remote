@@ -4,17 +4,28 @@ export type Mode = "personal" | "team"
 export const tabPreference = "pi_remote_mode_v1"
 export const ModeContext = createContext<{ mode: Mode; fromTeam: boolean; select: (mode: Mode) => void } | null>(null)
 
+export function landingMode(): Mode | undefined {
+  const value = new URLSearchParams(location.search).get("team")
+  if (value === "1") return "team"
+  if (value === "0") return "personal"
+}
 export function isTeamPage() {
-  return new URLSearchParams(location.search).get("team") === "1"
+  return landingMode() === "team"
 }
 export function initialMode(): Mode {
   // Existing personal QR and pairing links have their own fragment scrubber.
   if (/(?:^#|&)(?:t|token|pair)=/.test(location.hash)) return "personal"
-  if (isTeamPage()) return "team"
+  const choice = landingMode()
+  if (choice) return choice
   try { if (sessionStorage.getItem(tabPreference) === "team") return "team" } catch { /* private tab */ }
   return "personal"
 }
 
 export function useFromTeam() {
   return !!useContext(ModeContext)?.fromTeam
+}
+
+export function preloadAllowed() {
+  const connection = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection
+  return navigator.onLine && !connection?.saveData && (!connection?.effectiveType || connection.effectiveType === "4g")
 }

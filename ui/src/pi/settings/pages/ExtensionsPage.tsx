@@ -1,28 +1,23 @@
 /**
  * Settings > Extensions.
  *
- *   ● MCP list, connection status, tool exposure level: read via get_mcp_servers, written to device mcp.json via
- *     toggle_mcp_server / upsert_mcp_server / delete_mcp_server;
+ *   ● Saved MCP servers use the selected computer and explicit project scope.
  *   ● Skills / prompt templates list and "manual only" badges: rendered from get_commands;
- *   ● Skill slash-commands master toggle: writes enableSkillCommands via settings_set;
+ *   ● Skill slash-commands master toggle: writes enableSkillCommands via profile.update;
  *   ◐ Per-skill toggles, template toggles, extension toggles, add skill / template / extension / package: remain read-only.
  */
-import { useEffect, useMemo, useState, type ReactNode } from "react"
-import { commandErrorText } from "@/pi/containers/cShared"
+import { useMemo, useState, type ReactNode } from "react"
+import { McpServers } from "./McpServers.tsx"
 import { useSettings } from "../SettingsContext"
 import type { SettingsItemStatus } from "../types"
 import {
   ExtensionResourceModal,
-  McpServerModal,
   SettingsActionRow,
   SettingsHoverTitle,
   SettingsPageTitle,
   SettingsRow,
   SettingsStatusBadge,
-  SettingsStatusDot,
   SettingsSwitch,
-  type McpConfigServer,
-  type UpsertMcpServerPayload,
 } from "../ui"
 import {
   BUILTIN_EXTENSION_SPECS,
@@ -31,9 +26,6 @@ import {
   customResourceRowsOf,
   hostCommandsOf,
   isResourceEnabled,
-  mcpServersOf,
-  mcpStatusTextOf,
-  mcpToneOf,
   packageRowsOf,
   promptDisplayNameOf,
   promptsOf,
@@ -46,16 +38,13 @@ import {
   type ExtensionResourceKind,
 } from "./extensionsLogic"
 import {
-  SETTINGS_RESTART_APPLIED_TEXT,
-  SETTINGS_WRITE_OK_TEXT,
   effectiveRawPackagesOf,
   effectiveSettingsArrayOf,
   effectiveSettingsBoolOf,
   extensionsPatch,
   packagesPatch,
   promptsPatch,
-  settingsCommandsReady,
-  settingsRunCommand,
+  settingsRoomReady,
   skillCommandsPatch,
   skillsPatch,
 } from "./settingsWrite.ts"
@@ -64,10 +53,8 @@ import {
   useSettingsCommand,
   useSettingsDocument,
   useSettingsWriter,
-  type SettingsWriteFeedback,
 } from "./settingsWriteHooks.ts"
 import { SettingsWriteNote } from "./settingsWriteFeedback.tsx"
-import { useSettingsPiRestart } from "./useSettingsPiRestart.tsx"
 import "./extensions.css"
 import { t, tpl } from "../../../i18n/index.ts"
 
@@ -107,36 +94,17 @@ function EmptyRow({ children }: { children: ReactNode }) {
 export function ExtensionsPage() {
   const { p, act } = useSettings()
   const { relay } = p
-  const ready = settingsCommandsReady(relay) && relay.browserOnline
+  const ready = settingsRoomReady(relay)
   const targetKey = `${relay.selectedDeviceId ?? ""}:${relay.roomId ?? ""}`
   const settingsDoc = useSettingsDocument(relay)
-  const writer = useSettingsWriter(relay)
-  const restart = useSettingsPiRestart(relay, act.notify)
+  const writer = useSettingsWriter(relay, settingsDoc)
   const commands = useSettingsCommand(relay, "get_commands", ready, targetKey)
-  const mcp = useSettingsCommand(relay, "get_mcp_servers", ready, targetKey)
 
-  const [mcpFeedback, setMcpFeedback] = useState<SettingsWriteFeedback | null>(null)
-  const [togglingMcp, setTogglingMcp] = useState<string | null>(null)
-  const [mcpModal, setMcpModal] = useState<{ open: boolean; initial: McpConfigServer | null }>({
-    open: false,
-    initial: null,
-  })
   const [resourceModal, setResourceModal] = useState<ExtensionResourceKind | null>(null)
-
-  useEffect(() => {
-    if (restart.phase === "succeeded") {
-      setMcpFeedback((prev) =>
-        prev && prev.text === SETTINGS_WRITE_OK_TEXT
-          ? { id: prev.id, tone: "ok", text: SETTINGS_RESTART_APPLIED_TEXT }
-          : prev,
-      )
-    }
-  }, [restart.phase])
 
   const commandList = useMemo(() => hostCommandsOf(commands.data), [commands.data])
   const skills = useMemo(() => skillsOf(commandList), [commandList])
   const prompts = useMemo(() => promptsOf(commandList), [commandList])
-  const mcpServers = useMemo(() => mcpServersOf(mcp.data), [mcp.data])
   const skillCommandsEnabled = effectiveSettingsBoolOf(settingsDoc.data, writer.applied, "enableSkillCommands")
   const skillsConfig = useMemo(
     () => effectiveSettingsArrayOf(settingsDoc.data, writer.applied, "skills"),
@@ -195,62 +163,6 @@ export function ExtensionsPage() {
       : commands.phase === "error"
         ? t("Failed to load prompt templates. Try reopening Settings later.")
         : t("No prompt templates found")
-  const mcpEmpty = !ready
-    ? t("MCP servers are shown after connecting to a host")
-    : mcp.phase === "loading"
-      ? t("Loading MCP servers…")
-      : mcp.phase === "error"
-        ? t("Failed to load the MCP manifest. Try reopening Settings later.")
-        : t("No MCP servers configured")
-
-  const markMcpSaved = () => {
-    restart.resetFeedback()
-    setMcpFeedback({
-      id: "mcp",
-      tone: "ok",
-      text: SETTINGS_WRITE_OK_TEXT,
-      hint: t("MCP configuration has been written to mcp.json. New tools and connection settings take effect immediately after restarting Pi."),
-    })
-  }
-
-  const toggleMcp = (name: string, enabled: boolean) => {
-    if (!ready || togglingMcp) return
-    setTogglingMcp(name)
-    void settingsRunCommand(relay, "toggle_mcp_server", { name, enabled }).then(
-      () => {
-        setTogglingMcp(null)
-        mcp.reload()
-        markMcpSaved()
-        act.notify(t("MCP server “{1}” {0}", [enabled ? t("Enabled") : t("Disabled"), name]))
-      },
-      (error: unknown) => {
-        setTogglingMcp(null)
-        act.notify(tpl`Save failed: ${commandErrorText(error)}`, "bad")
-      },
-    )
-  }
-
-  const handleSaveMcp = async (payload: UpsertMcpServerPayload) => {
-    try {
-      await settingsRunCommand(relay, "upsert_mcp_server", payload)
-      mcp.reload()
-      markMcpSaved()
-      act.notify(tpl`Saved MCP server “${payload.name}”`)
-    } catch (error) {
-      throw new Error(commandErrorText(error))
-    }
-  }
-
-  const handleDeleteMcp = async (name: string) => {
-    try {
-      await settingsRunCommand(relay, "delete_mcp_server", { name })
-      mcp.reload()
-      markMcpSaved()
-      act.notify(tpl`Deleted MCP server “${name}”`)
-    } catch (error) {
-      throw new Error(commandErrorText(error))
-    }
-  }
 
   const handleAddResource = async (kind: ExtensionResourceKind, source: string) => {
     let ok = false
@@ -361,44 +273,8 @@ export function ExtensionsPage() {
       <SettingsWriteNote feedback={writer.feedback} fallback={writeHint} />
 
       <StatusGroup label={t("MCP servers")} tooltip={t("Connect external tools and data sources via startup commands or service endpoints")}>
-        {mcpServers.length === 0 ? (
-          <EmptyRow>{mcpEmpty}</EmptyRow>
-        ) : (
-          mcpServers.map((server) => (
-            <SettingsRow
-              key={`mcp:${server.name}`}
-              title={<span className="settings-ext-mono">{server.name}</span>}
-              description={
-                <span className="settings-ext-inline">
-                  <SettingsStatusDot tone={mcpToneOf(server)} />
-                  <span>{mcpStatusTextOf(server)}</span>
-                </span>
-              }
-            >
-              <span className="settings-ext-controls">
-                <button
-                  type="button"
-                  className="settings-inline-btn"
-                  disabled={!ready || togglingMcp !== null}
-                  onClick={() => setMcpModal({ open: true, initial: server })}
-                >{t("Edit")}</button>
-                <SettingsSwitch
-                  label={tpl`Enable ${server.name}`}
-                  checked={server.enabled}
-                  disabled={!ready || togglingMcp !== null}
-                  onChange={(checked) => toggleMcp(server.name, checked)}
-                />
-              </span>
-            </SettingsRow>
-          ))
-        )}
-        <SettingsActionRow
-          title={t("Add MCP server")}
-          disabled={!ready || togglingMcp !== null}
-          onClick={() => setMcpModal({ open: true, initial: null })}
-        />
+        <McpServers />
       </StatusGroup>
-      <SettingsWriteNote feedback={mcpFeedback} />
 
       <StatusGroup label={t("Prompt templates")}>
         {prompts.length === 0 && customPrompts.length === 0 ? (
@@ -565,13 +441,6 @@ export function ExtensionsPage() {
         />
       </StatusGroup>
 
-      <McpServerModal
-        open={mcpModal.open}
-        initialServer={mcpModal.initial}
-        onClose={() => setMcpModal({ open: false, initial: null })}
-        onSave={handleSaveMcp}
-        onDelete={mcpModal.initial ? handleDeleteMcp : undefined}
-      />
 
       <ExtensionResourceModal
         open={resourceModal !== null}

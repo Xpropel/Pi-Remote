@@ -1,52 +1,34 @@
-/**
- * Session lifecycle helpers & side-effect watchers extracted from `useRelay.ts`:
- *   - `deleteSessionFile` (legacy room-routed session file deletion)
- *   - `hideSession` (local-only browser sidebar removal)
- *   - cross-tab `DELETED_SESSIONS_KEY` storage synchronization
- *   - `pendingStarts` online watch timeout effect
- */
 import { useCallback, useEffect, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from "react"
-import type { CommandChannel } from "./commands.ts"
+import type { SessionLibrary } from "./data/sessionLibrary.ts"
 import {
   DELETED_SESSIONS_KEY,
-  hiddenKey,
   rememberHidden,
   clearHidden,
   readDeletedSessions,
-  rememberDeletedSession,
   withoutDeletedRooms,
 } from "./deletedSessions.ts"
 import {
-  COPY,
   RelayError,
   pendingStartHint,
   SESSION_ONLINE_WATCH_MS,
-  devicePlatformOf,
-  roomDeviceId,
-  samePath,
   type Device,
   type PendingStart,
   type RoomInfo,
-  type SessionEntry,
 } from "./devices.ts"
 import type { LazySend } from "./lazySession.ts"
-import { deletedStorage, filterSessionsMapByDeleted, omitRecordKeyWhen } from "./relayHelpers.ts"
+import { deletedStorage, omitRecordKeyWhen } from "./relayHelpers.ts"
 import type { Notice } from "./relayTypes.ts"
 import { t } from "../i18n/index.ts"
 
 export interface UseRelaySessionOpsArgs {
-  socket: MutableRefObject<WebSocket | null>
   relayId: string
   accountId: string
-  channel: CommandChannel
-  authedRef: MutableRefObject<boolean>
+  library: SessionLibrary
+  refreshRoster: () => void
   roomRef: MutableRefObject<string>
   roomsRef: MutableRefObject<RoomInfo[]>
   devicesRef: MutableRefObject<Device[]>
   setRooms: Dispatch<SetStateAction<RoomInfo[]>>
-  setSessionsByDevice: Dispatch<SetStateAction<Record<string, SessionEntry[]>>>
-  loadSessionsRef: MutableRefObject<(deviceId: string) => void>
-  scheduleSessionRefresh: (deviceId: string, delay: number) => void
   pendingStarts: Record<string, PendingStart>
   setPendingStarts: Dispatch<SetStateAction<Record<string, PendingStart>>>
   pendingWatchRef: MutableRefObject<Record<string, PendingStart & { seen: Set<string> }>>
@@ -58,15 +40,7 @@ export interface UseRelaySessionOpsArgs {
 
 export function useRelaySessionOps(args: UseRelaySessionOpsArgs) {
   const {
-    socket, relayId, accountId,
-    channel,
-    authedRef,
-    roomRef,
-    roomsRef,
-    devicesRef,
-    setRooms,
-    setSessionsByDevice,
-    loadSessionsRef, scheduleSessionRefresh,
+    relayId, accountId, library, refreshRoster, roomRef, roomsRef, setRooms,
     pendingStarts,
     setPendingStarts,
     pendingWatchRef,
@@ -75,34 +49,6 @@ export function useRelaySessionOps(args: UseRelaySessionOpsArgs) {
     failLazySendRef,
     setNotice,
   } = args
-
-  const deleteSessionFile = useCallback(
-    async ({ sessionId, sessionPath, roomId }: { sessionId: string; sessionPath: string; roomId: string }) => {
-      const target = typeof sessionPath === "string" ? sessionPath.trim() : ""
-      if (!target) throw new RelayError("bad_args", t("Missing session path"))
-      if (!authedRef.current) throw new RelayError("offline", t("Connection lost. Try again later"))
-      const room = roomId ? roomsRef.current.find((item) => item.id === roomId) : undefined
-      if (!room?.online) throw new RelayError("room_offline", t("pi is no longer running in this project"))
-      const data = await channel.command(room.id, "delete_session", { sessionPath: target }, COPY.requestTimeout)
-      const deviceId = roomDeviceId(room)
-      const platform = devicePlatformOf(devicesRef.current, deviceId)
-      setSessionsByDevice((prev) => {
-        const list = prev[deviceId]
-        if (!list) return prev
-        return { ...prev, [deviceId]: list.filter((item) => !samePath(item.path, target, platform)) }
-      })
-      const owner = { deviceId, accountId: room.accountId || accountId, relayId }
-      const legacy = rememberDeletedSession(deletedStorage(), hiddenKey(sessionId, owner), Date.now())
-      const rest = withoutDeletedRooms(roomsRef.current, legacy, roomRef.current || null, owner)
-      if (rest !== roomsRef.current) {
-        roomsRef.current = rest
-        setRooms(rest)
-      }
-      scheduleSessionRefresh(deviceId, 800)
-      return data
-    },
-    [authedRef, channel, devicesRef, scheduleSessionRefresh, roomRef, roomsRef, setRooms, setSessionsByDevice, accountId, relayId],
-  )
 
   const hideSession = useCallback(
     async ({ deviceId, sessionId }: { deviceId?: string; sessionId: string }) => {
@@ -117,23 +63,21 @@ export function useRelaySessionOps(args: UseRelaySessionOpsArgs) {
         roomsRef.current = rest
         setRooms(rest)
       }
-      setSessionsByDevice(prev => filterSessionsMapByDeleted(prev, hidden, deviceId, target))
+      library.setHidden(hidden)
       return { status: "hidden" as const }
     },
-    [roomRef, roomsRef, setRooms, setSessionsByDevice, accountId, relayId],
+    [roomRef, roomsRef, setRooms, library, accountId, relayId],
   )
 
-  const refresh = useCallback((deviceId: string) => {
-    if (!authedRef.current || socket.current?.readyState !== WebSocket.OPEN) return
-    loadSessionsRef.current(deviceId)
-    try { socket.current.send(JSON.stringify({ type: "list_rooms" })) } catch { /* Reconnect refreshes the roster. */ }
-  }, [socket, authedRef, loadSessionsRef])
   const showHiddenSessions = useCallback((deviceId: string): number | null => {
     if (!deviceId || !relayId) return null
     const restored = clearHidden(deletedStorage(), { deviceId, accountId, relayId })
-    if (restored) refresh(deviceId)
+    if (restored) {
+      library.setHidden(readDeletedSessions(deletedStorage(), Date.now()))
+      refreshRoster()
+    }
     return restored
-  }, [accountId, relayId, refresh])
+  }, [accountId, relayId, library, refreshRoster])
 
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
@@ -145,16 +89,14 @@ export function useRelaySessionOps(args: UseRelaySessionOpsArgs) {
         roomsRef.current = rest
         setRooms(rest)
       }
-      setSessionsByDevice(prev => filterSessionsMapByDeleted(prev, deleted, undefined, owner))
-      if (event.oldValue && (!event.newValue || event.newValue.length < event.oldValue.length)) {
-        for (const device of devicesRef.current) {
-          if (!device.roomOnly && device.online) refresh(device.id)
-        }
-      }
+      library.setHidden(deleted)
+      // Restoring visibility affects one shared roster. The cached wire
+      // pages already contain hidden rows, including on offline devices.
+      if (event.key === null || (event.oldValue && event.oldValue !== event.newValue)) refreshRoster()
     }
     window.addEventListener("storage", onStorage)
     return () => window.removeEventListener("storage", onStorage)
-  }, [roomRef, roomsRef, setRooms, setSessionsByDevice, devicesRef, accountId, relayId, refresh])
+  }, [roomRef, roomsRef, setRooms, library, accountId, relayId, refreshRoster])
 
   const onPendingTimeoutRef = useRef(onPendingTimeout)
   useEffect(() => { onPendingTimeoutRef.current = onPendingTimeout }, [onPendingTimeout])
@@ -183,5 +125,5 @@ export function useRelaySessionOps(args: UseRelaySessionOpsArgs) {
     }
   }, [failLazySendRef, lazySendRef, pendingStarts, pendingWatchRef, setNotice, setPendingStarts])
 
-  return { deleteSessionFile, hideSession, showHiddenSessions }
+  return { hideSession, showHiddenSessions }
 }

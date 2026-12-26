@@ -3,7 +3,7 @@
  *
  * Covers three areas:
  *   1. 26-week calendar (heatmap) and day-key arithmetic;
- *   2. Permissive parsing of `get_settings` / `get_provider_auth` / `get_mcp_servers` / `get_commands` responses
+ *   2. Permissive parsing of `profile.read` / `get_commands` responses
  *      (missing host fields yield empty arrays / null so pages fall back to defaults without faking saved values);
  *   3. Minor display formatting (cache size, connection status).
  *
@@ -75,7 +75,7 @@ export function heatmapWeekDates(anchorDayKey: string, weeks = 26): string[][] {
 }
 
 /* ------------------------------------------------------------------ */
-/* Permissive get_settings / get_state parsing                          */
+/* Permissive profile.read / get_state parsing                          */
 /* ------------------------------------------------------------------ */
 
 type Loose = Record<string, unknown>
@@ -84,7 +84,7 @@ function recordOf(value: unknown): Loose | null {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Loose) : null
 }
 
-/** Settings object from `get_settings` (`{settings}` or the object directly). */
+/** Settings object from `profile.read` (`{settings}` or the object directly). */
 export function hostSettingsOf(data: unknown): Loose {
   const record = recordOf(data)
   if (!record) return {}
@@ -211,7 +211,7 @@ export function modelGroupsOf(choices: readonly MobileModelChoice[], providers: 
   return groups
 }
 
-/** Default model key (`provider/model`) in `get_settings`; null if either part is missing. */
+/** Default model key (`provider/model`) in `profile.read`; null if either part is missing. */
 export function defaultModelKeyOf(settings: unknown): string | null {
   const provider = settingText(settings, ["defaultProvider"], "")
   const model = settingText(settings, ["defaultModel"], "")
@@ -288,42 +288,11 @@ export function authSourceLabelOf(source: string): string {
   return AUTH_SOURCE_LABELS[source] ?? source
 }
 
-export interface MobileMcpRow {
-  name: string
-  connected: boolean
-  enabled: boolean
-  transport: string | null
-  exposure: string | null
-  toolCount: number
-}
-
 /** Available model count from `get_available_models` (prefers `available`; falls back to `models`). */
 export function availableModelCountOf(data: unknown): number {
   const record = recordOf(data)
   if (Array.isArray(record?.available)) return record.available.length
   return Array.isArray(record?.models) ? record.models.length : 0
-}
-
-/** `get_mcp_servers` -> MCP rows (read-only; does not edit config). */
-export function mcpServersOf(data: unknown): MobileMcpRow[] {
-  const record = recordOf(data)
-  const list = Array.isArray(record?.servers) ? record.servers : []
-  return list.flatMap((item) => {
-    const row = recordOf(item)
-    if (!row) return []
-    const name = typeof row.name === "string" ? row.name.trim() : typeof row.id === "string" ? row.id.trim() : ""
-    if (!name) return []
-    return [
-      {
-        name,
-        connected: row.connected === true,
-        enabled: row.enabled !== false,
-        transport: typeof row.transport === "string" && row.transport.trim() ? row.transport.trim() : null,
-        exposure: typeof row.exposure === "string" && row.exposure.trim() ? row.exposure.trim() : null,
-        toolCount: numberAt(row, ["toolCount", "tools"]),
-      },
-    ]
-  })
 }
 
 export interface MobileCommandRow {

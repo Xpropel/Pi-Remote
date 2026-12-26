@@ -5,6 +5,7 @@ logs/
 *.log
 web/
 data/
+!ui/src/relay/data/
 backup/
 deploy/known_hosts
 .pi/

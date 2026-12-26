@@ -1,3 +1,4 @@
+import type { RowPosition } from "../sidebar/components/SessionRows.tsx"
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react"
 import { hapticImpact } from "@/platform/haptics"
 import type { PiSidebarSession } from "../sidebar/types.ts"
@@ -15,12 +16,14 @@ const TAP_SLOP_PX = 8
  */
 export function SwipeRow({
   session,
+  position,
   onOpen,
   onLongPress,
   minimal = false,
   menuOpen = false,
 }: {
   session: PiSidebarSession
+  position?: RowPosition
   onOpen: (sessionKey: string) => void
   onPin?: (sessionKey: string) => void
   onArchive?: (sessionKey: string) => void
@@ -79,7 +82,7 @@ export function SwipeRow({
   }
 
   return (
-    <div className="pm-swipe" data-pi-mobile-surface="P11-MOB-08">
+    <div {...position} className="pm-swipe" data-pi-mobile-surface="P11-MOB-08">
       <div
         ref={rowRef}
         className={minimal ? "pm-swipe-row pm-swipe-row-minimal" : "pm-swipe-row"}

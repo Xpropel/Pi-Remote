@@ -3,7 +3,7 @@
  *
  * Implementation status:
  *   ● When to ask / Scope / High-risk unlock / Exempt commands: synced live to current session (set_approval_policy);
- *   ● Default project trust: writes defaultProjectTrust via settings_set (ask first / always trust / never trust);
+ *   ● Default project trust: writes defaultProjectTrust via profile.update (ask first / always trust / never trust);
  *     current project trust status reads get_state.projectTrusted and renders separately;
  *   ● Available tools: reads get_active_tools + get_all_tools, writes set_active_tools immediately on change,
  *     **scoped to current session**; edits device default defaultTools when no session is open.
@@ -171,7 +171,7 @@ export function ApprovalPage() {
   const ready = commandsReady(relay) && relay.browserOnline
   const roomKey = relay.roomId ?? ""
   const settingsDoc = useSettingsDocument(relay)
-  const writer = useSettingsWriter(relay)
+  const writer = useSettingsWriter(relay, settingsDoc)
   const conversation = useSettingsPrefs(p)
   const writeConversation = usePrefsWriter(p)
   const switchesPending = relay.switchSyncView.mode === "pending" && Boolean(relay.roomId)

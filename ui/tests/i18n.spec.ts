@@ -1,3 +1,4 @@
+import { viewerHello } from "./personalFrames"
 import { test, expect, type Page } from "@playwright/test"
 
 const SETTINGS = "pi_remote_pi_settings_v2"
@@ -15,8 +16,8 @@ async function relayFixture(page: Page) {
     socket.onMessage((data) => {
       const frame = JSON.parse(String(data))
       if (frame.type === "auth") socket.send(JSON.stringify({
-        type: "auth_result", ok: true, proto: 4, accountId: "admin",
-        caps: ["err.v4", "sync.v3", "device.token", "room.label"],
+        ...viewerHello,
+        caps: ["err.v5", "sync.v3", "device.token", "room.label"],
         rooms: [], devices: [], serverName: SERVER_NAME_ZH, boot: "i18n-test",
       }))
     })

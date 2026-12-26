@@ -55,7 +55,8 @@ function readPair(root, { requireIdentity = false } = {}) {
   }
   const text = fs.readFileSync(file, "utf8");
   const vars = parseEnv(text);
-  for (const name of ["PI_REMOTE_RELAY", "PI_REMOTE_TOKEN", "PI_REMOTE_DEVICE_ID", "PI_REMOTE_ACCOUNT"]) {
+  for (const name of ["PI_REMOTE_RELAY", "PI_REMOTE_TOKEN", "PI_REMOTE_DEVICE_ID", "PI_REMOTE_ACCOUNT",
+    "PI_REMOTE_PROJECTS", "PI_REMOTE_SESSION_ACCESS"]) {
     const values = new Set();
     for (const line of text.split(/\r?\n/)) {
       if (line.split("=", 1)[0].trim() !== name) continue;

@@ -39,7 +39,7 @@ export const COMMANDS: readonly SlashCommandRow[] = [
   { key: "regenerate", name: "/regenerate", desc: t("Retry previous response"), kind: "command", command: "regenerate", dialog: "regenerate" },
   { key: "session", name: "/session", desc: t("View current session"), kind: "command", command: "get_state", dialog: "session" },
   { key: "copy", name: "/copy", desc: t("Copy previous response"), kind: "command", command: "get_last_assistant_text" },
-  { key: "settings", name: "/settings", desc: t("View setting names"), kind: "command", command: "get_settings", dialog: "settings" },
+  { key: "settings", name: "/settings", desc: t("View setting names"), kind: "command", dialog: "settings" },
   { key: "system", name: "/system", desc: t("View current system prompt"), kind: "command", command: "get_system_prompt", dialog: "system" },
   { key: "follow", name: "/follow", desc: t("Send the following text after this turn ends"), kind: "command", arg: true, command: "follow_up" },
   { key: "new", name: "/new", desc: t("New session"), kind: "command", command: "new_session" },

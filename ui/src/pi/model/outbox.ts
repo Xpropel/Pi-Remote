@@ -12,7 +12,7 @@
  *  - Retry assigns a fresh cid + dedupeKey so the old cid never hits the wire twice.
  */
 import type { SendMode } from "../../chat/composerTools.ts"
-import { sameOwner, sameTarget, type SessionTarget } from "../../relay/sessionTarget.ts"
+import { sameOwner, sameSession, sameTarget, type SessionTarget } from "../../relay/sessionTarget.ts"
 import { isCid } from "../../relay/protocol.ts"
 import { t } from "../../i18n/index.ts"
 
@@ -182,8 +182,19 @@ export function finalFramesOf(raw: unknown): FinalFrame[] {
 export function outboxOf(state: OutboxState, roomId: string | null | undefined, target?: SessionTarget | null): readonly OutboxEntry[] {
   if (!roomId || !Object.hasOwn(state.byRoom, roomId) || target === null) return []
   const rows = state.byRoom[roomId] ?? []
-  // Unbound v1 entries are adopted on their first successful claim.
-  return target ? rows.filter(row => !row.deviceId || sameTarget(row, target)) : rows
+  if (!target) return rows
+  return rows.flatMap(row => {
+    // An old unbound entry has no verified computer. Keep it on disk,
+    // but never project its text or replay it into an arbitrary copy.
+    if (!row.deviceId) return "accessRevision" in target ? [] : [row]
+    if (!sameSession(row, target)) return []
+    if ((target.accessRevision === null || row.accessRevision !== target.accessRevision) &&
+        (row.status === "queued" || row.status === "failed")) {
+      return [{ ...row, status: "failed" as const, unknown: true,
+        error: t("Session access changed. Review this message before sending again.") }]
+    }
+    return [row]
+  })
 }
 
 export function outboxSize(state: OutboxState): number {
@@ -339,10 +350,10 @@ export function outboxReducer(state: OutboxState, action: OutboxAction): OutboxS
       return patchEntry(state, action.roomId, action.cid, ["replaying"], (entry) => settled(entry, "queued"), action.owner)
     case "retry": {
       const failed = outboxOf(state, action.roomId, action.target).find(entry => entry.cid === action.cid)
-      if (!failed || (failed.unknown && !action.reviewed)) return state
+      if (!failed || failed.status !== "failed" || (failed.unknown && !action.reviewed) || action.target?.accessRevision === null) return state
       if (!isCid(action.nextCid) || !DEDUPE_KEY_RE.test(action.nextDedupeKey)) return state
       if (hasId(state, action.nextCid, action.nextDedupeKey)) return state
-      return patchEntry(state, action.roomId, action.cid, ["failed"], (entry) => ({
+      return patchEntry(state, action.roomId, action.cid, ["failed", "queued"], (entry) => ({
         ...settled(entry, "queued"),
         ...action.target,
         cid: action.nextCid,
@@ -413,6 +424,10 @@ function parseEntry(raw: unknown, roomId: string): OutboxEntry | null {
     if (raw.clearedAt !== undefined) {
       if (typeof raw.clearedAt !== "number" || !Number.isSafeInteger(raw.clearedAt) || raw.clearedAt <= 0) return null
       entry.clearedAt = raw.clearedAt
+    }
+    if (raw.accessRevision !== undefined) {
+      if (raw.accessRevision !== null && (typeof raw.accessRevision !== "string" || !/^[a-f0-9]{32}$/.test(raw.accessRevision))) return null
+      entry.accessRevision = raw.accessRevision
     }
     entry.relayId = raw.relayId
   }

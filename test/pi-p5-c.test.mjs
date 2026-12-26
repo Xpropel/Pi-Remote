@@ -342,7 +342,8 @@ describe("dialogsData: dialog family (G03-G18)", () => {
     assert.equal(treeJumpNotice({ noop: true }, false), "Jumped to the selected node")
     assert.deepEqual(settingsOf({ settings: { a: 1 } }), { a: 1 })
     assert.equal(jsonTextOf({ s: "x".repeat(200_001) }).clipped, true)
-    assert.equal(INSPECT_PAGES.length, 10)
+    assert.equal(INSPECT_PAGES.length, 9)
+    assert.equal(INSPECT_PAGES.some(page => page.command === "get_provider_auth"), false)
   })
 })
 

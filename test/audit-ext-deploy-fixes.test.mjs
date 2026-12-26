@@ -20,6 +20,7 @@ import { createJiti } from "jiti"
 
 const require = createRequire(import.meta.url)
 const attach = require("../deploy/attach.cjs")
+const { authenticated, receipt } = require("./helpers/attach-v5.cjs")
 const sessionLibrary = require("../deploy/session-library.cjs")
 const cloudflared = require("../deploy/cloudflared.cjs")
 const darwinDevice = require("../deploy/darwin/device.cjs")
@@ -837,7 +838,7 @@ test("H-12 & M-12: restartLaunchedPi clears stale onlineRooms, preserves CLI sou
   assert.equal(res.roomId, "room-cli-2")
 })
 
-test("H-12: component-update pi restart defers until room_list and serializes before bootDirs dir launches", async () => {
+test("H-12: component-update pi restart defers until room_list and serializes before bootDirs dir launches", async t => {
   const dir = tmpDir("h12-order-")
   const proj = path.join(dir, "proj")
   fs.mkdirSync(proj)
@@ -855,6 +856,8 @@ test("H-12: component-update pi restart defers until room_list and serializes be
     deviceId: "dev-order",
     projects: [proj],
     dirs: [proj],
+    agentDir: dir,
+    env: { HOME: dir, PI_CODING_AGENT_DIR: dir },
     attachFile: path.join(dir, "remote-attach.json"),
     deployRoot: kit,
     extensionSyncFile: syncFile,
@@ -864,7 +867,15 @@ test("H-12: component-update pi restart defers until room_list and serializes be
     spawnImpl: () => ({ unref() {}, on() {} }),
     spawnSyncImpl: () => ({ status: 1, stdout: "", stderr: "" }),
   })
-  ctl.ws = { readyState: 1, send() {}, close() {} }
+  t.after(() => ctl.shutdown())
+  ctl.ws = {
+    readyState: 1,
+    send(raw) {
+      const frame = JSON.parse(raw)
+      if (frame.type === "session_manifest") queueMicrotask(() => ctl.handleMessage(receipt(frame)))
+    },
+    close() {},
+  }
   ctl.restartAllLaunchedPi = async () => {
     order.push("restart-start")
     await new Promise((r) => setTimeout(r, 30))
@@ -876,7 +887,8 @@ test("H-12: component-update pi restart defers until room_list and serializes be
     return { ok: true, status: "already_running" }
   }
 
-  await ctl.handleMessage({ type: "auth_result", ok: true })
+  await ctl.handleMessage(authenticated())
+  assert.equal(ctl.authed, true)
   // Immediately after auth_result (before room_list), restart must NOT have fired yet!
   assert.deepEqual(order, [])
 
@@ -893,6 +905,8 @@ test("M-19: onSetPreventSleep reports active: false on immediate spawn error and
       platform: "linux",
       relay: "ws://127.0.0.1:7001",
       deviceId: "dev-m19",
+      agentDir: dir,
+      env: { HOME: dir, PI_CODING_AGENT_DIR: dir },
       attachFile: path.join(dir, "remote-attach.json"),
       status: false,
       exit: () => {},
@@ -902,7 +916,10 @@ test("M-19: onSetPreventSleep reports active: false on immediate spawn error and
         child.unref = () => {}
         child.kill = () => {}
         if (spawnMode === "enoent") setImmediate(() => child.emit("error", Object.assign(new Error("ENOENT"), { code: "ENOENT" })))
-        else if (spawnMode === "ok") setImmediate(() => child.emit("spawn"))
+        else setImmediate(() => {
+          child.emit("spawn")
+          if (spawnMode === "unavailable") child.emit("exit", 1)
+        })
         return child
       },
       spawnSyncImpl: () => ({ status: 1, stdout: "", stderr: "" }),
@@ -915,6 +932,10 @@ test("M-19: onSetPreventSleep reports active: false on immediate spawn error and
   await bad.ctl.onSetPreventSleep({ id: "ps-1", args: { enabled: true } })
   assert.equal(bad.frames[0].ok, true)
   assert.equal(bad.frames[0].data.active, false, "must not claim active: true when spawn fails with ENOENT")
+
+  const early = makeTestCtl("unavailable")
+  await early.ctl.onSetPreventSleep({ id: "ps-exit", args: { enabled: true } })
+  assert.equal(early.frames[0].data.active, false)
 
   const good = makeTestCtl("ok")
   await good.ctl.onSetPreventSleep({ id: "ps-2", args: { enabled: true } })

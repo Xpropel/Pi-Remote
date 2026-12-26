@@ -245,22 +245,30 @@ function fitResponse(data, limit) {
     small = { type: "ack", ok: false, id: frame.id, room: frame.room, deviceId: frame.deviceId,
       code: frame.ok ? "result_unknown" : "payload_too_large",
       error: "The device response is too large. Check the result in Pi before retrying." };
-  } else if (frame?.type === "auth_result" || frame?.type === "room_list") {
+  } else if (frame?.type === "auth_result" ||
+             (frame?.type === "result" && frame.op === "roster.get") ||
+             (frame?.type === "update" && frame.op === "roster" && frame.data?.kind === "snapshot")) {
+    const projection = frame.type === "auth_result" ? frame : frame.data;
     // Avoid forwarding stale previews or dropping whole rooms. The
     // selection and identity of each item must survive a smaller roster.
-    if (Array.isArray(frame.rooms)) for (const room of frame.rooms) {
+    if (Array.isArray(projection?.rooms)) for (const room of projection.rooms) {
       if (!room || typeof room !== "object") continue;
       delete room.firstMessage;
       delete room.firstMessageEnc;
       delete room.recentEvent;
     }
-    frame.transportLimited = true;
+    if (!projection) return null;
+    projection.transportLimited = true;
     const minimal = JSON.stringify(frame);
     if (Buffer.byteLength(minimal) <= limit) return minimal;
     if (frame.type === "auth_result") {
       small = { type: "auth_result", ok: false, code: "payload_too_large",
         error: "The session list exceeds the relay limit. Increase viewerMaxBufferBytes and reconnect." };
     }
+  }
+  if (!small && frame?.type === "result") {
+    small = { type: "result", id: frame.id, op: frame.op, ok: false,
+      error: { code: "payload_too_large", message: "The result exceeds the connection limit.", retryable: false } };
   }
   small ??= { type: "error", code: "payload_too_large", id: frame?.id, room: frame?.room,
     message: "This update is too large for the connection. Open the session in Pi.",

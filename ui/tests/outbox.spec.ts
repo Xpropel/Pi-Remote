@@ -1,3 +1,4 @@
+import { emptyData, historyGrant, viewerHello } from "./personalFrames"
 import { test, expect, type BrowserContext, type Page } from "@playwright/test"
 
 const room = "local-queue-test"
@@ -21,15 +22,15 @@ async function open(context: BrowserContext, first: Page, gate?: ReconnectGate) 
       const msg = JSON.parse(String(raw))
       const id = msg.id
       if (msg.type === "auth") {
-        const accept = () => send({ type: "auth_result", ok: true, accountId: "admin", proto: 4, boot: "queue-fixture",
-          caps: ["err.v4", "sync.v3", "device.token", "msg.cid"],
-          devices: [{ id: deviceId, name: "Local device", online: true, platform: "linux" }],
-          rooms: [{ id: room, label: "Test", name: "Test", online: true, deviceId, accountId: "admin", cwd: "/work" }] })
+        const accept = () => send({ ...viewerHello, boot: "queue-fixture",
+          caps: ["err.v5", "sync.v3", "device.token", "msg.cid"],
+          devices: [{ ...historyGrant, id: deviceId, name: "Local device", online: true, platform: "linux" }],
+          rooms: [{ id: room, busy: false, label: "Test", name: "Test", online: true, deviceId, accountId: "admin", cwd: "/work" }] })
         if (gate) connection = ++gate.attempts
         if (gate && connection > 1) gate.release = accept
         else accept()
-      } else if (msg.type === "get_sessions") {
-        send({ type: "session_list", id, deviceId, sessions: [], truncated: false })
+      } else if (msg.type === "query") {
+        send(emptyData(msg))
       } else if (msg.type === "subscribe") {
         send({ type: "subscribed", id, room, online: true, busy: false })
         send({ type: "snapshot", room, rev: "initial", seq: 0, busy: false, messages: [], truncated: false })

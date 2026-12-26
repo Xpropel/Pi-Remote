@@ -1,11 +1,42 @@
 "use strict";
 const { check, exact, text, identity, checkedMask, permits, issue, digest, opaqueId, secretHash, matches } = require("./access");
 
+const { page, search } = require("./pages");
+const { limits, required } = require("./protocol/models.mjs");
+
 const INVITE_LIFETIME = 24 * 60 * 60 * 1000;
+const CLAIM_LIFETIME = 15 * 60 * 1000;
 const requireAdmin = actor => check(actor?.role === "admin", "forbidden", 403);
 const enabledAdmin = row => row?.active && row.key_hash && row.role === "admin";
 const memberInfo = m => ({ id: m.id, name: m.name, role: m.role, revision: m.revision });
 const projectInfo = p => ({ id: p.id, name: p.name, device: p.device, revision: p.revision, approval: !!p.approval });
+
+const projectFields = `p.id,p.device,p.name,p.revision,p.approval,p.owner,
+  (SELECT name FROM members WHERE id=p.owner AND active=1 AND key_hash IS NOT NULL) AS ownerName`;
+const projectOwner = row => row.owner && row.ownerName ? { id: row.owner, name: row.ownerName } : null;
+const grantedProject = row => ({ ...projectInfo(row), bits: row.bits, owner: projectOwner(row) });
+const approveGrant = `(g.bits&${required.approve})=${required.approve}`;
+const reviewerSource = `FROM grants g JOIN members m ON m.id=g.member
+  WHERE m.active=1 AND m.key_hash IS NOT NULL AND ${approveGrant}`;
+const reviewing = `p.approval=1 AND ${approveGrant}`;
+const pendingReviews = `FROM jobs j WHERE j.project=p.id AND j.project_rev=p.revision
+  AND j.state='approval' AND j.member!=g.member`;
+const reviewCount = `CASE WHEN ${reviewing} THEN (SELECT count(*) ${pendingReviews}) ELSE 0 END`;
+// Index probes for the visible page avoid scanning the team's full workload
+// or returning every grant just to render the member directory.
+const workCounts = `(SELECT count(*) FROM jobs WHERE member=m.id AND state='running') +
+    (SELECT count(*) FROM jobs WHERE approver=m.id AND state='running') AS running,
+  (SELECT count(*) FROM jobs WHERE member=m.id AND state IN ('queued','approval')) +
+    (SELECT count(*) FROM jobs WHERE approver=m.id AND state='queued') AS queued,
+  m.work_revision`;
+const memberFields = `m.id,m.name,m.role,m.revision,m.created,m.active,m.key_hash IS NOT NULL AS activated,
+  i.expires,(SELECT count(*) FROM grants WHERE member=m.id) AS grantCount,` + workCounts;
+const memberSource = "FROM members m LEFT JOIN invitations i ON i.subject=m.id AND i.kind='invite'";
+const memberEntry = row => ({
+  ...memberInfo(row), active: !!row.active, activated: !!row.activated, expires: row.expires,
+  grantCount: row.active ? row.grantCount : 0,
+  impact: { queued: row.queued, running: row.running, revision: row.work_revision },
+});
 
 // Member keys, redemption codes, session tokens and host keys have separate
 // namespaces. A valid member key never authenticates a device, or vice versa.
@@ -13,21 +44,60 @@ class Membership {
   constructor(db, options = {}) {
     this.db = db;
     this.id = db.team().id;
-    this.requireAdminProof = options.requireAdminProof === true;
+    this.requireAdminProof = options.requireAdminProof !== false;
   }
 
-  login(body) {
+  login(body, outcome = {}, platform = "other") {
     exact(body, ["key"]);
     const hash = secretHash("member", this.id, body.key);
     return this.db.write(() => {
-      const row = hash && this.db.one("SELECT * FROM members WHERE key_hash=? AND active=1", hash);
+      const now = Date.now();
+      check(hash, "bad_key", 401);
+      let row = this.db.one("SELECT * FROM members WHERE key_hash=? AND active=1", hash);
+      if (!row) {
+        // Only the most recently issued candidate can activate. Claiming
+        // the account and opening its first login commit together.
+        const pending = this.db.one(`SELECT c.member,c.invite FROM member_claims c
+          JOIN invitations i ON i.hash=c.invite AND i.kind='invite' AND i.subject=c.member
+          JOIN members m ON m.id=c.member AND m.revision=c.member_rev
+          JOIN members issuer ON issuer.id=i.issuer
+          WHERE c.key_hash=? AND c.expires>? AND i.expires>? AND m.active=1 AND m.key_hash IS NULL
+            AND issuer.active=1 AND issuer.role='admin' AND issuer.key_hash IS NOT NULL`, hash, now, now);
+        check(pending, "bad_key", 401);
+        this.db.run("DELETE FROM invitations WHERE hash=?", pending.invite);
+        this.db.run("UPDATE members SET key_hash=?,revision=revision+1 WHERE id=?", hash, pending.member);
+        this.bump();
+        this.db.audit(pending.member, "join", pending.member);
+        outcome.activated = true;
+        outcome.reviewCoverage = this.reviewerProjects(pending.member);
+        row = this.db.one("SELECT * FROM members WHERE id=?", pending.member);
+      }
       check(row && matches(hash, row.key_hash), "bad_key", 401);
       const session = issue("session", this.id);
-      this.db.run("INSERT INTO logins VALUES(?,?,?,?)", digest(session), row.id, row.revision, Date.now());
+      this.db.run("INSERT INTO logins(hash,member,revision,created,public_id,platform) VALUES(?,?,?,?,?,?)",
+        digest(session), row.id, row.revision, now, opaqueId(), platform);
       this.db.run(`DELETE FROM logins WHERE hash IN
-        (SELECT hash FROM logins WHERE member=? ORDER BY rowid DESC LIMIT -1 OFFSET 32)`, row.id);
+        (SELECT hash FROM logins WHERE member=? ORDER BY rowid DESC LIMIT -1 OFFSET ?)`, row.id, limits.logins);
       this.db.audit(row.id, "login");
-      return { session, member: memberInfo(row) };
+      return { session, member: memberInfo(row), policy: { requireAdminProof: this.requireAdminProof } };
+    });
+  }
+
+  logins(actor, connected) {
+    const records = this.db.all(`SELECT hash,public_id AS id,created,platform FROM logins
+      WHERE member=? AND revision=? ORDER BY rowid DESC LIMIT ?`, actor.id, actor.revision, limits.logins);
+    const items = records.map(({ hash, ...row }) => ({ ...row, current: hash === actor.hash, online: connected.has(hash) }));
+    return { items, page: { next: null, previous: null } };
+  }
+
+  revokeLogin(actor, id, body) {
+    exact(body, ["proof"]);
+    return this.db.write(() => {
+      this.verify(actor, body.proof);
+      check(this.db.run(`DELETE FROM logins WHERE public_id=? AND member=? AND revision=? AND hash!=?`,
+        id, actor.id, actor.revision, actor.hash).changes, "missing", 404);
+      this.db.audit(actor.id, "revoke_login", actor.id);
+      return { id };
     });
   }
 
@@ -58,45 +128,149 @@ class Membership {
   }
 
   self(actor) {
-    const projects = this.db.all(`SELECT p.*,g.bits FROM grants g JOIN projects p ON g.project=p.id
-      WHERE g.member=? AND p.active=1 AND p.host_hash IS NOT NULL AND (g.bits&1)=1 ORDER BY p.device,p.name`, actor.id);
-    const team = this.db.team();
-    return {
-      team: { id: team.id, name: team.name },
-      member: memberInfo(actor),
-      projects: projects.map(p => ({ ...projectInfo(p), bits: p.bits })),
-    };
+    const { id, name } = this.db.team();
+    return { team: { id, name }, member: memberInfo(actor), policy: { requireAdminProof: this.requireAdminProof } };
   }
   project(actor, id, action = "view") {
-    const p = this.db.one(`SELECT p.*,g.bits FROM projects p JOIN grants g ON g.project=p.id
+    const p = this.db.one(`SELECT ${projectFields},g.bits
+      FROM projects p JOIN grants g ON g.project=p.id
       WHERE p.id=? AND g.member=? AND p.active=1 AND p.host_hash IS NOT NULL`, id, actor.id);
     check(p && permits(p.bits, "view"), "missing", 404);
     check(permits(p.bits, action), "forbidden", 403);
     return p;
   }
+  reviewerProjects(member) {
+    return new Set(this.db.all(`SELECT g.project ${reviewerSource} AND g.member=? AND EXISTS (
+      SELECT 1 FROM projects p WHERE p.id=g.project AND p.active=1 AND p.approval=1 AND p.host_hash IS NOT NULL
+    )`, member).map(row => row.project));
+  }
+  reviewerAvailable(actor, project) {
+    if (!project.approval || !permits(project.bits, "prompt")) return null;
+    return !!this.db.one(`SELECT 1 ${reviewerSource} AND g.project=? AND g.member!=? LIMIT 1`, project.id, actor.id);
+  }
+  otherReviewers(project, member) {
+    return this.db.all(`SELECT g.member ${reviewerSource} AND g.project=? AND g.member!=? LIMIT 2`, project, member);
+  }
+  projects(actor, query = {}) {
+    const filter = search(query, ["p.device", "p.name"]);
+    const visible = `FROM projects p JOIN grants g ON g.project=p.id
+      WHERE g.member=? AND p.active=1 AND p.host_hash IS NOT NULL AND (g.bits&1)=1`;
+    const pending = query.reviews === "pending";
+    const source = visible + (pending ? ` AND ${reviewing} AND EXISTS (SELECT 1 ${pendingReviews})` : "") + filter.sql;
+    const args = [actor.id, ...filter.args];
+    const result = page(this.db, actor, query, {
+      kind: "projects", target: ["mine", pending], fields: projectFields + ",g.bits," + reviewCount + " AS reviews", source, args,
+    });
+    const complete = !result.page.next && !query.before && !query.after;
+    const total = complete ? result.items.length : this.db.one("SELECT count(*) AS n " + source, ...args).n;
+    // The badge covers every project this login can review, independently
+    // of the page or text filter. No task text, IDs or member names leave it.
+    const reviews = complete && !query.q ? result.items.reduce((n, row) => n + row.reviews, 0)
+      : this.db.one("SELECT coalesce(sum(" + reviewCount + "),0) AS n " + visible, actor.id).n;
+    return { ...result, total, reviews, items: result.items.map(row => ({
+      ...grantedProject(row), ...(row.reviews ? { reviews: row.reviews } : {}),
+    })) };
+  }
 
-  roster(actor) {
+  members(actor, query = {}) {
     requireAdmin(actor);
-    const rights = new Map();
-    for (const g of this.db.all("SELECT member,project,bits FROM grants")) {
-      if (!rights.has(g.member)) rights.set(g.member, {});
-      rights.get(g.member)[g.project] = g.bits;
-    }
-    const pending = new Map(this.db.all("SELECT subject,expires FROM invitations").map(r => [r.subject, r.expires]));
-    const work = new Map(this.db.all(`SELECT affected,sum(state='running') AS running,sum(state!='running') AS queued FROM (
-      SELECT member AS affected,state FROM jobs WHERE state IN ('queued','approval','running')
-      UNION ALL SELECT approver AS affected,state FROM jobs WHERE approver IS NOT NULL AND state IN ('queued','running')
-    ) GROUP BY affected`).map(r => [r.affected,r]));
+    const filter = search(query, ["m.name"]);
+    const result = page(this.db, actor, query, {
+      kind: "members", fields: memberFields, source: memberSource + " WHERE 1" + filter.sql, args: filter.args,
+    });
+    const administrators = this.db.one("SELECT count(*) AS n FROM members WHERE role='admin' AND active=1 AND key_hash IS NOT NULL").n;
+    return { ...result, version: this.db.team().version, administrators, items: result.items.map(memberEntry) };
+  }
+
+  memberRow(actor, id) {
+    requireAdmin(actor);
+    const member = this.db.one("SELECT " + memberFields + " " + memberSource + " WHERE m.id=?", id);
+    check(member, "missing", 404);
+    return member;
+  }
+
+  // The project editor reads exactly one grant and the very same member
+  // impact guard as the directory editor. Both use one sparse write path.
+  grant(actor, id, projectId) {
+    const member = this.memberRow(actor, id);
+    const row = this.db.one(`SELECT ${projectFields},coalesce(g.bits,0) AS bits
+      FROM projects p LEFT JOIN grants g ON g.member=? AND g.project=p.id
+      WHERE p.id=? AND p.active=1 AND p.host_hash IS NOT NULL`, id, projectId);
+    check(row, "missing", 404);
     return {
-      version: this.db.team().version,
-      members: this.db.all("SELECT * FROM members ORDER BY created,rowid").map(m => ({
-        ...memberInfo(m), active: !!m.active, activated: !!m.key_hash, expires: pending.get(m.id) ?? null,
-        grants: rights.get(m.id) || {}, running: work.get(m.id)?.running || 0, queued: work.get(m.id)?.queued || 0,
-      })),
-      projects: this.db.all("SELECT * FROM projects WHERE active=1 ORDER BY device,name").map(p => ({
-        ...projectInfo(p), enrolled: !!p.host_hash, expires: pending.get(p.id) ?? null,
+      version: this.db.team().version, member: memberEntry(member),
+      project: grantedProject(member.active ? row : { ...row, bits: 0 }),
+    };
+  }
+
+  grants(actor, id, query = {}) {
+    const member = this.memberRow(actor, id);
+    const filter = search(query, ["p.device", "p.name"]);
+    const assigned = query.access === "granted";
+    const result = page(this.db, actor, query, {
+      kind: "projects", target: ["grants", id, member.revision, assigned], fields: projectFields + ",coalesce(g.bits,0) AS bits",
+      source: `FROM projects p ${assigned ? "JOIN" : "LEFT JOIN"} grants g ON g.member=? AND g.project=p.id
+        WHERE p.active=1 AND p.host_hash IS NOT NULL` + (assigned && !member.active ? " AND 0" : "") + filter.sql,
+      args: [id, ...filter.args],
+    });
+    return {
+      ...result, version: this.db.team().version, member: memberEntry(member),
+      items: result.items.map(row => grantedProject(member.active ? row : { ...row, bits: 0 })),
+    };
+  }
+
+  devices(actor, query = {}) {
+    requireAdmin(actor);
+    const filter = search(query, ["p.device", "p.name"]);
+    const result = page(this.db, actor, query, {
+      kind: "projects", target: "devices",
+      fields: projectFields + `,p.host_hash IS NOT NULL AS enrolled,i.expires,
+        CASE WHEN p.approval=1 AND p.host_hash IS NOT NULL THEN
+          (SELECT count(*) ${reviewerSource} AND g.project=p.id) END AS reviewers`,
+      source: `FROM projects p LEFT JOIN invitations i ON i.subject=p.id AND i.kind='enrollment'
+        WHERE p.active=1` + filter.sql,
+      args: filter.args,
+    });
+    return {
+      ...result, version: this.db.team().version,
+      items: result.items.map(row => ({
+        ...projectInfo(row), enrolled: !!row.enrolled, expires: row.expires, owner: projectOwner(row), reviewers: row.reviewers,
       })),
     };
+  }
+
+  projectMembers(actor, projectId, query = {}) {
+    requireAdmin(actor);
+    const project = this.db.one(`SELECT ${projectFields} FROM projects p
+      WHERE p.id=? AND p.active=1 AND p.host_hash IS NOT NULL`, projectId);
+    check(project, "missing", 404);
+    const filter = search(query, ["m.name"]);
+    const result = page(this.db, actor, query, {
+      kind: "members", target: [projectId, project.revision],
+      fields: "m.id,m.name,m.role,m.revision,m.created,g.bits",
+      source: `FROM grants g JOIN members m ON m.id=g.member
+        WHERE g.project=? AND (g.bits&1)=1 AND m.active=1 AND m.key_hash IS NOT NULL` + filter.sql,
+      args: [projectId, ...filter.args],
+    });
+    return {
+      ...result, projectId, projectRevision: project.revision, version: this.db.team().version, owner: projectOwner(project),
+      items: result.items.map(row => ({ ...memberInfo(row), bits: row.bits })),
+    };
+  }
+
+  auditPage(actor, query = {}) {
+    requireAdmin(actor);
+    const key = query.q?.trim().toLowerCase();
+    const filter = key && /^[a-f0-9]{32}$/.test(key) ?
+      { sql: " AND (a.request_id=? OR a.target=?)", args: [key, key] } :
+      search(query, ["a.action", "m.name", "person.name", "p.name", "related.name"]);
+    return page(this.db, actor, query, {
+      kind: "audit", fields: `a.seq,a.created,a.action,a.target,a.version,m.name AS actor,
+        coalesce(person.name,p.name) AS targetName,related.name AS relatedMember,a.request_id AS requestId`,
+      source: `FROM audit a LEFT JOIN members m ON a.actor=m.id LEFT JOIN members person ON person.id=a.target
+        LEFT JOIN projects p ON p.id=a.target LEFT JOIN members related ON related.id=a.related_member
+        WHERE 1` + filter.sql, args: filter.args,
+    });
   }
 
   bump() { this.db.run("UPDATE team SET version=version+1"); }
@@ -107,12 +281,16 @@ class Membership {
     this.db.run("INSERT INTO invitations VALUES(?,?,?,?,?)", digest(code), subject, issuer, kind, expires);
     return { code, expires };
   }
-  redeem(kind, code) {
+  inspectInvitation(kind, code) {
     const hash = secretHash(kind, this.id, code);
     const ticket = hash && this.db.one(`SELECT i.* FROM invitations i JOIN members m ON i.issuer=m.id
       WHERE i.hash=? AND i.kind=? AND i.expires>? AND m.active=1 AND m.role='admin' AND m.key_hash IS NOT NULL`, hash, kind, Date.now());
     check(ticket, "bad_invite", 401);
-    this.db.run("DELETE FROM invitations WHERE hash=?", hash);
+    return ticket;
+  }
+  redeem(kind, code) {
+    const ticket = this.inspectInvitation(kind, code);
+    this.db.run("DELETE FROM invitations WHERE hash=?", ticket.hash);
     return ticket;
   }
 
@@ -124,7 +302,8 @@ class Membership {
       const login = identity(name);
       check(!this.db.one("SELECT 1 FROM members WHERE login=?", login), "duplicate_member", 409);
       const id = opaqueId();
-      this.db.run("INSERT INTO members VALUES(?,?,?,'member',1,1,NULL,?)", id, name, login, Date.now());
+      this.db.run("INSERT INTO members(id,name,login,role,active,revision,key_hash,created) VALUES(?,?,?,'member',1,1,NULL,?)",
+        id, name, login, Date.now());
       this.bump();
       this.db.audit(actor.id, "invite", id);
       return { id, name, ...this.issueCode(actor.id, id, "invite") };
@@ -134,95 +313,123 @@ class Membership {
     exact(body, ["name","code"]);
     const login = identity(body.name);
     return this.db.write(() => {
-      const ticket = this.redeem("invite", body.code);
+      const ticket = this.inspectInvitation("invite", body.code);
       const row = this.db.one("SELECT * FROM members WHERE id=? AND login=? AND active=1 AND key_hash IS NULL", ticket.subject, login);
       check(row, "bad_invite", 401);
+      // A lost reply must not consume the invitation. A retry replaces the
+      // previous candidate and only a digest is ever stored.
       const key = issue("member", this.id);
-      this.db.run("UPDATE members SET key_hash=?, revision=revision+1 WHERE id=?", digest(key), row.id);
-      this.bump();
-      this.db.audit(row.id, "join");
-      return { key, name: row.name };
+      const expires = Math.min(ticket.expires, Date.now() + CLAIM_LIFETIME);
+      this.db.run("DELETE FROM member_claims WHERE member=?", row.id);
+      this.db.run("INSERT INTO member_claims(member,member_rev,invite,key_hash,expires) VALUES(?,?,?,?,?)",
+        row.id, row.revision, ticket.hash, digest(key), expires);
+      this.db.audit(null, "prepare_join", row.id);
+      return { key, name: row.name, expires };
     });
   }
 
-  affectedProjects(actor, member) {
-    requireAdmin(actor);
-    return this.db.all(`SELECT DISTINCT project FROM jobs
-      WHERE (member=? OR approver=?) AND state IN ('queued','approval','running')`, member, member).map(row => row.project);
+  checkImpact(id, expected, outcome) {
+    exact(expected, ["queued", "running", "revision"]);
+    const current = this.db.one("SELECT " + workCounts + " FROM members m WHERE m.id=?", id);
+    check(current.work_revision === expected.revision && current.running === expected.running &&
+      current.queued === expected.queued, "conflict", 409);
+    // Capture the original audience while still inside the same transaction.
+    outcome.affected = this.db.all(`SELECT project,member,thread,state FROM jobs
+      WHERE (member=? OR approver=?) AND state IN ('queued','approval','running')`, id, id);
   }
 
-  checkImpact(id, expected) {
-    if (expected === undefined) return;
-    exact(expected, ["queued", "running"]);
-    const current = this.db.one(`SELECT count(*) AS affected, count(*) FILTER(WHERE state='running') AS running
-      FROM jobs WHERE (member=? OR approver=?) AND state IN ('queued','approval','running')`, id, id);
-    check(current.running === expected.running && current.affected === expected.running + expected.queued, "conflict", 409);
-  }
-
-  invalidate(id, credentials) {
+  invalidate(id, credentials, outcome = {}) {
     this.db.run("DELETE FROM logins WHERE member=?", id);
+    this.db.run("DELETE FROM member_claims WHERE member=?", id);
+    this.db.run("UPDATE jobs SET rejection_reason=NULL WHERE member=? AND state='rejected' AND rejection_reason IS NOT NULL", id);
     if (credentials) this.db.run("DELETE FROM invitations WHERE subject=? OR issuer=?", id, id);
     // Never revive a pre-change task after a regrant. The author of a
     // request interrupted by a reviewer's access change can see the outcome.
     this.db.run(`UPDATE jobs SET state=CASE WHEN state='running' OR approver=? THEN 'interrupted' ELSE 'blocked' END,
-        prompt=CASE WHEN member=? THEN '' ELSE prompt END
+        issue='permissions_changed',prompt=CASE WHEN member=? THEN '' ELSE prompt END
       WHERE (member=? OR approver=?) AND state IN ('queued','approval','running')`, id, id, id, id);
     this.db.run("UPDATE members SET revision=revision+1 WHERE id=?", id);
+    // A project contact must remain active and explicitly authorized.
+    outcome.clearedOwners = this.db.all(`UPDATE projects SET owner=NULL WHERE owner=? AND NOT EXISTS (
+      SELECT 1 FROM members m JOIN grants g ON g.member=m.id WHERE m.id=? AND m.active=1
+        AND m.key_hash IS NOT NULL AND (g.bits&1)=1 AND g.project=projects.id
+    ) RETURNING id`, id, id).map(row => row.id);
   }
   protectAdmins() {
     check(this.db.one("SELECT 1 FROM members WHERE active=1 AND role='admin' AND key_hash IS NOT NULL"), "last_admin", 409);
   }
-  edit(actor, id, body) {
-    exact(body, ["version","proof","role","active","grants","impact"]);
+  edit(actor, id, body, outcome = {}) {
+    exact(body, ["version","proof","role","active","grantChanges","impact"]);
     return this.db.write(() => {
       this.guard(actor, body);
       const old = this.db.one("SELECT * FROM members WHERE id=?", id);
       check(old, "missing", 404);
-      this.checkImpact(id, body.impact);
+      this.checkImpact(id, body.impact, outcome);
       check(typeof body.active === "boolean" && ["admin","member"].includes(body.role));
+      const previous = this.reviewerProjects(id);
+      let grantUpdates = 0;
+      if (!body.active || !old.active) {
+        // Suspension retires access. Re-enrolling an old, disabled profile
+        // must never revive a grant left over from an earlier installation.
+        grantUpdates += this.db.run("DELETE FROM grants WHERE member=?", id).changes;
+      }
       const self = actor.id === id;
       if (self) {
-        check(body.grants === undefined && !(body.role === "admin" && old.role !== "admin"), "self_grant", 403);
-      } else if (body.grants !== undefined) {
-        check(body.grants && Object.getPrototypeOf(body.grants) === Object.prototype);
-        const entries = Object.entries(body.grants);
-        this.db.run("DELETE FROM grants WHERE member=?", id);
+        check(body.grantChanges === undefined && !(body.role === "admin" && old.role !== "admin"), "self_grant", 403);
+      } else if (body.grantChanges !== undefined) {
+        check(body.grantChanges && Object.getPrototypeOf(body.grantChanges) === Object.prototype);
+        const entries = Object.entries(body.grantChanges);
+        check(body.active || !entries.length);
+        // Only explicitly changed projects are included. Unseen pages are preserved.
         for (const [project, bits] of entries) {
           check(this.db.one("SELECT 1 FROM projects WHERE id=? AND active=1 AND host_hash IS NOT NULL", project), "missing", 404);
-          if (checkedMask(bits)) this.db.run("INSERT INTO grants VALUES(?,?,?)", id, project, bits);
+          if (checkedMask(bits)) grantUpdates += this.db.run(`INSERT INTO grants VALUES(?,?,?)
+            ON CONFLICT(member,project) DO UPDATE SET bits=excluded.bits WHERE grants.bits!=excluded.bits`, id, project, bits).changes;
+          else grantUpdates += this.db.run("DELETE FROM grants WHERE member=? AND project=?", id, project).changes;
         }
       }
       const enabled = Number(body.active);
+      const role = enabled ? body.role : "member";
+      // A form or an API client may submit the current grants unchanged.
+      // Do not interrupt an in-flight model turn or end logins in that case.
+      if (!grantUpdates && enabled === old.active && role === old.role) {
+        outcome.unchanged = true;
+        return { invitation: null };
+      }
       this.db.run(`UPDATE members SET role=?,active=?,key_hash=CASE WHEN ? THEN key_hash ELSE NULL END WHERE id=?`,
-        body.role, enabled, enabled, id);
+        role, enabled, enabled, id);
       this.protectAdmins();
-      this.invalidate(id, !enabled || !old.active);
-      if (old.role !== body.role) this.db.run("DELETE FROM invitations WHERE issuer=?", id);
+      this.invalidate(id, !enabled || !old.active, outcome);
+      outcome.reviewCoverage = previous.symmetricDifference(this.reviewerProjects(id));
+      for (const project of outcome.clearedOwners) this.db.audit(actor.id, "clear_owner", project, id);
+      if (old.role !== role) this.db.run("DELETE FROM invitations WHERE issuer=?", id);
       this.bump();
       this.db.audit(actor.id, enabled ? "permissions" : "disable", id);
       // Re-enabling is a new enrollment. Never make an old credential valid again.
-      return enabled && !old.active ? { name: old.name, ...this.issueCode(actor.id, id, "invite") } : {};
+      return { invitation: enabled && !old.active ? { id, name: old.name, ...this.issueCode(actor.id, id, "invite") } : null };
     });
   }
-  reset(actor, id, body) {
+  reset(actor, id, body, outcome = {}) {
     exact(body, ["version","proof","impact"]);
     return this.db.write(() => {
       this.guard(actor, body);
       check(actor.id !== id, "self_reset", 403);
       const member = this.db.one("SELECT * FROM members WHERE id=? AND active=1", id);
       check(member, "missing", 404);
-      this.checkImpact(id, body.impact);
+      this.checkImpact(id, body.impact, outcome);
+      outcome.reviewCoverage = this.reviewerProjects(id);
       this.db.run("UPDATE members SET key_hash=NULL WHERE id=?", id);
       this.protectAdmins();
-      this.invalidate(id, true);
+      this.invalidate(id, true, outcome);
+      for (const project of outcome.clearedOwners) this.db.audit(actor.id, "clear_owner", project, id);
       this.bump();
       this.db.audit(actor.id, "reset_key", id);
-      return { name: member.name, ...this.issueCode(actor.id, id, "invite") };
+      return { id, name: member.name, ...this.issueCode(actor.id, id, "invite") };
     });
   }
 
   // Access to the local operator account is required. Never expose over HTTP.
-  recover(adminName) {
+  recover(adminName, saveKey) {
     return this.db.write(() => {
       const member = this.db.one("SELECT * FROM members WHERE login=?", identity(adminName));
       check(enabledAdmin(member), "missing", 404);
@@ -231,9 +438,10 @@ class Membership {
       this.invalidate(member.id, true);
       this.bump();
       this.db.audit(null, "recovery", member.id);
+      saveKey?.(key);
       return key;
     });
   }
 }
 
-module.exports = { Membership, projectInfo, requireAdmin };
+module.exports = { Membership, projectInfo, grantedProject, requireAdmin };

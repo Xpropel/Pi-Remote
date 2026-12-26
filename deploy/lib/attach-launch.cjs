@@ -186,11 +186,27 @@ function findSessionFileAnywhere(root, sessionId, platform = HOST_PLATFORM) {
 function readSessionHeader(file) {
   let fd = null;
   try {
-    fd = fs.openSync(file, "r");
-    const buf = Buffer.alloc(4096);
-    const n = fs.readSync(fd, buf, 0, buf.length, 0);
-    const line = buf.slice(0, n).toString("utf8").split(/\r?\n/, 1)[0];
-    const header = JSON.parse(line);
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
+    const info = fs.fstatSync(fd);
+    if (!info.isFile() || info.nlink !== 1) return null;
+    const maximum = Math.min(64 * 1024, info.size);
+    let buf = Buffer.allocUnsafe(Math.min(512, maximum));
+    let length = 0;
+    while (length < maximum) {
+      const read = fs.readSync(fd, buf, length, buf.length - length, length);
+      if (!read) return null;
+      const newline = buf.subarray(length, length + read).indexOf(10);
+      length += newline >= 0 ? newline : read;
+      if (newline >= 0) break;
+      if (length === maximum && length < info.size) return null;
+      if (length === buf.length && length < maximum) {
+        const larger = Buffer.allocUnsafe(maximum);
+        buf.copy(larger, 0, 0, length);
+        buf = larger;
+      }
+    }
+    const line = buf.subarray(0, length).toString("utf8");
+    const header = JSON.parse(line.replace(/^\uFEFF/, ""));
     return header && typeof header === "object" ? header : null;
   } catch {
     return null;
@@ -358,16 +374,36 @@ function deleteLikePi(file, platform = HOST_PLATFORM, environ = process.env, req
   }
 }
 
-/** session_archive payload carries only body summary: strip local paths and file metadata. */
+/** Copy only viewer-facing metadata and visible text. Raw Pi entries can
+ * contain tool data, untrusted fields and local paths. */
 function archiveBody(archive) {
-  const session = { ...archive };
-  delete session.path;
-  delete session.modified;
-  delete session.sizeBytes;
-  delete session.createdAt;
-  delete session.updatedAt;
-  delete session.parentSession;
-  return session;
+  const count = value => Number.isSafeInteger(value) && value >= 0;
+  const model = archive.lastModel;
+  const messages = [];
+  for (const entry of archive.messages || []) {
+    if (!entry || (entry.role !== "user" && entry.role !== "assistant") || typeof entry.text !== "string") continue;
+    messages.push({
+      id: typeof entry.id === "string" ? entry.id : String(messages.length),
+      role: entry.role, text: entry.text,
+      ...(count(entry.timestamp) && { timestamp: entry.timestamp }),
+    });
+  }
+  return {
+    id: archive.id,
+    name: typeof archive.name === "string" ? archive.name : null,
+    ...(typeof archive.cwd === "string" && { cwd: archive.cwd }),
+    firstMessage: typeof archive.firstMessage === "string" && archive.firstMessage ? archive.firstMessage : null,
+    ...(count(archive.messageCount) && { messageCount: archive.messageCount }),
+    ...(typeof model?.modelId === "string" && model.modelId && { lastModel: {
+      modelId: model.modelId,
+      ...(typeof model.provider === "string" && { provider: model.provider }),
+      ...(typeof model.name === "string" && { name: model.name }),
+    } }),
+    ...(typeof archive.lastThinkingLevel === "string" && { lastThinkingLevel: archive.lastThinkingLevel }),
+    ...(typeof archive.truncated === "boolean" && { truncated: archive.truncated }),
+    ...(count(archive.omitted) && { omitted: archive.omitted }),
+    messages,
+  };
 }
 
 /**
@@ -384,9 +420,20 @@ function sealAckText(ack, text) {
   return Buffer.concat([nonce, ct, cipher.getAuthTag()]).toString("base64");
 }
 
+// Only authenticated bytes can reach JSON parsing. Callers must still
+// verify the expected operation, device, selection and request binding.
+function openAckJson(ack, ct) {
+  const bytes = Buffer.from(ct, "base64");
+  if (bytes.length <= 28 || bytes.toString("base64") !== ct) throw new Error("Invalid sealed payload");
+  const cipher = crypto.createDecipheriv("aes-256-gcm", ack, bytes.subarray(0, 12));
+  cipher.setAuthTag(bytes.subarray(-16));
+  const raw = Buffer.concat([cipher.update(bytes.subarray(12, -16)), cipher.final()]);
+  return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw));
+}
+
 /**
  * Crypto Phase 3: the on-the-wire form of a session_archive payload.
- * Without an ACK (legacy token device) this is exactly archiveBody(archive),
+ * For a plaintext device this is exactly archiveBody(archive),
  * byte for byte. With an ACK the body travels as one whole sealed blob
  * (design 4.1: the archive body is content, relay only forwards/caches
  * ciphertext): a session-level { enc:1, ct } whose plaintext is the JSON of
@@ -434,7 +481,7 @@ function archiveWireBody(archive, ack, maxBytes = 200 * 1024) {
  * Without an ACK this is exactly manifestRow(archive), byte for byte. With
  * an ACK the preview is a body slice (design 4.1), so it must not cross in
  * plaintext: it travels as an ACK-level envelope in firstMessageEnc -- the
- * same field and shape the extension's manifest rows use -- and the
+ * dedicated field that the relay stores for a sealed preview -- and the
  * plaintext firstMessage is nulled. The rest of the row is tier-b metadata
  * and stays in the clear.
  */
@@ -443,24 +490,8 @@ function manifestWireRow(archive, ack) {
   if (!ack) return row;
   if (typeof row.firstMessage === "string" && row.firstMessage) {
     row.firstMessageEnc = { enc: 1, ct: sealAckText(ack, row.firstMessage) };
-    row.firstMessage = null;
   }
-  return row;
-}
-
-/**
- * P1-4: Include unreadable session files in the scope:"device" full manifest so relay reconciliation
- * does not tombstone and delete a file that still exists on disk.
- * P9 R2 BUG-2: Emit only id / path / updatedAt (leave other fields undefined so relay preserves old metadata).
- * P9 R3 R3-1: Set updatedAt to the file's real mtime so the session doesn't jump to the top as "just now".
- */
-function fallbackManifestRow(file, id, mtimeMs) {
-  const row = {
-    id: String(id),
-    path: String(file || ""),
-  };
-  const updatedAt = Number(mtimeMs);
-  if (Number.isFinite(updatedAt) && updatedAt > 0) row.updatedAt = updatedAt;
+  row.firstMessage = null;
   return row;
 }
 
@@ -581,11 +612,25 @@ function shellLaunchEnv(entries, home, env) {
   }
   const privateEntries = [];
   const visible = [];
+  // tmux preserves the complete pane command. A newly added environment
+  // option must never become visible there by default.
+  const publicKeys = new Set([
+    "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR", "PI_REMOTE_RELAY", "PI_REMOTE_ACCOUNT",
+    "PI_REMOTE_DEVICE_ID", "PI_REMOTE_DEVICE_NAME", "PI_REMOTE_LABEL", "PI_REMOTE_PROJECTS",
+    "PI_REMOTE_SESSION_ACCESS", "PI_REMOTE_ATTACH_FILE", "PI_REMOTE_ALWAYS_ONLINE", "PI_REMOTE_LAUNCHER",
+    "PI_REMOTE_PI_BIN", "PI_REMOTE_IDLE_TIMEOUT_MINUTES", "PI_REMOTE_PI_ENV_FILE", "PI_REMOTE_PROFILE_BOUND",
+    "PI_REMOTE_DISABLE_SHELL", "PI_REMOTE_ALLOW_BASH", "PI_REMOTE_ALLOW_SHELL",
+  ]);
   for (const [key, value] of entries) {
-    if (key === "PI_REMOTE_TOKEN" || key === "PI_REMOTE_DEVICE_TOKEN" ||
+    if (value.includes("\0")) throw new Error("Invalid launcher setting");
+    if (key === "PI_REMOTE_LAUNCH_ID" || key === "PI_REMOTE_DEVICE_KEY_FILE") {
+      // These are selected by the current process, never inherited from
+      // a previous tmux environment or reconstructed from a relative path.
+      privateEntries.push(key + "\0" + value + "\0");
+    } else if (key === "PI_REMOTE_TOKEN" || key === "PI_REMOTE_DEVICE_TOKEN" ||
         (key === "PI_REMOTE_RELAY" && /[?@#]/.test(value))) {
       if (local[key] !== value) privateEntries.push(key + "\0" + value + "\0");
-    } else {
+    } else if (publicKeys.has(key)) {
       visible.push([key, value]);
     }
   }
@@ -622,7 +667,7 @@ function windowLaunchValues(context) {
   const env = context.env;
   const allowed = [
     "RELAY", "TOKEN", "DEVICE_TOKEN", "DEVICE_ID", "DEVICE_NAME", "ACCOUNT",
-    "PROJECTS", "BROWSE_ROOTS", "LABEL", "ALWAYS_ONLINE", "KEEP_AWAKE",
+    "PROJECTS", "SESSION_ACCESS", "BROWSE_ROOTS", "LABEL", "ALWAYS_ONLINE", "KEEP_AWAKE",
     "LAUNCHER", "TERMINAL_APP", "IDLE_TIMEOUT_MINUTES", "LAUNCH_WAIT_MS",
     "LIBRARY_RESCAN_MS", "VIEWER_PORT", "PI_BIN", "DEVICE_KEY_FILE", "ATTACH_FILE",
     "NPM_REGISTRY", "RELEASE_API", "ALLOW_BASH", "DISABLE_SHELL",
@@ -808,13 +853,15 @@ function buildSpawnSpec({ cwd, sessionPath, emptySessionId, startPi, platform = 
  *   browse   { roots } allowed browse roots; empty array disables browsing
  *   features declared subset including session.files / fs.browse (relay also derives from auth caps)
  */
-function deviceRegisterFrame({ accountId, deviceId, deviceName, projects, windowExpiresAt, platform = HOST_PLATFORM, trash = false, browse = null, features = null }) {
+function deviceRegisterFrame({ accountId, deviceId, deviceName, projects, sessionAccess = "all", windowExpiresAt, platform = HOST_PLATFORM, trash = false, browse = null, features = null, requiresSealedContent = false }) {
   const device = {
     id: deviceId,
     name: deviceName || defaultDeviceName(platform),
     platform: platformId(platform),
     projects: Array.isArray(projects) ? projects.slice() : [],
+    sessionAccess,
     trash: !!trash,
+    requiresSealedContent: !!requiresSealedContent,
     windowExpiresAt,
   };
   if (browse && Array.isArray(browse.roots)) device.browse = { roots: browse.roots.slice() };
@@ -854,7 +901,7 @@ function viewerUrlFromRelay(relay, viewerPort) {
 
 function statusText({ connected, reconnecting, activeCount, viewer, authMode, keepAwake }) {
   const head = connected
-    ? `Device connected · ${activeCount} active session${activeCount === 1 ? "" : "s"}${authMode === "legacy" ? " · shared token (pairing recommended)" : ""}${keepAwake ? " · keep awake" : ""}`
+    ? `Device connected · ${activeCount} active session${activeCount === 1 ? "" : "s"}${authMode === "shared" ? " · shared token (pairing recommended)" : ""}${keepAwake ? " · keep awake" : ""}`
     : reconnecting
       ? "Reconnecting..."
       : "Connecting...";
@@ -908,9 +955,9 @@ module.exports = {
   deleteLikePi,
   archiveBody,
   sealAckText,
+  openAckJson,
   archiveWireBody,
   manifestWireRow,
-  fallbackManifestRow,
   resolveLauncher,
   hiddenLogPath,
   shellQuote,

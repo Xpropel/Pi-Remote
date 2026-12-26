@@ -24,8 +24,7 @@ import {
   BODY_SEARCH_QUERY_MIN,
   SEARCH_DEBOUNCE_MS,
   bodySearchErrorText,
-  bodySearchPageOf,
-  bodySearchTruncatedText,
+  contentCoverage,
   highlightParts,
   searchCountLabel,
   searchSessions,
@@ -232,65 +231,28 @@ test("search: case-insensitive match on title, cwd, and firstMessage; ignores ab
   assert.equal(searchCountLabel(5), "Found 5 sessions")
 })
 
-test("body search: response normalization, honest truncation, distinct error states (R4-2)", () => {
-  const proto = JSON.parse(source("../protocol/v4.json"))
-  assert.equal(BODY_SEARCH_QUERY_MIN, proto.limits.bodySearchQueryMin, "UI mirrors protocol limits")
+test("device content search advertises the same bounds as v5, including partial and skipped files", () => {
+  const proto = JSON.parse(source("../protocol/v5.json"))
+  assert.equal(BODY_SEARCH_QUERY_MIN, proto.limits.bodySearchQueryMin)
   assert.equal(BODY_SEARCH_QUERY_MAX, proto.limits.bodySearchQueryMax)
-
-  const page = bodySearchPageOf({
-    query: "amethyst",
-    results: [
-      {
-        session: "/s/one.jsonl",
-        id: "one",
-        title: "Session One",
-        cwd: "/work",
-        mtime: 123,
-        matchCount: 3,
-        snippets: [{ text: "before amethyst after", entryId: "e1" }, { text: "snippet without id" }, { bad: true }, "junk"],
-      },
-      { session: "", id: "ghost" },
-      "junk",
-    ],
-    truncated: true,
-    scannedFiles: 7,
-    totalFiles: 12,
-  })
-  assert.equal(page.query, "amethyst")
-  assert.equal(page.results.length, 1, "malformed entries are dropped")
-  assert.equal(page.results[0].id, "one")
-  assert.equal(page.results[0].matchCount, 3)
-  assert.deepEqual(page.results[0].snippets, [
-    { text: "before amethyst after", entryId: "e1" },
-    { text: "snippet without id" },
-  ])
-  assert.equal(page.truncated, true)
-  assert.equal(bodySearchTruncatedText(page), "Scanned 7/12 session files; results may be incomplete")
-  assert.equal(bodySearchPageOf(null), null)
-  assert.equal(bodySearchPageOf({ query: "x" }), null)
-  assert.equal(bodySearchPageOf({ query: "x", results: "nope" }), null)
-
-  // Three failure states stay distinct: offline / no active session / timeout
-  const offline = bodySearchErrorText("device_offline", "Device not connected")
-  const noSession = bodySearchErrorText("device_no_active_session", "No running session")
-  const timeout = bodySearchErrorText("timeout", "Timed out")
-  assert.match(offline, /not connected/i)
-  assert.match(noSession, /No session is running/i)
-  assert.match(timeout, /timed out/i)
-  assert.notEqual(offline, noSession)
-  assert.notEqual(offline, timeout)
-  assert.notEqual(noSession, timeout)
-  assert.equal(bodySearchErrorText("result_unknown", "No response"), timeout, "lost channel maps to timeout copy")
-  assert.match(bodySearchErrorText("server_error", "Server raw text"), /Server raw text/, "unknown code falls back to server message")
+  assert.equal(contentCoverage({ scannedFiles: 7, partialFiles: 2, skippedFiles: 3, totalFiles: 12 }),
+    "Searched 7 of 12 files · 2 partially searched · 3 skipped")
+  assert.match(bodySearchErrorText("device_offline", ""), /not connected/i)
+  assert.match(bodySearchErrorText("timeout", ""), /timed out/i)
+  assert.match(bodySearchErrorText("stale_cursor", ""), /again/i)
+  assert.match(bodySearchErrorText("crypto_required", ""), /content key/i)
 })
 
-test("body search wiring guard: routes through useRelay seam, highlights as plain text without HTML injection (R4-2)", () => {
-  const useRelayTs = source("../ui/src/relay/useRelay.ts")
-  assert.match(useRelayTs, /searchSessionBodies/, "useRelay exposes searchSessionBodies seam")
-  assert.match(useRelayTs, /runDeviceCommand\(deviceId, "search_session_bodies", \{ query \}\)/, "uses device command channel")
-  const searchContainer = source("../ui/src/pi/containers/SearchContainer.tsx")
-  assert.match(searchContainer, /const searchBodies = relay\.searchSessionBodies\b/, "body search calls useRelay seam")
-  assert.equal(searchContainer.includes("dangerouslySetInnerHTML"), false, "snippets must never inject HTML")
+test("message results are rendered as text by each search surface", () => {
+  const sourceFiles = [
+    "pi/sidebar/components/SidebarSearchOverlay.tsx", "pi/mobile/MobileSearchPage.tsx",
+    "components/pi/composer/PiCommandPalette.tsx",
+  ]
+  for (const path of sourceFiles) {
+    const view = source("../ui/src/" + path)
+    assert.match(view, /hit\.snippet/)
+    assert.doesNotMatch(view, /dangerouslySetInnerHTML/)
+  }
 })
 
 test("search highlighting: marks matched spans without altering original casing", () => {

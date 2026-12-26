@@ -69,6 +69,7 @@ export const BLOCKED_PLACEHOLDER = t("Input disabled")
 /** Max input height (ComposerCard.tsx INPUT_MAX_HEIGHT_PHONE / INPUT_MAX_HEIGHT); scrolls inside beyond this */
 const INPUT_MAX_PHONE = 132
 const INPUT_MAX_DESKTOP = 200
+const NATIVE_AUTO_SIZE = typeof CSS !== "undefined" && CSS.supports("field-sizing", "content")
 /** Max slash / @ menu height: 288 inside visual viewport with mobile keyboard open, 360 on desktop (design slash-menu) */
 const ASSIST_MAX_PHONE = 288
 const ASSIST_MAX_DESKTOP = 360
@@ -392,7 +393,6 @@ export function PiFollowUpComposer({
     under.scrollTop = el.scrollTop
     under.scrollLeft = el.scrollLeft
   }
-  useLayoutEffect(syncPills)
   // P6.3 (design section 4.2 item 7): with mobile keyboard open (menusAsSheet false), + / model render as a popover above input (KeyboardMenu) without stealing focus;
   // when keyboard closes, return to container sheet. Desktop stays anchored menu (PiCMenu).
   const popoverMenus = !isStatic && phone && !sheetMenus
@@ -427,6 +427,7 @@ export function PiFollowUpComposer({
   const twoLayer = (phone && !hideModel) || layered || contentTwoLayer || (!isStatic && textOverflow)
   const twoLayerRef = useRef(twoLayer)
   twoLayerRef.current = twoLayer
+  useLayoutEffect(syncPills, [inlineMentions.length, twoLayer, value])
 
   const syncOverflow = () => {
     if (isStatic || phone) return
@@ -458,7 +459,7 @@ export function PiFollowUpComposer({
   }
 
   useLayoutEffect(() => {
-    syncOverflow()
+    if (typeof ResizeObserver === "undefined") syncOverflow()
   }, [isStatic, phone, value, model.name, model.thinking, btn.ghostStop])
 
   useLayoutEffect(() => {
@@ -467,7 +468,7 @@ export function PiFollowUpComposer({
     const ro = new ResizeObserver(() => {
       syncOverflow()
       const el = inputRef.current
-      if (el && twoLayerRef.current) {
+      if (!NATIVE_AUTO_SIZE && el && twoLayerRef.current) {
         const prevScroll = el.scrollTop
         el.style.height = ""
         el.style.height = `${el.scrollHeight}px`
@@ -475,6 +476,8 @@ export function PiFollowUpComposer({
       }
     })
     ro.observe(root)
+    if (measureRef.current) ro.observe(measureRef.current)
+    if (inputRef.current) ro.observe(inputRef.current)
     return () => ro.disconnect()
   }, [isStatic, phone])
 
@@ -494,7 +497,7 @@ export function PiFollowUpComposer({
   // Two-layer mode auto-grows with content (max 132 / 200, scrolls inside beyond that); single-line mode stays one row
   useLayoutEffect(() => {
     const el = inputRef.current
-    if (isStatic || !el) return
+    if (isStatic || !el || NATIVE_AUTO_SIZE) return
     const prevScroll = el.scrollTop
     el.style.height = ""
     if (twoLayer) {
@@ -893,22 +896,19 @@ export function PiFollowUpComposer({
           inputText(variant),
           reasonHint ? "placeholder:text-[color:var(--cw-pi-text-secondary,var(--cw-text-3))]" : "placeholder:text-(--cw-text-4)",
           // Single-line pill input is only one line high (22): add 11px top/bottom padding offset by negative margin for a 44px tap target (section 4.4) without changing pill height or text position
-          twoLayer ? "overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" : "-my-[11px] overflow-hidden py-[11px]",
+          twoLayer ? "[field-sizing:content] min-h-[1lh] overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" : "-my-[11px] overflow-hidden py-[11px]",
           disabled && "cursor-not-allowed",
         )}
         style={{ maxHeight: twoLayer ? (phone ? INPUT_MAX_PHONE : INPUT_MAX_DESKTOP) : undefined }}
       />
-      <span
-        ref={measureRef}
-        aria-hidden="true"
-        data-slot="pi-composer-measure"
-        className={cn(
-          "pointer-events-none invisible absolute top-0 left-0 block h-0 w-0 overflow-hidden p-0 whitespace-pre",
-          inputText(variant),
-        )}
-      >
-        {value}
-      </span>
+      {!phone && (
+        <span aria-hidden="true" className="pointer-events-none invisible absolute top-0 left-0 block h-0 w-0 overflow-hidden">
+          <span ref={measureRef} data-slot="pi-composer-measure"
+            className={cn("block w-max p-0 whitespace-pre", inputText(variant))}>
+            {value}
+          </span>
+        </span>
+      )}
     </div>
   )
 

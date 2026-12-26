@@ -1,12 +1,12 @@
 "use strict";
 
+const { createHmac } = require("node:crypto");
 const { Projects } = require("./projects");
-const { check, exact, requestId, opaqueId, permits, digest } = require("./access");
+const { check, exact, text, requestId, opaqueId, permits, digest, matches } = require("./access");
 
-const PROMPT_BYTES = 32 * 1024;
-const RESPONSE_BYTES = 192 * 1024;
-const CONTEXT_BYTES = 96 * 1024;
-const WINDOW_BYTES = 512 * 1024;
+const { page } = require("./pages");
+const { limits, prompt, reply } = require("./protocol/models.mjs");
+const { promptBytes: PROMPT_BYTES, responseBytes: RESPONSE_BYTES, contextBytes: CONTEXT_BYTES } = limits;
 
 function sliceUtf8Start(str, maxBytes) {
   if (maxBytes <= 0) return "";
@@ -24,6 +24,15 @@ function fitContextBody(body, maxBytes) {
   return sliceUtf8Start(body, maxBytes - markerBytes) + marker;
 }
 
+// The per-task random seed stays in SQLite. A reviewer must retrieve the
+// complete prompt under their own current authority. Signing in again can
+// recover the same confirmation and decision receipt after a lost response.
+function reviewConfirmation(seed, actor, task, revision) {
+  return createHmac("sha256", Buffer.from(seed, "hex"))
+    .update(JSON.stringify([actor.id, actor.revision, task, revision]))
+    .digest("hex").slice(0, 32);
+}
+
 function allowed(db, id, revision, project, right) {
   const grant = db.one(`SELECT g.bits FROM members m JOIN grants g ON g.member=m.id
     WHERE m.id=? AND m.revision=? AND m.active=1 AND m.key_hash IS NOT NULL AND g.project=?`, id, revision, project);
@@ -39,51 +48,70 @@ function live(db, job) {
 }
 
 class TeamStore extends Projects {
-  history(actor, id, { before = Number.MAX_SAFE_INTEGER, after, compact } = {}) {
+  history(actor, id, query = {}) {
     const { thread } = this.thread(actor, id);
-    // A feed request returns the newest part of the interval (after, before).
-    // When more=true a client can bridge the gap using the first returned seq.
-    // Iterate so a short page never materializes 40 oversized replies first.
-    const rows = [];
+    const { before, after, since } = query;
+    const lower = Number(after ?? since ?? 0);
+    const upper = Number(before ?? Number.MAX_SAFE_INTEGER);
+    const forward = after !== undefined;
+    // HTTP pages contain complete messages. A tail uses the newest part of
+    // (since, +inf), while both navigation directions stay nearest the cursor.
+    const items = [];
     let bytes = 0, more = false;
-    for (const row of this.db.iterate(`SELECT seq,role,author,body,created,job,stop_reason AS stopReason FROM messages
-      WHERE thread=? AND seq>? AND seq<? ORDER BY seq DESC LIMIT 41`, id, after ?? 0, before)) {
-      if (compact || after !== undefined) bytes += Buffer.byteLength(row.body);
-      if (rows.length === 40 || bytes > WINDOW_BYTES) { more = true; break; }
+    const order = forward ? "ASC" : "DESC";
+    for (const row of this.db.iterate(`SELECT seq,role,author,body,created,job AS taskId,stop_reason AS stopReason
+      FROM messages WHERE thread=? AND seq>? AND seq<? ORDER BY seq ${order} LIMIT ?`, id, lower, upper, limits.page + 1)) {
+      bytes += Buffer.byteLength(row.body);
+      if (items.length === limits.page || bytes > limits.historyBytes) { more = true; break; }
       if (row.stopReason == null) delete row.stopReason;
-      rows.push(row);
+      items.push(row);
     }
+    if (!forward) items.reverse();
+    const first = items[0], last = items.at(-1);
+    const newer = forward ? more : before && last &&
+      this.db.one("SELECT 1 FROM messages WHERE thread=? AND seq>? LIMIT 1", id, last.seq);
+    const older = !forward ? more : first &&
+      this.db.one("SELECT 1 FROM messages WHERE thread=? AND seq<? LIMIT 1", id, first.seq);
     const running = this.db.one("SELECT id FROM jobs WHERE thread=? AND state='running'", id);
-    return { thread: { id, project: thread.project, title: thread.title }, messages: rows.reverse(), more, running: running?.id ?? null };
+    return {
+      thread: { id, projectId: thread.project, title: thread.title }, items, running: running?.id ?? null,
+      page: { next: older ? String(first.seq) : null, previous: newer ? String(last.seq) : null },
+    };
   }
 
   submit(actor, threadId, body, outcome = {}) {
-    exact(body, ["message","request","due","projectRevision"]);
+    exact(body, ["message","operationId","due","projectRevision"]);
     const due = body.due ?? null;
     check(due === null || (Number.isSafeInteger(due) && due > 0 && due <= 8640000000000000));
-    requestId(body.request);
-    check(typeof body.message === "string" && body.message.trim() && Buffer.byteLength(body.message) <= PROMPT_BYTES && !body.message.includes("\0"), "bad_message");
+    requestId(body.operationId);
+    check(prompt.is(body.message) && body.message.trim(), "bad_message");
     const message = body.message.trim();
     const fingerprint = digest(JSON.stringify([threadId, message, due]));
     return this.db.write(() => {
       const { project } = this.thread(actor, threadId, due ? "schedule" : "prompt");
       this.checkRevision(project, body.projectRevision);
-      const prior = this.db.one("SELECT * FROM jobs WHERE member=? AND request=?", actor.id, body.request);
+      outcome.project = project.id;
+      const prior = this.db.one(`SELECT id,state,revision,fingerprint,member_rev,project_rev FROM jobs
+        WHERE member=? AND request=?`, actor.id, body.operationId);
       if (prior) {
         check(prior.fingerprint === fingerprint && prior.member_rev === actor.revision && prior.project_rev === project.revision, "conflict", 409);
         outcome.replayed = true;
-        return { id: prior.id, state: prior.state };
+        return { id: prior.id, state: prior.state, revision: prior.revision };
       }
       const now = Date.now();
       check(!due || due > now, "past_due");
       const count = this.db.one("SELECT count(*) AS n FROM jobs WHERE member=? AND state IN ('queued','approval','running')", actor.id);
-      check(count.n < 100, "queue_full", 409);
+      check(count.n < limits.active, "queue_full", 409);
       const state = project.approval ? "approval" : "queued";
       const id = opaqueId();
-      this.db.run(`INSERT INTO jobs(id,request,fingerprint,member,member_rev,project,project_rev,thread,prompt,due,created,state)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, id, body.request, fingerprint, actor.id, actor.revision, project.id, project.revision, threadId, message, due, now, state);
+      // A truncated list item must not be sufficient to approve unseen text.
+      // The marker is available only with the full, authorized prompt.
+      const reviewId = project.approval && Buffer.byteLength(message) > limits.taskPreviewBytes ? opaqueId() : null;
+      this.db.run(`INSERT INTO jobs(id,request,fingerprint,member,member_rev,project,project_rev,thread,prompt,due,created,state,review_id,updated)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, body.operationId, fingerprint, actor.id, actor.revision,
+        project.id, project.revision, threadId, message, due, now, state, reviewId, now);
       this.db.audit(actor.id, due ? "schedule" : "queue", id);
-      return { id, state };
+      return { id, state, revision: 1 };
     });
   }
 
@@ -103,75 +131,79 @@ class TeamStore extends Projects {
     return this.db.one(`SELECT count(*) AS n FROM jobs j WHERE ${where}`, ...args).n;
   }
 
-  // A member can have at most 100 live jobs across the team. Keep all their
-  // composer statuses, but fetch private prompts only on opening Tasks.
+  // Status-only projection. The composer never needs the queued text.
   taskSummary(actor, projectId) {
     const project = this.project(actor, projectId);
     const { where, args } = this.taskFilter(actor, project, "active");
-    const pending = this.db.all(`SELECT j.id,j.thread,j.state FROM jobs j WHERE ${where}
+    const pending = this.db.all(`SELECT j.id,j.thread AS threadId,j.state,j.revision FROM jobs j WHERE ${where}
       ORDER BY (j.state='running') DESC,j.seq DESC`, ...args);
     const reviews = permits(project.bits, "approve") ? this.taskCount(this.taskFilter(actor, project, "reviews")) : 0;
     const history = this.taskCount(this.taskFilter(actor, project, "history"));
-    return {
-      pending, pendingTotal: pending.length + reviews + history,
-      reviews: { total: reviews }, history: { total: history },
-    };
+    return { projectId, pending, total: pending.length + reviews + history, reviews, history };
   }
 
-  // Original v1 clients expect all active prompts alongside the other pages.
-  taskOverview(actor, projectId) {
-    const project = this.project(actor, projectId);
-    const own = this.taskRows(actor, this.taskFilter(actor, project, "active"));
-    const reviews = permits(project.bits, "approve") ? this.pageFor(actor, project, "reviews")
-      : { items: [], total: 0, next: null };
-    const history = this.pageFor(actor, project, "history");
-    return {
-      pending: [...own, ...reviews.items, ...history.items],
-      pendingTotal: own.length + reviews.total + history.total,
-      reviews: { total: reviews.total, next: reviews.next },
-      history: { total: history.total, next: history.next },
-    };
-  }
-
-  taskPage(actor, projectId, section, cursors) {
+  taskPage(actor, projectId, section, query = {}) {
     check(["active", "reviews", "history"].includes(section));
     const project = this.project(actor, projectId, section === "reviews" ? "approve" : "view");
-    return this.pageFor(actor, project, section, cursors);
-  }
-
-  pageFor(actor, project, section, cursors = {}) {
     const filter = this.taskFilter(actor, project, section);
-    const { where, args } = filter;
-    const { before, after } = cursors;
-    const items = this.taskRows(actor, filter, cursors);
-    const more = items.length > 40;
-    if (more) items.pop();
-    if (after) items.reverse();
-    const first = items[0], last = items.at(-1);
-    const previous = after ? more : before && first && this.db.one(
-      `SELECT 1 FROM jobs j WHERE ${where} AND j.seq>?`, ...args, first.seq);
-    const next = !after ? more : last && this.db.one(
-      `SELECT 1 FROM jobs j WHERE ${where} AND j.seq<?`, ...args, last.seq);
-    const total = !more && !before && !after ? items.length : this.taskCount(filter);
-    return { items, total, next: next ? last.seq : null, previous: previous ? first.seq : null };
+    const result = page(this.db, actor, query, {
+      kind: "tasks", target: [projectId, project.revision, section], args: filter.args,
+      fields: `j.seq,j.id,j.member AS memberId,j.thread AS threadId,j.state,j.revision,j.due,j.created,j.updated,j.issue,
+        substr(j.prompt,1,${limits.taskPreviewBytes}) AS preview,length(CAST(j.prompt AS BLOB)) AS promptBytes,
+        m.name AS author,t.title,j.rejection_reason`,
+      source: `FROM jobs j JOIN members m ON j.member=m.id JOIN threads t ON t.id=j.thread
+        WHERE t.deleted IS NULL AND ${filter.where}`,
+    });
+    const total = !query.before && !query.after && !result.page.next ? result.items.length : this.taskCount(filter);
+    return {
+      ...result, projectId, total,
+      items: result.items.map(({ rejection_reason, ...row }) => ({
+        ...row, own: row.memberId === actor.id, preview: sliceUtf8Start(row.preview, limits.taskPreviewBytes),
+        ...(section === "history" && row.state === "rejected" && rejection_reason ? { rejectionReason: rejection_reason } : {}),
+      })),
+    };
   }
 
-  taskRows(actor, { where, args }, cursors) {
-    const tail = !cursors ? "ORDER BY (j.state='running') DESC,j.seq DESC" : cursors.after
-      ? "AND j.seq>? ORDER BY j.seq ASC LIMIT 41" : "AND j.seq<? ORDER BY j.seq DESC LIMIT 41";
-    return this.db.all(`SELECT j.seq,j.id,j.member,j.thread,j.state,j.due,j.created,j.prompt,m.name AS author,t.title
-      FROM jobs j JOIN members m ON j.member=m.id JOIN threads t ON t.id=j.thread
-      WHERE t.deleted IS NULL AND ${where} ${tail}`,
-      ...args, ...(cursors ? [cursors.before ?? cursors.after ?? Number.MAX_SAFE_INTEGER] : [])).map(row => ({
-        ...row, own: row.member === actor.id,
-      }));
+  task(actor, id) {
+    const row = this.db.one(`SELECT id,member,member_rev,project_rev,project AS projectId,thread AS threadId,
+      state,revision,created,dispatched,due,updated,issue FROM jobs WHERE id=? AND state!='deleted'`, id);
+    check(row, "missing", 404);
+    const { project } = this.thread(actor, row.threadId);
+    const author = row.member === actor.id && row.member_rev === actor.revision;
+    const reviewer = row.state === "approval" && row.member !== actor.id && permits(project.bits, "approve");
+    check(row.project_rev === project.revision && (author || reviewer), "missing", 404);
+    return {
+      id, projectId: row.projectId, threadId: row.threadId, state: row.state, revision: row.revision,
+      created: row.created, dispatched: row.dispatched, due: row.due, updated: row.updated, issue: row.issue,
+    };
+  }
+
+  taskPrompt(actor, taskId, revision) {
+    const task = this.task(actor, taskId);
+    check(task.revision === revision, "conflict", 409);
+    const row = this.db.one("SELECT member,prompt,review_id,rejection_reason FROM jobs WHERE id=?", taskId);
+    check(row.prompt, "missing", 404);
+    return {
+      taskId, revision, projectId: task.projectId, threadId: task.threadId, prompt: row.prompt,
+      reviewId: row.member === actor.id || !row.review_id ? null : reviewConfirmation(row.review_id, actor, taskId, revision),
+      ...(task.state === "rejected" && row.member === actor.id && row.rejection_reason ? { rejectionReason: row.rejection_reason } : {}),
+    };
   }
 
   decide(actor, id, body, outcome = {}) {
-    exact(body, ["action","request"]);
-    if (body.request !== undefined) requestId(body.request);
+    exact(body, ["action","operationId","taskRevision","projectRevision","reviewId","rejectionReason"]);
+    requestId(body.operationId);
     const own = body.action === "cancel" || body.action === "dismiss";
     check(own || ["approve","reject"].includes(body.action));
+    let rejection = null;
+    if (body.rejectionReason !== undefined) {
+      check(body.action === "reject");
+      rejection = text(body.rejectionReason, limits.rejectionUnits);
+      check(!/pt[miehs]1\.[a-f0-9]{32}\./i.test(rejection), "private_content");
+    }
+    // Only the requester may read the reason. Keep a digest for replay
+    // checks after dismissal removes the plaintext.
+    const fingerprint = rejection ? digest(rejection) : null;
     return this.db.write(() => {
       const job = this.db.one("SELECT * FROM jobs WHERE id=?", id);
       check(job, "missing", 404);
@@ -181,12 +213,21 @@ class TeamStore extends Projects {
       if (!own) check(job.member !== actor.id, "self_approval", 403);
       // A lost reply may be retried after dispatch, another action or a
       // restart. Only replay the same decision under the same authority.
-      if (body.request) {
-        const prior = this.db.one("SELECT * FROM decision_requests WHERE member=? AND request=?", actor.id, body.request);
-        if (prior) {
-          check(prior.job === id && prior.action === body.action && prior.member_rev === actor.revision, "conflict", 409);
-          return { state: prior.state };
-        }
+      this.checkRevision(project, body.projectRevision);
+      const prior = this.db.one("SELECT * FROM decision_requests WHERE member=? AND request=?", actor.id, body.operationId);
+      if (prior) {
+        check(prior.job === id && prior.action === body.action && prior.member_rev === actor.revision &&
+          prior.task_rev === body.taskRevision && prior.rejection_hash === fingerprint, "conflict", 409);
+      } else {
+        check(job.revision === body.taskRevision && (own || job.state === "approval"), "conflict", 409);
+      }
+      if (!own && job.review_id) {
+        const marker = reviewConfirmation(job.review_id, actor, id, body.taskRevision);
+        check(matches(body.reviewId, marker), "review_required", 409);
+      } else check(body.reviewId === undefined);
+      if (prior) {
+        outcome.replayed = true;
+        return { id, state: prior.state, revision: prior.task_rev + 1 };
       }
       let state;
       if (own) {
@@ -197,60 +238,84 @@ class TeamStore extends Projects {
           check(["queued","approval","running"].includes(job.state), "conflict", 409);
           state = job.state === "running" ? "interrupted" : "cancelled";
         }
-        this.db.run("UPDATE jobs SET state=?,prompt=CASE WHEN ?='interrupted' THEN prompt ELSE '' END WHERE id=?", state, state, id);
+        this.db.run(`UPDATE jobs SET state=?,issue=?,rejection_reason=NULL,prompt=CASE WHEN ?='interrupted' THEN prompt ELSE '' END
+          WHERE id=?`, state, state === "interrupted" ? "cancelled" : null, state, id);
       } else {
-        check(job.state === "approval", "conflict", 409);
         state = body.action === "approve" ? "queued" : "rejected";
         check(live(this.db, { ...job, approver: actor.id, approver_rev: actor.revision }), "conflict", 409);
-        this.db.run("UPDATE jobs SET state=?,approver=?,approver_rev=? WHERE id=?", state, actor.id, actor.revision, id);
+        this.db.run("UPDATE jobs SET state=?,approver=?,approver_rev=?,rejection_reason=? WHERE id=?",
+          state, actor.id, actor.revision, rejection, id);
       }
-      if (body.request) this.db.run("INSERT INTO decision_requests(member,request,member_rev,job,action,state) VALUES(?,?,?,?,?,?)",
-        actor.id, body.request, actor.revision, id, body.action, state);
+      this.db.run(`INSERT INTO decision_requests(member,request,member_rev,job,action,state,task_rev,rejection_hash)
+        VALUES(?,?,?,?,?,?,?,?)`, actor.id, body.operationId, actor.revision, id, body.action, state, job.revision, fingerprint);
       this.db.audit(actor.id, body.action, id);
       // Only a newly committed transition needs a notification. Keep its
       // original audience separate from the public receipt.
       outcome.changedJob = { project: job.project, thread: job.thread, state: job.state, member: job.member };
-      return { state };
+      return { id, state, revision: job.revision + 1 };
     });
   }
 
   reconcile() {
     return this.db.write(() => {
       // After a relay restart do not repeat requests which could already have run.
-      this.db.run("UPDATE jobs SET state='interrupted' WHERE state='running'");
+      this.db.run("UPDATE jobs SET state='interrupted',issue='server_restart' WHERE state='running'");
       this.db.run("DELETE FROM logins");
       this.expire();
     });
   }
   expire() {
-    const now = Date.now();
-    this.db.run("DELETE FROM invitations WHERE expires<=?", now);
-    return this.db.all(`UPDATE jobs SET state='missed' WHERE due IS NOT NULL AND due<? AND state IN ('queued','approval')
-      RETURNING project,member`, now - 15 * 60_000);
+    const now = Date.now(), cutoff = now - 15 * 60_000;
+    const invitations = this.db.run("DELETE FROM invitations WHERE expires<=?", now).changes;
+    this.db.run("DELETE FROM member_claims WHERE expires<=?", now);
+    const missed = this.db.all(`SELECT id,project,member,state FROM jobs
+      WHERE due IS NOT NULL AND due<? AND state IN ('queued','approval')`, cutoff);
+    if (missed.length) {
+      const apply = () => {
+        this.db.run(`UPDATE jobs SET state='missed'
+          WHERE due IS NOT NULL AND due<? AND state IN ('queued','approval')`, cutoff);
+        for (const job of missed) this.db.audit(null, "missed", job.id);
+      };
+      if (this.db.db.isTransaction) apply();
+      else this.db.write(apply);
+    }
+    return { invitations, missed };
   }
+
+  // Read the head of two ordered indexes. ORDER BY coalesce(due,created)
+  // makes SQLite sort every ready task on every poll of an idle worker.
   candidate(host) {
-    return this.db.one(`SELECT id FROM jobs WHERE project=? AND state='queued' AND (due IS NULL OR due<=?)
-      ORDER BY coalesce(due,created),seq LIMIT 1`, host.id, Date.now());
+    const immediate = this.db.one(`SELECT id,created AS ready,seq FROM jobs INDEXED BY immediate_queue
+      WHERE project=? AND state='queued' AND due IS NULL ORDER BY created,seq LIMIT 1`, host.id);
+    const scheduled = this.db.one(`SELECT id,due AS ready,seq FROM jobs INDEXED BY job_queue
+      WHERE project=? AND state='queued' AND due<=? ORDER BY due,seq LIMIT 1`, host.id, Date.now());
+    if (!immediate) return scheduled;
+    if (!scheduled) return immediate;
+    return immediate.ready < scheduled.ready ||
+      (immediate.ready === scheduled.ready && immediate.seq < scheduled.seq) ? immediate : scheduled;
   }
 
   // Called synchronously on the host's acknowledgement of an offer. The caller
   // forwards the payload in the same turn, without yielding between authorization
   // and handoff. Nothing identifying the conversation is in the offer.
-  dispatch(host, jobId) {
+  dispatch(host, jobId, outcome = {}) {
     return this.db.write(() => {
       if (!this.validHost(host)) return null;
       const job = this.db.one("SELECT * FROM jobs WHERE project=? AND id=? AND state='queued'", host.id, jobId);
       const now = Date.now();
       if (!job || (job.due && job.due > now)) return null;
       if (!live(this.db, job) || (job.due && job.due < now - 15 * 60_000)) {
-        this.db.run("UPDATE jobs SET state=? WHERE id=?", job.due && job.due < now - 15 * 60_000 ? "missed" : "blocked", jobId);
+        const state = job.due && job.due < now - 15 * 60_000 ? "missed" : "blocked";
+        this.db.run("UPDATE jobs SET state=? WHERE id=?", state, jobId);
+        this.db.audit(null, state, jobId);
+        outcome.changedJob = { project: job.project, member: job.member, state: job.state };
         return null;
       }
       if (this.db.one("SELECT 1 FROM jobs WHERE project=? AND state='running'", host.id)) return null;
       const author = this.db.one("SELECT name FROM members WHERE id=?", job.member);
       const history = [];
       let size = 0;
-      for (const row of this.db.all("SELECT role,body FROM messages WHERE thread=? ORDER BY seq DESC LIMIT 24", job.thread)) {
+      for (const row of this.db.iterate("SELECT role,body FROM messages WHERE thread=? ORDER BY seq DESC LIMIT 24", job.thread)) {
         const rowBytes = Buffer.byteLength(row.body);
         if (size + rowBytes > CONTEXT_BYTES) {
           if (history.length === 0) {
@@ -266,15 +331,17 @@ class TeamStore extends Projects {
         job.thread, jobId, author.name, job.prompt, now);
       this.db.run("UPDATE threads SET updated=? WHERE id=?", now, job.thread);
       this.db.audit(job.member, "dispatch", jobId);
-      return { id: job.id, thread: job.thread, message: job.prompt, revision: host.revision, history: history.reverse() };
+      outcome.member = job.member;
+      return { taskId: job.id, threadId: job.thread, message: job.prompt, projectRevision: host.revision, history: history.reverse() };
     });
   }
   running(host, id) {
-    const job = this.db.one("SELECT * FROM jobs WHERE id=? AND project=? AND state='running'", id, host.id);
+    const job = this.db.one(`SELECT id,member,member_rev,approver,approver_rev,project,project_rev,thread,due
+      FROM jobs WHERE id=? AND project=? AND state='running'`, id, host.id);
     return job && this.validHost(host) && live(this.db, job) ? job : null;
   }
 
-  finish(host, id, state, response, stopReason) {
+  finish(host, id, { state, text: response, stopReason, issue }) {
     check(["done","failed","interrupted"].includes(state));
     check(stopReason === undefined || (state === "done" && stopReason === "length"));
     return this.db.write(() => {
@@ -282,12 +349,13 @@ class TeamStore extends Projects {
       if (!job) return false;
       const now = Date.now();
       if (state === "done") {
-        check(typeof response === "string" && response.trim() && Buffer.byteLength(response) <= RESPONSE_BYTES, "bad_message");
+        check(reply.is(response) && response.trim(), "bad_message");
         this.db.run("INSERT INTO messages(thread,job,role,author,body,created,stop_reason) VALUES(?,?,'assistant','Pi',?,?,?)",
           job.thread, id, response, now, stopReason ?? null);
         this.db.run("UPDATE threads SET updated=? WHERE id=?", now, job.thread);
       }
-      this.db.run("UPDATE jobs SET state=?,prompt=CASE WHEN ?='done' THEN '' ELSE prompt END WHERE id=?", state, state, id);
+      const reason = state === "done" ? null : issue ?? (state === "failed" ? "worker_failed" : "worker_interrupted");
+      this.db.run("UPDATE jobs SET state=?,issue=?,prompt=CASE WHEN ?='done' THEN '' ELSE prompt END WHERE id=?", state, reason, state, id);
       this.db.audit(null, state, id);
       return true;
     });

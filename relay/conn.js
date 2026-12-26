@@ -3,7 +3,8 @@
 const crypto = require("node:crypto");
 const { performance } = require("node:perf_hooks");
 const { log } = require("./util");
-const { errorFrame, hasCap, send } = require("./wire");
+const { errorFrame, send } = require("./wire");
+const { refuse } = require("./api/replies");
 
 /** EMA smoothing factor for heartbeat RTT: 0.3 for the new sample, 0.7 for the prior value.
  *  Latency moves slowly; a small factor prevents single-round spikes from swinging the reading
@@ -82,19 +83,13 @@ function attachCommon(ws, config, handlers) {
       const cost = 1 + Math.floor(data.length / 65536);
       if (state.tokens < cost) {
         const type = parsedMessage?.type;
-        const read = state.authed && ((type === "list_rooms" && hasCap(ws, "room.delta")) ||
-          ((type === "get_sessions" || type === "search_sessions" || type === "usage_get") && hasCap(ws, "session.pages")));
-        const id = parsedMessage?.id ?? (read && type === "usage_get" ? parsedMessage.requestId : undefined);
-        const error = errorFrame("rate_limited", "Too many requests", {
-          id: typeof id === "string" ? id : undefined,
-          deviceId: read && typeof parsedMessage.deviceId === "string" ? parsedMessage.deviceId.slice(0, 256) : undefined,
-        });
-        // This read never reached the handler. The bucket, not a fixed
-        // delay, determines when enough tokens can next be available.
-        if (read && cost <= config.rateBurst) {
-          error.retryAfterMs = Math.max(1, Math.ceil((cost - state.tokens) * 1000 / config.ratePerSec));
+        if (state.authed && (type === "query" || type === "mutation")) {
+          const retry = cost <= config.rateBurst ? Math.ceil((cost - state.tokens) * 1000 / config.ratePerSec) : undefined;
+          refuse(ws, parsedMessage, config, "rate_limited", retry);
+        } else {
+          const id = typeof parsedMessage?.id === "string" ? parsedMessage.id.slice(0, 128) : undefined;
+          send(ws, errorFrame("rate_limited", "Too many requests", { id }), config);
         }
-        send(ws, error, config);
         if (!state.rateLogged || now - state.rateLogged > 5000) {
           state.rateLogged = now;
           log("rate limit dropped:", ws._room ? ws._room.id : "(unauthenticated)", "type=" + (parsedMessage ? parsedMessage.type : "bad_json"), "cmd=" + (parsedMessage && parsedMessage.command ? String(parsedMessage.command) : "-"), "left=" + state.tokens.toFixed(1), "cost=" + cost, "len=" + data.length);
@@ -108,7 +103,7 @@ function attachCommon(ws, config, handlers) {
       return;
     }
     try {
-      handlers.onMessage(parsedMessage, data.length);
+      handlers.onMessage(parsedMessage, data.length, data);
     } catch (handlerError) {
       // Log internal error details (with stack) server-side; return only a stable code and generic message to clients.
       log("message handler error:", parsedMessage && parsedMessage.type, "conn=" + (ws._state && ws._state.connId), handlerError && handlerError.stack ? String(handlerError.stack) : handlerError);

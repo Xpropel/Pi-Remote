@@ -1,53 +1,147 @@
-/**
- * Settings > Models & Sessions page styles (consumes only --st-* from tokens.css).
- * Inside provider cards, model rows, "N more", and "Add model" indent under the provider name to clarify hierarchy.
- */
-
-.settings-root .settings-card:has([data-settings-provider]) > .settings-row:not(.settings-row--action):not(.settings-model-provider-row) {
-  padding-left: 24px;
-}
-
-.settings-model-provider-actions {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 6px;
-}
-
-.settings-model-provider {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 10px;
+/* The desktop and phone hosts supply their existing settings card and tokens. */
+.model-catalog {
+  display: flex;
+  flex-direction: column;
   min-width: 0;
-}
-
-.settings-model-provider-name {
+  padding: 14px 16px;
   color: var(--st-text-1);
-  font-size: 13.5px;
-  font-weight: 600;
+  font-size: 13px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
 }
-
-.settings-model-provider-state {
-  display: inline-flex;
+.model-catalog .catalog-filter {
+  display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
+  min-height: 36px;
+  margin: 12px 0 6px;
+  padding: 6px 11px;
+  color: var(--st-text-3);
+  border-radius: var(--st-radius-control);
+  background: var(--st-tint-bg);
+}
+.model-catalog .catalog-filter input {
+  flex: 1;
+  min-width: 0;
+  color: var(--st-text-1);
+  background: transparent;
+  font: inherit;
+  border: none;
+  outline: none;
+}
+.model-catalog .catalog-filter:focus-within,
+.model-catalog :is(button, select):focus-visible,
+.catalog-default:focus-visible {
+  outline: 2px solid var(--st-text-2);
+  outline-offset: 1px;
+}
+.model-catalog .catalog-actions, .model-catalog .catalog-stat, .model-catalog .catalog-alert {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.model-catalog :is(.catalog-btn, select) {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: 5px;
+  min-height: 31px;
+  padding: 5px 10px;
+  color: var(--st-text-2);
+  background: var(--st-tint-bg);
+  border: none;
+  border-radius: var(--st-radius-control);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.model-catalog select option {
+  color: var(--st-text-1);
+  background: var(--st-card-bg);
+}
+.model-catalog .catalog-btn:hover, .model-catalog select:hover {
+  background: var(--st-tint-hover);
+}
+.model-catalog .catalog-more { align-self: center; margin-top: 12px }
+.model-catalog .catalog-stat {
+  justify-content: space-between;
+  padding: 6px 1px 10px;
   color: var(--st-text-3);
   font-size: 12px;
-  font-weight: 400;
 }
-
-.settings-model-add {
-  display: inline-flex;
+.model-catalog .catalog-provider { border-top: 1px solid var(--st-divider) }
+.model-catalog .catalog-model, .model-catalog .catalog-choice, .catalog-default {
+  display: flex;
+  flex-shrink: 0;
   align-items: center;
-  gap: 6px;
+  gap: 11px;
+  width: 100%;
+  min-width: 0;
+  padding: 12px 4px;
+  color: var(--st-text-1);
+  font-size: inherit;
+  text-align: start;
+  background: transparent;
+  border: 0;
 }
+.model-catalog .catalog-model { flex-wrap: wrap }
+.model-catalog .catalog-choice, .catalog-default { cursor: pointer }
+.catalog-default { padding: 15px 16px }
+.catalog-default > span:first-child { flex-shrink: 0 }
+.catalog-default .catalog-current {
+  flex: 1;
+  min-width: 0;
+  color: var(--st-text-2);
+  text-align: end;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.model-catalog .catalog-choice:hover, .catalog-default:hover { background: var(--st-row-hover-bg) }
+.model-catalog .catalog-choice[aria-pressed="true"] {
+  border-radius: var(--st-radius-row);
+  background: var(--st-tint-bg);
+}
+.model-catalog .catalog-title, .model-catalog .catalog-choice > span:first-of-type:not(.catalog-count) {
+  flex: 1;
+  min-width: 0;
+}
+.model-catalog .catalog-model .catalog-title { flex-basis: 130px }
+.model-catalog strong { font-weight: 550 }
+.model-catalog .catalog-count, .model-catalog small {
+  color: var(--st-text-3);
+  font-size: 12px;
+}
+.model-catalog .catalog-count { flex-shrink: 0; font-variant-numeric: tabular-nums }
+.model-catalog small { display: block; margin-top: 2px }
+.model-catalog .catalog-detail { padding: 0 0 12px 32px }
+.model-catalog .catalog-detail .catalog-model + .catalog-model { border-top: 1px solid var(--st-hairline) }
+.model-catalog .catalog-actions input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  margin: 6px;
+  accent-color: var(--st-text-1);
+  cursor: pointer;
+}
+.model-catalog :is(input, button, select):disabled, .catalog-default:disabled {
+  opacity: .55;
+  cursor: default;
+}
+.catalog-note, .catalog-alert {
+  margin: 10px 0;
+  color: var(--st-text-2);
+  font-size: 13px;
+}
+.catalog-alert { color: var(--st-error) }
+.settings-modal-body.model-catalog { gap: 10px }
 
-.settings-model-row-controls {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
+@media (max-width: 767px) {
+  .model-catalog { padding: 12px; font-size: 15px }
+  .model-catalog .catalog-filter { min-height: 44px; font-size: 16px }
+  .model-catalog :is(.catalog-btn, select) { min-height: 42px; font-size: 14px }
+  .model-catalog .catalog-detail { padding-left: 0 }
+  .model-catalog .catalog-count, .model-catalog small, .model-catalog .catalog-stat { font-size: 13px }
+  .model-catalog .catalog-actions input[type="checkbox"] { width: 22px; height: 22px }
+  .catalog-default { min-height: 52px; font-size: 15px }
 }

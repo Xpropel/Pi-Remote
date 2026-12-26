@@ -32,9 +32,9 @@ function mkTmp(t, prefix) {
 
 const EXPECTED_ATTACH_EXPORTS = [
   "AttachController", "OPS_RESTART_EXIT_CODE", "PI_PACKAGE_NAME", "PI_UPDATE_SPEC", "START_PI", "UNSAFE_PATH",
-  "accountAckOf", "agentDirectory", "archiveBody", "archiveWireBody", "attachAuthFrame", "attachGetAvailableModelsFallback",
-  "attachGetProviderAuthFallback", "attachKeyAuthFrame", "attachMcpReadConfigList", "attachModelsReadConfig",
-  "attachProjectRegistryModel", "attachRelaySafetyError", "attachWriteSettingsPatch", "authPostureOf",
+  "accountAckOf", "agentDirectory", "archiveBody", "archiveWireBody", "attachAuthFrame",
+  "attachKeyAuthFrame",
+  "attachRelaySafetyError", "authPostureOf",
   "availableUtf8Locale", "buildSpawnSpec", "canonicalLocaleName", "classifyPiInstallMethod", "createLocalKeeper",
   "currentLocale", "currentViewerOrigin", "cwdAllowed", "defaultAttachFile", "defaultDeviceName",
   "defaultRouteAddress", "defaultSessionFindAnywhere", "defaultSessionLookup", "deleteLikePi", "deviceKeyFilePath",
@@ -69,7 +69,7 @@ test("deploy/attach.cjs size reduction, deploy/lib modules, and 100% export pari
   assert.ok(lineCount < 4500, `expected deploy/attach.cjs to shrink well below 4500 lines (was 9023), got ${lineCount}`);
 
   // All 6 domain modules exist and export core domain functions
-  assert.equal(typeof configBridge.attachWriteSettingsPatch, "function");
+  assert.equal(typeof configBridge.validateProfilePatch, "function");
   assert.equal(typeof attachEnv.loadConfig, "function");
   assert.equal(typeof attachKeys.generateDeviceKeys, "function");
   assert.equal(typeof attachLaunch.buildSpawnSpec, "function");
@@ -84,7 +84,7 @@ test("deploy/attach.cjs size reduction, deploy/lib modules, and 100% export pari
   }
 
   // Re-exported references point directly to modularized implementations
-  assert.equal(attach.attachWriteSettingsPatch, configBridge.attachWriteSettingsPatch);
+  assert.equal(attach.attachWriteSettingsPatch, undefined);
   assert.equal(attach.agentDirectory, attachEnv.agentDirectory);
   assert.equal(attach.loadConfig, attachEnv.loadConfig);
   assert.equal(attach.generateDeviceKeys, attachKeys.generateDeviceKeys);
@@ -167,28 +167,23 @@ test("update_components: nested deploy/lib merge, backup, and rollback clean up 
 
 /* ==================== 2. Direct unit tests of deploy/lib/config-bridge.cjs ==================== */
 
-test("config-bridge: settings patch write, nested fields, nullable deletion, redaction, and validation", (t) => {
-  const agentDir = mkTmp(t, "pi-cfg-settings-");
-
-  const res = configBridge.attachWriteSettingsPatch(agentDir, {
+test("config-bridge projects only supported fields and preserves nested settings", () => {
+  const applied = configBridge.validateProfilePatch({
     steeringMode: "all",
     hideThinkingBlock: true,
     defaultThinkingLevel: "high",
     defaultProvider: "openai",
     defaultModel: "gpt-5",
     compaction: { enabled: true, reserveTokens: 2048 },
-    "images.autoResize": false,
+    images: { autoResize: false },
     enabledModels: ["openai/gpt-5", "openai/gpt-5"],
   });
-  assert.equal(res.applied.steeringMode, "all");
-  assert.deepEqual(res.applied.enabledModels, ["openai/gpt-5"]);
-  assert.equal(res.applied["compaction.reserveTokens"], 2048);
+  assert.equal(applied.steeringMode, "all");
+  assert.deepEqual(applied.enabledModels, ["openai/gpt-5", "openai/gpt-5"]);
+  assert.equal(applied["compaction.reserveTokens"], 2048);
 
-  const settingsFile = path.join(agentDir, "settings.json");
-  if (process.platform !== "win32") {
-    assert.equal(fs.statSync(settingsFile).mode & 0o777, 0o600);
-  }
-  const saved = JSON.parse(fs.readFileSync(settingsFile, "utf8"));
+  const saved = configBridge.applyProfilePatch({ images: { local: true } }, applied);
+  assert.equal(saved.images.local, true);
   assert.equal(saved.defaultProvider, "openai");
   assert.equal(saved.defaultModel, "gpt-5");
   assert.equal(saved.compaction.enabled, true);
@@ -196,118 +191,43 @@ test("config-bridge: settings patch write, nested fields, nullable deletion, red
   assert.equal(saved.images.autoResize, false);
 
   // Nullable field reset removes key
-  configBridge.attachWriteSettingsPatch(agentDir, { patch: { enabledModels: null, defaultThinkingLevel: null } });
-  const afterReset = JSON.parse(fs.readFileSync(settingsFile, "utf8"));
+  const clear = configBridge.validateProfilePatch({ enabledModels: null, defaultThinkingLevel: null });
+  const afterReset = configBridge.applyProfilePatch(saved, clear);
   assert.equal("enabledModels" in afterReset, false);
   assert.equal("defaultThinkingLevel" in afterReset, false);
 
   // Validation errors throw AttachCommandError with bad_args
   assert.throws(
-    () => configBridge.attachWriteSettingsPatch(agentDir, { defaultModel: "only-model" }),
+    () => configBridge.validateProfilePatch({ defaultModel: "only-model" }),
     (err) => err instanceof configBridge.AttachCommandError && err.code === "bad_args",
   );
   assert.throws(
-    () => configBridge.attachWriteSettingsPatch(agentDir, { unknownField: 1 }),
+    () => configBridge.validateProfilePatch({ unknownField: 1 }),
     (err) => err instanceof configBridge.AttachCommandError && err.code === "bad_args",
   );
   assert.throws(
-    () => configBridge.attachSafeId("__proto__", "id"),
+    () => configBridge.validateProfilePatch(JSON.parse('{"modelThinkingLevels":{"__proto__":"high"}}')),
     (err) => err instanceof configBridge.AttachCommandError && err.code === "bad_args",
   );
 
-  // Deep redaction masks sensitive keys and URL query strings
-  const redacted = configBridge.attachRedactDeep({
-    apiKey: "sk-secret-1234",
-    nested: { authorization: "Bearer xyz", safe: "ok" },
+  const projected = configBridge.readProfileFields({
+    ...saved, apiKey: "not-sent", nested: { authorization: "not-sent" },
   });
-  assert.equal(redacted.apiKey, "***");
-  assert.equal(redacted.nested.authorization, "***");
-  assert.equal(redacted.nested.safe, "ok");
-  assert.equal(configBridge.attachRedactUrl("https://mcp.example.com/sse?token=secret"), "https://mcp.example.com/sse");
+  assert.equal("nested" in projected, false);
+  assert.equal("apiKey" in projected, false);
+  assert.deepEqual(projected.images, { autoResize: false });
 });
 
-test("config-bridge: models, provider auth, fallback catalogs, MCP CRUD, and prevent-sleep pref", (t) => {
-  const agentDir = mkTmp(t, "pi-cfg-models-mcp-");
+test("config-bridge: only the versioned model API owns models, MCP and prevent-sleep remain separate", (t) => {
+  const agentDir = mkTmp(t, "pi-cfg-mcp-");
+  for (const method of ["attachModelsReadConfig", "attachGetProviderAuthFallback", "attachUpsertModelProvider",
+    "attachUpsertProviderModel", "attachDeleteModelProvider", "attachFetchProviderModels"]) {
+    assert.equal(method in configBridge, false);
+  }
 
-  // 1. Provider + model upsert & read (secret masked)
-  configBridge.attachUpsertModelProvider(agentDir, {
-    id: "custom-ai",
-    name: "Custom AI",
-    baseUrl: "https://api.custom.example/v1",
-    api: "openai-completions",
-    apiKey: "sk-live-secret-9876",
-  });
-  configBridge.attachUpsertProviderModel(agentDir, {
-    provider: "custom-ai",
-    model: {
-      id: "custom-1",
-      name: "Custom 1",
-      reasoning: true,
-      input: ["text", "image"],
-      contextWindow: 128000,
-      maxTokens: 16384,
-    },
-  });
-  // Auth-only provider in auth.json
-  configBridge.attachUpsertModelProvider(agentDir, {
-    id: "anthropic",
-    apiKey: "sk-ant-12345678",
-  });
-
-  const cfg = configBridge.attachModelsReadConfig(agentDir);
-  const custom = cfg.providers.find((p) => p.id === "custom-ai");
-  const anth = cfg.providers.find((p) => p.id === "anthropic");
-  assert.ok(custom && anth);
-  assert.equal(custom.hasApiKey, true);
-  assert.equal(custom.apiKeySource, "models.json");
-  assert.match(custom.apiKeyHint, /\*\*\*\*9876/);
-  assert.equal(JSON.stringify(cfg).includes("sk-live-secret-9876"), false, "raw API key must never leak");
-  assert.equal(anth.inAuthJson, true);
-  assert.equal(anth.inModelsJson, false);
-
-  const fallbackModels = configBridge.attachGetAvailableModelsFallback(agentDir);
-  assert.equal(fallbackModels.models.length, 1);
-  assert.equal(fallbackModels.available.length, 1);
-  assert.equal(fallbackModels.available[0].id, "custom-1");
-  assert.ok(fallbackModels.available[0].thinkingLevels.includes("high"));
-
-  const fallbackAuth = configBridge.attachGetProviderAuthFallback(agentDir);
-  assert.equal(fallbackAuth.providers.length, 2);
-  assert.equal(fallbackAuth.providers.every((p) => p.configured === true), true);
-
-  // Delete model & provider
-  assert.equal(configBridge.attachDeleteProviderModel(agentDir, { provider: "custom-ai", modelId: "custom-1" }).deleted, true);
-  assert.equal(configBridge.attachDeleteModelProvider(agentDir, { id: "custom-ai" }).deleted, true);
-  assert.equal(configBridge.attachModelsReadConfig(agentDir).providers.some((p) => p.id === "custom-ai"), false);
-
-  // 2. MCP CRUD + query-string redaction
-  configBridge.attachUpsertMcpServer(agentDir, {
-    name: "local-fs",
-    transport: "stdio",
-    command: "npx",
-    args: ["-y", "@modelcontextprotocol/server-filesystem"],
-    env: { SECRET_TOKEN: "hidden-val" },
-  });
-  configBridge.attachUpsertMcpServer(agentDir, {
-    name: "remote-sse",
-    transport: "sse",
-    url: "https://remote.example/mcp?key=supersecret",
-    headers: { Authorization: "Bearer secret" },
-    exposure: "direct",
-  });
-  const mcpList = configBridge.attachMcpReadConfigList(agentDir);
-  assert.equal(mcpList.length, 2);
-  const sse = mcpList.find((m) => m.name === "remote-sse");
-  assert.equal(sse.url, "https://remote.example/mcp");
-  assert.equal(sse.hasUrlQuery, true);
-  assert.deepEqual(sse.headerKeys, ["Authorization"]);
-  assert.equal(JSON.stringify(mcpList).includes("supersecret"), false);
-  assert.equal(JSON.stringify(mcpList).includes("hidden-val"), false);
-
-  configBridge.attachToggleMcpServer(agentDir, { name: "local-fs", enabled: false });
-  assert.equal(configBridge.attachMcpReadConfigList(agentDir).find((m) => m.name === "local-fs").enabled, false);
-  assert.equal(configBridge.attachDeleteMcpServer(agentDir, { name: "local-fs" }).deleted, true);
-  assert.equal(configBridge.attachMcpReadConfigList(agentDir).length, 1);
+  assert.equal(typeof require("../deploy/lib/attach-mcp.cjs").handle, "function");
+  assert.equal("attachMcpReadConfigList" in configBridge, false);
+  assert.equal("attachUpsertMcpServer" in configBridge, false);
 
   // 3. Prevent-sleep preference
   assert.equal(configBridge.readPreventSleepPref(agentDir), null);

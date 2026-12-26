@@ -212,8 +212,8 @@ function menuInput(r, rowId, patch = {}) {
     deviceMode: r.deviceMode,
     deviceOnline: !!device?.online,
     onSelectedDevice: row.deviceId === r.selectedDeviceId,
-    // Matches SessionMenuContainer (P9 B): running -> device (session.purge+session.files) -> same-cwd online room -> reason
-    deleteRoute: sessionDeleteRouteOf(row, r.rooms, r.roomId, device, false),
+    // Device file access is independent of the current room.
+    deleteRoute: sessionDeleteRouteOf(row, r.rooms, device),
     ...patch,
   }
 }
@@ -245,15 +245,15 @@ test("sessionMenuOf: current session cannot be deleted or reopened; busy disable
   assert.equal(down.items.tree.reason, PI_MENU_REASON.hostDown)
 })
 
-test("sessionMenuOf: unloaded sessions use file commands (online, path, selected device); other/offline devices give distinct reasons", async () => {
+test("sessionMenuOf: unloaded sessions use file commands (online, selected device); other/offline devices give distinct reasons", async () => {
   const r = await load("session-menu")
   const s12 = sessionMenuOf(menuInput(r, "s12"))
   assert.equal(s12.items.open.disabled, false, "enable session")
-  assert.deepEqual(disabledKeys(s12), ["clone", "tree", "compact"], "rename/fork/export use file commands; delete targets same-cwd current room r-s1")
-  assert.deepEqual(menuInput(r, "s12").deleteRoute, { running: false, via: "room", roomId: "r-s1" })
+  assert.deepEqual(disabledKeys(s12), ["clone", "tree", "compact"], "rename/fork/export use file commands; delete targets the device")
+  assert.deepEqual(menuInput(r, "s12").deleteRoute, { running: false, via: "device" })
   const s7 = sessionMenuOf(menuInput(r, "s7"))
   assert.equal(s7.items.rename.reason, PI_MENU_REASON.otherDevice, "Mac Studio is not the selected device")
-  assert.equal(s7.items.delete.reason, PI_MENU_REASON.deleteNoRoom, "no online room in infra dir on Mac Studio")
+  assert.equal(s7.items.delete.reason, PI_MENU_REASON.otherDevice, "deletion cannot follow an unselected computer")
   const s8 = sessionMenuOf(menuInput(r, "r-s8"))
   assert.equal(s8.items.open.reason, PI_MENU_REASON.deviceOffline)
   assert.equal(s8.items.rename.reason, PI_MENU_REASON.deviceOffline)

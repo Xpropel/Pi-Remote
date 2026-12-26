@@ -41,7 +41,7 @@ const I18N = {
     traversal: (p, st) => `路径穿越 ${p} → ${st}（非 200 即正确）`,
     viewerAuth: (res) => `viewer 鉴权（token 来自输入框）→ ${res}`,
     proto: (val) => `relay 协议版本 → ${val}`,
-    protoOk: (boot) => `v3（boot=${boot}）`,
+    protoOk: (boot) => `v5（boot=${boot}）`,
     protoOld: "旧版（没有 boot 字段，请重新 deploy-relay）",
     rooms: (total, online) => `房间 ${total} 个，在线 ${online} 个`,
     badToken: (res) => `错误 token → ${res}（rejected 才正确）`,
@@ -62,7 +62,7 @@ const I18N = {
     traversal: (p, st) => `Path traversal ${p} → ${st} (non-200 expected)`,
     viewerAuth: (res) => `viewer auth (token from input) → ${res}`,
     proto: (val) => `relay protocol version → ${val}`,
-    protoOk: (boot) => `v3 (boot=${boot})`,
+    protoOk: (boot) => `v5 (boot=${boot})`,
     protoOld: "legacy (missing boot field; re-run deploy-relay)",
     rooms: (total, online) => `Rooms: ${total}, online: ${online}`,
     badToken: (res) => `Invalid token → ${res} (rejected expected)`,
@@ -83,7 +83,7 @@ const I18N = {
     traversal: (p, st) => `パストラバーサル ${p} → ${st}（200 以外が正常）`,
     viewerAuth: (res) => `viewer 認証（入力欄の token）→ ${res}`,
     proto: (val) => `relay プロトコルバージョン → ${val}`,
-    protoOk: (boot) => `v3（boot=${boot}）`,
+    protoOk: (boot) => `v5（boot=${boot}）`,
     protoOld: "旧版（boot フィールドがありません。deploy-relay を再実行してください）",
     rooms: (total, online) => `ルーム ${total} 件、オンライン ${online} 件`,
     badToken: (res) => `不正な token → ${res}（rejected が正常）`,
@@ -104,7 +104,7 @@ const I18N = {
     traversal: (p, st) => `경로 탐색 ${p} → ${st} (200이 아니면 정상)`,
     viewerAuth: (res) => `viewer 인증 (입력창 token) → ${res}`,
     proto: (val) => `relay 프로토콜 버전 → ${val}`,
-    protoOk: (boot) => `v3 (boot=${boot})`,
+    protoOk: (boot) => `v5 (boot=${boot})`,
     protoOld: "구버전 (boot 필드 없음, deploy-relay를 다시 실행하세요)",
     rooms: (total, online) => `룸 ${total}개, 온라인 ${online}개`,
     badToken: (res) => `잘못된 token → ${res} (rejected이면 정상)`,
@@ -125,7 +125,7 @@ const I18N = {
     traversal: (p, st) => `Salto de ruta ${p} → ${st} (se espera distinto de 200)`,
     viewerAuth: (res) => `autenticación viewer (token del campo) → ${res}`,
     proto: (val) => `versión del protocolo relay → ${val}`,
-    protoOk: (boot) => `v3 (boot=${boot})`,
+    protoOk: (boot) => `v5 (boot=${boot})`,
     protoOld: "antigua (falta el campo boot; vuelve a ejecutar deploy-relay)",
     rooms: (total, online) => `Salas: ${total}, en línea: ${online}`,
     badToken: (res) => `token inválido → ${res} (se espera rejected)`,
@@ -146,7 +146,7 @@ const I18N = {
     traversal: (p, st) => `Traversée de chemin ${p} → ${st} (différent de 200 attendu)`,
     viewerAuth: (res) => `authentification viewer (token du champ) → ${res}`,
     proto: (val) => `version du protocole relay → ${val}`,
-    protoOk: (boot) => `v3 (boot=${boot})`,
+    protoOk: (boot) => `v5 (boot=${boot})`,
     protoOld: "ancienne (champ boot absent ; relancez deploy-relay)",
     rooms: (total, online) => `Salons : ${total}, en ligne : ${online}`,
     badToken: (res) => `token invalide → ${res} (rejected attendu)`,
@@ -260,7 +260,7 @@ document.getElementById("go").addEventListener("click", async () => {
   const auth = await new Promise((res) => {
     const ws = new WebSocket(WS);
     const t = setTimeout(() => { try { ws.close(); } catch {} res({ result: "timeout" }); }, 12000);
-    ws.onopen = () => ws.send(JSON.stringify({ type: "auth", role: "viewer", token: TOKEN }));
+    ws.onopen = () => ws.send(JSON.stringify({ type: "auth", role: "viewer", proto: 5, token: TOKEN }));
     ws.onmessage = (e) => {
       const m = JSON.parse(e.data);
       if (m.type === "auth_result") { clearTimeout(t); try { ws.close(); } catch {} res({ result: m.ok ? "ok" : (m.error || "rejected"), msg: m }); }
@@ -269,7 +269,8 @@ document.getElementById("go").addEventListener("click", async () => {
   });
   add(auth.result === "ok", T.viewerAuth(auth.result));
   if (auth.result === "ok") {
-    add(!!auth.msg.boot, T.proto(auth.msg.boot ? T.protoOk(auth.msg.boot) : T.protoOld));
+    const current = auth.msg.proto === 5 && !!auth.msg.boot && !!auth.msg.accountId;
+    add(current, T.proto(current ? T.protoOk(auth.msg.boot) : T.protoOld));
     const rooms = Array.isArray(auth.msg.rooms) ? auth.msg.rooms : [];
     add(true, T.rooms(rooms.length, rooms.filter((r) => r.online).length));
   }
@@ -277,7 +278,7 @@ document.getElementById("go").addEventListener("click", async () => {
   const authBad = await new Promise((res) => {
     const ws = new WebSocket(WS);
     const t = setTimeout(() => { try { ws.close(); } catch {} res("timeout"); }, 12000);
-    ws.onopen = () => ws.send(JSON.stringify({ type: "auth", role: "viewer", token: "WRONG" }));
+    ws.onopen = () => ws.send(JSON.stringify({ type: "auth", role: "viewer", proto: 5, token: "WRONG" }));
     ws.onmessage = (e) => {
       const m = JSON.parse(e.data);
       if (m.type === "auth_result") { clearTimeout(t); try { ws.close(); } catch {} res(m.ok ? "WRONGLY-ACCEPTED" : "rejected"); }

@@ -16,15 +16,13 @@ import { hiddenFor, withoutDeletedSessions, type DeletedSessionsStorage, type Se
 import { resolveRelayWsUrl } from "./relayEndpoint.ts"
 import {
   COPY,
-  firstMessageEncOf,
   rosterActive,
-  samePath,
   type Device,
   type ListedSession,
   type RoomInfo,
   type SessionEntry,
 } from "./devices.ts"
-import { LAZY_SESSION_STORAGE_KEY, parseLazySelection, parseSessionModel, type LazySelection } from "./lazySession.ts"
+import { LAZY_SESSION_STORAGE_KEY, parseLazySelection, type LazySelection, type StoredSelection } from "./lazySession.ts"
 import { headerMeta } from "./presence.ts"
 import { newCid } from "./protocol.ts"
 import { SWITCH_COMMANDS, type Notice, type NoticeCode, type SessionRecordInput } from "./relayTypes.ts"
@@ -59,7 +57,7 @@ export const safeStore = {
 
 /** The not-yet-loaded selection restores from the same sessionStorage slot
  *  family as the live room's "pi_room". */
-export function readStoredLazySelection(): LazySelection | null {
+export function readStoredLazySelection(): StoredSelection | null {
   return parseLazySelection(safeStore.session.get(LAZY_SESSION_STORAGE_KEY))
 }
 
@@ -142,60 +140,6 @@ export function lostMessageFor(command: string): string {
   return COPY.requestTimeout
 }
 
-/** Extension reply session row (rename / cold fork) -> frontend list row; drops malformed entries to avoid dirty state. */
-export function sessionFileRow(value: unknown): SessionEntry | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null
-  const raw = value as Record<string, unknown>
-  const id = typeof raw.id === "string" ? raw.id.trim() : ""
-  const filePath = typeof raw.path === "string" ? raw.path : ""
-  if (!id || !filePath) return null
-  const firstMessageEnc = firstMessageEncOf(raw.firstMessage)
-  const lastModel = parseSessionModel(raw.lastModel)
-  const lastThinkingLevel = typeof raw.lastThinkingLevel === "string" && raw.lastThinkingLevel.trim() ? raw.lastThinkingLevel.trim() : ""
-  return {
-    id,
-    path: filePath,
-    name: typeof raw.name === "string" ? raw.name : "",
-    firstMessage: typeof raw.firstMessage === "string" ? raw.firstMessage : "",
-    ...(firstMessageEnc ? { firstMessageEnc } : {}),
-    cwd: typeof raw.cwd === "string" ? raw.cwd : "",
-    messageCount: typeof raw.messageCount === "number" && Number.isFinite(raw.messageCount) ? raw.messageCount : 0,
-    sizeBytes: typeof raw.sizeBytes === "number" && Number.isFinite(raw.sizeBytes) ? raw.sizeBytes : 0,
-    updatedAt: typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt) ? raw.updatedAt : 0,
-    active: false,
-    online: false,
-    ...(lastModel ? { lastModel } : {}),
-    ...(lastThinkingLevel ? { lastThinkingLevel } : {}),
-  }
-}
-
-export function forkedSessionRow(data: unknown): (ListedSession & { deviceId?: string }) | null {
-  if (!data || typeof data !== "object" || Array.isArray(data)) return null
-  const rec = data as Record<string, unknown>
-  const nested = sessionFileRow(rec.session)
-  const id = nested?.id || (typeof rec.id === "string" ? rec.id.trim() : "")
-  const filePath = nested?.path || (typeof rec.sessionPath === "string" ? rec.sessionPath.trim() : "")
-  if (!id || !filePath) return null
-  const cwd = nested?.cwd || (typeof rec.cwd === "string" ? rec.cwd : "")
-  const firstMessage = nested?.firstMessage || (typeof rec.firstMessage === "string" ? rec.firstMessage : "")
-  const name = nested?.name || (typeof rec.name === "string" ? rec.name : "")
-  const deviceId = typeof rec.deviceId === "string" && rec.deviceId ? rec.deviceId : undefined
-  return {
-    id,
-    ...(deviceId ? { deviceId } : {}),
-    title: sessionTitleOf({ name, firstMessage, cwd }),
-    ...(firstMessage ? { firstMessage } : {}),
-    path: filePath,
-    cwd,
-    online: false,
-    busy: false,
-    viewers: 0,
-    messageCount: nested?.messageCount ?? 0,
-    updatedAt: nested?.updatedAt || Date.now(),
-    openable: false,
-  }
-}
-
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value)
 }
@@ -238,6 +182,9 @@ export function headerLine(relay: HeaderLineRelayLike, room: RoomInfo | null): s
 
 /** Build a normalized `ListedSession` from either a `ListedSession` or `SessionRecordInput`. */
 export function buildListedSession(row: ListedSession | SessionRecordInput, known: SessionEntry | undefined): ListedSession {
+  const fileRevision = row.fileRevision ?? known?.fileRevision
+  const clearedAt = row.clearedAt ?? known?.clearedAt
+  const version = { ...(fileRevision && { fileRevision }), ...(clearedAt && { clearedAt }) }
   const path = row.path || known?.path
   const cwd = row.cwd || known?.cwd || ""
   const firstMessage = row.firstMessage || known?.firstMessage || undefined
@@ -246,7 +193,7 @@ export function buildListedSession(row: ListedSession | SessionRecordInput, know
     ("lastThinkingLevel" in row && row.lastThinkingLevel) ? row.lastThinkingLevel : known?.lastThinkingLevel
   if ("openable" in row && "title" in row) {
     return {
-      ...row,
+      ...row, ...version,
       ...(path ? { path } : {}),
       cwd,
       ...(firstMessage ? { firstMessage } : {}),
@@ -255,7 +202,8 @@ export function buildListedSession(row: ListedSession | SessionRecordInput, know
     }
   }
   return {
-    id: row.id,
+    id: row.id, ...version,
+    ...((row.firstMessageEnc || known?.firstMessageEnc) && { enc: true }),
     title: sessionTitleOf({ name: row.name ?? known?.name, firstMessage, cwd }),
     ...(firstMessage ? { firstMessage } : {}),
     ...(path ? { path } : {}),
@@ -305,22 +253,6 @@ export function filterSessionsMapByDeleted(
   return changed ? next : prev
 }
 
-/** Apply an optimistic session rename to a device's session list when the reply lacked a full row. */
-export function applySessionRenameToList(
-  list: readonly SessionEntry[],
-  changedId: string,
-  targetPath: string,
-  actualName: string,
-  platform: string | undefined,
-  now: number,
-): SessionEntry[] {
-  return list.map((item) =>
-    item.id === changedId || samePath(item.path, targetPath, platform)
-      ? { ...item, name: actualName, updatedAt: now }
-      : item,
-  )
-}
-
 /** A preview starts with the clicked row, which can outlive several host
  * rescans. Apply only the same device's current metadata. An incomplete
  * or older manifest cannot erase a user rename or a known file path. */
@@ -343,12 +275,13 @@ export function resolveLazySessionWithCache(
   const title = sessionTitleOf({ name, firstMessage, cwd })
   const lastModel = (fresh && hit.lastModel) || lazySession.lastModel || hit.lastModel
   const lastThinkingLevel = prefer(hit.lastThinkingLevel, lazySession.lastThinkingLevel)
+  const fileRevision = fresh ? hit.fileRevision : lazySession.fileRevision
   const messageCount = fresh && hit.messageCount > 0 ? hit.messageCount : lazySession.messageCount
-  if (path === lazySession.path && cwd === lazySession.cwd && firstMessage === lazySession.firstMessage &&
+  if (fileRevision === lazySession.fileRevision && path === lazySession.path && cwd === lazySession.cwd && firstMessage === lazySession.firstMessage &&
       title === lazySession.title && lastModel === lazySession.lastModel && lastThinkingLevel === lazySession.lastThinkingLevel &&
       messageCount === lazySession.messageCount && updatedAt <= lazySession.updatedAt) return lazySession
   return {
-    ...lazySession, title, cwd, path, firstMessage, lastModel, lastThinkingLevel, messageCount,
+    ...lazySession, fileRevision, title, cwd, path, firstMessage, lastModel, lastThinkingLevel, messageCount,
     updatedAt: Math.max(updatedAt, lazySession.updatedAt || 0),
   }
 }

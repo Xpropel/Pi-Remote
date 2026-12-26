@@ -1,0 +1,219 @@
+import { useLayoutEffect, useMemo, useRef, useState } from "react"
+import { Check, X } from "lucide-react"
+import { t } from "@/i18n/index"
+import { hasTeamCredential } from "@/relay/credentials"
+import {
+  describe, problemOf, TeamError, type Decision, type Granted, type Pending, type SessionRef, type TaskSection as Section,
+  type TaskSummary, type TeamClient, type TeamProblem,
+} from "./api"
+import { Problem } from "./controls"
+import type { Result } from "./generated/contract"
+import { limits } from "./generated/models"
+import { taskIssues, taskNames } from "./labels"
+import { usePager } from "./Pager"
+import { useTeamData, useViewAction, type Channel } from "./useTeam"
+
+type TaskProps = { client: TeamClient; channel: Channel; project: Granted; open: (session: SessionRef) => void }
+const active = (item: Pending) => ["queued", "approval", "running"].includes(item.state)
+
+export function Tasks({ summary, startReviews, ...props }: TaskProps & { summary: TaskSummary; startReviews: boolean }) {
+  const counts = { active: summary.pending.length, reviews: summary.reviews, history: summary.history }
+  const sections = (["active", "reviews", "history"] as const).filter(name => counts[name] || (startReviews && name === "reviews"))
+  const labels = { active: t("My tasks"), reviews: t("Reviews"), history: t("History") }
+  const [selected, select] = useState<Section>(startReviews ? "reviews" : sections[0])
+  const current = sections.includes(selected) ? selected : sections[0]
+  if (current !== selected) select(current)
+  return (
+    <>
+      {sections.length > 1 && (
+        <nav className="pt-tabs pt-task-tabs" aria-label={t("Tasks")}>
+          {sections.map(section => (
+            <button key={section} type="button" aria-pressed={section === current} onClick={() => select(section)}>
+              {labels[section]} <span className="pt-count">{counts[section]}</span>
+            </button>
+          ))}
+        </nav>
+      )}
+      {counts[current] ? <TaskSection key={current} {...props} section={current} total={counts[current]} />
+        : <p>{t("No reviews pending")}</p>}
+    </>
+  )
+}
+
+function TaskSection({ client, channel, project, section, total, open }: TaskProps & {
+  section: Section; total: number
+}) {
+  const pager = usePager()
+  const list = useRef<HTMLElement>(null)
+  const [focus, inspect] = useState<{ item: Pending; explain: boolean }>()
+  const priorScroll = useRef(0)
+  const { data, error, generation } = useTeamData(client, focus ? undefined :
+    client.resource(section, { projectId: project.id }, pager.query), channel.tasks, { onData: pager.received })
+  const lastPosition = useRef(pager.position)
+  const loaded = data !== undefined
+  useLayoutEffect(() => {
+    if (pager.position !== lastPosition.current) priorScroll.current = 0
+    lastPosition.current = pager.position
+    if (list.current) list.current.scrollTop = focus ? 0 : priorScroll.current
+  }, [pager.position, focus, loaded])
+  const title = section === "active" ? t("My active tasks") : section === "reviews" ? t("Review requests") : t("Task history")
+  const refresh = () => channel.changed(project.id, "tasks")
+  const close = () => inspect(undefined)
+  return (
+    <section className="pt-stack pt-scroll pt-task-list" data-task-section={section} ref={list} aria-label={title}>
+      <div className="pt-row pt-task-head">
+        <h3>{title} · {data?.total ?? total}</h3>
+        {focus ? <button className="pt-link" type="button" onClick={close}>{t("Hide full request")}</button>
+          : pager.controls(data?.page)}
+      </div>
+      {focus ? (
+        <TaskDetail {...focus} client={client} channel={channel} project={project} open={open} close={close} />
+      ) : (
+        <>
+          {error && <button className="pt-link" onClick={channel.refresh}>{error} · {t("Retry")}</button>}
+          {!data && !error && <p>{t("Loading…")}</p>}
+          {data?.items.map(item => (
+            <TaskCard key={item.id + item.revision} item={item} client={client} project={project} open={open}
+              current={!error && generation === channel.tasks} refresh={refresh} show={explain => {
+                priorScroll.current = list.current?.scrollTop ?? 0
+                inspect({ item, explain })
+              }} />
+          ))}
+        </>
+      )}
+    </section>
+  )
+}
+
+type Prompt = Result<"taskPrompt">
+type Detail = { prompt?: Prompt; explain: boolean; error?: string; retry: () => void }
+
+// A long request can move off its original page while someone reads it.
+// Fetch its body once. Recheck this task's small status document on each
+// invalidation. Neither pagination nor other submissions can replace it.
+function TaskDetail({ item, client, channel, project, open, close, explain }: TaskProps & {
+  item: Pending; explain: boolean; close: () => void
+}) {
+  const [attempt, retry] = useState(0)
+  const task = { taskId: item.id }
+  const status = useTeamData(client, client.resource("task", task), channel.tasks + attempt, {
+    onData: current => { if (current.state !== item.state || current.revision !== item.revision) close() },
+    onMissing: close,
+  })
+  const long = item.promptBytes > limits.taskPreviewBytes
+  const full = useTeamData(client, long ? client.resource("taskPrompt", task, { revision: String(item.revision) }) : undefined,
+    attempt, { onMissing: close })
+  const row = status.data
+  // Even a tiny payload can occupy hundreds of lines. Its authenticated
+  // preview is already complete, so only the status needs to be rechecked.
+  const payload = useMemo<Prompt | undefined>(() => long ? full.data : {
+    taskId: item.id, threadId: item.threadId, projectId: project.id,
+    revision: item.revision, prompt: item.preview, reviewId: null, rejectionReason: item.rejectionReason,
+  }, [full.data, item, long, project.id])
+  const matches = useMemo(() => payload && payload.threadId === item.threadId && payload.projectId === project.id &&
+    payload.rejectionReason === item.rejectionReason &&
+    payload.prompt.startsWith(item.preview) && new TextEncoder().encode(payload.prompt).byteLength === item.promptBytes &&
+    (item.own || !long ? payload.reviewId === null : !!payload.reviewId), [payload, item, project.id, long])
+  const invalid = (payload && !matches) || (row && (row.threadId !== item.threadId || row.projectId !== project.id))
+  const error = status.error || full.error || (invalid ? describe(new TeamError("invalid_response")) : undefined)
+  const current = !error && !!row && row.revision === item.revision && row.state === item.state && !!matches
+  return (
+    <TaskCard client={client} project={project} open={open} item={item}
+      current={current && status.generation === channel.tasks + attempt}
+      detail={{ prompt: current ? payload : undefined, explain, error, retry: () => retry(n => n + 1) }}
+      refresh={() => channel.changed(project.id, "tasks")} completed={close} />
+  )
+}
+
+function TaskCard({ item, client, project, current, refresh, open, detail, show, completed }: Omit<TaskProps, "channel"> & {
+  item: Pending; current: boolean; refresh: () => void; detail?: Detail; show?: (explain: boolean) => void; completed?: () => void
+}) {
+  const [busy, setBusy] = useState(false)
+  const [reason, explain] = useState<string | null>(detail?.explain ? "" : null)
+  const [problem, setProblem] = useState<TeamProblem>()
+  const write = useViewAction(client)
+  const long = item.promptBytes > limits.taskPreviewBytes
+  const separate = long || item.preview.split(/\r\n|[\r\n\u2028\u2029]/, 9).length > 8
+  const complete = detail?.prompt
+  const waiting = (separate || !!detail) && !complete
+  const needsPrompt = waiting && !item.own
+  const decide = async (action: Decision) => {
+    if (busy || needsPrompt || !current) return
+    if (reason !== null && (action !== "reject" || !reason.trim())) return
+    setBusy(true)
+    setProblem(undefined)
+    try {
+      // A retry of a lost response reuses the same decision and snapshot.
+      // A newer state requires a fresh decision on the updated row.
+      await write("decideTask", { taskId: item.id }, {
+        action, operationId: item.id + "_" + item.revision + "_" + action,
+        taskRevision: item.revision, projectRevision: project.revision,
+        ...(complete?.reviewId ? { reviewId: complete.reviewId } : {}),
+        ...(reason ? { rejectionReason: reason.trim() } : {}),
+      })
+      refresh()
+      completed?.()
+    } catch (err) {
+      if (err instanceof TeamError && [403, 404, 409].includes(err.status)) refresh()
+      setProblem(problemOf(err))
+    } finally { setBusy(false) }
+  }
+  const pending = active(item)
+  const time = pending && item.due ? item.due : item.updated ?? item.created
+  return (
+    <div className="pt-task pt-stack compact">
+      <div className="pt-row">
+        <strong><bdi>{item.title}</bdi> · <bdi>{item.author}</bdi></strong>
+        <button type="button" className="pt-link pt-open-thread" disabled={busy}
+          onClick={() => open({ id: item.threadId, title: item.title })}>{t("Open session")}</button>
+      </div>
+      <small>{taskNames[item.state]} · <time dateTime={new Date(time).toISOString()}>{new Date(time).toLocaleString()}</time></small>
+      {item.issue && <small>{taskIssues[item.issue]}</small>}
+      <p data-preview={separate && !complete || undefined} data-full={!!complete || undefined}>
+        {complete?.prompt ?? item.preview + (long ? "…" : "")}
+      </p>
+      {waiting && (
+        <div className="pt-stack compact">
+          {needsPrompt && separate && <small>{t("Read the full request before deciding.")}</small>}
+          {detail?.error ? (
+            <button type="button" className="pt-link" onClick={detail.retry}>{detail.error} · {t("Retry")}</button>
+          ) : detail ? <small>{t("Loading…")}</small>
+            : <button type="button" className="pt-link" disabled={busy} onClick={() => show?.(false)}>{t("View full request")}</button>}
+        </div>
+      )}
+      {item.rejectionReason && (
+        <div className="pt-note">
+          <small>{t("Rejection reason")}</small>
+          <p><bdi>{item.rejectionReason}</bdi></p>
+        </div>
+      )}
+      {!item.own && (reason !== null ? (
+        <div className="pt-stack compact">
+          <label className="pt-field">
+            {t("Rejection reason")}
+            <input type="text" value={reason} autoComplete="off" disabled={busy} maxLength={limits.rejectionUnits}
+              onChange={event => explain(hasTeamCredential(event.target.value) ? "" : event.target.value)} />
+          </label>
+          <small>{t("The requester will see this reason until they dismiss the task.")}</small>
+          <button className="pt-link pt-note-toggle" disabled={busy} onClick={() => explain(null)}>{t("Discard reason")}</button>
+        </div>
+      ) : !needsPrompt && (
+        <button className="pt-link pt-note-toggle" disabled={busy || !current}
+          onClick={() => detail ? explain("") : show?.(true)}>{t("Add a reason")}</button>
+      ))}
+      {problem && <Problem problem={problem} />}
+      <div className="pt-row">
+        {item.own ? (
+          <button className="pt-link" disabled={busy || !current} onClick={() => void decide(pending ? "cancel" : "dismiss")}>{pending ? t("Cancel") : t("Dismiss")}</button>
+        ) : (
+          <>
+            <button className="pt-action" disabled={busy || !current || needsPrompt || (reason !== null && !reason.trim())}
+              onClick={() => void decide("reject")}><X size={16} />{t("Reject")}</button>
+            <button className="pt-action primary" disabled={busy || !current || needsPrompt || reason !== null}
+              onClick={() => void decide("approve")}><Check size={16} />{t("Approve")}</button>
+          </>
+        )}
+      </div>
+    </div>
+  )
+}

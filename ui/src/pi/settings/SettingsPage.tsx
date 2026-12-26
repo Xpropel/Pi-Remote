@@ -14,6 +14,7 @@ import { useCallback, useMemo, useRef, useState, type ComponentType } from "reac
 import { ArrowUpCircle, RotateCw, Search, X } from "lucide-react"
 import { openPiDialog, PI_UI_IDS, piDialogOf, type PiContainerProps } from "@/pi/containers/types"
 import { useNow } from "@/pi/hooks/useNow"
+import { ProfileAccess } from "./ProfileAccess.tsx"
 import { useSettingsDialogFocus } from "./dialogFocus"
 import { SettingsProvider, useSettings, useSettingsLocalState } from "./SettingsContext"
 import { getRememberedSettingsPage, rememberSettingsPage as setRememberedSettingsPage } from "./rememberPage"
@@ -289,6 +290,7 @@ export function SettingsPage({ p, theme, page, initialPage, onPageChange, onBack
         </aside>
         <main className="settings-main">
           <div className={wide ? "settings-column settings-column--wide" : "settings-column"}>
+            <ProfileAccess page={activePage} />
             <ActivePage />
           </div>
         </main>

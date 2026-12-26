@@ -3,27 +3,15 @@
  * Key rules (matching chat/sessionMenu.tsx):
  *   - Current session cannot be deleted;
  *   - Loaded current session (active) uses room commands: rename / fork / clone / export / tree / compact require pi online;
- *   - Unloaded sessions (not active and not directly openable) use file commands: require file path, device roster, and device online;
+ *   - Unloaded sessions (not active and not directly openable) use file commands: require the selected registered computer online;
  *   - Openable but non-current sessions must be opened first before room-level actions.
  * Additions in the new UI:
  *   - When busy (pi active in current session), rename / fork / clone / compact are disabled ("pi is busy; wait for this turn to finish", design session-menu states);
- *   - Unified multi-device sidebar: file commands target the selected device (useRelay.requireFileDevice), so rows on other devices must be opened first.
- * Deletion (P8 R25, 10-26 00:19): extension delete_session only deletes files in the answering pi's cwd session dir (cmdDeleteSession / jailSessionPath).
- *   So deletes route to an online room in the same cwd on that device (sessionDeleteRouteOf: prefer current room, else most recently active);
- *   sessions with their own online room (running) cannot be deleted.
-/**
- * Deletion (P8 R25 -> P9 B, 10-26): after device confirms deletion, relay purges its copy (session.purge),
- * so deletion checks three paths in order:
- *   1. Target has its own online room (id === session id) -> running, cannot delete;
- *   2. Relay has session.purge, device is online, and attach advertises session.files -> send to device (attach deletes across the whole session root);
- *   3. Online room in the same cwd on that device -> legacy R25 path (extension deletes within its own session dir);
- *   4. Device offline -> "Device not connected; connect before deleting";
- *   5. Otherwise: relay has session.purge (old attach) -> "The attach window for this device needs updating",
- *      else legacy R25 "No pi is running in this project; can't delete it right now".
- * Refusals from extension / attach / relay are mapped to readable copy with raw message in parentheses (sessionDeleteErrorText).
- * Disabled reasons are exposed to screen readers via aria-describedby (see PiSessionMenu state).
+ *   - Unified multi-device sidebar: file commands target the selected device, so rows on other devices must be opened first.
+ * Deletion is available through the owning device. The relay clears
+ * its copies only after the device confirms the file is gone.
  */
-import { deviceErrorText, errorCode, roomDeviceId, samePath, type Device, type RoomInfo } from "../../relay/devices.ts"
+import { deviceErrorText, errorCode, roomDeviceId, type Device, type RoomInfo } from "../../relay/devices.ts"
 import { localizeServerMessage } from "../../i18n/serverMessages.ts"
 import { t, tpl } from "../../i18n/index.ts"
 
@@ -54,21 +42,9 @@ export type PiSessionMenuInput = {
   deleteRoute: PiSessionDeleteRoute
 }
 
-/**
- * Deletion route (P9 B):
- * - running: an online room exists with the same id (pi currently has this session open);
- * - via: "device" = device-level delete_session (relay has session.purge, device online, attach has session.files);
- *   "room" = online room in the same cwd (legacy R25); null = cannot delete, reason in `reason`;
- * - roomId: target room when via="room" (prefers current room, else most recently active);
- * - reason: disabled reason when via=null (overridden by deleteRunning when running).
- */
-export type PiSessionDeleteRoute = { running: boolean; via: "device" | "room" | null; roomId: string | null; reason?: string }
-
-/** Room fields read by sessionDeleteRouteOf */
-export type PiSessionDeleteRoom = Pick<RoomInfo, "id" | "online" | "deviceId" | "cwd" | "lastActivity">
-
-/** Device fields read by sessionDeleteRouteOf (online flag and attach file capability) */
-export type PiSessionDeleteDevice = (Pick<Device, "online" | "features"> & { platform?: string | null }) | null | undefined
+export type PiSessionDeleteRoute = { running: boolean; via: "device" | null; reason?: string }
+export type PiSessionDeleteRoom = Pick<RoomInfo, "id" | "online" | "deviceId">
+export type PiSessionDeleteDevice = Pick<Device, "online" | "roomOnly"> | null | undefined
 
 export type PiSessionMenuModel = {
   /** Menu targets the currently selected session */
@@ -83,7 +59,6 @@ export const PI_MENU_REASON = {
   busy: t("pi is busy; wait for this turn to finish"),
   hostDown: t("Local pi isn’t running"),
   openFirst: t("Open this session first"),
-  noPath: t("This session has no file path"),
   noRoster: t("The current server doesn’t support operations on unloaded sessions"),
   deviceOffline: t("Device not connected"),
   otherDevice: t("Open the session on this device first"),
@@ -92,40 +67,22 @@ export const PI_MENU_REASON = {
   deleteRunning: t("Session is running and can’t be deleted"),
   deleteNoRoom: t("No pi is running in this project; can’t delete it right now"),
   deleteDeviceOffline: t("Device not connected; connect before deleting"),
-  deleteNeedsUpdate: t("The attach window for this device needs updating"),
   noCwd: t("This session has no working directory"),
 } as const
 
 const ok: PiSessionMenuItemState = { disabled: false }
 const off = (reason: string): PiSessionMenuItemState => ({ disabled: true, reason })
 
-/**
- * Deletion route (P9 B, priority order matches file header):
- * 1. Target running (online room with same id) -> running;
- * 2. relay has session.purge, device online, features include session.files -> via "device";
- * 3. Online room on same device (roomDeviceId) and cwd (samePath, platform-aware) -> via "room" (current first, else most recent; R25);
- * 4. Device offline -> deleteDeviceOffline;
- * 5. Else: serverPurge true -> deleteNeedsUpdate, otherwise deleteNoRoom.
- */
 export function sessionDeleteRouteOf(
-  row: { id: string; deviceId: string; cwd?: string },
+  row: { id: string; deviceId: string },
   rooms: readonly PiSessionDeleteRoom[],
-  currentRoomId: string,
   device: PiSessionDeleteDevice,
-  serverPurge: boolean,
 ): PiSessionDeleteRoute {
-  if (rooms.some((room) => room.id === row.id && room.online)) return { running: true, via: null, roomId: null }
-  const features = device?.features ?? []
-  if (serverPurge && device?.online && features.includes("session.files")) return { running: false, via: "device", roomId: null }
-  const cwd = row.cwd ?? ""
-  const candidates = cwd
-    ? rooms.filter((room) => room.online && room.id !== row.id && !!room.cwd && roomDeviceId(room) === row.deviceId && samePath(room.cwd, cwd, device?.platform))
-    : []
-  const current = currentRoomId ? candidates.find((room) => room.id === currentRoomId) : undefined
-  const pick = current ?? candidates.reduce<PiSessionDeleteRoom | null>((best, room) => (!best || (room.lastActivity || 0) >= (best.lastActivity || 0) ? room : best), null)
-  if (pick) return { running: false, via: "room", roomId: pick.id }
-  if (!device?.online) return { running: false, via: null, roomId: null, reason: PI_MENU_REASON.deleteDeviceOffline }
-  return { running: false, via: null, roomId: null, reason: serverPurge ? PI_MENU_REASON.deleteNeedsUpdate : PI_MENU_REASON.deleteNoRoom }
+  if (rooms.some(room => room.id === row.id && roomDeviceId(room) === row.deviceId && room.online)) {
+    return { running: true, via: null }
+  }
+  if (!device?.online || device.roomOnly) return { running: false, via: null, reason: PI_MENU_REASON.deleteDeviceOffline }
+  return { running: false, via: "device" }
 }
 
 /**
@@ -167,7 +124,7 @@ export function sessionDeleteErrorText(error: unknown): string {
 
 export function sessionMenuOf(input: PiSessionMenuInput): PiSessionMenuModel {
   const { row } = input
-  const current = row.id === input.currentRoomId && !!input.currentRoomId
+  const current = input.onSelectedDevice && row.id === input.currentRoomId && !!input.currentRoomId
   const active = current && !input.lazySessionId
   const busyOps = active && input.busy
 
@@ -175,7 +132,6 @@ export function sessionMenuOf(input: PiSessionMenuInput): PiSessionMenuModel {
   const fileBlock = (): string | null => {
     if (!input.authed) return PI_MENU_REASON.linkDown
     if (row.openable) return PI_MENU_REASON.openFirst
-    if (!row.path) return PI_MENU_REASON.noPath
     if (!input.deviceMode) return PI_MENU_REASON.noRoster
     if (!input.deviceOnline) return PI_MENU_REASON.deviceOffline
     if (!input.onSelectedDevice) return PI_MENU_REASON.otherDevice
@@ -207,9 +163,6 @@ export function sessionMenuOf(input: PiSessionMenuInput): PiSessionMenuModel {
       ? ok
       : off(PI_MENU_REASON.deviceOffline)
 
-  // P9 round 1 review B3: check "session running" before "no file path". Running sessions are active rooms whose
-  // list row may omit path, so reversing the order would show "no path" instead of "running".
-  // Disconnected (linkDown) still takes precedence; list-only removal needs neither device online nor path.
   const syncDelete = input.syncDeleteSession !== false
   const del: PiSessionMenuItemState = current
     ? off(PI_MENU_REASON.deleteCurrent)
@@ -219,8 +172,8 @@ export function sessionMenuOf(input: PiSessionMenuInput): PiSessionMenuModel {
         ? off(PI_MENU_REASON.deleteRunning)
         : !syncDelete
           ? ok
-          : !row.path
-            ? off(PI_MENU_REASON.noPath)
+          : !input.onSelectedDevice
+            ? off(PI_MENU_REASON.otherDevice)
             : !input.deleteRoute.via
               ? off(input.deleteRoute.reason ?? PI_MENU_REASON.deleteNoRoom)
               : ok

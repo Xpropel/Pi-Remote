@@ -5,7 +5,6 @@ import { PiCenteredState } from "@/components/pi/shared"
 import type { InboxEntry } from "@/relay/inbox"
 import { useNow } from "@/pi/hooks/useNow"
 import { inboxViewOf, openInboxEntry, type InboxViewRow } from "@/pi/model/inboxView"
-import { sidebarSessionsOf } from "@/pi/model/sidebarSource"
 import type { PiContainerProps } from "./types"
 import { t, tpl } from "../../i18n/index.ts"
 
@@ -31,7 +30,7 @@ export function InboxContainer(props: PiContainerProps) {
   const sections = inboxViewOf({
     entries,
     rooms: relay.rooms,
-    sessions: sidebarSessionsOf(relay.devices, relay.rooms, relay.sessionsByDevice),
+    sessions: relay.sessionDirectory.sessions,
     devices: relay.devices,
     now,
   })

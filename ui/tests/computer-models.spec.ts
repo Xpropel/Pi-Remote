@@ -1,0 +1,120 @@
+import { expect, test, type Page } from "@playwright/test"
+import { randomUUID } from "node:crypto"
+import { readFileSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+import { notebook } from "./personalComputer"
+
+async function setup(page: Page, phone: boolean) {
+  let root = ""
+  const local = { baseUrl: "http://127.0.0.1:31000/v1", api: "openai-completions" }
+  const names = Array.from({ length: 81 }, (_, index) => "model-" + String(index).padStart(2, "0"))
+  const saved = randomUUID()
+  const host = await notebook(page, phone, false, folder => {
+    root = folder
+    const providers = {
+      local: { ...local, name: "Local workspace", models: names.map(id => ({ id, input: ["text"], untouched: true })) },
+      second: { ...local, name: "Another provider", models: [{ id: "other" }] },
+    }
+    writeFileSync(join(folder, "models.json"), JSON.stringify({ providers, untouched: true }))
+    writeFileSync(join(folder, "auth.json"), JSON.stringify({
+      local: { type: "api_key", key: saved }, second: { type: "api_key", key: saved },
+    }))
+    writeFileSync(join(folder, "settings.json"), JSON.stringify({ defaultProvider: "local", defaultModel: names[0] }))
+  })
+  try {
+    await page.getByRole("button", { name: "Settings", exact: true }).click()
+    await page.getByRole("button", { name: "Models & sessions", exact: true }).click()
+    const body = page.locator("[data-model-catalog]:visible")
+    await expect(body).toContainText("Local workspace")
+    const count = (op: string) => host.operations.filter(item => item === op).length
+    const file = join(root, "models.json")
+    const data = () => JSON.parse(readFileSync(file, "utf8"))
+    const profile = () => JSON.parse(readFileSync(join(root, "settings.json"), "utf8"))
+    const edit = (name: string) => {
+      const config = data()
+      config.providers.local.name = name
+      writeFileSync(file, JSON.stringify(config))
+    }
+    return { ...host, body, count, data, profile, edit, names,
+      leaked: async () => (await page.locator("body").innerText()).includes(saved.slice(-5)) }
+  } catch (error) {
+    await host.close()
+    throw error
+  }
+}
+
+for (const phone of [false, true]) {
+  const screen = phone ? "phone" : "desktop"
+  test(`${screen} opens provider summaries without loading every model and pages through the selected provider`, async ({ page }) => {
+    const host = await setup(page, phone)
+    try {
+      const { body, count } = host
+      const local = body.locator('[data-settings-provider="local"]')
+      expect(count("models.providers")).toBe(1)
+      expect(count("models.list")).toBe(0)
+      expect(count("models.discover")).toBe(0)
+      await expect(body).toContainText("82 available models")
+      await local.locator("button[aria-expanded]").click()
+      await expect(local.locator("[data-model-id]")).toHaveCount(50)
+      await local.getByRole("button", { name: /Show more/ }).click()
+      await expect(local.locator("[data-model-id]")).toHaveCount(81)
+      expect(count("models.list")).toBe(2)
+      const filter = local.getByRole("searchbox", { name: "Search models" })
+      await filter.fill("model-80")
+      await expect(local.locator("[data-model-id]")).toHaveCount(1)
+      await expect(local.locator('[data-model-id="model-80"]')).toBeVisible()
+      await local.getByRole("switch", { name: "Enable model-80" }).click()
+      await expect.poll(() => host.profile().enabledModels?.length).toBe(81)
+      const enabled = new Set(host.profile().enabledModels)
+      expect(enabled.has("second/other")).toBe(true)
+      expect(enabled.has("local/model-79")).toBe(true)
+      expect(enabled.has("local/model-80")).toBe(false)
+      await expect(local.getByRole("switch", { name: "Enable model-80" })).not.toBeChecked()
+      await local.getByRole("button", { name: "Configure" }).click()
+      const modal = page.getByRole("dialog").filter({ hasText: "Configure provider" })
+      await expect(modal.locator('input[type="password"]')).toBeDisabled()
+      await expect(modal.locator('input[type="password"]')).toHaveValue("")
+      expect(await host.leaked()).toBe(false)
+      await modal.getByRole("button", { name: "Close dialog" }).click()
+      expect(count("models.discover")).toBe(0)
+      expect(host.controller.spawnedBySession.size).toBe(0)
+    } finally { await host.close() }
+  })
+
+  test(`${screen} updates the device default and edits a single model without overwriting another writer`, async ({ page }) => {
+    const host = await setup(page, phone)
+    try {
+      const { body, count } = host
+      const choice = page.getByRole("button", { name: "Default model", exact: true })
+      await choice.click()
+      const dialog = page.getByRole("dialog", { name: "Default model" })
+      await dialog.getByRole("searchbox", { name: "Search models" }).fill("model-80")
+      await dialog.locator("button.catalog-choice", { hasText: "model-80" }).click()
+      await expect(choice).toContainText("local/model-80")
+      expect(host.profile().defaultModel).toBe("model-80")
+      const local = body.locator('[data-settings-provider="local"]')
+      await local.locator("button[aria-expanded]").click()
+      const model = local.locator('[data-model-id="model-01"]')
+      await model.getByRole("button", { name: "Edit" }).click()
+      const modal = page.locator(".settings-modal:visible")
+      await modal.getByLabel("Display name (optional)").fill("First edit")
+      await modal.getByRole("button", { name: "Save", exact: true }).click()
+      await expect(modal).toHaveCount(0)
+      await expect(model).toContainText("First edit")
+      const state = host.data()
+      expect(state.untouched).toBe(true)
+      expect(state.providers.local.models[1]).toMatchObject({ id: "model-01", name: "First edit", input: ["text"], untouched: true })
+      expect(count("models.update")).toBe(1)
+      await local.getByRole("button", { name: "Configure" }).click()
+      await modal.getByLabel("Display name (optional)").fill("Stale title")
+      host.edit("Changed elsewhere")
+      await modal.getByRole("button", { name: "Save", exact: true }).click()
+      await expect(modal.getByRole("alert")).toContainText("catalog changed")
+      expect(host.data().providers.local.name).toBe("Changed elsewhere")
+      expect(count("models.update")).toBe(2)
+      await modal.getByRole("button", { name: "Close dialog" }).click()
+      await expect(body).toContainText("Changed elsewhere")
+      expect(count("models.discover")).toBe(0)
+    } finally { await host.close() }
+  })
+}

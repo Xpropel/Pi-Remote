@@ -19,7 +19,7 @@ import "@fontsource/jetbrains-mono/500.css"
 import { PiPrivacyProvider, PiSendKeyProvider } from "@/pi/headless"
 import { PiSettingsShortcutsProvider } from "./usePiShellShortcuts.ts"
 import { modelRowsOf, thinkingSegmentsOf } from "@/pi/model/models"
-import { openSessionRow, sidebarSessionsOf } from "@/pi/model/sidebarSource"
+import { openSessionRow } from "@/pi/model/sidebarSource"
 import {
   appearanceAttrsOf,
   browserShortcutHintOf,
@@ -31,6 +31,7 @@ import {
   shortcutBlockedByOverlay,
   shortcutHasStrongModifier,
   shortcutHitOf,
+  shortcutIndex,
   titleCompletionEnabled,
   titleWaitingCountOf,
 } from "@/pi/model/settingsHost"
@@ -203,7 +204,7 @@ function toggleThinkingBlocks(): boolean {
 
 function openAdjacentSession(ctx: ShortcutContext, delta: -1 | 1): boolean {
   const { relay, act } = ctx
-  const rows = sidebarSessionsOf(relay.devices, relay.rooms, relay.sessionsByDevice)
+  const rows = relay.sessionDirectory.sessions
   if (!rows.length) return false
   const current = rows.findIndex((row) => row.id === relay.roomId && (row.deviceId ?? null) === relay.selectedDeviceId)
   const index = current < 0 ? (delta > 0 ? -1 : 0) : current
@@ -337,6 +338,7 @@ function useShortcutDispatch(options: {
     latest.current = { relay, ui, act, prefs, sidebar, keyboardOpen }
   })
   const platform = useMemo(() => piPlatformOf(typeof navigator === "undefined" ? null : navigator), [])
+  const bindings = useMemo(() => shortcutIndex(prefs.shortcuts, platform), [prefs.shortcuts, platform])
   /** Browser-reserved key hint: shown at most once per combo per session. */
   const hinted = useRef(new Set<string>())
 
@@ -358,7 +360,7 @@ function useShortcutDispatch(options: {
           keyCode: event.keyCode,
           repeat: event.repeat,
         },
-        platform,
+        platform, bindings,
       )
       if (!hit) return
       // Settings / menus / dialogs / palette own the keyboard when open; bare keys also belong to the input when mobile keyboard is open.
@@ -386,7 +388,7 @@ function useShortcutDispatch(options: {
     }
     window.addEventListener("keydown", onKeyDown)
     return () => window.removeEventListener("keydown", onKeyDown)
-  }, [enabled, platform])
+  }, [enabled, platform, bindings])
 }
 
 /* ------------------------------------------------------------------ */

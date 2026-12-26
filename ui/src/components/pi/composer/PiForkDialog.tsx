@@ -5,7 +5,7 @@ import type { PiFamilyDialogProps } from "./PiRegenerateDialog"
 import { t } from "../../../i18n/index.ts"
 
 export interface PiForkDialogProps extends PiFamilyDialogProps {
-  /** pick = loaded session: pick a user message to fork from (`get_fork_messages`); cold = unloaded session cold fork (`fork_session_file`, copies current branch only). */
+  /** pick = loaded session: pick a user message to fork from (`get_fork_messages`); cold = unloaded session cold fork (`sessions.fork`, copies current branch only). */
   mode?: "pick" | "cold"
   /** pick: forkable user messages (entryId + single-line text). */
   messages?: { id: string; text: string }[]

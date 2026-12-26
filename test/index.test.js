@@ -118,7 +118,7 @@ test("applyManifest: future updatedAt is clamped to now so the index cannot stal
     updatedAt: now,
     sessions: [sess("real", { updatedAt: now, active: true })],
   }, now);
-  assert.equal(real.stale, false);
+  assert.equal(real.ok, true);
   assert.equal(idx.getSession("admin", "d1", "real").active, true);
   assert.equal(idx.getSession("admin", "d1", "pwn").active, false, "full reconciliation must clear active flag for absent rows");
 });
@@ -140,30 +140,23 @@ test("applyManifest: upsert, tombstones, frame/row updatedAt, full reconciliatio
   assert.deepEqual(listed.sessions.map((s) => s.id), ["b", "a"]);
   assert.equal(listed.sessions.find((s) => s.id === "a").active, true);
 
-  // Newer frame containing an older row timestamp: drop the row.
-  idx.applyManifest("admin", "d1", {
-    full: false,
-    updatedAt: 110,
-    sessions: [sess("a", { name: "STALE", updatedAt: 5, active: false })],
+  // A verified observation wins even if a restored file predates the
+  // last one. The host sequence is checked before entering the store.
+  const changed = idx.applyManifest("admin", "d1", {
+    updatedAt: 110, sessions: [sess("a", { name: "Older file", updatedAt: 5, fileRevision: "old-file" })],
   });
-  assert.equal(idx.getSession("admin", "d1", "a").name, "A");
-
-  // Equal updatedAt overwrites (not older).
-  idx.applyManifest("admin", "d1", {
-    full: false,
-    updatedAt: 120,
-    sessions: [sess("a", { name: "A2", updatedAt: 10, active: true })],
+  assert.equal(changed.written, 1);
+  assert.equal(idx.getSession("admin", "d1", "a").name, "Older file");
+  assert.equal(idx.getSession("admin", "d1", "a").fileRevision, "old-file");
+  const next = idx.applyManifest("admin", "d1", {
+    updatedAt: 50, sessions: [sess("a", { name: "A2", updatedAt: 10, active: true })],
   });
-  assert.equal(idx.getSession("admin", "d1", "a").name, "A2");
-
-  // Older frame updatedAt drops the whole frame, including tombstones.
-  const stale = idx.applyManifest("admin", "d1", {
-    full: true,
-    updatedAt: 50,
-    sessions: [sess("a", { name: "NO", updatedAt: 999 })],
-    removed: ["b"],
+  assert.equal(next.ok, true);
+  const conflict = idx.applyManifest("admin", "d1", {
+    full: true, updatedAt: 999,
+    sessions: [sess("a", { name: "NO" }), sess("b")], removed: ["b"],
   });
-  assert.equal(stale.stale, true);
+  assert.equal(conflict.reason, "bad_sessions");
   assert.equal(idx.getSession("admin", "d1", "a").name, "A2");
   assert.equal(idx.getSession("admin", "d1", "b").deleted, false);
 
@@ -201,14 +194,14 @@ test("applyManifest: upsert, tombstones, frame/row updatedAt, full reconciliatio
   });
   assert.equal(idx.getSession("admin", "d1", "c").active, true, "truncated frame must not deactivate omitted sessions");
 
-  // Tombstones are hidden from list; older upserts cannot resurrect them, newer ones can.
+  // A cleanup decision can reject an otherwise valid restoration.
   idx.applyManifest("admin", "d1", { full: false, updatedAt: 300, sessions: [], removed: ["b"] });
   assert.equal(idx.getSession("admin", "d1", "b").deleted, true);
   assert.equal(idx.listSessions("admin", "d1").sessions.some((s) => s.id === "b"), false);
   idx.applyManifest("admin", "d1", {
     full: false,
     updatedAt: 310,
-    sessions: [sess("b", { name: "BACK-TOO-OLD", updatedAt: 10 })],
+    sessions: [sess("b", { name: "PENDING", updatedAt: 10 })], allowRestore: () => false,
   });
   assert.equal(idx.getSession("admin", "d1", "b").deleted, true);
   idx.applyManifest("admin", "d1", {
@@ -343,23 +336,15 @@ test("findDevice resolves which account owns a deviceId", () => {
   assert.equal(idx.findDevice("nope"), null);
 });
 
-test("tombstones older than 7 days are dropped during compaction", async () => {
-  const dir = path.join(tmpDir(), "accounts");
-  fs.mkdirSync(dir, { recursive: true });
-  const { AccountIndex } = require("../relay/index.js");
-  const idx = new AccountIndex(dir);
-  idx.applyManifest("admin", "dev-1", { full: true, updatedAt: 100, sessions: [] }, 100);
-  idx.applyManifest("admin", "dev-1", { full: false, updatedAt: 200, sessions: [], removed: ["gone"] }, 200);
-  const file = path.join(dir, require("../relay/index.js").safeKey("admin"), "sessions", require("../relay/index.js").safeKey("dev-1") + ".jsonl");
-  // Write a very old tombstone plus a large padding line to trigger compaction.
-  const old = Date.now() - 30 * 24 * 3600 * 1000;
-  fs.appendFileSync(file, JSON.stringify({ kind: "session", id: "ancient", deleted: true, updatedAt: old }) + "\n", "utf8");
-  fs.appendFileSync(file, "x".repeat(300 * 1024) + "\n", "utf8");
-  idx.applyManifest("admin", "dev-1", { full: false, updatedAt: 300, sessions: [] }, 300);
-  await compactTick();
-  const text = fs.readFileSync(file, "utf8");
-  assert.ok(!text.includes("ancient"), "30-day-old tombstone should be dropped during compaction");
-  assert.ok(fs.statSync(file).size < 300 * 1024, "file size should shrink after compaction");
+test("catalog maintenance removes expired tombstones and keeps recent confirmations", () => {
+  const idx = open();
+  const now = Date.now();
+  assert.ok(idx.forgetSession("admin", "dev-1", "ancient", now - 30 * 86400_000));
+  assert.equal(idx.getSession("admin", "dev-1", "ancient").deleted, true);
+  assert.ok(idx.forgetSession("admin", "dev-1", "recent", now - 86400_000));
+  assert.equal(idx.getSession("admin", "dev-1", "ancient"), null);
+  assert.equal(idx.getSession("admin", "dev-1", "recent").deleted, true);
+  idx.release();
 });
 
 test("legacy account dir missing from index.jsonl is not guessed at construction time; lazily migrated on first access", () => {
@@ -700,7 +685,7 @@ test("applyManifest deviceScope tombstones only rows missing under root and only
     full: true,
     updatedAt: 200,
     sessions: [sess("in1", { updatedAt: 10, active: true, path: ROOT + "/--a--/1_in1.jsonl", cwd: "/Users/me/proj" })],
-  }, now, { root: ROOT, platform: "macos" });
+  }, now, { root: ROOT, platform: "macos", coverage: "tree" });
   assert.equal(res.ok, true);
   assert.deepEqual(res.tombstoned, ["in2"], "only sessions missing under root are tombstoned");
   const in2 = idx.getSession("admin", "d1", "in2");
@@ -715,7 +700,7 @@ test("applyManifest deviceScope tombstones only rows missing under root and only
   // Truncated full frame skips deviceScope reconciliation.
   const res2 = idx.applyManifest("admin", "d1", {
     full: true, truncated: true, updatedAt: 300, sessions: [],
-  }, now, { root: ROOT, platform: "macos" });
+  }, now, { root: ROOT, platform: "macos", coverage: "tree" });
   assert.deepEqual(res2.tombstoned, []);
   assert.equal(idx.getSession("admin", "d1", "in1").deleted, false);
 
@@ -727,56 +712,47 @@ test("applyManifest deviceScope tombstones only rows missing under root and only
   assert.equal(idx.getSession("admin", "d1", "in1").deleted, false);
 });
 
-test("applyManifest deviceScope restores a tombstoned session that reappears on device (updatedAt beats tombstone)", () => {
+test("applyManifest deviceScope restores a tombstoned session without changing the file modification time", () => {
   const idx = open();
   const now = Date.now();
   const ROOT = "/Users/me/.pi/sessions";
   const row = () => sess("s1", { updatedAt: 10, active: true, path: ROOT + "/--a--/1_s1.jsonl", cwd: "/Users/me/p", name: "S" });
   idx.applyManifest("admin", "d1", { full: true, updatedAt: now - 1000, sessions: [row()] }, now);
 
-  const del = idx.applyManifest("admin", "d1", { full: true, updatedAt: now - 500, sessions: [] }, now, { root: ROOT, platform: "macos" });
+  const del = idx.applyManifest("admin", "d1", { full: true, updatedAt: now - 500, sessions: [] }, now, { root: ROOT, platform: "macos", coverage: "tree" });
   assert.deepEqual(del.tombstoned, ["s1"]);
   assert.equal(idx.getSession("admin", "d1", "s1").deleted, true);
 
   // User restores file from Trash: reappears in device full manifest with older row updatedAt.
-  const back = idx.applyManifest("admin", "d1", { full: true, updatedAt: now - 400, sessions: [row()] }, now, { root: ROOT, platform: "macos" });
+  const back = idx.applyManifest("admin", "d1", { full: true, updatedAt: now - 400, sessions: [row()] }, now, { root: ROOT, platform: "macos", coverage: "tree" });
   assert.equal(back.ok, true);
   const restored = idx.getSession("admin", "d1", "s1");
   assert.equal(restored.deleted, false, "tombstone restored");
   assert.equal(restored.name, "S");
-  assert.equal(restored.updatedAt, now - 500 + 1, "restored row timestamp beats tombstone by +1");
+  assert.equal(restored.updatedAt, 10);
+  assert.equal(restored.clearedAt, now);
   assert.deepEqual(idx.listSessions("admin", "d1").sessions.map((s) => s.id), ["s1"]);
 });
 
-test("BUG-2 + R3-1: fallback row with only id+path+updatedAt preserves fields and avoids jumping to frame time", () => {
+test("locking a profile retracts previously readable metadata and the search copy", () => {
   const idx = open();
-  const now = 2_000_000_000_000;
-  const ROOT = "/Users/me/.pi/sessions";
-  const file = ROOT + "/--a--/1_s1.jsonl";
-  const MTIME = 5000;
-  idx.applyManifest("admin", "d1", {
-    full: true,
-    updatedAt: 100,
-    sessions: [sess("s1", { updatedAt: MTIME, active: true, path: file, cwd: "/Users/me/proj", name: "My Session", firstMessage: "First message", messageCount: 7, sizeBytes: 1234, createdAt: 5 })],
-  }, now);
-  // attach fallback row (body temporarily unreadable): id + path + file mtime only.
-  // Frame time (7000) is newer than mtime: relay must not overwrite updatedAt with 7000.
-  const res = idx.applyManifest("admin", "d1", {
-    full: true,
-    updatedAt: 7000,
-    sessions: [{ id: "s1", path: file, updatedAt: MTIME }],
-  }, now, { root: ROOT, platform: "macos" });
-  assert.equal(res.ok, true);
-  assert.deepEqual(res.tombstoned, [], "still on disk, must not tombstone");
-  const row = idx.getSession("admin", "d1", "s1");
-  assert.equal(row.deleted, false);
-  assert.equal(row.updatedAt, MTIME, "keeps file mtime instead of frame time");
-  assert.equal(row.name, "My Session", "name preserved");
-  assert.equal(row.cwd, "/Users/me/proj", "cwd preserved");
-  assert.equal(row.firstMessage, "First message");
-  assert.equal(row.messageCount, 7, "messageCount preserved");
-  assert.equal(row.sizeBytes, 1234);
-  assert.equal(row.createdAt, 5);
+  const old = sess("secret", {
+    fileRevision: "plain", name: "A title", firstMessage: "Confidential excerpt",
+    lastModel: { modelId: "prior" }, lastThinkingLevel: "high",
+  });
+  assert.equal(idx.applyManifest("admin", "pc", { sessions: [old] }).written, 1);
+  const locked = sess("secret", { name: null, firstMessage: null, fileRevision: "locked" });
+  assert.equal(idx.applyManifest("admin", "pc", { sessions: [locked] }).written, 1);
+  const row = idx.getSession("admin", "pc", "secret");
+  assert.equal(row.name, "");
+  assert.equal(row.firstMessage, "");
+  assert.equal(row.lastModel, undefined);
+  assert.equal(row.lastThinkingLevel, undefined);
+  const bytes = fs.readFileSync(idx._sessionsFile("admin", "pc"));
+  for (const term of ["Confidential excerpt", "confidential excerpt", "A title", "a title"]) {
+    assert.equal(bytes.includes(term), false);
+  }
+  idx.release();
 });
 
 test("applyManifest tombstoned returns only IDs newly tombstoned by removed (skips already tombstoned)", () => {
@@ -796,71 +772,55 @@ test("applyManifest tombstoned returns only IDs newly tombstoned by removed (ski
 
 /* ---------------- P9 review round 1 P2-3: removed writes minimal tombstone / forgetSession shape check ---------------- */
 
-test("applyManifest removed writes a minimal tombstone without inheriting name/firstMessage/path/cwd", () => {
+test("explicit removal records only an identity and a server-owned deletion marker", () => {
   const idx = open();
-  const now = Date.now();
-  idx.applyManifest("admin", "d1", {
-    full: true,
-    updatedAt: now - 1000,
-    sessions: [sess("s1", { updatedAt: now - 1000, name: "Secret Name", path: "C:/x/s1.jsonl", cwd: "C:/proj", firstMessage: "Secret first", active: true })],
-  }, now);
-  const res = idx.applyManifest("admin", "d1", { full: false, updatedAt: now - 500, sessions: [], removed: ["s1"] }, now);
-  assert.deepEqual(res.tombstoned, ["s1"]);
-  assert.deepEqual(idx.getSession("admin", "d1", "s1"), { kind: "session", id: "s1", deleted: true, updatedAt: now - 500 }, "removed writes minimal tombstone directly");
-  // Append-only jsonl keeps old rows until compaction; verify the tombstone line itself is minimal.
-  const lines = fs.readFileSync(idx._sessionsFile("admin", "d1"), "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
-  const last = lines[lines.length - 1];
-  assert.deepEqual(last, { kind: "session", id: "s1", deleted: true, updatedAt: now - 500 }, "persisted tombstone line is minimal");
-  for (const key of ["name", "firstMessage", "path", "cwd"]) assert.equal(key in last, false, "tombstone must not carry " + key);
-  assert.deepEqual(idx.listSessions("admin", "d1").sessions, [], "tombstone hidden from list");
+  idx.applyManifest("admin", "d1", { sessions: [sess("one", { name: "Do not retain" })] });
+  const result = idx.applyManifest("admin", "d1", { updatedAt: 500, sessions: [], removed: ["one"] }, 300);
+  assert.deepEqual(result.tombstoned, ["one"]);
+  assert.deepEqual(idx.getSession("admin", "d1", "one"), { kind: "session", id: "one", deleted: true, updatedAt: 300 });
+  assert.ok(!fs.readFileSync(idx._sessionsFile("admin", "d1")).includes("Do not retain"));
+  idx.release();
 });
 
-test("forgetSession rewrites a non-minimal tombstone even at the same millisecond (P2-3)", () => {
+test("migration compacts a non-minimal tombstone without importing private fields", () => {
   const idx = open();
   const file = idx._sessionsFile("admin", "d1");
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  // Simulate a legacy tombstone carrying old row fields (same millisecond purge calls forgetSession).
-  const legacyTombstone = { kind: "session", id: "s1", deleted: true, updatedAt: 500, name: "Secret Name", path: "C:/x/s1.jsonl", cwd: "C:/proj", firstMessage: "Secret first" };
-  fs.writeFileSync(file, JSON.stringify(legacyTombstone) + "\n");
-
-  // Same timestamp: old logic returned early leaving the session name on disk; must rewrite now.
-  assert.equal(idx.forgetSession("admin", "d1", "s1", 500), true);
-  assert.deepEqual(idx.getSession("admin", "d1", "s1"), { kind: "session", id: "s1", deleted: true, updatedAt: 500 });
-  assert.equal(fs.readFileSync(file, "utf8").includes("Secret Name"), false, "non-minimal tombstone must be rewritten");
-  assert.equal(fs.readFileSync(file, "utf8").includes("C:/x/s1.jsonl"), false);
-
-  // Already minimal and not older: idempotent, no rewrite.
-  const before = fs.readFileSync(file, "utf8");
-  assert.equal(idx.forgetSession("admin", "d1", "s1", 400), true);
-  assert.equal(fs.readFileSync(file, "utf8"), before, "minimal tombstone with older timestamp is not rewritten");
+  const source = file.replace(/\.sqlite$/, ".jsonl");
+  fs.mkdirSync(path.dirname(source), { recursive: true });
+  fs.writeFileSync(source, JSON.stringify({ ...sess("gone"), kind: "session", deleted: true, name: "Private title" }));
+  assert.deepEqual(idx.getSession("admin", "d1", "gone"), { kind: "session", id: "gone", deleted: true, updatedAt: 1 });
+  assert.equal(fs.existsSync(source), false);
+  assert.equal(fs.readFileSync(file).includes("Private title"), false);
+  idx.release();
 });
 
-test("bulk deletion compacts all previews at the manifest timestamp with one atomic replacement", (t) => {
+test("bulk deletion scrubs every preview in one transaction including overflow pages", () => {
   const idx = open();
-  const rows = Array.from({ length: 401 }, (_, i) => sess("row-" + i, { name: "old-preview-" + i }));
-  const ids = rows.map(r => r.id);
-  idx.applyManifest("admin", "d1", { sessions: [...rows, sess("keep")], updatedAt: 100 });
-  idx.applyManifest("admin", "d1", { sessions: [], removed: ids, updatedAt: 200 });
-  const file = idx._sessionsFile("admin", "d1");
-  const rename = t.mock.method(fs, "renameSync");
-  assert.equal(idx.forgetSessions("admin", "d1", ids, 200), true);
-  assert.equal(rename.mock.calls.filter(c => c.arguments[1] === file).length, 1);
-  assert.equal(fs.readFileSync(file, "utf8").includes("old-preview-"), false);
-  assert.deepEqual(idx.listSessions("admin", "d1").sessions.map(s => s.id), ["keep"]);
-  assert.equal(idx.getSession("admin", "d1", ids.at(-1)).deleted, true);
+  const rows = Array.from({ length: 301 }, (_, i) => sess("s" + i, { firstMessage: "Sensitive".repeat(900) }));
+  assert.equal(idx.applyManifest("admin", "d1", { sessions: rows }).written, 301);
+  const store = idx.sessionCatalog("admin", "d1");
+  const before = store.revision;
+  assert.ok(idx.forgetSessions("admin", "d1", rows.map(r => r.id)));
+  assert.notEqual(store.revision, before);
+  assert.equal(store.total, 0);
+  const bytes = fs.readFileSync(store.file);
+  assert.ok(!bytes.includes("Sensitive") && !bytes.includes("sensitive"));
+  assert.equal(store.db.prepare("SELECT count(DISTINCT tag) AS n FROM entries").get().n, 1);
+  idx.release();
 });
 
-test("failed bulk tombstone sync preserves the old index and cache", (t) => {
+test("a failed bulk delete rolls back the old index, total and revision", () => {
   const idx = open();
-  idx.applyManifest("admin", "d1", { sessions: [sess("one"), sess("two")], updatedAt: 100 });
-  const file = idx._sessionsFile("admin", "d1");
-  const before = fs.readFileSync(file, "utf8");
-  const fail = t.mock.method(fs, "fsyncSync", () => { throw Error("injected write failure"); });
-  assert.equal(idx.forgetSessions("admin", "d1", ["one", "two"], 200), false);
-  fail.mock.restore();
-  assert.equal(fs.readFileSync(file, "utf8"), before);
-  assert.equal(idx.listSessions("admin", "d1").total, 2);
-  assert.equal(fs.existsSync(file + ".tmp"), false);
+  const rows = ["a", "b", "c"].map(id => sess(id));
+  idx.applyManifest("admin", "d1", { sessions: rows });
+  const store = idx.sessionCatalog("admin", "d1");
+  const before = store.revision;
+  store.db.exec("CREATE TEMP TRIGGER reject_one BEFORE UPDATE ON entries WHEN old.id='b' BEGIN SELECT RAISE(ABORT,'failure'); END;");
+  assert.equal(idx.forgetSessions("admin", "d1", ["a", "b", "c"]), false);
+  assert.equal(store.revision, before);
+  assert.equal(store.total, 3);
+  assert.deepEqual(idx.listSessions("admin", "d1").sessions.map(row => row.id), ["a", "b", "c"]);
+  idx.release();
 });
 
 test("server-owned device and viewer revocations survive a clock correction; old client reports stay stale", (t) => {
@@ -955,16 +915,17 @@ test("index eviction preserves durable sessions, tombstones and ordering while b
     idx.forgetSession("admin", device, "b", 12);
   }
   for (let i = 0; i < 512; i++) assert.equal(idx.getSession("admin", "missing" + i, "a"), null);
-  assert.ok(idx.fileCache.size <= 65);
+  assert.ok(idx.catalogs.live.size <= require("../relay/catalogStore").MAX_OPEN);
+  assert.ok(idx.fileCache.size <= 1);
   for (let n = 0; n < 128; n++) {
     const device = "host" + n;
-    assert.equal(idx.applyManifest("admin", device, { updatedAt: 9, sessions: [] }).stale, true);
+    assert.equal(idx.applyManifest("admin", device, { updatedAt: 9, sessions: [] }).written, 0);
     assert.equal(idx.getSession("admin", device, "b").deleted, true);
     assert.deepEqual(idx.listSessions("admin", device).sessions.map(row => row.id), ["a"]);
   }
   await compactTick();
   idx.release();
-  for (const cache of [idx.fileCache, idx.hotSessions, idx.lastManifestAt, idx.tokenCache]) assert.equal(cache.size, 0);
+  for (const cache of [idx.fileCache, idx.catalogs.live, idx.tokenCache]) assert.equal(cache.size, 0);
 });
 
 test("an interrupted line or a missing newline cannot swallow the next device and session rows", t => {
@@ -975,7 +936,7 @@ test("an interrupted line or a missing newline cannot swallow the next device an
     index.touchAccount("first");
     index.upsertDevice("first", { id: "one" });
     index.applyManifest("first", "one", { sessions: [sess("original")], updatedAt: 1 });
-    const files = [path.join(dir, "index.jsonl"), index._devicesFile("first"), index._sessionsFile("first", "one")];
+    const files = [path.join(dir, "index.jsonl"), index._devicesFile("first")];
     index.release();
     for (const file of files) {
       if (ending === "complete") fs.truncateSync(file, fs.statSync(file).size - 1);
@@ -1000,42 +961,18 @@ test("partial manifest batches roll back before a later successful update become
   const index = new AccountIndex(dir);
   const apply = (updatedAt, ...ids) => index.applyManifest("admin", "desk", { updatedAt, sessions: ids.map(id => sess(id)) });
   assert(apply(1, "stable").ok);
-  const file = index._sessionsFile("admin", "desk");
-  const before = fs.readFileSync(file);
-  const realOpen = fs.openSync;
-  const realWrite = fs.writeSync;
-  const realClose = fs.closeSync;
-  for (const fault of ["short", "reported", "complete"]) {
-    const trackedFds = new Set();
-    let shortOnce = false;
-    const openHook = t.mock.method(fs, "openSync", (target, ...args) => {
-      const fd = realOpen(target, ...args);
-      if (target === file) trackedFds.add(fd);
-      return fd;
-    });
-    const closeHook = t.mock.method(fs, "closeSync", (fd) => {
-      trackedFds.delete(fd);
-      return realClose(fd);
-    });
-    const hook = t.mock.method(fs, "writeSync", (fd, body, offset = 0, length, position) => {
-      if (!trackedFds.has(fd)) return realWrite(fd, body, offset, length, position);
-      if (fault === "short") {
-        if (shortOnce) return 0;
-        shortOnce = true;
-        return realWrite(fd, body, offset, Math.min(body.indexOf(10, offset) - offset + 8, length), position);
-      }
-      const sliceLen = fault === "complete" ? length : Math.min(body.indexOf(10, offset) - offset + 8, length);
-      realWrite(fd, body, offset, sliceLen, position);
-      throw Object.assign(Error("injected"), { code: "ENOSPC" });
-    });
+  const store = index.sessionCatalog("admin", "desk");
+  const revision = store.revision;
+  for (const failure of ["ABORT", "ROLLBACK", "FAIL"]) {
+    store.db.exec(`CREATE TEMP TRIGGER disrupt BEFORE INSERT ON entries WHEN new.id='torn-b'
+      BEGIN SELECT RAISE(${failure},'failure'); END;`);
     assert.equal(apply(3, "torn-a", "torn-b").reason, "write_failed");
-    hook.mock.restore();
-    openHook.mock.restore();
-    closeHook.mock.restore();
-    assert.deepEqual(fs.readFileSync(file), before);
+    store.db.exec("DROP TRIGGER disrupt");
+    assert.equal(store.revision, revision);
     assert.equal(index.listSessions("admin", "desk").total, 1);
+    assert.equal(index.getSession("admin", "desk", "torn-a"), null);
   }
-  assert(apply(2, "retry").ok, "a failed batch never advances the timestamp guard");
+  assert(apply(2, "retry").ok, "a failed batch must allow retry");
   const reopened = new AccountIndex(dir);
   assert.deepEqual(reopened.listSessions("admin", "desk").sessions.map(row => row.id).sort(), ["retry", "stable"]);
   index.release();

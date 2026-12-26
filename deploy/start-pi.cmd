@@ -38,6 +38,8 @@ set "_V="
 set "_KEY="
 set "_KREST="
 set "PI_REMOTE_PROFILE_BOUND="
+REM Bind file protection to this installation, not the current project directory.
+for %%I in ("%~dp0..") do set "PI_REMOTE_DEPLOY_ROOT=%%~fI"
 
 setlocal EnableDelayedExpansion
 if "!PI_REMOTE_RELAY!"=="" (
@@ -123,7 +125,7 @@ if not defined _KEY goto :eof
 if "%_KEY:~0,1%"=="#" goto :eof
 REM Never replace launch markers or paths already resolved by attach.
 for %%K in (PI_REMOTE_LAUNCH_VALUES PI_REMOTE_PROFILE_BOUND PI_REMOTE_LAUNCH_ID PI_REMOTE_PID_FILE PI_REMOTE_EXIT_FILE PI_REMOTE_PI_ENV_FILE PI_REMOTE_HIDDEN_SESSION) do if /i "%_KEY%"=="%%K" goto :eof
-if "%PI_REMOTE_PROFILE_BOUND%"=="1" for %%K in (PI_CODING_AGENT_DIR PI_CODING_AGENT_SESSION_DIR PI_REMOTE_PROJECTS PI_REMOTE_DEVICE_KEY_FILE PI_REMOTE_ATTACH_FILE PI_REMOTE_LAUNCHER PI_REMOTE_IDLE_TIMEOUT_MINUTES PI_REMOTE_PI_BIN) do if /i "%_KEY%"=="%%K" goto :eof
+if "%PI_REMOTE_PROFILE_BOUND%"=="1" for %%K in (PI_CODING_AGENT_DIR PI_CODING_AGENT_SESSION_DIR PI_REMOTE_PROJECTS PI_REMOTE_SESSION_ACCESS PI_REMOTE_DEVICE_KEY_FILE PI_REMOTE_ATTACH_FILE PI_REMOTE_LAUNCHER PI_REMOTE_IDLE_TIMEOUT_MINUTES PI_REMOTE_PI_BIN) do if /i "%_KEY%"=="%%K" goto :eof
 if not defined _V goto :eof
 set "_V=%_V:"=%"
 call :trimv

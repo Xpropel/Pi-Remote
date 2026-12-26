@@ -519,7 +519,7 @@ for (const legacy of [false, true]) {
       ws.on("message", receive)
       send(msg)
     })
-    const auth = await exchange({ type: "auth", role: "local", token: relay.cfg.localToken, proto: 4, caps: ["sync.v3", "crypto.content"] }, "auth_result")
+    const auth = await exchange({ type: "auth", role: "local", token: relay.cfg.localToken, proto: 5, caps: ["sync.v3", "crypto.content"] }, "auth_result")
     assert.equal(auth.ok, true)
     const room = { id: roomId, instance: bridge.instance, epoch: bridge.gen }
     await exchange({ type: "room_register", room }, "room_registered")

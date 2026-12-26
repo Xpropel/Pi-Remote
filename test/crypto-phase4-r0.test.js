@@ -207,7 +207,7 @@ const popFor = (keys, code) =>
 async function authedViewer(relay, caps) {
   const v = client(relay.viewerPort);
   await v.opened;
-  const frame = { type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 4 };
+  const frame = { type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 5 };
   if (caps) frame.caps = caps;
   v.send(frame);
   const res = await v.type("auth_result");
@@ -223,7 +223,7 @@ async function pairKeyDevice(relay, adminViewer, deviceId) {
   const c = client(relay.localPort);
   await c.opened;
   c.send({
-    type: "pair",
+    type: "pair", proto: 5,
     code: ack.data.code,
     device: { id: deviceId, name: "phase4 r0 device", platform: "linux" },
     keys: { signPub: keys.signPub, boxPub: keys.boxPub, pop: popFor(keys, ack.data.code) },
@@ -242,7 +242,7 @@ async function keyAuthDevice(relay, deviceId, keys, caps) {
   c.send({
     type: "auth",
     role: "local",
-    proto: 4,
+    proto: 5,
     caps,
     deviceId,
     keyFp: keyFingerprint(keys.signPub),

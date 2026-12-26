@@ -33,7 +33,10 @@ function fakeSchedule(armedByRoom = {}) {
   const retired = [];
   return {
     retired,
-    store: { armedOfRoom: (roomId) => armedByRoom[roomId] || [] },
+    store: {
+      armedOfRoom: roomId => armedByRoom[roomId] || [],
+      listRoom: (_accountId, roomId) => armedByRoom[roomId] || [],
+    },
     bindHost() {},
     retireRoom(id) { retired.push(id); },
   };
@@ -242,7 +245,7 @@ function client(port) {
 async function authedLocal(relay) {
   const c = client(relay.localPort);
   await c.opened;
-  c.send({ type: "auth", role: "local", token: "lt" });
+  c.send({ type: "auth", proto: 5, role: "local", token: "lt" });
   const auth = await c.type("auth_result");
   assert.equal(auth.ok, true);
   return c;
@@ -307,7 +310,7 @@ test("D-4: harness_start prefers the device's active room over an older room wit
   t.after(() => win.close());
   win.send({
     type: "device_register",
-    device: { id: "dev-pref", name: "Win", platform: "windows", projects: ["D:\\work"], windowExpiresAt: 1791437613000 },
+    device: { sessionAccess: "all", id: "dev-pref", name: "Win", platform: "windows", projects: ["D:\\work"], windowExpiresAt: 1791437613000 },
   });
   const extOld = await authedLocal(relay);
   t.after(() => extOld.close());
@@ -330,7 +333,7 @@ test("D-4: harness_start prefers the device's active room over an older room wit
   const v = client(relay.viewerPort);
   t.after(() => v.close());
   await v.opened;
-  v.send({ type: "auth", role: "viewer", token: "vt" });
+  v.send({ type: "auth", proto: 5, role: "viewer", token: "vt" });
   const auth = await v.type("auth_result");
   assert.equal(auth.ok, true);
   v.send({ type: "command", id: "h1", deviceId: "dev-pref", command: "harness_start", args: { cwd: "D:\\work" } });
@@ -455,7 +458,7 @@ test("E1: final outcomes produced while away are replayed in snapshot finalFrame
   const viewer = client(relay.viewerPort);
   t.after(() => viewer.close());
   await viewer.opened;
-  viewer.send({ type: "auth", role: "viewer", token: "vt" });
+  viewer.send({ type: "auth", proto: 5, role: "viewer", token: "vt" });
   assert.equal((await viewer.type("auth_result")).ok, true);
 
   // First subscribe: empty snapshot omits finalFrames
@@ -490,7 +493,7 @@ async function subscribedViewer(t, relay) {
   const viewer = client(relay.viewerPort);
   t.after(() => viewer.close());
   await viewer.opened;
-  viewer.send({ type: "auth", role: "viewer", token: "vt" });
+  viewer.send({ type: "auth", proto: 5, role: "viewer", token: "vt" });
   assert.equal((await viewer.type("auth_result")).ok, true);
   return viewer;
 }

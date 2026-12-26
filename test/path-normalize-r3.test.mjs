@@ -3,6 +3,8 @@
 //    relay storage and broadcast (Windows: uppercase drive, backslashes, strip trailing slash; macOS/Linux: strip trailing slash).
 // 2. Web path comparison uses one platform-aware rule (pathKeyOf / samePath): Windows ignores case and slash style;
 //    macOS ignores case; Linux is case-sensitive.
+import { page } from "./helpers/catalog.cjs"
+import { observeRoster, rosterQuery } from "./helpers/observe-roster.cjs"
 import test, { after } from "node:test"
 import assert from "node:assert/strict"
 import { createJiti } from "jiti"
@@ -13,7 +15,6 @@ import WebSocket from "ws"
 import attach from "../deploy/attach.cjs"
 import { canonicalCwd as relayCanonicalCwd, normalizePlatform, normPath } from "../relay/devices.js"
 import { startRelay } from "../relay/server.js"
-import { bodySearchTargetsOf, mergeBodySearchReplies } from "../ui/src/relay/bodySearch.ts"
 import { cwdInProjects, devicePlatformOf, findStartedRoom, folderAllowed, groupListedSessions, pathKeyOf, samePath, underRoots } from "../ui/src/relay/devices.ts"
 import { authFrame } from "../ui/src/relay/protocol.ts"
 import { breadcrumbOf, knownFoldersOf } from "../ui/src/pi/model/folderBrowser.ts"
@@ -148,49 +149,19 @@ test("sidebar grouping: Windows merges variants using allowlist spelling; Linux 
   assert.deepEqual(groupListedSessions(listed, "windows").map((g) => [g.cwd, g.items.map((i) => i.id)]), [["D:/w", ["p", "q"]], ["/srv/x", ["r"]]])
 })
 
-test("started-room lookup, delete route, body search, and palette dedupe all compare by device platform", () => {
+test("started-room lookup, body search and palette dedupe compare by platform while deletion requires a device", () => {
   const list = [{ id: "n", online: true, deviceId: "win", cwd: "D:\\pi-e2e\\s7", lastActivity: 1 }]
   assert.equal(findStartedRoom({ kind: "cwd", key: "d:/pi-e2e/s7/", seen: new Set() }, "win", list, "windows")?.id, "n")
   assert.equal(findStartedRoom({ kind: "cwd", key: "/srv/app", seen: new Set() }, "lnx", [{ id: "m", online: true, deviceId: "lnx", cwd: "/srv/App" }], "linux"), null)
 
   const delRooms = [{ id: "r1", online: true, deviceId: "win", cwd: "D:\\pi-e2e\\s2", lastActivity: 1 }]
-  assert.deepEqual(sessionDeleteRouteOf({ id: "old", deviceId: "win", cwd: "d:/pi-e2e/s2" }, delRooms, "", { online: true, features: [], platform: "windows" }, false), { running: false, via: "room", roomId: "r1" })
-  const lDel = sessionDeleteRouteOf({ id: "old", deviceId: "lnx", cwd: "/srv/app" }, [{ id: "l1", online: true, deviceId: "lnx", cwd: "/srv/App", lastActivity: 1 }], "", { online: true, features: [], platform: "linux" }, false)
-  assert.equal(lDel.via, null)
+  // Even an exact path match must not authorize deletion through a sibling Pi.
+  for (const cwd of ["d:/pi-e2e/s2", delRooms[0].cwd]) {
+    assert.equal(sessionDeleteRouteOf({ id: "old", deviceId: "win", cwd }, delRooms, { online: true, roomOnly: true }).via, null)
+  }
 
-  const rooms = [
-    { id: "a", cwd: "D:\\pi-e2e\\s2", lastActivity: 1, online: true, deviceId: "win" },
-    { id: "b", cwd: "d:/pi-e2e/s2", lastActivity: 2, online: true, deviceId: "win" },
-  ]
-  assert.deepEqual(bodySearchTargetsOf("win", rooms, null, "windows").map((t) => t.roomId), ["b"], "query only one room per session directory")
-  const lrooms = [
-    { id: "x", cwd: "/srv/App", lastActivity: 1, online: true, deviceId: "lnx" },
-    { id: "y", cwd: "/srv/app", lastActivity: 2, online: true, deviceId: "lnx" },
-  ]
-  assert.deepEqual(bodySearchTargetsOf("lnx", lrooms, null, "linux").map((t) => t.roomId), ["y", "x"])
-  const T = { kind: "room", roomId: "a", cwd: "D:\\pi-e2e\\s2" }
   const hit = (session, matchCount) => ({ session, id: session, title: "t", cwd: "", mtime: 1, matchCount, snippets: [{ text: "x" }] })
   const page = (results) => ({ query: "q", results, truncated: false, scannedFiles: 1, totalFiles: 1 })
-  const merged = mergeBodySearchReplies(
-    "q",
-    [
-      { target: T, ok: true, data: page([hit("C:/Users/me/.pi/agent/sessions/--D--pi-e2e-s2--/a.jsonl", 1)]) },
-      { target: T, ok: true, data: page([hit("C:\\Users\\me\\.pi\\agent\\sessions\\--d--pi-e2e-s2--\\a.jsonl", 2)]) },
-    ],
-    "windows",
-  )
-  assert.equal(merged.ok, true)
-  assert.deepEqual(merged.page.results.map((r) => r.matchCount), [2])
-  const lmerged = mergeBodySearchReplies(
-    "q",
-    [
-      { target: T, ok: true, data: page([hit("/home/me/.pi/agent/sessions/--srv-App--/a.jsonl", 1)]) },
-      { target: T, ok: true, data: page([hit("/home/me/.pi/agent/sessions/--srv-app--/a.jsonl", 2)]) },
-    ],
-    "linux",
-  )
-  assert.equal(lmerged.page.results.length, 2)
-
   const bodyPage = page([hit("/srv/app/s.jsonl", 1)])
   assert.equal(paletteBodyHitsOf(bodyPage, { id: "lnx", name: "Linux", platform: "linux" }, [{ id: "t", path: "/srv/App/s.jsonl" }]).length, 1)
   assert.equal(paletteBodyHitsOf(page([hit("D:\\s\\a.jsonl", 1)]), { id: "win", name: "Windows", platform: "windows" }, [{ id: "t", path: "d:/S/a.jsonl" }]).length, 0)
@@ -308,8 +279,9 @@ function client(port) {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/`)
   const frames = []
   const waiters = []
+  const observe = observeRoster()
   ws.on("message", (data) => {
-    const msg = JSON.parse(data.toString())
+    const msg = observe(JSON.parse(data.toString()))
     frames.push(msg)
     for (const w of [...waiters]) {
       if (!w.pred(msg)) continue
@@ -358,12 +330,13 @@ function client(port) {
 async function authedLocal(relay) {
   const c = client(relay.localPort)
   await c.opened
-  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN })
-  assert.equal((await c.type("auth_result")).ok, true)
+  c.send({ type: "auth", proto: 5, role: "local", token: LOCAL_TOKEN })
+  c.auth = await c.type("auth_result")
+  assert.equal(c.auth.ok, true)
   return c
 }
 
-test("relay: room_register and manifest ingest canonicalize cwd by platform; legacy index entry (D:/x) stays unchanged on disk and on wire", async (t) => {
+test("room registration and a computer transaction canonicalize the working directory without rewriting prior paths", async (t) => {
   const relay = await startRelay({
     localPort: 0,
     viewerPort: 0,
@@ -379,8 +352,8 @@ test("relay: room_register and manifest ingest canonicalize cwd by platform; leg
   t.after(() => relay.close())
   const win = await authedLocal(relay)
   t.after(() => win.close())
-  win.send({ type: "device_register", device: { id: "dev-w", name: "Windows", platform: "windows", projects: ["D:\\pi-e2e\\s7"], windowExpiresAt: Date.now() + 3600e3 } })
-  await new Promise((r) => setTimeout(r, 30))
+  win.send({ type: "device_register", device: { sessionAccess: "all", id: "dev-w", name: "Windows", platform: "windows", projects: ["D:\\pi-e2e\\s7"], windowExpiresAt: Date.now() + 3600e3 } })
+  await win.type("room_list")
   const accountId = relay.devices.get("dev-w").accountId
   // Legacy on-disk format from an older relay: seed directly into index to simulate pre-upgrade data
   relay.index.applyManifest(accountId, "dev-w", { full: false, updatedAt: 1, sessions: [{ id: "legacy", name: "Legacy", cwd: "D:/pi-e2e/s7", updatedAt: 1 }] })
@@ -390,18 +363,15 @@ test("relay: room_register and manifest ingest canonicalize cwd by platform; leg
   extc.send({ type: "room_register", room: { id: "R3", label: "s7", cwd: "d:/pi-e2e/s7/", deviceId: "dev-w", deviceName: "Windows", platform: "windows", epoch: 1, instance: "i" } })
   await extc.type("room_registered")
   assert.equal(relay.rooms.peek("R3").cwd, "D:\\pi-e2e\\s7")
-  extc.send({
-    type: "session_manifest",
-    deviceId: "dev-w",
-    full: false,
-    updatedAt: 100,
-    sessions: [
+  const transfer = page(win.auth.manifestBatch.generation, 1, [
       { id: "R3", name: "", cwd: "D:/pi-e2e/s7", updatedAt: 20, active: true },
       { id: "old", name: "Old session", cwd: "d:\\pi-e2e\\s7\\", updatedAt: 10 },
       { id: "nodrive", name: "x", cwd: "/work/", updatedAt: 5 },
-    ],
-  })
-  await new Promise((r) => setTimeout(r, 40))
+    ], { deviceId: "dev-w" })
+  extc.send(transfer)
+  assert.equal((await extc.type("error")).code, "device_mismatch", "live extensions cannot publish a file index")
+  win.send(transfer)
+  assert.equal((await win.type("session_manifest_applied")).ok, true)
   const stored = Object.fromEntries(relay.index.listSessions(accountId, "dev-w").sessions.map((s) => [s.id, s.cwd]))
   assert.deepEqual(stored, { R3: "D:\\pi-e2e\\s7", old: "D:\\pi-e2e\\s7", nodrive: "/work", legacy: "D:/pi-e2e/s7" }, "new rows canonicalized on ingest; pre-existing legacy row unchanged")
 
@@ -410,12 +380,12 @@ test("relay: room_register and manifest ingest canonicalize cwd by platform; leg
   t.after(() => v.close())
   v.send(authFrame(VIEWER_TOKEN))
   assert.equal((await v.type("auth_result")).ok, true)
-  v.send({ type: "list_rooms" })
-  const roster = await v.type("room_list", (f) => (f.rooms || []).some((r) => r.id === "R3"))
+  v.send(rosterQuery())
+  const roster = await v.type("roster", (f) => (f.rooms || []).some((r) => r.id === "R3"))
   assert.equal(roster.rooms.find((r) => r.id === "R3").cwd, "D:\\pi-e2e\\s7")
-  v.send({ type: "get_sessions", id: "g1", deviceId: "dev-w" })
-  const page = await v.type("session_list", (f) => f.id === "g1")
-  assert.deepEqual(Object.fromEntries(page.sessions.map((s) => [s.id, s.cwd])), { R3: "D:\\pi-e2e\\s7", old: "D:\\pi-e2e\\s7", nodrive: "/work", legacy: "D:\\pi-e2e\\s7" })
+  v.send({ type: "query", op: "sessions.list", id: "g1", params: { deviceId: "dev-w", accessRevision: roster.devices.find(d => d.id === "dev-w").accessRevision } })
+  const rows = (await v.type("result", f => f.id === "g1")).data
+  assert.deepEqual(Object.fromEntries(rows.sessions.map((s) => [s.id, s.cwd])), { R3: "D:\\pi-e2e\\s7", old: "D:\\pi-e2e\\s7", nodrive: "/work", legacy: "D:\\pi-e2e\\s7" })
 })
 
 test("activity on a different server cannot suppress a restored folder, even with identical device IDs", async t => {

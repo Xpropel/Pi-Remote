@@ -1,17 +1,15 @@
 /**
  * Settings configuration modals (shared by desktop and phone).
  *
- * - ProviderConfigModal: add / edit custom providers & API keys (`upsert_model_provider` / `delete_model_provider`)
- * - ModelConfigModal:    add / edit models under a provider (`upsert_provider_model` / `delete_provider_model`)
- * - McpServerModal:      add / edit MCP servers (`upsert_mcp_server` / `delete_mcp_server`)
+ * - ProviderConfigModal: add / edit provider details and credentials
+ * - ModelConfigModal:    add / edit models under a provider
  *
- * Note: secrets and env/headers are write-only; existing config shows masked hints only (hasApiKey / apiKeyHint / envKeys / headerKeys).
+ * Note: secrets and env/headers are write-only; the model catalog contains only safe configuration metadata.
  * All styles reuse `.settings-modal-*` classes and tokens.css variables with no literal color values.
  */
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 import { X } from "lucide-react"
-import { formatCommandArgs, splitCommandArgs } from "./pages/extensionsLogic.ts"
 import { localizeServerMessage } from "../../i18n/serverMessages.ts"
 import { buildUpsertProviderPayload } from "./pages/modelData.ts"
 import {
@@ -24,13 +22,13 @@ import {
 } from "./pages/modelContextOptions.ts"
 import { t, tpl } from "../../i18n/index.ts"
 
-export { formatCommandArgs, splitCommandArgs }
 
 export interface ModelConfigModel {
   id: string
   name?: string
   api?: string
   baseUrl?: string
+  baseUrlHidden?: boolean
   reasoning?: boolean
   input?: string[]
   contextWindow?: number
@@ -49,7 +47,8 @@ export interface ModelConfigProvider {
   inAuthJson: boolean
   hasApiKey: boolean
   apiKeySource?: string | null
-  apiKeyHint?: string | null
+  baseUrlHidden?: boolean
+  managedSignIn?: boolean
   models: ModelConfigModel[]
 }
 
@@ -61,7 +60,6 @@ export type UpsertProviderPayload = {
   authHeader?: boolean
   apiKey?: string
   clearApiKey?: boolean
-  storage?: "models" | "auth" | "both"
 }
 
 export type UpsertModelPayload = {
@@ -79,59 +77,11 @@ export type UpsertModelPayload = {
   }
 }
 
-export interface McpConfigServer {
-  name: string
-  transport: string
-  exposure: string
-  enabled: boolean
-  command?: string
-  args?: string[]
-  url?: string
-  hasUrlQuery?: boolean
-  description?: string
-  timeout?: number
-  envKeys?: string[]
-  headerKeys?: string[]
-  connected?: boolean
-  toolCount?: number | null
-  error?: string
-}
-
-export type UpsertMcpServerPayload = {
-  name: string
-  originalName?: string
-  transport: "stdio" | "http" | "sse"
-  command?: string
-  args?: string[] | null
-  url?: string
-  enabled?: boolean
-  exposure?: "codemode" | "deferred" | "direct" | "hidden"
-  description?: string
-  timeout?: number | null
-  env?: Record<string, string>
-  clearEnv?: boolean
-  headers?: Record<string, string>
-  clearHeaders?: boolean
-}
-
 const API_TYPE_OPTIONS = [
   { value: "openai-completions", label: "OpenAI Completions (openai-completions)" },
   { value: "openai-responses", label: "OpenAI Responses (openai-responses)" },
   { value: "anthropic-messages", label: "Anthropic Messages (anthropic-messages)" },
   { value: "google-generative-ai", label: "Google Generative AI (google-generative-ai)" },
-] as const
-
-const MCP_TRANSPORT_OPTIONS = [
-  { value: "stdio", label: t("stdio (local command)") },
-  { value: "http", label: t("http (Streamable HTTP)") },
-  { value: "sse", label: t("sse (Server-Sent Events)") },
-] as const
-
-const MCP_EXPOSURE_OPTIONS = [
-  { value: "codemode", label: t("codemode (recommended · on-demand code)") },
-  { value: "deferred", label: t("deferred (on-demand search)") },
-  { value: "direct", label: t("direct (full injection)") },
-  { value: "hidden", label: t("hidden (save config only)") },
 ] as const
 
 const FOCUSABLE_SELECTOR = [
@@ -169,40 +119,6 @@ function isValidHttpUrl(raw: string): boolean {
   } catch {
     return false
   }
-}
-
-function parseEnvLines(raw: string): { ok: true; value: Record<string, string> } | { ok: false; error: string } {
-  const value: Record<string, string> = {}
-  const lines = raw.split(/\r?\n/)
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i].trim()
-    if (!line) continue
-    const eq = line.indexOf("=")
-    if (eq <= 0) return { ok: false, error: tpl`Environment variable on line ${i + 1} must be in KEY=VALUE format` }
-    const key = line.slice(0, eq).trim()
-    const val = line.slice(eq + 1)
-    if (!key) return { ok: false, error: tpl`Environment variable on line ${i + 1} is missing a key` }
-    value[key] = val
-  }
-  return { ok: true, value }
-}
-
-function parseHeaderLines(raw: string): { ok: true; value: Record<string, string> } | { ok: false; error: string } {
-  const value: Record<string, string> = {}
-  const lines = raw.split(/\r?\n/)
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i].trim()
-    if (!line) continue
-    const colon = line.indexOf(":")
-    const eq = line.indexOf("=")
-    const sep = colon > 0 && (eq < 0 || colon < eq) ? colon : eq
-    if (sep <= 0) return { ok: false, error: tpl`Line ${i + 1}: Request header must be in Name: Value format` }
-    const key = line.slice(0, sep).trim()
-    const val = line.slice(sep + 1).trim()
-    if (!key) return { ok: false, error: tpl`Line ${i + 1}: Request header is missing a name` }
-    value[key] = val
-  }
-  return { ok: true, value }
 }
 
 export function SettingsModal({
@@ -344,13 +260,14 @@ export function SettingsModal({
 export interface ProviderConfigModalProps {
   open: boolean
   initialProvider?: ModelConfigProvider | null
+  canSeal?: boolean
   onClose: () => void
   onSave: (payload: UpsertProviderPayload) => Promise<void>
   onDelete?: (providerId: string) => Promise<void>
 }
 
-export function ProviderConfigModal({ open, initialProvider, onClose, onSave, onDelete }: ProviderConfigModalProps) {
-  const managedSignIn = initialProvider?.apiKeyHint === "OAuth"
+export function ProviderConfigModal({ open, initialProvider, canSeal = false, onClose, onSave, onDelete }: ProviderConfigModalProps) {
+  const managedSignIn = initialProvider?.managedSignIn
   const isEdit = Boolean(initialProvider)
   const [id, setId] = useState("")
   const [name, setName] = useState("")
@@ -404,7 +321,7 @@ export function ProviderConfigModal({ open, initialProvider, onClose, onSave, on
       setError(t("Provider ID cannot contain spaces or slashes"))
       return
     }
-    if (trimmedBaseUrl && !isValidHttpUrl(trimmedBaseUrl)) {
+    if (trimmedBaseUrl && (!isValidHttpUrl(trimmedBaseUrl) || /[?#@]/.test(trimmedBaseUrl))) {
       setError(t("Endpoint URL must start with http:// or https://"))
       return
     }
@@ -455,7 +372,6 @@ export function ProviderConfigModal({ open, initialProvider, onClose, onSave, on
 
   const keyHintParts = [
     initialProvider?.apiKeySource ? tpl`Source: ${initialProvider.apiKeySource}` : null,
-    initialProvider?.apiKeyHint ? localizeServerMessage(initialProvider.apiKeyHint) : null,
   ].filter(Boolean)
 
   return (
@@ -529,7 +445,7 @@ export function ProviderConfigModal({ open, initialProvider, onClose, onSave, on
               className="settings-modal-input settings-modal-mono"
               value={baseUrl}
               onChange={(e) => setBaseUrl(e.target.value)}
-              placeholder="https://api.example.com/v1"
+              placeholder={initialProvider?.baseUrlHidden ? t("Saved address hidden") : "https://api.example.com/v1"}
               disabled={busy}
               autoComplete="off"
               spellCheck={false}
@@ -547,9 +463,10 @@ export function ProviderConfigModal({ open, initialProvider, onClose, onSave, on
                 if (e.target.value.trim()) setClearApiKey(false)
               }}
               placeholder={initialProvider?.hasApiKey ? t("Configured key (leave blank to keep unchanged)") : "sk-..."}
-              disabled={busy || managedSignIn}
+              disabled={busy || managedSignIn || !canSeal}
               autoComplete="new-password"
             />
+            {!managedSignIn && !canSeal && <span className="settings-modal-hint">{t("A matching content key is required to replace an API key.")}</span>}
             {managedSignIn && <span className="settings-modal-hint">{t("Manage this sign-in in Pi on the computer. API key changes cannot replace it.")}</span>}
             {keyHintParts.length > 0 ? <span className="settings-modal-hint">{keyHintParts.join(" · ")}</span> : null}
           </label>
@@ -611,7 +528,7 @@ export interface ModelConfigModalProps {
   providerId: string
   providerLabel?: string
   initialModel?: ModelConfigModel | null
-  /** Pi's live built-in model catalog (`get_available_models`), used to match official context/output caps first. */
+  /** Visible provider models for matching context and output limits. */
   catalogModels?: readonly CatalogModelSpec[]
   onClose: () => void
   onSave: (payload: UpsertModelPayload) => Promise<void>
@@ -722,7 +639,7 @@ export function ModelConfigModal({
       return
     }
     const trimmedBaseUrl = baseUrl.trim()
-    if (trimmedBaseUrl && !isValidHttpUrl(trimmedBaseUrl)) {
+    if (trimmedBaseUrl && (!isValidHttpUrl(trimmedBaseUrl) || /[?#@]/.test(trimmedBaseUrl))) {
       setError(t("Endpoint URL must be a complete http:// or https:// URL"))
       return
     }
@@ -856,7 +773,7 @@ export function ModelConfigModal({
               className="settings-modal-input settings-modal-mono"
               value={baseUrl}
               onChange={(e) => setBaseUrl(e.target.value)}
-              placeholder={t("Leave blank to inherit the provider URL, e.g. https://39api.cn")}
+              placeholder={initialModel?.baseUrlHidden ? t("Saved address hidden") : t("Leave blank to inherit the provider URL, e.g. https://39api.cn")}
               disabled={busy}
               autoComplete="off"
               spellCheck={false}
@@ -992,432 +909,7 @@ export function ModelConfigModal({
 }
 
 /* ------------------------------------------------------------------ */
-/* 3. MCP server config modal                                           */
-/* ------------------------------------------------------------------ */
-
-export interface McpServerModalProps {
-  open: boolean
-  initialServer?: McpConfigServer | null
-  onClose: () => void
-  onSave: (payload: UpsertMcpServerPayload) => Promise<void>
-  onDelete?: (name: string) => Promise<void>
-}
-
-function normalizeTransport(raw?: string): "stdio" | "http" | "sse" {
-  const lower = (raw ?? "").trim().toLowerCase()
-  if (lower === "http" || lower === "sse") return lower
-  return "stdio"
-}
-
-function normalizeExposure(raw?: string): "codemode" | "deferred" | "direct" | "hidden" {
-  const lower = (raw ?? "").trim().toLowerCase()
-  if (lower === "deferred" || lower === "direct" || lower === "hidden") return lower
-  return "codemode"
-}
-
-export function McpServerModal({ open, initialServer, onClose, onSave, onDelete }: McpServerModalProps) {
-  const isEdit = Boolean(initialServer)
-  const [name, setName] = useState("")
-  const [transport, setTransport] = useState<"stdio" | "http" | "sse">("stdio")
-  const [command, setCommand] = useState("")
-  const [argsText, setArgsText] = useState("")
-  const [url, setUrl] = useState("")
-  const [exposure, setExposure] = useState<"codemode" | "deferred" | "direct" | "hidden">("codemode")
-  const [timeout, setTimeout] = useState("")
-  const [description, setDescription] = useState("")
-  const [envText, setEnvText] = useState("")
-  const [clearEnv, setClearEnv] = useState(false)
-  const [headersText, setHeadersText] = useState("")
-  const [clearHeaders, setClearHeaders] = useState(false)
-  const [enabled, setEnabled] = useState(true)
-  const [saving, setSaving] = useState(false)
-  const [deleting, setDeleting] = useState(false)
-  const [confirmDelete, setConfirmDelete] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-
-  useEffect(() => {
-    if (!open) return
-    setName(initialServer?.name ?? "")
-    setTransport(normalizeTransport(initialServer?.transport))
-    setCommand(initialServer?.command ?? "")
-    setArgsText(formatCommandArgs(initialServer?.args))
-    setUrl(initialServer?.url ?? "")
-    setExposure(normalizeExposure(initialServer?.exposure))
-    setTimeout(typeof initialServer?.timeout === "number" ? String(initialServer.timeout) : "")
-    setDescription(initialServer?.description ?? "")
-    setEnvText("")
-    setClearEnv(false)
-    setHeadersText("")
-    setClearHeaders(false)
-    setEnabled(initialServer ? initialServer.enabled : true)
-    setSaving(false)
-    setDeleting(false)
-    setConfirmDelete(false)
-    setError(null)
-  }, [open, initialServer])
-
-  const busy = saving || deleting
-
-  const submit = async (event: FormEvent) => {
-    event.preventDefault()
-    if (busy) return
-    const trimmedName = name.trim()
-    if (!trimmedName) {
-      setError(t("Please enter a server name"))
-      return
-    }
-    if (/\s/.test(trimmedName)) {
-      setError(t("Server name cannot contain spaces"))
-      return
-    }
-
-    let parsedTimeout: number | undefined
-    if (timeout.trim()) {
-      const n = Number(timeout.trim())
-      if (!Number.isSafeInteger(n) || n < 100 || n > 600_000) {
-        setError(t("Timeout must be an integer (100 - 600,000 ms)"))
-        return
-      }
-      parsedTimeout = n
-    }
-
-    if (transport === "stdio") {
-      const trimmedCmd = command.trim()
-      if (!trimmedCmd) {
-        setError(t("Startup command is required for stdio transport"))
-        return
-      }
-      const envParsed = parseEnvLines(envText)
-      if (!envParsed.ok) {
-        setError(envParsed.error)
-        return
-      }
-      const parsedArgs = splitCommandArgs(argsText)
-      setError(null)
-      setSaving(true)
-      try {
-        await onSave({
-          name: trimmedName,
-          ...(isEdit && initialServer && initialServer.name !== trimmedName ? { originalName: initialServer.name } : {}),
-          transport: "stdio",
-          command: trimmedCmd,
-          args: parsedArgs.length > 0 ? parsedArgs : isEdit ? null : [],
-          enabled,
-          exposure,
-          ...(isEdit
-            ? { description: description.trim(), timeout: parsedTimeout ?? null }
-            : {
-                ...(description.trim() ? { description: description.trim() } : {}),
-                ...(parsedTimeout !== undefined ? { timeout: parsedTimeout } : {}),
-              }),
-          ...(Object.keys(envParsed.value).length > 0 ? { env: envParsed.value } : clearEnv ? { clearEnv: true } : {}),
-        })
-        onClose()
-      } catch (err) {
-        setError(errorMessageOf(err))
-      } finally {
-        setSaving(false)
-      }
-      return
-    }
-
-    const trimmedUrl = url.trim()
-    if (!trimmedUrl || !isValidHttpUrl(trimmedUrl)) {
-      setError(t("Please enter a server URL starting with http:// or https://"))
-      return
-    }
-    const keepRedactedUrl = isEdit && Boolean(initialServer?.hasUrlQuery) && trimmedUrl === (initialServer?.url ?? "").trim()
-    const headersParsed = parseHeaderLines(headersText)
-    if (!headersParsed.ok) {
-      setError(headersParsed.error)
-      return
-    }
-    setError(null)
-    setSaving(true)
-    try {
-      await onSave({
-        name: trimmedName,
-        ...(isEdit && initialServer && initialServer.name !== trimmedName ? { originalName: initialServer.name } : {}),
-        transport,
-        ...(keepRedactedUrl ? {} : { url: trimmedUrl }),
-        enabled,
-        exposure,
-        ...(isEdit
-          ? { description: description.trim(), timeout: parsedTimeout ?? null }
-          : {
-              ...(description.trim() ? { description: description.trim() } : {}),
-              ...(parsedTimeout !== undefined ? { timeout: parsedTimeout } : {}),
-            }),
-        ...(Object.keys(headersParsed.value).length > 0
-          ? { headers: headersParsed.value }
-          : clearHeaders
-            ? { clearHeaders: true }
-            : {}),
-      })
-      onClose()
-    } catch (err) {
-      setError(errorMessageOf(err))
-    } finally {
-      setSaving(false)
-    }
-  }
-
-  const handleDelete = async () => {
-    if (!onDelete || !initialServer || busy) return
-    if (!confirmDelete) {
-      setConfirmDelete(true)
-      return
-    }
-    setError(null)
-    setDeleting(true)
-    try {
-      await onDelete(initialServer.name)
-      onClose()
-    } catch (err) {
-      setError(errorMessageOf(err))
-      setConfirmDelete(false)
-    } finally {
-      setDeleting(false)
-    }
-  }
-
-  return (
-    <SettingsModal
-      open={open}
-      title={isEdit ? tpl`Configure MCP server · ${initialServer?.name}` : t("Add MCP server")}
-      subtitle={t("Writes to the connected device's mcp.json; changes take effect when you start a new session or reconnect.")}
-      busy={busy}
-      onClose={onClose}
-    >
-      <form className="settings-modal-form" noValidate onSubmit={(e) => void submit(e)}>
-        <div className="settings-modal-body">
-          {error ? (
-            <div className="settings-modal-error" role="alert">
-              {error}
-            </div>
-          ) : null}
-
-          <div className="settings-modal-row2">
-            <label className="settings-modal-field">
-              <span className="settings-modal-label">{t("Server name *")}</span>
-              <input
-                type="text"
-                className="settings-modal-input settings-modal-mono"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder={t("e.g. filesystem, github")}
-                disabled={busy}
-                autoComplete="off"
-                spellCheck={false}
-              />
-            </label>
-            <label className="settings-modal-field">
-              <span className="settings-modal-label">{t("Transport")}</span>
-              <select
-                className="settings-modal-select"
-                value={transport}
-                onChange={(e) => setTransport(normalizeTransport(e.target.value))}
-                disabled={busy}
-              >
-                {MCP_TRANSPORT_OPTIONS.map((item) => (
-                  <option key={item.value} value={item.value}>
-                    {item.label}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
-
-          {transport === "stdio" ? (
-            <>
-              <label className="settings-modal-field">
-                <span className="settings-modal-label">{t("Startup command *")}</span>
-                <input
-                  type="text"
-                  className="settings-modal-input settings-modal-mono"
-                  value={command}
-                  onChange={(e) => setCommand(e.target.value)}
-                  placeholder={t("e.g. npx, uvx, node")}
-                  disabled={busy}
-                  autoComplete="off"
-                  spellCheck={false}
-                />
-              </label>
-
-              <label className="settings-modal-field">
-                <span className="settings-modal-label">{t("Command arguments (space-separated, quotes supported)")}</span>
-                <input
-                  type="text"
-                  className="settings-modal-input settings-modal-mono"
-                  value={argsText}
-                  onChange={(e) => setArgsText(e.target.value)}
-                  placeholder={t("e.g. -y @modelcontextprotocol/server-filesystem /path")}
-                  disabled={busy}
-                  autoComplete="off"
-                  spellCheck={false}
-                />
-              </label>
-
-              <label className="settings-modal-field">
-                <span className="settings-modal-label">{t("Environment variables (one KEY=VALUE per line, optional)")}</span>
-                <textarea
-                  rows={2}
-                  className="settings-modal-textarea settings-modal-mono"
-                  value={envText}
-                  onChange={(e) => {
-                    setEnvText(e.target.value)
-                    if (e.target.value.trim()) setClearEnv(false)
-                  }}
-                  placeholder={
-                    initialServer?.envKeys?.length
-                      ? tpl`Configured keys: ${initialServer.envKeys.join(", ")} (leave blank to keep unchanged)`
-                      : "API_TOKEN=..."
-                  }
-                  disabled={busy}
-                />
-              </label>
-              {initialServer?.envKeys?.length ? (
-                <label className="settings-modal-check">
-                  <input
-                    type="checkbox"
-                    checked={clearEnv}
-                    onChange={(e) => setClearEnv(e.target.checked)}
-                    disabled={busy || envText.trim().length > 0}
-                  />
-                  <span>{t("Clear existing environment variables (")}{initialServer.envKeys.join(", ")}{t(")")}</span>
-                </label>
-              ) : null}
-            </>
-          ) : (
-            <>
-              <label className="settings-modal-field">
-                <span className="settings-modal-label">{t("Server URL *")}</span>
-                <input
-                  type="url"
-                  className="settings-modal-input settings-modal-mono"
-                  value={url}
-                  onChange={(e) => setUrl(e.target.value)}
-                  placeholder="https://example.com/mcp"
-                  disabled={busy}
-                  autoComplete="off"
-                  spellCheck={false}
-                />
-                {isEdit && initialServer?.hasUrlQuery && url.trim() === (initialServer.url ?? "").trim() ? (
-                  <span className="settings-modal-hint">{t("The current URL contains a redacted query parameter; leaving this unchanged will preserve the original full address.")}</span>
-                ) : null}
-              </label>
-
-              <label className="settings-modal-field">
-                <span className="settings-modal-label">{t("Request headers (one per line, Name: Value, optional)")}</span>
-                <textarea
-                  rows={2}
-                  className="settings-modal-textarea settings-modal-mono"
-                  value={headersText}
-                  onChange={(e) => {
-                    setHeadersText(e.target.value)
-                    if (e.target.value.trim()) setClearHeaders(false)
-                  }}
-                  placeholder={
-                    initialServer?.headerKeys?.length
-                      ? tpl`Configured request headers: ${initialServer.headerKeys.join(", ")} (leave blank to keep unchanged)`
-                      : "Authorization: Bearer ..."
-                  }
-                  disabled={busy}
-                />
-              </label>
-              {initialServer?.headerKeys?.length ? (
-                <label className="settings-modal-check">
-                  <input
-                    type="checkbox"
-                    checked={clearHeaders}
-                    onChange={(e) => setClearHeaders(e.target.checked)}
-                    disabled={busy || headersText.trim().length > 0}
-                  />
-                  <span>{t("Clear existing request headers (")}{initialServer.headerKeys.join(", ")}{t(")")}</span>
-                </label>
-              ) : null}
-            </>
-          )}
-
-          <div className="settings-modal-row2">
-            <label className="settings-modal-field">
-              <span className="settings-modal-label">{t("Tool exposure tier")}</span>
-              <select
-                className="settings-modal-select"
-                value={exposure}
-                onChange={(e) => setExposure(normalizeExposure(e.target.value))}
-                disabled={busy}
-              >
-                {MCP_EXPOSURE_OPTIONS.map((item) => (
-                  <option key={item.value} value={item.value}>
-                    {item.label}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="settings-modal-field">
-              <span className="settings-modal-label">{t("Timeout (ms, optional)")}</span>
-              <input
-                type="number"
-                min={100}
-                max={600000}
-                step={1}
-                className="settings-modal-input settings-modal-mono"
-                value={timeout}
-                onChange={(e) => setTimeout(e.target.value)}
-                placeholder={t("e.g. 30000")}
-                disabled={busy}
-              />
-            </label>
-          </div>
-
-          <label className="settings-modal-field">
-            <span className="settings-modal-label">{t("Description (optional)")}</span>
-            <input
-              type="text"
-              className="settings-modal-input"
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
-              placeholder={t("Usage notes")}
-              disabled={busy}
-            />
-          </label>
-
-          <label className="settings-modal-check">
-            <input
-              type="checkbox"
-              checked={enabled}
-              onChange={(e) => setEnabled(e.target.checked)}
-              disabled={busy}
-            />
-            <span>{t("Enable this server after saving")}</span>
-          </label>
-        </div>
-
-        <div className="settings-modal-foot">
-          {isEdit && onDelete ? (
-            <button
-              type="button"
-              className="settings-modal-btn settings-modal-btn--danger"
-              disabled={busy}
-              onClick={() => void handleDelete()}
-            >
-              {deleting ? t("Deleting…") : confirmDelete ? t("Confirm delete server?") : t("Delete server")}
-            </button>
-          ) : null}
-          <span className="settings-modal-spacer" />
-          <button type="button" className="settings-modal-btn settings-modal-btn--ghost" disabled={busy} onClick={onClose}>{t("Cancel")}</button>
-          <button type="submit" className="settings-modal-btn settings-modal-btn--primary" disabled={busy}>
-            {saving ? t("Saving…") : t("Save")}
-          </button>
-        </div>
-      </form>
-    </SettingsModal>
-  )
-}
-
-/* ------------------------------------------------------------------ */
-/* 4. Fetch-models selection modal by provider                          */
+/* 3. Fetch-models selection modal by provider                          */
 /* ------------------------------------------------------------------ */
 
 export interface FetchedProviderModel {

@@ -2,7 +2,7 @@
  * Mobile Settings - Approval & Execution (compact mobile layout).
  *
  *   (*) When to ask / scope / high-risk unlock / allowlist: synced live to current session (set_approval_policy);
- *   (*) Project trust default: writes defaultProjectTrust via settings_set; current project trust read via get_state;
+ *   (*) Project trust default: writes defaultProjectTrust via profile.update; current project trust read via get_state;
  *   (*) Available tools: real `get_active_tools` / `get_all_tools` -> `set_active_tools`,
  *       scoped to current session (same bridge as ToolsDialog); writes device defaultTools when no session is open.
  *       Shows empty state / "Available after connecting to a host" when tool list cannot be read.
@@ -79,7 +79,7 @@ export function ApprovalPage() {
   const ready = hostCommandsReady(relay)
   const roomReady = commandsReady(relay) && relay.browserOnline
   const settingsDoc = useSettingsDocument(relay)
-  const writer = useSettingsWriter(relay)
+  const writer = useSettingsWriter(relay, settingsDoc)
   const conversation = useSettingsPrefs(p)
   const writeConversation = usePrefsWriter(p)
   const switchesPending = relay.switchSyncView.mode === "pending" && Boolean(relay.roomId)

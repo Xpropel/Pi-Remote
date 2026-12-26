@@ -6,7 +6,7 @@ import type { PiFamilyDialogProps } from "./PiRegenerateDialog"
 import { t, tpl, getLanguage } from "../../../i18n/index.ts"
 
 export interface PiExportDialogProps extends PiFamilyDialogProps {
-  /** Exported text (from export_session / export_session_file) */
+  /** Exported text (from export_session / sessions.export) */
   text?: string
   phase?: PiDialogPhase
   loadError?: string | null
@@ -34,7 +34,7 @@ const FORMAT_OPTIONS = [
 
 /**
  * Export (G12, design section 2 H: PiDialog (text preview + copy / download .txt); <= 512KB per export). Desktop PiDialog 560; phone full-height sheet. Layout inferred.
- * Loaded: export_session text; unloaded (cold): export_session_file with text / JSONL option, errors when over limit instead of exporting half.
+ * Loaded: export_session text; unloaded (cold): sessions.export with text / JSONL option, errors when over limit instead of exporting half.
  */
 export function PiExportDialog({
   viewport,
@@ -90,6 +90,13 @@ export function PiExportDialog({
             className={phone ? "w-full" : "w-[260px]"}
             onValueChange={isStatic ? undefined : (value) => onFormatChange?.(value as "text" | "jsonl")}
           />
+        )}
+        {cold && (
+          <PiDialogNote variant={v}>
+            {format === "jsonl"
+              ? t("Raw JSONL contains all branches and may include tool output, attachments and private file paths.")
+              : t("Text includes only the current branch’s conversation. Raw JSONL may contain private data.")}
+          </PiDialogNote>
         )}
         <PiDialogStatus variant={v} phase={phase} error={loadError} onRetry={onRetry} empty={phase === "ready" && !text ? t("Nothing to export yet") : null}>
           {truncated && <PiDialogNote variant={v}>{t("Export truncated")}{chars != null ? tpl`(Full text: ${chars.toLocaleString(getLanguage())} characters)` : ""}{t(".")}</PiDialogNote>}

@@ -1,5 +1,5 @@
 import { t } from "@/i18n/index"
-import type { Member, Pending } from "./api"
+import { has, rights, type Member, type Pending, type Right } from "./api"
 
 export function roleLabel(role: Member["role"]) {
   return role === "admin" ? t("Administrator") : t("Member")
@@ -8,4 +8,23 @@ export function roleLabel(role: Member["role"]) {
 export const taskNames: Record<Pending["state"], string> = {
   approval: t("Awaiting approval"), queued: t("Queued"), running: t("Running"), failed: t("Failed"),
   missed: t("Missed"), interrupted: t("Interrupted"), rejected: t("Rejected"),
+}
+
+export const taskIssues: Record<NonNullable<Pending["issue"]>, string> = {
+  cancelled: t("Canceled"), permissions_changed: t("Permissions changed"),
+  worker_disconnected: t("The worker disconnected during this request."),
+  server_restart: t("The server restarted during this request."),
+  response_too_large: t("The reply exceeded the team size limit."),
+  invalid_result: t("The worker returned invalid data."),
+  worker_failed: t("The worker could not complete the request."),
+  worker_interrupted: t("The worker stopped the request."),
+}
+
+export const permissionLabels: Record<Right, string> = {
+  view: t("View conversations"), prompt: t("Send messages"), launch: t("Start sessions"),
+  files: t("Open shared files"), schedule: t("Schedule messages"), approve: t("Approve requests"), delete: t("Delete sessions"),
+}
+
+export function permissionList(bits: number) {
+  return (Object.keys(rights) as Right[]).filter(key => has(bits, key)).map(key => permissionLabels[key]).join(" · ") || t("No access")
 }

@@ -22,7 +22,7 @@ import {
 } from "./devices.ts"
 import { dialogEventHasSealedFields } from "./dialogCrypto.ts"
 import type { InboxEntry } from "./inbox.ts"
-import { isRecord, resultText, sessionFileRow } from "./relayHelpers.ts"
+import { isRecord, resultText } from "./relayHelpers.ts"
 import { DEFERRED_EVENT_CAP, type RoomCryptoEntry } from "./relayTypes.ts"
 import type { ArchiveMessage, ArchiveSession } from "./sessionArchive.ts"
 import { imagesOf } from "./transcript.ts"
@@ -320,16 +320,6 @@ export function parseSwitchCommandReply(data: unknown): {
   const nextFile = typeof data.sessionFile === "string" && data.sessionFile ? data.sessionFile.replace(/\\/g, "/") : ""
   const nextRoomId = typeof data.sessionId === "string" && data.sessionId ? data.sessionId.trim() : ""
   return { cancelled: false, nextFile, nextRoomId }
-}
-
-/** Extract normalized metadata from `rename_session_file` replies. */
-export function parseRenameFileReply(data: unknown, fallbackName: string) {
-  const rec = isRecord(data) ? data : {}
-  return {
-    actual: typeof rec.name === "string" && rec.name ? rec.name : fallbackName,
-    changedId: typeof rec.id === "string" ? rec.id : "",
-    row: sessionFileRow(rec.session),
-  }
 }
 
 /** Extract normalized metadata from `pair_create` replies. */

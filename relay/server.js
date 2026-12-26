@@ -48,6 +48,11 @@ const { startLocalServer } = require("./local");
 const { recentViewerPressure } = require("./viewerFlow");
 const { startViewerServer } = require("./viewer");
 const { UsageBroker } = require("./usage");
+const { HostRequests } = require("./api/host");
+const { Operations } = require("./api/operations");
+const { ArchiveCache } = require("./sessionArchive");
+const { sharedTarget, localPolicy } = require("./accessChange");
+const { CatalogImports } = require("./catalogImports");
 const { EphemeralFileCache } = require("./fileCache");
 
 // Both directories are writable state. A separately configured accountsDir
@@ -99,7 +104,7 @@ function closeHttpServer(server) {
  */
 function startRelay(overrides = {}, onFatalChannel) {
   let dataDirLock = null;
-  let store;
+  let store, index;
   try {
     const config = { ...DEFAULT_CONFIG, ...overrides };
     require("./access").validateAccess(config);
@@ -127,7 +132,10 @@ function startRelay(overrides = {}, onFatalChannel) {
     }
     const rooms = new Rooms(config);
     const devices = new Map();
-    const index = new AccountIndex(config.accountsDir);
+    index = new AccountIndex(config.accountsDir);
+    const localSharing = localPolicy(index, config);
+    rooms.sharedTarget = entry => sharedTarget(index, rooms, entry);
+    rooms.sessionPolicy = (accountId, deviceId) => index.sessionPolicy(accountId, deviceId);
     rooms.sessionLookup = (accountId, deviceId, sessionId) => {
       try { return index.getSession(accountId, deviceId, sessionId); } catch { return null; }
     };
@@ -136,6 +144,7 @@ function startRelay(overrides = {}, onFatalChannel) {
       if (typeof accountId !== "string" || !accountId) return [];
       return buildDeviceList(index, devices, rooms, accountId);
     };
+    rooms.deviceProtectsFiles = deviceId => devices.get(deviceId)?.requiresSealedContent === true;
     rooms.deviceAccountOf = (deviceId) => (deviceId && devices.get(deviceId)?.accountId) || "";
     rooms.deviceConns = () => [...devices.values()].map((deviceRecord) => deviceRecord.conn).filter(Boolean);
     const activeDir = personalDataDir(config, index);
@@ -178,10 +187,16 @@ function startRelay(overrides = {}, onFatalChannel) {
       },
       onSaved: (roomId, table, acks) => rooms.acknowledgeReceipts(roomId, table, acks),
     });
-    const inboxStore = new InboxStore(config.accountsDir, { isDeleted });
+    const inboxStore = new InboxStore(config.accountsDir, {
+      isDeleted: entry => {
+        const gone = isDeleted(entry);
+        if (gone !== false) return gone;
+        try { return !rooms.sharedTarget(entry).shared; } catch { return undefined; }
+      },
+    });
     inboxStore.primeAll();
     rooms.bindInbox(inboxStore);
-    const scheduleStore = new ScheduleStore(config.accountsDir, { isDeleted });
+    const scheduleStore = new ScheduleStore(config.accountsDir, { isDeleted, access: rooms.sharedTarget });
     scheduleStore.primeAll();
     const scheduleEngine = new ScheduleEngine({
       store: scheduleStore,
@@ -222,6 +237,7 @@ function startRelay(overrides = {}, onFatalChannel) {
     }
     const relayContext = {
       relayId,
+      localPolicy: localSharing,
       index,
       devices,
       viewerPressure: () => recentViewerPressure(rooms.viewerBudget),
@@ -241,8 +257,12 @@ function startRelay(overrides = {}, onFatalChannel) {
     // Phase 4 T-1: room_list encReason derivation reads the account ackFp
     // consensus from the same tracker the local/viewer channels reconcile on.
     rooms.ackFpLookup = (accountId) => ackTrackerOf(relayContext).knownAckFp(accountId);
-    const usageBroker = new UsageBroker({ config, index, devices, rooms });
+    relayContext.host = new HostRequests({ config, devices, index });
+    const usageBroker = new UsageBroker({ index, devices, host: relayContext.host });
     relayContext.usage = usageBroker;
+    relayContext.operations = new Operations(config.accountsDir);
+    rooms.archiveCache = new ArchiveCache();
+    rooms.catalogImports = new CatalogImports();
 
     return new Promise((resolve, reject) => {
       let pending = 2;
@@ -295,11 +315,15 @@ function startRelay(overrides = {}, onFatalChannel) {
         });
         await Promise.all([
           viewer?.dispatches?.drain(),
+          rooms.catalogImports.close(),
           rooms.receipts.stopSweeping(),
           closeChannel(localWss), closeChannel(viewer?.wss),
           viewer?.lan.close(),
           closeHttpServer(localWss?.httpServer), closeHttpServer(viewer?.server),
         ]);
+        relayContext.host.close();
+        relayContext.operations.close();
+        rooms.archiveCache.clear();
         usageBroker.dispose();
         fileCache.dispose();
         rooms.dispose();
@@ -441,7 +465,8 @@ function startRelay(overrides = {}, onFatalChannel) {
     });
   } catch (startError) {
     return Promise.resolve(store?.close()).catch(error => log("Store cleanup failed:", error.message)).then(() => {
-      releaseDataDirLock(dataDirLock);
+      try { index?.release(); }
+      finally { releaseDataDirLock(dataDirLock); }
       throw startError;
     });
   }

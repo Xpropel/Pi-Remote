@@ -93,7 +93,7 @@ export function bytesToHex(bytes: Uint8Array): string {
 }
 
 /* ------------------------------------------------------------------ */
-/* Protocol constants (pinned by protocol/v4.json and the design doc)  */
+/* Protocol constants (pinned by protocol/v5.json and the design doc)  */
 /* ------------------------------------------------------------------ */
 
 /** Domain separator of the challenge-response auth payload (design 3.3). */

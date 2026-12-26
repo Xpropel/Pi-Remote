@@ -375,7 +375,7 @@ test("new session by cwd hitting running session: switches room then warns; open
 test("device offline keeps current room: roster clears room only on wrongDevice so history stays readable (L3 L18)", () => {
   const relay = readFileSync(new URL("../ui/src/relay/useRelay.ts", import.meta.url), "utf8")
   const at = relay.indexOf("function applyRoster(")
-  const end = relay.indexOf("ws.onmessage = ", at)
+  const end = relay.indexOf("const applyFinalFrames =", at)
   assert.ok(at > 0 && end > at, "applyRoster source must exist")
   const roster = relay.slice(at, end)
   const rule = roster.match(/if \(roomRef\.current && !harnessing[^\n]*\) \{\n\s*clearRoom\(\)/)
@@ -385,30 +385,32 @@ test("device offline keeps current room: roster clears room only on wrongDevice 
   assert.equal((roster.match(/clearRoom\(\)/g) ?? []).length, 1, "no other clearRoom path in roster")
 })
 
-test("ack settles pending queries first: dialog_answer acks never time out falsely (L3 L38)", () => {
+test("ack settles pending actions first: dialog_answer acks never time out falsely (L3 L38)", () => {
   const relay = readFileSync(new URL("../ui/src/relay/useRelay.ts", import.meta.url), "utf8")
   const at = relay.indexOf('if (type === "ack") {')
   const end = relay.indexOf("channel.ack(msg)", at)
   assert.ok(at > 0 && end > at, "ack branch must exist")
   const branch = relay.slice(at, end)
-  assert.match(branch, /if \(ackId && queriesRef\.current\.has\(ackId\)\) \{/, "pending query id handled first")
-  assert.match(branch, /settleQuery\(ackId, msg, null\)\n\s*return/, "ok resolves query before command channel")
-  assert.match(branch, /msg\.ok === false\) settleQuery\(ackId, null, new RelayError\(/, "ok:false rejects with reason")
+  assert.match(branch, /if \(ackId && actionsRef\.current\.has\(ackId\)\) \{/, "pending query id handled first")
+  assert.match(branch, /settleAction\(ackId, msg, null\)\n\s*return/, "ok resolves query before command channel")
+  assert.match(branch, /msg\.ok === false\) settleAction\(ackId, null, new RelayError\(/, "ok:false rejects with reason")
   assert.ok(relay.indexOf('if (type === "ack") {') < relay.indexOf('if (type === "command_accepted") {'), "ack runs before room filter")
 })
 
-test("reconnect when current room is not yet online: resubscribes once it appears in room_list (L19)", () => {
+test("reconnect when current room is not yet online: resubscribes once it appears in the roster (L19)", () => {
   const relay = readFileSync(new URL("../ui/src/relay/useRelay.ts", import.meta.url), "utf8")
   // New socket clears rooms subscribed on prior socket
   const authAt = relay.indexOf('if (type === "auth_result") {')
   assert.ok(authAt > 0)
-  assert.match(relay.slice(authAt, authAt + 400), /socketRoomRef\.current = null/, "auth_result success resets socketRoomRef")
-  // Both subscribe send sites record socketRoomRef
-  const sends = [...relay.matchAll(/traffic\.subscribe\(ws, frame, [^\n]*\n\s*socketRoomRef\.current = id/g)]
-  assert.equal(sends.length, 2, "both subscribe / sendResync record socketRoomRef")
+  assert.match(relay.slice(authAt, relay.indexOf("if (checkingEntry)", authAt)), /socketRoomRef\.current = null/, "auth_result success resets socketRoomRef")
+  // Initial and recovery reads pass through the same ownership check.
+  assert.match(relay, /subscribeSocket\(ws, id, since\)/)
+  assert.match(relay, /subscribeSocket\(ws, id, resume\)/)
+  assert.match(relay, /traffic\.subscribe\(ws, frame, current\)\s+socketRoomRef\.current = id/)
+  assert.match(relay, /type: "subscribe", room: id, \.\.\.expectedSession\(target\)/)
   // room_list: current room online and unsubscribed on this socket -> resubscribe with since
-  const listAt = relay.indexOf('if (type === "room_list") {')
-  const list = relay.slice(listAt, relay.indexOf('if (type === "buffer_replay"', listAt))
+  const listAt = relay.indexOf('function applyRosterUpdate(')
+  const list = relay.slice(listAt, relay.indexOf('const syncRoster =', listAt))
   assert.match(list, /if \(current\?\.online && socketRoomRef\.current !== current\.id && !lazySessionRef\.current\) \{\s*(?:\/\/[^\n]*\n\s*)*subscribeRef\.current\(current\.id, true\)/)
 })
 
@@ -583,7 +585,7 @@ test("metadata reads are scoped and shared, retries never include a write", asyn
   const socket = { readyState: 1, send() {} }
   const call = async () => ++ops
   traffic.subscribe(socket, { type: "subscribe", room: "a" }, () => true)
-  const stale = traffic.read("get_settings", "a", call)
+  const stale = traffic.read("get_state", "a", call)
   traffic.subscribe(socket, { type: "subscribe", room: "b" }, () => true)
   await assert.rejects(stale, { code: "canceled" })
   const first = traffic.read("get_git_branch", "b", call)

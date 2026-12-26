@@ -7,27 +7,14 @@ import type { PiOverlayControl, PiReturnFocus } from "@/components/pi/shared/lay
 import type { PiLayout } from "@/components/pi/shared/viewport"
 import { t, tpl } from "../../../i18n/index.ts"
 
-/**
- * Delete confirmation (G13, plan P5.3; replica only had states, starting from #/play lane a): PiDialog danger, Cancel marked data-pi-autofocus
- * (destructive confirm focuses Cancel); active session cannot be deleted (menu item disabled). Returns focus to the row on close, or top bar title ([data-pi-focus-fallback]) if deleted.
- * Keeps dialog open on failure with red error text above the buttons.
- *
- * Copy states the facts accurately (design §1.9 honest data; P9 B, F-R7): matches pi's delete flow - deletes file on device first (moves to Trash if trash exists),
- * then after device confirms, relay purges all server copies (offline room in roster, body cache and room file, session DB body, old index row).
- * Three variants selected by capability:
- *  - relay has session.purge and device has trash: move to Trash (recoverable); server record and copies purged;
- *  - relay has session.purge and device lacks trash: delete files directly (unrecoverable); server record and copies purged;
- *  - legacy relay (no session.purge): R25 behavior - deletes device files only; server copies remain.
- * Both new variants are verified (P9 acceptance B), avoiding inaccurate phrasing like "permanently delete".
- */
+/** Confirm a browser-only hide or device deletion. Keep the original
+ * device, generation, trash policy and schedule count fixed while open. */
 export interface PiDeleteDialogProps extends PiOverlayControl {
   viewport: PiLayout
   /** Session title */
   title: string
   /** Device name owning the session; falls back to "This device" */
   deviceName?: string
-  /** relay supports session.purge (server clears copies and broadcasts session_removed after delete); defaults to false (legacy relay) */
-  serverPurge?: boolean
   /** Device has trash on PATH (moves to Trash instead of deleting directly); defaults to false */
   trash?: boolean
   /** Remove from current browser's list only, without deleting device files on disk */
@@ -40,8 +27,8 @@ export interface PiDeleteDialogProps extends PiOverlayControl {
   returnFocus?: PiReturnFocus
 }
 
-export function PiDeleteDialog({ viewport, title, deviceName, serverPurge = false, trash = false, localOnly = false, targetKey, disabledReason, scheduleCount, onConfirm, returnFocus, open, onOpenChange, static: staticProp }: PiDeleteDialogProps) {
-  const binding = JSON.stringify([targetKey, localOnly, serverPurge, trash, localOnly ? null : scheduleCount])
+export function PiDeleteDialog({ viewport, title, deviceName, trash = false, localOnly = false, targetKey, disabledReason, scheduleCount, onConfirm, returnFocus, open, onOpenChange, static: staticProp }: PiDeleteDialogProps) {
+  const binding = JSON.stringify([targetKey, localOnly, trash, localOnly ? null : scheduleCount])
   const [original] = useState(binding)
   const held = useRef(false)
   const blocked = disabledReason || (binding !== original ? t("The session or deletion options changed. Reopen this dialog to review them.") : "")
@@ -63,9 +50,7 @@ export function PiDeleteDialog({ viewport, title, deviceName, serverPurge = fals
     }
   }
   const device = deviceName || t("This device")
-  const body = !serverPurge
-    ? tpl`The session files for “${title}” will be deleted from ${device}. There is no trash. Cached copies on the server will not be deleted.`
-    : trash
+  const body = trash
       ? tpl`“${title}” will be moved to ${device}’s Trash, just like deleting it in pi. The server record and copies will also be deleted.`
       : tpl`The session files for “${title}” will be deleted from ${device}. This device has no Trash, so they cannot be recovered after deletion. The server record and copies will also be deleted.`
   const copy = localOnly
@@ -96,12 +81,12 @@ export function PiDeleteDialog({ viewport, title, deviceName, serverPurge = fals
       {localOnly && (
         <p className="mt-2 mb-0 text-(--cw-text-2)">{t("To show these sessions again, go to Settings → Data & privacy → Show hidden sessions.")}</p>
       )}
-      {!localOnly && serverPurge && !!scheduleCount && (
+      {!localOnly && !!scheduleCount && (
         <p className="mt-2 mb-0 text-(--cw-text-2)">
           {scheduleCount === 1 ? t("This also cancels 1 scheduled message.") : tpl`This also cancels ${scheduleCount} scheduled messages.`}
         </p>
       )}
-      {!localOnly && serverPurge && (
+      {!localOnly && (
         <p className="mt-2 mb-0 text-(--cw-text-2)">{t("Browsers will also clear drafts and queued messages for this session when they reconnect.")}</p>
       )}
       {blocked || error ? (

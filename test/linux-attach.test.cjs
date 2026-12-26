@@ -183,8 +183,12 @@ test("sessionId claim also checks tmux liveness; dead kept pane counts as exited
   const argv = tmux.spawned[0].args;
   const piAt = argv.indexOf(box.ctl.startPi);
   assert.deepEqual(argv.slice(piAt, piAt + 3), [box.ctl.startPi, "--session", sessionPath], "session path passed verbatim to start-pi.sh");
-  assert.equal(argv[piAt - 3], "/usr/bin/env", "injects persisted exit-code file on launch");
-  assert.match(argv[piAt - 2], /^PI_REMOTE_EXIT_FILE=\/.*\.code$/);
+  const env = argv.indexOf("/usr/bin/env");
+  assert.ok(env >= 0 && env < piAt - 1, "launches through the environment wrapper");
+  assert.equal(argv[piAt - 1], "/bin/bash");
+  const assignments = argv.slice(env + 1, piAt - 1);
+  assert.equal(assignments.filter(arg => /^PI_REMOTE_EXIT_FILE=\/.*\.code$/.test(arg)).length, 1);
+  assert.ok(!assignments.some(arg => /(?:TOKEN|NONCE|LAUNCH_ID|KEY_FILE)=/.test(arg)));
   const b = await box.harness({ sessionId: "s1" });
   assert.equal(b.status, "already_running");
   dead.add(tmux.spawned[0].args[3]);
@@ -221,8 +225,9 @@ test("concurrent launch while tmux settles returns harness_busy without queueing
   assert.equal(tmux.spawned.length, 1);
 });
 
-test("Windows new console: arms online waiter; timeout and non-zero exit both return spawn_failed and release claim", async () => {
+test("Windows new console: arms online waiter; timeout and non-zero exit both return spawn_failed and release claim", async t => {
   function winCtl(dir, opts = {}) {
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     const spawned = [];
     const frames = [];
     const ctl = new attach.AttachController({
@@ -238,10 +243,10 @@ test("Windows new console: arms online waiter; timeout and non-zero exit both re
       exit: () => {},
       writeOut: () => {},
       exitHome: dir,
-      spawnImpl: (file, args) => {
+      spawnImpl: (file, args, options) => {
         const child = new EventEmitter();
         child.unref = () => {};
-        spawned.push({ file, args, child });
+        spawned.push({ file, args, child, launchId: options.env.PI_REMOTE_LAUNCH_ID });
         return child;
       },
       spawnSyncImpl: () => {
@@ -249,6 +254,7 @@ test("Windows new console: arms online waiter; timeout and non-zero exit both re
       },
       ...opts,
     });
+    t.after(() => ctl.shutdown());
     ctl.ws = { readyState: 1, send: (s) => frames.push(JSON.parse(s)), close() {} };
     return { ctl, spawned, frames };
   }
@@ -256,12 +262,18 @@ test("Windows new console: arms online waiter; timeout and non-zero exit both re
   // Room comes online within wait window: started + roomId
   {
     const dir = tmp();
-    const { ctl, spawned, frames } = winCtl(dir, { launchWaitMs: 80 });
+    const { ctl, spawned, frames } = winCtl(dir, { launchWaitMs: 1000 });
     const pending = ctl.onHarness({ id: "w1", args: { cwd: "D:\\work\\app" } });
     await new Promise((r) => setTimeout(r, 10));
-    ctl.observeRooms([{ id: "r1", cwd: "D:\\work\\app", online: true, deviceId: "dev-win" }]);
+    const { launchId } = spawned[0];
+    assert.match(launchId, /^[a-f0-9]{32}$/);
+    const other = { id: "earlier", cwd: "D:\\work\\app", online: true, deviceId: "dev-win" };
+    ctl.observeRooms([other]);
+    assert.equal(ctl.launchWaiters.size, 1, "a different console in this directory cannot confirm our launch");
+    ctl.observeRooms([other, { ...other, id: "r1", launchId }]);
     await pending;
     assert.deepEqual([frames[0].ok, frames[0].status, frames[0].roomId], [true, "started", "r1"]);
+    assert.equal(frames[0].data.launchId, launchId);
     assert.equal(spawned[0].file, "cmd.exe");
   }
 

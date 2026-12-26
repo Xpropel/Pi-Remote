@@ -8,6 +8,13 @@ const path = require("node:path");
 const { AttachController, normalizeDir } = require("../deploy/attach.cjs");
 const { restartSession } = require("../deploy/lib/managed-pi.cjs");
 const history = require("../deploy/lib/session-folders.cjs");
+const library = require("../deploy/lib/attach-library.cjs");
+function readable(ctl, file) {
+  const item = ctl.publishedFiles.get(file);
+  return !!item && !!library.authorized(ctl, history.folders(ctl), item.id, item.row.fileRevision, library.contentMode(ctl)).record;
+}
+const { connectCatalog, receipt, preview } = require("./helpers/attach-v5.cjs");
+const { setImmediate: nextTurn } = require("node:timers/promises");
 
 function setup(t) {
   const base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "private-session-folders-")));
@@ -23,9 +30,7 @@ function setup(t) {
     writeOut: () => {}, status: false,
   });
   const frames = [];
-  ctl.authed = true;
-  ctl.previewOnDemand = true;
-  ctl.ws = { readyState: 1, send(raw) { frames.push(JSON.parse(raw)); } };
+  connectCatalog(ctl, frames);
   t.after(() => {
     ctl.stopRescan();
     fs.rmSync(base, { recursive: true, force: true });
@@ -61,7 +66,7 @@ for (const mode of ["default", "env", "profile", "relative", "project"]) {
     await ctl.publishLibrary();
     assert.deepEqual(list(), [id]);
     assert.equal((await ctl.sessionLookup(id)).path, file);
-    assert.equal(ctl.resolveSessionFileInRoot(file).realFile, file);
+    assert.equal(readable(ctl, file), true);
     const locate = () => history.locate(history.folders(ctl), id, file);
     assert.deepEqual(locate(), { ok: true, file });
     const result = restartSession(ctl, id, { cwd, sessionFile: file, source: "remote" });
@@ -106,15 +111,20 @@ test("non-Pi JSONL files do not become sessions or prevent unrelated removals", 
   fs.writeFileSync(data, '{"type":"record","id":"notes"}\n');
   await ctl.publishLibrary();
   assert.deepEqual(list().sort(), ["keep", "previous"]);
-  assert.ok(!ctl.resolveSessionFileInRoot(data).ok);
+  assert.ok(!readable(ctl, data));
   assert.equal(ctl.libraryIncomplete, false);
   fs.unlinkSync(file);
   fs.writeFileSync(keep, "{");
   await ctl.rescanOnce();
-  assert.deepEqual(frames.flatMap(f => f.removed || []), ["previous"]);
-  assert.ok(ctl.publishedIds.has("keep"));
+  assert.deepEqual(frames.flatMap(f => f.removed || []), []);
+  assert.equal(ctl.libraryIncomplete, true);
+  assert.ok(ctl.publishedSessions.has("keep"));
   assert.equal(await ctl.sessionLookup("keep"), null);
-  assert.ok(!ctl.resolveSessionFileInRoot(keep).ok);
+  assert.ok(!readable(ctl, keep));
+  save(custom, "keep");
+  await ctl.rescanOnce();
+  assert.deepEqual(frames.flatMap(f => f.removed || []), ["previous"]);
+  assert.equal(ctl.libraryIncomplete, false);
 });
 
 test("project settings cannot publish another project or authorize a folder outside the workspace", async t => {
@@ -126,12 +136,12 @@ test("project settings cannot publish another project or authorize a folder outs
   const unlisted = save(selected, "not_mine", other);
   await ctl.publishLibrary();
   assert.deepEqual(list(), ["mine"]);
-  assert.ok(!ctl.resolveSessionFileInRoot(unlisted).ok);
+  assert.ok(!readable(ctl, unlisted));
   assert.equal(await ctl.sessionLookup("not_mine"), null);
   configure(settings, custom);
   const outside = save(custom, "external");
   assert.equal(await ctl.sessionLookup("external"), null);
-  assert.ok(!ctl.resolveSessionFileInRoot(outside).ok);
+  assert.ok(!readable(ctl, outside));
   assert.ok(!restartSession(ctl, "external", { cwd, source: "remote" }).ok);
   // Only the locally verified live process can supply the original file.
   const recovery = restartSession(ctl, "external", { cwd, source: "remote", sessionFile: outside });
@@ -149,7 +159,7 @@ test("unreadable configuration never publishes or edits default history by accid
   assert.deepEqual(list(), []);
   assert.ok(ctl.libraryIncomplete);
   assert.equal(await ctl.sessionLookup("private"), null);
-  assert.equal(ctl.resolveSessionFileInRoot(file).ok, false);
+  assert.equal(readable(ctl, file), false);
 });
 
 test("a live tmux prompt cannot start a second pane merely because ten minutes elapsed", async t => {
@@ -174,7 +184,7 @@ test("a project with a custom directory stops publishing the previous default co
   const current = save(path.join(cwd, "recent"), "after");
   await ctl.publishLibrary();
   assert.deepEqual(list(), ["after"]);
-  assert.equal(ctl.resolveSessionFileInRoot(archived).ok, false);
+  assert.equal(readable(ctl, archived), false);
   assert.equal(await ctl.sessionLookup("before"), null);
   assert.equal((await ctl.sessionLookup("after")).path, current);
   assert.ok(fs.existsSync(archived));
@@ -216,9 +226,9 @@ test("changing the history root never sends an explicit deletion for the old sco
   const { ctl, profile, cwd, custom, save, configure, frames } = setup(t);
   const original = save(path.join(profile, "sessions", "--project--"), "original", cwd);
   save(custom, "custom", cwd);
-  ctl.manifestBatch = { pageBytes: 4096, maxRows: 500, maxParts: 32, maxBytes: 1024 * 1024 };
+  ctl.manifestBatch.pageBytes = 4096;
   await ctl.publishLibrary();
-  assert.ok(ctl.publishedPaths.has("original"));
+  assert.ok(ctl.publishedSessions.has("original"));
   configure(profile, custom);
   frames.length = 0;
   await ctl.publishLibrary();
@@ -226,14 +236,14 @@ test("changing the history root never sends an explicit deletion for the old sco
   assert.equal(frames[0].coverage, "flat");
   assert.ok(frames.every(frame => !frame.removed?.length));
   assert.ok(fs.existsSync(original));
-  assert.ok(!ctl.publishedPaths.has("original"), "old location is no longer available for preview");
-  assert.ok(ctl.publishedPaths.has("custom"));
+  assert.ok(!ctl.publishedSessions.has("original"), "old location is no longer available for preview");
+  assert.ok(ctl.publishedSessions.has("custom"));
   frames.length = 0;
   fs.unlinkSync(path.join(profile, "settings.json"));
   await ctl.publishLibrary();
   assert.ok(frames.every(frame => !frame.removed?.length));
   assert.equal(frames[0].coverage, "tree");
-  assert.ok(ctl.publishedPaths.has("original"));
+  assert.ok(ctl.publishedSessions.has("original"));
 });
 
 test("a full multi-page scan cannot publish an independent removal until the matching commit is confirmed", async t => {
@@ -241,57 +251,85 @@ test("a full multi-page scan cannot publish an independent removal until the mat
   const folder = path.join(profile, "sessions", "--project--");
   const original = save(folder, "original");
   for (let i = 0; i < 32; i++) save(folder, "doc-" + i);
-  ctl.manifestBatch = { pageBytes: 2200, maxRows: 500, maxParts: 32, maxBytes: 1024 * 1024 };
+  ctl.manifestBatch.pageBytes = 2200;
   await ctl.publishLibrary();
   assert.ok(frames.length > 1 && frames.every(frame => frame.batch));
-  const old = frames[0].batch.id;
+  const old = receipt(frames.at(-1));
   fs.unlinkSync(original);
   frames.length = 0;
-  await ctl.publishLibrary();
-  assert.ok(frames.every(frame => frame.batch && !frame.removed));
-  const current = frames[0].batch.id;
-  ctl.handleMessage({ type: "session_manifest_applied", deviceId: ctl.deviceId, batchId: old });
-  assert.equal(ctl.pendingLibraryAck.id, current);
-  assert.ok(ctl.publishedIds.has("original"));
-  // The same file returned before confirmation. An old delete list
-  // would now erase live data from the index.
+  ctl.ws.acknowledge = false;
+  const scan = ctl.publishLibrary();
+  await until(() => frames.length && frames.length === frames[0].batch.count);
+  assert.ok(frames.every(frame => frame.batch && !frame.removed && frame.coverage === "listed"));
+  const current = receipt(frames.at(-1));
+  ctl.handleMessage(old);
+  ctl.handleMessage({ ...current, generation: "2d".repeat(16) });
+  ctl.handleMessage({ ...current, sequence: 0 });
+  assert.equal(ctl.pendingLibraryAck.id, current.batchId);
+  assert.ok(ctl.publishedSessions.has("original"));
+  // Restore before acknowledging the new index. There must be no stale
+  // deletion even before the next scheduled observation runs.
   save(folder, "original");
-  ctl.handleMessage({ type: "session_manifest_applied", deviceId: ctl.deviceId, batchId: current });
-  await ctl.libraryScan?.promise;
+  ctl.ws.acknowledge = true;
+  ctl.handleMessage(current);
+  await scan;
   assert.equal(ctl.pendingLibraryAck, null);
+  await ctl.rescanOnce();
   assert.ok(frames.every(frame => !frame.removed?.length));
-  assert.ok(ctl.publishedPaths.has("original"));
+  assert.ok(ctl.publishedSessions.has("original"));
 });
 
-test("constrained manifest budgets apply to UTF-8 incremental titles, removals and archive previews", async t => {
-  const { ctl, frames } = setup(t);
-  ctl.manifestBatch = { pageBytes: 1900, maxRows: 500, maxParts: 32, maxBytes: 1024 * 1024 };
-  const api = require("../deploy/lib/attach-library.cjs");
-  const ids = Array.from({ length: 205 }, (_, i) => "session-" + i);
-  for (const id of ids) ctl.publishedIds.add(id);
-  assert.ok(api.sendRemoved(ctl, ids));
-  assert.deepEqual(frames.flatMap(frame => frame.removed), ids);
-  assert.equal(ctl.publishedIds.size, 0);
+async function until(test) {
+  const expiry = performance.now() + 2000;
+  while (!test()) {
+    if (performance.now() > expiry) throw new Error("Expected session frame did not arrive");
+    await nextTurn();
+  }
+}
+
+test("the byte budget includes UTF-8 titles, explicit removals and sealed preview envelopes", async t => {
+  const { ctl, frames, profile, save } = setup(t);
+  ctl.manifestBatch.pageBytes = 1900;
+  const folder = path.join(profile, "sessions", "--first--");
+  const files = Array.from({ length: 205 }, (_, i) => save(folder, "session-" + i));
+  await ctl.publishLibrary();
+  assert.equal(ctl.publishedSessions.size, files.length);
+  for (const file of files) fs.unlinkSync(file);
+  await ctl.rescanOnce();
+  assert.deepEqual(frames.flatMap(frame => frame.removed || []).sort(),
+    files.map((_, i) => "session-" + i).sort());
+  assert.equal(ctl.publishedSessions.size, 0);
+  assert.ok(frames.filter(frame => frame.removed).length > 1);
   const title = "很长的名字🌱".repeat(200);
-  const row = { id: "title", name: title, path: "/folder/one.jsonl", cwd: "/work" };
-  assert.ok(api.sendUpdate(ctl, row, "/folder"));
-  assert.equal(row.name, title);
+  const file = save(folder, "title");
+  fs.appendFileSync(file, JSON.stringify({ type: "session_info", name: title }) + "\n");
+  await ctl.rescanOnce();
   const entry = frames.at(-1).sessions[0];
   assert.ok(entry.name.endsWith("…") && !entry.name.includes("\uFFFD"));
-  assert.equal(entry.path, row.path);
-  const preview = { id: "summary", messages: Array.from({ length: 20 }, (_, i) => ({ role: "user", text: "Context ".repeat(45) + i })) };
-  assert.equal(api.sendArchiveBody(ctl, preview, "op1"), null);
+  assert.equal(entry.path, file);
+  assert.ok(fs.readFileSync(file, "utf8").includes(title));
+  const summary = save(folder, "summary");
+  const text = "Context ".repeat(45);
+  for (let i = 0; i < 20; i++) {
+    fs.appendFileSync(summary, JSON.stringify({ type: "message", id: String(i), parentId: i ? String(i - 1) : "a",
+      message: { role: "assistant", content: text + i } }) + "\n");
+  }
+  await ctl.rescanOnce();
+  await preview(ctl, "summary", "op1");
   const short = frames.at(-1).session;
   assert.ok(short.truncated && short.messages.length > 0);
-  assert.equal(short.messages.length + short.omitted, 20);
-  assert.deepEqual(short.messages.at(-1), preview.messages.at(-1));
+  assert.equal(short.messages.length + short.omitted, 21);
+  assert.equal(short.messages.at(-1).text, text + 19);
   ctl.archiveAckKey = () => Buffer.alloc(32, 7);
-  assert.equal(api.sendArchiveBody(ctl, preview, "op2"), null);
+  await ctl.rescanOnce();
+  await preview(ctl, "summary", "op2");
   assert.equal(frames.at(-1).session.enc, 1);
   assert.ok(!JSON.stringify(frames.at(-1)).includes("Context"));
-  const before = frames.length;
-  assert.equal(api.sendArchiveBody(ctl, { id: "huge", messages: [{ role: "user", text: title }] }, "op3"), "payload_too_large");
-  assert.equal(frames.length, before);
+  fs.appendFileSync(summary, JSON.stringify({ type: "message", id: "big", parentId: "19",
+    message: { role: "user", content: title } }) + "\n");
+  await ctl.rescanOnce();
+  await preview(ctl, "summary", "op3");
+  assert.equal(frames.at(-1).code, "payload_too_large");
   assert.ok(frames.every(frame => Buffer.byteLength(JSON.stringify(frame)) <= 1900));
 });
 
@@ -309,12 +347,12 @@ test("an in-place Pi file replacement retires only its prior ID and keeps scanni
   await ctl.rescanOnce();
   assert.deepEqual(frames.flatMap(f => f.removed || []).sort(), ["before", "delete-first"]);
   assert.equal(ctl.publishedFiles.get(file)?.id, "after");
-  assert.equal(ctl.publishedPaths.get("after"), file);
-  assert.ok(!ctl.publishedPaths.has("before"));
+  assert.equal(ctl.publishedSessions.get("after").file, file);
+  assert.ok(!ctl.publishedSessions.has("before"));
   fs.unlinkSync(last);
   frames.length = 0;
   await ctl.rescanOnce();
   assert.deepEqual(frames.flatMap(f => f.removed || []), ["delete-next"]);
-  assert.deepEqual([...ctl.publishedIds], ["after"]);
+  assert.deepEqual([...ctl.publishedSessions.keys()], ["after"]);
   assert.equal(ctl.libraryIncomplete, false);
 });

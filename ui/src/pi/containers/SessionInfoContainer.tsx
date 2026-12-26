@@ -10,6 +10,7 @@ import { useNow } from "@/pi/hooks/useNow"
 import { attentionRoomTitle } from "@/relay/attention"
 import { roomActivityAt, sessionEncryptionOf } from "@/relay/devices"
 import { roomStatusLine } from "@/relay/roomStatus"
+import { selectedRow, sessionIntent } from "../model/sessionActions.ts"
 import { A_SESSION_MENU, SessionRowMenu } from "./SessionMenuContainer"
 import { openPiDialog, PI_UI_IDS, type PiContainerProps } from "./types"
 import { t, tpl } from "../../i18n/index.ts"
@@ -48,10 +49,10 @@ function useGitBranch(p: PiContainerProps, enabled: boolean): PiGitBranch | null
 
 /** Active session title, device, and attention state (shared by top bar, session info, and phone chat top bar). */
 export function useSessionHead(p: PiContainerProps) {
-  const { devices, rooms, sessionsByDevice, roomId, dialogs, uiPrompt, turnEnd, roomTurnEnds, selectedDevice } = p.relay
+  const { devices, rooms, sessionsByDevice, roomId, dialogs, uiPrompt, turnEnd, roomTurnEnds, selectedDevice, sessionDirectory } = p.relay
   const data = useMemo(
-    () => sidebarDataOf({ devices, rooms, sessionsByDevice, roomId, dialogs, uiPrompt, turnEnd, roomTurnEnds, selectedDevice }),
-    [devices, rooms, sessionsByDevice, roomId, dialogs, uiPrompt, turnEnd, roomTurnEnds, selectedDevice],
+    () => sidebarDataOf({ devices, rooms, sessionsByDevice, roomId, dialogs, uiPrompt, turnEnd, roomTurnEnds, selectedDevice }, sessionDirectory),
+    [sessionDirectory, devices, rooms, sessionsByDevice, roomId, dialogs, uiPrompt, turnEnd, roomTurnEnds, selectedDevice],
   )
   const room = rooms.find((r) => r.id === roomId) ?? null
   const row = data.sessions.find((x) => x.id === roomId)
@@ -139,7 +140,10 @@ export function SessionInfoContainer(props: PiContainerProps) {
             label={t("Session menu")}
             icon={<Ellipsis />}
             data-pi-session-more=""
-            onClick={relay.roomId && head.row ? () => act.openSheet({ id: A_SESSION_MENU, arg: relay.roomId }) : undefined}
+            onClick={relay.roomId && head.row ? () => {
+              const row = selectedRow(relay, relay.roomId)
+              if (row) act.openSheet({ id: A_SESSION_MENU, arg: row.id, session: sessionIntent(relay, row) })
+            } : undefined}
           />
         }
       />

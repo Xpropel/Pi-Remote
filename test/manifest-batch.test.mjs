@@ -5,14 +5,14 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { AttachController } from "../deploy/attach.cjs"
-import { batchPolicy, manifestBatch } from "../relay/manifestBatch.js"
+import { page, publisher, observation as row } from "./helpers/catalog.cjs"
+import { authenticate } from "../deploy/lib/attach-library.cjs"
+import { batchPolicy, manifestBatch, SHARED_BYTES, IDLE_MS } from "../relay/manifestBatch.js"
 import { openDataRelay } from "./helpers/data-relay.mjs"
 
 const caps = ["session.batch", "session.resync", "session.preview"]
-const row = id => ({ id, path: "/sessions/" + id + ".jsonl", updatedAt: 10, name: "Entry " + id })
-const part = (index, changes = {}) => ({
-  type: "session_manifest", deviceId: "pc", full: true, truncated: true, scope: "device", root: "/sessions", coverage: "flat",
-  updatedAt: 50, sessions: [row("file" + index)], batch: { id: "1a".repeat(16), index, count: 3, total: 3 },
+const part = (generation, index, changes = {}) => page(generation, 1, ["file" + index], {
+  updatedAt: 50, full: true, batch: { id: "1a".repeat(16), index, count: 3, total: 3 },
   ...changes,
 })
 const size = value => Buffer.byteLength(JSON.stringify(value))
@@ -26,7 +26,7 @@ async function setup(t, options, capabilities = caps) {
   const { relay, close, connect } = await openDataRelay(options)
   t.after(close)
   const source = await connect(capabilities, "local")
-  source.send({ type: "device_register", device: { id: "pc", name: "Workstation", platform: process.platform } })
+  source.send({ type: "device_register", device: { sessionAccess: "all", id: "pc", name: "Workstation", platform: process.platform } })
   await barrier(source)
   const index = relay.index
   const read = () => index.listSessions("admin", "pc", { limit: 1000 }).sessions.map(s => s.id).sort()
@@ -34,7 +34,9 @@ async function setup(t, options, capabilities = caps) {
     const result = index.applyManifest("admin", "pc", { sessions, updatedAt: 50 })
     assert.ok(result.ok)
   }
-  return { relay, source, read, seed, connect }
+  const write = publisher(source)
+  const sendPart = (i, changes) => source.send(part(source.auth.manifestBatch.generation, i, changes))
+  return { relay, source, read, seed, connect, write, sendPart }
 }
 
 test("a real attach scan with a small WebSocket budget is committed once, on the last complete part", async t => {
@@ -61,192 +63,234 @@ test("a real attach scan with a small WebSocket budget is committed once, on the
   }
   seed([{ ...row("obsolete"), path: join(folder, "gone.jsonl") }, { ...row("external"), path: join(base, "separate.jsonl") }])
   const frames = []
-  ctl.authed = ctl.previewOnDemand = true
-  ctl.manifestBatch = source.auth.manifestBatch
-  ctl.ws = { readyState: 1, send(text) { frames.push(JSON.parse(text)) } }
-  await ctl.publishLibrary()
+  ctl.authed = true
+  assert.ok(authenticate(ctl, source.auth))
+  let release
+  const sent = new Promise(resolve => { release = resolve })
+  ctl.ws = { bufferedAmount: 0, readyState: 1, send(text) {
+    const frame = JSON.parse(text)
+    frames.push(frame)
+    if (frame.batch.index + 1 === frame.batch.count) release()
+    else source.send(frame)
+  } }
+  const marker = relay.index.sessionRevision("admin", "pc")
+  const pending = ctl.publishLibrary()
+  await Promise.race([sent, pending.then(() => assert.fail("the scan ended before a receipt"))])
   assert.ok(frames.length > 1)
   assert.ok(frames.every((f, i) => f.batch?.index === i && f.batch.total === ids.length && size(f) <= 2200))
-  const marker = relay.index.sessionRevision("admin", "pc")
-  for (const f of frames.slice(0, -1)) source.send(f)
   await barrier(source)
+  assert.equal(ctl.publishedSessions.size, 0)
   assert.deepEqual(read(), ["external", "obsolete"])
   assert.equal(relay.index.sessionRevision("admin", "pc"), marker)
-  source.send(frames.at(-1))
-  await barrier(source)
+  const last = frames.at(-1)
+  source.send(last)
+  const ack = await source.next(m => m.type === "session_manifest_applied")
+  assert.ok(ack.ok, ack.code)
+  ctl.handleMessage(ack)
+  await pending
+  assert.equal(ctl.publishedSessions.size, 81)
   assert.deepEqual(read(), [...ids, "external"].sort())
   assert.equal(relay.index.getSession("admin", "pc", "obsolete").deleted, true)
-  const viewer = await connect(["session.pages", "session.preview"])
-  assert.equal((await viewer.query()).total, 82)
+  const viewer = await connect()
+  assert.equal((await viewer.call("sessions.list", { deviceId: "pc" })).total, 82)
   assert.equal(relay.rooms.cleanup.pending.size, 0)
+  const committed = relay.index.sessionRevision("admin", "pc")
+  source.send(last)
+  assert.deepEqual(await source.next(m => m.type === "session_manifest_applied"), ack)
+  assert.equal(relay.index.sessionRevision("admin", "pc"), committed)
   frames.length = 0
   ctl.manifestBatch = { ...ctl.manifestBatch, maxParts: 2 }
+  ctl.ws.send = text => { frames.push(JSON.parse(text)); source.socket.send(text) }
+  source.socket.on("message", raw => {
+    const frame = JSON.parse(raw.toString())
+    if (frame.type === "session_manifest_applied") ctl.handleMessage(frame)
+  })
   await ctl.publishLibrary()
-  assert.ok(frames.length > 2 && frames.every(frame => frame.truncated && !frame.batch))
+  assert.ok(frames.length > 2 && frames.every((frame, i) =>
+    frame.truncated && frame.batch.count === 1 && frame.sequence === i + 2))
+  assert.deepEqual(read(), [...ids, "external"].sort())
 })
 
-test("a missing page, interleaved edit and source disconnect cannot remove the old library", async t => {
-  const { source, seed, read, relay } = await setup(t)
-  seed([row("old")])
-  source.send(part(0))
-  source.send(part(2))
+test("a missing page, interleaved deletion and source disconnect cannot remove other rows", async t => {
+  const { source, seed, read, relay, sendPart } = await setup(t)
+  seed([row("old"), row("retired")])
+  const reason = async () => (await source.next(m => m.type === "session_manifest_applied")).code
+  sendPart(0)
+  sendPart(2)
+  assert.equal(await reason(), "batch_mismatch")
+  assert.deepEqual(read(), ["old", "retired"])
+  sendPart(0)
   await barrier(source)
+  assert.ok(relay.index.forgetSession("admin", "pc", "retired"))
+  sendPart(1)
+  sendPart(2)
+  assert.equal(await reason(), "stale_revision")
   assert.deepEqual(read(), ["old"])
-  source.send(part(0))
-  await barrier(source)
-  seed([row("intervening")]) // same timestamp, another producer
-  source.send(part(1))
-  source.send(part(2))
-  await barrier(source)
-  assert.deepEqual(read(), ["intervening", "old"])
-  source.send(part(0))
-  source.send(part(1))
+  sendPart(0)
+  sendPart(1)
   await barrier(source)
   source.socket.close()
   await once(source.socket, "close")
-  assert.deepEqual(read(), ["intervening", "old"])
+  assert.deepEqual(read(), ["old"])
   assert.equal(relay.rooms.cleanup.pending.size, 0)
 })
 
-test("batch coverage and budget validation is fail-closed and releases every reserved byte", () => {
-  const policy = batchPolicy({ _state: { caps: new Set(caps) } }, { localMaxPayloadBytes: 1000 })
-  const budget = { bytes: 0 }
+function fixture() {
+  const policy = batchPolicy({ localMaxPayloadBytes: 1000 })
+  const budget = { bytes: 0 }, receipts = [], committed = []
   const marker = Symbol()
-  let failures = 0
-  const collector = manifestBatch(budget, { failed: id => { assert.equal(id, "pc"); failures++ } })
-  const accept = (value, allowed = policy) => collector.accept(value, size(value), allowed, () => marker)
+  const collector = manifestBatch(budget, policy, receipt => receipts.push(receipt))
+  const make = (i, options) => part(policy.generation, i, options)
+  const apply = input => { committed.push(input); return { ok: true } }
+  const accept = (value, commit = apply) => collector.accept(value, size(value), () => marker, commit)
+  return { policy, budget, receipts, committed, accept, make, collector }
+}
+
+test("batch coverage, identity and budget validation releases every reserved byte", () => {
+  const { budget, policy, receipts, committed, accept, make, collector } = fixture()
   for (const [i, malformed] of [
-    part(1, { coverage: undefined }), part(1, { coverage: "tree" }), part(1, { coverage: "unknown" }),
-    part(2), part(1, { root: "/other" }), part(1, { updatedAt: 51 }), part(1, { full: false }),
-    part(1, { sessions: [row("file0")] }), part(1, { removed: ["old"] }), part(1, { sessions: [null] }),
-    part(1, { batch: { ...part(1).batch, total: 9 } }), part(1, { sessions: [{ ...row("x"), name: "x".repeat(1024) }] }),
-    part(1, { resyncId: "too-early" }), part(1, { batch: { ...part(1).batch, count: 500 } }),
+    make(1, { coverage: undefined }), make(1, { coverage: "tree" }), make(1, { coverage: "unknown" }),
+    make(2), make(1, { root: "/other" }), make(1, { updatedAt: 51 }), make(1, { full: false }),
+    make(1, { sessions: [row("file0")] }), make(1, { removed: ["old"] }), make(1, { sessions: [null] }),
+    make(1, { batch: { ...make(1).batch, total: 9 } }), make(1, { sessions: [{ ...row("x"), name: "x".repeat(1024) }] }),
+    make(1, { resyncId: "ab".repeat(16) }), make(1, { batch: { ...make(1).batch, count: 500 } }),
+    make(1, { deviceId: "other" }), make(1, { root: "\0" }), make(1, { generation: "a".repeat(32) }),
+    make(1, { sequence: 2 }), make(1, { truncated: true }), make(1, { extra: 1 }),
+    make(1, { sessions: [row({ id: "x", firstMessage: "plaintext", firstMessageEnc: { enc: 1, ct: "hidden" } })] }),
+    make(1, { sessions: [row({ id: "x", fileRevision: "bad value" })] }),
   ].entries()) {
-    assert.equal(accept(part(0)), null)
+    assert.equal(accept(make(0)), false)
     assert.ok(budget.bytes > 0)
-    assert.equal(accept(malformed), null)
-    assert.equal(failures, i + 1)
+    assert.equal(accept(malformed), false)
+    assert.equal(receipts.length, i + 1)
+    assert.equal(receipts.at(-1).ok, false)
     assert.equal(budget.bytes, 0)
+    assert.equal(committed.length, 0)
   }
-  assert.equal(accept(part(0), null), null)
+  const limit = policy.maxBytes
+  policy.maxBytes = size(make(0))
+  accept(make(0))
+  accept(make(1))
+  assert.equal(receipts.at(-1).code, "payload_too_large")
   assert.equal(budget.bytes, 0)
-  accept(part(0))
-  accept(part(1), { ...policy, maxBytes: size(part(0)) })
-  assert.equal(budget.bytes, 0)
-  accept(part(0))
-  accept(part(1))
-  const final = accept(part(2, { resyncId: "ab".repeat(16) }))
-  assert.deepEqual(final.sessions, [row("file0"), row("file1"), row("file2")])
-  assert.equal(final.truncated, false)
-  assert.equal(final.resyncId, "ab".repeat(16))
-  assert.equal(budget.bytes, 0)
-  accept(part(0))
+  policy.maxBytes = limit
+  budget.bytes = SHARED_BYTES - size(make(0))
+  accept(make(0))
+  assert.equal(budget.bytes, SHARED_BYTES)
+  accept(make(1))
+  assert.equal(receipts.at(-1).code, "busy")
+  assert.equal(budget.bytes, SHARED_BYTES - size(make(0)))
+  budget.bytes = 0
+  accept(make(0))
   collector.discard()
   assert.equal(budget.bytes, 0)
+  accept(make(0))
+  accept(make(1))
+  assert.ok(accept(make(2, { resyncId: "ab".repeat(16) })))
+  assert.deepEqual(committed[0].sessions, ["file0", "file1", "file2"].map(row))
+  assert.equal(committed[0].resyncId, "ab".repeat(16))
+  assert.equal(budget.bytes, 0)
 })
 
-test("a malformed or ambiguous legacy scan never implies deletion and model changes invalidate the device library", async t => {
-  const { seed, relay, read } = await setup(t)
-  seed([row("exists")])
-  const index = relay.index
-  for (const sessions of [[null], [row("new"), row("new")], [{ id: " " }]]) {
-    const result = index.applyManifest("admin", "pc", { sessions, updatedAt: 52, full: true }, 52, { root: "/sessions" })
-    assert.ok(result.ok)
-    assert.deepEqual(result.tombstoned, [])
-    assert.ok(read().includes("exists"))
-    assert.ok(!read().includes(" "))
-  }
-  const changed = index.applyManifest("admin", "pc", {
-    sessions: [{ ...row("exists"), lastModel: { modelId: "updated-model" }, lastThinkingLevel: "medium" }],
-    updatedAt: 53,
-  })
-  assert.equal(changed.libraryChanged, true)
-  const countOnly = index.applyManifest("admin", "pc", { sessions: [{ ...row("exists"), messageCount: 12 }], updatedAt: 54 })
-  assert.ok(!countOnly.libraryChanged)
-})
-
-test("a missing final page releases the budget and requests one fresh observation", t => {
+test("a stalled upload releases reserved bytes and permits the same sequence to be rescanned", t => {
   t.mock.timers.enable({ apis: ["setTimeout"] })
-  const policy = batchPolicy({ _state: { caps: new Set(caps) } }, { localMaxPayloadBytes: 4096 })
-  const budget = { bytes: 0 }, retries = []
-  const collector = manifestBatch(budget, { failed: id => retries.push(id) })
-  const marker = Symbol()
-  const accept = i => collector.accept(part(i), size(part(i)), policy, () => marker)
-  accept(0)
-  t.mock.timers.tick(4200)
-  accept(1)
-  t.mock.timers.tick(4200)
-  assert.deepEqual(retries, [])
+  const { receipts, budget, accept, make } = fixture()
+  accept(make(0))
+  t.mock.timers.tick(IDLE_MS - 1)
+  accept(make(1))
+  t.mock.timers.tick(IDLE_MS - 1)
+  assert.deepEqual(receipts, [])
   assert.ok(budget.bytes > 0)
-  t.mock.timers.tick(1100)
+  t.mock.timers.tick(1)
   assert.equal(budget.bytes, 0)
-  assert.deepEqual(retries, ["pc"])
-  accept(0)
-  accept(1)
-  assert.equal(accept(2).sessions.length, 3)
-  t.mock.timers.tick(6000)
-  assert.equal(retries.length, 1)
+  assert.equal(receipts[0].code, "batch_expired")
+  accept(make(0))
+  accept(make(1))
+  assert.ok(accept(make(2)))
+  t.mock.timers.tick(IDLE_MS * 2)
+  assert.equal(receipts.length, 2)
   assert.equal(budget.bytes, 0)
 })
 
-test("implicit removals are limited to the exact file depths the host observed", async t => {
+test("a failed transaction does not advance sequence and a replay cannot repeat a committed operation", () => {
+  const { receipts, policy, committed, accept } = fixture()
+  const first = page(policy.generation, 1, ["one"])
+  assert.equal(accept(first, () => ({ ok: false, reason: "cleanup_unavailable" })), false)
+  assert.equal(receipts.at(-1).code, "cleanup_unavailable")
+  assert.throws(() => accept(first, () => { throw new Error("disk") }), /disk/)
+  assert.equal(receipts.at(-1).code, "write_failed")
+  assert.ok(accept(first))
+  const receipt = receipts.at(-1)
+  assert.ok(accept(structuredClone(first)))
+  assert.deepEqual(receipts.at(-1), receipt)
+  assert.equal(accept({ ...first, sessions: [row("another")] }), false)
+  assert.equal(receipts.at(-1).code, "batch_mismatch")
+  assert.equal(accept(page(policy.generation, 1, ["different"])), false)
+  assert.equal(receipts.at(-1).code, "out_of_order")
+  assert.equal(accept(page(policy.generation, 3, ["three"])), false)
+  assert.equal(accept(page("0".repeat(32), 2, ["two"])), false)
+  assert.equal(receipts.at(-1).code, "wrong_generation")
+  assert.ok(accept(page(policy.generation, 2, [], { removed: ["one"] })))
+  assert.equal(accept(first), false)
+  assert.equal(committed.length, 2)
+})
+
+test("implicit removals are limited to the exact scopes the computer observed", async t => {
   for (const [coverage, remaining] of [
     ["flat", ["deep", "keep", "project"]], ["tree", ["deep", "direct", "keep"]],
     ["both", ["deep", "keep"]], ["listed", ["deep", "direct", "keep", "project"]],
   ]) {
-    const { seed, read, source } = await setup(t)
+    const { seed, read, write } = await setup(t)
     seed([row("direct"), { ...row("project"), path: "/sessions/proj/chat.jsonl" },
       { ...row("deep"), path: "/sessions/else/deep/data.jsonl" }])
-    const frame = { ...part(0), batch: undefined, truncated: false, sessions: [row("keep")], coverage }
-    source.send(frame)
-    await barrier(source)
+    await write.publish(["keep"], { full: true, coverage })
     assert.deepEqual(read(), remaining, coverage)
   }
 })
 
-test("only the device's verified custom-project rows restore a previously removed file outside the primary root", async t => {
-  const { source, read, relay, seed } = await setup(t)
-  source.send({ type: "device_register", device: { id: "pc", name: "Workstation", platform: "linux", projects: ["/work/demo"] } })
+test("single-page observations require explicit coverage, revision and deletion evidence", async t => {
+  const { seed, read, write, source } = await setup(t, {}, [])
+  seed([row("old"), { ...row("nested"), path: "/sessions/group/old.jsonl" }])
+  source.send(write.make([], { batch: undefined, full: true }))
+  await barrier(source)
+  assert.deepEqual(read(), ["nested", "old"])
+  for (const extra of [
+    { coverage: undefined }, { coverage: "anything" }, { coverage: "tree", truncated: "true" },
+    { truncated: true, removed: ["old"] }, { removed: ["old"] }, { sessions: [{}] },
+    { sessions: [{ ...row("new"), fileRevision: undefined }] }, { full: false, truncated: true },
+    { sessions: [null] }, { sessions: [row("new"), row("new")] }, { sessions: [{ id: " " }] },
+  ]) {
+    assert.equal((await write.submit(write.make(["fresh"], { full: true, ...extra }))).ok, false)
+    assert.deepEqual(read(), ["nested", "old"])
+  }
+  for (const removed of [[], ["old", "old"], Array(201).fill("old"), [".."]]) {
+    assert.equal((await write.submit(write.make([], { removed }))).ok, false)
+  }
+  await write.publish(["fresh"], { full: true, truncated: true })
+  assert.deepEqual(read(), ["fresh", "nested", "old"])
+  await write.publish([], { full: true })
+  assert.deepEqual(read(), ["nested"])
+})
+
+test("only verified custom-project rows restore a removed file outside the primary root", async t => {
+  const { source, read, relay, seed, write } = await setup(t)
+  source.send({ type: "device_register", device: { sessionAccess: "all", id: "pc", name: "Workstation", platform: "linux", projects: ["/work/demo"] } })
   const rows = ["custom", "outside", "unverified", "incremental"].map(id => ({
-    ...row(id), path: "/work/demo/history/" + id + ".jsonl", cwd: "/work/demo", projectFile: id !== "unverified",
+    ...row(id), path: "/work/demo/history/" + id + ".jsonl", cwd: "/work/demo", ...(id !== "unverified" && { projectFile: true }),
   }))
   rows[1].path = "/work/other/history/outside.jsonl"
   seed(rows)
   relay.index.forgetSessions("admin", "pc", rows.map(r => r.id), 100)
-  source.send({ type: "session_manifest", deviceId: "pc", scope: "device", updatedAt: 101,
-    root: "/sessions", full: true, coverage: "listed", sessions: rows.slice(0, 3) })
-  await barrier(source)
+  // Mixing an out-of-scope restoration with a verified row must reject
+  // the whole transaction. A receipt can never confirm a partial import.
+  for (const denied of rows.slice(1, 3)) {
+    const receipt = await write.submit(write.make([rows[0], denied], { full: true, coverage: "listed" }))
+    assert.equal(receipt.code, "restore_unavailable")
+    assert.deepEqual(read(), [])
+  }
+  await write.publish([rows[0]], { full: true, coverage: "listed" })
   assert.deepEqual(read(), ["custom"])
-  source.send({ type: "session_manifest", deviceId: "pc", root: "/sessions", full: false, discovered: true,
-    updatedAt: 102, sessions: rows.slice(-1) })
-  await barrier(source)
+  await write.publish(rows.slice(-1), { coverage: "listed" })
   assert.deepEqual(read(), ["custom", "incremental"])
   assert.equal(relay.index.getSession("admin", "pc", "custom").clearedAt, 100)
-})
-
-test("negotiated scans without explicit coverage never infer deletion from a parent path", async t => {
-  for (const extra of [
-    { coverage: undefined }, { coverage: "anything" }, { coverage: "tree", truncated: "true" },
-    { coverage: "tree", truncated: true, removed: ["old"] }, { coverage: undefined, removed: ["old"] },
-  ]) {
-    const { seed, read, source } = await setup(t)
-    seed([row("old"), { ...row("nested"), path: "/sessions/group/old.jsonl" }])
-    source.send({ ...part(0), sessions: [row("fresh")], batch: undefined, truncated: false, ...extra })
-    await barrier(source)
-    assert.deepEqual(read(), ["fresh", "nested", "old"])
-  }
-  const { seed, read, source } = await setup(t)
-  seed([row("old"), { ...row("deep"), path: "/sessions/outside/sub/old.jsonl" }])
-  for (const i of [0, 1, 2]) source.send(part(i, { coverage: undefined }))
-  await barrier(source)
-  assert.deepEqual(read(), ["deep", "old"])
-})
-
-test("a legacy complete attach scan retains its original root contract", async t => {
-  const { seed, read, source } = await setup(t, {}, ["session.resync"])
-  assert.equal(source.auth.manifestBatch, undefined)
-  seed([row("old"), { ...row("outside"), path: "/other/session.jsonl" }])
-  source.send({ ...part(0), batch: undefined, coverage: undefined, truncated: false })
-  await barrier(source)
-  assert.deepEqual(read(), ["file0", "outside"])
 })

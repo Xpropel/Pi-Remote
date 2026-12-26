@@ -57,7 +57,6 @@ export function replayMessageReceipts(bridge: any) {
     const event = { type: receipt.type, cid, at: receipt.at };
     const sent = bridge.send({ type: "event", room: bridge.roomId, receiptReplay: true, event }, { essential: true });
     if (!sent) break;
-    if (!bridge.relayCaps?.has("msg.receipts")) pending.delete(cid);
   }
 }
 

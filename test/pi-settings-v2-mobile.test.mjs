@@ -133,7 +133,7 @@ test("26-week calendar: 26x7 grid starting Sunday, includes today and rest of we
   assert.equal(model.heatmapWeekDates("bad-date").length, 26, "invalid anchor falls back to today without crashing")
 })
 
-test("host manifest parsing: providers / MCP / manual-only commands / permissive get_settings", () => {
+test("host manifest parsing: providers / manual-only commands / permissive get_settings", () => {
   assert.equal(model.authSourceLabelOf("models_json_key"), "models.json")
   assert.equal(model.authSourceLabelOf("environment"), "Environment variables")
   assert.equal(model.authSourceLabelOf("api_key"), "api_key", "unknown source displayed verbatim")
@@ -141,12 +141,6 @@ test("host manifest parsing: providers / MCP / manual-only commands / permissive
     { id: "stepfun", name: "StepFun", connected: true, configured: true, models: 2, authSource: "api_key" },
   ])
   assert.deepEqual(model.providersOf(null), [])
-  assert.deepEqual(
-    model.mcpServersOf({
-      servers: [{ name: "github", connected: true, enabled: true, exposure: "direct", toolCount: 12 }],
-    }),
-    [{ name: "github", connected: true, enabled: true, transport: null, exposure: "direct", toolCount: 12 }],
-  )
   const commands = model.commandsOf(
     {
       commands: [
@@ -290,8 +284,8 @@ test("local items persist immediately; no dead bridge/reserved markings; real re
   assert.ok(readMobile("pages/ApprovalPage.tsx").includes("get_active_tools"))
   assert.match(approvalPage, /Enable browser identity in “Devices”/)
   assert.doesNotMatch(approvalPage, /Enable browser identity in “General”/)
-  assert.ok(readMobile("pages/ModelPage.tsx").includes("get_provider_auth"))
-  assert.ok(readMobile("pages/ExtensionsPage.tsx").includes("get_mcp_servers"))
+  assert.ok(readMobile("pages/ModelPage.tsx").includes("<ModelCatalog"))
+  assert.ok(readMobile("pages/ExtensionsPage.tsx").includes("<McpServers"))
   assert.ok(usagePage.includes("useUsageActivity"))
   assert.ok(readMobile("pages/AboutPage.tsx").includes("serverDisplayName"))
   assert.match(mobileAboutPage, /OPEN_SOURCE_LICENSES/)
@@ -305,15 +299,15 @@ test("local items persist immediately; no dead bridge/reserved markings; real re
 
 test("mobile data authenticity: model / extensions / approval drop fake fallbacks and refresh via real RPC", () => {
   assert.match(modelPage, /useSettingsDocument/)
-  assert.match(modelPage, /get_models_config/)
-  assert.match(modelPage, /get_available_models/)
-  assert.match(modelPage, /modelsQuery\.reload/)
-  assert.doesNotMatch(modelPage, /Re-read model list from device/i, "idle refresh copy trimmed")
-  assert.match(modelPage, /setLastModels\(\{ key: targetKey, data: modelsQuery\.data \}\)/)
-  assert.match(modelPage, /ProviderConfigModal/)
-  assert.match(modelPage, /ModelConfigModal/)
-  assert.match(modelPage, /still showing the last retrieved list/)
-  assert.match(modelPage, /disabled=\{!ready \|\| modelsLoading\}/)
+  const catalog = read("ui/src/pi/settings/pages/ModelCatalog.tsx")
+  assert.match(modelPage, /<DefaultModelChoice/)
+  assert.match(modelPage, /<ModelCatalog/)
+  assert.doesNotMatch(modelPage, /get_models_config|get_provider_auth|get_available_models/)
+  assert.match(catalog, /ProviderConfigModal/)
+  assert.match(catalog, /ModelConfigModal/)
+  assert.match(catalog, /disabled=\{data\.loading\} onClick=\{data\.reload\}/)
+  assert.match(catalog, /useProviderPage\(source\)/)
+  assert.match(catalog, /useModelPage\(source, provider\.id\)/)
   assert.doesNotMatch(modelPage.replace(/\/\*[\s\S]*?\*\//g, ""), /relay\.modelMeta|relay\.thinkingLevel|claude-sonnet-4-5/)
   assert.doesNotMatch(modelPage.replace(/\/\*[\s\S]*?\*\//g, ""), /fallbackModel|currentThinking/)
 
@@ -326,7 +320,7 @@ test("mobile data authenticity: model / extensions / approval drop fake fallback
     "No MCP servers configured",
     "No prompt templates found",
   ]) {
-    assert.ok(extensionsPage.includes(text), `extensions page missing empty copy: ${text}`)
+    assert.ok(extensionsPage.includes(text) || read("ui/src/pi/settings/pages/McpServers.tsx").includes(text), `extensions page missing empty copy: ${text}`)
   }
 
   assert.doesNotMatch(mobileText, /FALLBACK_TOOLS|FALLBACK_ACTIVE/)

@@ -6,21 +6,18 @@ import {
 
 /**
  * The session controller transfers draft ownership synchronously on switch.
- * This hook handles text, persistence and cross-tab reconciliation. An initial
- * unloaded selection never subscribes, so hydrate its text here. A live room
- * waits for subscribe() to avoid writing a guessed empty draft over storage.
+ * Draft text is only hydrated once an authenticated room or catalog row
+ * establishes the owner. A saved address is never sufficient by itself.
  */
-export function useRelayDrafts(roomId: string, selectionNonce: number, initialLazyId?: string, onConflict?: () => void) {
+export function useRelayDrafts(roomId: string, selectionNonce: number, onConflict?: () => void) {
   const [tab] = useState(() => tabDraftStore())
-  const [initialLocal] = useState(() => !!initialLazyId && !!readRoomDraft(initialLazyId, tab))
-  const [draft, setDraftState] = useState(() => initialLazyId ? readEditorDraft(initialLazyId) : "")
+  const [draft, setDraftState] = useState("")
   // Autosave updates the baseline but does not grant another tab permission
   // to replace text typed in this editor.
-  const mode = useRef<"shared" | "editing" | "separate">(initialLocal ? "separate" : "shared")
-  // A stored live room id alone cannot identify its device until auth.
-  const [draftKey, setDraftKey] = useState(initialLazyId || "")
-  const draftOwnerRef = useRef(initialLazyId || "")
-  const draftHydratedRef = useRef(!!initialLazyId)
+  const mode = useRef<"shared" | "editing" | "separate">("shared")
+  const [draftKey, setDraftKey] = useState("")
+  const draftOwnerRef = useRef("")
+  const draftHydratedRef = useRef(false)
   // Page lifecycle handlers and rapid room switches can run before React commits.
   // Update the current text synchronously for edits, remote adoption and clears.
   const draftRef = useRef(draft)

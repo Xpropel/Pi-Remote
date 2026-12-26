@@ -47,7 +47,7 @@ export function PairLinkLanding({
   const [lookupNonce, setLookupNonce] = useState(0)
   const [codeDraft, setCodeDraft] = useState("")
   const [codeError, setCodeError] = useState<string | null>(null)
-  // Admin token: same localStorage semantics as pairing dialog (relay.adminToken / setAdminToken, browser-local only)
+  // Admin token: in memory for this tab only
   const [adminDraft, setAdminDraft] = useState("")
   const [adminEditing, setAdminEditing] = useState(false)
   const adminSaved = adminTokenReady(relay.adminToken)
@@ -204,7 +204,7 @@ export function PairLinkLanding({
                       setAdminDraft("")
                       setAdminEditing(false)
                     }}
-                  >{t("Save")}</ATextButton>
+                  >{t("Use in this tab")}</ATextButton>
                   {adminSaved ? (
                     <ATextButton
                       onClick={() => {
@@ -222,7 +222,7 @@ export function PairLinkLanding({
             ) : (
               <div className="flex min-w-0 items-center gap-2 text-(length:--cw-text-md) text-(--cw-text-2)">
                 <KeyRound aria-hidden size={14} strokeWidth={1.5} className="shrink-0 text-(--cw-text-3)" />
-                <span className="min-w-0 truncate">{t("Saved in this browser")}</span>
+                <span className="min-w-0 truncate">{t("Available in this tab")}</span>
                 <span aria-hidden className="text-(--cw-text-4)">·</span>
                 <ATextButton
                   tone="link"

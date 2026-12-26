@@ -164,7 +164,7 @@ export type SettingsSendKey = (typeof SETTINGS_SEND_KEYS)[number]
 export const SETTINGS_AUTO_ARCHIVE = ["never", "7d", "30d"] as const
 export type SettingsAutoArchive = (typeof SETTINGS_AUTO_ARCHIVE)[number]
 
-/** Delivery enum for settings_set (matches pi settings.json); write bridge lives in pages/settingsWrite.ts. */
+/** Delivery enum for profile.update (matches pi settings.json); write bridge lives in pages/settingsWrite.ts. */
 export const SETTINGS_DELIVERY_MODES = ["one-at-a-time", "all"] as const
 export type SettingsDeliveryMode = (typeof SETTINGS_DELIVERY_MODES)[number]
 

@@ -11,11 +11,14 @@ const HELP = `npm run personal
 npm run personal -- --plan
   Preview setup without installing packages or writing configuration.
 npm run personal -- --workspace="PATH" [--workspace="PATH"] [--projects-only]
-  Replace the launch list with existing folders. Browse them and their
-  subfolders, or use --projects-only to disable browsing. Combine with
-  --plan to preview. The active Pi session and history remain shared.
+  Replace the project list with existing folders. Existing sharing
+  restrictions stay in place. Combine with --plan to preview.
 npm run personal -- --projects-only
-  Keep the listed projects and disable folder browsing while stopped.
+  Limit shared sessions, usage and remote starts to the exact listed
+  folders and disable browsing. An empty list shares no sessions.
+npm run personal -- --session-access=all
+  Share sessions and usage from all projects again. This alone does
+  not enable folder browsing. Change these settings while stopped.
 npm run personal -- --check
   Check the local installation without changing files.
 npm run personal -- --diagnose
@@ -151,7 +154,7 @@ function install({ root, env, write, run, inspectPi, check, status, preview, reb
   if (fs.existsSync(path.join(root, ".pi-remote-device.pending"))) {
     require("./lib/component-update.cjs").recoverAtStartup(root, env, [], check || preview);
   }
-  const { changeFolders, reportFolders } = require("./lib/personal-folders.cjs");
+  const { changeFolders, reportFolders, effectiveFolders } = require("./lib/personal-folders.cjs");
   const { recoverSetup } = require("./lib/local-config.cjs");
   const { setupLocal } = require("./setup.cjs");
   const { initEnvFile, autoProfilePath, resolvePiBinary } = require("./lib/attach-env.cjs");
@@ -178,6 +181,7 @@ function install({ root, env, write, run, inspectPi, check, status, preview, reb
   }
   const existingExtension = extensionMatches(source, dest);
   let pair = readPair(root, { requireIdentity: check });
+  folders = effectiveFolders(folders, pair?.vars, env);
   if (!move) validateEnvironment(root, profileFile, env, pair);
   if (pair) require("../relay/access").validateAccess(effectiveNetwork(pair.config, env, getInterfaces));
   if (folders && pair && profile && !preview) return changeFolders({ root, env, profileFile, folders, write });
@@ -193,7 +197,7 @@ function install({ root, env, write, run, inspectPi, check, status, preview, reb
     write(web.state.pending ? "Finish the interrupted web update." : web.ready ? "Keep the existing web app." :
       web.changed || (!web.intact && !web.saved) ? "Build and verify the web app." : "Repair damaged web files from the verified copy.");
     write(!pair ? "Create local credentials and a device ID." : "Keep the existing credentials and initialize any missing device ID.");
-    if (folders?.PI_REMOTE_PROJECTS) write("Replace the configured project list. Active Pi sessions and history stay shared.");
+    if (folders?.PI_REMOTE_PROJECTS) write("Replace the configured project list.");
     reportFolders(root, { ...(pair?.vars || { PI_REMOTE_PROJECTS: root }), ...folders }, env, write);
     if (pair) {
       const effective = effectiveNetwork(pair.config, env, getInterfaces);

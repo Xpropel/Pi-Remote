@@ -11,7 +11,7 @@
 import { ADMIN_TOKEN_COPY, RelayError, deviceErrorText, errorCode } from "./devices.ts"
 import { t } from "../i18n/index.ts"
 
-/** Matches protocol/v4.json limits: 8 chars from unambiguous alphabet (same set as relay/pairing.js). */
+/** Matches protocol/v5.json limits: 8 chars from unambiguous alphabet (same set as relay/pairing.js). */
 export const PAIR_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
 export const PAIR_CODE_LENGTH = 8
 
@@ -146,7 +146,7 @@ export function pairLinkExpired(expiresAt: number, now: number): boolean {
 
 /**
  * Error handling for landing view: `kind` decides UI transition (invalid/expired full-page state, admin token prompt,
- * unknown-result directs user to device list); `text` is user-facing copy. Error codes align with protocol/v4.json.
+ * unknown-result directs user to device list); `text` is user-facing copy. Error codes align with protocol/v5.json.
  */
 export type PairLinkErrorKind = "invalid" | "expired" | "admin" | "mismatch" | "unsupported" | "offline" | "unknown-result" | "generic"
 

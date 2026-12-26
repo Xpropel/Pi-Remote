@@ -1,11 +1,11 @@
-// Single source of truth protocol/v4.json: copies stay in sync and error code table shape is valid.
+// Single source of truth protocol/v5.json: copies stay in sync and error code table shape is valid.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const { spawnSync } = require("node:child_process");
 const path = require("node:path");
-const proto = require("../protocol/v4.json");
+const proto = require("../protocol/v5.json");
 const { BEGIN, END } = require("../protocol/sync.cjs");
 
 const ROOT = path.join(__dirname, "..");
@@ -17,9 +17,9 @@ function syncFixture(t) {
   const script = path.join(dir, "protocol", "sync.cjs");
   fs.mkdirSync(path.dirname(script), { recursive: true });
   fs.copyFileSync(path.join(ROOT, "protocol", "sync.cjs"), script);
-  fs.copyFileSync(path.join(ROOT, "protocol", "v4.json"), path.join(dir, "protocol", "v4.json"));
+  fs.copyFileSync(path.join(ROOT, "protocol", "v5.json"), path.join(dir, "protocol", "v5.json"));
 
-  const json = JSON.stringify(JSON.parse(fs.readFileSync(path.join(ROOT, "protocol", "v4.json"), "utf8")), null, 2) + "\n";
+  const json = JSON.stringify(JSON.parse(fs.readFileSync(path.join(ROOT, "protocol", "v5.json"), "utf8")), null, 2) + "\n";
   const relayCopy = path.join(dir, "relay", "protocol.json");
   fs.mkdirSync(path.dirname(relayCopy), { recursive: true });
   fs.writeFileSync(relayCopy, json);
@@ -30,7 +30,7 @@ function syncFixture(t) {
   return { dir, script, ext, relayCopy };
 }
 
-test("relay/protocol.json and extension PROTOCOL block match protocol/v4.json (run node protocol/sync.cjs if out of sync)", () => {
+test("relay/protocol.json and extension PROTOCOL block match protocol/v5.json (run node protocol/sync.cjs if out of sync)", () => {
   const r = spawnSync(process.execPath, [path.join(__dirname, "..", "protocol", "sync.cjs"), "--check"], { encoding: "utf8" });
   assert.equal(r.status, 0, r.stderr);
 });
@@ -69,8 +69,8 @@ test("Low-11: --check exits non-zero with error when PROTOCOL block markers are 
 });
 
 test("error code table: every code has message and retryable flag; versions and limits are complete", () => {
-  assert.equal(proto.proto, 4);
-  assert.ok(proto.minProto <= proto.proto);
+  assert.equal(proto.proto, 5);
+  assert.equal(proto.minProto, proto.proto);
   for (const [code, def] of Object.entries(proto.errors)) {
     assert.match(code, /^[a-z][a-z0-9_]*$/, code);
     assert.equal(typeof def.message, "string", code);

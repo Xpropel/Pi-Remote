@@ -14,7 +14,7 @@ const WebSocket = require("ws")
 const { startRelay } = require("../relay/server.js")
 const { cleanPrefsSubset } = require("../relay/prefs.js")
 const prefs = await import("../ui/src/pi/model/prefs.ts")
-const { serverInfo } = await import("../ui/src/relay/protocol.ts")
+const { viewerHandshake } = await import("../ui/src/relay/protocol.ts")
 
 const LOCAL_TOKEN = "p11-test-local-token-00001"
 const VIEWER_TOKEN = "p11-test-viewer-token-001"
@@ -57,7 +57,7 @@ function viewerClient(port) {
 }
 async function viewerAuth(relay) {
   const v = await viewerClient(relay.viewerPort)
-  v.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 4, caps: ["prefs.sync"] })
+  v.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 5, caps: ["prefs.sync"] })
   const auth = await v.type("auth_result")
   assert.equal(auth.ok, true)
   return v
@@ -124,10 +124,14 @@ test("live relay cross-device sync: A sets drawer -> B reads snapshot; B sets li
 })
 
 test("serverName additive: auth_result sends only when non-empty; healthz includes it; missing field handled cleanly", async () => {
-  assert.deepEqual(serverInfo({ proto: 4, caps: [] }), { proto: 4, caps: [] })
-  assert.equal(serverInfo({ proto: 4, caps: [], serverName: "Shanghai Relay" }).serverName, "Shanghai Relay")
-  assert.equal(serverInfo({ proto: 4, caps: [], serverName: "   " }).serverName, undefined)
-  assert.equal(serverInfo({ proto: 4, caps: [], serverName: "x".repeat(100) }).serverName.length, 64)
+  const server = serverName => viewerHandshake({
+    type: "auth_result", ok: true, proto: 5, auth: "token", requireAdminForCommands: false, serverName, boot: "test", accountId: "admin", caps: [],
+    devices: [], rooms: [], inbox: [], rosterRev: 1, cleanupPending: false,
+  }).server
+  assert.equal(server().serverName, undefined)
+  assert.equal(server("Shanghai Relay").serverName, "Shanghai Relay")
+  assert.equal(server("   ").serverName, undefined)
+  assert.equal(server("x".repeat(100)).serverName.length, 64)
   const dir = mkTemp()
   const relay = await bootRelay(dir, { serverName: "Shanghai Relay" })
   try {

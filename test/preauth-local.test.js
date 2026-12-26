@@ -4,6 +4,7 @@
  * Except for `pair`, any frame received before auth replies only with auth_result(auth_failed) and closes with 4003;
  * sends each class of business frame and asserts no subscribe/command/message/room/device side effects inside the relay.
  */
+const { observeRoster, rosterQuery } = require("./helpers/observe-roster.cjs");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -39,10 +40,11 @@ function client(port) {
   const frames = [];
   const waiters = [];
   ws.on("error", () => {});
+  const observe = observeRoster()
   ws.on("message", (data) => {
     let msg;
     try {
-      msg = JSON.parse(data.toString("utf8"));
+      msg = observe(JSON.parse(data.toString("utf8")));
     } catch {
       msg = { __raw: data.toString("utf8") };
     }
@@ -117,7 +119,7 @@ async function preauthLocalFrame(relay, frame) {
 async function registeredLocal(relay) {
   const c = client(relay.localPort);
   await c.opened;
-  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN });
+  c.send({ type: "auth", proto: 5, role: "local", token: LOCAL_TOKEN });
   const auth = await c.type("auth_result");
   assert.equal(auth.ok, true);
   c.send({ type: "room_register", room: { id: ROOM, label: "t", cwd: "/tmp", epoch: 1, instance: "inst-a" } });
@@ -146,7 +148,7 @@ test("local unauthenticated business frames: auth_failed + 4003 with no subscrib
     { type: "abort", id: "pre-abort", room: ROOM },
     { type: "event", room: ROOM, event: { type: "message_end", message: { role: "user", content: [{ type: "text", text: "x" }], timestamp: 1 } } },
     { type: "room_register", room: { id: ATTACK_ROOM, label: "evil", cwd: "/tmp", epoch: 1, instance: "inst-evil" } },
-    { type: "device_register", device: { id: "evil-dev", name: "Evil", platform: "linux", projects: ["/"], windowExpiresAt: Date.now() + 3600_000 } },
+    { type: "device_register", device: { sessionAccess: "all", id: "evil-dev", name: "Evil", platform: "linux", projects: ["/"], windowExpiresAt: Date.now() + 3600_000 } },
     { type: "list_rooms" },
   ];
   for (const frame of attacks) await preauthLocalFrame(relay, frame);
@@ -180,9 +182,9 @@ test("local unauthenticated business frames: auth_failed + 4003 with no subscrib
   const viewer = client(relay.viewerPort);
   t.after(() => viewer.close());
   await viewer.opened;
-  viewer.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN });
+  viewer.send({ type: "auth", proto: 5, role: "viewer", token: VIEWER_TOKEN });
   assert.equal((await viewer.type("auth_result")).ok, true);
-  viewer.send({ type: "list_rooms" });
-  const list = await viewer.type("room_list", (f) => f.rooms.some((r) => r.id === ROOM));
+  viewer.send(rosterQuery());
+  const list = await viewer.type("roster", (f) => f.rooms.some((r) => r.id === ROOM));
   assert.equal(list.rooms.find((r) => r.id === ROOM).online, true);
 });

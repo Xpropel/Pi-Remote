@@ -1,28 +1,31 @@
-import { useMemo, useState } from "react"
+import { useState } from "react"
 import { ScheduleBody } from "@/components/pi/composer/ScheduleBody"
 import { ScheduleCreateForm } from "@/components/pi/composer/PiQueuePanel"
-import { AAnchored, PiDeleteDialog, PiRenameDialog, PiSessionMenu, type PiSessionMenuAction, type PiSessionMenuSession } from "@/components/pi/shell"
+import { AAnchored, PiSessionMenu, type PiSessionMenuAction, type PiSessionMenuSession } from "@/components/pi/shell"
 import { PiButton, PiDialog, PiSheet, piBaseName, usePiStatic, type PiReturnFocus } from "@/components/pi/shared"
 import { cn } from "@/lib/utils"
 import { mobileRouteUrl } from "@/mobile/model"
 import { useNow } from "@/pi/hooks/useNow"
 import { usePiSettingsPrefs } from "@/pi/hooks/usePiSettingsPrefs"
-import { sessionDeleteErrorText, sessionDeleteRouteOf, sessionMenuCrossDeviceOf, sessionMenuOf, sessionMenuSubtitleOf, type PiSessionDeleteRoute, type PiSessionMenuModel } from "@/pi/model/sessionMenu"
-import { openSessionRow, sidebarDataOf, type PiDeviceListedSession, type PiSidebarData } from "@/pi/model/sidebarSource"
-import { deviceErrorText, errorCode, type Device } from "@/relay/devices"
+import { sessionDeleteRouteOf, sessionMenuCrossDeviceOf, sessionMenuOf, sessionMenuSubtitleOf, type PiSessionDeleteRoute, type PiSessionMenuModel } from "@/pi/model/sessionMenu"
+import { openSessionRow, type PiDeviceListedSession } from "@/pi/model/sidebarSource"
+import { selectedRow, sessionIntent, type SessionIntent } from "../model/sessionActions.ts"
+import { SessionActionDialog } from "./SessionActionDialog"
+import type { Device } from "@/relay/devices"
 import { scheduleCancelAction, scheduleStatusLine } from "@/relay/schedule"
 import { closePiDialog, openPiDialog, PI_UI_IDS, piDialogOf, piLayoutOf, type PiContainerProps } from "./types"
-import { translate as __piT, tpl } from "../../i18n/index.ts"
+import { translate as __piT } from "../../i18n/index.ts"
 
 /** Session menu sheet for phone long-press / chat top bar ... (ui.sheet), or desktop static context menu for #/live (ui.menu). arg = session id */
 export const A_SESSION_MENU = "a:session-menu"
 
 interface MenuTarget {
   row: PiDeviceListedSession
+  intent: SessionIntent
   device: Device | undefined
   model: PiSessionMenuModel
   session: PiSessionMenuSession
-  /** Delete route (P9 B): target busy / send to device (session.purge + session.files) / send to online room in same cwd / unavailable with reason */
+  /** File deletion is bound to this computer and session generation. */
   deleteRoute: PiSessionDeleteRoute
   /** Cross-device context (row not on the selected device): sheet subtitle and delete copy keep the device name; single-device drops it */
   crossDevice: boolean
@@ -31,15 +34,13 @@ interface MenuTarget {
 }
 
 /** Maps a target row to PiSessionMenu's session / state (rules live in model/sessionMenu.ts, mirroring chat/sessionMenu.tsx) */
-function targetOf(p: PiContainerProps, data: PiSidebarData, rowId: string | undefined, syncDeleteSession = true): MenuTarget | null {
+function targetOf(p: PiContainerProps, rowId: string | undefined, syncDeleteSession: boolean, intent?: SessionIntent): MenuTarget | null {
   const { relay } = p
-  const row = rowId ? data.sessions.find((x) => x.id === rowId) : undefined
+  const row = intent?.row ?? selectedRow(relay, rowId)
   if (!row) return null
-  const device = data.devices.find((d) => d.id === row.deviceId)
-  // P9 B: device-level delete requires relay session.purge capability (server clears copies and broadcasts session_removed)
-  const serverPurge = relay.serverCaps.includes("session.purge")
-  const deleteRoute = sessionDeleteRouteOf(row, relay.rooms, relay.roomId, device, serverPurge)
-  const isLazySelected = relay.lazySession?.id === row.id
+  const device = relay.devices.find(d => d.id === row.deviceId)
+  const deleteRoute = sessionDeleteRouteOf(row, relay.rooms, device)
+  const isLazySelected = relay.lazySession?.id === row.id && relay.lazySession.deviceId === row.deviceId
   const effectiveRow = isLazySelected
     ? { ...row, openable: false, path: row.path || relay.lazySession?.path }
     : row
@@ -51,7 +52,7 @@ function targetOf(p: PiContainerProps, data: PiSidebarData, rowId: string | unde
     online: relay.online,
     busy: relay.busy,
     deviceMode: relay.deviceMode,
-    deviceOnline: !!device?.online,
+    deviceOnline: !!device?.online && !device.roomOnly,
     onSelectedDevice: row.deviceId === relay.selectedDeviceId,
     syncDeleteSession,
     deleteRoute,
@@ -62,6 +63,7 @@ function targetOf(p: PiContainerProps, data: PiSidebarData, rowId: string | unde
     : undefined
   return {
     row: effectiveRow,
+    intent: intent ?? sessionIntent(relay, row),
     device,
     model,
     deleteRoute,
@@ -77,15 +79,6 @@ function targetOf(p: PiContainerProps, data: PiSidebarData, rowId: string | unde
       busy: model.active ? relay.busy : effectiveRow.busy,
     },
   }
-}
-
-/** Sidebar slice of relay data (depends only on these fields) */
-function useMenuData(p: PiContainerProps): PiSidebarData {
-  const { devices, rooms, sessionsByDevice, roomId, dialogs, uiPrompt, turnEnd, roomTurnEnds, selectedDevice } = p.relay
-  return useMemo(
-    () => sidebarDataOf({ devices, rooms, sessionsByDevice, roomId, dialogs, uiPrompt, turnEnd, roomTurnEnds, selectedDevice }),
-    [devices, rooms, sessionsByDevice, roomId, dialogs, uiPrompt, turnEnd, roomTurnEnds, selectedDevice],
-  )
 }
 
 function copyText(p: PiContainerProps, text: string, done: string) {
@@ -130,7 +123,7 @@ function runAction(p: PiContainerProps, t: MenuTarget, action: PiSessionMenuActi
   if (p.variant === "phone" && p.ui.sheet?.id === A_SESSION_MENU) act.closeSheet()
   const dialog = FAMILY[action]
   if (dialog) {
-    openPiDialog(p, { id: dialog, arg: row.id })
+    openPiDialog(p, { id: dialog, arg: row.id, session: t.intent })
     return
   }
   switch (action) {
@@ -149,7 +142,7 @@ function runAction(p: PiContainerProps, t: MenuTarget, action: PiSessionMenuActi
       return
     case "schedule":
       // Scheduled messages (D-§3.7 room management): opens this room's schedule list dialog (same source as queue panel schedule section)
-      openPiDialog(p, { id: PI_UI_IDS.schedules, arg: row.id })
+      openPiDialog(p, { id: PI_UI_IDS.schedules, arg: row.id, session: t.intent })
       return
     case "copy-id":
       copyText(p, row.id, __piT("Session ID copied"))
@@ -238,11 +231,14 @@ function ScheduleListDialog(props: PiContainerProps & { t: MenuTarget; onClose: 
 }
 
 /** Desktop: session menu content for a row (PiSidebar rowMenu: right-click context, trailing ... dropdown); also used for top bar ... (copyCwd) */
-export function SessionRowMenu(props: PiContainerProps & { rowId: string; copyCwd?: boolean }) {
-  const { rowId, copyCwd, ...p } = props
-  const data = useMenuData(p)
+export function SessionRowMenu(props: PiContainerProps & { rowId: string; row?: PiDeviceListedSession; copyCwd?: boolean }) {
+  const { rowId, row, copyCwd, ...p } = props
   const piSettings = usePiSettingsPrefs()
-  const t = targetOf(p, data, rowId, piSettings.syncDeleteSession)
+  const [intent] = useState(() => {
+    const source = row ?? selectedRow(p.relay, rowId)
+    return source && sessionIntent(p.relay, source)
+  })
+  const t = intent && targetOf(p, rowId, piSettings.syncDeleteSession, intent)
   if (!t) return null
   return <PiSessionMenu variant="desktop" session={t.session} state={t.model.items} copyCwd={copyCwd} scheduleCount={t.scheduleCount} onSelect={(action) => runAction(p, t, action)} />
 }
@@ -255,113 +251,39 @@ export function SessionRowMenu(props: PiContainerProps & { rowId: string; copyCw
  * Live desktop row menus use Radix inside PiSidebar (SessionRowMenu); static mode (#/live comparison) positions the menu next to the target row here.
  */
 export function SessionMenuContainer(props: PiContainerProps) {
-  const { relay, ui, act, variant } = props
+  const { ui, act, variant } = props
   const phone = variant === "phone"
   const isStatic = usePiStatic()
-  const data = useMenuData(props)
   const piSettings = usePiSettingsPrefs()
   const syncDeleteSession = piSettings.syncDeleteSession
-  const viewport = piLayoutOf(variant)
   const dialog = piDialogOf(props)
   const close = () => closePiDialog(props)
 
   if (dialog?.id === PI_UI_IDS.schedules) {
-    const t = targetOf(props, data, dialog.arg, syncDeleteSession)
+    const t = targetOf(props, dialog.arg, syncDeleteSession, dialog.session)
     if (!t) return null
     return <ScheduleListDialog key={t.row.id} {...props} t={t} onClose={close} />
   }
-  if (dialog?.id === PI_UI_IDS.rename) {
-    const t = targetOf(props, data, dialog.arg, syncDeleteSession)
+  if (dialog && (dialog.id === PI_UI_IDS.rename || dialog.id === PI_UI_IDS.delete ||
+      (!dialog.session?.live && dialog.session && (dialog.id === PI_UI_IDS.fork || dialog.id === PI_UI_IDS.export)))) {
+    const t = targetOf(props, dialog.arg, syncDeleteSession, dialog.session)
     if (!t) return null
-    const active = t.model.active
+    const disabled = t.model.items.delete
     return (
-      <PiRenameDialog
-        key={t.row.id}
-        viewport={viewport}
-        title={t.row.title}
-        returnFocus={returnTo(t.row.id)}
-        onOpenChange={(open) => {
-          if (!open) close()
-        }}
-        onSave={async (name) => {
-          try {
-            if (active) await relay.runCommand("set_session_name", { name })
-            else if (t.row.path) await relay.renameSessionFile(t.row.path, name)
-            else throw new Error(__piT("This session has no file path"))
-          } catch (error) {
-            throw new Error(deviceErrorText(error))
-          }
-          relay.pushNotice({ level: "success", title: __piT("Session name changed") })
-          close()
-        }}
-      />
-    )
-  }
-  if (dialog?.id === PI_UI_IDS.delete) {
-    const t = targetOf(props, data, dialog.arg, syncDeleteSession)
-    if (!t) return null
-    const serverPurge = relay.serverCaps.includes("session.purge")
-    const localOnly = !syncDeleteSession
-    // Single-device context: the quoted title identifies the target, so the
-    // dialog and the success notice fall back to "This device"; cross-device
-    // keeps the real device name so the target stays identifiable.
-    const deleteDeviceName = t.crossDevice ? t.device?.name || __piT("This device") : __piT("This device")
-    return (
-      <PiDeleteDialog
-        key={t.row.id}
-        viewport={viewport}
-        title={t.row.title}
-        deviceName={t.crossDevice ? t.device?.name : undefined}
-        serverPurge={serverPurge}
-        trash={!!t.device?.trash}
-        targetKey={JSON.stringify([t.row.deviceId, t.row.id, t.row.path, t.device?.accountId, t.row.clearedAt])}
-        disabledReason={t.model.items.delete.disabled ? t.model.items.delete.reason || __piT("This session cannot be deleted right now") : undefined}
+      <SessionActionDialog {...props}
+        key={JSON.stringify([dialog.id, t.intent.ref])}
+        id={dialog.id}
+        intent={t.intent}
+        syncDeleteSession={syncDeleteSession}
+        deleteReason={disabled.disabled ? disabled.reason || __piT("This session cannot be deleted right now") : undefined}
         scheduleCount={t.scheduleCount}
-        localOnly={localOnly}
         returnFocus={returnTo(t.row.id)}
-        onOpenChange={(open) => {
-          if (!open) close()
-        }}
-        onConfirm={async () => {
-          if (localOnly) {
-            if (t.model.items.delete.disabled) throw new Error(t.model.items.delete.reason ?? __piT("This session cannot be removed right now"))
-            await relay.hideSession({ deviceId: t.row.deviceId, sessionId: t.row.id })
-            relay.pushNotice({
-              level: "success",
-              title: __piT("Removed from the current list (session files remain on the device)"),
-            })
-            close()
-            return
-          }
-          const route = t.deleteRoute
-          if (t.model.items.delete.disabled || !t.row.path || !route.via) throw new Error(t.model.items.delete.reason ?? __piT("This session cannot be deleted right now"))
-          let data: { status?: string; method?: string | null } | null = null
-          try {
-            // P9 B: single entry. With relay session.purge, sends device-level delete_session - after device confirms,
-            // relay clears all copies and broadcasts session_removed (which updates list/roster without reload);
-            // legacy relay falls back inside deleteSession to R25 deleteSessionFile (online room in same cwd + local hidden set).
-            data = await relay.deleteSession({ deviceId: t.row.deviceId, sessionId: t.row.id, sessionPath: t.row.path, roomId: route.roomId ?? "", requireTrash: !!t.device?.trash, clearedAt: t.row.clearedAt })
-          } catch (error) {
-            if (errorCode(error) === "cleanup_pending" && relay.serverCaps.includes("session.cleanup")) {
-              close()
-              return
-            }
-            throw new Error(sessionDeleteErrorText(error))
-          }
-          relay.pushNotice({
-            level: "success",
-            title: data?.status === "already_deleted"
-              ? __piT("The file was already gone. Server copies have been cleared.")
-              : data?.method === "trash" ? tpl`Moved to the trash on ${deleteDeviceName}` : tpl`Deleted from ${deleteDeviceName}`,
-          })
-          close()
-        }}
       />
     )
   }
 
   if (phone && ui.sheet?.id === A_SESSION_MENU) {
-    const t = targetOf(props, data, ui.sheet.arg, syncDeleteSession)
+    const t = targetOf(props, ui.sheet.arg, syncDeleteSession, ui.sheet.session)
     if (!t) return null
     const subtitle = sessionMenuSubtitleOf({
       deviceName: t.device?.name,
@@ -385,7 +307,7 @@ export function SessionMenuContainer(props: PiContainerProps) {
 
   // Desktop static mode: per gallery screen a/session-menu, place the menu next to the target row (which keeps selected fill)
   if (!phone && isStatic && ui.menu?.id === A_SESSION_MENU) {
-    const t = targetOf(props, data, ui.menu.arg, syncDeleteSession)
+    const t = targetOf(props, ui.menu.arg, syncDeleteSession, ui.menu.session)
     if (!t) return null
     return (
       <AAnchored selector={`[data-pi-row="${t.row.id}"][data-context-target]`} place={(r) => ({ left: r.left + 128, top: r.top + 17 })}>

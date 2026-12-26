@@ -5,7 +5,7 @@
  *
  * Unit tests plus minimal real startRelay topology, no UI/e2e.
  * Also covers findings/relay.md R-3 (room state cache entry/byte caps),
- * R-5 (get_sessions binds to socket accountId, ignoring viewer-supplied accountId),
+ * R-5 (sessions.list binds to socket accountId and rejects viewer-supplied accountId),
  * and serverless mode §2.3 (warnMissingWebRoot warns without blocking startup).
  */
 const test = require("node:test");
@@ -23,7 +23,8 @@ const { dedupeKeyOf, armWaiter, COMMAND_RECONCILE_GRACE_MS } = require("../relay
 const { normPath, cwdAllowed, underRoots } = require("../relay/devices.js");
 const { PrefsStore } = require("../relay/prefs.js");
 const { createNotifier } = require("../relay/notify.js");
-const { UsageBroker, validateUsageSnapshot, USAGE_CAP } = require("../relay/usage.js");
+const { UsageBroker, validateUsageSnapshot } = require("../relay/usage.js");
+const { HostRequests } = require("../relay/api/host.js");
 const PROTOCOL = require("../relay/protocol.json");
 
 const LOCAL_TOKEN = "test-local-token-lowfix-01";
@@ -217,31 +218,23 @@ test("low-10 (verified): dedupe key binds scope/command/args hash/client key", (
 
 /* ---------------- low-12: reject explicit proto < minProto ---------------- */
 
-test("low-12: explicit proto < minProto rejected for viewer/local; omitted proto stays compatible", async (t) => {
-  assert.equal(helloVersionError({}), null, "omitted proto = legacy client, allowed");
+test("low-12: both ports and both pairing entries require the exact numeric protocol", async t => {
   assert.equal(helloVersionError({ proto: PROTOCOL.proto }), null);
-  assert.equal(helloVersionError({ proto: PROTOCOL.minProto }), null);
-  assert.equal(helloVersionError({ proto: PROTOCOL.minProto - 1 }).code, "unsupported", "explicitly too-low proto rejected");
-  assert.equal(helloVersionError({ proto: "abc" }).code, "unsupported", "unparseable explicit proto rejected");
-
   const relay = await boot();
-  t.after(async () => { await relay.close(); });
-  const v = await wsClient(relay.viewerPort);
-  v.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: PROTOCOL.minProto - 1 });
-  const va = await v.type("auth_result");
-  assert.deepEqual([va.ok, va.code, va.minProto], [false, "unsupported", PROTOCOL.minProto]);
-  assert.equal(await v.closed, 4003);
-
-  const l = await wsClient(relay.localPort);
-  l.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: PROTOCOL.minProto - 1 });
-  const la = await l.type("auth_result");
-  assert.deepEqual([la.ok, la.code], [false, "unsupported"]);
-  assert.equal(await l.closed, 4003);
-
-  const legacy = await wsClient(relay.viewerPort);
-  t.after(() => legacy.close());
-  legacy.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN });
-  assert.equal((await legacy.type("auth_result")).ok, true, "legacy client without proto still connects");
+  t.after(() => relay.close());
+  for (const proto of [undefined, null, PROTOCOL.proto - 1, PROTOCOL.proto + 1, "5", true, {}]) {
+    assert.equal(helloVersionError({ proto }).code, "unsupported_protocol");
+    for (const [port, role, type] of [
+      [relay.viewerPort, "viewer", "auth"], [relay.localPort, "local", "auth"],
+      [relay.localPort, "local", "pair"], [relay.localPort, "local", "pair_request"],
+    ]) {
+      const client = await wsClient(port);
+      client.send({ type, role, token: role === "viewer" ? VIEWER_TOKEN : LOCAL_TOKEN, proto });
+      const rejected = await client.type(type + "_result");
+      assert.deepEqual([rejected.ok, rejected.code, rejected.proto], [false, "unsupported_protocol", 5]);
+      assert.equal(await client.closed, 4003);
+    }
+  }
 });
 
 /* ---------------- low-13: duplicate port guard ---------------- */
@@ -315,7 +308,8 @@ function usageSnapshot(overrides = {}) {
   const day = "2026-10-20";
   return {
     v: "usage.activity.v1",
-    generatedAt: Date.now(),
+    deviceId: "usage",
+    generatedAt: Date.parse(day + "T04:00:00Z"),
     timezone: { id: "Asia/Shanghai", offsetMinutes: 480 },
     range: { firstDay: day, lastDay: day, days: 1 },
     days: [{
@@ -337,80 +331,62 @@ function usageSnapshot(overrides = {}) {
   };
 }
 
-function fakeWs(caps = []) {
-  const frames = [];
-  return {
-    readyState: 1,
-    bufferedAmount: 0,
-    _state: { caps: new Set(caps) },
-    frames,
-    send(data) { frames.push(JSON.parse(data)); },
-  };
-}
-
+const usageGrant = "e".repeat(32);
 function usageHarness() {
   const dir = tmpDir("pi-low-usage-");
-  const broker = new UsageBroker({
-    config: {},
-    index: { dir },
-    devices: new Map(),
-    rooms: { map: new Map() },
+  const index = { dir, getDeviceRow() { return { id: "usage" }; } };
+  const devices = new Map();
+  const host = new HostRequests({ config: {}, devices, index });
+  const broker = new UsageBroker({ index, devices, host });
+  const frames = [];
+  const computer = {
+    readyState: 1, _state: { accountId: "admin", connId: "one" }, _deviceId: "usage",
+    send(text) { frames.push(JSON.parse(text)); },
+  };
+  devices.set("usage", { id: "usage", accountId: "admin", conn: computer, online: true });
+  const read = force => {
+    const replies = [];
+    const reader = { replies, reply: data => replies.push(data), fail: code => replies.push({ code }) };
+    broker.read("admin", { deviceId: "usage", force, accessRevision: usageGrant }, reader);
+    return reader;
+  };
+  const reply = (requestId, socket = computer) => host.receive(socket, {
+    type: "usage_snapshot", deviceId: "usage", ok: true, requestId, snapshot: usageSnapshot(),
   });
-  return { dir, broker };
+  return { dir, broker, host, frames, read, computer, reply };
 }
 
-test("low-21: usage stale depends on room usage cap connection, not attach dev.conn", async (t) => {
-  const { dir, broker } = usageHarness();
+test("low-21: usage reports are fresh only on the computer connection that produced them", t => {
+  const { dir, broker, read, computer, frames, reply } = usageHarness();
   t.after(() => { broker.dispose(); fs.rmSync(dir, { recursive: true, force: true }); });
-  const snap = usageSnapshot();
-  assert.equal(validateUsageSnapshot(snap).ok, true);
-  broker.writeCache("admin", "dev-low21", snap);
-
-  // A: attach online without usage cap and no room conn -> cannot refresh -> stale
-  const attach = fakeWs([]);
-  broker.devices.set("dev-low21", { id: "dev-low21", accountId: "admin", online: true, conn: attach });
-  const a = fakeWs();
-  broker.handleGet(a, { deviceId: "dev-low21", requestId: "r-a" }, "admin");
-  assert.equal(a.frames.length, 1);
-  assert.equal(a.frames[0].stale, true, "must mark stale when no usage-capable connection exists");
-
-  // B: dev.conn null, but room conn online with usage cap -> refreshable, not stale
-  broker.devices.set("dev-low21", { id: "dev-low21", accountId: "admin", online: true, conn: null });
-  const usageConn = fakeWs([USAGE_CAP]);
-  broker.rooms.map.set("room-low21", { deviceId: "dev-low21", local: usageConn });
-  const b = fakeWs();
-  broker.handleGet(b, { deviceId: "dev-low21", requestId: "r-b" }, "admin");
-  assert.equal(b.frames.length, 1);
-  assert.equal(b.frames[0].stale, false, "not stale when room usage connection is online");
+  const first = read(false);
+  reply(frames[0].requestId);
+  assert.equal(first.replies[0].stale, false);
+  assert.equal(read(false).replies[0].stale, false);
+  assert.equal(frames.length, 1);
+  computer.readyState = 3;
+  assert.equal(read(false).replies[0].stale, true);
+  computer.readyState = 1;
+  computer._state.connId = "new";
+  assert.equal(read(false).replies.length, 0);
+  assert.equal(frames.length, 2);
 });
 
-test("low-22: missing or wrong requestId snapshot cannot settle a pending forced refresh", async (t) => {
-  const { dir, broker } = usageHarness();
+test("low-22: only the correct refresh from the current registered computer resolves a reader", t => {
+  const { dir, broker, computer, frames, read, reply } = usageHarness();
   t.after(() => { broker.dispose(); fs.rmSync(dir, { recursive: true, force: true }); });
-  const usageConn = fakeWs([USAGE_CAP]);
-  broker.devices.set("dev-low22", { id: "dev-low22", accountId: "admin", online: true, conn: null });
-  broker.rooms.map.set("room-low22", { deviceId: "dev-low22", local: usageConn });
-
-  const viewer = fakeWs();
-  broker.handleGet(viewer, { deviceId: "dev-low22", requestId: "r-force", force: true }, "admin");
-  assert.equal(viewer.frames.length, 0, "no reply before device snapshot arrives");
-  assert.equal(usageConn.frames.filter((f) => f.type === "usage_refresh").length, 1);
-  assert.equal(broker.pending.has("dev-low22"), true);
-
-  broker.onSnapshot("dev-low22", "admin", { snapshot: usageSnapshot() }); // missing requestId
-  assert.equal(viewer.frames.length, 0, "snapshot without requestId cannot settle");
-  assert.equal(broker.pending.has("dev-low22"), true, "pending retained for real response");
-
-  broker.onSnapshot("dev-low22", "admin", { requestId: "wrong-id", snapshot: usageSnapshot() });
-  assert.equal(viewer.frames.length, 0, "wrong requestId cannot settle");
-  assert.equal(broker.pending.has("dev-low22"), true);
-
-  const relayRequestId = broker.pending.get("dev-low22").relayRequestId;
-  broker.onSnapshot("dev-low22", "admin", { requestId: relayRequestId, snapshot: usageSnapshot() });
-  assert.equal(viewer.frames.length, 1);
-  assert.equal(viewer.frames[0].requestId, "r-force", "returns viewer requestId");
-  assert.equal(viewer.frames[0].stale, false);
-  assert.equal(broker.pending.has("dev-low22"), false);
+  const { replies } = read(true);
+  assert.equal(frames.length, 1);
+  const requestId = frames[0].requestId;
+  reply(undefined);
+  reply("wrong");
+  reply(requestId, { ...computer });
+  assert.equal(replies.length, 0);
+  assert.equal(broker.pending.size, 1);
+  reply(requestId);
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].stale, false);
+  assert.equal(broker.pending.size, 0);
 });
 
 test("low-23: rejects usage summary inconsistent with days (types/totals/peaks/streaks)", () => {
@@ -421,13 +397,13 @@ test("low-23: rejects usage summary inconsistent with days (types/totals/peaks/s
   tooBig.summary.totals.tokens = 999;
   const big = validateUsageSnapshot(tooBig);
   assert.equal(big.ok, false);
-  assert.ok(big.errors.some((e) => e.includes("exceeds days sum")), big.errors.join(";"));
+  assert.ok(big.errors.some((e) => e.includes("inconsistent with days")), big.errors.join(";"));
 
   const badType = JSON.parse(JSON.stringify(base));
   badType.summary.totals.tokens = "10";
   const typed = validateUsageSnapshot(badType);
   assert.equal(typed.ok, false);
-  assert.ok(typed.errors.some((e) => e.includes("invalid summary.totals.tokens")), typed.errors.join(";"));
+  assert.ok(typed.errors.some((e) => e.includes("invalid usage snapshot")), typed.errors.join(";"));
 
   const badStreak = JSON.parse(JSON.stringify(base));
   badStreak.summary.streaks = { current: 5, longest: 1 };
@@ -525,7 +501,7 @@ test("low-19: failed room switch (room_full) keeps original subscription; succes
   const roomC = relay.rooms.get("low19-c");
 
   for (const client of [a, b]) {
-    client.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN });
+    client.send({ type: "auth", proto: 5, role: "viewer", token: VIEWER_TOKEN });
     assert.equal((await client.type("auth_result")).ok, true);
   }
 
@@ -559,7 +535,7 @@ test("low-19: failed room switch (room_full) keeps original subscription; succes
 
 async function localWithRoom(relay, roomId) {
   const c = await wsClient(relay.localPort);
-  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN });
+  c.send({ type: "auth", proto: 5, role: "local", token: LOCAL_TOKEN });
   assert.equal((await c.type("auth_result")).ok, true);
   c.send({ type: "room_register", room: { id: roomId, label: "t", cwd: "/tmp", epoch: 1, instance: "inst-a" } });
   await c.type("room_registered");
@@ -711,33 +687,31 @@ test("R-3: queue cache capped at 120 items per side; oversize snapshot does not 
   assert.deepEqual(room.queue.steering, ["keep"], "oversize queue does not overwrite cache");
 });
 
-/* ---------------- R-5: get_sessions account scoping ---------------- */
+/* ---------------- R-5: sessions.list account scoping ---------------- */
 
-test("R-5: get_sessions ignores viewer-supplied accountId and queries socket account only", async (t) => {
+test("R-5: sessions.list rejects viewer-supplied accountId and queries socket account only", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const ownAccount = relay.cfg.accountId;
-  relay.index.upsertDevice(ownAccount, { id: "dev-own", name: "Local host", platform: "linux" });
+  relay.index.upsertDevice(ownAccount, { sessionAccess: "all", id: "dev-own", name: "Local host", platform: "linux" });
   relay.index.applyManifest(ownAccount, "dev-own", { sessions: [{ id: "sess-own", name: "Own session", path: "/tmp/a.jsonl" }] });
-  relay.index.upsertDevice("other-acct", { id: "dev-other", name: "Other device", platform: "linux" });
+  relay.index.upsertDevice("other-acct", { sessionAccess: "all", id: "dev-other", name: "Other device", platform: "linux" });
   relay.index.applyManifest("other-acct", "dev-other", { sessions: [{ id: "sess-other", name: "Other session", path: "/tmp/b.jsonl" }] });
 
   const v = await wsClient(relay.viewerPort);
   t.after(() => v.close());
-  v.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN });
+  v.send({ type: "auth", proto: 5, role: "viewer", token: VIEWER_TOKEN });
   assert.equal((await v.type("auth_result")).ok, true);
 
-  v.send({ type: "get_sessions", id: "q1", deviceId: "dev-other", accountId: "other-acct" });
-  const denied = await v.type("error", (f) => f.id === "q1");
-  assert.equal(denied.code, "no_device", "cross-account spoof must not access another account's device");
-
-  v.send({ type: "get_sessions", id: "q2", deviceId: "dev-own", accountId: "other-acct" });
-  const list = await v.type("session_list", (f) => f.id === "q2");
-  assert.deepEqual(list.sessions.map((s) => s.id), ["sess-own"]);
-
-  v.send({ type: "get_sessions", id: "q3", deviceId: "dev-own" });
-  const list2 = await v.type("session_list", (f) => f.id === "q3");
-  assert.deepEqual(list2.sessions.map((s) => s.id), ["sess-own"]);
+  const list = async (id, params) => {
+    const accessRevision = relay.index.sessionPolicy(ownAccount, "dev-own").revision;
+    v.send({ type: "query", op: "sessions.list", id, params: { ...params, accessRevision } });
+    return v.type("result", f => f.id === id);
+  };
+  assert.equal((await list("q1", { deviceId: "dev-other" })).error.code, "no_device");
+  assert.equal((await list("q2", { deviceId: "dev-own", accountId: "other-acct" })).error.code, "bad_args");
+  const response = await list("q3", { deviceId: "dev-own" });
+  assert.deepEqual(response.data.sessions.map(s => s.id), ["sess-own"]);
 });
 
 /* ---------------- web asset warning (serverless mode §2.3) ---------------- */
@@ -772,30 +746,18 @@ test("web assets: main() calls warnMissingWebRoot (source wiring)", () => {
   assert.match(src.slice(mainAt), /warnMissingWebRoot\(cfg\)/, "main() calls warnMissingWebRoot");
 });
 
-test("usage refresh fails over to an open host and excludes disconnected viewers", (t) => {
-  const { dir, broker } = usageHarness();
+test("usage drops cancelled readers and never hands off private scans to a different room", t => {
+  const { dir, broker, computer, frames, read, host, reply } = usageHarness();
   t.after(() => { broker.dispose(); fs.rmSync(dir, { recursive: true, force: true }); });
-  const deviceId = "device";
-  const original = fakeWs([USAGE_CAP]);
-  const alternate = fakeWs([USAGE_CAP]);
-  const left = fakeWs();
-  const live = fakeWs();
-  broker.devices.set(deviceId, { accountId: "admin", conn: original, online: true });
-  broker.rooms.map.set("second", { deviceId, local: alternate });
-  broker.handleGet(left, { deviceId, requestId: "leaving" }, "admin");
-  broker.handleGet(live, { deviceId, requestId: "staying" }, "admin");
-  broker.viewerDisconnected(left);
-  original.readyState = 3;
-  broker.hostDisconnected(original);
-  assert.equal(broker.usageConnOf(deviceId), alternate);
-  const requestId = alternate.frames[0].requestId;
-  assert.notEqual(requestId, original.frames[0].requestId);
-  broker.onSnapshot(deviceId, "admin", { requestId, snapshot: usageSnapshot() }, original);
-  assert.equal(live.frames.length, 0);
-  broker.onSnapshot(deviceId, "admin", { requestId, snapshot: usageSnapshot() }, alternate);
-  assert.equal(live.frames[0].requestId, "staying");
-  assert.equal(left.frames.length, 0);
+  const left = read(true), live = read(true);
+  assert.equal(frames.length, 1);
+  left.cancel();
+  host.disconnect(computer);
+  assert.equal(live.replies[0].reason, "device_offline");
+  reply(frames[0].requestId);
+  assert.equal(left.replies.length, 0);
   assert.equal(broker.pending.size, 0);
+  assert.equal(host.pending.size, 0);
 });
 
 test("two relays cannot write the same account data via different transcript roots", async t => {
@@ -841,47 +803,45 @@ test("directory aliases, a fresh incomplete lock and an old close cannot steal a
 });
 
 test("usage cached from a different computer or a future clock is not fresh", t => {
-  const { dir, broker } = usageHarness();
+  const { dir, broker, host, frames, read, computer } = usageHarness();
   t.after(() => { broker.dispose(); fs.rmSync(dir, { recursive: true, force: true }); });
-  const deviceId = "local-pi";
-  const accountId = "admin";
-  const local = fakeWs([USAGE_CAP]);
-  broker.devices.set(deviceId, { accountId, conn: local, online: true });
-  broker.writeCache(accountId, deviceId, usageSnapshot());
+  const deviceId = "usage", accountId = "admin";
+  broker.writeCache(accountId, deviceId, usageSnapshot(), computer._state.connId, usageGrant);
   const file = broker.cacheFile(accountId, deviceId);
   const saved = JSON.parse(fs.readFileSync(file, "utf8"));
   const change = values => fs.writeFileSync(file, JSON.stringify({ ...saved, ...values }));
+  broker.cache.clear();
   change({ snapshot: { ...saved.snapshot, deviceId: "other" } });
-  assert.equal(broker.readCache(accountId, deviceId), null);
+  assert.equal(broker.readCache(accountId, deviceId, usageGrant), null);
   change({ receivedAt: Date.now() + 3600_000 });
-  const v = fakeWs();
-  broker.handleGet(v, { deviceId, requestId: "read" }, accountId);
-  assert.equal(v.frames.length, 0);
-  assert.equal(local.frames.length, 1);
-  broker.hostDisconnected(local);
-  assert.equal(v.frames.length, 1);
-  assert.equal(v.frames[0].deviceId, deviceId);
-  assert.equal(v.frames[0].stale, true);
+  broker.readCache(accountId, deviceId, usageGrant).owner = computer._state.connId;
+  const { replies } = read(false);
+  assert.equal(replies.length, 0);
+  assert.equal(frames.length, 1);
+  host.disconnect(computer);
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].deviceId, deviceId);
+  assert.equal(replies[0].stale, true);
 });
 
 test("usage refresh cannot combine requests from a retired device owner with a different login", t => {
-  const { dir, broker } = usageHarness();
+  const { dir, broker, read, reply, host, frames, computer } = usageHarness();
   t.after(() => { broker.dispose(); fs.rmSync(dir, { recursive: true, force: true }); });
-  const deviceId = "local-pi", first = fakeWs(), next = fakeWs(), oldHost = fakeWs([USAGE_CAP]), newHost = fakeWs([USAGE_CAP]);
-  const read = (viewer, accountId, conn) => {
-    broker.devices.set(deviceId, { id: deviceId, accountId, online: true, conn });
-    broker.handleGet(viewer, { deviceId, requestId: accountId, force: true }, accountId);
-  };
-  read(first, "previous", oldHost);
-  read(next, "current", newHost);
-  assert.equal(oldHost.frames.length, 1);
-  assert.equal(newHost.frames.length, 1);
-  broker.onSnapshot(deviceId, "previous", { requestId: oldHost.frames[0].requestId, snapshot: usageSnapshot() }, oldHost);
-  assert.equal(next.frames.length, 0);
-  broker.onSnapshot(deviceId, "current", { requestId: newHost.frames[0].requestId, snapshot: usageSnapshot() }, newHost);
-  assert.equal(next.frames.length, 1);
-  assert.equal(next.frames[0].available, true);
-  assert.equal(first.frames.length, 1);
-  assert.equal(first.frames[0].available, false);
+  const first = read(true);
+  const other = [], replies = [];
+  const newHost = { ...computer, _state: { accountId: "new", connId: "new" }, send(text) { other.push(JSON.parse(text)); } };
+  host.disconnect(computer);
+  broker.devices.set("usage", { id: "usage", accountId: "new", online: true, conn: newHost });
+  broker.read("new", { deviceId: "usage", force: true, accessRevision: "d".repeat(32) }, { reply: data => replies.push(data) });
+  assert.equal(frames.length, 1);
+  assert.equal(other.length, 1);
+  reply(frames[0].requestId);
+  reply(other[0].requestId);
+  assert.equal(replies.length, 0);
+  reply(other[0].requestId, newHost);
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].available, true);
+  assert.equal(first.replies.length, 1);
+  assert.equal(first.replies[0].available, false);
   assert.equal(broker.pending.size, 0);
 });

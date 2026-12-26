@@ -1,27 +1,39 @@
 "use strict";
-// Device launch & browsing preferences. A live Pi session and its history
-// are still shared through the normal personal session library.
+// Launch folders, directory browsing and permission to share a session
+// are distinct. Editing one preference must never widen another.
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { isUtf8 } = require("node:buffer");
-const { parseEnv, parseBrowseRoots, splitProjects, BROWSE_ROOTS_MAX, unsafePath, withEnvValues } = require("./attach-env.cjs");
-const { profileDirectories } = require("./config-io.cjs");
+const { sessionAccess, parseEnv, parseBrowseRoots, splitProjects, BROWSE_ROOTS_MAX, unsafePath, withEnvValues } = require("./attach-env.cjs");
+const { profileDirectories, pinnedSessionProjects } = require("./config-io.cjs");
 const { withStoppedRelay } = require("./personal-move.cjs");
 const { readCurrent, saveChanges } = require("./local-config.cjs");
 const { readPair, validateEnvironment } = require("./personal-config.cjs");
 
 const PROJECT_LIMIT = 64;
 const PATH_LIMIT = 1024;
-const NEXT = "Run npm run personal -- --plan --workspace=\"/path/to/project\" with an existing folder. Add --projects-only to disable folder browsing.";
+const NEXT = "Run npm run personal -- --plan --workspace=\"/path/to/project\" with an existing folder. Use --projects-only to share just those projects.";
+
+function accessOf(vars, env) {
+  return sessionAccess(Object.hasOwn(vars, "PI_REMOTE_SESSION_ACCESS")
+    ? vars.PI_REMOTE_SESSION_ACCESS : env.PI_REMOTE_SESSION_ACCESS);
+}
 
 function folderOptions(args, root) {
-  if (!args.some(a => a === "--projects-only" || a === "--workspace" || a.startsWith("--workspace="))) return null;
+  if (!args.some(a => a === "--projects-only" || a === "--workspace" ||
+    a.startsWith("--workspace=") || a.startsWith("--session-access"))) return null;
   const unique = new Set();
-  const exact = args.includes("--projects-only");
+  const settings = args.filter(a => a.startsWith("--session-access="));
+  if (settings.length > 1 || (settings.length && args.includes("--projects-only"))) {
+    throw new Error("Choose a single session sharing rule.");
+  }
+  const access = args.includes("--projects-only") ? "projects" :
+    settings.length ? sessionAccess(settings[0].slice("--session-access=".length)) : null;
+  const exact = access === "projects";
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    if (arg === "--projects-only" || arg === "--plan") continue;
+    if (arg === "--projects-only" || arg.startsWith("--session-access=") || arg === "--plan") continue;
     if (arg !== "--workspace" && !arg.startsWith("--workspace=")) throw new Error("Use workspace options alone or with --plan.");
     const raw = arg === "--workspace" ? args[++i] : arg.slice("--workspace=".length);
     if (!raw || raw.startsWith("--") || raw.trim() !== raw || /[;\x00-\x1f\x7f]/.test(raw)) {
@@ -39,14 +51,32 @@ function folderOptions(args, root) {
     }
     unique.add(directory);
   }
-  const limit = exact ? PROJECT_LIMIT : BROWSE_ROOTS_MAX;
+  const limit = PROJECT_LIMIT;
   if (unique.size > limit) throw new Error("Select up to " + limit + " different workspace folders.");
   const list = [...unique].join(";");
-  return { ...(list ? { PI_REMOTE_PROJECTS: list } : {}), PI_REMOTE_BROWSE_ROOTS: exact ? "off" : list };
+  return {
+    ...(list && { PI_REMOTE_PROJECTS: list }),
+    ...((exact || list) && { PI_REMOTE_BROWSE_ROOTS: exact ? "off" : list }),
+    ...(access && { PI_REMOTE_SESSION_ACCESS: access }),
+  };
+}
+
+function effectiveFolders(folders, vars, env) {
+  const access = accessOf({ ...vars, ...folders }, env);
+  if (!folders) return null;
+  // Retain a previous restriction even when just replacing the list.
+  // Only an explicit --session-access=all widens sharing.
+  if (access === "projects") return { ...folders, PI_REMOTE_BROWSE_ROOTS: "off", PI_REMOTE_SESSION_ACCESS: access };
+  if (folders.PI_REMOTE_BROWSE_ROOTS && splitProjects(folders.PI_REMOTE_BROWSE_ROOTS).length > BROWSE_ROOTS_MAX) {
+    throw new Error("Select up to " + BROWSE_ROOTS_MAX + " browse roots or use --projects-only.");
+  }
+  return folders;
 }
 
 function describeFolders(root, vars, env) {
-  const projects = String(vars.PI_REMOTE_PROJECTS || env.PI_REMOTE_PROJECTS || "").trim();
+  const limited = accessOf(vars, env) === "projects";
+  const projects = String(limited && Object.hasOwn(vars, "PI_REMOTE_PROJECTS") ? vars.PI_REMOTE_PROJECTS :
+    vars.PI_REMOTE_PROJECTS || env.PI_REMOTE_PROJECTS || "").trim();
   const browse = String(vars.PI_REMOTE_BROWSE_ROOTS || env.PI_REMOTE_BROWSE_ROOTS || "").trim();
   const projectBase = vars.PI_REMOTE_PROJECTS ? root : process.cwd();
   const browseBase = vars.PI_REMOTE_BROWSE_ROOTS ? root : process.cwd();
@@ -58,11 +88,17 @@ function describeFolders(root, vars, env) {
     try { return directory.length > PATH_LIMIT || unsafePath(directory) || !fs.statSync(directory).isDirectory(); }
     catch { return true; }
   };
+  const shared = limited ? pinnedSessionProjects(directories, process.platform, fs).size : null;
   const problem = directories.length > PROJECT_LIMIT || directories.some(unavailable) ||
+    (limited && shared !== directories.length) ||
     (projects && splitProjects(projects).length && !directories.length) ||
     (enabled && (!roots.length || configured.length > BROWSE_ROOTS_MAX || configured.some(unavailable)));
-  const count = "Launch folders " + directories.length + ". ";
+  const count = "Launch folders " + directories.length + ". " +
+    (limited ? "Shared sessions and usage limited to " + shared + " exact project folders. " :
+      "Sessions and usage shared from all projects. ");
   if (problem) return { status: "warn", code: "unavailable", message: count + "Some configured folders cannot be used. Check their paths and permissions.", action: NEXT };
+  if (limited) return { status: "info", code: "projects",
+    message: count + (shared ? "Subfolders require their own entries." : "No sessions are shared.") };
   if (!enabled) return { status: "info", code: "exact", message: count + "Folder browsing is off. Remote starts use listed folders only." };
   if (!browse) return { status: "info", code: "home", message: count + "The browser can also open folders under this user’s home directory." };
   return { status: "info", code: "roots", message: count + "Browse roots " + roots.length + ". Remote starts include their subfolders." };
@@ -72,7 +108,7 @@ function reportFolders(root, vars, env, write) {
   const info = describeFolders(root, vars, env);
   write(info.message);
   if (info.action) write(info.action);
-  else if (info.code === "home") write("Use --workspace to choose folders, or --projects-only to turn off browsing.");
+  else if (info.code === "home") write("Use --workspace to choose folders or --projects-only to restrict sharing.");
 }
 
 function changeFolders({ root, env, profileFile, folders, write }) {
@@ -80,6 +116,7 @@ function changeFolders({ root, env, profileFile, folders, write }) {
   const prior = paths.map(readCurrent);
   const pair = readPair(root, { requireIdentity: true });
   if (!pair || !isUtf8(prior[1])) throw new Error("Check the existing installation and the encoding of .env.");
+  folders = effectiveFolders(folders, pair.vars, env);
   const text = withEnvValues(prior[1].toString("utf8"), folders);
   const vars = parseEnv(text);
   if (Object.keys(folders).some(key => vars[key] !== folders[key])) throw new Error("The workspace selection could not be stored safely.");
@@ -92,4 +129,4 @@ function changeFolders({ root, env, profileFile, folders, write }) {
   reportFolders(root, vars, env, write);
 }
 
-module.exports = { folderOptions, describeFolders, reportFolders, changeFolders };
+module.exports = { effectiveFolders, folderOptions, describeFolders, reportFolders, changeFolders };

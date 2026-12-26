@@ -100,14 +100,10 @@ describe("O-R2 / O-R3 / O-R5 prose layer and changes pane", () => {
   })
 })
 
-describe("F-R6 body search routes per room (since P8 8.1b fans out across projects on the selected device; pure helper in test/pi-search-fanout.test.mjs)", () => {
-  test("sends search_session_bodies per online room (open room first in its group); falls back to device scope when no rooms are online", () => {
-    const src = read("relay/useRelay.ts")
-    const at = src.indexOf("const searchSessionBodies = useCallback(")
-    const fn = src.slice(at, src.indexOf("const sessionNameForPath", at))
-    assert.match(fn, /bodySearchTargetsOf\(deviceId, authedRef\.current \? roomsRef\.current : \[\], roomRef\.current, platform\)/)
-    assert.match(fn, /channel\.command\(target\.roomId, "search_session_bodies", \{ query \}/)
-    assert.ok(fn.indexOf('runDeviceCommand(deviceId, "search_session_bodies"') < fn.indexOf("channel.command(target.roomId"), "falls back to device scope first when there are no room targets")
-    assert.match(fn, /if \(!roomTargets\.length\) return runDeviceCommand\(deviceId, "search_session_bodies", \{ query \}\)/, "device scope is the fallback")
-  })
+test("searching a computer never fans out to rooms or guesses a project from the active one", () => {
+  const source = read("relay/useRelay.ts")
+  const section = source.slice(source.indexOf("const searchSessionBodies = useCallback("), source.indexOf("const sessionNameForPath"))
+  assert.match(section, /library\.searchContent\(request,/)
+  assert.doesNotMatch(section, /runDeviceCommand|channel\.command|roomsRef|roomRef/)
+  assert.match(read("relay/data/contentSearch.ts"), /query\("sessions\.searchContent"/)
 })

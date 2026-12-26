@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import type { SessionIntent } from "../model/sessionActions.ts"
 import type { PiBlockedBy } from "@/pi/model/composerButton"
 import { DEFAULT_PI_PREFS, LEGACY_STYLE_KEY, LEGACY_THEME_KEY, migratePiPrefs, persistPiPrefs, PI_PREFS_KEY, setPiPref, storedThemeOf, type PiPrefs, type PiThemePref } from "@/pi/model/prefs"
 
@@ -22,6 +23,7 @@ export type PiPaneView = "changes" | "terminal" | "shell" | "file"
 export interface PiUiOverlay {
   id: string
   arg?: string
+  session?: SessionIntent
 }
 
 export interface PiUi {
@@ -62,6 +64,7 @@ export type PiUiSeed = Partial<Omit<PiUi, "prefs">> & { prefs?: Partial<PiPrefs>
 export interface PiUiActions {
   /** Return to session view (caller calls relay.selectRoom / selectListedSession); phone switches to conversation page */
   openSession(): void
+  clearSessionViews(): void
   /** Close settings and return where user came from (device hub if entered from there, otherwise session view) */
   closeSettings?(): void
   /** New session (Shift+Cmd+O): close right pane, phone leaves list page */
@@ -215,6 +218,10 @@ export function usePiUiState(options: { seed?: PiUiSeed; persist?: boolean; onPe
   const act = useMemo<PiUiActions>(() => {
     const patch = (next: (cur: PiUi) => Partial<PiUi>) => setUi((cur) => ({ ...cur, ...next(cur) }))
     return {
+      clearSessionViews: () => patch(() => ({
+        phonePage: "list", pane: null, file: null, paletteOpen: false, search: null,
+        dialog: null, menu: null, sheet: null,
+      })),
       openSession: () =>
         patch(() => ({ view: "session", phonePage: "chat", deviceHub: false, returnToHub: false })),
       closeSettings: () =>

@@ -55,8 +55,8 @@ export function useRelayCrypto(args: UseRelayCryptoArgs) {
   const [decryptFailures, setDecryptFailures] = useState<Readonly<Record<string, number>>>({})
   const [roomCryptoStatuses, setRoomCryptoStatuses] = useState<Readonly<Record<string, RoomCryptoStatus>>>({})
   const [decryptedPreviews, setDecryptedPreviews] = useState<ReadonlyMap<string, string>>(new Map())
-  const previewKickedRef = useRef(new Set<string>())
-  const titleKickedRef = useRef(new Set<string>())
+  const previewKickedRef = useRef(new Map<string, symbol>())
+  const titleKickedRef = useRef(new Map<string, symbol>())
 
   const epoch = useRef(0)
   const resetLoginCrypto = useCallback(() => {
@@ -92,6 +92,31 @@ export function useRelayCrypto(args: UseRelayCryptoArgs) {
     },
     [roomCryptoEntryOf],
   )
+
+  const retireRoomCrypto = useCallback((rooms: ReadonlySet<string>, ciphertexts: ReadonlySet<string>) => {
+    for (const id of rooms) {
+      const entry = roomCryptoRef.current.get(id)
+      if (entry) releaseHeaderWaiters(entry.keyWaiters)
+      roomCryptoRef.current.delete(id)
+      roomChainsRef.current.delete(id)
+    }
+    if (rooms.size) {
+      roomKeyCacheRef.current.forget(rooms)
+      const retain = new Set(roomCryptoRef.current.keys())
+      setRoomCryptoStatuses(prev => retainRoomFacts(prev, retain))
+      setDecryptFailures(prev => retainRoomFacts(prev, retain))
+    }
+    if (!ciphertexts.size) return
+    for (const ct of ciphertexts) {
+      previewKickedRef.current.delete(ct)
+      titleKickedRef.current.delete(ct)
+    }
+    setDecryptedPreviews(prev => {
+      const kept = new Map(prev)
+      for (const ct of ciphertexts) kept.delete(ct)
+      return kept
+    })
+  }, [roomKeyCacheRef])
 
   const noteDecryptFailures = useCallback((roomId: string, count: number) => {
     if (!roomId || count <= 0) return
@@ -135,12 +160,14 @@ export function useRelayCrypto(args: UseRelayCryptoArgs) {
 
   const enqueueRoomCryptoTask = useCallback((roomId: string, task: () => Promise<void>) => {
     const prev = roomChainsRef.current.get(roomId) ?? Promise.resolve()
-    const next = prev.then(task, task).then(undefined, () => {})
+    const entry = roomCryptoEntryOf(roomId)
+    const run = () => entry === roomCryptoRef.current.get(roomId) ? task() : undefined
+    const next = prev.then(run, run).then(undefined, () => {})
     roomChainsRef.current.set(roomId, next)
     void next.then(() => {
       if (roomChainsRef.current.get(roomId) === next) roomChainsRef.current.delete(roomId)
     })
-  }, [])
+  }, [roomCryptoEntryOf])
 
   const requestAckForRoom = useCallback(
     (roomId: string) => {
@@ -166,7 +193,7 @@ export function useRelayCrypto(args: UseRelayCryptoArgs) {
         await waitForHeader(entry.keyWaiters, ROOM_KEY_WAIT_MS)
       }
       const core = identityCoreRef.current ?? (await ensureIdentityReady())
-      if (!core || started !== epoch.current) return null
+      if (!core || started !== epoch.current || roomCryptoRef.current.get(roomId) !== entry) return null
       const accountId = core.accountId()
       if (!entry.keyInfo) {
         if (!core.hasAckFor(accountId)) {
@@ -193,7 +220,7 @@ export function useRelayCrypto(args: UseRelayCryptoArgs) {
         return null
       }
       const key = await roomKeyCacheRef.current.roomKey(roomId, entry.keyInfo.ackFp, entry.keyInfo.rckWrap, ackKey)
-      if (started !== epoch.current) return null
+      if (started !== epoch.current || roomCryptoRef.current.get(roomId) !== entry) return null
       if (!key) {
         noteRoomCryptoStatus(roomId, "failed")
         return null
@@ -207,17 +234,19 @@ export function useRelayCrypto(args: UseRelayCryptoArgs) {
   const kickPreviewDecryption = useCallback(
     (ct: string) => {
       if (!ct || previewKickedRef.current.has(ct)) return
-      previewKickedRef.current.add(ct)
+      const ticket = Symbol()
+      previewKickedRef.current.set(ct, ticket)
       void (async () => {
         const started = epoch.current
         const core = identityCoreRef.current ?? (await ensureIdentityReady())
         const ackKey = core?.ackCryptoKey(core.accountId()) ?? null
+        if (previewKickedRef.current.get(ct) !== ticket) return
         if (!ackKey) {
           previewKickedRef.current.delete(ct)
           return
         }
         const text = await decryptCtText(ackKey, ct)
-        if (started !== epoch.current || !previewKickedRef.current.has(ct)) return
+        if (started !== epoch.current || previewKickedRef.current.get(ct) !== ticket) return
         const value = text ?? UNDECRYPTABLE_LABEL
         setDecryptedPreviews((prev) => {
           if (prev.get(ct) === value) return prev
@@ -233,17 +262,19 @@ export function useRelayCrypto(args: UseRelayCryptoArgs) {
   const kickTitleDecryption = useCallback(
     (ct: string) => {
       if (!ct || titleKickedRef.current.has(ct)) return
-      titleKickedRef.current.add(ct)
+      const ticket = Symbol()
+      titleKickedRef.current.set(ct, ticket)
       void (async () => {
         const started = epoch.current
         const core = identityCoreRef.current ?? (await ensureIdentityReady())
         const ackKey = core?.ackCryptoKey(core.accountId()) ?? null
+        if (titleKickedRef.current.get(ct) !== ticket) return
         if (!ackKey) {
           titleKickedRef.current.delete(ct)
           return
         }
         const text = await decryptCtText(ackKey, ct)
-        if (started !== epoch.current || !titleKickedRef.current.has(ct)) return
+        if (started !== epoch.current || titleKickedRef.current.get(ct) !== ticket) return
         if (text === null) {
           titleKickedRef.current.delete(ct)
           return
@@ -271,8 +302,8 @@ export function useRelayCrypto(args: UseRelayCryptoArgs) {
       for (const session of list) if (session.firstMessageEnc) previews.add(session.firstMessageEnc)
     }
     for (const entry of inbox) if (entry.titleEnc) titles.add(entry.titleEnc)
-    for (const ct of previewKickedRef.current) if (!previews.has(ct)) previewKickedRef.current.delete(ct)
-    for (const ct of titleKickedRef.current) if (!titles.has(ct)) titleKickedRef.current.delete(ct)
+    for (const ct of previewKickedRef.current.keys()) if (!previews.has(ct)) previewKickedRef.current.delete(ct)
+    for (const ct of titleKickedRef.current.keys()) if (!titles.has(ct)) titleKickedRef.current.delete(ct)
     const visible = new Set([...previews, ...titles])
     for (const ct of previews) kickPreviewDecryption(ct)
     for (const ct of titles) kickTitleDecryption(ct)
@@ -317,6 +348,7 @@ export function useRelayCrypto(args: UseRelayCryptoArgs) {
 
   return {
     resetLoginCrypto,
+    retireRoomCrypto,
     roomCryptoRef,
     cryptoDrainRef,
     roomChainsRef,

@@ -1,527 +1,190 @@
-/**
- * Settings > `settings_set` write bridge · React adapters (shared across pages; pure logic in settingsWrite.ts).
- *
- * - `useSettingsDocument`: reads `get_settings` only, keeping error classifications (unknown_command / device_offline)
- *   so pages stay read-only with "update extension / device offline" hints;
- * - `useSettingsWriter`: `relay.runCommand("settings_set", { patch })` with optimistic update + rollback on failure +
- *   "saved, restart pi to apply" feedback. Does not refetch `get_settings` after success (DOC/76 §2.3).
- * - Confirmed writes land in local overlay (`pi_remote_pi_settings_v2.write_overlay`) so the UI still shows written values
- *   while running pi holds stale in-memory state; converges automatically on next `get_settings` match or host version change.
- *
- * Never writes local UI prefs (`pi_remote_pi_settings_v2`); overlay only stores whitelisted settings values (no bodies/tokens).
- */
+/** Personal profile adapters. The relay owns shared requests, revisions,
+ * invalidation and delivery. Components own only unsaved control state. */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
-import { writePreferenceRecord } from "../../model/localPreferences.ts"
-import { useSettings } from "../SettingsContext.tsx"
-import {
-  SETTINGS_OVERLAY_VERSION,
-  SETTINGS_OVERLAY_STORAGE_KEY,
-  SETTINGS_RESTART_APPLIED_TEXT,
-  SETTINGS_WRITE_OFFLINE_TEXT,
-  SETTINGS_WRITE_OK_TEXT,
-  SETTINGS_WRITE_PENDING_RESTART_TEXT,
-  SETTINGS_WRITE_RELOAD_FALLBACK,
-  effectiveSettingsBoolOf,
-  flattenSettingsPatch,
-  mergeSettingsApplied,
-  recordSettingsOverlayApplied,
-  reconcileSettingsOverlay,
-  settingsCommandsReady,
-  settingsHostVersionOf,
-  settingsOverlayAppliedOf,
-  settingsOverlayBookOf,
-  parseSettingsOverlayBook,
-  settingsOverlayTargetKey,
-  settingsEditorKey,
-  settingsTargetOf,
-  settingsReadErrorOf,
-  settingsRunCommand,
-  isSettingsDocumentResponse,
-  settingsFailureOf,
-  settingsReadOnlyHintOf,
-  settingsSetArgs,
-  settingsSetResultOf,
-  type SettingsApplied,
-  type SettingsOverlayBook,
-  type SettingsRelayLike,
-  type SettingsSetSuccess,
-  type SettingsWriteFailure,
-} from "./settingsWrite.ts"
 import { t } from "../../../i18n/index.ts"
+import type { ProfileData, ProfileUpdate } from "../../../relay/data/contract.generated.ts"
+import type { ProfileState, ProfileTarget } from "../../../relay/data/computerProfiles.ts"
+import { RelayError } from "../../../relay/devices.ts"
+import { useSettings } from "../SettingsContext.tsx"
+import { profileRestarts } from "./profileRestarts.ts"
+import { settingsSessionKey } from "./useSettingsOperationTarget.ts"
+import {
+  SETTINGS_RESTART_APPLIED_TEXT, SETTINGS_WRITE_OFFLINE_TEXT, SETTINGS_WRITE_OK_TEXT, SETTINGS_WRITE_PENDING_RESTART_TEXT,
+  SETTINGS_WRITE_RELOAD_FALLBACK, effectiveSettingsBoolOf, flattenSettingsPatch, settingsCommandsReady, settingsEditorKey,
+  settingsFailureOf, settingsFallbackDeviceIdOf, settingsOverlayTargetKey, settingsReadOnlyHintOf, settingsRunCommand,
+  settingsTargetOf, type SettingsApplied, type SettingsRelayLike, type SettingsWriteFailure,
+} from "./settingsWrite.ts"
 
-type Obj = Record<string, unknown>
+const IDLE: ProfileState = { phase: "idle", writing: false }
+const NONE: SettingsApplied = {}
+const noop = () => {}
 
-/* ------------------------------------------------------------------ */
-/* External store for pending-restart overlay (localStorage + cross-hook sync) */
-/* ------------------------------------------------------------------ */
-
-let overlayBookCache: SettingsOverlayBook | null = null
-const overlayListeners = new Set<() => void>()
-
-function overlayStorage(): {
-  getItem(key: string): string | null
-  setItem(key: string, value: string): void
-  removeItem(key: string): void
-} | null {
-  try {
-    return typeof window === "undefined" ? null : window.localStorage
-  } catch {
-    return null
-  }
+export function notifySettingsPiRestarted(
+  deviceId: string | null | undefined, roomId?: string | null, owner?: SettingsRelayLike["sidebarOwner"], startedAt?: number,
+) {
+  const target = settingsOverlayTargetKey({ ...owner, deviceId, roomId })
+  profileRestarts.set(target, false, startedAt)
+  if (deviceId && roomId) profileRestarts.set(settingsOverlayTargetKey({ ...owner, roomId }), false, startedAt)
 }
 
-function overlayBookSnapshot(): SettingsOverlayBook {
-  if (overlayBookCache) return overlayBookCache
-  try {
-    overlayBookCache = settingsOverlayBookOf(overlayStorage()?.getItem(SETTINGS_OVERLAY_STORAGE_KEY) ?? null)
-  } catch {
-    overlayBookCache = {}
-  }
-  return overlayBookCache
+export function useSettingsPendingRestart(relay: SettingsRelayLike) {
+  const target = settingsTargetOf(relay)
+  const read = useCallback(() => profileRestarts.pending(target), [target])
+  return useSyncExternalStore(profileRestarts.subscribe, read, read)
 }
 
-function changedOverlay(book: SettingsOverlayBook) {
-  if (book === overlayBookCache) return
-  overlayBookCache = book
-  for (const listener of overlayListeners) listener()
-}
-
-// Each write belongs to one target. Rebase on the latest document even if
-// the browser has not delivered another tab's storage event yet.
-function updateOverlayBook(target: string, update: (book: SettingsOverlayBook) => SettingsOverlayBook): void {
-  const current = overlayBookSnapshot()
-  let next = update(current)
-  if (next === current) return
-  const result = writePreferenceRecord(overlayStorage(), SETTINGS_OVERLAY_STORAGE_KEY, SETTINGS_OVERLAY_VERSION, latest => {
-    const stored = latest ? parseSettingsOverlayBook(latest) : {}
-    next = update(stored)
-    if (next === stored) return null
-    return { v: SETTINGS_OVERLAY_VERSION, entries: next }
-  })
-  // Successful disk writes on the computer still matter in private mode.
-  if (!result.ok) next = update(current)
-  changedOverlay(next)
-  try {
-    if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("pi-settings-overlay-change", { detail: { target } }))
-  } catch { /* restricted environment */ }
-}
-
-function refreshOverlay(event: StorageEvent) {
-  if (event.key !== null && event.key !== SETTINGS_OVERLAY_STORAGE_KEY) return
-  try {
-    const raw = overlayStorage()?.getItem(SETTINGS_OVERLAY_STORAGE_KEY)
-    if (raw === undefined) return
-    if (raw !== null && JSON.parse(raw)?.v !== SETTINGS_OVERLAY_VERSION) return
-    changedOverlay(settingsOverlayBookOf(raw))
-  } catch { /* keep the last readable entries */ }
-}
-
-function subscribeOverlay(listener: () => void): () => void {
-  if (!overlayListeners.size && typeof window !== "undefined") window.addEventListener("storage", refreshOverlay)
-  overlayListeners.add(listener)
-  return () => {
-    overlayListeners.delete(listener)
-    if (!overlayListeners.size && typeof window !== "undefined") {
-      window.removeEventListener("storage", refreshOverlay)
-      // If storage is available read it again on remount, after a period
-      // without listeners. Retain the in-memory copy in private mode.
-      try {
-        const raw = overlayStorage()?.getItem(SETTINGS_OVERLAY_STORAGE_KEY)
-        if (raw !== undefined && settingsOverlayBookMatches(raw)) overlayBookCache = null
-      } catch { /* unavailable */ }
-    }
-  }
-}
-
-function settingsOverlayBookMatches(raw: string | null): boolean {
-  return JSON.stringify(settingsOverlayBookOf(raw)) === JSON.stringify(overlayBookCache)
-}
-
-function commitOverlayApplied(target: string, applied: SettingsApplied, restartRequired: boolean): void {
-  updateOverlayBook(target, book => recordSettingsOverlayApplied(book, target, applied, { restartRequired }))
-}
-
-/* ------------------------------------------------------------------ */
-/* Pi restart convergence signal: align state & feedback after harness_restart */
-/* ------------------------------------------------------------------ */
-
-let restartEpoch = 0
-let lastRestartedTarget = ""
-const restartListeners = new Set<() => void>()
-
-function restartEpochSnapshot(): number {
-  return restartEpoch
-}
-
-function subscribeRestart(listener: () => void): () => void {
-  restartListeners.add(listener)
-  return () => {
-    restartListeners.delete(listener)
-  }
-}
-
-/** Clear pending overlay for a target key (e.g. after Pi finished restarting). */
-export function clearSettingsOverlayTarget(target: string): void {
-  if (!target) return
-  updateOverlayBook(target, current => {
-    if (!current[target]) return current
-    const next = { ...current }
-    delete next[target]
-    return next
-  })
-}
-
-/** Notify all settings hooks that Pi restarted on the given device so runtime settings and banners realign. */
-export function notifySettingsPiRestarted(deviceId: string | null | undefined, roomId?: string | null, owner?: SettingsRelayLike["sidebarOwner"]): void {
-  const id = (deviceId ?? "").trim()
-  const rid = (roomId ?? "").trim()
-  lastRestartedTarget = settingsOverlayTargetKey({ ...owner, deviceId: id, roomId: rid })
-  clearSettingsOverlayTarget(lastRestartedTarget)
-  if (id && rid) clearSettingsOverlayTarget(settingsOverlayTargetKey({ ...owner, roomId: rid }))
-  restartEpoch += 1
-  for (const listener of restartListeners) listener()
-}
-
-/** Check across pages whether the active settings target still has pending-restart changes. */
-export function useSettingsPendingRestart(relay: SettingsRelayLike): boolean {
-  const target = overlayTargetOf(relay)
-  const overlayBook = useSyncExternalStore(subscribeOverlay, overlayBookSnapshot, overlayBookSnapshot)
-  return overlayBook[target]?.restartRequired !== false && Object.keys(settingsOverlayAppliedOf(overlayBook, target)).length > 0
-}
-
-const overlayTargetOf = settingsTargetOf
-
-/**
- * Reconcile overlay after a get_settings read: remove keys matching runtime values first,
- * then (if overlay remains) check host version and clear the whole entry if extension / pi version changed.
- */
-function reconcileOverlayAfterRead(
-  target: string,
-  data: unknown,
-  isAlive: () => boolean,
-  readHostDiag: (() => Promise<unknown> | null) | null,
-): void {
-  const current = overlayBookSnapshot()
-  if (!current[target]) return
-  const seen = JSON.stringify(current[target])
-  updateOverlayBook(target, book => JSON.stringify(book[target]) === seen
-    ? reconcileSettingsOverlay({ book, target, data }).book : book)
-  const pendingEntry = overlayBookSnapshot()[target]
-  if (!pendingEntry || !readHostDiag) return
-  const expected = JSON.stringify(pendingEntry)
-
-  let pending: Promise<unknown> | null = null
-  try {
-    pending = readHostDiag()
-  } catch {
-    pending = null
-  }
-  if (!pending) return
-  void pending.then(
-    (diag) => {
-      if (!isAlive()) return
-      const hostVersion = settingsHostVersionOf(diag)
-      if (!hostVersion) return
-      updateOverlayBook(target, book => JSON.stringify(book[target]) === expected
-        ? reconcileSettingsOverlay({ book, target, data, hostVersion }).book : book)
-    },
-    () => {
-      // Legacy extension / offline device: skip version clearing; overlay still converges against runtime values.
-    },
-  )
-}
-
-export type SettingsDocumentPhase = "idle" | "loading" | "ready" | "error"
-
+export type SettingsDocumentPhase = ProfileState["phase"]
 export interface SettingsDocumentState {
   phase: SettingsDocumentPhase
-  data: unknown
+  data?: ProfileData
   error: string
   failure: SettingsWriteFailure | null
+  address: string
+  saving: boolean
   reload: () => void
+  update: (patch: unknown) => Promise<ProfileUpdate>
 }
 
-/**
- * Read global settings for the current device. Stays idle when offline or no device/room is available.
- * Re-runs on device / session change or manual reload; discards late replies after unmount.
- */
-export function useSettingsDocument(relay: SettingsRelayLike): SettingsDocumentState {
-  const relayRef = useRef(relay)
-  useLayoutEffect(() => { relayRef.current = relay }, [relay])
-  const ready = settingsCommandsReady(relay)
-  const run = useCallback(
-    (command: string, args?: Record<string, unknown>) => settingsRunCommand(relayRef.current, command, args),
-    [],
-  )
-  const key = settingsEditorKey(relay)
-  const target = overlayTargetOf(relay)
-  const restartedAt = useSyncExternalStore(subscribeRestart, restartEpochSnapshot, restartEpochSnapshot)
-  const relayOnline = Boolean((relay as { online?: boolean }).online)
-  const [nonce, setNonce] = useState(0)
-  const [state, setState] = useState<{
-    phase: SettingsDocumentPhase
-    data: unknown
-    error: string
-    failure: SettingsWriteFailure | null
-    sig: string
-  }>({ phase: "loading", data: undefined, error: "", failure: null, sig: "" })
-  const sig = `${ready ? "on" : "off"}|${relayOnline ? "1" : "0"}|${key}|${nonce}|r${restartedAt}`
-
-  useEffect(() => {
-    if (!ready) return
-    let alive = true
-    const startingEntry = overlayBookSnapshot()[target]
-    Promise.resolve()
-      .then(() => run("get_settings"))
-      .then(
-        (data) => {
-          if (!alive) return
-          if (!isSettingsDocumentResponse(data)) {
-            const failure: SettingsWriteFailure = {
-              kind: "error",
-              code: "bad_response",
-              text: t("Failed to read settings. Read-only for now"),
-              detail: t("Device response is missing settings content"),
-            }
-            setState({ phase: "error", data: undefined, error: failure.text, failure, sig })
-            return
-          }
-          setState({ phase: "ready", data, error: "", failure: null, sig })
-          // Only reconcile overlay on a clean read; internal read failures (settings:{} + error) don't mean runtime changed.
-          // Version probe uses the same room command so it hits the exact same pi process as get_settings / settings_set.
-          if (!settingsReadErrorOf(data) && overlayBookSnapshot()[target] === startingEntry) {
-            // The restart handler clears the old entry once. A newer write
-            // made before this read must still be reconciled by value.
-            reconcileOverlayAfterRead(target, data, () => alive, () => run("get_host_diag"))
-          }
-        },
-        (error: unknown) => {
-          if (!alive) return
-          const failure = settingsFailureOf(error)
-          setState({ phase: "error", data: undefined, error: failure.text, failure, sig })
-        },
-      )
-    return () => {
-      alive = false
-    }
-  }, [ready, run, sig, target])
-
-  const reload = useCallback(() => setNonce((value) => value + 1), [])
-  if (!ready) return { phase: "idle", data: undefined, error: "", failure: null, reload }
-  const fresh = state.sig === sig
-  return {
-    phase: fresh ? state.phase : "loading",
-    data: fresh ? state.data : undefined,
-    error: fresh ? state.error : "",
-    failure: fresh ? state.failure : null,
-    reload,
-  }
-}
-
-/** Read an effective boolean setting (merging get_settings with pending-restart overlay) without requiring SettingsProvider. */
-export function useSettingsEffectiveBool(relay: SettingsRelayLike, path: string): boolean | null {
-  const doc = useSettingsDocument(relay)
-  const overlayBook = useSyncExternalStore(subscribeOverlay, overlayBookSnapshot, overlayBookSnapshot)
-  const applied = settingsOverlayAppliedOf(overlayBook, overlayTargetOf(relay))
-  return effectiveSettingsBoolOf(doc.data, applied, path)
-}
-
-/** Subscribe to the latest saved default model for a device (or current target) for immediate effect on new-session page. */
-export function useAppliedDefaultModel(
+export function useSettingsDocument(
   relay: SettingsRelayLike,
-  deviceId?: string | null,
-): { provider: string; modelId: string; key: string } | null {
-  const target = settingsTargetOf(relay, deviceId)
-  const book = useSyncExternalStore(subscribeOverlay, overlayBookSnapshot, overlayBookSnapshot)
-  const primary = settingsOverlayAppliedOf(book, target)
-  const p = typeof primary.defaultProvider === "string" ? primary.defaultProvider.trim() : ""
-  const m = typeof primary.defaultModel === "string" ? primary.defaultModel.trim() : ""
-  return p && m ? { provider: p, modelId: m, key: `${p}/${m}` } : null
+  options: { deviceId?: string | null; workspace?: string } = {},
+): SettingsDocumentState {
+  const source = relay.profiles
+  const owner = settingsSessionKey(relay)
+  const { workspace } = options
+  const deviceId = options.deviceId === undefined
+    ? relay.selectedDeviceId || settingsFallbackDeviceIdOf(relay)
+    : options.deviceId
+  const target = useMemo<ProfileTarget | null>(() => deviceId
+    ? { owner, deviceId, ...(workspace !== undefined && { workspace }) }
+    : null, [owner, deviceId, workspace])
+  const address = JSON.stringify([owner, deviceId, workspace])
+  const active = useRef(target)
+  useLayoutEffect(() => {
+    active.current = target
+    return () => { active.current = null }
+  }, [target])
+  const subscribe = useCallback((fn: () => void) => source && target ? source.subscribe(target, fn) : noop, [source, target])
+  const read = useCallback(() => source && target ? source.snapshot(target) : IDLE, [source, target])
+  const state = useSyncExternalStore(subscribe, read, read)
+  const reload = useCallback(() => {
+    if (target && target === active.current) source?.reload(target)
+  }, [source, target])
+  const phase = relay.authed && relay.browserOnline !== false ? state.phase : "idle"
+  const failure = phase === "error" ? settingsFailureOf(state.failure) : null
+  const revision = state.data?.revision
+  const restartTarget = settingsTargetOf(relay, deviceId)
+  const session = relay.settingsSession
+  const update = useCallback(async (patch: unknown) => {
+    if (!target || target !== active.current || session?.current() === false || !source || !revision || phase !== "ready") {
+      throw new RelayError("offline", SETTINGS_WRITE_OFFLINE_TEXT)
+    }
+    const result = await source.update(target, revision, patch)
+    if (result.restartRequired) profileRestarts.set(restartTarget, true)
+    return result
+  }, [target, session, source, revision, phase, restartTarget])
+  return { phase, data: state.data, error: failure?.text ?? "", failure, address, saving: state.writing, reload, update }
 }
 
-/** Subscribe to the latest saved default model key so the new-session page refetches get_available_models on return. */
-export function useAppliedDefaultModelKey(relay: SettingsRelayLike, deviceId?: string | null): string {
-  return useAppliedDefaultModel(relay, deviceId)?.key ?? ""
+export function useSettingsEffectiveBool(relay: SettingsRelayLike, path: string): boolean | null {
+  return effectiveSettingsBoolOf(useSettingsDocument(relay).data, NONE, path)
+}
+
+export function useAppliedDefaultModel(relay: SettingsRelayLike, deviceId?: string | null) {
+  const profile = useSettingsDocument(relay, { deviceId })
+  const { defaultProvider: provider, defaultModel: modelId } = profile.data?.settings ?? {}
+  return useMemo(() => provider && modelId ? { provider, modelId, key: provider + "/" + modelId } : null, [provider, modelId])
 }
 
 export interface SettingsWriteFeedback {
-  /** Control ID that triggered save (places feedback under the matching section). */
   id: string
   tone: "ok" | "warn" | "bad"
   text: string
-  /** Expandable restart note; only set on success. */
   hint?: string
-  /** restartReason / raw error message; supplemental detail only. */
   detail?: string
 }
 
-/** Pick feedback belonging to the specified control IDs so other groups don't duplicate it. */
-export function settingsFeedbackFor(
-  feedback: SettingsWriteFeedback | null,
-  ids: readonly string[],
-): SettingsWriteFeedback | null {
+export function settingsFeedbackFor(feedback: SettingsWriteFeedback | null, ids: readonly string[]) {
   return feedback && ids.includes(feedback.id) ? feedback : null
 }
 
 export interface SettingsWriter {
   ready: boolean
-  /** Control ID currently saving; pages should disable all write controls while non-null. */
   saving: string | null
   feedback: SettingsWriteFeedback | null
-  /** Confirmed writes (including persisted overlay) + current optimistic values; prefer reading from here. */
   applied: SettingsApplied
-  /** Whether any written keys have not yet taken effect in running pi (non-empty overlay). */
   pendingRestart: boolean
-  /** Confirmed extension does not support writes: keep page read-only with update hint. */
   unsupported: boolean
   canWrite: boolean
-  save: (id: string, patch: Obj | null) => Promise<boolean>
+  save: (id: string, patch: Record<string, unknown> | null) => Promise<boolean>
 }
 
-/**
- * Write device settings. `patch` comes from settingsWrite.ts mappers; returns whether save succeeded.
- * Always rolls back optimistic values on failure (never leaves unwritten values in UI or overlay).
- */
-export function useSettingsWriter(relay: SettingsRelayLike): SettingsWriter {
+export function useSettingsWriter(relay: SettingsRelayLike, document: SettingsDocumentState): SettingsWriter {
   const { act } = useSettings()
-  const relayRef = useRef(relay)
-  useLayoutEffect(() => { relayRef.current = relay }, [relay])
-  const ready = settingsCommandsReady(relay)
-  const key = settingsEditorKey(relay)
-  const target = overlayTargetOf(relay)
-  const overlayBook = useSyncExternalStore(subscribeOverlay, overlayBookSnapshot, overlayBookSnapshot)
-  const overlayApplied = useMemo(() => settingsOverlayAppliedOf(overlayBook, target), [overlayBook, target])
-  const [saving, setSaving] = useState<string | null>(null)
-  const [feedback, setFeedback] = useState<SettingsWriteFeedback | null>(null)
-  // Holds only in-flight optimistic values; confirmed writes live in overlay (persisted across pages / reloads).
-  const [optimistic, setOptimistic] = useState<SettingsApplied>({})
-  const [unsupported, setUnsupported] = useState(false)
-  const [offline, setOffline] = useState(false)
-  // Guard same-tick double clicks: state updates lag a render, so saving alone isn't enough.
-  const busyRef = useRef(false)
-  const restartedAt = useSyncExternalStore(subscribeRestart, restartEpochSnapshot, restartEpochSnapshot)
-  const prevRestartRef = useRef(restartedAt)
-  const applied = useMemo(() => mergeSettingsApplied(overlayApplied, optimistic), [overlayApplied, optimistic])
-  const pendingRestart = overlayBook[target]?.restartRequired !== false && Object.keys(overlayApplied).length > 0
-
-  // Device / session switch: drop optimistic state from the previous target; overlay is already scoped by target.
-  useEffect(() => {
-    setSaving(null)
-    setFeedback(null)
-    setOptimistic({})
-    setUnsupported(false)
-    setOffline(false)
-  }, [key])
-
-  // After Pi restarts from settings, upgrade the pending-restart success toast to applied.
-  useEffect(() => {
-    if (restartedAt === prevRestartRef.current) return
-    prevRestartRef.current = restartedAt
-    if (lastRestartedTarget !== settingsTargetOf(relayRef.current)) return
-    setFeedback((prev) =>
-      prev && prev.text === SETTINGS_WRITE_OK_TEXT
-        ? {
-            id: prev.id,
-            tone: "ok",
-            text: SETTINGS_RESTART_APPLIED_TEXT,
-          }
-        : prev,
-    )
-  }, [restartedAt])
-
-  const save = useCallback(
-    async (id: string, patch: Obj | null) => {
-      if (!patch || Object.keys(patch).length === 0) {
-        setFeedback({ id, tone: "warn", text: t("No changes to save") })
-        return false
-      }
-      if (!ready) {
-        setFeedback({ id, tone: "warn", text: SETTINGS_WRITE_OFFLINE_TEXT })
-        return false
-      }
-      if (saving || busyRef.current) return false
-
-      // Restore pre-save snapshot on failure / unknown result; append to overlay only after confirmed success.
-      const before = optimistic
-      busyRef.current = true
-      const optimisticPatch = flattenSettingsPatch(patch)
-      setOptimistic(mergeSettingsApplied(before, optimisticPatch))
-      setSaving(id)
-      setFeedback(null)
-
-      let result: SettingsSetSuccess | null = null
-      try {
-        const data = await settingsRunCommand(relayRef.current, "settings_set", settingsSetArgs(patch))
-        result = settingsSetResultOf(data)
-        if (!result) {
-          setOptimistic(before)
-          setFeedback({ id, tone: "warn", text: t("Unable to confirm write result; restart pi and check whether the settings took effect") })
-          act.notify(t("Unable to confirm write result. Restart pi and check the settings"), "warn")
-          return false
-        }
-        // If reply omitted applied despite ok:true, fall back to the sent patch (extension contract always returns applied).
-        const confirmed = Object.keys(result.applied).length > 0 ? result.applied : optimisticPatch
-        // Commit overlay before reverting optimistic state to avoid a single-frame flash back to stale get_settings value.
-        const needsRestart = (data as { restartRequired?: boolean }).restartRequired !== false
-        commitOverlayApplied(target, confirmed, needsRestart)
-        setOptimistic(before)
-        setFeedback({
-          id,
-          tone: "ok",
-          text: needsRestart ? SETTINGS_WRITE_OK_TEXT : t("Saved. New sessions will use these settings."),
-          hint: needsRestart ? result.reloadHint || SETTINGS_WRITE_RELOAD_FALLBACK : undefined,
-          detail: result.restartReason || undefined,
-        })
-        return true
-      } catch (error: unknown) {
-        const failure = settingsFailureOf(error)
-        setOptimistic(before)
-        if (failure.kind === "unsupported") setUnsupported(true)
-        if (failure.kind === "offline") setOffline(true)
-        setFeedback({
-          id,
-          tone:
-            failure.kind === "unsupported" || failure.kind === "offline" || failure.kind === "unknown_result"
-              ? "warn"
-              : "bad",
-          text: failure.text,
-          detail: failure.detail && failure.detail !== failure.text ? failure.detail : undefined,
-        })
-        act.notify(failure.text, failure.kind === "unsupported" || failure.kind === "offline" ? "warn" : "bad")
-        return false
-      } finally {
-        busyRef.current = false
-        setSaving(null)
-      }
-    },
-    [act, optimistic, ready, saving, target],
-  )
-
-  return useMemo(
-    () => ({
-      ready,
-      saving,
-      feedback,
-      applied,
-      pendingRestart,
-      unsupported,
-      canWrite: ready && !unsupported && !offline,
-      save,
-    }),
-    [ready, saving, feedback, applied, pendingRestart, unsupported, offline, save],
-  )
+  const { address, phase, saving, update } = document
+  const currentToken = useRef(relay.adminToken)
+  useLayoutEffect(() => { currentToken.current = relay.adminToken }, [relay.adminToken])
+  const { adminAccess, adminToken, setAdminToken } = relay
+  const active = useRef<string | null>(address)
+  const pending = useRef<string | null>(null)
+  const [edit, setEdit] = useState<{ address: string; id: string; applied: SettingsApplied }>()
+  const [last, setLast] = useState<{ address: string; feedback: SettingsWriteFeedback }>()
+  const pendingRestart = useSettingsPendingRestart(relay)
+  const unsupported = document.failure?.kind === "unsupported"
+  const ready = phase !== "idle"
+  const canWrite = phase === "ready" && !saving && relay.adminAccess !== "required"
+  useLayoutEffect(() => {
+    active.current = address
+    return () => { active.current = null }
+  }, [address])
+  const save = useCallback(async (id: string, patch: Record<string, unknown> | null) => {
+    if (active.current !== address || pending.current === address || saving) return false
+    if (!patch || !Object.keys(patch).length || !canWrite) {
+      const text = !canWrite ? SETTINGS_WRITE_OFFLINE_TEXT : t("No changes to save")
+      setLast({ address, feedback: { id, tone: "warn", text } })
+      return false
+    }
+    pending.current = address
+    setLast(undefined)
+    setEdit({ address, id, applied: flattenSettingsPatch(patch) })
+    try {
+      const result = await update(patch)
+      if (active.current !== address) return false
+      setLast({ address, feedback: {
+        id, tone: "ok",
+        text: result.restartRequired ? SETTINGS_WRITE_OK_TEXT :
+          id === "piRemote.idleTimeoutMinutes" ? t("Saved. Applied immediately without restarting Pi") :
+          t("Saved. New sessions will use these settings."),
+        hint: result.restartRequired ? SETTINGS_WRITE_RELOAD_FALLBACK : undefined,
+      } })
+      return true
+    } catch (error) {
+      if (active.current !== address) return false
+      const { code, kind, text, detail } = settingsFailureOf(error)
+      if (code === "admin_required" && adminAccess === "token" && adminToken === currentToken.current) setAdminToken?.("")
+      const tone = kind === "already_applied" ? "ok" : ["offline", "conflict", "unknown_result", "unsupported"].includes(kind) ? "warn" : "bad"
+      setLast({ address, feedback: { id, tone, text, detail: detail && detail !== text ? detail : undefined } })
+      act.notify(text, tone === "ok" ? undefined : tone)
+      return false
+    } finally {
+      if (pending.current === address) pending.current = null
+      if (active.current === address) setEdit(undefined)
+    }
+  }, [act, address, canWrite, saving, update, adminAccess, adminToken, setAdminToken])
+  const feedback = last?.address === address ? last.feedback : null
+  const current = saving && edit?.address === address ? edit : null
+  return {
+    ready, canWrite, unsupported, pendingRestart, save,
+    applied: current?.applied ?? NONE,
+    saving: saving ? current?.id ?? "profile" : null,
+    feedback: feedback?.text === SETTINGS_WRITE_OK_TEXT && !pendingRestart
+      ? { id: feedback.id, tone: "ok", text: SETTINGS_RESTART_APPLIED_TEXT } : feedback,
+  }
 }
 
-/**
- * Page write-bridge hint: read failure / unsupported write take priority; otherwise, if overlay has pending-restart keys,
- * show a persistent note so reopening the page doesn't show switches that only look applied.
- */
 export function readOnlyHintOf(document: SettingsDocumentState, writer: SettingsWriter): string | null {
   const hint = settingsReadOnlyHintOf({
-    ready: writer.ready,
-    phase: document.phase,
-    failure: document.failure,
-    unsupported: writer.unsupported,
+    ready: writer.ready, phase: document.phase, failure: document.failure, unsupported: writer.unsupported,
   })
   if (hint) return hint
   return writer.pendingRestart ? SETTINGS_WRITE_PENDING_RESTART_TEXT : null

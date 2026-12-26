@@ -8,6 +8,8 @@
  *
  * Mock implements only the relay fields read by the page; no real relay connection or persistent writes.
  */
+import type { ProfileSettings } from "../../../../relay/data/contract.generated.ts"
+import { previewProfiles } from "../../dev/previewProfiles.ts"
 import { createRoot } from "react-dom/client"
 import type { PiContainerProps } from "@/pi/containers/types"
 import type { PiUi, PiUiActions } from "@/pi/hooks/usePiUiState"
@@ -134,21 +136,21 @@ const devices: Device[] = [
   },
 ]
 
+const previewSettings = {
+  piRemote: { launcher: "hidden" as const, idleTimeoutMinutes: 0 },
+  defaultModel: "step-5-preview",
+  defaultThinkingLevel: "max",
+  hideThinkingBlock: false,
+  enableSkillCommands: true,
+  enableInstallTelemetry: true,
+  images: { blockImages: false, autoResize: true },
+  compaction: { enabled: true },
+  modelThinkingLevels: { "step-5-preview": "max", "step-3.7-flash": "high" },
+  packages: [],
+  extensions: [],
+} satisfies ProfileSettings
+
 const HARNESS_RESPONSES: Record<string, unknown> = {
-  get_settings: {
-    settings: {
-      defaultModel: "step-5-preview",
-      defaultThinkingLevel: "max",
-      hideThinkingBlock: false,
-      enableSkillCommands: true,
-      enableInstallTelemetry: true,
-      images: { blockImages: false, autoResize: true },
-      compaction: { enabled: true },
-      modelThinkingLevels: { "step-5-preview": "max", "step-3.7-flash": "high" },
-      packages: [],
-      extensions: [],
-    },
-  },
   get_provider_auth: {
     providers: [
       { id: "stepfun", displayName: "StepFun", models: 2, configured: true, authSource: "models_json_key" },
@@ -158,13 +160,6 @@ const HARNESS_RESPONSES: Record<string, unknown> = {
     models: [
       { provider: "stepfun", id: "step-5-preview" },
       { provider: "stepfun", id: "step-3.7-flash" },
-    ],
-  },
-  get_mcp_servers: {
-    servers: [
-      { name: "github", transport: "stdio", exposure: "direct", enabled: true, connected: true, toolCount: 12 },
-      { name: "zotero", transport: "stdio", exposure: "search", enabled: true, connected: true, toolCount: 8 },
-      { name: "filesystem", transport: "stdio", exposure: "search", enabled: true, connected: false, toolCount: 5 },
     ],
   },
   get_commands: {
@@ -256,9 +251,10 @@ const p = {
     devices,
     selectedDeviceId: device.id,
     selectedDevice: device,
+    ...previewProfiles(device.id, previewSettings),
     serverName: "Shanghai Relay",
-    serverProto: 4,
-    serverCaps: ["usage.activity.v1"],
+    serverProto: 5,
+    serverCaps: ["err.v5"],
     model: "step-5-preview",
     modelMeta: { provider: "stepfun", modelId: "step-5-preview", name: "step-5-preview" },
     thinkingLevel: "max",
@@ -268,7 +264,7 @@ const p = {
       if (name === "set_active_tools") return { ok: true, tools: ["read", "bash", "edit", "write", "grep", "ls"] }
       return {}
     },
-    getUsage: async (deviceId: string) => ({ type: "usage_snapshot", deviceId, available: true, snapshot }),
+    getUsage: async (deviceId: string) => ({ deviceId, available: true, receivedAt: snapshot.generatedAt, stale: false, snapshot: { ...snapshot, deviceId } }),
     notify: () => undefined,
     reconnectNow: () => undefined,
     createPairCode: async () => ({ code: "123456", expiresAt: Date.now() + 60_000 }),

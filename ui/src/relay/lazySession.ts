@@ -4,27 +4,34 @@
  *  harness_start and submit once after the room comes online. Transitions are pure functions because
  *  "duplicate sends" and "sending to old session after switching" are the two easiest bugs here. */
 
-import { parseEncReason, type ListedSession, type RoomInfo } from "./devices.ts"
+import type { ListedSession, RoomInfo } from "./devices.ts"
+import { accessRevision } from "./data/contract.generated.ts"
 import { sessionTitleOf } from "./titleText.ts"
 import { t } from "../i18n/index.ts"
 
 export type LazySelection = ListedSession & { deviceId: string; accountId?: string }
 
-/** sessionStorage key holding the not-yet-loaded selection, written next to
- *  the live room's "pi_room" entry: a reload / shell switch must restore the
- *  record the user had open, not fall back to a live room (C-D1). */
+/** Persist only the address of the last authorized record. A restored
+ * selection must pass an authenticated sessions.get before even its
+ * title, draft, file path or first message can appear. */
 export const LAZY_SESSION_STORAGE_KEY = "pi_lazy_session"
 
-export function serializeLazySelection(selection: LazySelection): string {
-  return JSON.stringify(selection)
+export type StoredSelection = {
+  id: string
+  deviceId: string
+  accountId: string
+  loginId: string
+  relayId: string
+  accessRevision: string
+  clearedAt: number
 }
 
-/** Parse a stored lazy selection. Only id + deviceId are load-bearing, so
- *  they are required; every other field falls back to the neutral value the
- *  session list would produce, and a malformed payload restores nothing.
- *  Display fields (title / firstMessage / cwd / updatedAt) survive the round
- *  trip so the restored placeholder shows the same title chain as a click. */
-export function parseLazySelection(raw: string | null): LazySelection | null {
+export function serializeLazySelection(selection: LazySelection, loginId: string, relayId: string) {
+  const { id, deviceId, accountId, accessRevision, clearedAt = 0 } = selection
+  return JSON.stringify({ id, deviceId, accountId, loginId, relayId, accessRevision, clearedAt })
+}
+
+export function parseLazySelection(raw: string | null): StoredSelection | null {
   if (!raw) return null
   let value: unknown
   try {
@@ -33,40 +40,12 @@ export function parseLazySelection(raw: string | null): LazySelection | null {
     return null
   }
   if (!value || typeof value !== "object" || Array.isArray(value)) return null
-  const row = value as Record<string, unknown>
-  const id = typeof row.id === "string" ? row.id : ""
-  const deviceId = typeof row.deviceId === "string" ? row.deviceId : ""
-  if (!id || !deviceId) return null
-  const text = (v: unknown): string => (typeof v === "string" ? v : "")
-  const count = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) ? v : 0)
-  const selection: LazySelection = {
-    id,
-    deviceId,
-    title: text(row.title),
-    cwd: text(row.cwd),
-    online: row.online === true,
-    busy: row.busy === true,
-    viewers: count(row.viewers),
-    messageCount: count(row.messageCount),
-    updatedAt: count(row.updatedAt),
-    openable: row.openable === true,
-  }
-  if (Number.isSafeInteger(row.clearedAt) && count(row.clearedAt) > 0) selection.clearedAt = count(row.clearedAt)
-  if (text(row.accountId)) selection.accountId = text(row.accountId)
-  const firstMessage = text(row.firstMessage)
-  if (firstMessage) selection.firstMessage = firstMessage
-  const path = text(row.path)
-  if (path) selection.path = path
-  if (row.enc === true) selection.enc = true
-  const encReason = parseEncReason(row.encReason)
-  if (encReason) selection.encReason = encReason
-  const parentLabel = text(row.parentLabel)
-  if (parentLabel) selection.parentLabel = parentLabel
-  const lastModel = parseSessionModel(row.lastModel)
-  if (lastModel) selection.lastModel = lastModel
-  const lastThinkingLevel = text(row.lastThinkingLevel).trim()
-  if (lastThinkingLevel) selection.lastThinkingLevel = lastThinkingLevel
-  return selection
+  const { id, deviceId, accountId, loginId, relayId, accessRevision: revision, clearedAt } = value as Record<string, unknown>
+  if (typeof id !== "string" || !/^(?!\.{1,2}$)[A-Za-z0-9._-]{1,128}$/.test(id) ||
+      typeof deviceId !== "string" || !deviceId || typeof accountId !== "string" || !accountId ||
+      typeof loginId !== "string" || !loginId || typeof relayId !== "string" || !relayId ||
+      !accessRevision.is(revision) || typeof clearedAt !== "number" || !Number.isSafeInteger(clearedAt) || clearedAt < 0) return null
+  return { id, deviceId, accountId, loginId, relayId, accessRevision: revision, clearedAt }
 }
 
 export type LazySendImage = { data: string; mimeType: string }
@@ -166,6 +145,8 @@ export function lazyRoomFromRow(row: LazySelection): RoomInfo {
     lastActivity: row.updatedAt || 0,
     ...(row.accountId ? { accountId: row.accountId } : {}),
     deviceId: row.deviceId,
+    accessRevision: row.accessRevision,
+    clearedAt: row.clearedAt,
   }
 }
 

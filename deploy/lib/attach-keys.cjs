@@ -73,22 +73,28 @@ function deviceKeyObjects(keys) {
   return { signPriv, boxPriv };
 }
 
-const DEVICE_KEY_CORRUPT_HINT = "To discard this device's identity key, back up the file first, delete it, and re-pair (a new key will be generated and the old registration will stop working)";
+const DEVICE_KEY_CORRUPT_HINT = "Keep a private backup of the file. Restore the matching device identity or move the damaged file to a secure backup, revoke the old device and re-pair.";
 
 /**
  * Load and fully validate the key file (shape + usable private keys + matching key pairs).
  * Returns null if missing; throws with recovery instructions if corrupt (never silently fall back to "no key").
  */
 function loadDeviceKeys(file) {
-  if (!fs.existsSync(file)) return null;
   let data;
   try {
+    const info = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!info) return null;
+    if (!info.isFile()) throw new Error("Identity must be a regular file");
     data = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
   } catch {
     throw new Error(`Device key file is corrupted (${file}). Check JSON syntax and read permissions. ${DEVICE_KEY_CORRUPT_HINT}`);
   }
   const bad = (why) => new Error(`Invalid device key file format (${file}): ${why}. ${DEVICE_KEY_CORRUPT_HINT}`);
   if (!data || typeof data !== "object" || Array.isArray(data) || data.v !== 1) throw bad("missing v:1");
+  if (typeof data.deviceId !== "string" || (data.deviceId && !/^(?!\.{1,2}$)[A-Za-z0-9._-]{1,128}$/.test(data.deviceId))) throw bad("invalid device ID");
+  if (!data.deviceId && [data.contentKeys, data.contentKeysPrev, data.roomKeys].some(raw => raw && Object.keys(raw).length)) {
+    throw bad("unbound identity contains account data");
+  }
   if (!data.sign || data.sign.alg !== "ed25519" || typeof data.sign.pub !== "string" || !data.sign.pub || typeof data.sign.priv !== "string" || !data.sign.priv) throw bad("missing sign section or algorithm is not ed25519");
   if (!data.box || data.box.alg !== "p256" || typeof data.box.pub !== "string" || !data.box.pub || typeof data.box.priv !== "string" || !data.box.priv) throw bad("missing box section or algorithm is not p256");
   if (data.contentKeys != null && (typeof data.contentKeys !== "object" || Array.isArray(data.contentKeys))) throw bad("contentKeys is not an object");
@@ -251,7 +257,7 @@ function finalizePairKeys(keyCtx, result) {
   keyCtx.keys = ensureAccountAck(keyCtx.file, keyCtx.keys, accountId).keys;
 }
 
-/** Local channel auth frame (attach window): sends deviceToken when paired; keeps shared token for older relays. */
+/** Use the paired device token when available. Only unpaired devices send the shared credential. */
 function attachAuthFrame({ token, deviceId, deviceToken, platform = HOST_PLATFORM }) {
   const frame = {
     type: "auth",
@@ -264,7 +270,7 @@ function attachAuthFrame({ token, deviceId, deviceToken, platform = HOST_PLATFOR
     frame.deviceId = deviceId;
     frame.deviceToken = deviceToken;
   }
-  if (token) frame.token = token;
+  if (!frame.deviceToken && token) frame.token = token;
   return frame;
 }
 
@@ -305,34 +311,43 @@ function signAuthResponse(keys, deviceId, relayNonceB64, clientNonceB64) {
   return crypto.sign(null, payload, signPriv).toString("base64");
 }
 
-/**
- * Normalize pair_result success shapes (shared by pair and pair_request):
- *  - Token mode: includes deviceToken (older relays or non-key pairing).
- *  - Key mode (design §3.2/§7): keyRegistered:true with no deviceToken; preserves contentKeyGrant / ackFp / hasKeyHolder.
- * Otherwise normalize to {ok:false, code, error}.
- */
-function pairResultFromMsg(frame) {
+// A key-registration request must succeed as that precise operation.
+// Never install credentials from an older or ambiguous response.
+function pairResultFromMsg(frame, expectKey = false, expectedId = "") {
   if (!frame || frame.type !== "pair_result") return null;
-  if (frame.ok && typeof frame.deviceId === "string" && frame.deviceId) {
-    if (typeof frame.deviceToken === "string" && frame.deviceToken) {
-      return { ok: true, accountId: frame.accountId || "admin", deviceId: frame.deviceId, deviceToken: frame.deviceToken };
-    }
-    if (frame.keyRegistered === true) {
-      const out = { ok: true, accountId: frame.accountId || "admin", deviceId: frame.deviceId, deviceToken: "", keyRegistered: true };
-      if (frame.contentKeyGrant && typeof frame.contentKeyGrant === "object") out.contentKeyGrant = frame.contentKeyGrant;
-      if (typeof frame.ackFp === "string" && frame.ackFp) out.ackFp = frame.ackFp;
-      if (typeof frame.hasKeyHolder === "boolean") out.hasKeyHolder = frame.hasKeyHolder;
-      return out;
-    }
+  if (frame.ok !== true) return {
+    ok: false, code: frame.code || "pair_invalid", error: frame.error || PROTOCOL.errors.pair_invalid.message,
+  };
+  const validId = id => typeof id === "string" && id.length <= 256 && !!id.trim() &&
+    id === id.trim() && !/[\x00-\x1f\x7f]/.test(id);
+  if (frame.proto !== PROTOCOL.proto || !validId(frame.accountId) || !validId(frame.deviceId)) {
+    return { ok: false, code: "unsupported", error: "A valid protocol v5 pairing response is required." };
   }
-  return { ok: false, code: frame.code || "pair_invalid", error: frame.error || PROTOCOL.errors.pair_invalid.message };
+  const { accountId, deviceId } = frame;
+  if (!/^(?!\.{1,2}$)[A-Za-z0-9._-]{1,128}$/.test(deviceId) || (expectedId && deviceId !== expectedId)) {
+    return { ok: false, code: "device_mismatch", error: "The relay returned a different device identity. Check the selected profile." };
+  }
+  if (expectKey) {
+    if (frame.keyRegistered !== true || frame.deviceToken !== undefined) {
+      return { ok: false, code: "unsupported", error: "The relay did not confirm registration of this device key." };
+    }
+    const out = { ok: true, accountId, deviceId, deviceToken: "", keyRegistered: true };
+    if (frame.contentKeyGrant && typeof frame.contentKeyGrant === "object") out.contentKeyGrant = frame.contentKeyGrant;
+    if (typeof frame.ackFp === "string" && frame.ackFp) out.ackFp = frame.ackFp;
+    if (typeof frame.hasKeyHolder === "boolean") out.hasKeyHolder = frame.hasKeyHolder;
+    return out;
+  }
+  if (frame.keyRegistered !== true && typeof frame.deviceToken === "string" && frame.deviceToken) {
+    return { ok: true, accountId, deviceId, deviceToken: frame.deviceToken };
+  }
+  return { ok: false, code: "pair_invalid", error: PROTOCOL.errors.pair_invalid.message };
 }
 
 /**
  * Pairing: connect to relay port 7001, send pair{code, device}, await pair_result.
  * Does not write files; callers handle persistence.
  * When deviceKeys is provided, includes keys{signPub, boxPub, pop} (design §7);
- * older relays ignore keys and still return a device token.
+ * a key registration must be acknowledged explicitly.
  */
 function requestPairing({ relay, code, deviceId, deviceName, deviceToken, deviceKeys, platform = HOST_PLATFORM, WebSocketImpl, timeoutMs = PAIR_TIMEOUT_MS }) {
   return new Promise((resolve) => {
@@ -392,7 +407,7 @@ function requestPairing({ relay, code, deviceId, deviceName, deviceToken, device
       }
       if (!frame) return;
       if (frame.type === "pair_result") {
-        finish(pairResultFromMsg(frame));
+        finish(pairResultFromMsg(frame, !!deviceKeys, deviceId));
         return;
       }
       if (frame.type === "error" && frame.code === "unknown_type") {
@@ -477,9 +492,14 @@ function probeKeyAuth({ relay, deviceId, keys, platform = HOST_PLATFORM, WebSock
         return;
       }
       if (frame.type === "auth_result") {
+        if (frame.ok === true && (frame.proto !== PROTOCOL.proto || frame.auth !== "key" ||
+            frame.deviceId !== deviceId || !frame.accountId || typeof frame.boot !== "string" || !/^[a-f0-9]{12}$/.test(frame.boot))) {
+          finish({ ok: false, auth: null, code: "unsupported", error: "The relay did not confirm v5 key authentication." });
+          return;
+        }
         finish(
-          frame.ok
-            ? { ok: true, auth: typeof frame.auth === "string" ? frame.auth : null, code: "", error: "" }
+          frame.ok === true
+            ? { ok: true, auth: frame.auth, code: "", error: "" }
             : { ok: false, auth: null, code: frame.code || "auth_failed", error: frame.error || "Relay authentication failed" },
         );
         return;
@@ -517,18 +537,18 @@ function probeKeyAuth({ relay, deviceId, keys, platform = HOST_PLATFORM, WebSock
  */
 function authPostureOf({ deviceId = "", deviceToken = "", sharedToken = "", keyState = "missing" } = {}) {
   const hasToken = !!deviceToken;
-  const fallbackMode = hasToken ? "token" : sharedToken ? "legacy" : "none";
+  const available = hasToken && deviceId ? "token" : sharedToken ? "shared" : "none";
   if (keyState === "ok") {
     // leftoverToken: the token line is still on disk even though key auth
     // has superseded it (the relay revoked the token row at registration).
     return { mode: "key", upgrade: "not-needed", leftoverToken: hasToken };
   }
-  if (keyState === "mismatch") return { mode: fallbackMode, upgrade: "blocked-mismatch", leftoverToken: false };
-  if (keyState === "corrupt") return { mode: fallbackMode, upgrade: "blocked-corrupt", leftoverToken: false };
+  if (keyState === "mismatch") return { mode: "none", upgrade: "blocked-mismatch", leftoverToken: false };
+  if (keyState === "corrupt") return { mode: "none", upgrade: "blocked-corrupt", leftoverToken: false };
   // "missing" / "unregistered": an upgrade needs deviceId + the old token to
   // present for the relay's anti-takeover check.
   const upgrade = deviceId && hasToken ? "eligible" : "needs-pair";
-  return { mode: fallbackMode, upgrade, leftoverToken: false };
+  return { mode: available, upgrade, leftoverToken: false };
 }
 
 module.exports = {

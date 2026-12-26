@@ -140,7 +140,7 @@ const signP256 = (keys, payload) =>
 async function authedViewer(relay, caps) {
   const v = client(relay.viewerPort);
   await v.opened;
-  const frame = { type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 4 };
+  const frame = { type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 5 };
   if (caps) frame.caps = caps;
   v.send(frame);
   const res = await v.type("auth_result");
@@ -175,7 +175,7 @@ async function viewerKeyAuth(relay, viewerId, keys, { signWith = null, keyFp = n
   c.send({
     type: "auth",
     role: "viewer",
-    proto: 4,
+    proto: 5,
     caps: ["crypto.auth"],
     viewerId,
     keyFp: keyFp || keyFingerprint(keys.signPub),
@@ -204,7 +204,7 @@ async function pairDeviceWithKeys(relay, adminConn, deviceId, keys) {
   const c = client(relay.localPort);
   await c.opened;
   c.send({
-    type: "pair",
+    type: "pair", proto: 5,
     code: ack.data.code,
     device: { id: deviceId, name: "key device", platform: "linux" },
     keys: { signPub: keys.signPub, boxPub: keys.boxPub, pop },
@@ -224,7 +224,7 @@ async function deviceKeyAuth(relay, deviceId, keys) {
   c.send({
     type: "auth",
     role: "local",
-    proto: 4,
+    proto: 5,
     caps: ["crypto.auth"],
     deviceId,
     keyFp: keyFingerprint(keys.signPub),
@@ -678,7 +678,7 @@ test("pair_lookup_result: keyed pending entry carries keyFp + boxPub; unkeyed en
   await dev.opened;
   const pop = crypto.sign(null, Buffer.from(proposed, "utf8"), keys.signPriv).toString("base64");
   dev.send({
-    type: "pair_request",
+    type: "pair_request", proto: 5,
     device: { id: "dev-lookup-1", name: "keyed link device", platform: "linux" },
     code: proposed,
     keys: { signPub: keys.signPub, boxPub: keys.boxPub, pop },
@@ -698,7 +698,7 @@ test("pair_lookup_result: keyed pending entry carries keyFp + boxPub; unkeyed en
   const dev2 = client(relay.localPort);
   t.after(() => dev2.close());
   await dev2.opened;
-  dev2.send({ type: "pair_request", device: { name: "legacy link device", platform: "linux" } });
+  dev2.send({ type: "pair_request", proto: 5, device: { name: "legacy link device", platform: "linux" } });
   const rr2 = await dev2.type("pair_request_result");
   assert.equal(rr2.ok, true, JSON.stringify(rr2));
 
@@ -707,4 +707,354 @@ test("pair_lookup_result: keyed pending entry carries keyFp + boxPub; unkeyed en
   assert.equal("keyFp" in look2, false);
   assert.equal("boxPub" in look2, false);
   assert.equal(look2.checkDigits, pairCheckDigits(normalizePairCode(rr2.code)), "unkeyed entries keep the v1 check digits");
+});
+
+test("a sealed model credential requires matching reports from the exact connected computer and viewer", async t => {
+  const { once } = require("node:events");
+  const { sealAckText } = require("../deploy/lib/attach-launch.cjs");
+  const relay = await boot();
+  t.after(async () => {
+    await relay.close();
+    fs.rmSync(relay.__dir, { force: true, recursive: true });
+  });
+  const { conn: admin } = await authedViewer(relay);
+  t.after(() => admin.close());
+  const deviceId = "private-desktop", viewerId = "personal-laptop";
+  const devKeys = genDeviceKeys(), keys = genViewerKeys();
+  await pairDeviceWithKeys(relay, admin, deviceId, devKeys);
+  const { conn: dev } = await deviceKeyAuth(relay, deviceId, devKeys);
+  t.after(() => dev.close());
+  dev.send({ type: "device_register", device: { sessionAccess: "all", id: deviceId, name: "PC", platform: "linux" } });
+  const ready = once(dev.ws, "pong");
+  dev.ws.ping();
+  await ready;
+  const approved = await registerViewer(admin, { viewerId, keys, id: "attach-viewer" });
+  assert.ok(approved.ok);
+  const { conn: view } = await viewerKeyAuth(relay, viewerId, keys);
+  t.after(() => view.close());
+  const key = crypto.randomBytes(32);
+  const binding = crypto.randomBytes(16).toString("hex");
+  const target = { deviceId, provider: "demo", ifRevision: "b".repeat(32) };
+  const secret = crypto.randomUUID();
+  const ct = sealAckText(key, JSON.stringify({ type: "models.credential", ...target, patch: {}, binding, key: secret }));
+  const request = {
+    type: "mutation", op: "models.update", idempotencyKey: crypto.randomUUID(),
+    params: { ...target, change: {
+      kind: "provider.save", patch: {}, credential: { action: "replace", binding, key: { enc: 1, ct } },
+    } },
+  };
+  const send = id => {
+    view.send({ ...request, id });
+    return view.type("result", f => f.id === id);
+  };
+  assert.equal((await send("missing")).error.code, "crypto_required");
+  const fp = crypto.hash("sha256", key).slice(0, 16);
+  dev.send({ type: "ack_report", ackFp: fp });
+  view.send({ type: "ack_report", ackFp: "c".repeat(16) });
+  await view.type("error", f => f.code === "key_mismatch");
+  assert.equal((await send("different")).error.code, "key_mismatch");
+  assert.equal(dev.frames.some(f => f.type === "models_request"), false);
+  view.send({ type: "ack_report", ackFp: fp });
+  const pending = send("sealed");
+  const command = await dev.type("models_request");
+  assert.equal(command.change.credential.key.ct, ct);
+  assert.equal(command.change.credential.binding, binding);
+  assert.equal(JSON.stringify(command).includes(secret), false);
+  assert.equal(JSON.stringify(command).includes(request.idempotencyKey), false);
+  const data = { deviceId, provider: "demo", revision: "d".repeat(32), changed: true, restartRequired: true };
+  dev.send({ type: "models_result", requestId: command.requestId, deviceId, ok: true, data });
+  assert.deepEqual((await pending).data, data);
+  assert.deepEqual((await send("same")).data, data);
+  assert.equal(dev.frames.filter(f => f.type === "models_request").length, 1);
+  const update = await admin.type("update", f => f.op === "models");
+  assert.deepEqual(update.data, { deviceId, revision: data.revision });
+  for (const text of [ct, secret, binding]) {
+    assert.ok(!JSON.stringify([...admin.frames, ...view.frames]).includes(text));
+    assert.ok(!fs.readFileSync(path.join(relay.cfg.accountsDir, "operations.sqlite")).includes(text));
+  }
+});
+
+test("a sealed MCP edit is bound to one authenticated computer, project, entry and configuration revision", async t => {
+  const { sealAckText, openAckJson } = require("../deploy/lib/attach-launch.cjs");
+  const relay = await boot();
+  t.after(async () => {
+    await relay.close();
+    fs.rmSync(relay.__dir, { force: true, recursive: true });
+  });
+  const { conn: admin } = await authedViewer(relay);
+  t.after(() => admin.close());
+  const deviceId = "mcp-pc", viewerId = "mcp-client", workspace = "/workspace/fixture";
+  const devKeys = genDeviceKeys(), keys = genViewerKeys();
+  await pairDeviceWithKeys(relay, admin, deviceId, devKeys);
+  const { conn: pc } = await deviceKeyAuth(relay, deviceId, devKeys);
+  t.after(() => pc.close());
+  pc.send({ type: "device_register", device: {
+    sessionAccess: "projects", id: deviceId, name: "PC", platform: "linux", projects: [workspace],
+  } });
+  await pc.type("room_list", f => f.devices.some(entry => entry.id === deviceId && entry.accessRevision));
+  assert.ok((await registerViewer(admin, { viewerId, keys, id: "mcp-viewer" })).ok);
+  const { conn: reader, result: auth } = await viewerKeyAuth(relay, viewerId, keys);
+  t.after(() => reader.close());
+  const accessRevision = auth.devices.find(d => d.id === deviceId).accessRevision;
+  const key = crypto.randomBytes(32), fp = crypto.hash("sha256", key).slice(0, 16);
+  const binding = crypto.randomBytes(16).toString("hex");
+  const target = { deviceId, workspace, name: "example", ifRevision: "a".repeat(32) };
+  const edit = { kind: "edit", transport: "http", headers: { Authorization: crypto.randomUUID() } };
+  const inner = { type: "mcp.edit", ...target, binding, edit };
+  const ct = sealAckText(key, JSON.stringify(inner));
+  const req = {
+    type: "mutation", op: "mcp.update", idempotencyKey: crypto.randomUUID(),
+    params: { ...target, accessRevision, change: { kind: "sealed", binding, body: { enc: 1, ct } } },
+  };
+  function update(id) {
+    reader.send({ id, ...req });
+    return reader.type("result", f => f.id === id);
+  }
+  reader.send({ type: "ack_report", ackFp: fp });
+  assert.equal((await update("unreported")).error.code, "crypto_required");
+  pc.send({ type: "ack_report", ackFp: "c".repeat(16) });
+  await reader.type("error", f => f.code === "key_mismatch");
+  assert.equal((await update("diverged")).error.code, "key_mismatch");
+  assert.equal(pc.frames.some(f => f.type === "mcp_request"), false);
+  pc.send({ type: "ack_report", ackFp: fp });
+  const ready = require("node:events").once(pc.ws, "pong");
+  pc.ws.ping();
+  await ready;
+  const pending = update("edit");
+  const forwarded = await pc.type("mcp_request");
+  assert.deepEqual(openAckJson(key, forwarded.change.body.ct), inner);
+  for (const field of ["deviceId", "workspace", "name", "ifRevision"]) assert.equal(forwarded[field], inner[field]);
+  assert.equal(forwarded.change.binding, binding);
+  assert.equal("accessRevision" in forwarded, false);
+  const data = {
+    deviceId, workspace, revision: "d".repeat(32), changed: true, restartRequired: true,
+    server: {
+      name: target.name, enabled: true, transport: "http", exposure: "direct", source: "project",
+      hasCommand: false, hasArgs: false, hasUrl: true, hasCwd: false, hasDescription: false,
+      shadowsGlobal: false, envCount: 0, headerCount: 1, toolExposureCount: 0, editable: true, hasManagedAuth: false,
+    },
+  };
+  pc.send({ type: "mcp_result", deviceId, requestId: forwarded.requestId, ok: true, data });
+  assert.deepEqual((await pending).data, data);
+  assert.deepEqual((await update("same")).data, data);
+  const hint = await admin.type("update", f => f.op === "mcp");
+  assert.deepEqual(hint.data, { deviceId, workspace, revision: data.revision });
+  for (const text of [ct, edit.headers.Authorization, binding, req.idempotencyKey]) {
+    assert.ok(!JSON.stringify([...admin.frames, ...reader.frames]).includes(text));
+    assert.ok(!fs.readFileSync(path.join(relay.cfg.accountsDir, "operations.sqlite")).includes(text));
+  }
+});
+
+test("sealed previews use the reading socket's key and cannot fall back to a plaintext cache or late result", async t => {
+  const { previewReply } = require("../deploy/lib/read-file.cjs");
+  const { sealAckText, openAckJson } = require("../deploy/lib/attach-launch.cjs");
+  const relay = await boot();
+  t.after(async () => {
+    await relay.close();
+    fs.rmSync(relay.__dir, { force: true, recursive: true });
+  });
+  const { conn: admin } = await authedViewer(relay);
+  const deviceId = "keyhost", room = "image-source", viewerId = "file-reader", cwd = "/fixture";
+  const devKeys = genDeviceKeys(), viewKeys = genViewerKeys();
+  await pairDeviceWithKeys(relay, admin, deviceId, devKeys);
+  const { conn: window } = await deviceKeyAuth(relay, deviceId, devKeys);
+  const { conn: bridge } = await deviceKeyAuth(relay, deviceId, devKeys);
+  window.send({ type: "device_register", device: {
+    sessionAccess: "all", id: deviceId, name: "PC", platform: "linux", projects: [cwd], requiresSealedContent: false,
+  } });
+  await window.type("room_list", f => f.devices.some(entry => entry.id === deviceId && entry.accessRevision));
+  bridge.send({ type: "room_register", room: { id: room, cwd, deviceId, platform: "linux" } });
+  await bridge.type("room_registered");
+  assert.ok((await registerViewer(admin, { viewerId, keys: viewKeys, id: "add-viewer" })).ok);
+  const { conn: reader, result: auth } = await viewerKeyAuth(relay, viewerId, viewKeys);
+  t.after(() => { for (const peer of [reader, bridge, window, admin]) peer.close(); });
+  assert.equal(auth.rooms.find(r => r.id === room).requiresSealedContent, true);
+  const key = crypto.randomBytes(32);
+  const fp = crypto.hash("sha256", key).slice(0, 16);
+  const data = { name: "report.txt", encoding: "utf8", data: crypto.randomUUID() };
+  async function fence(peer) {
+    const pong = require("node:events").once(peer.ws, "pong");
+    peer.ws.ping();
+    await pong;
+  }
+  const path = data.name;
+  const args = { path, cwd, sessionId: room, binding: crypto.randomBytes(16).toString("hex") };
+  function read(id, side = { room }, fields = args, command = "get_file") {
+    reader.send({ type: "command", ...side, id, command, args: fields, dedupeKey: "never-cache-this-command" });
+    return reader.type("ack", f => f.id === id);
+  }
+  const report = async (socket, ackFp) => { socket.send({ type: "ack_report", ackFp }); await fence(socket); };
+  await report(window, fp);
+  await report(reader, fp);
+  assert.equal((await read("missing")).code, "crypto_required", "a sibling host's matching report is insufficient");
+  await report(bridge, "a".repeat(16));
+  assert.equal((await read("different")).code, "key_mismatch");
+  await report(bridge, fp);
+  bridge.send({ type: "file_cache_put", room, path, file: data });
+  await fence(bridge);
+  assert.equal(relay.fileCache.stats().count, 0);
+  assert.equal((await read("no-binding", { room }, { path, cwd })).code, "crypto_required");
+  const answer = (id, value) => bridge.send({ type: "command_result", room, id, ok: true, data: value });
+  const message = () => bridge.type("command", f => f.command === "get_file" && !answered.has(f.id)).then(frame => {
+    answered.add(frame.id);
+    return frame;
+  });
+  const answered = new Set();
+  const sealed = previewReply("get_file", args, deviceId, true, key, sealAckText)(data);
+  for (const bad of [data, { ...sealed, extra: data.data }, { enc: 1, ct: "not an envelope" }]) {
+    const attempt = read("invalid");
+    answer((await message()).id, bad);
+    const ack = await attempt;
+    assert.equal(ack.code, "invalid_response");
+    assert.ok(!JSON.stringify(ack).includes(data.data));
+  }
+  const stale = read("rotated");
+  const inflight = await message();
+  await report(reader, "b".repeat(16));
+  answer(inflight.id, sealed);
+  assert.equal((await stale).code, "key_mismatch");
+  await report(reader, fp);
+  const direct = read("valid", { deviceId });
+  answer((await message()).id, sealed);
+  const delivered = await direct;
+  assert.equal(delivered.ok, true);
+  assert.deepEqual(openAckJson(key, delivered.data.ct), { type: "file.preview", command: "get_file", deviceId, ...args, data });
+  const imageArgs = { cwd, sessionId: room, entryId: "a", blockIndex: 2, binding: crypto.randomBytes(16).toString("hex") };
+  const image = read("image", { room }, imageArgs, "get_image");
+  const imageRequest = await bridge.type("command", f => f.command === "get_image");
+  const original = { entryId: "a", blockIndex: 2, data: crypto.randomBytes(196608).toString("base64") };
+  answer(imageRequest.id, previewReply("get_image", imageArgs, deviceId, true, key, sealAckText)(original));
+  assert.deepEqual(openAckJson(key, (await image).data.ct).data, original);
+  const failure = read("private-error");
+  bridge.send({ type: "command_result", room, id: (await message()).id, ok: false, code: "fs_denied", error: data.data });
+  assert.equal((await failure).code, "fs_denied");
+  assert.ok(!JSON.stringify([...reader.frames, ...admin.frames]).includes(data.data));
+  assert.equal(relay.fileCache.stats().count, 0);
+  assert.equal([...relay.rooms.dedupe.values()].some(entry => JSON.stringify(entry.result ?? null).includes(sealed.ct)), false);
+});
+
+test("a paired AttachController commits a sealed MCP field, checks concurrent edits and returns a bound file without opening Pi", async t => {
+  const attach = require("../deploy/attach.cjs");
+  const { sealAckText, openAckJson } = require("../deploy/lib/attach-launch.cjs");
+  const { once } = require("node:events");
+  const dir = fs.realpathSync(tmpDir());
+  const profile = path.join(dir, "profile");
+  const workspace = path.join(dir, "project");
+  const envPath = path.join(dir, ".env");
+  const keyFilePath = path.join(dir, "pi-remote-device.key.json");
+  const configs = path.join(workspace, ".pi");
+  const file = path.join(configs, "mcp.json");
+  fs.mkdirSync(profile);
+  fs.mkdirSync(configs, { recursive: true });
+  const secrets = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()];
+  const original = { type: "http", url: "https://example.invalid/api/" + secrets[0], timeout: 45,
+    headers: { Authorization: "Bearer " + secrets[1], "X-Private": secrets[2] } };
+  fs.writeFileSync(file, JSON.stringify({ mcpServers: { sample: original } }), { mode: 0o600 });
+  const data = crypto.randomUUID();
+  fs.writeFileSync(path.join(workspace, "notes.md"), data, { mode: 0o600 });
+  const relay = await boot({ localHost: "127.0.0.1", viewerHost: "127.0.0.1", accountsDir: path.join(dir, "accounts") });
+  let ctl;
+  t.after(async () => {
+    ctl?.shutdown();
+    await relay.close();
+    for (const root of [dir, relay.__dir]) fs.rmSync(root, { force: true, recursive: true });
+  });
+  const { conn: admin } = await authedViewer(relay);
+  t.after(() => admin.close());
+  admin.send({ type: "pair_create", id: "pair-workstation", adminToken: ADMIN_TOKEN });
+  const code = (await admin.type("ack", f => f.id === "pair-workstation")).data.code;
+  const env = { HOME: dir, PI_CODING_AGENT_DIR: profile, PI_OFFLINE: "1" };
+  const relayUrl = "ws://127.0.0.1:" + relay.localPort;
+  const status = await attach.pairMain({ pair: code, relay: relayUrl }, envPath, {
+    env, WebSocketImpl: WebSocket, writeOut() {}, writeErr() {}, timeoutMs: 3500,
+  });
+  assert.equal(status, 0);
+  const { deviceId, accountId } = attach.loadConfig(envPath, env);
+  const deviceKeys = attach.loadDeviceKeys(keyFilePath);
+  ctl = new attach.AttachController({
+    env, accountId, deviceId, relay: relayUrl, projects: [workspace], sessionAccess: "projects",
+    keyFilePath, deviceKeys, agentDir: profile, attachFile: path.join(profile, "window.json"),
+    exitHome: dir, status: false, writeOut() {}, exit() {}, WebSocketImpl: WebSocket,
+  });
+  const sent = [];
+  const originalSend = ctl.send.bind(ctl);
+  ctl.send = frame => {
+    if (["mcp_result", "command_result"].includes(frame.type)) sent.push(frame);
+    return originalSend(frame);
+  };
+  ctl.connect();
+  const timeout = Date.now() + 5000;
+  while (!relay.devices.get(deviceId)?.conn?._state.ackFp) {
+    if (Date.now() > timeout) assert.fail("The paired computer did not report its key after registration");
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  const key = ctl.archiveAckKey();
+  const viewerId = "registered-browser", viewKeys = genViewerKeys();
+  assert.ok((await registerViewer(admin, { viewerId, keys: viewKeys, id: "register" })).ok);
+  const { conn: viewer, result: hello } = await viewerKeyAuth(relay, viewerId, viewKeys);
+  t.after(() => viewer.close());
+  const accessRevision = hello.devices.find(d => d.id === deviceId).accessRevision;
+  viewer.send({ type: "ack_report", ackFp: crypto.hash("sha256", key).slice(0, 16) });
+  const confirmed = once(viewer.ws, "pong");
+  viewer.ws.ping();
+  await confirmed;
+  const target = { deviceId, workspace, accessRevision };
+  const read = async id => {
+    viewer.send({ type: "query", id, op: "mcp.servers", params: target });
+    const result = await viewer.type("result", f => f.id === id);
+    assert.equal(result.ok, true, result.error?.code);
+    return result.data;
+  };
+  const initial = await read("initial");
+  assert.equal(initial.servers[0].source, "project");
+  assert.equal(initial.servers[0].headerCount, 2);
+  const name = "sample", ifRevision = initial.revision;
+  const binding = crypto.randomBytes(16).toString("hex");
+  const replacement = crypto.randomUUID();
+  const edit = { kind: "edit", transport: "http", headers: { authorization: "Bearer " + replacement } };
+  const ct = sealAckText(key, JSON.stringify({ type: "mcp.edit", deviceId, workspace, name, ifRevision, binding, edit }));
+  const mutation = {
+    type: "mutation", op: "mcp.update", idempotencyKey: crypto.randomUUID(),
+    params: { ...target, name, ifRevision, change: { kind: "sealed", binding, body: { enc: 1, ct } } },
+  };
+  async function write(id, frame) {
+    viewer.send({ id, ...frame });
+    return viewer.type("result", f => f.id === id);
+  }
+  const result = await write("commit", mutation);
+  assert.equal(result.ok, true, result.error?.code);
+  assert.equal(result.data.changed, true);
+  assert.equal(result.data.server.headerCount, 2);
+  assert.equal(result.data.restartRequired, false);
+  const disk = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.deepEqual(disk.mcpServers.sample, { ...original, headers: { ...original.headers, Authorization: "Bearer " + replacement } });
+  assert.equal((await read("reload")).revision, result.data.revision);
+  const before = sent.length;
+  assert.deepEqual((await write("repeat", mutation)).data, result.data);
+  assert.equal(sent.length, before);
+  disk.mcpServers.sample.timeout = 77;
+  fs.writeFileSync(file, JSON.stringify(disk));
+  const change = { kind: "settings", patch: { enabled: false } };
+  const stale = await write("stale", { ...mutation, idempotencyKey: crypto.randomUUID(), params: {
+    ...target, name, ifRevision: result.data.revision, change,
+  } });
+  assert.equal(stale.error.code, "revision_conflict");
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)), disk);
+  const fileBinding = crypto.randomBytes(16).toString("hex");
+  viewer.send({ type: "command", id: "file", command: "get_file", deviceId, expectedAccessRevision: accessRevision,
+    args: { path: "notes.md", cwd: workspace, binding: fileBinding } });
+  const reply = await viewer.type("ack", f => f.id === "file");
+  assert.ok(reply.ok, reply.code);
+  const fileBody = openAckJson(key, reply.data.ct);
+  assert.equal(fileBody.binding, fileBinding);
+  assert.equal(fileBody.data.data, data);
+  assert.equal(fileBody.sessionId, null);
+  assert.equal(fileBody.cwd, workspace);
+  assert.equal(relay.fileCache.stats().count, 0);
+  const outbound = JSON.stringify([...sent, ...viewer.frames, ...admin.frames]);
+  for (const value of [...secrets, replacement, data, ct]) {
+    assert.equal(outbound.includes(value), false);
+    assert.equal(fs.readFileSync(path.join(relay.cfg.accountsDir, "operations.sqlite")).includes(value), false);
+  }
+  assert.equal(relay.rooms.map.size, 0);
 });

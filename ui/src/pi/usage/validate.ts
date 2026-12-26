@@ -1,9 +1,8 @@
 /**
  * `usage.activity.v1` snapshot validator (pure functions, tested directly with node --test).
  *
- * Callers: relay validates extension usage_snapshot before caching/forwarding; extension self-checks before sending;
- * UI may revalidate relay frames (guards against legacy relay/bad data). Besides shape, **enforces privacy red line**:
- * any sensitive key (cost / body / title / cwd / file path) at any depth rejects the entire snapshot immediately.
+ * Calendar validity and ordering are stricter than the basic wire shape.
+ * Project only valid days and reject snapshots with unexpected fields.
  */
 import {
   USAGE_ACTIVITY_VERSION,
@@ -15,6 +14,7 @@ import {
   type UsageSnapshotV1,
   type UsageTimezone,
 } from "./types.ts"
+import { usageSnapshot } from "../../relay/data/contract.generated.ts"
 import { isValidDayKey } from "./format.ts"
 import { t, tpl } from "../../i18n/index.ts"
 
@@ -108,8 +108,8 @@ export function validateUsageSnapshot(raw: unknown): UsageValidationResult {
   const hit = sensitiveKeyPath(raw)
   if (hit) return { ok: false, errors: [tpl`Snapshot contains sensitive/disallowed fields: ${hit} (only aggregate counts are allowed; must not include body/title/cwd/cost)`] }
   if (raw.v !== USAGE_ACTIVITY_VERSION) errors.push(tpl`v must be ${USAGE_ACTIVITY_VERSION}`)
-  if (!isInt(raw.generatedAt) || raw.generatedAt <= 0) errors.push(t("generatedAt must be a positive integer (ms)"))
-  if (raw.deviceId != null && typeof raw.deviceId !== "string") errors.push(t("deviceId must be a string"))
+  if (!isInt(raw.generatedAt) || raw.generatedAt <= 0 || raw.generatedAt >= Date.UTC(9999, 11, 31)) errors.push(t("generatedAt must be a positive integer (ms)"))
+  if (typeof raw.deviceId !== "string" || !raw.deviceId.trim()) errors.push(t("deviceId must be a string"))
   const tz = raw.timezone
   if (!isRecord(tz) || typeof tz.id !== "string" || !tz.id || !isSignedOffsetMinutes(tz.offsetMinutes)) {
     errors.push(t("timezone must be { id: string, offsetMinutes: int (UTC±14h, may be negative) }"))
@@ -204,18 +204,19 @@ export function validateUsageSnapshot(raw: unknown): UsageValidationResult {
         range: { firstDay: days[0]?.date ?? null, lastDay: days[days.length - 1]?.date ?? null, days: days.length },
       } as unknown as UsageSnapshotV1)
     : (raw as unknown as UsageSnapshotV1)
+  if (!usageSnapshot.is(snapshot)) return { ok: false, errors: [t("Incomplete fields")] }
   const size = new TextEncoder().encode(JSON.stringify(snapshot)).length
   if (size > USAGE_SNAPSHOT_MAX_BYTES) return { ok: false, errors: [tpl`Snapshot ${size}B exceeds limit of ${USAGE_SNAPSHOT_MAX_BYTES}B`] }
   return { ok: true, snapshot, droppedDays, warnings }
 }
 
-/** Empty snapshot (used when relay has no data / offline / legacy fallback; UI renders empty state without error). */
+/** Empty fixture for previews and unit tests. Live reads use the actual response. */
 export function piUsageEmptySnapshot(options: { deviceId?: string; timezone?: UsageTimezone; generatedAt?: number } = {}): UsageSnapshotV1 {
   const tz = options.timezone ?? { id: "local", offsetMinutes: -new Date().getTimezoneOffset() }
   return {
     v: USAGE_ACTIVITY_VERSION,
     generatedAt: options.generatedAt ?? Date.now(),
-    ...(options.deviceId ? { deviceId: options.deviceId } : null),
+    deviceId: options.deviceId ?? "preview",
     timezone: tz,
     range: { firstDay: null, lastDay: null, days: 0 },
     days: [],

@@ -1,108 +1,235 @@
-# Private team data API
+# Private team data API v2
 
-This guide covers the project, conversation and task endpoints used by the Team screen. For installation, invitations, worker enrollment and backups, see [Private team mode](90-private-team-mode.md).
+Use this contract to build a member client or a local Pi worker for a private team. [Private team setup](90-private-team-mode.md) covers deployment, the administrator screen and recovery. The team service stores readable conversations, pending work and selected file snapshots. Personal rooms use a separate service, identity and protocol.
 
-## Negotiation and access
+## Discover the contract
 
-Use the configured HTTPS origin and the `/team/v1/` prefix. Loopback HTTP is available for local testing. Read `GET info` before submitting a key and match its team ID against the selected credential. Successful `POST login` returns a session token. Use `Authorization: Bearer <session>` on authenticated requests. Keep credentials out of URLs and persistent browser storage.
+The service exposes one API under `/team/v2/`. Install matching versions of the server, web app, mobile app and workers. The server rejects v1 requests. SQLite schema versions and credential namespaces have separate lifecycles.
 
-The protocol version remains `1`. The server advertises these optional booleans in `info.capabilities`.
+Fetch `GET /team/v2/openapi.json` for the public OpenAPI 3.1 document. To export it from a checkout without a running service or a user profile, run
 
-| Flag | Enables |
+~~~sh
+npm --silent run team -- schema > team-v2.json
+~~~
+
+Each HTTP operation includes request parameters, JSON schemas, authentication and success and error envelopes. Use `x-replayable` for durable writes and `x-member-proof` for confirmation requirements. Choose at most one of the parameters in each `x-exclusive-query` list. The top-level `x-websockets` maps each channel’s send and receive directions **from the client’s perspective** to schemas in `components.schemas`. The document also defines `x-credentialKinds`, `x-rights`, `x-requiredMasks`, `x-permissionTemplates` and `x-limits`.
+
+Apply `x-maxUtf8Bytes` before JSON encoding. Text must contain Unicode scalar values and exclude NUL. `x-maxUtf16Units` measures UTF-16 code units. Trim and NFC-normalize names and titles. Names use up to 64 units and thread titles up to 120. Control and formatting characters are invalid in these labels.
+
+All HTTP paths below are relative to `/team/v2/`. Use HTTPS and WSS outside loopback. Use an explicit, trusted origin with no path, credentials, query or fragment. Never follow a redirect carrying a credential. Keep credentials out of URLs, browser storage, analytics and logs. The web app uses an in-memory session, no cookies, and stores only recent team addresses.
+
+## HTTP rules
+
+Send exactly the documented fields. Send UTF-8 `application/json` objects with POST, PATCH and DELETE, even when the object is empty. The request body limit is 200 KiB of encoded JSON, or 2,400 KiB for host enrollment. A successful operation returns HTTP 200. This example shows a first submission. All IDs here are illustrative.
+
+~~~json
+{
+  "ok": true,
+  "requestId": "00000000000000000000000000000001",
+  "data": { "id": "00000000000000000000000000000002", "state": "queued", "revision": 1 },
+  "receipt": {
+    "operationId": "33a1b833-3301-43e5-978f-eb93da0d0f5c",
+    "resourceId": "00000000000000000000000000000002",
+    "replayed": false
+  }
+}
+~~~
+
+A fresh `requestId` identifies each HTTP attempt and matches `X-Request-Id`. A client-generated `operationId` names one intended durable action across attempts. Resource IDs and server request IDs are 32 lowercase hexadecimal characters. Timestamps are Unix milliseconds. All integers must be safe JavaScript integers. A failure has this shape.
+
+~~~json
+{
+  "ok": false,
+  "requestId": "00000000000000000000000000000003",
+  "error": { "code": "slow_down", "retryable": true, "retryAfterMs": 2400 }
+}
+~~~
+
+| HTTP status | Client action |
 | --- | --- |
-| `pagedProjects` | Session pages, small task summaries, paged active tasks and bidirectional review and history pages |
-| `incrementalHistory` | Conversation tails using `after` and size-limited earlier pages |
-| `decisionRequests` | Idempotency keys on job decisions |
-| `projectRevision` | A host revision precondition on creating and deleting sessions and submitting messages |
+| 400, 405, 413, 415 | Check method, query, schema, UTF-8 limits and content type. Unknown or repeated query keys and conflicting directions are invalid. |
+| 401 | Check the key or invitation on entry. On an authenticated request, clear the login, sensitive views and drafts and cancel outstanding work on the client. |
+| 403 | Check permissions or the acting member’s confirmation key. An origin denial requires a deployment change. |
+| 404 | Discard stale data for this resource. A hidden project or an ineligible task can also return `missing`. |
+| 409 | Re-read authoritative state and ask for a fresh decision. `review_required` requires the full prompt. `queue_full` requires an active slot to become free. |
+| 429 | Wait for `retryAfterMs`. The HTTP `Retry-After` header rounds up to whole seconds. |
+| 503 | Use `error.retryable`. Retry transient reads with a bound. For eligible writes keep the original operation ID and inputs. |
 
-When a flag is absent, use the original v1 call and omit the corresponding new fields. The original `GET projects/{project}` still returns the full session list, visible file names and task data for older clients. The upgraded client avoids that endpoint.
+Verify the response shape, resource IDs, member and project scope, sequence order and receipt against each request. Retain the last verified page during a transient read error. Remove revoked content immediately and prevent later responses from restoring it.
 
-Every page and write checks the current login and project grant. The administrator role permits managing grants and viewing activity. Access to a project's content requires an explicit grant. A missing project grant returns `404 missing`. A missing action within an accessible project returns `403 forbidden`.
+## Join, authenticate and sign out
 
-## Opening a project
+1. Read `GET service` without credentials. Require `mode` equal to `team` and `version` equal to `2`. Match `team.id` to the team segment of the selected key or code before sending it.
+2. For a first sign-in, send `POST auth/claims` with `name` and `code`. The name must match the invitation after trimming, NFKC normalization and lowercasing. Save the returned candidate `key` privately. The response includes `name` and `expires`. Skip this step when using an activated key.
+3. Send `POST auth/sessions` with `key`. The first successful login atomically activates the candidate and retires its invitation. The response includes `session`, `member` and `policy.requireAdminProof`.
+4. Send `Authorization: Bearer <session>` on every member and administrator operation. `GET me` returns the current team, member and policy. Use the session token to authenticate the viewer WebSocket.
 
-Read `GET self` to obtain the member, projects, grants, host revisions and presence. When opening a project, fetch the following two resources in parallel. The paged API echoes `project` on each list, summary, snapshot and session creation receipt. Check it against the requested ID before displaying any data.
+A code lasts 24 hours. A candidate lasts at most 15 minutes and expires with the invitation if sooner. A repeated claim replaces any unactivated candidate. This lets a member recover from a lost claim response. After a successful first sign-in, reuse the saved key. A reset or a withdrawn invitation invalidates earlier candidates.
 
-| GET path | Response |
+Credentials have the form `kind.teamId.secret`. The secret is 32 random bytes encoded as unpadded base64url. Kinds are `ptm1` for a member key, `pti1` for an invitation, `pts1` for a session, `pte1` for enrollment and `pth1` for a host. The server issues these credentials except for the host key, which the worker generates and safely stores before enrollment.
+
+| Operation | Effect |
 | --- | --- |
-| `projects/{project}/sessions` | `threads` containing up to 40 session IDs, titles and update times, plus `files`, `previous` and `next` |
-| `projects/{project}/tasks` | `pending` containing the member's active job IDs, thread IDs and states, plus `pendingTotal`, `reviews.total` and `history.total` |
+| `GET me/sessions` | Up to 32 recent logins, newest first. Each entry has a public ID, platform hint, creation time, `current` and `online`. Online means a viewer socket was connected when read. |
+| `DELETE me/sessions/{sessionId}` | Send `proof` with your member key. End one of your other logins immediately. The current login and other members’ logins cannot be targeted. |
+| `DELETE auth/session` | Send `{}` to end the current login. Clear local state even if the response is lost. |
 
-Files are name and ID pairs for members with file access. Fetch a selected file through `projects/{project}/files/{file}`. The server never resolves a model-provided filesystem path.
+A member’s 33rd login displaces the oldest. A service restart ends all logins. Ending a login leaves the member key and server-side tasks intact. Reset an exposed key through an administrator.
 
-The summary covers up to 100 active jobs for the current member. Its totals also include other members' requests eligible for review and the current member's own unresolved outcomes. Prompt bodies are loaded when the task panel opens.
+## Permissions and projects
+
+Grant masks are integers from 0 to 127. Zero removes access. Every enabled bit must include its prerequisites. Administrator status allows directory management and access to activity. Project content always requires an explicit grant, including for administrators and project contacts.
+
+| Action | Bit | Required mask | Scope |
+| --- | ---: | ---: | --- |
+| `view` | 1 | 1 | Read shared conversations and committed replies |
+| `prompt` | 2 | 3 | Submit, cancel and dismiss your own unscheduled work |
+| `launch` | 4 | 7 | Create a shared conversation |
+| `files` | 8 | 9 | Read the approved snapshots |
+| `schedule` | 16 | 19 | Submit and manage your scheduled work |
+| `approve` | 32 | 35 | Decide on another member’s pending request |
+| `delete` | 64 | 65 | Remove shared conversations |
+
+The supplied templates are `none=0`, `reader=1`, `contributor=7`, `reviewer=35` and `full=127`. Store the resulting mask. Use the project’s `revision` for writes. Replacing a worker changes the revision and invalidates work addressed to the prior worker.
+
+| GET path | Data |
+| --- | --- |
+| `projects` | Paged grants for the signed-in member, with `total` and worker presence |
+| `projects/{projectId}` | The project including `bits`, `owner`, `approval` and `online`, plus allowed file IDs and names |
+| `projects/{projectId}/files/{fileId}` | The selected snapshot with `projectId`, `id`, `name` and `content` |
+| `projects/{projectId}/threads` | Session IDs, titles and update timestamps |
+| `projects/{projectId}/tasks/summary` | Active status rows and task counts without prompt text |
+
+Open the session list and task summary independently. A shared file link may only resolve to a file ID returned by this project. Ambiguous names require explicit selection. Never interpret a model-supplied path as a host filesystem operation.
+
+## Page and filter collections
+
+Collections return `items` with at most 40 rows and `page` containing nullable `next` and `previous`. Send `?before=<next>` to move forward in display order and `?after=<previous>` to go back. Boundaries are exclusive. Request one direction at a time. Keep each opaque cursor with its authenticated member, collection, parent and exact filter. Every page rechecks current authorization.
+
+Project lists sort by device and name. Threads sort by descending update time and ID. Member lists sort by descending creation time and ID. Task and audit pages sort by descending sequence. Changes can move or remove rows between requests. If a page empties, return to the prior page or restart at the beginning. Keep the selected conversation and its draft independent of the visible list page.
+
+A nonempty `q` up to 120 UTF-16 units filters projects, threads, administrative members, grants, project members and activity. Search uses literal substrings with ASCII case folding. A 32-digit hexadecimal audit query finds exact request or target IDs. Other audit queries search action identifiers, actor and related names. Avoid sending secrets in search queries.
+
+### Read a conversation
+
+Use `GET threads/{threadId}/messages?since=0` to open the latest window. Messages are displayed in ascending `seq` order. A window contains at most 40 complete messages and 512 KiB of UTF-8 message bodies. JSON escaping and the envelope add bytes. The response includes `thread` with project and thread IDs and `running` with the current task ID or null.
+
+- On a relevant change or reconnect, send `?since=<last-committed-seq>`. It returns the newest part of the interval after that sequence. Update `running` even if `items` is empty.
+- A non-null `page.next` means some earlier rows of the requested interval are absent. Mark the gap or offer earlier messages. Fetch `?before=<next>` repeatedly to reach the prior anchor. Merge by `seq`. Sequences are shared across threads, so arithmetic gaps are normal.
+- `?after=<previous>` returns the nearest newer window from an older page. Message cursors are decimal sequence strings. `before`, `after` and `since` are mutually exclusive.
+- A reply with `stopReason` equal to `length` was cut off. A continuation requires a deliberate new task. Treat only committed rows as the shared record.
+
+The web client retains one recent window and one overlap row during passive viewing, with an upper bound of 704 KiB of message bodies. If a reader scrolls back or explicitly opens earlier pages, retain their position and make gaps visible.
+
+## Durable writes and tasks
+
+Generate a unique `operationId` of 16 to 90 ASCII letters, digits, underscores or hyphens for each intent. A UUID works. Submit `projectRevision` on all four writes. Retry only with the same operation ID and original inputs. Each successful durable write returns `receipt.operationId`, `receipt.resourceId` and `receipt.replayed`. Receipt lookup is scoped to the member and operation kind. The server rechecks current authority before replay. A replay produces no additional work, audit action or refresh notification.
+
+| Operation | Additional inputs and result |
+| --- | --- |
+| `POST projects/{projectId}/threads` | Send `title`. Returns the original `id`, `projectId` and `title`. |
+| `POST threads/{threadId}/tasks` | Send `message`, optionally `due`. Returns task `id`, current `state` and `revision`, including on replay. |
+| `POST tasks/{taskId}/decisions` | Send `action` and `taskRevision`, plus `reviewId` when required. Returns the state and revision immediately after that decision, even if later transitions occurred. |
+| `DELETE threads/{threadId}` | Include `proof` when required by policy. Deletes shared messages and pending work for everyone. A replay under the same authority confirms the same deleted ID. |
+
+A member may have 100 active tasks across projects. The prompt limit is 32 KiB. `due` is a future UTC instant expressed as Unix milliseconds. Resolve local clock gaps and repeated times before submission. A scheduled task more than 15 minutes late becomes `missed`. Dispatch commits the user message. Completion commits the assistant reply, up to 192 KiB.
 
 | GET path | Visibility |
 | --- | --- |
-| `projects/{project}/active` | Current member's queued, running and awaiting-approval jobs |
-| `projects/{project}/reviews` | Other members' pending requests, with the approve permission |
-| `projects/{project}/history` | Current member's interrupted, failed, rejected or missed jobs |
+| `projects/{projectId}/tasks/active` | Your `approval`, `queued` and `running` tasks |
+| `projects/{projectId}/tasks/reviews` | Other members’ `approval` tasks if you can approve |
+| `projects/{projectId}/tasks/history` | Your `interrupted`, `failed`, `rejected` and `missed` tasks awaiting dismissal |
+| `tasks/{taskId}` | Current state, revision, timestamps and optional cause for the author or an eligible pending reviewer |
+| `tasks/{taskId}/prompt?revision=<taskRevision>` | The retained full prompt at that revision, if still authorized |
 
-Task pages return `items`, `total`, `previous` and `next`. Each page contains up to 40 rows. Task sequences descend. Sessions sort by descending update time, then descending ID, so equal timestamps have a deterministic order.
+The summary’s `total` equals the length of `pending` plus `reviews` and `history`. Task pages have their own `total`. Load only the selected section’s previews. A list item carries the prompt’s UTF-8 byte count and a preview up to 512 bytes. Before approving **or rejecting** a larger request, fetch and display the complete prompt. Verify its project, thread, revision, preview and byte count. Include its returned `reviewId` in the decision. The marker binds the full read to this reviewer, authority revision, task and task revision. A human still needs to review the text.
 
-### Moving between pages
+Keep an open review attached to its task ID even if new requests push it off the current page. On task changes, check the individual task’s status. Drop the full prompt if it disappears, changes state or is no longer authorized. Re-fetch the body only on a deliberate new read.
 
-Pass `next` as `?before=<cursor>` for older rows. Pass `previous` as `?after=<cursor>` for newer rows. A null cursor marks the end. Treat cursors as opaque and keep them with their account, project and section. Both directions exclude the boundary row and return the nearest page in display order. Duplicate cursors, conflicting directions or malformed values return `400 invalid`.
+On approval projects a different authorized member decides `approve` or `reject`. Approval moves the task to `queued`. The author can `cancel` active work or `dismiss` an unresolved outcome. Cancellation while running records `interrupted` with cause `cancelled`. A stale revision fails if the task started, ended or otherwise changed. Review the latest state before acting again.
 
-Pages are live. Newly active sessions can move to the front. A removed boundary row remains usable as a cursor. When a page empties after an action, return to its source page or the first page. Keep the selected session and its draft independent of the visible sidebar page. Clear a deleted session on its removal event or an authoritative `404`.
+The service checks author, approver, project and worker revisions at dispatch and before committing output. Credential and permission changes stop affected work. Running tasks interrupted by a worker disconnect or server restart are never dispatched automatically a second time. A cancellation cannot retract a prompt already sent to a provider.
 
-## Reading a conversation
+## Administrative workflows
 
-`GET sessions/{session}?after=0` opens the latest window. Keep the last committed message `seq` and request `?after=<seq>` on a relevant change or reconnect. The reply includes `thread`, `messages` in ascending sequence order, `running` and `more`. A change to `running` can arrive with an empty message list.
+All `admin/` operations require a current administrator login. Send the directory `version` from a current read with each change. Send `proof` containing the acting member’s own key when `policy.requireAdminProof` is true, the default. This policy also covers shared session deletion. Worker replacement and remote sign-out always require proof. A supplied key is always checked.
 
-A tail contains the newest 40 matching messages within a combined 512 KiB UTF-8 message-body budget. The JSON envelope and escaping add bytes. Complete messages are preserved. Sequences are shared across conversations, so arithmetic gaps between sequence numbers are normal.
-
-- With `more=false`, append the returned rows and retain earlier paging state.
-- With `more=true`, earlier rows in the requested interval are missing. Surface the gap or an earlier-messages control. Fetch `?before=<first-seq>&compact=1` to fill it. Continue until the previous anchor is reached or there are no earlier messages. Merge by `seq`.
-- Apply `stopReason: "length"` as a reply cutoff marker. A resumed turn requires an explicit new submission.
-
-The original `GET sessions/{session}` and `?before=<seq>` preserve their 40-row behavior. The upgraded client limits passive transcript growth to a 40-row page plus one overlap row. Earlier history remains available on demand.
-
-## Writes and retries
-
-Use a unique `request` for each intended operation. A UUID is suitable. Valid IDs contain 16–90 ASCII letters, digits, underscores or hyphens. Reuse the same ID and inputs only to recover a lost acknowledgement. For a decision that a member can make only once per job, the app combines the random job ID with the action so retries survive closing the task panel.
-
-| Method and path | Behavior |
+| Operation | Workflow |
 | --- | --- |
-| `POST projects/{project}/sessions` | Send `title` and optional `request`. Repeating the same request returns the original session. |
-| `POST sessions/{session}/messages` | Send `message`, `request` and optional `due` in Unix milliseconds. A replay returns the original job ID and current state. |
-| `POST jobs/{job}` | Send `action` with `approve`, `reject`, `cancel` or `dismiss`. With `decisionRequests`, send `request` to recover the original decision result even if the job subsequently changed state. |
-| `DELETE sessions/{session}` | The app requires the member's own key as `proof`. Verify the session before confirming a deletion. |
+| `GET admin/members` | Read `version`, activated administrator count and a page of entries including activation, grant count, invitation expiry and affected work. |
+| `POST admin/invitations` | Add `name` and privately deliver the returned single-use code. |
+| `GET admin/members/{memberId}/grants` | Fetch member details and one page of enrolled projects, including zero masks. Use `?access=granted` to list only current grants. Restart pagination when toggling this filter. |
+| `PATCH admin/members/{memberId}` | Send `active`, `role`, the member’s exact `impact` and optional `grantChanges` keyed by project ID. Submit up to 512 explicit changes. Unseen grants remain intact on active accounts. |
+| `POST admin/members/{memberId}/invitations` | Send `impact` to replace a pending invitation or reset an activated member’s key. The account retains its role and grants. |
+| `GET admin/projects` | View enrollment status, expiry, revision, contact and presence. |
+| `GET admin/projects/{projectId}/members` | List activated grant holders and the assigned owner. |
+| `PATCH admin/projects/{projectId}` | Add `projectRevision` and `ownerId`. Choose a current grant holder or null. Ownership identifies a contact and adds no grant. |
+| `POST admin/projects` | Add `device` and `name` to register a project and receive a 24-hour enrollment code. |
+| `POST admin/projects/{projectId}/enrollments` | Add `projectRevision` to replace the registration code of an unenrolled project. |
+| `POST admin/projects/{projectId}/replacements` | Add `projectRevision` and mandatory `proof`. Disconnect the old worker, stop pending work, clear grants, contact and snapshots and issue a new code. Conversations remain. |
+| `DELETE admin/projects/{projectId}` | Add `projectRevision` to retire the project. Reusing the labels creates a different project. |
+| `GET admin/audit` | Inspect ordered activity with actor, action, target, related member, directory version and request ID where available. |
 
-With `projectRevision` support, include `projectRevision` from `self.projects[].revision` when creating a session, submitting a message or deleting a session. Replacing a host increments its revision. A delayed write for the former host fails with `409 conflict` even if access to the same project ID has already been restored.
+The `impact` object includes `queued`, `running` and a work `revision`. Compare all three. A replaced task can leave both counts unchanged. On a conflict, reload before confirming again. Keep at least one active administrator with an activated key. An administrator cannot self-grant or reset their own key here. Disable an account to withdraw its invitation and clear its grants, administrator role, key and logins. Re-enabling issues a new invitation. Role and grant edits end all of that member’s logins. These changes apply to tasks authored or approved by the affected member.
 
-Each receipt is scoped to the member and operation kind. Reusing it with different inputs or a changed authority can fail with `409 conflict`. Current access and deletion checks take precedence. Replaying a receipt creates no additional audit action, queued work or refresh event. After an uncertain outcome, keep the original request ID outside any disposable task-row rendering until the action is resolved.
+Invitation creation, enrollment and administrative changes do not have durable operation receipts. If a response is lost, re-read current state. Replace an unreceived ticket as needed. The server cannot retrieve previously issued secrets.
 
-Failures retain the v1 `error` string and add `retryable`. Rate limits include `retryAfterMs` and an HTTP `Retry-After` header in seconds. The client retries a transient read once, honoring the advertised delay when it fits the request lifetime. Leaving the page cancels the wait. A write requires a deliberate retry. On `401 unauthorized` or WebSocket close code `4001`, cancel pending requests, erase the in-memory login and drafts, and ask the member to sign in again.
+## Viewer events
 
-Validate JSON before replacing any visible page. The client rejects malformed bodies, success responses carrying `error`, identity or grant mismatches, invalid totals and repeated or out-of-window sequence numbers. A failed refresh keeps the last verified page and cursor available for retry. An authoritative denial or removal clears the affected data.
+Connect to `/team/v2/events` without a query or WebSocket subprotocol. Use UTF-8 JSON text frames. Verify the server’s `hello` fields `mode=team`, `channel=viewer`, `version=2` and `teamId`. Send `authenticate` with `token` set to the session token. Wait for `ready` with `seq=0`.
 
-## WebSocket updates
+Subscribe after authentication and each selection change. Use a strictly increasing `watchId` on this connection. For the home screen use null IDs and `administration=false`. The administration screen requires an administrator and both IDs null. A thread requires its project. This example resumes a retained prefix.
 
-Connect to `/team/v1/events`, validate the `hello` team ID, send `auth` with the session token in the first client frame and wait for `ready`. Send `watch` with the current `thread` ID or null. Existing clients can continue treating every `refresh` as a broad invalidation.
+~~~json
+{
+  "type": "subscribe",
+  "watchId": 4,
+  "projectId": "00000000000000000000000000000004",
+  "threadId": "00000000000000000000000000000005",
+  "administration": false,
+  "resume": { "taskId": "00000000000000000000000000000002", "offset": 128 }
+}
+~~~
 
-| Event | Client behavior |
+Every subsequent server frame advances `seq` by exactly one, including `pulse` and obsolete acknowledgements. Verify sequence before ignoring an old watch. A gap, invalid position or unexpected target requires a new subscription on a new connection. Subscribe before reading the selected resource. Coalesce changes during a read into one follow-up. On reconnect re-read current state because event sequences restart.
+
+| Event | Client action |
 | --- | --- |
-| `refresh` with `scope: "sessions"` | Reload that project's visible session page. |
-| `refresh` with `scope: "tasks"` | Reload that project's task summary and visible task pages. |
-| `refresh` with `scope: "messages"` | Refresh the session list and the matching open thread. Skip task reads when `tasks` is false. |
-| `refresh` with `scope: "removed"` | Discard the removed thread's draft. Recheck the page, task summary and affected open conversation. |
-| `refresh` with `scope: "project"` | Revalidate the named project after an authority change affected its jobs. |
-| `refresh` with `scope: "presence"` | Refresh the member's project presence. |
-| `refresh` or `policy` with `scope: "admin"` | Only the administration view needs an update. The event carries no project content. |
-| `policy` with `revoked` | Immediately drop the listed projects, drafts and obsolete reads. Recheck `self` and retain unrelated projects. |
-| `delta` | The optional `offset` is the UTF-8 byte count before this chunk. Mark any discontinuity and use the final stored reply as authoritative. |
+| `subscribed` | Match the latest watch and selection. Check `available`. A null `preview` removes the old preview. A preview at offset zero replaces it. Otherwise append only to the same task’s exact UTF-8 byte offset. |
+| `progress` | Append `text` only for the selected project, thread, watch, task and offset. Render against the matching `running` task. The server coalesces fragments. Never count JavaScript characters as bytes. |
+| `change` | Refresh the named resource. `messages` also invalidates the thread list. Refresh the task summary and visible task pages when `tasks` is true. `removed` clears that thread and its drafts. |
+| `access` | On `revoked=true` clear that project’s views, requests, preview and drafts immediately. Refresh the project list. |
+| `pulse` | Record liveness. It carries no project data. |
 
-Ignore project updates outside the selected project except for relevant administration and presence changes. Unscoped v1 events and reconnections require a general recheck. Keep at most one in-flight read per resource and coalesce changes arriving during that read. Cancel obsolete reads on navigation. Clearing an obsolete screen also prevents delayed creation or deletion responses from changing another screen's selection.
+The remaining `change.resource` values are `projects`, `project`, `threads`, `tasks`, `logins`, `directory` and `audit`. Administrative notices carry no project content. The service resolves current access before fanout. A viewer may resume one bounded preview. The authoritative result arrives through the committed conversation.
+
+## Enroll and operate a worker
+
+Only a local, non-browser worker can call `hosts/` operations or open the worker channel. Requests with an Origin header are rejected. Verify the team via `GET service`, then call `POST hosts/inspections` with `code`. Show the returned `operator`, project, device, team, snapshot names, approval policy and proposed initial grant to the device owner.
+
+After local confirmation, generate a `pth1` host key and persist it in a private staging file. Send `POST hosts/enrollments` with `projectId`, `code`, `hostKey`, `approval`, `grantOwner` and `files`. A true `grantOwner` grants all rights and assigns the requesting administrator as contact. The local operator can decline that initial grant. If the response is lost, verify the staged key via `POST hosts/confirmations` with `projectId` and `key` before retrying enrollment.
+
+A snapshot contains a unique approved basename and UTF-8 text. The limits are 16 files, 96 KiB each and 384 KiB total. Select and inspect them locally. Hidden paths, links, common credential filenames and recognizable private key material are rejected. Manually review all content. Files are static snapshots and are excluded from automatic Pi context.
+
+Connect to `/team/v2/worker`. Verify `hello` as above with `channel=worker`. Authenticate with the host key in `token` and a fresh 32-hex `instanceId` per worker process. Keep that ID for reconnects by the same process. Verify the project ID and revision in `ready`.
+
+1. The server sends an `offer` with `taskId` and `projectRevision`. Send `claim` with the task ID. Wait for `run` or `skip`. Only `run` authorizes execution and contains the message, thread and up to 24 previous rows within 96 KiB.
+2. Run at most one task per project. Send `progress` with `taskId`, `offset` and nonempty `text`. Start at zero and advance by each fragment’s UTF-8 bytes. Keep the complete preview within 192 KiB.
+3. On `abort` stop execution and return a terminal `result`. Send a `done` result with the complete `text` and optional `stopReason` of `length`, an `interrupted` result, or a `failed` result with the documented issue. Never include raw provider errors.
+4. Wait for `settled`. A disposition of `committed` means the supplied terminal state was recorded. `failed` reports a rejected output and `discarded` reports an obsolete result. Never retry a dispatched provider call because its connection failed.
+
+Authenticate within eight seconds. Claim and abort handshakes have 15-second deadlines. Healthy running work has no model timeout. The server sends heartbeats every 25 seconds and terminates slow sockets when a pending frame would take their send backlog over 1.5 MiB. Close code 4001 requires new authentication, 4002 denotes invalid protocol and 4009 indicates a conflicting worker. Use bounded backoff on transient failures.
 
 ## Storage and verification
 
-Keep a private backup before upgrading. Opening a v1 or v2 database migrates it to schema v3 in a single transaction. The upgrade adds decision receipts and paging indexes. Backup preserves the source version. Restore accepts v1–v3 and clears receipts and old access along with the other recovery steps. A rollback to older software requires the pre-upgrade backup.
+Schema v4 migrates earlier databases transactionally. Take a private backup before upgrading. Restore rotates identity and clears authority, including old logins, grants and worker keys. Follow the [recovery procedure](90-private-team-mode.md#storage-and-recovery) to re-enroll workers and members.
 
-Run the focused suite locally with `node --test test/team-*.test.*`. The following command compares raw JSON response bytes over loopback against the legacy endpoint using 1,200 sessions, 180 pending tasks and 40 stored messages.
+Developers edit [the route table](../team/protocol/contract.mts), [models](../team/protocol/models.mts), [socket frames](../team/protocol/events.mts) and [schema helpers](../team/protocol/schema.mts). Run `node team/protocol/sync.mjs` to regenerate the standalone service JavaScript and browser TypeScript. Check that the exported wire contract, generated copies and handlers agree.
 
-```sh
-node --test --test-name-pattern='bounded project' test/team-api.test.js
-```
+~~~sh
+node team/protocol/sync.mjs --check
+node --test test/team-*.test.*
+node test/labs/team-scale.mjs --rounds 3
+~~~
 
-The fixture uses a temporary team, deterministic message sizes and an offline worker result. It also reconstructs the complete transcript from the smaller pages to check for missing or duplicated content.
+The scale lab creates a disposable database with synthetic members, grants, 55,000 tasks and 12 simultaneous loopback viewers. It validates exact streamed bytes and reports directory, queue, task-list and delivery measurements. It uses no existing team profile or model account.

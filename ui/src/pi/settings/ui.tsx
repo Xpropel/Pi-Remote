@@ -1039,18 +1039,14 @@ export {
 export {
   ProviderConfigModal,
   ModelConfigModal,
-  McpServerModal,
   ProviderModelsFetchModal,
   type ModelConfigModel,
   type ModelConfigProvider,
   type UpsertProviderPayload,
   type UpsertModelPayload,
-  type McpConfigServer,
-  type UpsertMcpServerPayload,
   type FetchedProviderModel,
   type FetchedProviderModelsResult,
   type ProviderConfigModalProps,
   type ModelConfigModalProps,
-  type McpServerModalProps,
   type ProviderModelsFetchModalProps,
 } from "./ConfigModals.tsx"

@@ -162,10 +162,10 @@ test("relayHttpBaseFromUrl and fetchRelayHealthVersion probe the remote relay or
   let fetchedUrl = "";
   const info = await fetchRelayHealthVersion(async (url) => {
     fetchedUrl = String(url);
-    return { ok: true, json: async () => ({ ok: true, version: "2.2.0", proto: 4 }) };
+    return { ok: true, json: async () => ({ ok: true, version: "2.2.0", proto: 5 }) };
   }, "http://203.0.113.10:7002");
   assert.equal(fetchedUrl, "http://203.0.113.10:7002/healthz");
-  assert.deepEqual(info, { version: "2.2.0", proto: 4 });
+  assert.deepEqual(info, { version: "2.2.0", proto: 5 });
 });
 
 test("resolveAndroidBackAction peels overlays, sub-views, panes, and phone chat before exiting", () => {
@@ -1188,7 +1188,9 @@ test("a pending socket, a second tab and a stale sign-out cannot misassociate or
   oldTab.forget("A", true);
   const current = new LoginSession(store, a);
   assert.equal(current.viewer, "B");
-  assert.equal(current.admin, "B-admin");
+  assert.equal(current.admin, "");
+  assert.equal(second.admin, "B-admin");
+  assert.ok(!store.getItem(LOGIN_KEY).includes("B-admin"));
   assert.equal(current.url, b);
   assert.equal(current.signedOutElsewhere(store.getItem(SIGN_OUT_KEY)), false);
   assert.equal(first.signedOutElsewhere(store.getItem(SIGN_OUT_KEY)), true);
@@ -1220,11 +1222,11 @@ test("legacy credentials migrate only with a matching custom profile, and a page
   assert.equal(join.url, a);
   assert.equal(join.legacyIdentityUrl, b);
   const previous = new LoginSession(store, a);
-  assert.equal(previous.admin, "legacy-admin");
+  assert.equal(previous.admin, "");
   previous.accept(b, previous.viewer);
   assert.equal(store.getItem("pi_remote_viewer_token"), null);
   assert.equal(store.getItem("pi_remote_admin_token"), null);
-  assert.equal(new LoginSession(store, a).admin, "legacy-admin");
+  assert.equal(new LoginSession(store, a).admin, "");
   writeActiveRelayUrl(a, store);
   assert.equal(new LoginSession(store, a).viewer, "");
 });

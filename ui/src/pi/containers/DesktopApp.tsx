@@ -17,7 +17,6 @@ import { useWidthValue } from "@/shell/breakpoints"
 import { useFormFactor } from "@/pi/tablet/useFormFactor"
 import { isIosNative } from "@/relay/relayEndpoint"
 import { bootInputOf, bootViewOf } from "@/pi/model/boot"
-import { sidebarSessionsOf } from "@/pi/model/sidebarSource"
 import { BootContainer } from "./BootContainer"
 import { CommandPaletteContainer } from "./CommandPaletteContainer"
 import { ComposerContainer } from "./ComposerContainer"
@@ -133,10 +132,7 @@ export function DesktopApp(props: PiAppProps & { theme?: PiTheme }) {
   )
   const p: PiContainerProps = { relay, ui, act, variant: "desktop", keyboardOpen: false }
   const extras = useDeviceOfflineExtras(p) ?? undefined
-  const sessionCount = useMemo(
-    () => sidebarSessionsOf(relay.devices, relay.rooms, relay.sessionsByDevice).length,
-    [relay.devices, relay.rooms, relay.sessionsByDevice],
-  )
+  const sessionCount = relay.sessionDirectory.sessions.length
   const boot = bootViewOf(bootInputOf(relay, sessionCount)).kind
   const session = ui.view === "session"
   const ready = boot === "ready"
@@ -206,7 +202,7 @@ export function DesktopApp(props: PiAppProps & { theme?: PiTheme }) {
     ) : boot === "connecting" || (session && !ready) ? (
       <BootContainer {...p} />
     ) : session ? (
-      <TranscriptContainer {...p} extras={extras} />
+      <TranscriptContainer key={p.relay.historyEpoch} {...p} extras={extras} />
     ) : ui.view === "new" ? (
       <NewSessionContainer {...p} />
     ) : (
@@ -227,7 +223,7 @@ export function DesktopApp(props: PiAppProps & { theme?: PiTheme }) {
       topBar={session || boot === "connecting" ? <SessionInfoContainer {...p} /> : undefined}
       statusLine={<LinkStatusContainer {...p} />}
       notice={relay.notices.length > 0 ? <NoticeContainer {...p} /> : undefined}
-      dock={session && ready ? <ComposerContainer {...p} extras={extras} /> : undefined}
+      dock={session && ready ? <ComposerContainer key={p.relay.historyEpoch} {...p} extras={extras} /> : undefined}
       pane={session && ready && (ui.pane || dualPaneMode) ? <PaneContainer {...p} /> : undefined}
       paneRail={frame.mode === "product" && session && ready && !ui.pane && !dualPaneMode ? <PaneRailContainer {...p} /> : undefined}
       overlay={

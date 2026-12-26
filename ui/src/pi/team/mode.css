@@ -32,3 +32,15 @@
 @media (max-width: 767px) {
   .pi-mode-picker button { min-height: 44px; }
 }
+
+.pi-mode-issue { max-width: 360px; padding: 20px; text-align: center; }
+.pi-mode-issue button {
+  margin-top: 12px;
+  min-height: 44px;
+  padding: 8px 20px;
+  border: 1px solid var(--cw-border);
+  background: var(--cw-surface);
+  color: var(--cw-text);
+  border-radius: 12px;
+  cursor: pointer;
+}

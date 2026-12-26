@@ -1,3 +1,4 @@
+import { emptyData, historyGrant, viewerHello } from "./personalFrames"
 import { expect, test, type Page, type WebSocketRoute } from "@playwright/test"
 
 const deviceId = "home"
@@ -7,7 +8,7 @@ const draft = "Keep these private notes"
 const composer = (page: Page) => page.locator('textarea[data-cw-id="pi-composer-input"]')
 const chosen = (page: Page) => page.evaluate(() => sessionStorage.getItem("pi_room"))
 const room = (id: string, online: boolean) => ({
-  id, label: id, name: id, online, deviceId, accountId: "admin", cwd: "/same/project",
+  id, label: id, name: id, online, busy: false, deviceId, accountId: "admin", cwd: "/same/project",
 })
 
 // The browser may authenticate between the two Pi processes. Hold that
@@ -16,7 +17,7 @@ for (const action of ["wait", "reload", "offline", "choose another"] as const) {
   test("the selected Pi rejoins last after a relay restart — " + action, async ({ page }) => {
     const subscriptions: string[] = []
     const commands: { room: string; text: string }[] = []
-    const devices = [{ id: deviceId, name: "Private computer", online: true, platform: "linux" }]
+    const devices = [{ ...historyGrant, id: deviceId, name: "Private computer", online: true, platform: "linux" }]
     const both = [room(peer, true), room(active, true)]
     let rooms = [room(active, true)]
     let current: WebSocketRoute
@@ -29,10 +30,10 @@ for (const action of ["wait", "reload", "offline", "choose another"] as const) {
         if (msg.type === "auth") {
           logins++
           current = ws
-          send(ws, { type: "auth_result", ok: true, proto: 4, accountId: "admin", boot: "relay" + logins,
-            caps: ["err.v4", "sync.v3", "device.token", "msg.cid"], devices, rooms })
-        } else if (msg.type === "get_sessions") {
-          send(ws, { type: "session_list", id, deviceId, sessions: [], truncated: false })
+          send(ws, { ...viewerHello, boot: "relay" + logins,
+            caps: ["err.v5", "sync.v3", "device.token", "msg.cid"], devices, rooms })
+        } else if (msg.type === "query") {
+          send(ws, emptyData(msg))
         } else if (msg.type === "subscribe") {
           const found = rooms.find(r => r.id === msg.room)
           subscriptions.push(msg.room)
@@ -68,7 +69,9 @@ for (const action of ["wait", "reload", "offline", "choose another"] as const) {
       await composer(page).fill("A different draft")
     }
     rooms = both
-    send(current!, { type: "room_list", devices, rooms })
+    send(current!, { type: "update", op: "roster", data: {
+      kind: "snapshot", rosterRev: 2, devices, rooms, inbox: [], cleanupPending: false,
+    } })
     const target = action === "choose another" ? peer : active
     const text = target === peer ? "A different draft" : draft
     await expect.poll(() => subscriptions.at(-1)).toBe(target)
@@ -124,7 +127,7 @@ for (const scenario of [
       ws.onMessage(raw => {
         const frame = JSON.parse(String(raw))
         if (frame.type === "auth") ws.send(JSON.stringify({
-          type: "auth_result", ok: true, proto: 4, boot: "home", accountId: "admin", caps: [], devices: [], rooms: [],
+          ...viewerHello, boot: "home", caps: [], devices: [], rooms: [],
         }))
       })
     })
@@ -141,14 +144,15 @@ for (const scenario of [
 }
 
 const libraryEntry = (id: string) => ({
-  id, name: "Notes on " + id, path: "/sessions/" + id + ".jsonl", cwd: "/same/project", messageCount: 3, updatedAt: Date.now(),
+  id, fileRevision: "entry-1", parentSession: null, firstMessage: null, sizeBytes: 1, active: false, online: false,
+  name: "Notes on " + id, path: "/sessions/" + id + ".jsonl", cwd: "/same/project", messageCount: 3, updatedAt: Date.now(),
 })
 const savedRow = (page: Page, id: string) => page.locator('[data-pi-row-key="' + id + '"]').first()
 
 // Keep a saved session distinct from the live room. Both servers use the same
 // device and account identifiers, exactly as two private installations can.
 async function openLibrary(page: Page) {
-  const devices = [{ id: deviceId, name: "Home", online: true, platform: "linux" }]
+  const devices = [{ ...historyGrant, id: deviceId, name: "Home", online: true, platform: "linux" }]
   const rooms = [room(active, true)]
   const next: ((reply: object) => void)[] = []
   let current: WebSocketRoute
@@ -160,10 +164,13 @@ async function openLibrary(page: Page) {
       const id = frame.id
       if (frame.type === "auth") {
         current = ws
-        send({ type: "auth_result", ok: true, proto: 4, accountId: "admin", boot: ws.url(),
-          caps: ["err.v4", "sync.v3", "device.token", "msg.cid"], devices, rooms })
-      } else if (frame.type === "get_sessions") {
-        const reply = (body: object) => send({ type: "session_list", id, deviceId, truncated: false, ...body })
+        send({ ...viewerHello, boot: ws.url(),
+          caps: ["err.v5", "sync.v3", "device.token", "msg.cid"], devices, rooms })
+      } else if (frame.type === "query") {
+        if (frame.op !== "sessions.list") return send(emptyData(frame))
+        const reply = (body: object) => send({ type: "result", op: frame.op, id, ok: true, data: {
+          deviceId, kind: "page", revision: "a".repeat(16), total: 1, nextCursor: null, truncated: false, ...body,
+        } })
         if (first) {
           first = false
           reply({ sessions: [libraryEntry("first")] })
@@ -181,7 +188,9 @@ async function openLibrary(page: Page) {
   await page.getByRole("button", { name: "Connect", exact: true }).click()
   await expect(savedRow(page, "first")).toBeVisible()
   const refresh = (libraryRev: number) => current.send(JSON.stringify({
-    type: "room_list", devices: [{ ...devices[0], libraryRev }], rooms,
+    type: "update", op: "roster", data: {
+      kind: "snapshot", rosterRev: libraryRev, devices: [{ ...devices[0], libraryRev }], rooms, inbox: [], cleanupPending: false,
+    },
   }))
   const read = async () => {
     await expect.poll(() => next.length).toBeGreaterThan(0)
@@ -211,11 +220,14 @@ test("switching relays clears the previous sidebar before the new index arrives"
 })
 
 for (const invalid of ["non-array sessions", "wrong device"]) {
-  test("an invalid legacy index keeps the last good list and can recover — " + invalid, async ({ page }) => {
+  test("an invalid v5 index keeps the last good list and can recover — " + invalid, async ({ page }) => {
     const { refresh, read } = await openLibrary(page)
     refresh(2)
-    const reply = await read()
-    reply(invalid === "wrong device" ? { deviceId: "away", sessions: [libraryEntry("foreign")] } : { sessions: {} })
+    // The conditional request and its one clean rebuild both fail.
+    for (let i = 0; i < 2; i++) {
+      const reply = await read()
+      reply(invalid === "wrong device" ? { deviceId: "away", sessions: [libraryEntry("foreign")] } : { sessions: {} })
+    }
     await expect(page.getByText("Incomplete server response. Please try again.").first()).toBeVisible()
     await expect(savedRow(page, "first")).toBeVisible()
     await expect(savedRow(page, "foreign")).toHaveCount(0)

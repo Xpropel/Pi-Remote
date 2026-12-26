@@ -29,6 +29,11 @@ const VENDOR_GROUPS = [
   },
   { name: "vendor-lucide", test: /node_modules[\\/]lucide-react[\\/]/ },
   { name: "vendor-marked", test: /node_modules[\\/]marked[\\/]/ },
+  // Shared endpoint helpers and appearance preferences must stay separate
+  // from the personal connection lifecycle. The transcript is only needed
+  // when a conversation can actually open.
+  { name: "mode-shared", test: /[\\/]src[\\/](?:relay[\\/](?:credentials|relayEndpoint|schedule)|pi[\\/]model[\\/]prefs)\.ts$/ },
+  { name: "shared-transcript", test: /[\\/]src[\\/]conversation[\\/]remoteImage\.ts$/ },
   // Separate relay protocol / crypto / transcript layer into a stable chunk so UI edits don't bust protocol cache and PiApp entry stays < 900KB
   { name: "pi-relay", test: /[\\/]src[\\/]relay[\\/]/ },
   // Note: do NOT add a `/node_modules[\\/]/` catch-all -- dynamic-import shiki grammars also live in node_modules,
@@ -75,8 +80,22 @@ function inlineEntryForFile(htmlName: string): Plugin {
   }
 }
 
+// Supply the hashed filename without initiating a download. A member can
+// prepare the Personal entry on focus or pointer intent from the Team page.
+function personalEntryHint(): Plugin {
+  return {
+    name: "pi-personal-entry-hint",
+    apply: "build",
+    transformIndexHtml(_html, { bundle }) {
+      const entry = Object.values(bundle ?? {}).find(item => item.type === "chunk" && item.name === "PiApp")
+      if (!entry) return
+      return [{ tag: "meta", attrs: { name: "pi-personal-entry", content: entry.fileName }, injectTo: "head" }]
+    },
+  }
+}
+
 export default defineConfig({
-  plugins: [...(gallery ? [] : [piI18n()]), react(), tailwindcss(), ...(gallery ? [inlineEntryForFile("gallery.html")] : [])],
+  plugins: [...(gallery ? [] : [piI18n(), personalEntryHint()]), react(), tailwindcss(), ...(gallery ? [inlineEntryForFile("gallery.html")] : [])],
   // Use relative paths for gallery output so it opens from file:// (CLI --base still takes precedence)
   ...(gallery ? { base: "./" } : {}),
   resolve: {

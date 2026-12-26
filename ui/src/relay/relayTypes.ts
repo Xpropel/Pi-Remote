@@ -55,7 +55,11 @@ export type RoomCryptoEntry = {
 }
 
 export type SessionRecordInput = {
+  firstMessageEnc?: string | null
+  accessRevision?: string
   id: string
+  fileRevision?: string | null
+  clearedAt?: number
   deviceId?: string
   path?: string
   cwd?: string

@@ -56,18 +56,18 @@ export function useRelaySwitchSync(roomId: string, roomRef: MutableRefObject<str
   const noteSwitchReport = (room: string, event: unknown) => {
     if (!room) return
     const switches = extStatusSwitchesOf(event as { switches?: unknown })
-    if (switches === null && event !== null && typeof event === "object" && "switches" in (event as Record<string, unknown>)) return
+    if (!switches) return
     const adopted: AdoptedSwitchValues = {}
     {
       const entry = dialogSyncRef.current.get(room) ?? switchSyncEntryInit()
       const next = switchSyncOnReport(
         entry,
-        switches ? String(switches.dialogRemoteAnswer) : null,
+        String(switches.dialogRemoteAnswer),
         String(legacyStyleOf(readLegacyRaw()).dialogRemoteAnswer),
       )
       dialogSyncRef.current.set(room, next.entry)
-      if (next.adopt !== null && switches) adopted.dialogRemoteAnswer = switches.dialogRemoteAnswer
-      if (next.adopt !== null && switches && legacyStyleOf(readLegacyRaw()).dialogRemoteAnswer !== switches.dialogRemoteAnswer) {
+      if (next.adopt !== null) adopted.dialogRemoteAnswer = switches.dialogRemoteAnswer
+      if (next.adopt !== null && legacyStyleOf(readLegacyRaw()).dialogRemoteAnswer !== switches.dialogRemoteAnswer) {
         saveLegacyStyle({ dialogRemoteAnswer: switches.dialogRemoteAnswer })
       }
     }
@@ -76,15 +76,15 @@ export function useRelaySwitchSync(roomId: string, roomRef: MutableRefObject<str
       const cur = askGatePrefsOf(readLegacyRaw())
       const next = switchSyncOnReport(
         entry,
-        switches ? String(switches.approvalGate.enabled) + "|" + switches.approvalGate.tier : null,
+        String(switches.approvalGate.enabled) + "|" + switches.approvalGate.tier,
         String(cur.approvalGateEnabled) + "|" + cur.approvalGateTier,
       )
       gateSyncRef.current.set(room, next.entry)
-      if (next.adopt !== null && switches) {
+      if (next.adopt !== null) {
         adopted.approvalGateEnabled = switches.approvalGate.enabled
         adopted.approvalGateTier = switches.approvalGate.tier
       }
-      if (next.adopt !== null && switches) {
+      if (next.adopt !== null) {
         if (cur.approvalGateEnabled !== switches.approvalGate.enabled || cur.approvalGateTier !== switches.approvalGate.tier) {
           saveLegacyStyle({ approvalGateEnabled: switches.approvalGate.enabled, approvalGateTier: switches.approvalGate.tier as PiApprovalGateTier })
         }
@@ -94,16 +94,16 @@ export function useRelaySwitchSync(roomId: string, roomRef: MutableRefObject<str
       const entry = askSyncRef.current.get(room) ?? switchSyncEntryInit()
       const next = switchSyncOnReport(
         entry,
-        switches ? String(switches.askUserEnabled) : null,
+        String(switches.askUserEnabled),
         String(askGatePrefsOf(readLegacyRaw()).askUserEnabled),
       )
       askSyncRef.current.set(room, next.entry)
-      if (next.adopt !== null && switches) adopted.askUserEnabled = switches.askUserEnabled
-      if (next.adopt !== null && switches && askGatePrefsOf(readLegacyRaw()).askUserEnabled !== switches.askUserEnabled) {
+      if (next.adopt !== null) adopted.askUserEnabled = switches.askUserEnabled
+      if (next.adopt !== null && askGatePrefsOf(readLegacyRaw()).askUserEnabled !== switches.askUserEnabled) {
         saveLegacyStyle({ askUserEnabled: switches.askUserEnabled })
       }
     }
-    if (switches && Object.keys(adopted).length) {
+    if (Object.keys(adopted).length) {
       const sig = JSON.stringify(adopted)
       if (sig !== adoptedSwitchesSigRef.current) {
         adoptedSwitchesSigRef.current = sig

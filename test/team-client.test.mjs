@@ -8,6 +8,8 @@ import { parseRelayInput, saveServerProfile } from "../ui/src/relay/relayEndpoin
 import { changeRelayAddress } from "../ui/src/relay/loginForm.ts"
 import { adjust, enterTeam, has, rights, TeamClient, TeamError, teamOrigin } from "../ui/src/pi/team/api.ts"
 import access from "../team/access.js"
+import { appendProgress, TeamPreview } from "../ui/src/pi/team/stream.ts"
+import { plainParagraph, replySections } from "../ui/src/pi/team/sections.ts"
 
 test("the private team address uses HTTPS except for explicit local HTTP, and accepts the team landing link", () => {
   for (const [input, expected] of [
@@ -62,28 +64,31 @@ test("all team credential kinds are refused by personal addresses, viewer profil
 })
 
 test("drafts follow one in-memory login, cannot settle a newer request and do not survive access removal", () => {
-  const a = new TeamClient("https://team.example", "one", "session-a")
-  const b = new TeamClient("https://team.example", "one", "session-b")
-  const draft = { scheduled: false, due: "", message: "unsent", request: "new" }
-  a.drafts.put("primary", "sessions/1", draft)
-  a.drafts.put("secondary", "sessions/2", draft)
-  assert.equal(b.drafts.get("sessions/1").message, "")
-  a.drafts.settle("sessions/1", "old", true)
-  assert.equal(a.drafts.get("sessions/1").message, "unsent")
+  const a = new TeamClient("https://team.example", "one", "session-a", member, true)
+  const b = new TeamClient("https://team.example", "one", "session-b", member, true)
+  const draft = { scheduled: false, due: "", message: "unsent", operationId: "new" }
+  a.drafts.put("primary", 2, "thread-1", draft)
+  a.drafts.put("secondary", 1, "thread-2", draft)
+  assert.equal(b.drafts.get("thread-1").message, "")
+  a.drafts.settle("thread-1", "old", true)
+  assert.equal(a.drafts.get("thread-1").message, "unsent")
   a.drafts.prune(project => project === "primary")
-  assert.equal(a.drafts.get("sessions/2").message, "")
+  assert.equal(a.drafts.get("thread-2").message, "")
   a.close(false)
-  assert.equal(a.drafts.get("sessions/1").message, "")
+  assert.equal(a.drafts.get("thread-1").message, "")
   b.close(false)
 })
 
 async function endpoint(t, serve) {
   const server = createServer((req, res) => {
     req.resume()
-    serve(req, (status, body) => {
-      res.writeHead(status, { "Content-Type": "application/json" })
-      res.end(JSON.stringify(body))
-    }, res)
+    const send = (status, data, receipt) => {
+      const requestId = access.opaqueId()
+      res.writeHead(status, { "Content-Type": "application/json", "X-Request-Id": requestId })
+      res.end(JSON.stringify(status === 200 ? { ok: true, requestId, data, receipt } :
+        { ok: false, requestId, error: data }))
+    }
+    serve(req, send, res)
   })
   server.listen(0, "127.0.0.1")
   await once(server, "listening")
@@ -94,221 +99,245 @@ async function endpoint(t, serve) {
   return "http://127.0.0.1:" + server.address().port
 }
 
+const team = { id: access.opaqueId(), name: "Team" }
 const member = { id: access.opaqueId(), name: "Owner", revision: 1, role: "admin" }
-const thread = { id: access.opaqueId(), title: "Test", project: access.opaqueId() }
-const message = seq => ({ seq, created: 1700000000000, body: "text", author: "Owner", role: "user", job: access.opaqueId() })
-
-test("a legacy v1 service receives the original session paths and mutation fields", async t => {
-  const id = access.opaqueId()
-  const session = access.issue("session", id)
-  const calls = []
-  const origin = await endpoint(t, (req, send) => {
-    const path = req.url.slice("/team/v1/".length)
-    calls.push(path)
-    if (path === "info") return send(200, { mode: "team", version: 1, id })
-    if (path === "login") return send(200, { session, member })
-    send(200, { thread, messages: [], running: null, more: false })
-  })
-  const signal = new AbortController().signal
-  const client = await enterTeam(origin, access.issue("member", id), null, signal)
+const thread = { id: access.opaqueId(), title: "Test", projectId: access.opaqueId() }
+const message = seq => ({ seq, created: 1700000000000, body: "text", author: "Owner", role: "user", taskId: access.opaqueId() })
+const page = { next: null, previous: null }
+const service = { mode: "team", version: 2, team }
+const key = access.issue("member", team.id)
+const session = access.issue("session", team.id)
+const policy = { requireAdminProof: true }
+const unavailable = { code: "unavailable", retryable: true }
+const signal = new AbortController().signal
+const clientAt = (t, origin) => {
+  const client = new TeamClient(origin, team.id, session, member, true)
   t.after(() => client.close(false))
-  const path = "sessions/" + thread.id
-  await client.history(path, { messages: [{ seq: 3 }] }, signal)
-  await client.earlier(path, 2, signal)
-  assert.deepEqual(calls, ["info", "login", path, path + "?before=2"])
-  assert.deepEqual(client.forProject({ revision: 2 }, { title: "Test" }), { title: "Test" })
-  assert.deepEqual(client.capabilities, {})
+  return client
+}
+
+test("a single version and origin are verified before sending a member credential", async t => {
+  const calls = []
+  let hello = { ...service, version: 1 }
+  const origin = await endpoint(t, (req, send) => {
+    const path = new URL(req.url, "http://127.0.0.1").pathname
+    calls.push(req.method + " " + path)
+    if (path === "/team/v2/service") return send(200, hello)
+    if (path === "/team/v2/auth/sessions") return send(200, { session, member, policy })
+    send(200, { thread, items: [], running: null, page })
+  })
+  await assert.rejects(enterTeam(origin, key, null, signal), { message: "wrong_service" })
+  assert.deepEqual(calls, ["GET /team/v2/service"])
+  hello = { ...service, team: { ...team, id: access.opaqueId() } }
+  await assert.rejects(enterTeam(origin, key, null, signal), { message: "wrong_team" })
+  assert.equal(calls.length, 2)
+  hello = service
+  const client = await enterTeam(origin, key, null, signal)
+  t.after(() => client.close(false))
+  await client.history(thread.id, undefined, signal, thread.projectId)
+  await client.earlier(thread.id, 2, signal, thread.projectId)
+  assert.deepEqual(calls.slice(2), [
+    "GET /team/v2/service", "POST /team/v2/auth/sessions",
+    "GET /team/v2/threads/" + thread.id + "/messages", "GET /team/v2/threads/" + thread.id + "/messages",
+  ])
 })
 
-test("history keeps one boundary row after exactly one page and leaves larger gaps explicit", async t => {
+test("history keeps a boundary row after exactly one page and leaves larger gaps explicit", async t => {
   const calls = []
   let end = 80
   let running = null
   const origin = await endpoint(t, (req, send) => {
-    const after = Number(new URL(req.url, "http://127.0.0.1").searchParams.get("after"))
-    calls.push(after)
-    const messages = Array.from({ length: (end - after) / 2 }, (_, i) => message(after + 2 * (i + 1)))
-    const more = messages.length > 40
-    send(200, { thread, messages: messages.slice(-40), running, more })
+    const since = Number(new URL(req.url, "http://127.0.0.1").searchParams.get("since"))
+    calls.push(since)
+    const all = Array.from({ length: (end - since) / 2 }, (_, i) => message(since + 2 * (i + 1)))
+    const items = all.slice(-40)
+    send(200, { thread, items, running, page: { previous: null, next: all.length > 40 ? String(items[0].seq) : null } })
   })
-  const client = new TeamClient(origin, "test", "local", { incrementalHistory: true, projectRevision: true })
-  t.after(() => client.close(false))
-  const signal = new AbortController().signal
-  const path = "sessions/" + thread.id
-  const first = await client.history(path, undefined, signal)
+  const client = clientAt(t, origin)
+  const history = previous => client.history(thread.id, previous, signal, thread.projectId)
+  const first = await history()
   assert.equal(first.messages.length, 40)
   end = 160
-  const second = await client.history(path, first, signal)
+  const second = await history(first)
   assert.equal(second.messages.length, 41)
   assert.equal(second.messages[0], first.messages.at(-1))
   assert(second.more)
-  assert.equal(await client.history(path, second, signal), second)
+  assert.equal(await history(second), second)
   running = access.opaqueId()
-  const changed = await client.history(path, second, signal)
+  const changed = await history(second)
   assert.equal(changed.running, running)
   end = 242
-  const gap = await client.history(path, changed, signal)
+  const gap = await history(changed)
   assert.equal(gap.messages[0].seq, 164)
   assert.equal(gap.messages.length, 40)
   assert(gap.more)
   assert.deepEqual(calls, [0, 80, 160, 160, 160])
-  assert.deepEqual(client.forProject({ revision: 2 }, { title: "Test" }), { title: "Test", projectRevision: 2 })
 })
 
-test("only transient reads retry automatically and rate errors retain their recovery delay", async t => {
+test("only transient reads retry automatically and rate errors retain delay and request ID", async t => {
   const hits = {}
-  const self = { team: { id: access.opaqueId(), name: "Team" }, member, projects: [] }
   const origin = await endpoint(t, (req, send) => {
     const path = req.url.split("/").at(-1)
     hits[path] = (hits[path] || 0) + 1
-    if (path === "limited") return send(429, { error: "slow_down", retryable: true, retryAfterMs: 57000 })
-    if (hits[path] === 1) return send(503, { error: "unavailable", retryable: true })
-    send(200, self)
+    if (path === "projects") return send(429, { code: "slow_down", retryable: true, retryAfterMs: 57000 })
+    if (hits[path] === 1) return send(503, unavailable)
+    send(200, { team, member, policy })
   })
-  const client = new TeamClient(origin, self.team.id, "local")
-  t.after(() => client.close(false))
-  assert.deepEqual(await client.call("self"), self)
-  await assert.rejects(client.call("decision", { action: "approve", request: "same-decision-id" }),
-    err => err instanceof TeamError && err.status === 503 && err.retryable)
-  await assert.rejects(client.call("limited"), err => err instanceof TeamError && err.message === "slow_down" &&
-    err.status === 429 && err.retryable && err.retryAfterMs === 57000)
-  assert.deepEqual(hits, { self: 2, decision: 1, limited: 1 })
+  const client = clientAt(t, origin)
+  assert.deepEqual(await client.read("me", {}), { team, member, policy })
+  await assert.rejects(client.write("decideTask", { taskId: access.opaqueId() }, {
+    action: "approve", projectRevision: 1, taskRevision: 1, operationId: access.opaqueId(),
+  }), err => err instanceof TeamError && err.status === 503 && err.retryable)
+  await assert.rejects(client.read("projects", {}), err => err instanceof TeamError && err.message === "slow_down" &&
+    err.status === 429 && err.retryAfterMs === 57000 && /^[a-f0-9]{32}$/.test(err.requestId))
+  assert.deepEqual(hits, { me: 2, decisions: 1, projects: 1 })
 })
 
-test("leaving one view aborts its request, then signing out cancels all remaining reads", async t => {
-  const pending = new Map(["first", "second"].map(path => [path, Promise.withResolvers()]))
+test("leaving a view aborts its request then signing out cancels every remaining read", async t => {
+  const pending = new Map(["me", "projects"].map(path => [path, Promise.withResolvers()]))
   const origin = await endpoint(t, (req, _send, res) => {
     pending.get(req.url.split("/").at(-1)).resolve({ closed: once(res, "close", { signal: AbortSignal.timeout(5000) }) })
   })
-  const client = new TeamClient(origin, "test", "local")
-  t.after(() => client.close(false))
+  const client = clientAt(t, origin)
   const controller = new AbortController()
-  const first = assert.rejects(client.call("first", undefined, "GET", controller.signal), { name: "AbortError" })
-  const second = assert.rejects(client.call("second"), { name: "AbortError" })
+  const first = assert.rejects(client.read("me", {}, {}, controller.signal), { name: "AbortError" })
+  const second = assert.rejects(client.read("projects", {}), { name: "AbortError" })
   const [one, two] = await Promise.all([...pending.values()].map(entry => entry.promise))
   controller.abort()
   await Promise.all([first, one.closed])
   assert(client.active)
   client.close(false)
   await Promise.all([second, two.closed])
-  await assert.rejects(client.call("self"), new TeamError("unauthorized"))
+  await assert.rejects(client.read("me", {}), new TeamError("unauthorized"))
 })
 
-test("the client rejects malformed login metadata and 200 responses carrying an error", async t => {
-  const team = access.opaqueId()
-  const key = access.issue("member", team)
-  const session = access.issue("session", team)
-  const info = { mode: "team", version: 1, id: team }
-  let hello = info, response = {}
+test("malformed login metadata and mixed success/error objects cannot create a session", async t => {
+  let hello = { ...service, capabilities: {} }, response = {}
   let logins = 0
   const origin = await endpoint(t, (req, send) => {
-    if (req.url.endsWith("/info")) return send(200, hello)
+    if (req.url.endsWith("/service")) return send(200, hello)
     logins++
     send(200, response)
   })
-  const enter = () => enterTeam(origin, key, null, new AbortController().signal)
+  const enter = () => enterTeam(origin, key, null, signal)
   const invalid = err => err instanceof TeamError && err.message === "wrong_service"
-  hello = { ...info, capabilities: { pagedProjects: "yes" } }
   await assert.rejects(enter, invalid)
   assert.equal(logins, 0)
-  hello = info
+  hello = service
   for (const bad of [
-    {}, { session }, { session, member: { ...member, role: "visitor" } },
-    { session, member: { ...member, revision: 0 } }, { session: access.issue("member", team), member },
-    { session: access.issue("session", access.opaqueId()), member }, { session: "pts1." + team + ".invalid", member },
+    {}, { session }, { session, member: { ...member, role: "visitor" } }, { session, member, error: "bad_key" },
+    { session, member: { ...member, revision: 0 } }, { session: access.issue("member", team.id), member },
+    { session: access.issue("session", access.opaqueId()), member }, { session: "pts1." + team.id + ".invalid", member },
   ]) {
-    response = bad
+    response = { policy, ...bad }
     await assert.rejects(enter, invalid)
   }
-  response = { session, member, error: "bad_key" }
-  await assert.rejects(enter, err => err instanceof TeamError && err.status === 200 && err.message === "bad_key")
 })
 
 test("runtime validation refuses wrong identities, impossible grants, mixed pages and invalid tails", async t => {
-  const team = access.opaqueId()
   const wrong = access.opaqueId()
   let payload
   const origin = await endpoint(t, (_req, send) => send(200, payload))
-  const client = new TeamClient(origin, team, "local", { pagedProjects: true, incrementalHistory: true }, member)
-  t.after(() => client.close(false))
-  const signal = new AbortController().signal
+  const client = clientAt(t, origin)
   const invalid = err => err instanceof TeamError && err.message === "invalid_response"
-  async function reject(path, ...values) {
+  async function reject(operation, params, ...values) {
     for (const value of values) {
       payload = value
-      await assert.rejects(client.call(path), invalid, path)
+      await assert.rejects(client.read(operation, params), invalid, operation)
     }
   }
-  const p = { id: thread.project, device: "Desk", name: "Demo", revision: 1, online: true, approval: true, bits: 35 }
-  const self = { team: { id: team, name: "Team" }, member, projects: [p] }
-  payload = self
-  assert.deepEqual(await client.call("self"), self)
-  await reject("self", {}, null, [], { ...self, member: { ...member, id: wrong } },
-    { ...self, member: { ...member, role: "member" } }, { ...self, member: { ...member, revision: 2 } },
-    { ...self, team: { ...self.team, id: wrong } }, { ...self, projects: [p, p] },
-    { ...self, projects: [{ ...p, bits: 32 }] }, { ...self, projects: [{ ...p, bits: 255 }] },
-    { ...self, projects: [{ ...p, online: 1 }] })
-  const entry = { ...member, active: true, activated: true, queued: 0, running: 0, expires: null, grants: { [p.id]: 35 } }
-  const roster = { version: 1, members: [entry], projects: [{ ...p, expires: null, enrolled: true }] }
+  const p = { id: thread.projectId, device: "Desk", name: "Demo", revision: 1, online: true, approval: true, bits: 35, owner: null }
+  const me = { team, member, policy }
+  const params = { projectId: p.id }
+  const projects = { items: [p], total: 1, reviews: 0, page }
+  payload = me
+  assert.deepEqual(await client.read("me", {}), me)
+  await reject("me", {}, {}, null, [], { ...me, member: { ...member, id: wrong } },
+    { ...me, member: { ...member, role: "member" } }, { ...me, member: { ...member, revision: 2 } },
+    { ...me, team: { ...team, id: wrong } })
+  payload = { ...projects, reviews: 2, items: [{ ...p, reviews: 2 }] }
+  assert.deepEqual(await client.read("projects", {}, { reviews: "pending" }), payload)
+  await reject("projects", {}, { ...projects, items: [p, p] }, { ...projects, items: [{ ...p, bits: 32 }] },
+    { ...projects, reviews: 1 }, { ...projects, items: [{ ...p, reviews: 2 }] },
+    { ...projects, reviews: 1, items: [{ ...p, bits: 1, reviews: 1 }] },
+    { ...projects, reviews: 1, items: [{ ...p, approval: false, reviews: 1 }] },
+    { ...projects, items: [{ ...p, bits: 255 }] }, { ...projects, items: [{ ...p, online: 1 }] })
+  await reject("project", params, { project: { ...p, reviewerAvailable: null }, files: [] },
+    { project: { ...p, bits: 1, reviewerAvailable: true }, files: [] })
+  const entry = { ...member, active: true, activated: true, grantCount: 1, expires: null, impact: { queued: 0, running: 0, revision: 1 } }
+  const roster = { version: 1, administrators: 1, items: [entry], page }
   payload = roster
-  assert.deepEqual(await client.call("members"), roster)
-  await reject("members", {}, { ...roster, members: [{ ...entry, grants: { [p.id]: 2 } }] },
-    { ...roster, members: [{ ...entry, running: -1 }] })
-  const path = "projects/" + p.id
+  assert.deepEqual(await client.read("members", {}), roster)
+  await reject("members", {}, { ...roster, items: [{ ...entry, grantCount: -1 }] }, { ...roster, administrators: 0 })
   const row = { id: thread.id, title: "One", updated: 1700000000000 }
-  const page = { project: p.id, threads: [row], files: [], previous: null, next: null }
-  payload = page
-  assert.deepEqual(await client.call(path + "/sessions"), page)
-  await reject(path + "/sessions", {}, { ...page, project: wrong }, { ...page, files: null },
-    { ...page, threads: [row, row] }, { ...page, next: "bad" },
-    { ...page, threads: [row, { ...row, id: wrong, updated: row.updated + 1 }] })
-  const job = { id: access.opaqueId(), thread: thread.id, state: "queued" }
-  const summary = { project: p.id, pending: [job], pendingTotal: 1, reviews: { total: 0 }, history: { total: 0 } }
+  const threads = { ...params, items: [row], page }
+  payload = threads
+  assert.deepEqual(await client.read("threads", params), threads)
+  await reject("threads", params, {}, { ...threads, projectId: wrong }, { ...threads, page: null },
+    { ...threads, items: [row, row] }, { ...threads, page: { ...page, next: "../bad" } },
+    { ...threads, items: [row, { ...row, id: wrong, updated: row.updated + 1 }] })
+  const job = { id: access.opaqueId(), threadId: thread.id, state: "queued", revision: 1 }
+  const summary = { ...params, pending: [job], total: 1, reviews: 0, history: 0 }
   payload = summary
-  assert.deepEqual(await client.call(path + "/tasks"), summary)
-  await reject(path + "/tasks", {}, { ...summary, pendingTotal: 2 }, { ...summary, reviews: null },
-    { ...summary, project: wrong }, { ...summary, pending: [{ ...job, state: "failed" }] })
-  const item = { ...job, seq: 5, created: 1, member: member.id, title: "One", prompt: "Test", own: true, author: "Owner", due: null }
-  const tasks = { project: p.id, items: [item], total: 1, next: null, previous: null }
+  assert.deepEqual(await client.read("summary", params), summary)
+  await reject("summary", params, {}, { ...summary, total: 2 }, { ...summary, reviews: null },
+    { ...summary, projectId: wrong }, { ...summary, pending: [{ ...job, state: "failed" }] })
+  const item = { ...job, seq: 5, created: 1, updated: 1, issue: null, memberId: member.id, title: "One", preview: "Test", promptBytes: 4, own: true, author: "Owner", due: null }
+  const tasks = { ...params, items: [item], total: 1, page }
   payload = tasks
-  assert.deepEqual(await client.call(path + "/active"), tasks)
-  await reject(path + "/active", {}, { ...tasks, total: -1 }, { ...tasks, project: wrong },
-    { ...tasks, items: [{ ...item, member: wrong }] }, { ...tasks, next: 7 },
+  assert.deepEqual(await client.read("active", params), tasks)
+  await reject("active", params, {}, { ...tasks, total: -1 }, { ...tasks, projectId: wrong },
+    { ...tasks, items: [{ ...item, memberId: wrong }] }, { ...tasks, page: { ...page, next: "still-more" } },
     { ...tasks, total: 2, items: [item, { ...item, id: wrong }] })
-  await reject(path + "/reviews", tasks)
-  await reject(path + "/history", tasks)
-  const pagePath = "sessions/" + thread.id
-  const transcript = { thread, messages: [message(1), message(3)], running: null, more: false }
-  await reject(pagePath, {}, { ...transcript, thread: { ...thread, id: wrong } }, { ...transcript, messages: [message(3), message(1)] },
-    { ...transcript, running: "invalid" }, { ...transcript, messages: [message(1), message(1)] },
-    { ...transcript, messages: [message(1), { ...message(2), body: {} }] })
-  await reject(pagePath + "?after=1", transcript)
-  await reject(pagePath + "?before=3", transcript)
-  payload = { ...transcript, thread: { ...thread, project: wrong } }
-  await assert.rejects(client.history(pagePath, undefined, signal, p.id), invalid)
-  await assert.rejects(client.earlier(pagePath, 4, signal, p.id), invalid)
-  payload = { error: "forbidden", ...summary }
-  await assert.rejects(client.call(path + "/tasks"), err => err instanceof TeamError && err.message === "forbidden")
+  await reject("reviews", params, tasks)
+  await reject("history", params, tasks)
+  const target = { threadId: thread.id }
+  const transcript = { thread, items: [message(1), message(3)], running: null, page }
+  await reject("messages", target, {}, { ...transcript, thread: { ...thread, id: wrong } }, { ...transcript, items: [message(3), message(1)] },
+    { ...transcript, running: "invalid" }, { ...transcript, items: [message(1), message(1)] },
+    { ...transcript, items: [message(1), { ...message(2), body: {} }] },
+    { ...transcript, items: [{ ...message(1), stopReason: "length" }] }, { ...transcript, page: { ...page, next: "4" } })
+  payload = transcript
+  await assert.rejects(client.read("messages", target, { since: "1" }), invalid)
+  await assert.rejects(client.read("messages", target, { before: "3" }), invalid)
+  payload = { ...transcript, thread: { ...thread, projectId: wrong } }
+  await assert.rejects(client.history(thread.id, undefined, signal, p.id), invalid)
+  await assert.rejects(client.earlier(thread.id, 4, signal, p.id), invalid)
 })
 
-test("a 503 respects the server retry delay and leaving during backoff cancels the retry", async t => {
-  const self = { team: { id: access.opaqueId(), name: "Lab" }, member, projects: [] }
+test("a successful decision must match operation, task, action and revision in its receipt", async t => {
+  const id = access.opaqueId(), operationId = access.opaqueId(), other = access.opaqueId()
+  const data = { id, state: "queued", revision: 2 }
+  const receipt = { operationId, resourceId: id, replayed: false }
+  let response
+  const origin = await endpoint(t, (_req, send) => send(200, ...response))
+  const client = clientAt(t, origin)
+  const decide = () => client.write("decideTask", { taskId: id }, { action: "approve", operationId, projectRevision: 1, taskRevision: 1 })
+  for (response of [
+    [data], [data, { ...receipt, operationId: other }], [data, { ...receipt, resourceId: other }],
+    [{ ...data, id: other }, { ...receipt, resourceId: other }], [{ ...data, revision: 3 }, receipt],
+    [{ ...data, state: "rejected" }, receipt], [{ ...data, state: "running" }, receipt],
+  ]) await assert.rejects(decide(), { message: "invalid_response" })
+  response = [data, receipt]
+  assert.deepEqual(await decide(), data)
+})
+
+test("a 503 respects retry delay and leaving during backoff cancels the retry", async t => {
   const received = Promise.withResolvers()
   let calls = 0
   const started = performance.now()
   const origin = await endpoint(t, (_req, send) => {
     calls++
-    if (calls === 1) return send(503, { error: "unavailable", retryable: true, retryAfterMs: 420 })
-    if (calls === 2) return send(200, self)
-    send(503, { error: "unavailable", retryable: true, retryAfterMs: 12000 })
+    if (calls === 1) return send(503, { ...unavailable, retryAfterMs: 420 })
+    if (calls === 2) return send(200, { team, member, policy })
+    send(503, { ...unavailable, retryAfterMs: 12000 })
     received.resolve()
   })
-  const client = new TeamClient(origin, self.team.id, "local")
-  t.after(() => client.close(false))
-  assert.deepEqual(await client.call("self"), self)
+  const client = clientAt(t, origin)
+  assert.deepEqual(await client.read("me", {}), { team, member, policy })
   assert(performance.now() - started >= 410)
   const controller = new AbortController()
-  const pending = assert.rejects(client.call("self", undefined, "GET", controller.signal), { name: "AbortError" })
+  const pending = assert.rejects(client.read("me", {}, {}, controller.signal), { name: "AbortError" })
   await received.promise
   await new Promise(resolve => setTimeout(resolve, 30))
   const cancelled = performance.now()
@@ -318,34 +347,147 @@ test("a 503 respects the server retry delay and leaving during backoff cancels t
   assert.equal(calls, 3)
 })
 
-test("HTML and malformed JSON never replace the last valid conversation or advance its cursor", async t => {
+test("HTML, mismatched request IDs and malformed JSON never advance the verified cursor", async t => {
   const seen = []
   const origin = await endpoint(t, (req, send, res) => {
     seen.push(req.url)
     switch (seen.length) {
-      case 1: return send(200, { thread, messages: [message(1)], running: null, more: false })
+      case 1: return send(200, { thread, items: [message(1)], running: null, page })
       case 2:
         res.writeHead(200, { "Content-Type": "text/html" })
         return res.end("<h1>Temporarily unavailable</h1>")
       case 3:
-        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" })
-        return res.end('{"messages":[')
+        res.writeHead(200, { "Content-Type": "application/json" })
+        return res.end('{"items":[')
       case 4:
-        return send(200, { error: "unavailable", thread, messages: [message(2)], running: null, more: false })
+        res.writeHead(200, { "Content-Type": "application/json", "X-Request-Id": access.opaqueId() })
+        return res.end(JSON.stringify({ ok: true, requestId: access.opaqueId(), data: { thread, items: [message(2)], running: null, page } }))
       default:
-        return send(200, { thread, messages: [message(3)], running: null, more: false })
+        return send(200, { thread, items: [message(3)], running: null, page })
     }
   })
-  const client = new TeamClient(origin, "test", "local", { incrementalHistory: true })
-  t.after(() => client.close(false))
-  const signal = new AbortController().signal
-  const path = "sessions/" + thread.id
-  const stable = await client.history(path, undefined, signal)
-  for (const code of ["invalid_response", "invalid_response", "unavailable"]) {
-    await assert.rejects(client.history(path, stable, signal), err => err instanceof TeamError && err.message === code)
+  const client = clientAt(t, origin)
+  const history = prev => client.history(thread.id, prev, signal, thread.projectId)
+  const stable = await history()
+  for (let i = 0; i < 3; i++) {
+    await assert.rejects(history(stable), { message: "invalid_response" })
     assert.deepEqual(stable.messages.map(m => m.seq), [1])
   }
-  const recovered = await client.history(path, stable, signal)
+  const recovered = await history(stable)
   assert.deepEqual(recovered.messages.map(m => m.seq), [1, 3])
-  assert(seen.slice(1).every(url => url.endsWith("?after=1")))
+  assert(seen.slice(1).every(url => url.endsWith("?since=1")))
+})
+
+test("a UTF-8 stream cannot silently join overlapping, missing or oversized bytes", () => {
+  const taskId = access.opaqueId()
+  const append = (prev, offset, text, snapshot = false) => appendProgress(prev, thread.projectId, thread.id, { taskId, offset, text }, snapshot)
+  const start = append(undefined, 0, "文💬")
+  assert.equal(start.bytes, 7)
+  for (const offset of [0, 1, 6, 8]) assert.throws(() => append(start, offset, "tail"))
+  assert.throws(() => append(start, 7, "a".repeat(192 * 1024)))
+  const replacement = append(start, 0, "fresh", true)
+  assert.equal(replacement.text, "fresh")
+  assert.equal(append(start, 7, "tail").text, "文💬tail")
+})
+
+test("preview observers see complete synchronous cursor changes and never retain rejected fragments", () => {
+  const preview = new TeamPreview()
+  const taskId = access.opaqueId()
+  const offsets = []
+  const stop = preview.subscribe(() => offsets.push(preview.get()?.bytes))
+  const append = (offset, text) => preview.append(thread.projectId, thread.id, { taskId, offset, text }, false)
+  append(0, "文")
+  assert.throws(() => append(1, "x"))
+  assert.equal(preview.get().text, "文")
+  append(3, "💬")
+  assert.deepEqual(offsets, [3, 7])
+  preview.clear()
+  stop()
+  append(0, "Another")
+  assert.deepEqual(offsets, [3, 7, undefined])
+  assert.equal(preview.get().text, "Another")
+})
+
+test("progressive team replies preserve Unicode, fenced code, tables, lists, references and quotes across boundaries", () => {
+  const long = "大纲 and notes ".repeat(140)
+  const blocks = [
+    "### Intro", long,
+    "````js\n" + long + "\n\n\n```\n\nconst value = 1;\n````",
+    "  ~~~~txt\n" + long + "\n\n\n~~~\n\nraw text\n  ~~~~~",
+    "- " + long + "\n\n  Nested\n\n  - detail\n\n- Last item",
+    "1. " + long + "\n\n2. More\n\n3. Done",
+    "> " + long + "\n>\n> more\n\n> still quoted",
+    "| Name | Value |\n| --- | --- |\n" + "| A | B |\n".repeat(250),
+    "    " + long + "\n\n    last line of indented code",
+    "### Closing paragraph", long,
+  ]
+  for (const newline of ["\n", "\r\n"]) {
+    const normalize = value => value.replaceAll("\n", newline)
+    const text = normalize(blocks.join("\n\n"))
+    const sections = replySections(text)
+    assert(sections.length >= 4)
+    assert.equal(sections.join(""), text)
+    for (const block of blocks) assert(sections.some(section => section.includes(normalize(block))), block.slice(0, 40))
+    for (const prefix of ["Intro [link][id]\n\n[id]: https://example.test", "Read [^1]\n\n[^1]: Footnote", "<pre>\n\nraw\n\n</pre>"]) {
+      const scoped = normalize(prefix) + newline + text
+      assert.deepEqual(replySections(scoped), [scoped])
+    }
+    const openFence = normalize("~~~~js\n" + long + "\n\n" + long + "\n\nmore\n\n")
+    const current = replySections(text + newline + newline + openFence)
+    assert(current.at(-1).endsWith(openFence))
+  }
+})
+
+test("large plain paragraphs append at word boundaries and keep every supported markup form on the rich renderer", () => {
+  const value = "中文 A💬é ".repeat(2200) + "finish"
+  const nodes = plainParagraph(value)
+  assert(nodes.length > 1)
+  assert.equal(nodes.join(""), value)
+  assert(nodes.slice(0, -1).every(part => part.endsWith(" ")))
+  const single = "零💬".repeat(4000)
+  assert.deepEqual(plainParagraph(single), [single])
+  for (const prefix of [
+    "1) ", "1. ", "* ", "# ", "> ", "---", "    ", "![x](file) ", "www.example.com ", "README.md ",
+    "test/thing ", "<code> ", "~x~ ", "a\nb ", "a\\b ", "a &amp; b ", "a_b_c ", "a@b.c ",
+  ]) assert.equal(plainParagraph(prefix + value), null, prefix)
+})
+
+test("a passive conversation keeps a byte-bounded window with one anchor and can page all large turns back", async t => {
+  const prompt = "x".repeat(32 * 1024)
+  const response = "💬".repeat(48 * 1024)
+  const rows = Array.from({ length: 28 }, (_, i) => {
+    const item = message(4 * i + 1)
+    return [{ ...item, body: prompt }, { ...item, seq: item.seq + 2, role: "assistant", author: "Pi", body: response }]
+  }).flat()
+  let available = 0
+  const origin = await endpoint(t, (req, send) => {
+    const params = new URL(req.url, "http://127.0.0.1").searchParams
+    const before = Number(params.get("before") || Number.MAX_SAFE_INTEGER)
+    const since = Number(params.get("since") || 0)
+    const all = rows.slice(0, available).filter(row => row.seq > since && row.seq < before)
+    const items = all.slice(-4)
+    const next = all.length > items.length ? String(items[0].seq) : null
+    const previous = params.has("before") && items.length ? String(items.at(-1).seq) : null
+    send(200, { thread, items, running: null, page: { next, previous } })
+  })
+  const client = clientAt(t, origin)
+  let current, peak = 0
+  for (available = 2; available <= rows.length; available += 2) {
+    const previous = current
+    current = await client.history(thread.id, previous, signal, thread.projectId)
+    const bytes = current.messages.reduce((total, row) => total + Buffer.byteLength(row.body), 0)
+    peak = Math.max(peak, bytes)
+    if (previous) assert(current.messages.includes(previous.messages.at(-1)))
+    assert.equal(current.messages.at(-1).seq, rows[available - 1].seq)
+  }
+  t.diagnostic("Peak retained UTF-8 message bytes during 28 long turns " + peak)
+  assert(peak <= (512 + 192) * 1024)
+  assert(current.more)
+  let restored = current.messages
+  while (current.more) {
+    current = await client.earlier(thread.id, restored[0].seq, signal, thread.projectId)
+    restored = [...current.messages, ...restored]
+  }
+  assert.deepEqual(restored.map(row => row.seq), rows.map(row => row.seq))
+  assert(restored.every((row, i) => row.body === rows[i].body))
 })

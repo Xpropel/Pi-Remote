@@ -25,14 +25,11 @@ import {
 } from "../ui/src/relay/contentDecrypt.ts"
 import { emptyTranscript, reduceTranscript } from "../ui/src/relay/transcript.ts"
 import {
-  RelayError,
-  errorCode,
   mergeDeviceSessions,
   parseRooms,
   parseSessionList,
 } from "../ui/src/relay/devices.ts"
-import { bodySearchTargetsOf, mergeBodySearchReplies } from "../ui/src/relay/bodySearch.ts"
-import { bodySearchErrorText, bodySearchPartialText } from "../ui/src/shell/searchModel.ts"
+import { bodySearchErrorText } from "../ui/src/shell/searchModel.ts"
 import { authFrame, viewerAuthFrame } from "../ui/src/relay/protocol.ts"
 
 const subtle = globalThis.crypto.subtle
@@ -343,37 +340,11 @@ test("roster: parseRooms carries enc flags and envelope previews; listed rows in
   assert.equal(sessions[0].firstMessageEnc, preview.ct)
 })
 
-test("search: enc-room unsupported is relabelled encrypted, in the headline and in partial results", () => {
-  const encTarget = { kind: "room", roomId: "r-enc", cwd: "/proj", enc: true }
-  const targets = bodySearchTargetsOf("d1", [{ id: "r-enc", online: true, deviceId: "d1", cwd: "/proj", lastActivity: 1, enc: true }], null)
-  assert.equal(targets[0].enc, true, "targets carry the room's enc flag")
-  const allEnc = mergeBodySearchReplies("q", [
-    { target: encTarget, ok: false, error: new RelayError("unsupported", "unsupported") },
-  ])
-  assert.equal(allEnc.ok, false)
-  assert.equal(errorCode(allEnc.error), "encrypted")
-  assert.equal(bodySearchErrorText("encrypted", ""), "This room is encrypted; it can't be searched from the relay")
-  const page = {
-    query: "q",
-    results: [],
-    truncated: false,
-    scannedFiles: 1,
-    totalFiles: 1,
+test("search announces missing or mismatched content keys without encouraging a plaintext downgrade", () => {
+  for (const code of ["key_mismatch", "crypto_required"]) {
+    assert.match(bodySearchErrorText(code, ""), /matching content key/i)
+    assert.doesNotMatch(bodySearchErrorText(code, ""), /turn off|disable|plaintext/i)
   }
-  const mixed = mergeBodySearchReplies("q", [
-    { target: encTarget, ok: false, error: new RelayError("unsupported", "unsupported") },
-    { target: { kind: "room", roomId: "r2", cwd: "/other", enc: false }, ok: true, data: page },
-  ])
-  assert.equal(mixed.ok, true)
-  assert.equal(mixed.page.unanswered[0].code, "encrypted")
-  assert.match(bodySearchPartialText(mixed.page), /Encrypted; cannot search on the relay side/)
-  // A plaintext room's unsupported keeps the old-device wording and code.
-  const plain = mergeBodySearchReplies("q", [
-    { target: { kind: "room", roomId: "r3", cwd: "/p", enc: false }, ok: false, error: new RelayError("unsupported", "unsupported") },
-  ])
-  assert.equal(plain.ok, false)
-  assert.equal(errorCode(plain.error), "unsupported")
-  assert.equal(bodySearchErrorText("unsupported", ""), "This device's extension version does not support content search")
 })
 
 test("keyInfo extraction: snapshotKeyInfoOf returns the frame's keyInfo verbatim, null for anything unusable", () => {

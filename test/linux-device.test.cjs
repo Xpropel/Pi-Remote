@@ -15,8 +15,8 @@ const attach = require("../deploy/attach.cjs");
 const REPO = path.join(__dirname, "..");
 const ADMIN_TOKEN = "test-admin-token-linux-6c2e";
 const LINUX_DIR = path.join(REPO, "deploy", "linux");
-const DEPLOY_LIB_FILES = fs.readdirSync(path.join(REPO, "deploy", "lib")).filter((f) => f.endsWith(".cjs") || f === "launch-values.sh").map((f) => "deploy/lib/" + f);
-const KIT_FILES = ["relay/dirLock.js", "relay/util.js", "deploy/attach.cjs", ...DEPLOY_LIB_FILES, "deploy/session-library.cjs", "deploy/start-pi.sh", "deploy/linux/device.cjs", "deploy/linux/device.sh", "extension/pi-remote-sync.ts", "protocol/v4.json", ".env.example"];
+const DEPLOY_LIB_FILES = fs.readdirSync(path.join(REPO, "deploy", "lib")).filter((f) => f.endsWith(".cjs") || f.endsWith(".mjs") || f === "launch-values.sh").map((f) => "deploy/lib/" + f);
+const KIT_FILES = ["relay/dirLock.js", "relay/util.js", "deploy/attach.cjs", ...DEPLOY_LIB_FILES, "deploy/session-library.cjs", "deploy/start-pi.sh", "deploy/linux/device.cjs", "deploy/linux/device.sh", "extension/pi-remote-sync.ts", "protocol/v5.json", ".env.example"];
 
 function tmp(prefix) {
   return fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
@@ -556,7 +556,8 @@ test("pair and doctor (real in-process relay): device.sh pair registers identity
   t.after(() => relay.close());
   const viewer = new WebSocket(`ws://127.0.0.1:${relay.viewerPort}/`);
   const frames = [];
-  viewer.on("message", (d) => frames.push(JSON.parse(String(d))));
+  const project = require("./helpers/observe-roster.cjs").observeRoster();
+  viewer.on("message", (d) => frames.push(project(JSON.parse(String(d)))));
   await new Promise((r) => viewer.once("open", r));
   t.after(() => viewer.close());
   const take = async (pred) => {
@@ -565,7 +566,7 @@ test("pair and doctor (real in-process relay): device.sh pair registers identity
     assert.ok(hit, "timed out waiting for frame");
     return hit;
   };
-  viewer.send(JSON.stringify({ type: "auth", role: "viewer", token: "vt", proto: 4, caps: ["err.v4", "device.token"] }));
+  viewer.send(JSON.stringify({ type: "auth", role: "viewer", token: "vt", proto: 5, caps: ["err.v5", "device.token"] }));
   await take((f) => f.type === "auth_result" && f.ok);
   viewer.send(JSON.stringify({ type: "pair_create", id: "pc1", name: "Cloud Server", adminToken: ADMIN_TOKEN }));
   const code = (await take((f) => f.type === "ack" && f.id === "pc1")).data.code;
@@ -590,7 +591,7 @@ test("pair and doctor (real in-process relay): device.sh pair registers identity
   assert.equal(pair.text().includes(devKeys.sign.priv), false, "never prints private key");
   assert.equal(pair.text().includes(attach.accountAckOf(devKeys, "admin")), false, "never prints ACK");
   assert.match(pair.text(), /device\.sh up/);
-  const listed = await take((f) => f.type === "room_list" && (f.devices || []).some((d) => d.id === saved.PI_REMOTE_DEVICE_ID));
+  const listed = await take((f) => f.type === "roster" && (f.devices || []).some((d) => d.id === saved.PI_REMOTE_DEVICE_ID));
   assert.equal(listed.devices.find((d) => d.id === saved.PI_REMOTE_DEVICE_ID).platform, "linux");
 
   // With extension synced, doctor only warns that the attach window is not running.
@@ -599,7 +600,7 @@ test("pair and doctor (real in-process relay): device.sh pair registers identity
   fs.symlinkSync(path.join(REPO, "node_modules"), path.join(box.kit, "node_modules"));
   const doc = ctxFor(box, { env });
   assert.equal(await device.main(["doctor"], doc.ctx), 0, doc.text());
-  assert.match(doc.text(), /^\[ok\]   relay healthy \(proto 4/m);
+  assert.match(doc.text(), /^\[ok\]   relay healthy \(proto 5/m);
   assert.match(doc.text(), /^\[ok\]   Device identity key is valid$/m);
   assert.match(doc.text(), /^\[ok\]   relay ws:\/\/127\.0\.0\.1:\d+ \(loopback/m);
   if (process.platform !== "win32") assert.match(doc.text(), /^\[ok\]   pi 1\.0\.2/m);
@@ -614,7 +615,7 @@ test("pair and doctor (real in-process relay): device.sh pair registers identity
 
   const status = ctxFor(box, { env });
   assert.equal(await device.main(["status"], status.ctx), 0);
-  assert.match(status.text(), /Relay: ws:\/\/127\.0\.0\.1:\d+ \| proto 4/);
+  assert.match(status.text(), /Relay: ws:\/\/127\.0\.0\.1:\d+ \| proto 5/);
   assert.match(status.text(), /Attach window is not running/);
 });
 
@@ -711,7 +712,7 @@ function pushSandbox(t, { live = false } = {}) {
   const root = tmp("pi-linux-push-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const repo = path.join(root, "repo");
-  const files = ["package.json", "package-lock.json", "deploy/run-pi-hidden.cjs", "relay/dirLock.js", "relay/util.js", "relay/readiness.js", "relay/protocol.json", "relay/access.js", ".env.example", "protocol/v4.json", "extension/pi-remote-sync.ts", "deploy/attach.cjs", ...DEPLOY_LIB_FILES, "deploy/session-library.cjs", "deploy/attach.sh", "deploy/start-pi.sh", "deploy/sync-extension.sh", "deploy/linux/device.cjs", "deploy/linux/device.sh", "deploy/linux/push.sh", "deploy/linux/supervise-attach.sh"];
+  const files = ["package.json", "package-lock.json", "deploy/run-pi-hidden.cjs", "relay/dirLock.js", "relay/util.js", "relay/readiness.js", "relay/protocol.json", "relay/access.js", ".env.example", "protocol/v5.json", "extension/pi-remote-sync.ts", "deploy/attach.cjs", ...DEPLOY_LIB_FILES, "deploy/session-library.cjs", "deploy/attach.sh", "deploy/start-pi.sh", "deploy/sync-extension.sh", "deploy/linux/device.cjs", "deploy/linux/device.sh", "deploy/linux/push.sh", "deploy/linux/supervise-attach.sh"];
   for (const rel of files) {
     fs.mkdirSync(path.dirname(path.join(repo, rel)), { recursive: true });
     fs.copyFileSync(path.join(REPO, rel), path.join(repo, rel));
@@ -778,7 +779,7 @@ test("push.sh full flow (fake ssh runs server script locally): ships kit without
   fs.chmodSync(path.join(dir, ".env"), 0o644);
   const r = box.run(["--server", `${me}@devbox`, "--dir", dir]);
   assert.equal(r.status, 0, r.stdout + r.stderr);
-  for (const rel of ["deploy/attach.cjs", "deploy/run-pi-hidden.cjs", "relay/dirLock.js", "relay/util.js", "relay/readiness.js", "relay/protocol.json", "relay/access.js", "deploy/lib/local-config.cjs", "deploy/lib/sync-profile.cjs", "deploy/session-library.cjs", "deploy/start-pi.sh", "deploy/sync-extension.sh", "deploy/linux/device.cjs", "deploy/linux/device.sh", "extension/pi-remote-sync.ts", "protocol/v4.json", "package.json"]) {
+  for (const rel of ["deploy/attach.cjs", "deploy/run-pi-hidden.cjs", "relay/dirLock.js", "relay/util.js", "relay/readiness.js", "relay/protocol.json", "relay/access.js", "deploy/lib/local-config.cjs", "deploy/lib/sync-profile.cjs", "deploy/session-library.cjs", "deploy/start-pi.sh", "deploy/sync-extension.sh", "deploy/linux/device.cjs", "deploy/linux/device.sh", "extension/pi-remote-sync.ts", "protocol/v5.json", "package.json"]) {
     assert.ok(fs.existsSync(path.join(dir, rel)), rel);
   }
   assert.ok(fs.statSync(path.join(dir, "deploy/linux/device.sh")).mode & 0o111, "preserves executable bit");

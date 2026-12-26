@@ -2,7 +2,7 @@
  * Settings > Usage activity (design spec §12 / source settings-set-usage.html).
  *
  * Data: reuses the live ui/src/pi/usage pipeline (useUsageActivity -> relay.getUsage -> usage.activity.v1),
- * never fabricating numbers; empty / legacy relay / offline / timeout reflect hook.reason honestly.
+ * Source time and incomplete coverage remain visible while a refresh is pending.
  * Definitions: tokens count API processing volume, bucketed by device local date, deduplicated per session record; **no cost shown**.
  * Layout: SETTINGS_PAGE_META.usage.wide = true gives an 880px column (other pages use 692px).
  * Color: data accents use --st-accent; today border and daily peak highlights use terracotta.
@@ -18,7 +18,6 @@ import {
   MONTHLY_BUDGET_PRESETS,
   monthlyBudgetPresetLabel,
   monthlyQuotaSummaryOf,
-  usageCoverageText,
   usageDeltaOf,
   usageTodayDayKey,
   useUsageActivity,
@@ -26,6 +25,7 @@ import {
   type UsageDay,
   type UsageSnapshotV1,
 } from "@/pi/usage"
+import { usageStatus } from "../../usage/activityStatus.ts"
 import { settingsDeviceOfflineOf } from "../model"
 import { useSettings } from "../SettingsContext"
 import type { SettingsUsageMetric, SettingsUsageRange } from "../types"
@@ -48,21 +48,6 @@ const VIEW_OPTIONS = [
   { value: "weekly", label: t("Weekly") },
   { value: "cumulative", label: t("Total") },
 ] as const satisfies readonly { value: SettingsUsageRange; label: string }[]
-
-const REASON_COPY: Record<string, { title: string; body: string }> = {
-  unsupported: {
-    title: t("Usage activity data unavailable"),
-    body: t("The current pi extension / relay version does not support usage activity (usage.activity.v1). Upgrade to view it."),
-  },
-  no_data: { title: t("No usage activity yet"), body: t("Your usage activity will appear here once you start chatting with pi.") },
-  device_offline: {
-    title: t("Device offline; no data to display"),
-    body: t("The device is currently offline, and no cached data is available. It will update automatically when the connection is restored."),
-  },
-  timeout: { title: t("Read timed out"), body: t("Timed out reading local usage data. Please try again later.") },
-  stale: { title: t("Data may not be up to date"), body: t("Showing relay cached data. It will update automatically when the device reconnects.") },
-  invalid: { title: t("Failed to read usage activity data"), body: t("The aggregated data reported by the device failed validation and has been rejected; retry or wait for the device to generate a new snapshot.") },
-}
 
 function metricValueOf(day: UsageDay, metric: SettingsUsageMetric): number {
   return metric === "tokens" ? day.tokens.total : metric === "messages" ? day.messages.user : day.sessions
@@ -91,13 +76,6 @@ function tokenParts(tokens: number): { value: string; unit: string } {
   return match ? { value: match[1], unit: match[2] } : { value: text, unit: "" }
 }
 
-function errorSummaryOf(error: string | null): string | null {
-  if (!error) return null
-  const text = error.replace(/\s+/g, " ").trim()
-  if (!text) return null
-  return text.length > 160 ? `${text.slice(0, 159)}…` : text
-}
-
 export function UsagePage() {
   const { p, prefs, act } = useSettings()
   const { relay } = p
@@ -106,12 +84,7 @@ export function UsagePage() {
   const deviceId = relay.selectedDeviceId ?? relay.selectedDevice?.id ?? undefined
   const usage = useUsageActivity(relay, { deviceId })
   const snapshot: UsageSnapshotV1 | null = usage.snapshot
-  // When device is offline or showing relay cache, lock metric/view toggles so cached data isn't mistaken for live.
-  const deviceOffline = settingsDeviceOfflineOf(relay)
-  const offlineCache = deviceOffline || usage.stale || usage.reason === "device_offline"
-  const offlineText = deviceOffline
-    ? t("Device offline; showing the last cached data (may not be up to date). Metrics / view options are locked and will update automatically when the connection is restored.")
-    : t("Data may not be up to date (relay cache); metrics / view options are locked and will update automatically when the device reconnects.")
+  const status = usageStatus(usage, deviceId, settingsDeviceOfflineOf(relay))
   const [tip, setTip] = useState<{ snapshot: UsageSnapshotV1 | null; date: string; day: UsageDay | null; x: number; y: number } | null>(null)
 
   const showTip = (date: string, day: UsageDay | null, element: HTMLElement) => {
@@ -133,7 +106,6 @@ export function UsagePage() {
             label={t("Metric")}
             value={metric}
             options={METRIC_OPTIONS}
-            disabled={offlineCache}
             onChange={(value) => act.setPref("usageMetric", value)}
           />
         </div>
@@ -143,7 +115,6 @@ export function UsagePage() {
             label={t("View")}
             value={view}
             options={VIEW_OPTIONS}
-            disabled={offlineCache}
             onChange={(value) => act.setPref("usageRange", value)}
           />
         </div>
@@ -152,28 +123,20 @@ export function UsagePage() {
   )
 
   if (!snapshot) {
-    // On first render before the hook effect runs (loading=false, reason=null), treat as loading to avoid flashing empty state.
-    const loading = usage.loading || usage.reason == null
-    const reason = usage.reason ?? "no_data"
-    const copy = REASON_COPY[reason] ?? REASON_COPY.no_data
-    const error = errorSummaryOf(usage.error)
+    const loading = usage.loading
+    const copy = status.unavailable
     return (
       <div className="settings-page settings-usage" data-settings-page="usage">
         {header}
-        {offlineCache ? (
-          <p className="settings-usage-stale" role="status" data-settings-usage-offline={deviceOffline ? "device" : "cache"}>
-            {offlineText}
-          </p>
-        ) : null}
         <section className="settings-usage-card settings-usage-state" aria-live="polite">
           <h2 className="settings-usage-state-title">{loading ? t("Reading local usage data…") : copy.title}</h2>
           <p className="settings-usage-state-body">
             {loading ? t("Reading aggregated usage activity from the device; demo data will not be shown.") : copy.body}
           </p>
-          {!loading && error && (reason === "invalid" || reason === "timeout") ? (
-            <p className="settings-usage-state-error">{error}</p>
+          {!loading && status.detail ? (
+            <p className="settings-usage-state-error">{status.detail}</p>
           ) : null}
-          {!loading && (reason === "timeout" || reason === "invalid") ? (
+          {status.canRefresh ? (
             <button type="button" className="settings-usage-retry" onClick={usage.refresh}>{t("Retry")}</button>
           ) : null}
         </section>
@@ -258,10 +221,6 @@ export function UsagePage() {
     }
   }
   const heat = heatmapScaleOf(days.map((day) => metricValueOf(day, metric)))
-  const coverage = usageCoverageText(snapshot)
-  const coverageWarn =
-    snapshot.coverage.truncated || snapshot.coverage.skippedFiles > 0 || snapshot.coverage.errors > 0
-
   const todayWeekday = weekdayOfDayKey(todayKey)
   const mondayOffset = (todayWeekday + 6) % 7
   const currentMonday = addDaysToDayKey(todayKey, -mondayOffset)
@@ -303,12 +262,17 @@ export function UsagePage() {
   return (
     <div className="settings-page settings-usage" data-settings-page="usage">
       {header}
-      {offlineCache ? (
-        <p className="settings-usage-stale" role="status" data-settings-usage-offline={deviceOffline ? "device" : "cache"}>
-          {offlineText}
+      <div className="settings-usage-source" aria-live="polite" aria-busy={usage.loading}>
+        <span className="settings-usage-coverage">{status.coverage}</span>
+        <button type="button" className="settings-usage-retry" onClick={usage.refresh} disabled={!status.canRefresh}>
+          {status.refreshLabel}
+        </button>
+      </div>
+      {status.warning || status.detail ? (
+        <p className="settings-usage-stale" role="status" data-settings-usage-offline={status.offline ? "device" : "cache"}>
+          {[status.warning, status.detail].filter(Boolean).join(" · ")}
         </p>
       ) : null}
-      {coverage && coverageWarn ? <p className="settings-usage-coverage">{coverage}</p> : null}
 
       <section className="settings-usage-stats" aria-label={t("Last 30 Days Summary")}>
         {summaryCards.map((card) => (
@@ -362,15 +326,18 @@ export function UsagePage() {
           />
         </div>
         {quotaSummary.topProviders.length > 0 ? (
-          <div className="settings-usage-quota-providers">
-            {quotaSummary.topProviders.map((row) => (
-              <div key={row.provider} className="settings-usage-quota-provider">
-                <span className="settings-usage-quota-provider-name">{row.provider}</span>
-                <span className="settings-usage-quota-provider-val">
-                  {formatTokenCount(row.tokens)} · {formatPercent(row.share)}
-                </span>
-              </div>
-            ))}
+          <div>
+            <p className="settings-usage-quota-sub">{t("Provider share · last 30 days")}</p>
+            <div className="settings-usage-quota-providers">
+              {quotaSummary.topProviders.map((row) => (
+                <div key={row.provider} className="settings-usage-quota-provider">
+                  <span className="settings-usage-quota-provider-name">{row.provider}</span>
+                  <span className="settings-usage-quota-provider-val">
+                    {formatTokenCount(row.tokens)} · {formatPercent(row.share)}
+                  </span>
+                </div>
+              ))}
+            </div>
           </div>
         ) : null}
         <div className="settings-usage-quota-foot">

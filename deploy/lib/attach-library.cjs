@@ -1,397 +1,434 @@
 "use strict";
 
-// Directory observations are evidence of absence only when complete. Do
-// not forget a published id if the drive, a directory or a file vanished
-// during a scan, or when the socket closed before the frame was queued.
-const { randomBytes } = require("node:crypto");
+// Attach is the sole writer of the device library. A room can tell us a
+// file may have changed. Only our own verified observations can publish it.
 const path = require("node:path");
-const fs = require("node:fs");
+const { sessionContentTag, sessionFileRevision } = require("./read-file.cjs");
 const { setImmediate: yieldTurn } = require("node:timers/promises");
-const { readLibraryPreview, sessionIdFromFileName } = require("../session-library.cjs");
+const { readLibraryMetadata, readLibraryPreview, sessionIdFromFileName } = require("../session-library.cjs");
 const history = require("./session-folders.cjs");
-const { fallbackManifestRow } = require("./attach-launch.cjs");
-const { ARCHIVE_RESEND_MS } = require("./attach-env.cjs");
+const catalog = require("./attach-catalog.cjs");
+const { stamp, version } = require("./attach-rows.cjs");
+const { samePinnedDir } = require("./attach-env.cjs");
+const { sessionProjectKey } = require("./config-io.cjs");
+const fs = require("node:fs");
 
-const ARCHIVE_LIMIT = 200; // Matches relay/sessionArchive.js.
-const PAGE_BYTES = 768 * 1024;
-const stamp = st => [st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs].join("/");
-const active = (ctl, op) => ctl.authed && ctl.libraryScan === op && ctl.ws === op.socket;
-
-function cancelLibrary(ctl) {
-  ctl.archiveRun = null;
-  ctl.libraryScan = null;
-  ctl.pendingLibraryAck = null;
-  clearTimeout(ctl.archiveTimer);
-  ctl.archiveTimer = null;
-}
-
+const validId = id => typeof id === "string" && /^[A-Za-z0-9._-]{1,128}$/.test(id) && id !== "." && id !== "..";
 const wireBytes = value => Buffer.byteLength(JSON.stringify(value));
-const pageBytes = ctl => Math.min(PAGE_BYTES, ctl.manifestBatch?.pageBytes || PAGE_BYTES);
 
-// Under a small socket budget only a display title may be shortened.
-// Never split a character, path, ID, message or sealed envelope. The
-// original file and the locally cached metadata stay untouched.
-function fitTitle(row, limit) {
-  if (wireBytes(row) <= limit) return row;
-  if (typeof row.name !== "string" || !row.name) return null;
-  const chars = Array.from(row.name);
-  const copy = { ...row, name: "…" };
-  if (wireBytes(copy) > limit) return null;
-  let low = 0, high = chars.length;
-  while (low + 1 < high) {
-    const mid = Math.floor((low + high) / 2);
-    copy.name = chars.slice(0, mid).join("") + "…";
-    if (wireBytes(copy) <= limit) low = mid;
-    else high = mid;
-  }
-  return { ...copy, name: chars.slice(0, low).join("") + "…" };
+function contentMode(ctl) {
+  const key = ctl.archiveAckKey();
+  const tag = sessionContentTag(key, ctl.deviceKeys || ctl.authMode === "key");
+  return { key, tag };
 }
 
-function sendUpdate(ctl, row, discoveryRoot) {
-  const frame = {
-    type: "session_manifest", deviceId: ctl.deviceId, full: false, updatedAt: Date.now(), sessions: [],
-    ...(discoveryRoot ? { discovered: true, root: discoveryRoot } : {}),
-  };
-  const fitted = fitTitle(row, pageBytes(ctl) - wireBytes(frame));
-  if (!fitted) return false;
-  frame.sessions.push(fitted);
-  return ctl.send(frame);
-}
-
-function sendArchiveBody(ctl, archive, previewId) {
-  const frame = { type: "session_archive", deviceId: ctl.deviceId, previewId, session: null };
-  const limit = pageBytes(ctl) - wireBytes(frame) + 4; // replace "null" with the object
-  const body = ctl.archiveWire(archive, limit);
-  if (wireBytes(body) > limit || (archive.messages?.length && body.omitted >= archive.messages.length + (archive.omitted || 0))) {
-    return "payload_too_large";
-  }
-  frame.session = body;
-  if (!ctl.send(frame)) return "server_error";
-  ctl.archiveSentAt.set(String(archive.id), Date.now());
-  return null;
-}
-
-// Keep only metadata for deferred work. Never retain a whole library of
-// prompts/answers or send a stale copy after a rename, delete or reconnect.
-async function sendArchive(ctl, record, read) {
-  if (ctl.publishedFiles.get(record.file) !== record || !record.stamp) return false;
+// Previews, message search and file changes share the same local revision
+// and permission check. Never substitute a similarly named or newer file.
+function authorized(ctl, scope, id, expected, mode) {
+  const item = ctl.publishedSessions.get(id);
+  const conflict = { code: "revision_conflict" };
+  if (ctl.uncertainSessions.has(id)) return conflict;
+  if (!item || ctl.publishedFiles.get(item.file) !== item) return { code: "not_found" };
+  if (item.generation !== ctl.manifestBatch?.generation || item.contentTag !== mode.tag ||
+      (expected && item.row.fileRevision !== expected)) return conflict;
+  const outside = { code: "session_outside_root" };
+  if (!history.covers(scope, item)) return outside;
   try {
-    if (stamp(fs.statSync(record.file)) !== record.stamp) return false;
-    const socket = ctl.ws;
-    const current = () => ctl.authed && socket === ctl.ws && ctl.publishedFiles.get(record.file) === record &&
-      (!read || ctl.previewReads.get(record.id) === read);
-    const archive = await readLibraryPreview(record.file, current);
-    if (!current()) return false;
-    if (archive.id !== record.id || stamp(fs.statSync(record.file)) !== record.stamp) return false;
-    const code = sendArchiveBody(ctl, archive, read?.previewId);
-    if (read) read.code = code;
-    return !code;
-  } catch { return false; }
-}
-
-function replay(ctl, records, socket) {
-  clearTimeout(ctl.archiveTimer);
-  const queue = records.filter(row => row.stamp).sort((a, b) => b.mtime - a.mtime).slice(0, ARCHIVE_LIMIT).reverse();
-  let position = 0;
-  let sent = 0;
-  const run = ctl.archiveRun = Symbol();
-  async function step() {
-    ctl.archiveTimer = null;
-    if (!ctl.authed || ctl.ws !== socket) return;
-    if (position === queue.length) {
-      ctl.writeOut("Synced " + records.length + " local session(s), " + sent + " previews");
-      return;
-    }
-    if (await sendArchive(ctl, queue[position++])) sent++;
-    if (run !== ctl.archiveRun || !ctl.authed || ctl.ws !== socket) return;
-    ctl.archiveTimer = setTimeout(step, 30);
-    ctl.archiveTimer.unref?.();
-  }
-  step();
+    const st = fs.lstatSync(item.file, { throwIfNoEntry: false, bigint: true });
+    if (!st) return conflict;
+    if (!st.isFile() || st.nlink !== 1n || !samePinnedDir(path.resolve(item.file), fs.realpathSync.native(item.file), ctl.platform)) return outside;
+    if (version(st) !== item.stamp) return conflict;
+    return { record: item };
+  } catch { return conflict; }
 }
 
 function remember(ctl, record) {
-  const prior = ctl.publishedPaths.get(record.id);
-  if (prior && prior !== record.file && ctl.publishedFiles.get(prior)?.id === record.id) ctl.publishedFiles.delete(prior);
-  ctl.publishedPaths.set(record.id, record.file);
+  record.generation = ctl.manifestBatch.generation;
+  const pending = ctl.sessionCommits?.get(record.id);
+  if (pending?.wanted === record.stamp) pending.record = record;
+  const prior = ctl.publishedSessions.get(record.id);
+  if (prior && prior.file !== record.file && ctl.publishedFiles.get(prior.file) === prior) {
+    ctl.publishedFiles.delete(prior.file);
+  }
+  ctl.publishedSessions.set(record.id, record);
   ctl.publishedFiles.set(record.file, record);
-  ctl.publishedIds.add(record.id);
-  ctl.publishedMtimes.set(record.id, record.mtime);
+}
+
+function removed(ctl, id) {
+  const pending = ctl.sessionCommits?.get(id);
+  if (pending?.wanted === null) pending.record = null;
+  forget(ctl, id);
 }
 
 function forget(ctl, id) {
-  ctl.publishedIds.delete(id);
-  ctl.publishedMtimes.delete(id);
-  const file = ctl.publishedPaths.get(id);
-  if (ctl.publishedFiles.get(file)?.id === id) ctl.publishedFiles.delete(file);
-  ctl.publishedPaths.delete(id);
-  ctl.archiveSentAt.delete(id);
+  const record = ctl.publishedSessions.get(id);
+  if (record && ctl.publishedFiles.get(record.file) === record) ctl.publishedFiles.delete(record.file);
+  ctl.publishedSessions.delete(id);
 }
 
-function sendRemoved(ctl, ids, origin) {
-  const gone = [...new Set(ids.filter(Boolean))];
-  for (let offset = 0; offset < gone.length;) {
-    const frame = {
-      type: "session_manifest", deviceId: ctl.deviceId, full: false, updatedAt: Date.now(), sessions: [], removed: [],
-    };
-    let bytes = wireBytes(frame);
-    while (offset < gone.length && frame.removed.length < 200) {
-      const id = gone[offset];
-      bytes += wireBytes(id) + (frame.removed.length ? 1 : 0);
-      if (bytes > pageBytes(ctl)) break;
-      frame.removed.push(id);
-      offset++;
-    }
-    if (!frame.removed.length || !ctl.send(frame)) return false;
-    for (const id of frame.removed) {
-      if (ctl.libraryScan && ctl.libraryScan !== origin) ctl.libraryScan.changed.add(id);
-      forget(ctl, id);
-    }
-  }
+function cancelLibrary(ctl) {
+  catalog.cancel(ctl);
+  ctl.libraryScan = null;
+  ctl.previewReads.clear();
+  clearTimeout(ctl.libraryTimer);
+  ctl.libraryTimer = null;
+  ctl.libraryRequest = null;
+  ctl.libraryRetryDelay = 0;
+  ctl.manifestBatch = null;
+}
+
+function authenticate(ctl, handshake) {
+  const policy = catalog.policy(handshake.manifestBatch);
+  if (!policy) return false;
+  cancelLibrary(ctl);
+  ctl.manifestBatch = policy;
+  ctl.librarySequence = 1;
   return true;
 }
 
-function sendFull(ctl, op, records, incomplete) {
-  const policy = ctl.manifestBatch;
-  const base = {
-    type: "session_manifest", deviceId: ctl.deviceId, scope: "device", root: op.root,
-    full: true, updatedAt: Date.now(), ...(policy ? { coverage: op.coverage } : {}),
-  };
-  const id = policy && randomBytes(16).toString("hex");
-  // Reserve the entire envelope, including the optional repair receipt.
-  const header = policy ? Buffer.byteLength(JSON.stringify({
-    ...base, truncated: true, sessions: [], resyncId: op.resyncId,
-    batch: { id, index: policy.maxParts, count: policy.maxParts, total: records.length },
-  })) : 0;
-  const limit = pageBytes(ctl) - header;
-  if (limit < 1) return false;
-  const pages = [[]];
-  let bytes = 0;
-  let totalBytes = 0;
-  for (const record of records) {
-    const row = fitTitle(record.row, limit - 1);
-    if (!row) { incomplete = true; continue; }
-    const size = wireBytes(row) + 1;
-    if (bytes + size > limit) { pages.push([]); bytes = 0; }
-    pages.at(-1).push({ record, row });
-    bytes += size;
-    totalBytes += size;
+async function observe(ctl, op, scope, file) {
+  const prior = ctl.publishedFiles.get(file);
+  const version = stamp(file);
+  if (!version) throw new Error("Session file disappeared");
+  const same = version === prior?.stamp;
+  op.versions.set(file, same ? prior.stamp : version);
+  const owners = scope.flat.size ? scope.flat.get(path.dirname(file)) : undefined;
+  let project;
+  if (owners !== undefined || scope.allowed) {
+    project = same && prior.project && (!scope.allowed || scope.allowed.has(prior.project))
+      ? prior.project : history.projectOf(file, scope);
+    if (!project || (owners && !owners.has(project))) {
+      // Do not publish unrelated JSONL documents. A previously known
+      // file with an unverified header does not prove a removal.
+      const id = sessionIdFromFileName(file);
+      if (prior || ctl.publishedSessions.has(id)) op.seen.set(prior?.id || id, null);
+      if (project === "" && (prior || id)) op.incomplete = true;
+      return;
+    }
   }
-  const truncated = incomplete || pages.length > 1 ||
-    (!policy && (op.coverage === "listed" || op.coverage === "flat"));
-  // An incomplete observation, an unusually large scan or an older
-  // server stays on the non-destructive, upsert-only path.
-  const batch = !incomplete && op.root && policy && pages.length > 1 &&
-    pages.length <= policy.maxParts && records.length <= policy.maxRows &&
-    totalBytes + pages.length * header <= policy.maxBytes &&
-    records.every(record => /^[A-Za-z0-9._-]{1,128}$/.test(record.id) && record.id !== "." && record.id !== "..");
-  for (const [index, page] of pages.entries()) {
-    if (!ctl.send({
-      ...base, ...(truncated ? { truncated: true } : {}),
-      ...(batch ? { batch: { id, index, count: pages.length, total: records.length } } : {}),
-      ...(op.resyncId && !incomplete && index === pages.length - 1 ? { resyncId: op.resyncId } : {}),
-      sessions: page.map(r => r.row),
-    })) return false;
-    if (!batch) for (const { record } of page) remember(ctl, record);
-  }
-  // Interrupted uploads have no published rows at the relay.
-  if (batch) {
-    for (const record of records) remember(ctl, record);
-    op.batched = true;
-    ctl.pendingLibraryAck = { id, socket: op.socket, checkMissing: op.checkMissing };
-  }
-  op.partial = incomplete || !!(policy && pages.length > 1 && !batch);
-  return true;
-}
 
-async function scan(ctl, op, full) {
-  let incomplete = false;
-  const scope = history.folders(ctl);
-  op.root = scope.root;
-  op.coverage = history.coverage(scope);
-  const files = history.files(scope, () => { incomplete = true; });
-  const online = new Set((ctl.onlineRooms || []).map(room => String(room.id)));
-  const seen = new Map();
-  let slice = performance.now();
-  for (const file of files) {
-    if (performance.now() - slice >= 7) {
-      await yieldTurn();
-      if (!active(ctl, op)) return;
-      slice = performance.now();
-    }
-    const prior = ctl.publishedFiles.get(file);
-    let id = prior?.id || sessionIdFromFileName(file);
-    let record;
-    let st;
-    const owners = scope.flat.get(path.dirname(file));
-    let project;
-    try {
-      st = fs.lstatSync(file);
-      if (!st.isFile()) throw new Error("Session file is not a regular file");
-      const unchanged = stamp(st) === prior?.stamp;
-      if (owners !== undefined) {
-        project = (unchanged && prior?.project) || history.projectOf(file, scope);
-        if (!project || (owners && !owners.has(project))) {
-          // The directory can contain non-Pi JSONL files. An unrelated
-          // file must not block deletion notices for every other session.
-          // An unreadable known file is never proof of deletion.
-          if (full && (project !== null || prior || ctl.publishedIds.has(id))) incomplete = true;
-          if (id && (prior || ctl.publishedIds.has(id))) seen.set(id, null);
-          continue;
-        }
-      }
-      if (!full && (unchanged || online.has(id))) {
-        record = prior || { file, id, live: true };
-      } else {
-        const archive = await readLibraryPreview(file, () => active(ctl, op));
-        if (!archive.id || stamp(fs.statSync(file)) !== stamp(st)) throw new Error("Session file changed while reading");
-        id = archive.id;
-        // Break references from short previews to the full message strings.
-        const row = JSON.parse(JSON.stringify(ctl.manifestWire(archive)));
-        // Only a header/filename pair verified against this workspace
-        // can restore a session from a project-specific history folder.
-        if (owners && project && ctl.manifestBatch) row.projectFile = true;
-        if (!full) delete row.active;
-        else if (online.has(id)) row.active = true;
-        record = { id, file, stamp: stamp(st), mtime: st.mtimeMs, row, project };
-      }
-    } catch {
-      if (!active(ctl, op)) return;
-      incomplete = true;
-      if (owners !== undefined && !prior) continue;
-      // Keep known metadata intact. Retry reading on the next pass even
-      // if the file's mtime did not change.
-      if (!id) continue;
-      const mtime = st?.mtimeMs || prior?.mtime || 0;
-      record = { file, id, mtime, row: fallbackManifestRow(file, id, mtime) };
-    }
-    if (seen.has(id)) {
-      // Two files have the same Pi identity. Picking one by directory
-      // order would let an operation on one file affect the other.
-      incomplete = true;
-      seen.set(id, null);
-    } else seen.set(id, record);
-  }
-  if (!active(ctl, op)) return;
-  const updates = [...seen.values()].filter(r => r && !r.live && !op.changed.has(r.id));
-  incomplete ||= op.changed.size > 0;
-  const missing = [];
-  const observedFiles = new Map(updates.filter(record => record.stamp).map(record => [record.file, record]));
-  if (!incomplete) for (const id of ctl.publishedIds) {
-    if (seen.has(id) || online.has(id)) continue;
-    const file = ctl.publishedPaths.get(id);
-    const record = ctl.publishedFiles.get(file);
-    if (!history.covers(scope, record)) {
-      // Stop serving an old path as soon as it leaves the allowed set.
-      // The existing relay copy is not evidence of a local file deletion.
-      forget(ctl, id);
-      continue;
-    }
-    // A replacement with a different verified Pi header is a new
-    // identity at this path. A file recreated after the read, however,
-    // must wait for a fresh observation before retiring the old ID.
-    try {
-      const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-      const replacement = observedFiles.get(file);
-      if (stat && (!stat.isFile() || replacement?.id === id || replacement?.stamp !== stamp(stat))) {
-        incomplete = true;
-        break;
-      }
-    } catch { incomplete = true; break; }
-    missing.push(id);
-  }
-  op.checkMissing = missing.length > 0;
-  if (full) {
-    if (!sendFull(ctl, op, updates, incomplete)) return;
-    incomplete ||= op.partial;
-    if (!op.resyncId && (!ctl.previewOnDemand || ctl.legacyPreviews)) replay(ctl, updates, op.socket);
+  let record;
+  if (same && prior.contentTag === op.content.tag && prior.project === project &&
+      !!prior.row.projectFile === !!owners) {
+    record = prior;
   } else {
-    for (const record of updates) {
-      if (!record.stamp || record === ctl.publishedFiles.get(record.file)) continue;
-      if (performance.now() - slice >= 7) {
+    const archive = await readLibraryMetadata(file, () => catalog.current(ctl, op));
+    if (!validId(archive.id) || version !== stamp(file)) throw new Error("Session changed while reading");
+    const row = ctl.manifestWire(archive, op.content.key);
+    row.fileRevision = sessionFileRevision(file, version, op.content.tag);
+    if (scope.allowed) {
+      if (!project || sessionProjectKey(archive.cwd, ctl.platform) !== project) throw new Error("Workspace changed");
+      row.cwd = scope.allowed.get(project);
+      // A fork may refer to a parent in another workspace. Never publish
+      // that path unless it is a verified sibling from the same project.
+      if (row.parentSession) {
+        const parent = path.resolve(row.parentSession);
+        if (path.dirname(parent) !== path.dirname(file) || history.projectOf(parent, scope) !== project) row.parentSession = null;
+      }
+    }
+    if (owners) row.projectFile = true;
+    record = { file, id: row.id, project, contentTag: op.content.tag, stamp: version, row };
+  }
+  const { id } = record;
+  const active = op.online.has(id);
+  if (record.row.active !== active) record = { ...record, row: { ...record.row, active } };
+  if (op.seen.has(id)) {
+    // Two files claiming the same Pi identity cannot authorize a choice
+    // of preview or a destructive operation on either path.
+    op.incomplete = true;
+    op.seen.set(id, null);
+  } else op.seen.set(id, record);
+}
+
+// A file can be restored under a different name while an earlier page
+// waits for confirmation. Comparing only the old path would delete it.
+// Recheck the observed set, including the identities of in-place edits,
+// before treating a multipart observation as evidence of absence.
+async function unchanged(ctl, op, scope) {
+  try {
+    let partial = false;
+    const files = history.files(scope, () => { partial = true; });
+    let count = 0;
+    let slice = performance.now();
+    for (const file of files) {
+      if (performance.now() - slice >= 4) {
         await yieldTurn();
-        if (!active(ctl, op)) return;
+        if (!catalog.current(ctl, op)) return false;
         slice = performance.now();
       }
-      const { id } = record;
-      if (op.changed.has(id)) continue;
-      const known = ctl.publishedIds.has(id);
-      if (!sendUpdate(ctl, record.row, !known && op.root)) { incomplete = true; continue; }
-      remember(ctl, record);
-      const last = ctl.archiveSentAt.get(id) || 0;
-      if ((!ctl.previewOnDemand || ctl.legacyPreviews) && (!known || Date.now() - last >= ARCHIVE_RESEND_MS)) await sendArchive(ctl, record);
+      if (!op.versions.has(file) || stamp(file) !== op.versions.get(file)) return false;
+      count++;
     }
-  }
-  if (!op.batched && !incomplete && missing.length && !op.changed.size) sendRemoved(ctl, missing, op);
-  if (incomplete && !ctl.libraryIncomplete) ctl.writeOut("Some session files could not be verified. Keeping earlier entries until a complete scan succeeds.");
-  ctl.libraryIncomplete = incomplete;
+    return !partial && count === op.versions.size && !ctl.libraryRequest?.all;
+  } catch { return false; }
 }
 
-function runScan(ctl, full, resyncId) {
-  if (!ctl.authed || !ctl.deviceId) return;
-  if (!full && ctl.libraryScan) return ctl.libraryScan.promise;
-  // A lost commit receipt must not let the next ordinary rescan bypass
-  // the batch. Repeat observation instead of replaying a delete list.
-  if (ctl.pendingLibraryAck) full = true;
-  if (full) cancelLibrary(ctl);
-  const op = { socket: ctl.ws, root: null, changed: new Set(), resyncId };
-  ctl.libraryScan = op;
-  op.promise = scan(ctl, op, full).catch(error => {
-    if (!ctl.libraryIncomplete) ctl.writeOut("Could not verify the local session directory. Keeping earlier entries. " + (error.code || ""));
+function verifiedMissing(ctl, scope, id) {
+  const prior = ctl.publishedSessions.get(id);
+  if (!prior || !history.covers(scope, prior) || ctl.onlineRooms.some(room => room.id === id)) return false;
+  try {
+    const version = stamp(prior.file);
+    if (version === null) return true;
+    // Same path, different verified Pi identity. Do not retire the old
+    // identity until its replacement was committed and is still current.
+    const next = ctl.publishedFiles.get(prior.file);
+    return next?.id !== id && next?.stamp === version;
+  } catch { return false; }
+}
+
+async function scan(ctl, op) {
+  const scope = op.hints?.size === 1
+    ? history.forRecord(ctl, ctl.publishedSessions.get(op.hints.values().next().value))
+    : history.folders(ctl);
+  op.root = scope.root;
+  op.coverage = history.coverage(scope);
+  op.content = contentMode(ctl);
+  op.online = new Set(ctl.onlineRooms.map(room => String(room.id)));
+  op.seen = new Map();
+  op.versions = new Map();
+  if (op.commit) return confirmFile(ctl, op, scope);
+  if (op.hints) return scanHints(ctl, op, scope);
+  const dirs = { previous: op.full ? null : ctl.libraryDirs, next: new Map() };
+  const files = history.files(scope, () => { op.incomplete = true; }, dirs);
+  let slice = performance.now();
+  for (const file of files) {
+    if (performance.now() - slice >= 4) {
+      await yieldTurn();
+      slice = performance.now();
+    }
+    if (!catalog.current(ctl, op)) return;
+    try { await observe(ctl, op, scope, file); }
+    catch {
+      op.incomplete = true;
+      const id = ctl.publishedFiles.get(file)?.id;
+      if (id) op.seen.set(id, null);
+    }
+  }
+  if (!catalog.current(ctl, op)) return;
+  if (contentMode(ctl).tag !== op.content.tag) { op.recheck = true; return; }
+
+  ctl.libraryDirs = dirs.next;
+  ctl.uncertainSessions = new Set();
+  if (!op.incomplete && ctl.reconcileAfterPartial) op.full = true;
+  const missing = [];
+  for (const [id, prior] of ctl.publishedSessions) {
+    if (!history.covers(scope, prior)) {
+      // Do not serve a path that left the configured scope. Changing the
+      // selected folder does not authorize deletion of a relay record.
+      forget(ctl, id);
+    } else if (!op.seen.has(id) && !op.incomplete && !op.online.has(id)) missing.push(id);
+  }
+  // Keep a known missing file out of implicit reconciliation. It can
+  // return before the commit succeeds. Verify absence again afterwards.
+  if (missing.length) op.coverage = "listed";
+  const records = [];
+  for (const [id, record] of op.seen) {
+    if (!record) ctl.uncertainSessions.add(id);
+    else if (op.full || ctl.publishedSessions.get(id) !== record) records.push(record);
+  }
+  if (op.full && !op.incomplete && op.coverage !== "listed" &&
+      !await unchanged(ctl, op, history.folders(ctl))) {
+    op.recheck = true;
+    return;
+  }
+  op.updatedAt = Date.now();
+  if ((op.full || records.length) && !await catalog.upsert(ctl, op, records, record => remember(ctl, record))) return;
+  if (!catalog.current(ctl, op)) return;
+  if (op.full) ctl.reconcileAfterPartial = op.incomplete;
+  if (!op.incomplete && missing.length) {
+    let latest;
+    await catalog.remove(ctl, op, missing, async () => {
+      latest = history.folders(ctl);
+      return !latest.incomplete && await unchanged(ctl, op, latest);
+    }, id => verifiedMissing(ctl, latest, id), id => removed(ctl, id));
+  }
+  if (!catalog.current(ctl, op)) return;
+  if (op.incomplete && !ctl.libraryIncomplete) {
+    ctl.writeOut("Some session files could not be verified. Keeping earlier entries until a complete scan succeeds.");
+  }
+  ctl.libraryIncomplete = op.incomplete;
+  ctl.libraryRetryDelay = 0;
+}
+
+// A completed file operation already knows its exact target. Publish a
+// single explicit delta through the same serialized receipt channel. Missing
+// or corrupt logs elsewhere cannot turn a verified edit into a full scan.
+async function confirmFile(ctl, op, scope) {
+  const { id, file, wanted } = op.commit;
+  op.coverage = "listed";
+  op.updatedAt = Date.now();
+  if (scope.incomplete || ctl.sessionCommits.get(id) !== op.commit) return;
+  if (wanted === null) {
+    await catalog.remove(ctl, op, [id], async () => true, () => {
+      if (!verifiedMissing(ctl, scope, id)) return false;
+      const found = history.locate(scope, id, null, true);
+      return found.ok && !found.file;
+    }, item => removed(ctl, item));
+    return;
+  }
+  if (stamp(file) !== wanted) return;
+  await observe(ctl, op, scope, file);
+  const entry = op.seen.get(id);
+  if (!entry || entry.stamp !== wanted || !catalog.current(ctl, op) ||
+      op.content.tag !== contentMode(ctl).tag || !history.covers(history.folders(ctl), entry)) return;
+  const located = history.locate(scope, id, file);
+  if (!located.ok || !located.file || !samePinnedDir(file, located.file, ctl.platform)) return;
+  await catalog.upsert(ctl, op, [entry], record => remember(ctl, record));
+}
+
+// A Pi event names one room. Known sessions use their previously verified
+// path. This is an upsert-only observation and grants no deletion authority.
+// An unknown, moved or ambiguous file goes through ordinary discovery.
+async function scanHints(ctl, op, scope) {
+  const updates = [];
+  for (const id of op.hints) {
+    if (!catalog.current(ctl, op)) return;
+    const prior = ctl.publishedSessions.get(id);
+    if (!prior || prior.generation !== op.generation || prior.contentTag !== op.content.tag ||
+        ctl.uncertainSessions.has(id) || !history.covers(scope, prior)) {
+      schedule(ctl);
+      continue;
+    }
+    try {
+      await observe(ctl, op, scope, prior.file);
+      const seen = op.seen.get(id);
+      if (!seen || seen.file !== prior.file || seen.row.cwd !== prior.row.cwd) schedule(ctl);
+      else if (seen !== prior) updates.push(seen);
+    } catch {
+      // Pi can still be appending the last entry. Re-read the original
+      // selection through discovery instead of publishing an old prefix.
+      schedule(ctl);
+    }
+  }
+  if (!updates.length || !catalog.current(ctl, op)) return;
+  if (contentMode(ctl).tag !== op.content.tag) return schedule(ctl, true);
+  op.coverage = "listed";
+  op.updatedAt = Date.now();
+  await catalog.upsert(ctl, op, updates, record => remember(ctl, record));
+}
+
+function arm(ctl, delay) {
+  if (ctl.libraryTimer || ctl.libraryScan || !ctl.libraryRequest) return;
+  ctl.libraryTimer = setTimeout(() => {
+    ctl.libraryTimer = null;
+    void runScan(ctl, false, null, null, true);
+  }, delay);
+  ctl.libraryTimer.unref?.();
+}
+
+function changed(ctl, id) {
+  if (!ctl.authed || !ctl.manifestBatch || !validId(id)) return;
+  const next = ctl.libraryRequest ??= {};
+  if (!next.all) {
+    next.hints ??= new Set();
+    if (!ctl.publishedSessions.has(id) || next.hints.size >= 64) return schedule(ctl, false, 50);
+    next.hints.add(id);
+  }
+  arm(ctl, 40);
+}
+
+// One queued observation covers every write that raced a scan or receipt.
+function schedule(ctl, full = false, delay = 100, resyncId) {
+  if (!ctl.authed || !ctl.manifestBatch) return;
+  const next = ctl.libraryRequest ??= {};
+  next.all = true;
+  next.full ||= full;
+  if (resyncId) next.resyncId = resyncId;
+  arm(ctl, delay);
+}
+
+function runScan(ctl, full, resyncId, commit = null, scheduled = false) {
+  if (!ctl.authed || !ctl.deviceId || !ctl.manifestBatch) return;
+  if (ctl.libraryScan) {
+    if (full && (!resyncId || ctl.libraryScan.resyncId !== resyncId)) schedule(ctl, true, 0, resyncId);
+    else if (!scheduled && (ctl.libraryScan.hints || ctl.libraryScan.commit)) schedule(ctl);
+    return ctl.libraryScan.promise;
+  }
+  clearTimeout(ctl.libraryTimer);
+  ctl.libraryTimer = null;
+  const next = commit ? null : ctl.libraryRequest;
+  if (!commit) ctl.libraryRequest = null;
+  const op = ctl.libraryScan = {
+    commit, hints: scheduled && !next?.all ? next?.hints : null,
+    socket: ctl.ws, generation: ctl.manifestBatch.generation,
+    full: !!(full || next?.full), resyncId: resyncId || next?.resyncId,
+    incomplete: false, recheck: false,
+  };
+  op.promise = scan(ctl, op).catch(error => {
+    if (!catalog.current(ctl, op)) return;
+    if (!ctl.libraryIncomplete) ctl.writeOut("Waiting to verify the session index. Keeping earlier entries.");
     ctl.libraryIncomplete = true;
+    if (error.code === "rejected") {
+      const wait = Number.isSafeInteger(error.retryAfterMs) ? error.retryAfterMs : 0;
+      ctl.libraryRetryDelay = Math.min(60000, Math.max(wait, 500, 2 * ctl.libraryRetryDelay));
+      schedule(ctl, true, 0, ctl.libraryRequest?.resyncId || op.resyncId);
+    }
   }).finally(() => {
-    if (ctl.libraryScan === op) ctl.libraryScan = null;
+    if (ctl.libraryScan !== op) return;
+    ctl.libraryScan = null;
+    if (op.recheck) schedule(ctl, op.full, ctl.libraryRetryDelay || 100, ctl.libraryRequest?.resyncId || op.resyncId);
+    else arm(ctl, ctl.libraryRetryDelay || (ctl.libraryRequest?.all ? 100 : 40));
   });
   return op.promise;
 }
 
-function confirmed(ctl, frame) {
-  const pending = ctl.pendingLibraryAck;
-  if (!pending || pending.socket !== ctl.ws || frame.deviceId !== ctl.deviceId || frame.batchId !== pending.id) return;
-  ctl.pendingLibraryAck = null;
-  // A custom folder can be outside the primary root. Re-check both
-  // scope and absence after the relay has accepted every page.
-  if (pending.checkMissing) void runScan(ctl, false);
+function sendArchiveBody(ctl, archive, read, key) {
+  const frame = {
+    type: "session_archive", deviceId: ctl.deviceId, previewId: read.previewId,
+    fileRevision: read.fileRevision, session: null,
+  };
+  const limit = ctl.manifestBatch.pageBytes - wireBytes(frame) + 4;
+  const body = ctl.archiveWire(archive, limit, key);
+  if (wireBytes(body) > limit || (archive.messages?.length && body.omitted >= archive.messages.length + (archive.omitted || 0))) {
+    return "payload_too_large";
+  }
+  frame.session = body;
+  return ctl.send(frame) ? null : "server_error";
 }
 
-// Use only paths selected by our scan. A viewer never supplies a file
-// path and cannot cause the device to start a session to obtain a preview.
-function preview(ctl, frame) {
-  if (frame.deviceId !== ctl.deviceId) return;
-  if (frame.legacy === true) {
-    if (ctl.legacyPreviews) return;
-    ctl.legacyPreviews = true;
-    if (!ctl.libraryScan && ctl.publishedFiles.size) replay(ctl, [...ctl.publishedFiles.values()], ctl.ws);
-    return;
-  }
-  const id = frame.sessionId;
-  if (typeof id !== "string" || typeof frame.previewId !== "string") return;
-  const reads = ctl.previewReads ??= new Map();
-  const read = { previewId: frame.previewId, socket: ctl.ws };
+async function readPreview(ctl, id, read, current) {
+  // A new index revision and its preview request can arrive in the same
+  // network turn as the commit receipt. Wait for that local baseline.
+  const prior = ctl.publishedSessions.get(id);
+  // A committed matching selection is independent of an unrelated scan.
+  if (ctl.libraryScan && (!prior || prior.generation !== ctl.manifestBatch?.generation ||
+      (read.fileRevision && read.fileRevision !== prior.row.fileRevision))) await ctl.libraryScan.promise;
+  if (!current()) return null;
+  const mode = contentMode(ctl);
+  if (mode.tag === "locked") return "crypto_required";
+  const { record, code } = authorized(ctl, history.forRecord(ctl, ctl.publishedSessions.get(id)), id, read.fileRevision, mode);
+  if (code) return code === "revision_conflict" ? "session_switched" : "not_found";
+  const archive = await readLibraryPreview(record.file, current);
+  if (!current()) return null;
+  if (archive.id !== id || authorized(ctl, history.forRecord(ctl, record), id, record.row.fileRevision, contentMode(ctl)).code) return "session_switched";
+  return sendArchiveBody(ctl, archive, read, mode.key);
+}
+
+// A viewer never supplies a path and a preview never starts Pi.
+async function preview(ctl, frame) {
+  const { deviceId, sessionId: id, previewId, fileRevision } = frame;
+  if (deviceId !== ctl.deviceId || !validId(id) || typeof previewId !== "string" || !previewId ||
+      previewId.length > 128 || (fileRevision !== undefined &&
+        (typeof fileRevision !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(fileRevision)))) return;
+  const reads = ctl.previewReads;
+  const read = { previewId, fileRevision, socket: ctl.ws };
   reads.set(id, read);
   const current = () => reads.get(id) === read && ctl.authed && read.socket === ctl.ws;
-  return (async () => {
-    try {
-      if (ctl.libraryScan) await ctl.libraryScan.promise;
-      if (!current()) return;
-      const record = ctl.publishedFiles.get(ctl.publishedPaths.get(id));
-      if (record && record.id === id && await sendArchive(ctl, record, read)) return;
-      if (current() && ctl.previewStatus) {
-        ctl.send({
-          type: "session_preview_result", deviceId: ctl.deviceId, sessionId: id, previewId: read.previewId,
-          ok: false, code: read.code || (record ? "server_error" : "not_found"),
-        });
-      }
-    } finally {
-      if (reads.get(id) === read) reads.delete(id);
+  try {
+    const code = await readPreview(ctl, id, read, current).catch(() => "server_error");
+    if (code && current()) {
+      ctl.send({ type: "session_preview_result", deviceId, sessionId: id, previewId, fileRevision, ok: false, code });
+      if (code === "session_switched") changed(ctl, id);
     }
-  })();
+  } finally {
+    if (reads.get(id) === read) reads.delete(id);
+  }
 }
 
 function cancelPreview(ctl, frame) {
   if (frame.deviceId !== ctl.deviceId || typeof frame.previewId !== "string") return;
-  const read = ctl.previewReads?.get(frame.sessionId);
+  const read = ctl.previewReads.get(frame.sessionId);
   if (read?.socket === ctl.ws && read?.previewId === frame.previewId) ctl.previewReads.delete(frame.sessionId);
 }
 
-module.exports = { runScan, sendUpdate, sendRemoved, sendArchiveBody, cancelLibrary, confirmed, preview, cancelPreview };
+module.exports = { authenticate, validId, contentMode, authorized, runScan, changed, schedule, cancelLibrary, confirmed: catalog.confirmed, preview, cancelPreview };

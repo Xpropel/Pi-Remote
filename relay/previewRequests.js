@@ -1,41 +1,50 @@
 "use strict";
-
-const { hasCap, send } = require("./wire");
+const { randomBytes } = require("node:crypto");
+const { send, hasCap } = require("./wire");
+const { respond } = require("./api/replies");
 const { limits } = require("./protocol.json");
 
-// Each viewer owns one watch. Several watches for the same file share
-// one device operation, with a separate ID scoped to that device socket.
+// Each viewer owns one watch. Several viewers of the same revision share
+// one computer read. A watch survives loading and unavailable states so
+// re-indexing on the same computer can refresh it in place.
 function watching(viewer, accountId, deviceId, sessionId) {
   return viewer._state?.accountId === accountId && viewer._preview?.deviceId === deviceId &&
     viewer._preview.id === sessionId;
 }
 
-function previewStatus(viewer, code, config) {
+function publish(viewer, config, code, session) {
   const watch = viewer._preview;
-  if (!watch?.requestId) return;
-  send(viewer, {
-    type: "session_preview_status", id: watch.requestId, sessionId: watch.id, deviceId: watch.deviceId,
-    ...(code ? { state: "unavailable", code } : { state: "loading" }),
-  }, config);
-}
-
-function updateWatchers(rooms, accountId, deviceId, id, code, config) {
-  for (const viewer of rooms.viewers) {
-    if (watching(viewer, accountId, deviceId, id)) previewStatus(viewer, code, config);
+  if (!watch) return;
+  if (session?.enc === 1 && !hasCap(viewer, "crypto.content")) code = "crypto_required";
+  if (code && watch.started && watch.code === code) return;
+  const target = { deviceId: watch.deviceId, sessionId: watch.id };
+  const data = code ? { ...target, state: "unavailable", code }
+    : session ? { ...target, state: "ready", session }
+    : { ...target, state: "loading" };
+  const ref = { op: "sessions.preview", id: watch.requestId };
+  const type = watch.started ? "update" : "result";
+  if (respond(viewer, ref, config, data, type)) {
+    watch.started = true;
+    watch.code = code;
+    watch.state = data.state;
   }
 }
 
-function retire(socket, id, cancel = false) {
+function updateWatchers(rooms, accountId, deviceId, id, code, config, session) {
+  for (const viewer of rooms.viewers) {
+    if (watching(viewer, accountId, deviceId, id)) publish(viewer, config, code, session);
+  }
+}
+
+function retire(socket, id, cancel) {
   const pending = socket?._previewRequests;
   const read = pending?.get(id);
   if (!read) return;
   clearTimeout(read.timer);
   pending.delete(id);
-  if (cancel && read.cancellable) {
-    send(socket, {
-      type: "session_preview_cancel", deviceId: read.deviceId, sessionId: id, previewId: read.previewId,
-    }, read.config);
-  }
+  if (cancel) send(socket, {
+    type: "session_preview_cancel", deviceId: read.deviceId, sessionId: id, previewId: read.previewId,
+  }, read.config);
 }
 
 function discardPreview(socket, id) {
@@ -49,33 +58,35 @@ function stopPreview(viewer, rooms, devices) {
   const device = devices.get(watch.deviceId);
   if (!device || device.accountId !== viewer._state?.accountId) return;
   for (const peer of rooms.viewers) {
-    if (watching(peer, device.accountId, device.id, watch.id)) return;
+    if (watching(peer, device.accountId, device.id, watch.id) && peer._preview.state === "loading") return;
   }
   discardPreview(device.conn, watch.id);
 }
 
-function dropPreviewHost(socket, rooms, config) {
-  for (const [id, read] of socket?._previewRequests || []) {
-    retire(socket, id);
-    updateWatchers(rooms, read.accountId, read.deviceId, id, "device_offline", config);
+function dropPreviewHost(socket, rooms, config, device) {
+  for (const id of socket?._previewRequests?.keys() || []) retire(socket, id, false);
+  if (!device || device.conn !== socket) return;
+  rooms.archiveCache?.drop(device);
+  for (const viewer of rooms.viewers) {
+    const watch = viewer._preview;
+    if (!watch || watch.deviceId !== device.id || viewer._state?.accountId !== device.accountId) continue;
+    watch.fileRevision = null;
+    publish(viewer, config, "device_offline");
   }
 }
 
-function fetchPreview(device, id, rooms, config) {
+function fetchPreview(device, id, rooms, config, fileRevision, policy = false) {
   const socket = device.conn;
   if (!device.online || !socket || socket.readyState !== 1) return "device_offline";
-  if (!hasCap(socket, "session.preview")) return "unsupported";
   const pending = socket._previewRequests ??= new Map();
-  if (pending.has(id)) return;
-  if (pending.size >= 256) return "busy";
-  const previewId = String(socket._nextPreview = (socket._nextPreview || 0) + 1);
-  const frame = { type: "session_preview", deviceId: device.id, sessionId: id, previewId };
+  const current = pending.get(id);
+  if (current && current.fileRevision === fileRevision && current.policy === policy) return;
+  if (current) discardPreview(socket, id);
+  if (pending.size >= 64) return "busy";
+  const previewId = randomBytes(16).toString("hex");
+  const frame = { type: "session_preview", deviceId: device.id, sessionId: id, previewId, fileRevision };
   if (!send(socket, frame, config)) return "busy";
-  const read = {
-    accountId: device.accountId, deviceId: device.id, previewId, config,
-    cancellable: hasCap(socket, "session.preview-status"),
-  };
-  // Bound only this file read. It never starts or stops a Pi session.
+  const read = { accountId: device.accountId, deviceId: device.id, previewId, fileRevision, policy, config };
   read.timer = setTimeout(() => {
     if (pending.get(id) !== read) return;
     discardPreview(socket, id);
@@ -86,12 +97,13 @@ function fetchPreview(device, id, rooms, config) {
 }
 
 function acceptPreview(socket, id, frame) {
-  if (frame.previewId !== undefined && socket._previewRequests?.get(id)?.previewId !== frame.previewId) return false;
-  // A newer unsolicited update also supersedes an in-flight disk read.
-  retire(socket, id, frame.previewId === undefined);
+  const read = socket._previewRequests?.get(id);
+  if (!read || read.previewId !== frame.previewId || read.fileRevision !== frame.fileRevision ||
+      frame.deviceId !== read.deviceId || socket._deviceId !== read.deviceId) return false;
+  retire(socket, id, false);
   return true;
 }
 
 module.exports = {
-  watching, previewStatus, updateWatchers, discardPreview, stopPreview, dropPreviewHost, fetchPreview, acceptPreview,
+  watching, publish, updateWatchers, discardPreview, stopPreview, dropPreviewHost, fetchPreview, acceptPreview,
 };

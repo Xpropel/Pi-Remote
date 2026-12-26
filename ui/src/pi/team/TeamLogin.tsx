@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react"
 import { ArrowRight, Mail, Server, X } from "lucide-react"
-import { PiMark } from "@/components/pi/shared"
+import { PiMark } from "@/components/pi/shared/PiMark"
 import { t } from "@/i18n/index"
 import { LanguagePicker } from "../containers/LanguagePicker"
 import { ModePicker } from "./ModeGate"
@@ -16,7 +16,7 @@ export function TeamLogin({ initial, notice, onLogin }: {
   const [join, setJoin] = useState(false)
   const [name, setName] = useState("")
   const [secret, setSecret] = useState("")
-  const [issued, setIssued] = useState<{ key: string; name: string } | null>(null)
+  const [issued, setIssued] = useState<{ key: string; name: string; expires: number } | null>(null)
   const [error, setError] = useState(notice)
   const [busy, setBusy] = useState(false)
   const active = useRef<AbortController | null>(null)
@@ -78,6 +78,8 @@ export function TeamLogin({ initial, notice, onLogin }: {
         {issued ? (
           <div className="pt-stack">
             <p>{t("Save your personal member key now. It is shown only once.")}</p>
+            <small>{t("Sign in to activate this key. Requesting another key replaces it.")}</small>
+            <small>{t("Expires")} · {new Date(issued.expires).toLocaleString()}</small>
             <small>{origin}</small>
             <KeyField label={t("Member login key")} value={issued.key} readOnly />
             <button type="button" className="pt-action primary" onClick={() => {

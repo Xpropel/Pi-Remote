@@ -51,7 +51,7 @@ test("only individually selected regular UTF-8 snapshots can be shared", t => {
 test("device approval, enrollment identity, scoped worker and cancellation all travel over live connections", async t => {
   const f = await service(t);
   const dir = path.join(f.root, "host");
-  const ticket = await f.owner.call("projects", { ...await f.owner.guard(), device: "Laptop", name: "A" });
+  const ticket = await f.owner.call("admin/projects", { ...await f.owner.guard(), device: "Laptop", name: "A" });
   const settings = { dir, server: f.base, code: ticket.code, root: f.root, grantOwner: true };
   await assert.rejects(enrollHost({ ...settings, confirm: () => false }), { code: "not_confirmed" });
   assert(!fs.existsSync(dir));
@@ -70,7 +70,7 @@ test("device approval, enrollment identity, scoped worker and cancellation all t
       turns.push(job);
       if (job.message === "stop here") {
         return new Promise(resolve => signal.addEventListener("abort", () => {
-          aborted.push(job.id);
+          aborted.push(job.taskId);
           resolve({ state: "interrupted" });
         }));
       }
@@ -80,108 +80,110 @@ test("device approval, enrollment identity, scoped worker and cancellation all t
   });
   cleanup(t, () => host.close());
   await online.promise;
-  const p = (await f.owner.call("self")).projects[0];
+  const p = (await f.owner.call("projects")).items[0];
   assert.equal(p.online, true);
   assert.equal(p.bits, 127);
-  const conversation = await f.owner.call("projects/" + p.id + "/sessions", { title: "Test" });
-  const target = "sessions/" + conversation.id;
-  const send = message => f.owner.call(target + "/messages", { message, request: randomUUID() });
+  const conversation = await f.owner.start(p.id, { title: "Test" });
+  const target = conversation.id;
+  const send = message => f.owner.submit(target, { message, operationId: randomUUID() });
   await send("hello?");
-  await until(async () => (await f.owner.call(target)).messages.length === 2);
+  await until(async () => (await f.owner.history(target)).items.length === 2);
   const second = await send("stop here");
   await until(() => turns.length === 2);
   assert.deepEqual(turns[1].history.map(row => row.body), ["hello?", "hello"]);
-  await f.owner.call("jobs/" + second.id, { action: "cancel" });
+  await f.owner.decide(second.id, { action: "cancel", taskRevision: 2 });
   await until(() => aborted.length);
   await send("next");
-  await until(async () => (await f.owner.call(target)).messages.length === 5);
+  await until(async () => (await f.owner.history(target)).items.length === 5);
   assert.equal(turns.length, 3);
-  await f.owner.call("projects/" + p.id, await f.owner.guard(), 200, "DELETE");
+  await f.owner.call("admin/projects/" + p.id, { ...await f.owner.guard(), projectRevision: p.revision }, 200, "DELETE");
   assert.equal(await rejected.promise, "host_rejected");
 });
 
 test("separate approval is mandatory, delayed work is rechecked and an offer has no message", async t => {
   const f = await service(t);
   const p = await f.project("Host", true);
-  const thread = await f.owner.call("projects/" + p.id + "/sessions", { title: "Test" });
+  const thread = await f.owner.start(p.id, { title: "Test" });
   const member = await f.member("Reviewer");
   const grants = { [p.id]: 35 };
   await f.owner.edit(member.member.id, grants);
   const reviewer = await f.login(member.key);
   const host = await f.connect(p.key, true);
-  const send = (due = null) => f.owner.call("sessions/" + thread.id + "/messages", { message: "approval", request: randomUUID(), due });
+  const send = (due = null) => f.owner.submit(thread.id, { message: "approval", operationId: randomUUID(), due });
   const rejected = await send();
   assert.equal(rejected.state, "approval");
-  await f.owner.call("jobs/" + rejected.id, { action: "approve" }, 403);
-  await reviewer.call("jobs/" + rejected.id, { action: "reject" });
+  await f.owner.decide(rejected.id, { action: "approve" }, 403);
+  await reviewer.decide(rejected.id, { action: "reject" });
   const job = await send();
-  await reviewer.call("jobs/" + job.id, { action: "approve" });
+  await reviewer.decide(job.id, { action: "approve" });
   const offer = await host.wait("offer");
-  assert.equal(offer.id, job.id);
+  assert.equal(offer.taskId, job.id);
   assert.equal(offer.message, undefined);
-  await f.owner.edit(member.member.id, {});
-  host.send({ type: "claim", id: offer.id });
-  assert.equal((await host.wait("skip")).id, offer.id);
-  assert.equal((await f.owner.call("sessions/" + thread.id)).messages.length, 0);
+  await f.owner.edit(member.member.id, { [p.id]: 0 });
+  host.send({ type: "claim", taskId: offer.taskId });
+  assert.equal((await host.wait("skip")).taskId, offer.taskId);
+  assert.equal((await f.owner.history(thread.id)).items.length, 0);
   await f.owner.edit(member.member.id, grants);
   const another = await f.login(member.key);
   const due = Date.now() + 500;
   const scheduled = await send(due);
-  await another.call("jobs/" + scheduled.id, { action: "approve" });
+  await another.decide(scheduled.id, { action: "approve" });
   const delayed = await host.wait("offer");
-  assert.equal(delayed.id, scheduled.id);
+  assert.equal(delayed.taskId, scheduled.id);
   assert(Date.now() >= due);
-  host.send({ type: "claim", id: scheduled.id });
+  host.send({ type: "claim", taskId: scheduled.id });
   await host.wait("run");
-  await f.owner.call("sessions/" + thread.id, { proof: f.owner.key }, 200, "DELETE");
-  assert.equal((await host.wait("abort")).id, scheduled.id);
-  await f.owner.call("sessions/" + thread.id, null, 404);
+  await f.owner.remove(thread.id);
+  assert.equal((await host.wait("abort")).taskId, scheduled.id);
+  await f.owner.history(thread.id, 404);
 });
 
 test("a relay restart cannot replay a dispatched request, and stale sessions stop working", async t => {
   const setup = fixture(t);
   const f = await service(t, setup);
   const p = await f.project("Laptop");
-  const thread = await f.owner.call("projects/" + p.id + "/sessions", { title: "Test" });
+  const thread = await f.owner.start(p.id, { title: "Test" });
   const host = await f.connect(p.key, true);
-  const payload = { message: "once", request: randomUUID() };
-  const path = "sessions/" + thread.id + "/messages";
-  const job = await f.owner.call(path, payload);
+  const payload = { message: "once", operationId: randomUUID() };
+  const path = thread.id;
+  const job = await f.owner.submit(path, payload);
   await host.wait("offer");
-  host.send({ type: "claim", id: job.id });
+  host.send({ type: "claim", taskId: job.id });
   await host.wait("run");
   await f.app.close();
   const fresh = await service(t, setup);
-  assert.equal((await fetch(fresh.api + "self", { headers: { Authorization: "Bearer " + f.owner.session } })).status, 401);
-  const retry = await fresh.owner.call(path, payload);
+  assert.equal((await fetch(fresh.api + "me", { headers: { Authorization: "Bearer " + f.owner.session } })).status, 401);
+  const retry = await fresh.owner.submit(path, payload);
   assert.equal(retry.id, job.id);
   assert.equal(retry.state, "interrupted");
-  const next = await fresh.owner.call(path, { message: "next", request: randomUUID() });
+  assert.equal((await fresh.owner.call("tasks/" + job.id)).issue, "server_restart");
+  const next = await fresh.owner.submit(path, { message: "next", operationId: randomUUID() });
   const restored = await fresh.connect(p.key, true);
-  assert.equal((await restored.wait("offer")).id, next.id);
+  assert.equal((await restored.wait("offer")).taskId, next.id);
 });
 
 test("a reviewer change previews all affected work and rejects a stale confirmation", async t => {
   const f = await service(t);
   const p = await f.project("Review", true);
-  const thread = await f.owner.call("projects/" + p.id + "/sessions", { title: "Task" });
+  const thread = await f.owner.start(p.id, { title: "Task" });
   const reviewer = await f.member("Reviewer");
   await f.owner.edit(reviewer.member.id, { [p.id]: 35 });
   const current = await f.login(reviewer.key);
-  const decision = await f.owner.call("sessions/" + thread.id + "/messages", { message: "review", request: randomUUID() });
-  const stale = await f.owner.guard();
-  await current.call("jobs/" + decision.id, { action: "approve" });
-  const status = (await f.owner.call("members")).members.find(m => m.id === reviewer.member.id);
-  assert.equal(status.queued, 1);
-  const body = { ...stale, active: false, role: "member", impact: { running: 0, queued: 0 } };
-  await f.owner.call("members/" + status.id, body, 409, "PATCH");
-  assert.equal((await current.call("self")).member.name, "Reviewer");
-  body.impact.queued = 1;
-  await f.owner.call("members/" + status.id, body, 200, "PATCH");
-  const items = (await f.owner.call("projects/" + p.id)).pending;
+  const decision = await f.owner.submit(thread.id, { message: "review", operationId: randomUUID() });
+  const stale = await f.owner.guard(reviewer.member.id);
+  await current.decide(decision.id, { action: "approve" });
+  const status = (await f.owner.call("admin/members")).items.find(m => m.id === reviewer.member.id);
+  assert.equal(status.impact.queued, 1);
+  const body = { ...stale, active: false, role: "member" };
+  await f.owner.call("admin/members/" + status.id, body, 409, "PATCH");
+  assert.equal((await current.call("me")).member.name, "Reviewer");
+  body.impact = status.impact;
+  await f.owner.call("admin/members/" + status.id, body, 200, "PATCH");
+  const items = (await f.owner.call("projects/" + p.id + "/tasks/history")).items;
   assert.equal(items[0].state, "interrupted");
-  await f.owner.call("jobs/" + decision.id, { action: "dismiss" });
-  assert.deepEqual((await f.owner.call("projects/" + p.id)).pending, []);
+  assert.equal(items[0].issue, "permissions_changed");
+  await f.owner.decide(decision.id, { action: "dismiss", taskRevision: 3 });
+  assert.equal((await f.owner.summary(p.id)).total, 0);
 });
 
 test("piOptions allowlists safe proxy, CA, and Windows system vars while isolating credentials", t => {
@@ -298,7 +300,7 @@ test("resolveBinEntry and findPiPackage handle string bin, object bin, Volta, pn
 test("startHost keeps running when a turn exceeds 192 KiB or returns invalid output", async t => {
   const f = await service(t);
   const dir = path.join(f.root, "host-robust");
-  const ticket = await f.owner.call("projects", { ...await f.owner.guard(), device: "Box", name: "Robust" });
+  const ticket = await f.owner.call("admin/projects", { ...await f.owner.guard(), device: "Box", name: "Robust" });
   await enrollHost({ dir, server: f.base, code: ticket.code, root: f.root, grantOwner: true, confirm: () => true });
   const logs = [];
   const online = Promise.withResolvers();
@@ -318,13 +320,13 @@ test("startHost keeps running when a turn exceeds 192 KiB or returns invalid out
   });
   cleanup(t, () => host.close());
   await online.promise;
-  const p = (await f.owner.call("self")).projects[0];
-  const conv = await f.owner.call("projects/" + p.id + "/sessions", { title: "Robust" });
-  const send = message => f.owner.call("sessions/" + conv.id + "/messages", { message, request: randomUUID() });
+  const p = (await f.owner.call("projects")).items[0];
+  const conv = await f.owner.start(p.id, { title: "Robust" });
+  const send = message => f.owner.submit(conv.id, { message, operationId: randomUUID() });
   await send("big-delta");
   await send("big-result");
   await send("ok");
-  await until(async () => (await f.owner.call("sessions/" + conv.id)).messages.at(-1)?.body === "recovered");
+  await until(async () => (await f.owner.history(conv.id)).items.at(-1)?.body === "recovered");
   assert.equal(stopped, false);
   assert(logs.some(line => line.includes("turn_failed: response_too_large")));
   assert(logs.some(line => line.includes("turn_failed: bad_message")));
@@ -335,7 +337,7 @@ test("one-sided TCP loss lets the same process resume but never admits a second 
   const net = require("node:net");
   const f = await service(t);
   const project = await f.project("Desk");
-  const thread = await f.owner.call("projects/" + project.id + "/sessions", { title: "Recovery" });
+  const thread = await f.owner.start(project.id, { title: "Recovery" });
   const pairs = [];
   const proxy = net.createServer(client => {
     const upstream = net.connect(f.app.port, "127.0.0.1");
@@ -361,7 +363,7 @@ test("one-sided TCP loss lets the same process resume but never admits a second 
   const host = startHost({
     dir, log: e => events.push(e),
     execute: (job, _, signal) => {
-      turns.push(job.id);
+      turns.push(job.taskId);
       if (turns.length === 1) return new Promise(resolve =>
         signal.addEventListener("abort", () => resolve({state:"interrupted"}), { once:true }));
       return { state:"done", text:"recovered" };
@@ -374,7 +376,7 @@ test("one-sided TCP loss lets the same process resume but never admits a second 
   cleanup(t, () => second.close());
   await until(() => pairs.length === 2);
   assert.equal(await duplicate.promise, "host_in_use");
-  const send = message => f.owner.call("sessions/" + thread.id + "/messages", {message, request:randomUUID()});
+  const send = message => f.owner.submit(thread.id, {message, operationId: randomUUID()});
   const first = await send("in flight");
   await until(() => turns.length === 1);
   const {client,upstream} = pairs[0];
@@ -383,17 +385,18 @@ test("one-sided TCP loss lets the same process resume but never admits a second 
   client.destroy();
   const next = await send("after split");
   await until(() => events.filter(e => e === "online").length === 2);
-  await until(async () => (await f.owner.call("sessions/" + thread.id)).messages.length === 3);
+  await until(async () => (await f.owner.history(thread.id)).items.length === 3);
   assert.deepEqual(turns, [first.id,next.id]);
-  const pending = (await f.owner.call("projects/" + project.id)).pending;
+  const pending = (await f.owner.call("projects/" + project.id + "/tasks/history")).items;
   assert.equal(pending.find(job => job.id === first.id).state, "interrupted");
+  assert.equal(pending.find(job => job.id === first.id).issue, "worker_disconnected");
 });
 
 test("enrollment survives a lost commit reply and a failed confirmation without consuming a second ticket", async t => {
   const { once } = require("node:events");
   const http = require("node:http");
   const f = await service(t);
-  const ticket = await f.owner.call("projects", { ...await f.owner.guard(), name:"Docs", device:"Desk" });
+  const ticket = await f.owner.call("admin/projects", { ...await f.owner.guard(), name:"Docs", device:"Desk" });
   const dir = path.join(f.root,"recovery");
   let commits = 0, checks = 0;
   const proxy = http.createServer(async (req, res) => {
@@ -402,8 +405,8 @@ test("enrollment survives a lost commit reply and a failed confirmation without 
     const r = await fetch(f.base + req.url, { method:req.method, headers:{"Content-Type":"application/json"},
       body:bytes.length ? Buffer.concat(bytes) : undefined });
     const data = await r.text();
-    if (req.url.endsWith("/host/enroll") && r.ok) { commits++; return res.destroy(); }
-    if (req.url.endsWith("/host/check") && ++checks === 1) return res.destroy();
+    if (req.url.endsWith("/hosts/enrollments") && r.ok) { commits++; return res.destroy(); }
+    if (req.url.endsWith("/hosts/confirmations") && ++checks === 1) return res.destroy();
     res.writeHead(r.status, {"Content-Type":"application/json"});
     res.end(data);
   });
@@ -423,44 +426,44 @@ test("enrollment survives a lost commit reply and a failed confirmation without 
   assert(!fs.existsSync(stage));
   const {key} = JSON.parse(fs.readFileSync(path.join(dir,"host.json")));
   const live = await f.connect(key,true);
-  assert.equal(live.ready.project,ticket.id);
+  assert.equal(live.ready.projectId,ticket.id);
 });
 
 test("replacing an enrolled host requires fresh administrator proof and preserves only project history", async t => {
   const f = await service(t);
   const p = await f.project("Office");
-  const thread = await f.owner.call("projects/" + p.id + "/sessions", {title:"Keep"});
-  const path = "sessions/" + thread.id;
+  const thread = await f.owner.start(p.id, {title:"Keep"});
+  const path = "threads/" + thread.id + "/messages";
   const guest = await f.member("Guest");
   await f.owner.edit(guest.member.id,{[p.id]:3});
   const reader = await f.login(guest.key);
   const host = await f.connect(p.key,true);
-  const send = message => f.owner.call(path + "/messages", {request:randomUUID(),message});
+  const send = (message, projectRevision = 1) => f.owner.submit(thread.id, {operationId: randomUUID(),message,projectRevision});
   const first = await send("past");
   await host.wait("offer");
-  host.send({type:"claim",id:first.id});
+  host.send({type: "claim", taskId:first.id});
   await host.wait("run");
-  host.send({type:"result", id:first.id, state:"done", text:"kept"});
-  await until(async () => (await reader.call(path)).messages.length === 2);
+  host.send({type: "result", taskId:first.id, state:"done", text:"kept"});
+  await until(async () => (await reader.call(path)).items.length === 2);
   await send("queued");
-  const reset = "projects/" + p.id + "/reset-host";
-  const body = {...await f.owner.guard(),revision:p.revision};
+  const reset = "admin/projects/" + p.id + "/replacements";
+  const body = {...await f.owner.guard(),projectRevision:p.revision};
   await f.owner.call(reset,{...body,proof:undefined},403);
   await reader.call(reset,{...body,proof:reader.key},403);
-  await f.owner.call(reset,{...body,revision:p.revision+1},409);
+  await f.owner.call(reset,{...body,projectRevision:p.revision+1},409);
   const replacement = await f.owner.call(reset,body);
   assert.equal(await host.closed,4001);
   await reader.call(path,null,404);
-  const enrolled = await f.anonymous("host/enroll",{code:replacement.code,project:p.id,approval:false,
-    grant:{name:"Owner",bits:127},files:[]});
-  assert.equal(enrolled.project.id,p.id);
+  const enrolled = await f.enroll({code:replacement.code,projectId:p.id,approval:false,
+    grantOwner: true,files:[]});
+  assert.equal(enrolled.id,p.id);
   await reader.call(path,null,404);
   const project = await f.owner.call("projects/"+p.id);
   assert.deepEqual(project.files,[]);
-  assert.deepEqual(project.pending,[]);
-  assert.deepEqual((await f.owner.call(path)).messages.map(m=>m.body),["past","kept"]);
-  await f.anonymous("host/check",{key:p.key,project:p.id},401);
+  assert.equal((await f.owner.summary(p.id)).total,0);
+  assert.deepEqual((await f.owner.call(path)).items.map(m=>m.body),["past","kept"]);
+  await f.anonymous("hosts/confirmations",{key:p.key,projectId:p.id},401);
   const newPeer = await f.connect(enrolled.key,true);
-  const next = await send("next");
-  assert.equal((await newPeer.wait("offer")).id,next.id);
+  const next = await send("next", enrolled.revision);
+  assert.equal((await newPeer.wait("offer")).taskId,next.id);
 });

@@ -1,19 +1,19 @@
 // P10 usage.activity.v1 aggregation unit tests (fixture jsonl; never reads real ~/.pi or network).
 // Covers: basic counts/semantics, day boundaries & timezones, model switching & long tail,
 // compaction/abandoned branches/non-message entries, bad lines, empty directory, incremental cache
-// (hit/single-file change/delete/corruption/timezone change), 400-day cap, extension/shared parity.
+// (hit/single-file change/delete/corruption/timezone change), 400-day cap, computer/shared parity.
 import test from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { createRequire, syncBuiltinESMExports } from "node:module"
-import { createJiti } from "jiti"
+import usage from "../deploy/lib/attach-usage.cjs"
+import { AttachController } from "../deploy/attach.cjs"
+import { connectCatalog } from "./helpers/attach-v5.cjs"
+import { usageSnapshot } from "../deploy/lib/contract.generated.mjs"
 import { addDaysToDayKey, localDayKey } from "../ui/src/pi/usage/format.ts"
 
-const require = createRequire(import.meta.url)
-const jiti = createJiti(import.meta.url, { interopDefault: false })
-const ext = await jiti.import(new URL("../extension/pi-remote-sync.ts", import.meta.url).pathname)
+const scanUsage = options => usage.usageScanSnapshot({ deviceId: "usage-fixture", ...options })
 const shared = await import("../ui/src/pi/usage/validate.ts")
 const sharedTypes = await import("../ui/src/pi/usage/types.ts")
 
@@ -62,7 +62,7 @@ test("basic counting: user counts role=user only; assistant usage counts tokens/
       msg("user", SESSION_DAY + 86_400_000 + 1000),
       msg("assistant", SESSION_DAY + 86_400_000 + 2000, { usage: usageOf(25, 20, 5), stopReason: "error" }),
     ])
-    const { snapshot, diagnostics } = await ext.usageScanSnapshot({ sessionRoot: root, cachePath: path.join(root, "usage-days.json"), now: SESSION_DAY + 3 * 86_400_000 })
+    const { snapshot, diagnostics } = await scanUsage({ sessionRoot: root, cachePath: path.join(root, "usage-days.json"), now: SESSION_DAY + 3 * 86_400_000 })
     const v = shared.validateUsageSnapshot(snapshot)
     assert.equal(v.ok, true, JSON.stringify(v))
     assert.equal(snapshot.v, sharedTypes.USAGE_ACTIVITY_VERSION)
@@ -92,10 +92,10 @@ test("day boundary uses local timezone: same UTC instant lands on different days
   try {
     writeSession(root, "tz", [sessionRow(Date.UTC(2026, 9, 26, 17, 30, 0)), msg("user", Date.UTC(2026, 9, 26, 17, 30, 0))])
     process.env.TZ = "Asia/Shanghai"
-    const sh = await ext.usageScanSnapshot({ sessionRoot: root, cachePath: path.join(root, "cache.json"), now: Date.UTC(2026, 9, 27, 12) })
+    const sh = await scanUsage({ sessionRoot: root, cachePath: path.join(root, "cache.json"), now: Date.UTC(2026, 9, 27, 12) })
     assert.deepEqual(sh.snapshot.days.map((d) => d.date), ["2026-10-27"], "Shanghai = 10-27 01:30")
     process.env.TZ = "America/New_York"
-    const ny = await ext.usageScanSnapshot({ sessionRoot: root, cachePath: path.join(root, "cache.json"), now: Date.UTC(2026, 9, 27, 12) })
+    const ny = await scanUsage({ sessionRoot: root, cachePath: path.join(root, "cache.json"), now: Date.UTC(2026, 9, 27, 12) })
     assert.deepEqual(ny.snapshot.days.map((d) => d.date), ["2026-10-26"], "New York = 10-26 13:30")
     assert.equal(ny.diagnostics.cacheHit, false, "timezone change invalidates cache and triggers rescan")
   } finally {
@@ -111,7 +111,7 @@ test("model switching and long tail: ignores model_change rows, groups by assist
     rows.push({ type: "model_change", id: "mc", provider: "stepfun", modelId: "should-be-ignored" })
     for (let i = 0; i < 12; i++) rows.push(msg("assistant", SESSION_DAY + i * 1000, { provider: "p", model: `m${i}`, usage: usageOf((i + 1) * 10) }))
     writeSession(root, "models", rows)
-    const { snapshot } = await ext.usageScanSnapshot({ sessionRoot: root, cachePath: path.join(root, "c.json"), now: SESSION_DAY + 86_400_000 })
+    const { snapshot } = await scanUsage({ sessionRoot: root, cachePath: path.join(root, "c.json"), now: SESSION_DAY + 86_400_000 })
     assert.ok(snapshot.summary.models.length <= 8)
     assert.ok(snapshot.summary.models.every((m) => m.model !== "should-be-ignored"))
     assert.equal(snapshot.summary.models[0].model, "m11", "sorted by tokens descending")
@@ -134,7 +134,7 @@ test("compaction/abandoned branches/non-message rows: counts only message user/a
       msg("user", SESSION_DAY + 4000, { id: "abandoned-user" }),
       msg("assistant", SESSION_DAY + 5000, { id: "abandoned-assistant", usage: usageOf(5) }),
     ])
-    const { snapshot } = await ext.usageScanSnapshot({ sessionRoot: root, cachePath: path.join(root, "c.json"), now: SESSION_DAY + 86_400_000 })
+    const { snapshot } = await scanUsage({ sessionRoot: root, cachePath: path.join(root, "c.json"), now: SESSION_DAY + 86_400_000 })
     assert.equal(snapshot.days[0].messages.user, 2)
     assert.equal(snapshot.days[0].messages.assistant, 2)
     assert.equal(snapshot.days[0].tokens.total, 15)
@@ -147,12 +147,12 @@ test("bad jsonl lines, missing header, and empty dir: bad lines increment errors
   try {
     writeSession(root, "bad", ["{not json", sessionRow(), msg("user", SESSION_DAY), msg("assistant", SESSION_DAY + 1000, { usage: usageOf(7) }), "{\"type\":\"message\"}"])
     writeSession(root, "noheader", [msg("user", SESSION_DAY + 86_400_000), msg("assistant", SESSION_DAY + 86_400_000 + 1000, { usage: usageOf(3) })])
-    const { snapshot } = await ext.usageScanSnapshot({ sessionRoot: root, cachePath: path.join(root, "c.json"), now: SESSION_DAY + 3 * 86_400_000 })
+    const { snapshot } = await scanUsage({ sessionRoot: root, cachePath: path.join(root, "c.json"), now: SESSION_DAY + 3 * 86_400_000 })
     assert.equal(snapshot.coverage.errors >= 1, true)
     assert.equal(snapshot.summary.totals.sessions, 2, "file without header still counts as 1 session")
     assert.equal(snapshot.summary.totals.tokens, 10)
     const emptyRoot = mkTemp()
-    const { snapshot: empty } = await ext.usageScanSnapshot({ sessionRoot: emptyRoot, cachePath: path.join(emptyRoot, "c.json"), now: Date.now() })
+    const { snapshot: empty } = await scanUsage({ sessionRoot: emptyRoot, cachePath: path.join(emptyRoot, "c.json"), now: Date.now() })
     assert.deepEqual(empty.days, [])
     assert.equal(empty.summary.totals.tokens, 0)
     assert.equal(shared.validateUsageSnapshot(empty).ok, true)
@@ -166,28 +166,28 @@ test("incremental cache: hit, single-file append, deletion, corruption, and 400-
   try {
     const fileA = writeSession(root, "a", [sessionRow(), msg("user", SESSION_DAY), msg("assistant", SESSION_DAY + 1000, { usage: usageOf(10) })])
     writeSession(root, "b", [sessionRow(), msg("user", SESSION_DAY), msg("assistant", SESSION_DAY + 1000, { usage: usageOf(20) })])
-    const first = await ext.usageScanSnapshot({ sessionRoot: root, cachePath, now: SESSION_DAY + 86_400_000 })
+    const first = await scanUsage({ sessionRoot: root, cachePath, now: SESSION_DAY + 86_400_000 })
     assert.equal(first.diagnostics.cacheHit, false)
     assert.equal(first.snapshot.cache.generatedFrom, "full")
-    const second = await ext.usageScanSnapshot({ sessionRoot: root, cachePath, now: SESSION_DAY + 86_400_000 })
+    const second = await scanUsage({ sessionRoot: root, cachePath, now: SESSION_DAY + 86_400_000 })
     assert.equal(second.diagnostics.cacheHit, true)
     assert.equal(second.diagnostics.cacheHitFiles, 2)
     assert.equal(second.diagnostics.parsedFiles, 0)
     assert.equal(second.snapshot.summary.totals.tokens, 30)
     // Append to a single file -> rescan only that file
     fs.appendFileSync(fileA, JSON.stringify(msg("assistant", SESSION_DAY + 2000, { usage: usageOf(5) })) + "\n")
-    const third = await ext.usageScanSnapshot({ sessionRoot: root, cachePath, now: SESSION_DAY + 86_400_000 })
+    const third = await scanUsage({ sessionRoot: root, cachePath, now: SESSION_DAY + 86_400_000 })
     assert.equal(third.diagnostics.parsedFiles, 1)
     assert.equal(third.diagnostics.cacheHitFiles, 1)
     assert.equal(third.snapshot.summary.totals.tokens, 35)
     // Delete file -> contribution removed
     fs.rmSync(path.join(root, "--proj--", "b.jsonl"))
-    const fourth = await ext.usageScanSnapshot({ sessionRoot: root, cachePath, now: SESSION_DAY + 86_400_000 })
+    const fourth = await scanUsage({ sessionRoot: root, cachePath, now: SESSION_DAY + 86_400_000 })
     assert.equal(fourth.snapshot.summary.totals.tokens, 15)
     assert.equal(fourth.snapshot.summary.totals.sessions, 1)
     // Corrupt cache -> full rescan
     fs.writeFileSync(cachePath, "{broken")
-    const fifth = await ext.usageScanSnapshot({ sessionRoot: root, cachePath, now: SESSION_DAY + 86_400_000 })
+    const fifth = await scanUsage({ sessionRoot: root, cachePath, now: SESSION_DAY + 86_400_000 })
     assert.equal(fifth.diagnostics.cacheHit, false)
     assert.equal(fifth.snapshot.summary.totals.tokens, 15)
   } finally { fs.rmSync(root, { recursive: true, force: true }) }
@@ -201,21 +201,21 @@ test("incremental cache: hit, single-file append, deletion, corruption, and 400-
       rows.push(msg("user", ts))
     }
     writeSession(big, "long", rows)
-    const { snapshot } = await ext.usageScanSnapshot({ sessionRoot: big, cachePath: path.join(big, "c.json"), now: Date.UTC(2026, 2, 1) })
+    const { snapshot } = await scanUsage({ sessionRoot: big, cachePath: path.join(big, "c.json"), now: Date.UTC(2026, 2, 1) })
     assert.equal(snapshot.days.length, sharedTypes.USAGE_DAYS_MAX)
     assert.equal(snapshot.coverage.truncated, true)
     assert.equal(shared.validateUsageSnapshot(snapshot).ok, true)
   } finally { fs.rmSync(big, { recursive: true, force: true }) }
 })
 
-test("extension and shared contract parity: versions, constants, and empty snapshot validate", async () => {
-  assert.equal(ext.USAGE_ACTIVITY_VERSION, sharedTypes.USAGE_ACTIVITY_VERSION)
-  assert.equal(ext.USAGE_DAYS_MAX, sharedTypes.USAGE_DAYS_MAX)
-  assert.equal(ext.USAGE_MODELS_MAX, sharedTypes.USAGE_MODELS_MAX)
-  const empty = ext.usageEmptySnapshot({ deviceId: "dev-1" })
+test("attach and shared contract parity: versions, constants, and empty snapshot validate", async () => {
+  assert.equal(usage.USAGE_ACTIVITY_VERSION, sharedTypes.USAGE_ACTIVITY_VERSION)
+  assert.equal(usage.USAGE_DAYS_MAX, sharedTypes.USAGE_DAYS_MAX)
+  assert.equal(usage.USAGE_MODELS_MAX, sharedTypes.USAGE_MODELS_MAX)
+  const empty = usage.usageEmptySnapshot({ deviceId: "dev-1" })
   const v = shared.validateUsageSnapshot(empty)
   assert.equal(v.ok, true, JSON.stringify(v))
-  assert.equal(empty.summary.modelsWindowDays, sharedTypes.USAGE_MODELS_MAX === 8 ? 30 : 30)
+  assert.equal(empty.summary.modelsWindowDays, 30)
   // Empty snapshot has no range data
   assert.equal(empty.range.firstDay, null)
   assert.equal(empty.days.length, 0)
@@ -242,7 +242,7 @@ test("summary.totals accumulates only the last 30 days (anchored to local today)
       msg("user", todayMs - 1000, { id: "today-user" }),
       msg("assistant", todayMs, { id: "today-a", provider: "todayp", model: "todaym", usage: usageOf(3) }),
     ])
-    const { snapshot } = await ext.usageScanSnapshot({ sessionRoot: root, cachePath: path.join(root, "c.json"), now })
+    const { snapshot } = await scanUsage({ sessionRoot: root, cachePath: path.join(root, "c.json"), now })
     assert.equal(snapshot.days.length, 3, "historical day (40 days ago) stays in days")
     assert.equal(snapshot.summary.totals.tokens, 10, "totals cover last 30 days only: 7 + 3 (excludes 1000 from 40 days ago)")
     assert.equal(snapshot.summary.totals.messagesUser, 2, "user messages in last 30 days: -29d + today")
@@ -274,7 +274,7 @@ test("streak and activeDays share semantics: days with messages but no new sessi
       msg("user", dayMs(d3) + 1000),
     ])
     assert.equal(dayKeyOfMs(dayMs(d1)), d1)
-    const { snapshot } = await ext.usageScanSnapshot({ sessionRoot: root, cachePath: path.join(root, "c.json"), now })
+    const { snapshot } = await scanUsage({ sessionRoot: root, cachePath: path.join(root, "c.json"), now })
     assert.equal(snapshot.summary.totals.activeDays, 3, "active days in last 30 days = 3 (d1/d2/d3)")
     assert.equal(snapshot.summary.streaks.longest, 3, "longest streak = 3 (continues across message-only days)")
     assert.equal(snapshot.summary.streaks.current, 3, "current streak = 3 (includes yesterday)")
@@ -298,7 +298,7 @@ test("9 consecutive days + isolated yesterday: longest=9 / current=1 (R9 real-da
     // Isolated activity yesterday (none today) -> current = 1
     rows.push(msg("user", dayMs(addDaysToDayKey(today, -1)) + 1000))
     writeSession(root, "streak-nine", rows)
-    const { snapshot } = await ext.usageScanSnapshot({ sessionRoot: root, cachePath: path.join(root, "c.json"), now })
+    const { snapshot } = await scanUsage({ sessionRoot: root, cachePath: path.join(root, "c.json"), now })
     assert.equal(snapshot.summary.streaks.longest, 9, "longest streak = 9")
     assert.equal(snapshot.summary.streaks.current, 1, "current streak = 1 (yesterday only)")
     assert.equal(snapshot.summary.totals.activeDays, 10, "active days in last 30 days = 9 + 1")
@@ -320,7 +320,7 @@ test("peaks.messages counts user messages only (excluding assistant): picks user
     for (let i = 0; i < 10; i++) rows.push(msg("user", dayMs(dayB) + i * 1000, { id: `b-u${i}` }))
     for (let i = 0; i < 2; i++) rows.push(msg("assistant", dayMs(dayB) + 20_000 + i * 1000, { id: `b-a${i}`, usage: usageOf(1) }))
     writeSession(root, "peaks", rows)
-    const { snapshot } = await ext.usageScanSnapshot({ sessionRoot: root, cachePath: path.join(root, "c.json"), now })
+    const { snapshot } = await scanUsage({ sessionRoot: root, cachePath: path.join(root, "c.json"), now })
     assert.deepEqual(snapshot.summary.peaks.tokens, { date: dayA, value: 1000 }, "tokens peak = day with highest totalTokens (dayA 1000)")
     assert.deepEqual(snapshot.summary.peaks.messages, { date: dayB, value: 10 }, "messages peak = day with highest user messages (dayB 10)")
     assert.equal(snapshot.summary.modelsWindowDays, 30)
@@ -337,7 +337,7 @@ test("usage cache distinguishes roots and replacements with the same size and mo
       fs.utimesSync(file, 1700000000, 1700000000)
       return file
     }
-    const scan = (name) => ext.usageScanSnapshot({
+    const scan = (name) => scanUsage({
       sessionRoot: path.join(tmp, name), cachePath: path.join(tmp, "cache.json"), now: SESSION_DAY,
     })
     write("first", 12)
@@ -360,11 +360,11 @@ test("a scan cap keeps recent work and reports partial coverage", async () => {
       fs.utimesSync(file, 1700000000 + i, 1700000000 + i)
     }
     const opts = { sessionRoot: root, cachePath: path.join(root, "days.json"), now: SESSION_DAY, maxFiles: 2 }
-    const result = await ext.usageScanSnapshot(opts)
+    const result = await scanUsage(opts)
     assert.equal(result.snapshot.summary.totals.tokens, 110)
     assert.equal(result.snapshot.coverage.truncated, true)
-    assert.equal((await ext.usageScanSnapshot(opts)).diagnostics.cacheHitFiles, 2)
-    const all = await ext.usageScanSnapshot({ ...opts, maxFiles: 3 })
+    assert.equal((await scanUsage(opts)).diagnostics.cacheHitFiles, 2)
+    const all = await scanUsage({ ...opts, maxFiles: 3 })
     assert.equal(all.snapshot.coverage.truncated, false)
     assert.equal(all.snapshot.summary.totals.tokens, 111)
   } finally { fs.rmSync(root, { recursive: true, force: true }) }
@@ -374,7 +374,7 @@ test("a damaged cache entry is recalculated without discarding healthy files", a
   const root = mkTemp()
   try {
     const cachePath = path.join(root, "days.json")
-    const scan = () => ext.usageScanSnapshot({ sessionRoot: root, cachePath, now: SESSION_DAY })
+    const scan = () => scanUsage({ sessionRoot: root, cachePath, now: SESSION_DAY })
     for (const i of [10, 11]) writeSession(root, "sample" + i, [sessionRow(), msg("assistant", SESSION_DAY, { usage: usageOf(i) })])
     await scan()
     const data = JSON.parse(fs.readFileSync(cachePath, "utf8"))
@@ -400,7 +400,7 @@ test("streaming preserves usage after long text, binary data, escapes and split 
       provider: "test", model: "actual", timestamp: SESSION_DAY, usage: usageOf(80) } },
       msg("user", SESSION_DAY, { content: "last line" })]
     writeSession(root, "giant", rows)
-    const { snapshot } = await ext.usageScanSnapshot({ sessionRoot: root, cachePath: path.join(root, "days.json"), now: SESSION_DAY })
+    const { snapshot } = await scanUsage({ sessionRoot: root, cachePath: path.join(root, "days.json"), now: SESSION_DAY })
     assert.equal(snapshot.summary.totals.tokens, 80)
     assert.equal(snapshot.summary.totals.messagesUser, 1)
     assert.equal(snapshot.summary.totals.messagesAssistant, 1)
@@ -413,63 +413,192 @@ test("an aborted scan closes the open stream and preserves the last complete usa
   const root = mkTemp(), cachePath = path.join(root, "last.json")
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const file = writeSession(root, "abort", [sessionRow(), msg("user", SESSION_DAY)])
-  await ext.usageScanSnapshot({ sessionRoot: root, cachePath, now: SESSION_DAY })
+  await scanUsage({ sessionRoot: root, cachePath, now: SESSION_DAY })
   const before = fs.readFileSync(cachePath)
   fs.appendFileSync(file, (JSON.stringify(msg("user", SESSION_DAY)) + "\n").repeat(5000))
   const controller = new AbortController()
-  const original = fs.createReadStream
-  let opened = 0, closed
-  const open = t.mock.method(fs, "createReadStream", (target, options) => {
-    const input = original(target, options)
+  const original = fs.promises.open
+  let opened = 0, closed = false
+  t.mock.method(fs.promises, "open", async (target, options) => {
+    const input = await original(target, options)
     if (target === file) {
       opened++
-      closed = new Promise(resolve => input.once("close", resolve))
-      input.once("data", () => controller.abort())
+      const read = input.read.bind(input)
+      input.read = async (...args) => {
+        const result = await read(...args)
+        controller.abort()
+        return result
+      }
+      input.once("close", () => { closed = true })
     }
     return input
   })
-  // The bundled extension imports the node:fs namespace. Update that
-  // live binding as well as the CommonJS default used by the harness.
-  syncBuiltinESMExports()
-  t.after(() => { open.mock.restore(); syncBuiltinESMExports() })
-  await assert.rejects(ext.usageScanSnapshot({ sessionRoot: root, cachePath, signal: controller.signal }), { name: "AbortError" })
+  await assert.rejects(scanUsage({ sessionRoot: root, cachePath, signal: controller.signal }), { name: "AbortError" })
   assert.equal(opened, 1)
-  await closed
+  assert.equal(closed, true)
   assert.deepEqual(fs.readFileSync(cachePath), before)
-  await assert.rejects(ext.usageScanSnapshot({ sessionRoot: root, cachePath, signal: controller.signal }), { name: "AbortError" })
+  await assert.rejects(scanUsage({ sessionRoot: root, cachePath, signal: controller.signal }), { name: "AbortError" })
   assert.equal(opened, 1, "pre-cancelled request never opens a file")
 })
 
-test("a queued usage refresh stays with its original device socket and a cancelled request never emits a snapshot", async t => {
+function attachFixture(t) {
   const home = mkTemp()
-  for (const [key, value] of Object.entries({ PI_CODING_AGENT_DIR: home, PI_REMOTE_DEVICE_ID: "usage-host" })) {
-    const saved = process.env[key]
-    process.env[key] = value
-    t.after(() => { if (saved == null) delete process.env[key]; else process.env[key] = saved })
-  }
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
-  const bridge = new ext.Bridge()
-  bridge.ws = {}
-  bridge.connected = bridge.authed = true
-  bridge.cwd = home
-  bridge.relayCaps = new Set(["usage.cancel"])
+  const agentDir = path.join(home, "agent")
+  const cwd = path.join(home, "workspace")
+  fs.mkdirSync(cwd)
+  const ctl = new AttachController({
+    agentDir, deviceId: "usage-host", projects: [cwd],
+    env: { PI_CODING_AGENT_DIR: agentDir, HOME: home }, exitHome: home,
+    attachFile: path.join(home, "window.json"), writeOut() {}, exit() {}, status: false,
+  })
   const frames = []
-  bridge.send = frame => { frames.push(frame); return true }
-  let unblock
-  bridge.usageQueue = new Promise(resolve => { unblock = resolve })
-  const request = { type: "usage_refresh", deviceId: "usage-host", requestId: "old" }
-  const first = bridge.refreshUsage(request)
-  bridge.handle({ ...request, type: "usage_cancel", deviceId: "unrelated" })
-  assert.equal(bridge.usageReads.get("old").controller.signal.aborted, false)
-  bridge.handle({ ...request, type: "usage_cancel" })
-  assert.equal(bridge.usageReads.get("old").controller.signal.aborted, true)
-  const stale = bridge.refreshUsage({ ...request, requestId: "stale" })
-  bridge.ws = {}
-  unblock()
-  await Promise.all([first, stale])
-  assert.equal(bridge.usageReads.size, 0)
-  assert.deepEqual(frames, [])
-  await bridge.refreshUsage({ ...request, requestId: "current" })
-  assert.deepEqual(frames.map(x => [x.type, x.requestId]), [["usage_snapshot", "current"]])
-  assert.equal(bridge.usageReads.size, 0)
+  connectCatalog(ctl, frames)
+  t.after(() => {
+    ctl.shutdown()
+    fs.rmSync(home, { recursive: true, force: true })
+  })
+  const refresh = requestId => ctl.handleMessage({ type: "usage_refresh", deviceId: ctl.deviceId, requestId })
+  const cancel = (requestId, deviceId = ctl.deviceId) => ctl.handleMessage({ type: "usage_cancel", deviceId, requestId })
+  return { ctl, frames, refresh, cancel, cwd, agentDir }
+}
+
+test("usage refreshes share one scan with cancellation scoped to request, device and socket", async t => {
+  const { ctl, frames, refresh, cancel } = attachFixture(t)
+  const first = refresh("one")
+  const second = refresh("two")
+  assert.equal(first, second)
+  const read = ctl.usageRead
+  cancel("one", "unrelated")
+  assert.deepEqual([...read.requests], ["one", "two"])
+  cancel("one")
+  assert.equal(read.controller.signal.aborted, false)
+  await first
+  assert.deepEqual(frames.map(x => [x.type, x.requestId, x.ok]), [["usage_snapshot", "two", true]])
+  assert.equal(usageSnapshot.is(frames[0].snapshot), true)
+  assert.equal(frames[0].snapshot.coverage.truncated, false)
+  assert.equal(ctl.usageRead, null)
+
+  const next = refresh("aborted")
+  const controller = ctl.usageRead.controller
+  cancel("aborted")
+  assert.equal(controller.signal.aborted, true)
+  await next
+  const stale = refresh("stale")
+  connectCatalog(ctl, frames)
+  await Promise.all([stale, refresh("current")])
+  assert.deepEqual(frames.map(x => x.requestId), ["two", "current"])
+  assert.equal(ctl.usageRead, null)
+})
+
+test("a warm computer refresh still verifies both the active scope and every file, without reopening the aggregate cache", async t => {
+  const root = mkTemp(), cachePath = path.join(root, "warm.json"), memo = {}
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const file = writeSession(root, "one", [sessionRow(), msg("assistant", SESSION_DAY, { usage: usageOf(10) })])
+  const options = { sessionRoot: root, cachePath, now: SESSION_DAY, memo }
+  const first = await scanUsage(options)
+  const open = fs.promises.open
+  let cacheReads = 0
+  t.mock.method(fs.promises, "open", async (target, flags, mode) => {
+    if (target === cachePath) cacheReads++
+    return open(target, flags, mode)
+  })
+  const next = await scanUsage({ ...options, now: SESSION_DAY + 5000 })
+  assert.equal(next.snapshot.generatedAt, SESSION_DAY + 5000)
+  assert.equal(next.diagnostics.cacheHitFiles, 1)
+  assert.equal(next.diagnostics.parsedFiles, 0)
+  assert.equal(cacheReads, 0)
+  assert.deepEqual(first.snapshot.summary, next.snapshot.summary)
+  next.snapshot.days[0].tokens.total = 1234
+  assert.equal((await scanUsage(options)).snapshot.days[0].tokens.total, 10)
+  const previous = fs.statSync(file)
+  const content = fs.readFileSync(file, "utf8").replaceAll(":10", ":20")
+  fs.writeFileSync(file, content)
+  fs.utimesSync(file, previous.atime, previous.mtime)
+  const edited = await scanUsage(options)
+  assert.equal(cacheReads, 1)
+  assert.equal(edited.diagnostics.parsedFiles, 1)
+  assert.equal(edited.snapshot.summary.totals.tokens, 20)
+  fs.writeFileSync(cachePath, "{broken")
+  assert.equal((await scanUsage(options)).diagnostics.parsedFiles, 1)
+  fs.unlinkSync(file)
+  assert.equal((await scanUsage(options)).snapshot.summary.totals.sessions, 0)
+})
+
+test("small live edits retain bounded counters instead of rewriting the entire cache and restart verifies them from disk", async t => {
+  const root = mkTemp(), cachePath = path.join(root, "checkpoint.json"), memo = {}
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const rows = [sessionRow(), msg("user", SESSION_DAY, { content: "session-body-is-not-cached" })]
+  for (let i = 0; i < 512; i++) writeSession(root, "small-" + i, rows)
+  const options = { sessionRoot: root, cachePath, now: SESSION_DAY, memo }
+  const cold = await scanUsage(options)
+  assert.equal(cold.snapshot.summary.totals.sessions, 512)
+  assert.equal(cold.diagnostics.parsedFiles, 512)
+  const first = fs.readFileSync(cachePath)
+  assert.equal(first.includes("session-body-is-not-cached"), false)
+  if (process.platform !== "win32") assert.equal(fs.statSync(cachePath).mode & 0o777, 0o600)
+  for (let i = 0; i < 2; i++) {
+    writeSession(root, "small-" + i, [...rows, msg("assistant", SESSION_DAY, { usage: usageOf(100) })])
+    const edited = await scanUsage(options)
+    assert.equal(edited.diagnostics.parsedFiles, 1)
+    assert.equal(edited.diagnostics.cacheHitFiles, 511)
+    assert.equal(edited.snapshot.summary.totals.tokens, (i + 1) * 100)
+    assert.equal(fs.readFileSync(cachePath).equals(first), true)
+    assert.equal(JSON.stringify([...memo.delta]).includes("session-body-is-not-cached"), false)
+  }
+  const restarted = await scanUsage({ ...options, memo: {} })
+  assert.equal(restarted.diagnostics.parsedFiles, 2)
+  assert.equal(restarted.diagnostics.cacheHitFiles, 510)
+  assert.equal(restarted.snapshot.summary.totals.tokens, 200)
+  assert.equal(fs.readFileSync(cachePath).equals(first), false)
+  assert.equal((await scanUsage(options)).diagnostics.parsedFiles, 0)
+})
+
+test("canceling a cache read or a staged cache write closes handles and leaves the previous document intact", async t => {
+  const root = mkTemp(), cachePath = path.join(root, "prior.json")
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const options = { sessionRoot: root, cachePath, now: SESSION_DAY }
+  const file = writeSession(root, "one", [sessionRow(), msg("user", SESSION_DAY)])
+  await scanUsage(options)
+  const bytes = fs.readFileSync(cachePath)
+  fs.appendFileSync(file, JSON.stringify(msg("assistant", SESSION_DAY, { usage: usageOf(80) })) + "\n")
+  const open = fs.promises.open
+  for (const method of ["read", "writeFile"]) {
+    const controller = new AbortController()
+    let closed = false
+    const wrapped = t.mock.method(fs.promises, "open", async (target, flags, mode) => {
+      const fd = await open(target, flags, mode)
+      if (method === "read" ? target === cachePath : target.startsWith(cachePath + ".")) {
+        const perform = fd[method].bind(fd)
+        fd[method] = async (...args) => {
+          const result = await perform(...args)
+          controller.abort()
+          return result
+        }
+        fd.once("close", () => { closed = true })
+      }
+      return fd
+    })
+    await assert.rejects(scanUsage({ ...options, signal: controller.signal }), { name: "AbortError" })
+    wrapped.mock.restore()
+    assert.equal(closed, true)
+    assert.equal(fs.readFileSync(cachePath).equals(bytes), true)
+    assert.equal(fs.readdirSync(root).some(name => name.endsWith(".tmp")), false)
+  }
+})
+
+test("a linked cache is neither followed nor replaced", async t => {
+  const root = mkTemp(), cachePath = path.join(root, "linked.json")
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const original = path.join(root, "untouched.json")
+  writeSession(root, "one", [sessionRow(), msg("user", SESSION_DAY)])
+  fs.writeFileSync(original, "{}")
+  for (const link of [fs.linkSync, ...(process.platform === "win32" ? [] : [fs.symlinkSync])]) {
+    link(original, cachePath)
+    const before = fs.lstatSync(cachePath)
+    const result = await scanUsage({ sessionRoot: root, cachePath, now: SESSION_DAY })
+    assert.equal(result.diagnostics.parsedFiles, 1)
+    assert.equal(fs.readFileSync(original, "utf8"), "{}")
+    assert.equal(fs.lstatSync(cachePath).ino, before.ino)
+    fs.unlinkSync(cachePath)
+  }
 })

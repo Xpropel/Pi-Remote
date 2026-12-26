@@ -19,11 +19,12 @@ export function useRelayLogin(landing?: RelayLanding) {
   const [token, setToken] = useState(session.viewer)
   const [adminToken, setAdminTokenValue] = useState(session.admin)
   const [savedServers, setSavedServers] = useState(() => loadSavedServers())
+  const loginId = session.id
   const setAdminToken = useCallback((next: string) => {
-    if (hasTeamCredential(next)) return
-    setAdminTokenValue(next)
+    if (hasTeamCredential(next) || (next && loginId !== session.id)) return
     session.setAdmin(next)
-  }, [session])
+    setAdminTokenValue(session.admin)
+  }, [loginId, session])
 
   const beginLogin = useCallback((custom: string, next: string, name?: string) => {
     session.begin(custom, wsUrl(custom))

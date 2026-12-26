@@ -13,6 +13,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType }
 import { ArrowLeft, Search, X } from "lucide-react"
 import { hapticSelection } from "@/platform/haptics"
 import { openPiDialog, PI_UI_IDS, piDialogOf, type PiContainerProps } from "@/pi/containers/types"
+import { ProfileAccess } from "../ProfileAccess.tsx"
 import { useSettingsDialogFocus } from "../dialogFocus.ts"
 import { SettingsProvider, useSettingsLocalState } from "../SettingsContext.tsx"
 import { getRememberedMobileSettingsPage, rememberMobileSettingsPage as setRememberedMobileSettingsPage } from "../rememberPage.ts"
@@ -245,6 +246,7 @@ export function MobileSettingsPage({ p, theme, page, initialPage, onPageChange, 
           <h1 className="sm-topbar-title">{MOBILE_SETTINGS_PAGE_LABELS[activePage]}</h1>
         </header>
         <main ref={mainRef} className="sm-main" data-sm-scroll="">
+          <ProfileAccess page={activePage} phone />
           {renderPage()}
         </main>
         {activePage === "index" ? (

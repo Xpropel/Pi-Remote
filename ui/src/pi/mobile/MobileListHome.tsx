@@ -1,3 +1,4 @@
+import { SessionRows } from "../sidebar/components/SessionRows.tsx"
 import { OlderSessions } from "../sidebar/components/OlderSessions"
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { hapticImpact, hapticSelection } from "@/platform/haptics"
@@ -272,7 +273,7 @@ export function MobileListHome({
             )
           ) : showFolders ? (
             <div className="pm-home-folders">
-              {!data.groups.length ? <p className="pm-home-note">{visibleCount === 0 ? t("No sessions yet") : t("Loading sessions…")}</p> : null}
+              {!data.groups.length && !data.sessionPage?.error ? <p className="pm-home-note">{visibleCount === 0 && !data.sessionPage?.loading ? t("No sessions yet") : t("Loading sessions…")}</p> : null}
               {groups.map((group) => (
                 <ListGroup key={group.id} group={group} actions={actions} onOpen={onOpenSession} activeMenuKey={preview?.session.key ?? null} onLongPress={openPreview} />
               ))}
@@ -289,20 +290,22 @@ export function MobileListHome({
             <section className="pm-chats-section" aria-label={t("Chats")}>
               <h2 className="pm-chats-heading">{t("Chats")}</h2>
               {recentSessions.length === 0 ? (
-                <p className="pm-home-note pm-chats-empty">{t("No sessions yet")}</p>
+                !data.sessionPage?.error ? (
+                  <p className="pm-home-note pm-chats-empty">{data.sessionPage?.loading ? t("Loading sessions…") : t("No sessions yet")}</p>
+                ) : null
               ) : (
-                <div className="pm-chats-list">
-                  {recentSessions.map((session) => (
+                <SessionRows className="pm-chats-list" sessions={recentSessions}
+                  render={(session, position) => (
                     <SwipeRow
                       key={session.key}
                       session={session}
+                      position={position}
                       minimal
                       menuOpen={preview?.session.key === session.key}
                       onOpen={onOpenSession}
                       onLongPress={openPreview}
                     />
-                  ))}
-                </div>
+                  )} />
               )}
             </section>
           )}
@@ -398,15 +401,16 @@ function ListGroup({
         </button>
       )}
       {!collapsed
-        ? group.sessions.map((session) => (
+        ? <SessionRows className="pm-group-sessions" sessions={group.sessions} render={(session, position) => (
             <SwipeRow
               key={session.key}
               session={session}
+              position={position}
               menuOpen={activeMenuKey === session.key}
               onOpen={onOpen}
               onLongPress={onLongPress}
             />
-          ))
+          )} />
         : null}
       {/* D-3: rows past the per-group cap need a visible way in on mobile too. */}
       {!collapsed && actions.toggleExpanded && group.more != null && group.more > 0 ? (

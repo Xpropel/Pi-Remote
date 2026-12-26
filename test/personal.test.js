@@ -724,20 +724,40 @@ test("personal workspace selection validates before install, preserves credentia
   setup(["--projects-only"]);
   assert.equal(commands.length,n);
   assert.equal(current().PI_REMOTE_BROWSE_ROOTS,"off");
+  assert.equal(current().PI_REMOTE_SESSION_ACCESS,"projects");
   assert.equal(current().PI_REMOTE_PROJECTS, expected);
+  assert.ok(logs.some(line => line.includes("limited to 2 exact project folders")));
+  const restricted = fs.readFileSync(envFile);
+  for (const bad of [["--projects-only","--session-access=all"], ["--session-access="],
+    ["--session-access=others"], ["--session-access=projects", "--session-access=all"]]) {
+    assert.throws(() => setup(bad));
+    assert.ok(fs.readFileSync(envFile).equals(restricted));
+  }
+  setup(["--plan", "--session-access=all"]);
+  assert.ok(fs.readFileSync(envFile).equals(restricted));
   assert.equal(token, current().PI_REMOTE_TOKEN);
   assert.equal(device, current().PI_REMOTE_DEVICE_ID);
   assert.ok(fs.readFileSync(envFile, "utf8").startsWith("\uFEFF# keep me\r\n"));
+  setup(["--workspace=" + second]);
+  assert.equal(current().PI_REMOTE_SESSION_ACCESS, "projects");
+  assert.equal(current().PI_REMOTE_BROWSE_ROOTS, "off");
   setup(args);
   assert.ok(fs.readFileSync(relayFile).equals(previous));
-  assert.equal(fs.readFileSync(envFile,"utf8"),before);
+  assert.ok(fs.readFileSync(envFile).equals(restricted));
+  setup(["--session-access=all"]);
+  assert.equal(current().PI_REMOTE_SESSION_ACCESS, "all");
+  assert.equal(current().PI_REMOTE_BROWSE_ROOTS, "off");
+  assert.equal(current().PI_REMOTE_PROJECTS, expected);
+  assert.equal(token, current().PI_REMOTE_TOKEN);
+  assert.equal(device, current().PI_REMOTE_DEVICE_ID);
+  const beforeDiagnosis = fs.readFileSync(envFile, "utf8");
   assert.ok(!logs.join("\n").includes(token));
   if (process.platform !== "win32") assert.equal(fs.statSync(envFile).mode & 0o777, 0o600);
   fs.rmdirSync(first);
   const report = await setup(["--diagnose", "--json"]);
   assert.equal(report.checks.find(c => c.id === "folders").code, "unavailable");
   assert.ok(!JSON.stringify(report).includes("Folder 一"));
-  assert.equal(fs.readFileSync(envFile,"utf8"),before);
+  assert.equal(fs.readFileSync(envFile,"utf8"),beforeDiagnosis);
 });
 
 test("all checks use the same file-selected Pi, without forwarding project secrets to the probe", async t => {

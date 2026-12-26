@@ -3,6 +3,7 @@
 // dialog, turn settlement with dismiss / subscribe clear, waiting rejecting dismiss, and
 // restart recovery with reconciliation (stale sweep).
 "use strict";
+const { observeRoster, rosterQuery } = require("./helpers/observe-roster.cjs");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -14,7 +15,7 @@ const { startRelay } = require("../relay/server.js");
 const LOCAL_TOKEN = ["inbox", "local", "token"].join("-");
 const VIEWER_TOKEN = ["inbox", "viewer", "token"].join("-");
 const R1 = "room-inbox-1";
-const CAPS = ["err.v4", "msg.cid", "dialog.respond", "room.dialogs", "room.attention", "room.inbox"];
+const CAPS = ["err.v5", "msg.cid", "dialog.respond", "room.dialogs", "room.attention", "room.inbox"];
 
 function tmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "pi-remote-inbox-relay-"));
@@ -41,8 +42,9 @@ function client(port) {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/`);
   const frames = [];
   const waiters = [];
+  const observe = observeRoster()
   ws.on("message", (data) => {
-    const msg = JSON.parse(data.toString());
+    const msg = observe(JSON.parse(data.toString()));
     frames.push(msg);
     for (const w of [...waiters]) {
       if (!w.pred(msg)) continue;
@@ -90,7 +92,7 @@ function client(port) {
 async function extensionRoom(relay, roomId) {
   const c = client(relay.localPort);
   await c.opened;
-  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN });
+  c.send({ type: "auth", proto: 5, role: "local", token: LOCAL_TOKEN });
   await c.type("auth_result");
   c.send({ type: "room_register", room: { id: roomId, label: roomId, cwd: "/tmp", epoch: 1, instance: "inst-" + roomId } });
   await c.type("room_registered");
@@ -100,7 +102,7 @@ async function extensionRoom(relay, roomId) {
 async function viewer(relay, caps) {
   const v = client(relay.viewerPort);
   await v.opened;
-  const hello = { type: "auth", role: "viewer", token: VIEWER_TOKEN };
+  const hello = { type: "auth", proto: 5, role: "viewer", token: VIEWER_TOKEN };
   if (Array.isArray(caps)) hello.caps = caps;
   v.send(hello);
   const auth = await v.type("auth_result");
@@ -124,24 +126,24 @@ const settleTurn = async (ext, room) => {
   ext.send(ev(room, { type: "agent_settled" }));
 };
 
-const inboxUpdateWith = (pred) => (f) => f.type === "inbox_update" && pred(f);
+const inboxUpdateWith = (pred) => (f) => f.type === "roster" && pred(f);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-test("cap gating: clients without room.inbox receive no inbox field on auth_result or room_list", async (t) => {
+test("a v5 roster always includes the account inbox even without extra capabilities", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
-  const old = await viewer(relay, ["err.v4", "room.dialogs"]);
+  const old = await viewer(relay, ["err.v5", "room.dialogs"]);
   t.after(() => old.v.close());
-  assert.equal("inbox" in old.auth, false);
-  old.v.send({ type: "list_rooms" });
-  const list = await old.v.type("room_list");
-  assert.equal("inbox" in list, false);
+  assert.deepEqual(old.auth.inbox, []);
+  old.v.send(rosterQuery());
+  const list = await old.v.type("roster");
+  assert.deepEqual(list.inbox, []);
 
   const fresh = await viewer(relay, CAPS);
   t.after(() => fresh.v.close());
   assert.deepEqual(fresh.auth.inbox, []);
-  fresh.v.send({ type: "list_rooms" });
-  const list2 = await fresh.v.type("room_list");
+  fresh.v.send(rosterQuery());
+  const list2 = await fresh.v.type("roster");
   assert.deepEqual(list2.inbox, []);
 });
 
@@ -155,7 +157,7 @@ test("dialog lifecycle: open records entry (snapshot + delta), close{reason:answ
   t.after(() => v.close());
 
   ext.send(ev(R1, dialogOpen("dlg-1", { answerable: true })));
-  const upd = await v.type("inbox_update", inboxUpdateWith((f) => f.upserts.some((e) => e.key === "dialog:room-inbox-1:dlg-1")));
+  const upd = await v.type("roster", inboxUpdateWith((f) => f.upserts.some((e) => e.key === "dialog:room-inbox-1:dlg-1")));
   const entry = upd.upserts.find((e) => e.key === "dialog:room-inbox-1:dlg-1");
   assert.equal(entry.kind, "waiting");
   assert.equal(entry.subkind, "dialog");
@@ -163,12 +165,12 @@ test("dialog lifecycle: open records entry (snapshot + delta), close{reason:answ
   assert.equal(entry.answerable, true);
   assert.equal("options" in entry, false, "ledger must omit body fields");
 
-  v.send({ type: "list_rooms" });
-  const list = await v.type("room_list", (f) => Array.isArray(f.inbox) && f.inbox.some((e) => e.key === "dialog:room-inbox-1:dlg-1"));
+  v.send(rosterQuery());
+  const list = await v.type("roster", (f) => Array.isArray(f.inbox) && f.inbox.some((e) => e.key === "dialog:room-inbox-1:dlg-1"));
   assert.ok(list);
 
   ext.send(ev(R1, { type: "dialog_close", dialogId: "dlg-1", outcome: "resolved", reason: "answered" }));
-  await v.type("inbox_update", inboxUpdateWith((f) => f.removed.includes("dialog:room-inbox-1:dlg-1")));
+  await v.type("roster", inboxUpdateWith((f) => f.removed.includes("dialog:room-inbox-1:dlg-1")));
   // Tombstone reason: close reason is backfilled to answered by observeRoomTurnEvent (not resolved)
   const accountsDir = path.join(dataDir, "accounts");
   const sub = fs.readdirSync(accountsDir).find((n) => fs.existsSync(path.join(accountsDir, n, "inbox.json")));
@@ -189,15 +191,15 @@ test("same dialogId across two rooms does not collide: closing one leaves the ot
   t.after(() => v.close());
 
   ext1.send(ev(R1, dialogOpen("dlg-1")));
-  await v.type("inbox_update", inboxUpdateWith((f) => f.upserts.some((e) => e.key === "dialog:room-inbox-1:dlg-1")));
+  await v.type("roster", inboxUpdateWith((f) => f.upserts.some((e) => e.key === "dialog:room-inbox-1:dlg-1")));
   ext2.send(ev(R2, dialogOpen("dlg-1")));
-  await v.type("inbox_update", inboxUpdateWith((f) => f.upserts.some((e) => e.key === "dialog:room-inbox-2:dlg-1")));
+  await v.type("roster", inboxUpdateWith((f) => f.upserts.some((e) => e.key === "dialog:room-inbox-2:dlg-1")));
 
   ext1.send(ev(R1, { type: "dialog_close", dialogId: "dlg-1", outcome: "resolved", reason: "answered" }));
-  await v.type("inbox_update", inboxUpdateWith((f) => f.removed.includes("dialog:room-inbox-1:dlg-1")));
+  await v.type("roster", inboxUpdateWith((f) => f.removed.includes("dialog:room-inbox-1:dlg-1")));
 
-  v.send({ type: "list_rooms" });
-  const list = await v.type("room_list", (f) => Array.isArray(f.inbox)
+  v.send(rosterQuery());
+  const list = await v.type("roster", (f) => Array.isArray(f.inbox)
     && !f.inbox.some((e) => e.key === "dialog:room-inbox-1:dlg-1")
     && f.inbox.some((e) => e.key === "dialog:room-inbox-2:dlg-1"));
   assert.ok(list, "R1 entry removed while R2 entry stays");
@@ -212,18 +214,18 @@ test("ui_prompt fallback: enters ledger without dialog, yields when dialog opens
   t.after(() => v.close());
 
   ext.send(ev(R1, { type: "ui_prompt_start", kind: "confirm", title: "Legacy dialog" }));
-  const upd = await v.type("inbox_update", inboxUpdateWith((f) => f.upserts.some((e) => e.subkind === "prompt")));
+  const upd = await v.type("roster", inboxUpdateWith((f) => f.upserts.some((e) => e.subkind === "prompt")));
   const promptKey = upd.upserts.find((e) => e.subkind === "prompt").key;
   assert.ok(promptKey.startsWith(`prompt:${R1}:`));
 
   // Dialog opens: prompt entry is reconciled away (matches attention dedup discipline at ledger layer)
   ext.send(ev(R1, dialogOpen("dlg-9", { answerable: true })));
-  await v.type("inbox_update", inboxUpdateWith((f) => f.removed.includes(promptKey) && f.upserts.some((e) => e.key === "dialog:room-inbox-1:dlg-9")));
+  await v.type("roster", inboxUpdateWith((f) => f.removed.includes(promptKey) && f.upserts.some((e) => e.key === "dialog:room-inbox-1:dlg-9")));
   // While dialog stays present, prompt must not resurrect on another reconciliation (opening a second dialog)
   ext.send(ev(R1, dialogOpen("dlg-10", { answerable: true })));
-  await v.type("inbox_update", inboxUpdateWith((f) => f.upserts.some((e) => e.key === "dialog:room-inbox-1:dlg-10")));
-  v.send({ type: "list_rooms" });
-  const list = await v.type("room_list", (f) => Array.isArray(f.inbox) && f.inbox.some((e) => e.key === "dialog:room-inbox-1:dlg-10"));
+  await v.type("roster", inboxUpdateWith((f) => f.upserts.some((e) => e.key === "dialog:room-inbox-1:dlg-10")));
+  v.send(rosterQuery());
+  const list = await v.type("roster", (f) => Array.isArray(f.inbox) && f.inbox.some((e) => e.key === "dialog:room-inbox-1:dlg-10"));
   assert.deepEqual(list.inbox.filter((e) => e.subkind === "prompt"), []);
 });
 
@@ -236,30 +238,30 @@ test("turn settlement enters ledger; waiting rejects dismiss, done allows dismis
   t.after(() => v.close());
 
   ext.send(ev(R1, dialogOpen("dlg-2", { answerable: true })));
-  await v.type("inbox_update", inboxUpdateWith((f) => f.upserts.some((e) => e.key === "dialog:room-inbox-1:dlg-2")));
+  await v.type("roster", inboxUpdateWith((f) => f.upserts.some((e) => e.key === "dialog:room-inbox-1:dlg-2")));
   // waiting rejects dismiss: no removed delta emitted and entry remains in snapshot
   v.send({ type: "inbox_dismiss", key: "dialog:room-inbox-1:dlg-2" });
   await sleep(250);
-  assert.equal(v.frames.some((f) => f.type === "inbox_update" && Array.isArray(f.removed) && f.removed.includes("dialog:room-inbox-1:dlg-2")), false);
-  v.send({ type: "list_rooms" });
-  const still = await v.type("room_list", (f) => Array.isArray(f.inbox));
+  assert.equal(v.frames.some((f) => f.type === "roster" && Array.isArray(f.removed) && f.removed.includes("dialog:room-inbox-1:dlg-2")), false);
+  v.send(rosterQuery());
+  const still = await v.type("roster", (f) => Array.isArray(f.inbox));
   assert.ok(still.inbox.some((e) => e.key === "dialog:room-inbox-1:dlg-2"), "waiting entry remains in ledger");
 
   await settleTurn(ext, R1);
-  const upd = await v.type("inbox_update", inboxUpdateWith((f) => f.upserts.some((e) => e.subkind === "turn" && e.kind === "done")));
+  const upd = await v.type("roster", inboxUpdateWith((f) => f.upserts.some((e) => e.subkind === "turn" && e.kind === "done")));
   const turnKey = upd.upserts.find((e) => e.subkind === "turn").key;
   assert.ok(turnKey.startsWith(`turn:${R1}:`));
 
   v.send({ type: "inbox_dismiss", key: turnKey });
-  await v.type("inbox_update", inboxUpdateWith((f) => f.removed.includes(turnKey)));
+  await v.type("roster", inboxUpdateWith((f) => f.removed.includes(turnKey)));
 
   // Settle another turn, then clear via subscribing to the room
   await settleTurn(ext, R1);
-  const upd2 = await v.type("inbox_update", inboxUpdateWith((f) => f.upserts.some((e) => e.subkind === "turn")));
+  const upd2 = await v.type("roster", inboxUpdateWith((f) => f.upserts.some((e) => e.subkind === "turn")));
   const turnKey2 = upd2.upserts.find((e) => e.subkind === "turn").key;
   v.send({ type: "subscribe", room: R1 });
   await v.type("subscribed");
-  await v.type("inbox_update", inboxUpdateWith((f) => f.removed.includes(turnKey2)));
+  await v.type("roster", inboxUpdateWith((f) => f.removed.includes(turnKey2)));
 });
 
 test("restart reconciliation: unread turn survives, waiting restores; confirmed waiting stays, unconfirmed becomes stale", async (t) => {
@@ -287,10 +289,10 @@ test("restart reconciliation: unread turn survives, waiting restores; confirmed 
   t.after(() => ext2.close());
   ext2.send(ev(R1, dialogOpen("dlg-keep", { answerable: true })));
   // Grace period (400ms) expires: dlg-lost becomes stale and leaves; dlg-keep and turn remain
-  await v.type("inbox_update", inboxUpdateWith((f) => f.removed.includes("dialog:room-inbox-1:dlg-lost")), 5000);
-  v.send({ type: "list_rooms" });
+  await v.type("roster", inboxUpdateWith((f) => f.removed.includes("dialog:room-inbox-1:dlg-lost")), 5000);
+  v.send(rosterQuery());
   // Negative predicate skips any broadcast room_list emitted before the sweep
-  const list = await v.type("room_list", (f) => Array.isArray(f.inbox) && !f.inbox.some((e) => e.key === "dialog:room-inbox-1:dlg-lost") && f.inbox.some((e) => e.key === "dialog:room-inbox-1:dlg-keep"));
+  const list = await v.type("roster", (f) => Array.isArray(f.inbox) && !f.inbox.some((e) => e.key === "dialog:room-inbox-1:dlg-lost") && f.inbox.some((e) => e.key === "dialog:room-inbox-1:dlg-keep"));
   const after = list.inbox.map((e) => e.key);
   assert.ok(after.includes("dialog:room-inbox-1:dlg-keep"), "confirmed waiting entry remains");
   assert.equal(after.includes("dialog:room-inbox-1:dlg-lost"), false);
@@ -315,9 +317,9 @@ test("a full inbox keeps live deltas consistent with a reconnect snapshot after 
   await v.type("room_attention", (f) => f.room === R1 && f.lastTurnEnd?.kind === "done");
   // A higher-priority entry must still be sent and provides a barrier for all earlier deltas.
   ext.send(ev(R1, dialogOpen("next")));
-  await v.type("inbox_update", (f) => f.upserts.some((entry) => entry.kind === "waiting"));
+  await v.type("roster", (f) => f.upserts.some((entry) => entry.kind === "waiting"));
   const live = new Map(auth.inbox.map((entry) => [entry.key, entry]));
-  for (const delta of v.frames.filter((f) => f.type === "inbox_update")) {
+  for (const delta of v.frames.filter((f) => f.type === "roster")) {
     for (const key of delta.removed) live.delete(key);
     for (const entry of delta.upserts) live.set(entry.key, entry);
   }
@@ -338,18 +340,18 @@ test("dismissing a turn clears matching attention on peers and on a new login wi
   const { v: peer } = await viewer(relay, ["room.attention"]);
   t.after(() => peer.close());
   await settleTurn(ext, R1);
-  const update = await v.type("inbox_update", f => f.upserts.some(e => e.subkind === "turn"));
+  const update = await v.type("roster", f => f.upserts.some(e => e.subkind === "turn"));
   const entry = update.upserts.find(e => e.subkind === "turn");
   await peer.type("room_attention", f => f.room === R1 && f.lastTurnEnd?.at === entry.at);
   v.send({ type: "inbox_dismiss", key: entry.key });
-  await v.type("inbox_update", f => f.removed.includes(entry.key));
+  await v.type("roster", f => f.removed.includes(entry.key));
   const fresh = await viewer(relay, CAPS);
   t.after(() => fresh.v.close());
   assert.deepEqual(fresh.auth.inbox, []);
   assert.equal(fresh.auth.rooms.find(room => room.id === R1).lastTurnEnd, null);
   await peer.type("room_attention", f => f.room === R1 && f.lastTurnEnd === null);
   await settleTurn(ext, R1);
-  const next = await v.type("inbox_update", f => f.upserts.some(e => e.subkind === "turn"));
+  const next = await v.type("roster", f => f.upserts.some(e => e.subkind === "turn"));
   const current = next.upserts.find(e => e.subkind === "turn");
   v.send({ type: "inbox_dismiss", key: entry.key });
   const later = await viewer(relay, CAPS);
@@ -367,7 +369,7 @@ test("receipts from a visible chat protect pending turns over hidden subscriptio
   t.after(() => v.close());
   const turn = async () => {
     await settleTurn(ext, R1);
-    const update = await v.type("inbox_update", f => f.upserts.some(e => e.subkind === "turn"));
+    const update = await v.type("roster", f => f.upserts.some(e => e.subkind === "turn"));
     return update.upserts.find(e => e.subkind === "turn");
   };
   const seen = async (id, row, room = R1) => {
@@ -401,6 +403,8 @@ test("manual clear is scoped to the displayed reminder and publishes only after 
   const alert = { key, roomId: R1, accountId: "admin", at: Date.now() };
   relay.inbox.upsertScheduleError(alert);
   relay.inbox.drainChanges();
+  v.send(rosterQuery("visible"));
+  await v.type("roster", f => f.id === "visible" && f.inbox.some(e => e.key === key));
   const request = async (id, expectedAt) => {
     v.send({ type: "inbox_dismiss", id, key, expectedAt });
     return v.type("ack", frame => frame.id === id);
@@ -416,6 +420,6 @@ test("manual clear is scoped to the displayed reminder and publishes only after 
   assert.equal(relay.inbox.drainChanges(), null);
   badDisk.mock.restore();
   assert.equal((await request("ok", alert.at)).ok, true);
-  await v.type("inbox_update", frame => frame.removed.includes(key));
+  await v.type("roster", frame => frame.removed.includes(key));
   assert.deepEqual(relay.inbox.snapshot(), []);
 });

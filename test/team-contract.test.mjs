@@ -1,0 +1,224 @@
+import { test } from "node:test"
+import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
+import { spawnSync } from "node:child_process"
+import { fileURLToPath } from "node:url"
+import { operations, routePath } from "../team/protocol/contract.mts"
+import { BASE, failure } from "../team/protocol/models.mts"
+import { sockets } from "../team/protocol/events.mts"
+import { operations as browser } from "../ui/src/pi/team/generated/contract.ts"
+import { sockets as browserSockets } from "../ui/src/pi/team/generated/events.ts"
+import { openapi } from "../team/protocol/openapi.cjs"
+import { handlers } from "../team/routes.js"
+import { service } from "./helpers/team.js"
+import { issue, opaqueId } from "../team/access.js"
+
+const run = path => spawnSync(process.execPath, [fileURLToPath(new URL(path, import.meta.url)), "--check"], { encoding: "utf8" })
+
+test("the deployed team server, worker and CLI run without a TypeScript loader", () => {
+  const boot = spawnSync(process.execPath, [
+    "--no-experimental-strip-types", "-e",
+    'require("./team/server"); require("./team/host"); require("./team/protocol/openapi.cjs")',
+  ], { cwd: fileURLToPath(new URL("../", import.meta.url)), encoding: "utf8" })
+  assert.equal(boot.status, 0, boot.stderr)
+  const cli = spawnSync(process.execPath, [
+    "--no-experimental-strip-types", fileURLToPath(new URL("../deploy/team.cjs", import.meta.url)), "schema",
+  ], { encoding: "utf8" })
+  assert.equal(cli.status, 0, cli.stderr)
+  assert.deepEqual(JSON.parse(cli.stdout), JSON.parse(JSON.stringify(openapi)))
+})
+
+test("machine-readable HTTP and socket contracts, browser mirror and handlers stay in sync", () => {
+  const generated = run("../team/protocol/sync.mjs")
+  assert.equal(generated.status, 0, generated.stderr)
+  const schema = run("../team/protocol/openapi.cjs")
+  assert.equal(schema.status, 0)
+  assert.deepEqual(JSON.parse(schema.stdout), JSON.parse(JSON.stringify(openapi)))
+  assert.equal(openapi.openapi, "3.1.0")
+  const expected = Object.keys(operations).sort()
+  assert.deepEqual(Object.keys(handlers).sort(), expected)
+  assert.deepEqual(Object.keys(browser).sort(), expected)
+  assert.deepEqual(browserSockets, sockets)
+  const paths = Object.entries(openapi.paths)
+  assert.deepEqual(paths.flatMap(([, methods]) => Object.values(methods).map(m => m.operationId)).sort(), expected)
+  for (const [path, methods] of paths) {
+    assert(path.startsWith(BASE))
+    for (const [method, entry] of Object.entries(methods)) {
+      const route = operations[entry.operationId]
+      assert.equal(method, route.method.toLowerCase())
+      assert.equal(path, BASE + route.path)
+      assert.equal(entry["x-replayable"], route.durable)
+      assert.deepEqual(entry.responses[200].content["application/json"].schema, browser[entry.operationId].success.json)
+      if (method !== "get") assert.deepEqual(entry.requestBody.content["application/json"].schema, route.body.json)
+      const names = [...path.matchAll(/\{(\w+)\}/g)].map(match => match[1])
+      assert.deepEqual(entry.parameters.filter(p => p.in === "path").map(p => p.name), names)
+      assert(entry.parameters.filter(p => p.in === "path").every(p => p.required))
+      const queries = entry.parameters.filter(p => p.in === "query")
+      assert.deepEqual(queries.filter(p => p.required).map(p => p.name), route.query.json.required)
+      assert.deepEqual(Object.fromEntries(queries.map(p => [p.name, p.schema])), route.query.json.properties)
+      const directions = ["after", "before", "since"].filter(key => queries.some(p => p.name === key))
+      assert.deepEqual(entry["x-exclusive-query"] ?? [], directions)
+      for (const response of Object.values(entry.responses)) assert(response.headers["X-Request-Id"].required)
+      const secured = route.surface === "member" || route.surface === "admin"
+      assert.deepEqual(entry.security, secured ? [{ session: [] }] : [])
+    }
+  }
+  for (const channel of Object.values(sockets)) {
+    const frames = openapi["x-websockets"][channel]
+    for (const name of [...frames.receive, ...frames.send]) assert(openapi.components.schemas[name], name)
+  }
+  let refs = 0
+  function resolve(value) {
+    if (!value || typeof value !== "object") return
+    if ("$ref" in value) {
+      const match = /^#\/components\/schemas\/(\w+)$/.exec(value.$ref)
+      assert(match && openapi.components.schemas[match[1]], value.$ref)
+      refs++
+    }
+    for (const child of Object.values(value)) resolve(child)
+  }
+  resolve(openapi)
+  assert(refs > expected.length)
+  assert.equal(openapi["x-limits"].logins, 32)
+  assert.equal(openapi["x-credentialKinds"].host, "pth1")
+  assert.equal(openapi.components.schemas.Name["x-maxUtf16Units"], 64)
+  assert.throws(() => routePath("threads", { projectId: "../auth" }))
+  assert.throws(() => routePath("messages", { threadId: opaqueId() }, { since: "1", before: "2" }))
+  assert.throws(() => routePath("me", {}, { extra: "x" }))
+})
+
+// This client discovers the routes from the public document and sends raw
+// fetch requests. It never calls the app client, URL builder or fixture
+// helpers for resource operations. Cover every advertised success response.
+test("an independently routed HTTP client completes every team operation using the served OpenAPI document", async t => {
+  const f = await service(t)
+  const spec = await fetch(f.base + "/team/v2/openapi.json")
+  assert.equal(spec.status, 200)
+  assert.equal(spec.headers.get("cache-control"), "no-store")
+  const advertised = await spec.json()
+  const routes = new Map()
+  for (const [path, methods] of Object.entries(advertised.paths)) {
+    for (const [method, operation] of Object.entries(methods)) routes.set(operation.operationId, { path, method, operation })
+  }
+  const called = new Set(), requests = new Set()
+  async function call(operation, token, params = {}, body, query) {
+    const route = routes.get(operation)
+    assert(route, operation)
+    const path = route.path.replace(/\{(\w+)\}/g, (_, key) => params[key])
+    const response = await fetch(f.base + path + (query ? "?" + new URLSearchParams(query) : ""), {
+      method: route.method.toUpperCase(),
+      headers: { ...(token ? { Authorization: "Bearer " + token } : {}), ...(body ? { "Content-Type": "application/json" } : {}) },
+      body: body && JSON.stringify(body),
+    })
+    const json = await response.json()
+    assert.equal(response.status, 200, operation + " " + (json.error?.code || ""))
+    assert.equal(json.requestId, response.headers.get("x-request-id"))
+    assert(!requests.has(json.requestId))
+    requests.add(json.requestId)
+    assert.equal(operations[operation].success.is(json), true, operation)
+    assert.equal(browser[operation].success.is(json), true, operation)
+    assert.equal(!!json.receipt, route.operation["x-replayable"])
+    if (json.receipt) {
+      assert.equal(json.receipt.operationId, body.operationId)
+      assert.equal(json.receipt.resourceId, json.data.id)
+      assert.equal(json.receipt.replayed, false)
+    }
+    called.add(operation)
+    return json.data
+  }
+  const { team } = await call("service")
+  assert.equal(team.id, f.first.id)
+  const proof = f.first.key
+  const { session: admin } = await call("login", null, {}, { key: proof })
+  const { member } = await call("me", admin)
+  assert.equal(member.name, "Owner")
+  const sessions = await call("logins", admin)
+  await call("revokeLogin", admin, { sessionId: sessions.items.find(item => !item.current).id }, { proof })
+  const guard = async () => ({ proof, version: (await call("members", admin)).version })
+  const invitation = await call("invite", admin, {}, { ...await guard(), name: "Writer" })
+  const { key } = await call("join", null, {}, { code: invitation.code, name: invitation.name })
+  await call("login", null, {}, { key })
+  const project = await call("registerProject", admin, {}, { ...await guard(), name: "Lab", device: "Test host" })
+  const p = { projectId: project.id }
+  const ticket = await call("renewProject", admin, p, { ...await guard(), projectRevision: 1 })
+  const { operator } = await call("inspectHost", null, {}, { code: ticket.code })
+  assert.equal(operator, member.name)
+  const hostKey = issue("host", team.id)
+  const enrolled = await call("enrollHost", null, {}, {
+    ...p, code: ticket.code, approval: true, hostKey, files: [{ name: "demo.txt", content: "Snapshot" }],
+    grantOwner: true,
+  })
+  assert.deepEqual(Object.keys(enrolled), ["project"])
+  await call("confirmHost", null, {}, { ...p, key: hostKey })
+  const { items } = await call("projects", admin)
+  assert.equal(items.length, 1)
+  const { files } = await call("project", admin, p)
+  const file = await call("file", admin, { ...p, fileId: files[0].id })
+  assert.equal(file.content, "Snapshot")
+  const target = { memberId: invitation.id }
+  const before = await call("grants", admin, target)
+  const one = await call("grant", admin, { ...target, ...p })
+  assert.deepEqual(one.member, before.member)
+  assert.deepEqual(one.project, before.items[0])
+  assert.equal(one.project.bits, 0)
+  await call("editMember", admin, target, {
+    ...await guard(), impact: before.member.impact, role: "member", active: true, grantChanges: { [project.id]: 7 },
+  })
+  const directory = await call("projectMembers", admin, p)
+  assert.equal(directory.owner.id, member.id)
+  const contact = await call("assignOwner", admin, p, { ...await guard(), projectRevision: 1, ownerId: invitation.id })
+  assert.equal(contact.owner.name, invitation.name)
+  const { session: writer } = await call("login", null, {}, { key })
+  const mutation = () => ({ projectRevision: 1, operationId: randomUUID() })
+  const thread = await call("createThread", writer, p, { ...mutation(), title: "Plan" })
+  const th = { threadId: thread.id }
+  assert.equal((await call("threads", writer, p)).items.length, 1)
+  const task = await call("submitTask", writer, th, { ...mutation(), message: "Please review" })
+  const taskRef = { taskId: task.id }
+  await call("task", writer, taskRef)
+  await call("taskPrompt", writer, taskRef, undefined, { revision: String(task.revision) })
+  await call("summary", writer, p)
+  await call("active", writer, p)
+  await call("reviews", admin, p)
+  const inbox = await call("projects", admin, {}, undefined, { reviews: "pending" })
+  assert.equal(inbox.reviews, 1)
+  assert.equal(inbox.items[0].reviews, 1)
+  assert.equal((await call("project", writer, p)).project.reviewerAvailable, true)
+  assert.equal((await call("project", admin, p)).project.reviewerAvailable, false)
+  await call("decideTask", admin, taskRef, { ...mutation(), taskRevision: task.revision, action: "reject" })
+  assert.equal((await call("history", writer, p)).items[0].id, task.id)
+  assert.deepEqual((await call("messages", writer, th)).items, [])
+  await call("deleteThread", admin, th, { ...mutation(), proof })
+  await call("logout", writer, {}, {})
+  const current = await call("grants", admin, target)
+  await call("resetMember", admin, target, { ...await guard(), impact: current.member.impact })
+  await call("replaceHost", admin, p, { ...await guard(), projectRevision: 1 })
+  const { revision } = (await call("devices", admin)).items[0]
+  await call("removeProject", admin, p, { ...await guard(), projectRevision: revision })
+  const log = await call("audit", admin)
+  assert(!JSON.stringify(log).includes("Please review"))
+  assert.deepEqual([...called].sort(), [...routes.keys()].sort())
+})
+
+test("the service rejects old paths and partially upgraded writes before committing any data", async t => {
+  const f = await service(t)
+  const p = await f.project("Boundary")
+  const root = "projects/" + p.id
+  const wrong = await fetch(f.base + "/team/v1/info")
+  assert.equal(wrong.status, 404)
+  assert(failure.is(await wrong.json()))
+  await f.owner.call(root + "/sessions", undefined, 404)
+  await f.owner.call(root + "/threads", { title: "Missing identity" }, 400)
+  await f.owner.call(root + "/threads", { title: "Old request", request: randomUUID(), projectRevision: 1 }, 400)
+  await f.owner.call(root + "/threads", { title: "Missing revision", operationId: randomUUID() }, 400)
+  await f.owner.call(root + "/threads", { title: "Unknown field", operationId: randomUUID(), projectRevision: 1, extra: true }, 400)
+  await f.owner.call(root + "/threads?before=x", { title: "Unexpected query", operationId: randomUUID(), projectRevision: 1 }, 400)
+  assert.deepEqual((await f.owner.call(root + "/threads")).items, [])
+  await f.owner.call(root + "/threads", {}, 405, "PATCH")
+  const th = await f.owner.start(p.id, { title: "Real request" })
+  const task = await f.owner.submit(th.id, { message: "Queued" })
+  await f.owner.call("tasks/" + task.id + "/decisions", { action: "cancel", projectRevision: 1, operationId: randomUUID() }, 400)
+  assert.equal((await f.owner.call("tasks/" + task.id)).state, "queued")
+  await f.owner.call("threads/" + th.id, { projectRevision: 1, operationId: randomUUID() }, 403, "DELETE")
+  assert.equal((await f.owner.history(th.id)).thread.id, th.id)
+})

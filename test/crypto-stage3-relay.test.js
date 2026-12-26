@@ -310,7 +310,7 @@ function client(port) {
 async function tokenLocal(relay, caps) {
   const c = client(relay.localPort);
   await c.opened;
-  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 4, caps });
+  c.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 5, caps });
   const res = await c.type("auth_result");
   assert.equal(res.ok, true, JSON.stringify(res));
   return c;
@@ -319,7 +319,7 @@ async function tokenLocal(relay, caps) {
 async function tokenViewer(relay, caps) {
   const v = client(relay.viewerPort);
   await v.opened;
-  v.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 4, caps });
+  v.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 5, caps });
   const res = await v.type("auth_result");
   assert.equal(res.ok, true, JSON.stringify(res));
   return v;
@@ -398,14 +398,13 @@ test("stage3-relay ws: viewer enc message forwards verbatim; enc into plaintext 
   assert.equal(ack2.ok, false);
   assert.equal(ack2.code, "bad_args");
 
-  // Body search over the enc room: explicit unsupported marker, never silent.
+  // Room commands cannot be used to bypass scoped, sealed content search.
   viewer.send({ type: "command", id: "s1", room: "w-enc2", command: "search_session_bodies", args: { query: "x" } });
   const ack3 = await viewer.type("ack", (f) => f.id === "s1");
   assert.equal(ack3.ok, false);
-  assert.equal(ack3.code, "unsupported");
-  assert.equal(ack3.data && ack3.data.unsupported, true);
-  assert.equal(ack3.data && ack3.data.reason, "room_encrypted");
-  assert.equal(ack3.data && ack3.data.roomId, "w-enc2");
+  assert.equal(ack3.code, "unknown_command");
+  assert.equal(ack3.data, undefined);
+  assert.equal(dev.frames.some(f => f.command === "search_session_bodies"), false);
 });
 
 test("stage3-relay ws: cryptoPlaintextRooms readonly rejects writes but not reads; deny rejects reads", async (t) => {

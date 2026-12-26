@@ -122,7 +122,7 @@ const popFor = (keys, code) => crypto.sign(null, Buffer.from(normalizePairCode(c
 async function authedViewer(relay, caps) {
   const v = client(relay.viewerPort);
   await v.opened;
-  const frame = { type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 4 };
+  const frame = { type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 5 };
   if (caps) frame.caps = caps;
   v.send(frame);
   const res = await v.type("auth_result");
@@ -142,7 +142,7 @@ async function adminPairCode(v, id) {
 async function pairWithCode(relay, { code, device, keys, pop, deviceToken }) {
   const c = client(relay.localPort);
   await c.opened;
-  const frame = { type: "pair", code, device };
+  const frame = { type: "pair", proto: 5, code, device };
   if (keys) frame.keys = { signPub: keys.signPub, boxPub: keys.boxPub, pop };
   if (deviceToken) frame.deviceToken = deviceToken;
   c.send(frame);
@@ -163,7 +163,7 @@ async function keyAuth(relay, deviceId, keys, { signWith = null, keyFp = null } 
   c.send({
     type: "auth",
     role: "local",
-    proto: 4,
+    proto: 5,
     caps: ["crypto.auth"],
     deviceId,
     keyFp: keyFp || keyFingerprint(keys.signPub),
@@ -300,7 +300,7 @@ test("token migration and downgrade rejection: re-pairing with key revokes old t
   const c = client(relay.localPort);
   t.after(() => c.close());
   await c.opened;
-  c.send({ type: "auth", role: "local", proto: 4, deviceId: "dev-mig-1", deviceToken: r1.deviceToken });
+  c.send({ type: "auth", role: "local", proto: 5, deviceId: "dev-mig-1", deviceToken: r1.deviceToken });
   const res = await c.type("auth_result");
   assert.equal(res.ok, false, "keyed device must reject legacy token login");
 
@@ -341,7 +341,7 @@ test("QR path: self-supplied code with keys + SAS v2 + lookup keyFp + approve co
   t.after(() => c.close());
   await c.opened;
   c.send({
-    type: "pair_request",
+    type: "pair_request", proto: 5,
     device: { id: "dev-qr-1", name: "QR Device", platform: "win32" },
     code: proposed,
     keys: { signPub: keys.signPub, boxPub: keys.boxPub, pop: popFor(keys, proposed) },
@@ -373,7 +373,7 @@ test("QR path: self-supplied code with keys + SAS v2 + lookup keyFp + approve co
   const c2 = client(relay.localPort);
   t.after(() => c2.close());
   await c2.opened;
-  c2.send({ type: "pair_request", device: { name: "Legacy Device", platform: "linux" } });
+  c2.send({ type: "pair_request", proto: 5, device: { name: "Legacy Device", platform: "linux" } });
   const rr2 = await c2.type("pair_request_result");
   assert.equal(rr2.ok, true);
   assert.equal(rr2.checkDigits, pairCheckDigits(normalizePairCode(rr2.code)));

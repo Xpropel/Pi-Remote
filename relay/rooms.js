@@ -866,12 +866,10 @@ function broadcastRoomWaiting(rooms, room, config) {
 const ROOM_LIST_CAPS = ["room.attention", "room.dialogs", "dialog.respond", "room.activity", "room.schedule", "dialog.multiselect", "room.storage"];
 // Reserve separate bits after the roster mask. Adding a roster feature
 // must never make two viewers share an inbox or capability-specific view.
-const INBOX_MASK = 1 << ROOM_LIST_CAPS.length;
-const AUTH_MASK = INBOX_MASK << 1;
-const CONTENT_MASK = INBOX_MASK << 2;
-const CLEANUP_MASK = INBOX_MASK << 5;
-const PAIR_MASK = INBOX_MASK << 4;
-const DIALOG_MASK = INBOX_MASK << 3;
+const AUTH_MASK = 1 << ROOM_LIST_CAPS.length;
+const CONTENT_MASK = AUTH_MASK << 1;
+const PAIR_MASK = AUTH_MASK << 2;
+const DIALOG_MASK = AUTH_MASK << 3;
 
 function roomListCapKey(socket) {
   let capMask = 0;
@@ -1191,24 +1189,15 @@ class Rooms {
     this._flushInbox();
     return true;
   }
-  /** Coalesce inbox changes within a tick and broadcast inbox_update only to connections declaring room.inbox. */
+  /** The inbox is one of the three revisioned roster collections.
+   * Sending it separately would permit a stale base to undo a dismissal. */
   _flushInbox() {
     if (!this.inbox || this._inboxFlushScheduled) return;
     this._inboxFlushScheduled = true;
     setImmediate(() => {
       this._inboxFlushScheduled = false;
-      if (this.disposed) return;
-      if (!this.inbox) return;
-      const byAccount = this.inbox.drainChangesByAccount();
-      if (!byAccount) return;
-      for (const viewerConnection of this.viewers) {
-        if (!hasCap(viewerConnection, "room.inbox")) continue;
-        const accountId = viewerConnection._state?.accountId;
-        if (!accountId) continue;
-        const changes = byAccount.get(accountId);
-        if (!changes || (!changes.upserts.length && !changes.removed.length)) continue;
-        send(viewerConnection, { type: "inbox_update", upserts: inboxViewFor(viewerConnection, changes.upserts), removed: changes.removed }, this.config);
-      }
+      if (this.disposed || !this.inbox) return;
+      if (this.inbox.drainChangesByAccount()?.size) this.broadcastRoomList();
     });
   }
   /** Reconcile live dialog/prompt slots into the inbox ledger, preserving restored entries during grace. */
@@ -1709,7 +1698,7 @@ class Rooms {
         // is served inside firstMessage -- the form the web room parser
         // reads (firstMessageEncOf); plaintext rows are unchanged.
         firstMessage: session && session.firstMessage ? session.firstMessage : (session && session.firstMessageEnc ? session.firstMessageEnc : null),
-        cwd: room.cwd,
+        cwd: room.cwd || "",
         online: room.online,
         ...(room.online && room.launchId ? { launchId: room.launchId } : {}),
         // Match snapshot/room_state: offline rooms never report busy.
@@ -1733,6 +1722,7 @@ class Rooms {
         // Body encryption flag (design section 7): present only in the raw list;
         // roomsViewFor strips it for connections without crypto.content.
         enc: encMeta ? 1 : 0,
+        ...((encMeta || room.contentKeyHost || this.deviceProtectsFiles?.(deviceId)) && { requiresSealedContent: true }),
       };
       // Phase 4 T-1: honest plaintext reason (design section 2.5). Present
       // only in the raw list and stripped with enc by roomsViewFor; omitted
@@ -1807,13 +1797,11 @@ class Rooms {
         return view;
       };
       const groups = new Map(); // accountScope + capKey (+inbox/crypto bits) -> { accountId, view, devices, inbox, conns }
-      let cachedInboxSnapshot = null; // Lazy-computed once for groups declaring room.inbox
+      let cachedInboxSnapshot = null;
       for (const viewerConnection of this.viewers) {
         const accountId = viewerConnection._state?.accountId;
         if (!accountId) continue;
-        const withInbox = hasCap(viewerConnection, "room.inbox");
-        const capBits = roomListCapKey(viewerConnection) | (withInbox ? INBOX_MASK : 0)
-          | (hasCap(viewerConnection, "session.cleanup") ? CLEANUP_MASK : 0)
+        const capBits = roomListCapKey(viewerConnection)
           | (hasCap(viewerConnection, "device.pair-status") ? PAIR_MASK : 0)
           | (hasCap(viewerConnection, "crypto.auth") ? AUTH_MASK : 0)
           | (hasCap(viewerConnection, "crypto.content") ? CONTENT_MASK : 0)
@@ -1821,22 +1809,19 @@ class Rooms {
         const key = `${accountId}\0${capBits}`;
         let group = groups.get(key);
         if (!group) {
-          group = { accountId, view: viewFor(viewerConnection, accountId), devices: devicesViewFor(viewerConnection, devicesFor(accountId)), inbox: withInbox, sample: viewerConnection, conns: [] };
+          group = { accountId, view: viewFor(viewerConnection, accountId), devices: devicesViewFor(viewerConnection, devicesFor(accountId)), sample: viewerConnection, conns: [] };
           groups.set(key, group);
         }
         group.conns.push(viewerConnection);
       }
       for (const group of groups.values()) {
         if (!group.conns.length) continue;
-        const frame = { type: "room_list", devices: group.devices, rooms: group.view };
-        if (hasCap(group.sample, "session.cleanup")) frame.cleanupPending = !!this.cleanup?.pending.size;
-        if (group.inbox) {
-          if (!cachedInboxSnapshot) cachedInboxSnapshot = this.inboxSnapshot();
-          const scopedInbox = cachedInboxSnapshot.filter(entry => entry.accountId === group.accountId);
-          // (b+): the shared snapshot is raw; each group gets its own
-          // crypto.dialog view of it (group members share the cap bit).
-          frame.inbox = inboxViewFor(group.sample, scopedInbox);
-        }
+        cachedInboxSnapshot ??= this.inboxSnapshot();
+        const scopedInbox = cachedInboxSnapshot.filter(entry => entry.accountId === group.accountId);
+        const frame = {
+          devices: group.devices, rooms: group.view, inbox: inboxViewFor(group.sample, scopedInbox),
+          cleanupPending: !!this.cleanup?.pending.size,
+        };
         this.rosters.publish(group.conns, frame);
       }
       if (typeof this.deviceConns === "function") {
@@ -1853,7 +1838,11 @@ class Rooms {
             const hostInstance = row.online && this.map.get(row.id)?.hostInstance;
             return hostInstance ? { ...row, hostInstance } : row;
           });
-          send(deviceConnection, JSON.stringify(frame), this.config);
+          const payload = JSON.stringify(frame);
+          if (payload === deviceConnection._lastDeviceRoster) continue;
+          if (send(deviceConnection, payload, this.config)) {
+            deviceConnection._lastDeviceRoster = payload.length <= 256 * 1024 ? payload : null;
+          }
         }
       }
     });

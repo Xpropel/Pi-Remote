@@ -14,7 +14,11 @@ Use this only with a trusted server operator, administrators and device owners. 
 4. On later visits enter the address and **Member login key**. The server identifies the account and determines the role. You do not select a user or role. A new member has no access until an administrator grants it.
 5. **Sign out** returns to the two sign-in modes. Select a different address or enter another member's key to change accounts. The recent team list saves addresses only. Signing out of one device leaves other devices signed in.
 
-An invitation and the matching name let the holder claim a key. Send these privately and verify who received them. Codes expire after 24 hours or their first successful use. The administrator can replace a lost invitation or reset a lost key. The server stores high-entropy credential digests. It cannot display the old key.
+An invitation and the matching name let the holder claim a key. Send these privately and verify who received them. **Sign in with the new key within 15 minutes** and before the 24-hour invitation expires. This first sign-in activates the key and uses up the invitation. If the response was lost, claim again with the same invitation. Only the latest candidate can activate. Once activated, the key remains valid until reset or disabled. The server stores credential digests and cannot display a lost key.
+
+Open **Signed-in devices** in the header to see your own sessions and identify this device. Platform and connection state are hints. One phone can have several logins. To end another login, select it and confirm with your current member key. If the key was exposed, ask an administrator to reset it as well. Anyone who still has a valid key can sign in again.
+
+The Team landing page loads its own sign-in screen without restoring a personal login. On that site, switching to **Personal** keeps `?team=0` in the address so reloading stays in the selected mode. Personal invitation and pairing links still open Personal. If an update leaves a page unable to load part of the interface, check the connection and select **Reload**. A Team reload requires signing in again.
 
 ## Start a team server
 
@@ -41,8 +45,8 @@ npm run team -- serve --listen 192.168.1.20 --port 8443 \
   --cert /private/fullchain.pem --key /private/privkey.pem
 ```
 
-- With a TLS reverse proxy, run `npm run team -- serve --public-origin https://group.example.net` and proxy that dedicated origin to `http://127.0.0.1:8443`. Forward the original `Origin` and `Authorization` headers. Enable WebSocket upgrades for `/team/v1/events` and `/team/v1/host`. Preserve paths, disable API caching and avoid logging request bodies or credentials.
-- By default, forwarded IP headers (`X-Forwarded-For`, `X-Real-IP`) are **ignored** (`--trust-proxy` is off by default), so clients behind a proxy share a rate-limit budget per surface (login, admin verification, and WebSocket). If every request arrives through a trusted reverse proxy that appends the client address to `X-Forwarded-For` (and overwrites/strips untrusted `X-Real-IP`), pass `--trust-proxy` so the server uses the validated right-most forwarded IP. Never pass `--trust-proxy` when clients can connect directly to the team server port.
+- With a TLS reverse proxy, run `npm run team -- serve --public-origin https://group.example.net` and proxy that dedicated origin to `http://127.0.0.1:8443`. Forward the original `Origin` and `Authorization` headers. Enable WebSocket upgrades for `/team/v2/events` and `/team/v2/worker`. Preserve paths and JSON bodies, including DELETE. Disable API caching and avoid logging credentials, request bodies or search terms.
+- Forwarded IP headers are ignored by default. Login and WebSocket failures have separate rate limits per address. Confirmation key failures count against the acting member. Use `--trust-proxy` only when all requests arrive through a trusted proxy that appends the client address to `X-Forwarded-For` and overwrites or strips untrusted `X-Real-IP`. Block direct connections to the service port in that configuration.
 
 Open the team origin in a browser or enter its address in the app. The server accepts its own web origin and bundled mobile clients. If a separate trusted Pi Remote web app serves the login page, add `--allow-origin https://viewer.example.net` to the team server command. Repeat for each trusted origin. Use the team site directly when no separate origin is needed. Never disable certificate verification. For a private CA, install trust on each client and set `NODE_EXTRA_CA_CERTS` for the Node worker as appropriate.
 
@@ -58,14 +62,14 @@ npm run team -- enroll --server https://group.example.net \
   --code-file "$HOME/atlas.ptcode" --grant-owner
 ```
 
-- `--grant-owner` gives the **requesting administrator** all seven rights on this project. Omit it to start with no grants. If you are the only administrator you cannot grant yourself access in the editor. The local device owner can grant it at enrollment.
+- `--grant-owner` designates the **requesting administrator** as contact and gives that member all seven rights on this project. Omit it to start with no grants. If you are the only administrator you cannot grant yourself access in the editor. The local device owner can grant it at enrollment.
 - `--share README.md` optionally shares that text file as a snapshot. Repeat for other approved files relative to the root. Review the contents first. Up to 16 UTF-8 files, 96 KiB each and 384 KiB total are allowed. Names must have distinct basenames. Hidden paths, links and common credential files are rejected. This is not a secret scanner. Changes after enrollment do not update the snapshots.
 - Add `--require-approval` to require a different authorized reviewer for every message, including scheduled ones. Have at least two members with the right grants before enabling it.
 - If a code is lost or expires, choose **New enrollment code**. In a noninteractive setup `--confirm PROJECT_ID` must match the verified registration. Delete the spent code file after enrollment.
 
 ### Recover an interrupted enrollment
 
-On matching new versions the worker saves a private `host.pending.json` before asking the server to consume the enrollment code. If confirmation fails, keep that directory and repeat the same enroll command with the same server and code file. A successful check activates the original key. Do not share the pending file. The worker and server should be upgraded together.
+The worker saves a private `host.pending.json` before asking the server to consume the enrollment code. If confirmation fails, keep that directory and repeat the same enroll command with the same server and code file. A successful check activates the original key. Do not share the pending file. Upgrade the worker and server together.
 
 If the host directory has been lost, an administrator can use **Projects → Replace device**, verify their own member key, and give the replacement enrollment code to the device owner privately. This preserves shared conversations, disconnects the old worker, stops unfinished work and clears grants and file snapshots. Verify the new host, then regrant access deliberately. **Revoke project** retires the project instead.
 
@@ -99,10 +103,14 @@ Use **Manage members → Invite member** and privately share the server address,
 | Approve requests | View, send, approve | Approve or reject another member's request |
 | Delete sessions | View, delete | Confirm deletion of shared history with a fresh key check |
 
-The editor includes prerequisites and removes dependent actions automatically. The server enforces them independently. The administrator role allows membership changes, registration and access to **Activity**. It gives no automatic project grant. Keep at least one enabled administrator with an activated key.
+Use **Permission template** for common combinations. The editor adds prerequisites and removes dependent actions automatically. Filter projects by device or name, or select **Granted projects only** to inspect current access. Review changes across pages before saving. Only the grants you edit are submitted. The server independently checks every action. Administrator privileges cover membership, registration and **Activity**. Project access always requires a grant. Keep at least one enabled administrator with an activated key.
 
-- **Permission or role change** signs the affected member out on all devices. They can use the same key to sign in again. Their queued tasks and approvals stop. A later grant cannot revive an earlier request.
-- **Reset login key** revokes the previous key, open logins and outstanding invitations issued by that member. Send the replacement invitation privately. Disabling an account also revokes its key. Re-enabling requires a new invitation.
+Open **Projects → Project access** to see active members with a grant and assign a **Project owner**. This identifies a contact. Changing the contact leaves everyone’s permissions intact. Removing the contact’s access, resetting their key or replacing the worker clears the assignment. In **Activity**, search by member, action or request ID to trace a change. If the server rejects a change, use the request ID shown with the error to look up the reason. Each ID identifies a single HTTP attempt. Older activity may lack this field.
+
+The server asks for the acting member’s own key to confirm administrative writes and shared session deletion. An explicit `requireAdminProof: false` in the [server configuration](../team/config.example.json) relaxes these prompts. Server-side role, grant and version checks still apply. Replacing a worker or signing another device out always requires your key.
+
+- **Permission or role change** signs the affected member out on all devices. An activated member can sign in again with the same key. The server stops queued and running tasks authored or approved by this member, requests cancellation at the worker and rejects late results. A later grant cannot revive these requests.
+- **Reset login key** revokes the previous key, open logins and outstanding invitations issued by that member. The account keeps its role and grants. Send the replacement invitation privately. To withdraw a pending invitation or retire a member, disable the account. Disabling clears its grants, administrator role and key. Re-enabling issues a new invitation. Choose access explicitly.
 - **Revoke project** disconnects the worker, removes grants and snapshots and blocks outstanding work. Reusing its old labels creates a separate project. Previously viewed content and work that reached Pi cannot be taken back.
 - **Tasks** shows pending messages, approval requests and failed or interrupted work. The server checks access at dispatch and before delivering output. A scheduled message over 15 minutes late is marked missed. If a dispatched turn loses its worker, review the outcome before retrying. It will not be automatically dispatched again.
 
@@ -111,15 +119,15 @@ The editor includes prerequisites and removes dependent actions automatically. T
 - Use **Older** and **Newer** to browse the project's sessions. Your selected conversation and unsent draft stay open as you page through the list. **Earlier messages** loads older parts of a long conversation.
 - If the live reply is interrupted, the app marks the gap and checks the saved conversation again. A missing fragment can change the meaning of a sentence. Check the completed reply before acting on it.
 - After a connection error, retry creation in the same dialog with the original title. The server returns the original session. Opening a fresh dialog can still create a separate session with the same title.
-- Your active jobs stay visible in **Tasks**. Review requests and history have separate totals and **Older** and **Newer** controls. Changing an approver's permissions refreshes affected team members' open task lists.
+- In **Tasks**, switch between **My tasks**, **Reviews** and **History** when several sections have work. Each has its own total and **Older** and **Newer** controls. Use **View full request** before deciding on a long prompt. **Open session** shows the shared context. Changing an approver's permissions refreshes affected team members' open task lists.
 - Skipped local clock times are rejected. When a time occurs twice, select a UTC offset. Replies that reach the model output limit keep their partial text. **Continue** prepares an editable follow-up and waits for you to send it.
 - A reconnecting worker can replace its own half-open connection. A separate process using the same host directory is refused. Interrupted jobs are never automatically replayed.
 
 ## Storage and recovery
 
-**Save a private backup with the old version before upgrading.** The first time the new service opens a v1 or v2 database, it upgrades the database to v3 in a single transaction. This adds decision receipts and indexes for paging. The v1 upgrade also adds session creation receipts and reply cutoff markers. The backup command leaves the source schema unchanged. The new restore command accepts v1, v2 and v3 backups.
+**Save a private backup before upgrading.** Team HTTP and WebSocket clients use only v2. Upgrade the server, web app, mobile app, workers and proxy routes together. Opening a v1, v2 or v3 SQLite database upgrades it to schema v4 in one transaction. The upgrade preserves team identity, activated keys, permissions, projects, conversations and previous receipts. Existing projects start without an assigned contact. The backup command preserves the source schema. Restore accepts schema versions 1 through 4.
 
-Older services cannot open v3. For rollback, keep your pre-upgrade backup and the matching old program separately. Changes made after that backup will be missing from a rollback. See the [team data API](team-api.md) for compatibility, request formats and recovery behavior.
+Older services cannot open schema v4. Keep the pre-upgrade database and its matching software together if you need to roll back. A rollback loses changes made since that backup. See the [team data API](team-api.md) for the wire contract and recovery behavior.
 
 Server state lives in a private SQLite database with a write-ahead log. Keep the whole directory and backups on protected storage. Client session credentials and drafts remain in memory only. Temporary reconnection rechecks access. Explicit sign-out, reload and key revocation clear that login. A server restart requires a new sign-in. Old logins are limited to the 32 most recent per member. Team mode does not import personal history or queue files.
 
@@ -130,10 +138,12 @@ npm run team -- restore --from /private/studio-backup.sqlite \
 npm run team -- serve --data /private/restored
 ```
 
-An online backup is a consistent snapshot of the database. Protect worker credentials and provider profiles separately. Restore a trusted backup into a fresh directory, naming an activated administrator from the backup. Stop the previous service and workers before switching over. Recovery rotates the team ID, clears outstanding invitations, credentials, grants and file snapshots, disables other members, and quarantines pending work. Review the restored project names, generate new enrollment codes and register workers in fresh host directories. Re-enable members, reissue invitations and explicitly grant access. Historical conversations in active projects remain available after authorization.
+An online backup uses SQLite’s built-in backup operation, verifies integrity and foreign keys and publishes the completed file under a new name. Choose private local storage with hard-link support and a fresh path. Existing files and SQLite sidecars are protected. Keep server settings, worker credentials and provider profiles separate.
+
+Restore a trusted backup into a fresh directory, naming an activated administrator from the backup. Stop the previous service and workers before switching over. Restore rotates the team ID, clears outstanding invitations, credentials, grants, owners and file snapshots, disables other members, and quarantines pending work. Review the restored project names, generate new enrollment codes and register workers in fresh host directories. Re-enable members, reissue invitations and explicitly grant access. Historical conversations in active projects remain available after authorization.
 
 If the administrator loses the key, stop the team service and run `npm run team -- recover --admin Lin` with the original data directory. Restart the same service. To return to personal use, stop the worker and team service, and choose **Personal** in the existing app.
 
 ## Verification
 
-Run `node --test test/team-server.test.js test/team-storage.test.js test/team-host.test.js test/team-cli.test.js` for the service, persistence, worker and CLI tests. After installing Playwright Chromium, run `npm --prefix ui run test:team`. Set `PI_TEAM_TEST_LOCAL_PI=1` to exercise an installed Pi using a disposable profile and a loopback model fixture. These tests do not require a personal model account.
+Run `node --test test/team-*.test.*` for the contract, client, service, persistence, worker and CLI tests. After installing Playwright Chromium, run `npm --prefix ui run test:team`. Set `PI_TEAM_TEST_LOCAL_PI=1` to exercise an installed Pi using a disposable profile and a loopback model fixture. These tests do not require a personal model account.

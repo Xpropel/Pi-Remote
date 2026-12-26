@@ -105,6 +105,8 @@ jobs:
         run: |
           npm run check:extension
           npm run check:types
+          npm run check:protocol
+          npm run check:deploy
           npm run check:tests
           npm run check:js
 
@@ -129,7 +131,7 @@ jobs:
             DOC
             package.json
             package-lock.json
-            protocol/v4.json
+            protocol/v5.json
             relay
             team
             deploy

@@ -1,3 +1,4 @@
+const { authenticated } = require("./helpers/attach-v5.cjs");
 // System operations (attach side): operation state machine, validation error
 // codes, pi install detection, supervised self-restart, component update.
 // Every external effect is injected (registry, downloads, npm, signals), so
@@ -261,7 +262,7 @@ test("get_pi_update_info: canUpdate when the registry is newer; check failure de
   // get_host_diag is answered by the extension and carries none of them.
   assert.equal(infoFrame.data.supervised, false);
   assert.equal(infoFrame.data.launchedPiCount, 0);
-  assert.equal(infoFrame.data.attachVersion, "4.0.0");
+  assert.equal(infoFrame.data.attachVersion, "5.0.0");
   assert.match(urls[0], /registry\.npmjs\.org\/%40earendil-works%2Fpi-coding-agent\/latest/);
 
   const failing = makeCtl({
@@ -320,7 +321,7 @@ test("get_host_diag: attach reply carries install method, supervision, operation
   assert.equal(frame.data.supervised, false);
   assert.equal(frame.data.operationStatus.state, "idle");
   assert.equal(frame.data.launchedPiCount, 0);
-  assert.equal(frame.data.attach.version, "4.0.0");
+  assert.equal(frame.data.attach.version, "5.0.0");
   assert.ok(ctl.registerFrame().device.features.includes("device.ops"), "register frame advertises device.ops");
 });
 
@@ -1095,7 +1096,7 @@ test("boot completion without start directories: registration consumes the pendi
   };
   assert.equal(restartCalls, 0);
 
-  await booted.ctl.handleMessage({ type: "auth_result", ok: true });
+  await booted.ctl.handleMessage(authenticated());
 
   await waitFor(() => /Pi restarted to load the new extension/.test(booted.ctl.operationStatus.detail || ""));
   assert.equal(restartCalls, 1);
@@ -1116,7 +1117,7 @@ test("boot completion without start directories and an empty ledger: flag cleare
   assert.equal(booted.ctl.pendingComponentUpdatePiRestart, true);
   booted.ctl.restartAllLaunchedPi = async () => ({ restarted: 0, failed: [] });
 
-  await booted.ctl.handleMessage({ type: "auth_result", ok: true });
+  await booted.ctl.handleMessage(authenticated());
 
   await waitFor(() => /no launched Pi processes to restart/.test(booted.ctl.operationStatus.detail || ""));
   assert.equal(booted.ctl.pendingComponentUpdatePiRestart, false);
@@ -1267,8 +1268,8 @@ function componentTransaction(t) {
   put(source, "deploy/lib/new/module.cjs", "module.exports = {}");
   put(source, "deploy/new.sh", "#!/bin/sh\nexit 0\n");
   put(source, "relay/dirLock.js", "module.exports = {}");
-  put(source, "protocol/v4.json", '{"proto":4}');
-  put(source, "relay/protocol.json", '{"proto":4}');
+  put(source, "protocol/v5.json", '{"proto":5}');
+  put(source, "relay/protocol.json", '{"proto":5}');
   const update = require("../deploy/lib/component-update.cjs");
   const plan = () => update.prepare(paths, source, update.filesUnder(source, true), { kind: "update_components", startedAt: 1234 });
   return { paths, agent, source, update, plan, put, next, old, entry, ext, read };
@@ -1282,7 +1283,7 @@ test("component preflight checks the merged launcher, extension and protocol bef
   put(source, entry, next);
   put(source, ext, "export default (");
   assert.throws(() => update.validatePackage(paths.root, source), /could not load/);
-  put(source, "protocol/v4.json", '{"proto":3}');
+  put(source, "protocol/v5.json", '{"proto":3}');
   assert.throws(() => update.validatePackage(paths.root, source), /protocol files differ/);
   assert.equal(read(path.join(paths.root, entry)), old);
   assert.equal(fs.existsSync(paths.marker), false);

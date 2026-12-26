@@ -20,8 +20,8 @@
   "_security": "HTTP security headers (X-Content-Type-Options, X-Frame-Options, Referrer-Policy, Content-Security-Policy). Overridable via PI_REMOTE_TEAM_SECURITY_HEADERS.",
   "securityHeaders": true,
 
-  "_admin": "Optional extra admin key re-verification for admin mutations (invites, member edits/resets, project creation/renewal/deletion, and session deletion). Defaults to false for convenience: signed-in admins do not have to re-enter their member key when proof is omitted. Explicitly passing proof (including \"\", whitespace, or null) is still strictly validated and returns 403 verify_key; only non-empty wrong keys count against the admin rate-limit bucket (so accidental blank submissions do not lock out an admin). Set true (or PI_REMOTE_TEAM_REQUIRE_ADMIN_PROOF=1) to mandate proof on every mutation.",
-  "requireAdminProof": false,
+  "_admin": "By default, require the acting member's key for administrative changes and thread deletion. An explicit false (or PI_REMOTE_TEAM_REQUIRE_ADMIN_PROOF=0) permits omission on these operations. Server-side role and grant checks always apply. Host replacement and ending another login always require fresh proof. Any supplied proof is checked, and only non-empty wrong keys consume the proof verification rate limit.",
+  "requireAdminProof": true,
 
   "_rateLimit": "Per-client/per-surface auth failure rate limit window (login, admin proof verification, and WebSocket auth).",
   "rateLimitMax": 20,

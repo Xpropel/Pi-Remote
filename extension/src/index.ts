@@ -16,7 +16,13 @@ export default function (pi: any) {
   // device key file must count as a credential at this gate too — this
   // mirrors the Bridge.start() gate. Without it, key-only installs got a
   // fully inert extension: no handlers registered, no log output.
-  const hasDeviceKey = !!loadDeviceKey(process.env).key;
+  const loaded = loadDeviceKey(process.env);
+  if (loaded.status === "blocked") {
+    log(loaded.warning);
+    return;
+  }
+  const hasDeviceKey = !!loaded.key;
+  if (loaded.key && !process.env.PI_REMOTE_DEVICE_ID?.trim()) process.env.PI_REMOTE_DEVICE_ID = loaded.key.deviceId;
   if (!relayUrlOf(process.env) || (!tokenOf(process.env) && !hasDeviceTokenOf(process.env) && !hasDeviceKey)) {
     // When unconfigured, the extension stays completely inert with zero impact on pi.
     return;
@@ -113,7 +119,7 @@ export default function (pi: any) {
       bridge.pushUsage();
       // At turn end pi flushes pending bashExecution / custom messages (without message_end): reconcile the mirror once.
       bridge.scheduleProbe(400);
-      try { bridge.noteManifestActivity(); } catch {}
+      bridge.sessionChanged();
       if (!bridge.syntheticRetryActive && !bridge.pendingRetryError) {
         bridge.lastReplyAt = Date.now();
         try { bridgeScheduleIdleKill(bridge); } catch {}
@@ -189,16 +195,15 @@ export default function (pi: any) {
   } catch {}
 }
 
-export { RemoteError, remoteErrorCode, validCid, authFrame, CLIENT_CAPS, PROTOCOL, platformId, STREAM_DELTA_MAX_CHARS, IMAGE_RETURN_MAX_CHARS, MAX_MANIFEST_BATCH, MANIFEST_THROTTLE_MS, relayUrlOf, tokenOf, hasDeviceTokenOf } from "./constants";
-export { deleteLikePi, hasTrashCommand, deviceIdentity, defaultDeviceName, samePath, canonicalCwd, evaluateAttachWindow, attachStatePath, attachGateHint, insecureRelayWarning, LOG_ROTATE_BYTES, LOG_CHECK_EVERY, LOG_FILE, log, pidAlive, DIAG_ERROR_MAX, LOG_TAIL_LINES, redactDiagText, recordDiagError, readLogTail, attachDiagState, FILE_MAX_BYTES, mimeForFile, resolveFileInRoot, readFileInRoot, readPiVersion } from "./diag";
+export { RemoteError, remoteErrorCode, validCid, authFrame, CLIENT_CAPS, PROTOCOL, platformId, STREAM_DELTA_MAX_CHARS, IMAGE_RETURN_MAX_CHARS, relayUrlOf, tokenOf, hasDeviceTokenOf } from "./constants";
+export { deviceIdentity, defaultDeviceName, samePath, canonicalCwd, evaluateAttachWindow, attachStatePath, attachGateHint, insecureRelayWarning, LOG_ROTATE_BYTES, LOG_CHECK_EVERY, LOG_FILE, log, pidAlive, DIAG_ERROR_MAX, LOG_TAIL_LINES, redactDiagText, recordDiagError, readLogTail, attachDiagState, FILE_MAX_BYTES, mimeForFile, resolveFileInRoot, readFileInRoot, readPiVersion } from "./diag";
 export { AUTO_PROFILE_FILE_NAME, STANDALONE_ENV_FILE_NAME, AUTO_ATTACH_LOCK_SUFFIX, AUTO_ATTACH_LOCK_STALE_MS, AUTO_ATTACH_COOLDOWN_MS, agentDirOf, autoProfilePath, parseSimpleEnv, readAutoProfileFile, hydrateAutoEnv, refreshDeviceIdFromEnvFile, maybeSpawnAutoAttach, stopAttachWindow } from "./auto-online";
 export { ASK_USER_TOOL_NAME, ASK_FREE_TEXT_SENTINEL, ASK_UNANSWERED_TEXT, APPROVAL_CHOICE_ONCE, APPROVAL_CHOICE_SESSION, APPROVAL_CHOICE_DENY, APPROVAL_GATE_TIERS, APPROVAL_SCOPES, ASK_USER_PARAMETERS, askTimeoutMs, validateAskOptions, prepareAskOptions, isAskLocalFreeText, createAskSelectState, normalizeAskSelectKeys, askSelectApplyKey, askSelectComponentFactory, multiSelectRange, validateMultiValues, approvalCommandMatchesAllowlist, approvalPathWithinRoot, approvalGateDecision, approvalSummary, approvalBlockReason, buildDialogOpen, capDialogOptions } from "./dialog-approval";
 export type { ApprovalPolicyScope, AskSelectState, AskSelectKey, AskSelectOutcome, AskLocalFreeText } from "./dialog-approval";
 export { taskListFromDetails, taskListFromPlanEntry, taskListFromBranch, projectEvent, projectNotifyEvent, shrinkDeep, mirrorMessages, hashOf, redactDeep, mergeableDelta, truncateStringsDeep, oversizeFallback, deliveryKey, deliveryMatches } from "./event-projection";
 export { DEVICE_KEY_FILE_ENV, AUTH_SIGN_DOMAIN, ACK_WRAP_INFO, CLIENT_NONCE_BYTES, keyFingerprintHex, contentKeyFingerprint, parseDeviceKeyData, loadDeviceKey, heldContentKey, heldPrevContentKey, contentKeyCandidates, planContentKeyInstall, installContentKeyInKeyFile, signAuthChallenge, verifyAuthSignature, unwrapAckGrant, wrapAckGrant, storeAckInKeyFile, canonicalJsonOf, contentHashOf, remoteHashOf, sealBody, encryptMessageBody, openBody, decryptMessageBody, encryptTextCt, decryptTextCt, wrapRoomKey, unwrapRoomKey, encryptAckText, decryptAckText, remoteEchoMatchesText, shrinkImagesWithBudget, encryptTextBlocksDeep, storeRoomKeyInKeyFile, IMAGE_TOTAL_MAX_CHARS } from "./crypto";
-export { buildSessionManifest, manifestProjectDirs, normalizeSessionEntry, sessionIdFromPath, sessionIdFromFile } from "./session-files";
-export { settingsAgentDir, settingsFilePath, modelsFilePath, authFilePath, mcpFilePath, safeReadJsonObjectFile, modelsReadConfig, upsertModelProviderConfig, deleteModelProviderConfig, upsertProviderModelConfig, upsertProviderModelsConfig, deleteProviderModelConfig, fetchProviderModelsConfig, BUILTIN_PROVIDER_DEFAULTS, mcpReadConfigList, upsertMcpServerConfig, toggleMcpServerConfig, deleteMcpServerConfig, validateSettingsPatch, settingsPatchFromArgs, settingsReadFile, settingsApplyPatch, settingsAtomicWrite, settingsWritePatch, SETTINGS_THINKING_LEVELS } from "./config-bridge";
-export { usageScanSnapshot, usageContributionOfRows, usageContributionOfText, usageSnapshotFromContributions, usageEmptySnapshot, usageTimezone, usageDayKeyOf, usageTodayKey, usageAddDays, usageModelKey, usageSessionsRoot, usageCachePath, USAGE_ACTIVITY_VERSION, USAGE_CACHE_VERSION, USAGE_DAYS_MAX, USAGE_MODELS_MAX } from "./usage-scanner";
+export { manifestProjectDirs, normalizeSessionEntry, sessionIdFromPath, sessionIdFromFile } from "./session-files";
+export { settingsAgentDir, settingsFilePath, safeReadJsonObjectFile, settingsReadFile, modelPreferences } from "./config-bridge";
 export { PY_PTY_SCRIPT, buildShellEnv, resolveInteractiveShell, clampShellSize } from "./pty-shell";
 export type { ActiveShellState } from "./pty-shell";
 export { Bridge } from "./bridge";
