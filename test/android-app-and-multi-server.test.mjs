@@ -1323,3 +1323,23 @@ test("Android hardening: FGS timeout, direct-fallback auto-dismiss, main-thread 
   assert.doesNotMatch(mobileFade, /rgb\(0 0 0 \//);
   assert.match(mobileCss, /min-height:\s*48px;\s*height:\s*auto;\s*padding:\s*0 12px;/);
 });
+
+test("Android release signing rejects unrelated signers, wrong variants, debug flags and version drift", async () => {
+  const { expectedSigner, checkSigner, checkPackage } = await import("../scripts/sign-android.mjs");
+  const signer = expectedSigner(false);
+  const unrelated = "01".repeat(32);
+  assert.throws(() => expectedSigner(false, unrelated), /Unknown signer/);
+  assert.throws(() => expectedSigner(true, ""), /fingerprint/);
+  assert.equal(expectedSigner(true, unrelated), unrelated);
+  assert.equal(expectedSigner(false, signer.toUpperCase().match(/../g).join(":")), signer);
+  const line = "Signer #1 certificate SHA-256 digest: " + signer;
+  checkSigner(line, signer);
+  assert.throws(() => checkSigner(line, unrelated), /mismatch/);
+  assert.throws(() => checkSigner(line + "\n" + line.replace("#1","#2"),signer), /mismatch/);
+  const meta = "package: name='com.piremote.app' versionCode='20503' versionName='2.5.3'";
+  checkPackage(meta,"2.5.3",false);
+  checkPackage(meta.replace(".app'",".app.parallel'"),"2.5.3",true);
+  assert.throws(() => checkPackage(meta,"2.5.3",true));
+  assert.throws(() => checkPackage(meta,"2.5.4",false));
+  assert.throws(() => checkPackage(meta + "\napplication-debuggable","2.5.3",false));
+});

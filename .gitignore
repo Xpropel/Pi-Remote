@@ -43,3 +43,10 @@ mock-evidence/
 .personal-deps-*/
 .personal-setup.lock*
 .personal-web/
+
+# Local Android signing material
+*.keystore
+*.jks
+*.p12
+*.pfx
+keystore.properties

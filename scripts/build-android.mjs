@@ -8,8 +8,8 @@
  *   3. Sync web bundle & plugins into `android/` (`npx cap sync android`)
  *   4. Auto-locate JDK 21 (or 17) & Android SDK root
  *   5. Run Gradle (`assembleDebug` by default, or `assembleRelease` with `--release`)
- *   6. Copy final APK to `dist/Pi-Remote-v<version>-android-<variant>.apk` and
- *      verify signature/metadata with `apksigner` / `aapt2` when available.
+ *   6. Label unsigned release builds explicitly. Sign and pin-check them in
+ *      a separate step with scripts/sign-android.mjs.
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -108,7 +108,8 @@ function syncAndroidGradleVersion(version) {
 function main() {
   const isRelease = process.argv.includes("--release");
   const skipUi = process.argv.includes("--skip-ui");
-  const variant = isRelease ? "release" : "debug";
+  const parallel = process.argv.includes("--parallel");
+  const variant = isRelease ? (parallel ? "parallel" : "release") : (parallel ? "parallel-debug" : "debug");
 
   if (!fs.existsSync(ANDROID_DIR)) {
     throw new Error("android/ project not found. Run `(cd ui && npx cap add android)` first.");
@@ -151,7 +152,7 @@ function main() {
 
   const gradlew = process.platform === "win32" ? path.join(ANDROID_DIR, "gradlew.bat") : path.join(ANDROID_DIR, "gradlew");
   const gradleTask = isRelease ? "assembleRelease" : "assembleDebug";
-  runOrFail(gradlew, [gradleTask, "--no-daemon"], { cwd: ANDROID_DIR, env });
+  runOrFail(gradlew, [gradleTask, "--no-daemon", `-PpiRemoteParallel=${parallel}`], { cwd: ANDROID_DIR, env });
 
   const apkRel = isRelease
     ? path.join("app", "build", "outputs", "apk", "release", "app-release-unsigned.apk")
@@ -162,7 +163,7 @@ function main() {
   }
 
   fs.mkdirSync(DIST_DIR, { recursive: true });
-  const outName = `Pi-Remote-v${version}-android-${variant}.apk`;
+  const outName = `Pi-Remote-v${version}-android-${variant}${isRelease ? "-unsigned" : ""}.apk`;
   const outApk = path.join(DIST_DIR, outName);
   fs.copyFileSync(builtApk, outApk);
   const sizeMb = (fs.statSync(outApk).size / (1024 * 1024)).toFixed(2);
@@ -182,7 +183,8 @@ function main() {
   }
 
   console.log(`\nAndroid APK ready: ${outApk} (${sizeMb} MB)`);
-  console.log(`Install via USB:   adb install -r "${outApk}"`);
+  if (isRelease) console.log(`Unsigned. Sign with node scripts/sign-android.mjs${parallel ? " --parallel" : ""}`);
+  else console.log(`Install via USB:   adb install -r "${outApk}"`);
 }
 
 main();

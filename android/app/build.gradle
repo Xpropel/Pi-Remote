@@ -5,6 +5,11 @@ android {
     compileSdk rootProject.ext.compileSdkVersion
     defaultConfig {
         applicationId "com.piremote.app"
+        // A different package can be installed alongside a build whose
+        // signing key is no longer available. Never change an existing ID.
+        def parallelInstall = project.findProperty("piRemoteParallel") == "true"
+        if (parallelInstall) applicationIdSuffix ".parallel"
+        manifestPlaceholders = [piAppLabel: parallelInstall ? "Pi-Remote Parallel" : "@string/app_name"]
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 20503
