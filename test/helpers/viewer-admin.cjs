@@ -14,7 +14,7 @@ function viewerChange(connection, op, id, adminToken, data) {
 }
 
 function reviewed(connection, viewerId) {
-  return connection.frames.findLast(f => f.ok && f.op === "viewers.register" && f.data?.viewerId === viewerId)?.data.registration;
+  return connection.frames.findLast(f => f.ok && (f.op === "viewers.register" || f.op === "viewers.update") && f.data?.viewerId === viewerId)?.data.registration;
 }
 function revokeViewer(connection, id, adminToken, viewerId, ifRegistration = reviewed(connection, viewerId)) {
   return viewerChange(connection, "viewers.revoke", id, adminToken, { viewerId, ifRegistration });

@@ -166,9 +166,9 @@ Rerun `npm run personal` after a failed installation. It keeps existing credenti
 - **Open your sessions on a browser or phone.** Use the viewer address and `viewerToken` from the same installation. A join QR contains a reusable secret. Treat it like a password. Use the URL-only option for screenshots or screen sharing. The default address works on this computer. See the private network instructions below before adding a phone.
 - **Add a computer running Pi.** In Settings → Device, choose Add device. Use your administrator viewer identity or enter `adminToken` in this tab. Generate a single-use code and run the displayed command on that computer. Closing the dialog hides the code. To withdraw it, choose **Cancel pairing code**. If you lose the response, reopen the dialog in the same tab and choose **Check previous request**. Personal LAN access opens the viewer channel only.
 - **Request approval from the computer.** If the computer can reach the device channel, use `node deploy/attach.cjs --link`. For a local address, click **Open on this computer to approve**. For a private network address, scan the QR code from your phone. Check the name and both digits before approving. To withdraw a request, use **Cancel request** in the link window or press Ctrl-C in the terminal.
-- **Open an encrypted conversation.** Follow Enable viewer identity, enter `adminToken` when prompted and confirm the backup warning. The registration field uses the token once. Keep a key-holding computer online during setup. Save a password-protected backup before clearing site data. Where browser identity is unavailable, use HTTPS or the local browser on the computer. Access credentials alone cannot recover encrypted history.
+- **Open an encrypted conversation.** Follow Enable viewer identity, enter `adminToken` when prompted and confirm the backup warning. The registration field uses the token once. You can name the viewer at registration. Leave **Administrator** unchecked for ordinary access, or select it to let this viewer manage other viewers and computers. Keep a key-holding computer online during setup. Save a password-protected backup before clearing site data. Where browser identity is unavailable, use HTTPS or the local browser on the computer. Access credentials alone cannot recover encrypted history.
 - **Switch or exit.** Use Settings → General → Switch server or Exit in the device hub. Other tabs sharing that sign-in also exit. The server address is retained, and that login’s saved viewer token and temporary administrator access are cleared. This keeps the local identity and encrypted history keys available for the next sign-in. To remove an identity, review the backup warning under Device first.
-- **Review browser or app access.** Open Settings → Device → Authorized viewers. If prompted, choose Manage viewers and enter the administrator token for this tab. Check the name and key fingerprint before revoking an identity. If its registration changes during review, check the refreshed list and confirm again. Revocation disconnects that identity. Copies of messages and keys already saved on the device remain there.
+- **Review browser or app access.** Open Settings → Device → Authorized viewers. If prompted, choose Manage viewers and enter the administrator token for this tab. Choose **Edit** to label a browser or change another viewer’s administrator rights. This affects the personal relay only. Check the name and key fingerprint before changing access. If its registration changes during review, check the refreshed list and confirm again. Revocation disconnects that identity. Copies of messages and keys already saved on the device remain there.
 - **Revoke a computer.** Use Device → Revoke and confirm. Check that it goes offline. This stops remote access for its current key and tokens. Local Pi stays running. Revoke does not delete past copies of data or keys.
 
 #### Review what Pi can do
@@ -456,11 +456,17 @@ npm --prefix ui run test:team
 Use synthetic sessions to measure page refreshes, file reads and roster costs locally.
 
 ```bash
+node test/labs/viewer-directory.mjs 100 2000
+node --expose-gc test/labs/attach-history.mjs --long
 node test/labs/relay-interface.mjs
 node test/labs/session-window.mjs
 node --expose-gc test/labs/relay-archive.mjs 5000 32 64
 node --expose-gc test/labs/relay-roster.mjs 250 40
 ```
+
+The viewer directory check counts registry reads with 100 connected identities and 2,000 registrations. The history check follows 18,000 messages through repeated appends, a preview and a rewrite. To compare revisions, run both commands with a second v5 checkout as the last argument. Install its dependencies first. Compare CPU time and peak memory alongside the first and last response times.
+
+After building the UI, run `node test/labs/personal-link.mjs` to approve a computer in Chromium, sign in with the saved device key and cancel a separate request. With Pi installed, `node test/labs/personal-pi.mjs` sends one message through a real Pi process using a local test model. Both use temporary profiles. The [team checks](DOC/team-api.md#storage-and-verification) cover shared sessions, permissions and long conversations.
 
 ---
 

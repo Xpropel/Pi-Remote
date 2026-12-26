@@ -209,6 +209,11 @@ class SessionIndexes {
   static sequentialPreview(messages) {
     return messages > 128;
   }
+  // Even before accounting for IDs or payload offsets, a complete
+  // per-record index could never fit in the structural memory budget.
+  static exceedsBudget(count) {
+    return count * 512 + 4096 > INDEX_LIMIT;
+  }
   static estimate(messages) {
     // This is an admission hint only. Account for the fixed metadata
     // and typical strings. Commit still charges every row and span.
@@ -238,14 +243,16 @@ class SessionIndexes {
       this.entries.delete(file);
       this.entries.set(file, prior);
     }
-    const index = { prior, unchanged: previousStamp === stamp, next: null, pool: this };
+    const index = { prior, unchanged: previousStamp === stamp, next: null, pool: this, batch };
     index.commit = () => {
       // An older preview can finish after this file was replaced or
       // removed. Its in-memory checkpoint must not replace a newer one.
       if (!index.next || this.entries.get(file) !== existing) return;
       const entry = checkpoint(file, stamp, index.next);
       index.weight = entry?.weight ?? INDEX_LIMIT + 1;
-      if (!entry || (batch && !existing && !this.canLearn(file, entry.weight, batch))) return;
+      if (!entry) return;
+      if (batch && !existing && (entry.linear || entry.stat.size <= LARGE) &&
+          !this.canLearn(file, entry.weight, batch)) return;
       const scratch = this.scratch;
       this.delete(file);
       if (entry.linear) {
@@ -317,7 +324,7 @@ function* scan(file, observed, options) {
   // A first preview needs line offsets only. Hash a changing file when
   // it may benefit from reuse on a later append, never a static library.
   let hash = index && !index.unchanged ? createHash("sha256") : null;
-  let retained, first;
+  let retained, first, priorRows = 0;
   let entries = [], byId = new Map();
   const labels = new Map();
   let header, leafId = null, name = "", lineNo = 0;
@@ -338,7 +345,7 @@ function* scan(file, observed, options) {
       return;
     }
     if (strict && value.type === "session") throw new Error("Multiple session headers");
-    if (entries.length >= MAX_ENTRIES) throw new Error("Too many session entries for a file preview");
+    if (entries.length + priorRows >= MAX_ENTRIES) throw new Error("Too many session entries for a file preview");
     const { type, id, timestamp } = value;
     const entry = { type, id, timestamp, [position]: { offset, length: bytes.length } };
     if (Object.hasOwn(value, "parentId")) entry.parentId = value.parentId;
@@ -377,7 +384,7 @@ function* scan(file, observed, options) {
     // Only the offset index needs numeric sizes and timestamps.
     stat = typeof observed.size === "bigint" ? fs.fstatSync(fd) : observed;
     if (admit && !admit(readHeader(fd, stat.size)?.header ?? null)) return null;
-    const usable = !prior?.linear || (options.metadataOnly && stat.size <= LARGE &&
+    const usable = !prior?.linear || (options.metadataOnly && (stat.size <= LARGE || prior.stat.size > LARGE) &&
       (index.reuseExcerpt || !prior.linear.hasFirstUser));
     if (hash && prior?.digest && usable && prior.parsed.endsWithNewline && stat.size > prior.stat.size &&
         stat.dev === prior.stat.dev && stat.ino === prior.stat.ino) {
@@ -385,7 +392,8 @@ function* scan(file, observed, options) {
         retained = prior;
         first = prior.first;
         ({ header, leafId, name } = prior.parsed);
-        if (!prior.linear) {
+        if (prior.linear) priorRows = prior.linear.entryCount;
+        else {
           entries = prior.parsed.entries.slice();
           byId = new Map(prior.parsed.byId);
         }
@@ -416,7 +424,8 @@ function* scan(file, observed, options) {
         start = pos + line;
       }
       pos += n;
-      yield;
+      // Allow another request or a cancellation during a large image record.
+      yield options.preview && span >= CHUNK;
     }
     if (span) consume(Buffer.concat(carry, span), start);
     check(fd, observed);

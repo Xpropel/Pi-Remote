@@ -69,10 +69,16 @@ function search(query, columns) {
   // both ends for names such as Éléonore and Анна.
   const value = searchKey(query.q);
   const convert = value === value.toUpperCase() ? "" : /[\u0080-\uffff]/.test(value) ? "team_lower" : "lower";
-  return {
-    sql: " AND (" + columns.map(column => "instr(" + convert + "(" + column + "),?)>0").join(" OR ") + ")",
-    args: columns.map(() => value),
+  // JavaScript folds U+0130 to two code points, i and a combining dot.
+  // An ASCII match can end at the i and a mark-only match can start at
+  // the dot. Keep both characters so accent-sensitive matches stay exact.
+  const dotted = convert !== "team_lower" && (value.endsWith("i") || value.startsWith("\u0307"));
+  const contains = column => {
+    const key = `${convert}(${column})`;
+    const folded = dotted ? `replace(${key},'\u0130','i\u0307')` : key;
+    return `instr(${folded},?)>0`;
   };
+  return { sql: " AND (" + columns.map(contains).join(" OR ") + ")", args: columns.map(() => value) };
 }
 
 module.exports = { page, search };

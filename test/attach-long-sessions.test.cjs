@@ -608,3 +608,266 @@ for (const interrupted of ["read error", "cancel"]) {
     assert.equal(cache.scratch, null);
   });
 }
+
+function cancelRead(ctl, sessionId, previewId) {
+  ctl.handleMessage({ type: "session_preview_cancel", deviceId: ctl.deviceId, sessionId, previewId });
+}
+
+async function selections(t, small = true) {
+  const f = fixture(t, { small });
+  const { ctl, cwd, frames, file } = f;
+  const other = path.join(path.dirname(file), "20_other.jsonl");
+  fs.writeFileSync(other, record({ type: "session", cwd, id: "other" }) +
+    record(message("start", null, "user", "other session")));
+  await ctl.publishLibrary();
+  frames.length = 0;
+  return { ...f, other };
+}
+
+test("rapid preview replacements retire superseded selections before opening their files", async t => {
+  const { ctl, frames, file } = await selections(t);
+  const raw = fs.openSync;
+  let opens = 0;
+  t.mock.method(fs, "openSync", function (...args) {
+    if (args[0] === file) opens++;
+    return raw.apply(this, args);
+  });
+  const pending = [];
+  for (let i = 0; i < 16; i++) {
+    pending.push(preview(ctl, id, "read-" + i));
+    if (i % 2 === 0) cancelRead(ctl, id, "read-" + i);
+  }
+  cancelRead(ctl, id, "read-13");
+  await Promise.all(pending);
+  assert.equal(opens, 1);
+  assert.deepEqual(frames.map(f => [f.type, f.previewId]), [["session_archive", "read-15"]]);
+  assert.equal(ctl.previewReads.size, 0);
+});
+
+test("a preview waiting for an index receipt does not block a verified selection and can be canceled", async t => {
+  const { ctl, frames } = await selections(t);
+  const wait = Promise.withResolvers();
+  ctl.libraryScan = { promise: wait.promise };
+  try {
+    const pending = preview(ctl, id, "pending", "newer-version");
+    await preview(ctl, "other", "visible");
+    cancelRead(ctl, id, "pending");
+    await pending;
+    assert.deepEqual(frames.map(f => f.previewId), ["visible"]);
+    assert.equal(frames[0].session.messages[0].text, "other session");
+    assert.equal(ctl.previewReads.size, 0);
+  } finally {
+    ctl.libraryScan = null;
+    wait.resolve();
+  }
+});
+
+test("queued previews check the current file revision after the first selection is sent", async t => {
+  const { ctl, frames, other } = await selections(t);
+  const send = ctl.send.bind(ctl);
+  ctl.send = frame => {
+    if (frame.type === "session_archive" && frame.previewId === "initial") {
+      fs.appendFileSync(other, record(message("changed", "start", "assistant", "new answer")));
+    }
+    return send(frame);
+  };
+  const pending = [preview(ctl, id, "initial"), preview(ctl, "other", "old")];
+  await Promise.all(pending);
+  assert.deepEqual(frames.map(f => [f.type, f.previewId, f.code]), [
+    ["session_archive", "initial", undefined], ["session_preview_result", "old", "session_switched"],
+  ]);
+  assert.equal(ctl.previewReads.size, 0);
+  await ctl.publishLibrary();
+  await preview(ctl, "other", "fresh");
+  assert.equal(frames.at(-1).session.messages.at(-1).text, "new answer");
+});
+
+test("disconnect during a preview closes the active read, drops queued work and permits a fresh login", async t => {
+  const { ctl, frames, file } = await selections(t);
+  const raw = fs.openSync;
+  let canceled = false;
+  const observe = t.mock.method(fs, "openSync", function (...args) {
+    const fd = raw.apply(this, args);
+    if (!canceled && args[0] === file) {
+      canceled = true;
+      history.cancelLibrary(ctl);
+    }
+    return fd;
+  });
+  await Promise.all([preview(ctl, id, "active"), preview(ctl, "other", "queued")]);
+  observe.mock.restore();
+  assert.ok(canceled);
+  assert.equal(frames.length, 0);
+  assert.equal(ctl.previewReads.size, 0);
+  assert.deepEqual(ctl.previewSlots, { short: null, long: null });
+  assert.equal(ctl.previewTurn, null);
+  connectCatalog(ctl, frames);
+  await ctl.publishLibrary();
+  await preview(ctl, "other", "new");
+  assert.equal(frames.at(-1).previewId, "new");
+});
+
+test("an in-progress long preview leaves a slot for a short one and can be canceled after admission", async t => {
+  const { ctl, frames, file, cwd } = await selections(t, false);
+  const second = path.join(path.dirname(file), "321_next.jsonl");
+  fs.writeFileSync(second, record({ type: "session", id: "next", cwd }) +
+    record(message("start", null, "user", "second long session")) +
+    record(message("tools", "start", "toolResult", "x".repeat(300000))));
+  await ctl.publishLibrary();
+  frames.length = 0;
+  const admitted = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const collect = stream.collectAsync;
+  let blocked = true;
+  t.mock.method(stream, "collectAsync", async function (...args) {
+    if (blocked) {
+      blocked = false;
+      admitted.resolve();
+      await release.promise;
+    }
+    return collect.apply(this, args);
+  });
+  const slow = preview(ctl, id, "long");
+  let queued;
+  try {
+    await admitted.promise;
+    queued = preview(ctl, "next", "queued");
+    await preview(ctl, "other", "quick");
+    assert.equal(ctl.previewReads.size, 2);
+    assert.deepEqual(frames.map(frame => frame.previewId), ["quick"]);
+    cancelRead(ctl, id, "long");
+  } finally { release.resolve(); }
+  await Promise.all([slow, queued]);
+  assert.deepEqual(frames.map(frame => frame.previewId), ["quick", "queued"]);
+  assert.equal(frames.at(-1).session.messages[0].text, "second long session");
+  assert.equal(ctl.previewReads.size, 0);
+  assert.deepEqual(ctl.previewSlots, { short: null, long: null });
+});
+
+for (const stop of ["cancel", "sharing", "account key"]) {
+  test("an active long record stops between chunks after " + stop, async t => {
+    const { ctl, file, frames } = await selections(t, false);
+    const newKey = crypto.randomBytes(32);
+    const read = fs.readSync;
+    const close = fs.closeSync;
+    const open = fs.openSync;
+    let selected, opened = 0, closed = 0, bytes = 0, changed = false;
+    t.mock.method(fs, "openSync", function (...args) {
+      const fd = open.apply(this, args);
+      if (args[0] === file) { selected = fd; opened++; }
+      return fd;
+    });
+    t.mock.method(fs, "closeSync", function (fd) {
+      if (fd === selected) { selected = null; closed++; }
+      return close.call(this, fd);
+    });
+    t.mock.method(fs, "readSync", function (...args) {
+      const n = read.apply(this, args);
+      if (args[0] === selected) {
+        bytes += n;
+        if (!changed && bytes >= 256 * 1024) {
+          changed = true;
+          if (stop === "sharing") ctl.projects = [];
+          else if (stop === "account key") ctl.archiveAckKey = () => newKey;
+          else cancelRead(ctl, id, "reading");
+        }
+      }
+      return n;
+    });
+    await preview(ctl, id, "reading");
+    assert.ok(changed);
+    assert.equal(opened, 1);
+    assert.equal(closed, opened);
+    assert.ok(bytes < fs.statSync(file).size);
+    assert.equal(ctl.previewReads.size, 0);
+    assert.deepEqual(ctl.previewSlots, { short: null, long: null });
+    if (stop === "cancel") assert.equal(frames.length, 0);
+    else {
+      assert.equal(frames.length, 1);
+      assert.equal(frames[0].code, "session_switched");
+      assert.equal(ctl.libraryIndexes, null);
+    }
+    assert.ok(!JSON.stringify(frames).includes(marker));
+  });
+}
+
+test("a changed identity file blocks the old selection at delivery even without another host event", async t => {
+  const { ctl, frames, cwd } = await selections(t, false);
+  const { generateDeviceKeys, writeDeviceKeyFile } = require("../deploy/lib/attach-keys.cjs");
+  const { openAckJson } = require("../deploy/lib/attach-launch.cjs");
+  const identity = generateDeviceKeys(ctl.deviceId);
+  identity.contentKeys = { [ctl.accountId]: crypto.randomBytes(32).toString("base64") };
+  ctl.deviceKeys = identity;
+  ctl.keyFilePath = path.join(path.dirname(cwd), "identity.json");
+  writeDeviceKeyFile(ctl.keyFilePath, identity);
+  await ctl.publishLibrary();
+  frames.length = 0;
+  const replacement = crypto.randomBytes(32);
+  const read = fs.readSync;
+  let changed = false;
+  const observe = t.mock.method(fs, "readSync", function (...args) {
+    const n = read.apply(this, args);
+    if (!changed && n >= 256 * 1024) {
+      changed = true;
+      writeDeviceKeyFile(ctl.keyFilePath, {
+        ...identity, contentKeys: { [ctl.accountId]: replacement.toString("base64") },
+      });
+    }
+    return n;
+  });
+  await preview(ctl, id, "old");
+  observe.mock.restore();
+  assert.ok(changed);
+  assert.deepEqual(frames.map(f => f.code), ["session_switched"]);
+  assert.equal(ctl.libraryIndexes, null);
+  await ctl.publishLibrary();
+  await preview(ctl, id, "new");
+  assert.equal(openAckJson(replacement, frames.at(-1).session.ct).messages[0].text, marker);
+  assert.ok(!JSON.stringify(frames).includes(marker));
+});
+
+test("a live history too large for offsets retains only IDs, restores branches and still previews from disk", async t => {
+  const { openAckJson } = require("../deploy/lib/attach-launch.cjs");
+  const { ctl, frames, file, cwd, append, row, hint } = fixture(t, { small: true });
+  const key = crypto.randomBytes(32);
+  ctl.archiveAckKey = () => key;
+  const n = 16500;
+  const lines = [record({ type: "session", id, cwd, version: 3 })];
+  for (let i = 0; i < n; i++) {
+    lines.push(record(message("m" + i, i ? "m" + (i - 1) : null, i % 2 ? "assistant" : "user",
+      i ? "short message " + i : JSON.stringify(marker))));
+  }
+  fs.writeFileSync(file, lines.join(""));
+  assert.ok(fs.statSync(file).size > stream.LARGE);
+  await ctl.publishLibrary();
+  assert.equal(row().messageCount, n);
+  assert.equal(ctl.libraryIndexes, null);
+  append(message("active", "m" + (n - 1), "user", "new question"));
+  await hint();
+  const before = row();
+  append({ type: "model_change", id: "model", parentId: "active", provider: "local", modelId: "example" });
+  append(message("last", "model", "assistant", "final response", { model: "example" }));
+  await hint();
+  assert.equal(row().messageCount, n + 2);
+  assert.deepEqual(row().lastModel, { provider: "local", modelId: "example" });
+  assert.equal(row().firstMessageEnc.ct, before.firstMessageEnc.ct);
+  const cached = ctl.libraryIndexes.entries.get(file);
+  assert.equal(cached.linear.entryCount, n + 3);
+  assert.equal(cached.linear.ids.size, n + 3);
+  assert.equal(cached.parsed.entries, undefined);
+  assert.equal(cached.parsed.byId, undefined);
+  assert.ok(!JSON.stringify(cached).includes(marker));
+  assert.ok(!JSON.stringify([...cached.linear.ids]).includes(marker));
+  assert.ok(ctl.libraryIndexes.bytes + ctl.libraryIndexes.scratch.length <= 8 * 1024 * 1024);
+  const read = countReads(t);
+  await preview(ctl, id, "full");
+  assert.ok(read() >= fs.statSync(file).size);
+  assert.equal(openAckJson(key, frames.at(-1).session.ct).messages.at(-1).text, "final response");
+  assert.ok(ctl.libraryIndexes.entries.get(file) === cached);
+  append({ type: "leaf", leafId: "m1" });
+  await hint();
+  assert.equal(row().messageCount, 2);
+  assert.equal(row().lastModel, undefined);
+  assert.equal(ctl.libraryIndexes.entries.get(file).linear.entryCount, n + 4);
+  assert.ok(!JSON.stringify(frames).includes(marker));
+});

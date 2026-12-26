@@ -86,6 +86,9 @@ function cancelLibrary(ctl) {
   ctl.libraryIndexes = null;
   catalog.cancel(ctl);
   ctl.libraryScan = null;
+  if (ctl.previewTurn) clearImmediate(ctl.previewTurn);
+  ctl.previewTurn = null;
+  for (const read of ctl.previewReads.values()) read.wake?.();
   ctl.previewReads.clear();
   clearTimeout(ctl.libraryTimer);
   ctl.libraryTimer = null;
@@ -111,6 +114,7 @@ function prepareIndex(ctl, record, tag, version, live) {
   if (!record || record.generation !== ctl.manifestBatch?.generation || record.contentTag !== tag ||
       ctl.uncertainSessions.has(record.id)) return;
   const medium = record.row.sizeBytes <= LARGE;
+  if (!medium && version === record.stamp && ctl.libraryIndexes?.entries.get(record.file)?.linear) return;
   if (medium && version === record.stamp) {
     // A sequential preview is cheaper than reopening each short entry
     // in a dense medium file. Never build an index merely for this read.
@@ -118,10 +122,11 @@ function prepareIndex(ctl, record, tag, version, live) {
         ctl.libraryIndexes?.entries.get(record.file)?.stamp !== version) return;
   } else if (medium && (!live || !record.liveWeight)) return;
   const cache = ctl.libraryIndexes ??= new SessionIndexes(tag, history.selection(ctl), ctl.advertisedSources);
-  const batch = medium && live ? live.hints.size : 0;
-  if (batch) {
-    if (!cache.canLearn(record.file, record.liveWeight, batch)) return;
-    if (!cache.entries.has(record.file)) {
+  const batch = live?.hints.size || 0;
+  if (batch && (medium || record.liveWeight || SessionIndexes.exceedsBudget(record.row.messageCount))) {
+    const cost = record.liveWeight ?? SessionIndexes.estimate(record.row.messageCount);
+    if (!cache.canLearn(record.file, cost, batch)) return;
+    if (medium && !cache.entries.has(record.file)) {
       // Spread initial indexing over turns when several terminals write at once.
       if (live.promoted) return;
       live.promoted = true;
@@ -241,7 +246,9 @@ async function observe(ctl, op, scope, file, refresh) {
     if (owners) row.projectFile = true;
     if (index && catalog.current(ctl, op)) index.commit();
     record = { file, id: row.id, project, contentTag: op.content.tag, stamp: currentStamp, row };
-    if (append && observed) record.liveWeight = index?.weight ?? prior.liveWeight ?? SessionIndexes.estimate(row.messageCount);
+    if (append && (observed || index?.next?.linear || (!index && prior.liveWeight))) {
+      record.liveWeight = index?.weight ?? prior.liveWeight ?? SessionIndexes.estimate(row.messageCount);
+    }
   }
   const { id } = record;
   const active = op.online.has(id);
@@ -659,20 +666,73 @@ function sendArchiveBody(ctl, archive, read, key) {
   return ctl.send(frame) ? null : "server_error";
 }
 
+// Parse at most one long file at once. Reserve one slot for a short
+// selection, so another window's long history cannot block a quick read.
+const SHORT_PREVIEW_BYTES = 256 * 1024;
+
+function takePreviews(ctl, deadline) {
+  const slots = ctl.previewSlots ??= { short: null, long: null };
+  for (const read of ctl.previewReads.values()) {
+    if (!read.slot || slots[read.slot] || (deadline && read.slot !== "short")) continue;
+    slots[read.slot] = read;
+    read.deadline = deadline;
+    read.wake();
+    if (deadline || (slots.short && slots.long)) return true;
+  }
+  return false;
+}
+
+function nextPreview(ctl) {
+  if (ctl.previewTurn || !ctl.previewReads.size || (ctl.previewSlots?.short && ctl.previewSlots.long)) return;
+  ctl.previewTurn = setImmediate(() => {
+    ctl.previewTurn = null;
+    takePreviews(ctl);
+  });
+}
+
 async function readPreview(ctl, id, read, current) {
   // A new index revision and its preview request can arrive in the same
   // network turn as the commit receipt. Wait for that local baseline.
   const prior = ctl.publishedSessions.get(id);
   // A committed matching selection is independent of an unrelated scan.
   if (ctl.libraryScan && (!prior || prior.generation !== ctl.manifestBatch?.generation ||
-      (read.fileRevision && read.fileRevision !== prior.row.fileRevision))) await ctl.libraryScan.promise;
+      (read.fileRevision && read.fileRevision !== prior.row.fileRevision))) {
+    await Promise.race([ctl.libraryScan.promise, new Promise(resolve => { read.wake = resolve; })]);
+    if (!current()) return null;
+  }
+  // A pending catalog receipt consumes no read slot. A replacement
+  // or disconnect wakes both the receipt wait and this queue wait.
+  await new Promise(resolve => {
+    read.slot = ctl.publishedSessions.get(id)?.row.sizeBytes <= SHORT_PREVIEW_BYTES ? "short" : "long";
+    read.wake = resolve;
+    nextPreview(ctl);
+  });
+  read.wake = null;
   if (!current()) return null;
+  if (read.slot === "short") read.deadline ??= performance.now() + 3;
   const mode = contentMode(ctl);
   if (mode.tag === "locked" || (read.requireSealed && !mode.key)) return "crypto_required";
   const { record, code } = authorized(ctl, history.forRecord(ctl, ctl.publishedSessions.get(id)), id, read.fileRevision, mode);
   if (code) return code === "revision_conflict" ? "session_switched" : "not_found";
   const index = prepareIndex(ctl, record, mode.tag, record.stamp);
-  const archive = await readLibraryPreview(record.file, current, index);
+  const selection = history.selection(ctl);
+  const sources = ctl.advertisedSources;
+  const keyFile = ctl.keyFilePath;
+  let keyObservation = ctl.keyObservation;
+  const archive = await readLibraryPreview(record.file, () => {
+    if (!current()) return false;
+    // Observe live changes between chunks without rereading an unchanged
+    // identity file for every piece of a large image. Both boundaries
+    // still perform the complete on-disk authorization check.
+    const observed = keyFile && keyObservation && keyObservation === ctl.keyObservation;
+    if (selection !== history.selection(ctl) || sources !== ctl.advertisedSources ||
+        keyFile !== ctl.keyFilePath || (!observed && mode.tag !== contentMode(ctl).tag)) {
+      ctl.libraryIndexes = null;
+      throw Object.assign(new Error("The session selection changed"), { code: "session_switched" });
+    }
+    keyObservation = ctl.keyObservation;
+    return true;
+  }, index);
   if (!current()) return null;
   if (archive.id !== id || authorized(ctl, history.forRecord(ctl, record), id, record.row.fileRevision, contentMode(ctl)).code) return "session_switched";
   index?.commit();
@@ -685,23 +745,36 @@ async function preview(ctl, frame) {
   const { deviceId, sessionId: id, previewId, fileRevision, requireSealed } = frame;
   const reads = ctl.previewReads;
   const read = { previewId, fileRevision, requireSealed, socket: ctl.ws };
+  reads.get(id)?.wake?.();
+  reads.delete(id);
   reads.set(id, read);
   const current = () => reads.get(id) === read && ctl.authed && read.socket === ctl.ws;
   try {
-    const code = await readPreview(ctl, id, read, current).catch(() => "server_error");
+    const code = await readPreview(ctl, id, read, current).catch(error =>
+      error?.code === "session_switched" ? "session_switched" : "server_error");
     if (code && current()) {
       ctl.send({ type: "session_preview_result", deviceId, sessionId: id, previewId, fileRevision, ok: false, code });
       if (code === "session_switched") changed(ctl, id);
     }
   } finally {
     if (reads.get(id) === read) reads.delete(id);
+    if (read.slot && ctl.previewSlots?.[read.slot] === read) {
+      ctl.previewSlots[read.slot] = null;
+      // Drain tiny reads in order within a short slice. A full loop turn
+      // per item would put every short file behind another long chunk.
+      const more = read.deadline && read.socket === ctl.ws && performance.now() < read.deadline;
+      if (!more || !takePreviews(ctl, read.deadline)) nextPreview(ctl);
+    }
   }
 }
 
 function cancelPreview(ctl, frame) {
   if (!previewCancel.is(frame) || frame.deviceId !== ctl.deviceId) return;
   const read = ctl.previewReads.get(frame.sessionId);
-  if (read?.socket === ctl.ws && read?.previewId === frame.previewId) ctl.previewReads.delete(frame.sessionId);
+  if (read?.socket === ctl.ws && read?.previewId === frame.previewId) {
+    ctl.previewReads.delete(frame.sessionId);
+    read.wake?.();
+  }
 }
 
 module.exports = { authenticate, validId, contentMode, authorized, runScan, changed, schedule, cancelLibrary, confirmed: catalog.confirmed, preview, cancelPreview };

@@ -14,7 +14,7 @@ import {
   type RoomInfo,
 } from "./devices.ts"
 import type { Notice } from "./relayTypes.ts"
-import { viewerIdentity as viewerIdentityFacade, type ViewerIdentityCore } from "./viewerIdentity.ts"
+import { viewerIdentity as viewerIdentityFacade, type ViewerEnrollment, type ViewerIdentityCore } from "./viewerIdentity.ts"
 import { t } from "../i18n/index.ts"
 
 export interface UseRelayConnectionOpsArgs {
@@ -178,9 +178,9 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
     [channel, devicesRef, expectedSessionFileRef, roomRef, roomsRef, setNotice, switchTicketRef],
   )
 
-  const enableViewerIdentity = useCallback(async (registrationToken?: string) => {
+  const enableViewerIdentity = useCallback(async (registrationToken?: string, options?: ViewerEnrollment) => {
     try {
-      const state = await viewerIdentityFacade.enable(registrationToken)
+      const state = await viewerIdentityFacade.enable(registrationToken, options)
       keyAuthBlockedFpRef.current = null
       reconnect(true)
       return state

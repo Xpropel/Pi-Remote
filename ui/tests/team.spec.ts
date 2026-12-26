@@ -5632,3 +5632,232 @@ test("a live queue crossing the 40-task boundary keeps its filters and stops req
   await expect(rows).toHaveCount(1)
   await expect(search).toHaveValue("release")
 })
+
+test("a disconnected team editor keeps local text editable and retires its delete confirmation", async ({ page, context }) => {
+  const f = await setup()
+  const project = await f.project("Study")
+  const session = await f.owner.start(project.id, { title: "Work in progress" })
+  const writes: string[] = []
+  page.on("request", request => {
+    if (request.url().includes("/threads/") && request.method() !== "GET") writes.push(request.method())
+  })
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await page.getByRole("button", { name: /Workspace/ }).click()
+  await button(page, session.title).click()
+  const input = field(page, "Message")
+  const send = button(page, "Send")
+  const remove = button(page, "Delete session")
+  const original = "Private local draft"
+  const edited = "  Edited offline\n"
+  await input.fill(original)
+  await remove.click()
+  await field(page, "Your member key").fill(f.owner.key)
+  await context.setOffline(true)
+  await expect(page.locator(".pt-banner")).toBeVisible()
+  await expect(dialog(page)).toHaveCount(0)
+  await expect(field(page, "Your member key")).toHaveCount(0)
+  await expect(remove).toBeDisabled()
+  await expect(input).toHaveValue(original)
+  await input.fill(edited)
+  await expect(send).toBeDisabled()
+  await input.evaluate(el => (el as HTMLTextAreaElement).form!.requestSubmit())
+  await expect(input).toBeEditable()
+  await context.setOffline(false)
+  await expect(send).toBeEnabled()
+  await expect(input).toHaveValue(edited)
+  await remove.click()
+  await expect(field(page, "Your member key")).toHaveValue("")
+  await confirm(page, "Close")
+  expect(writes).toEqual([])
+  expect((await f.owner.summary(project.id)).total).toBe(0)
+  // The team service is back. A disconnected worker can still receive
+  // queued work, but the author must intentionally submit this draft.
+  await send.click()
+  await expect(input).toHaveValue("")
+  expect(writes).toEqual(["POST"])
+  const tasks = await f.owner.summary(project.id)
+  expect(tasks.pending).toMatchObject([{ state: "queued", threadId: session.id }])
+  const task = tasks.pending[0]
+  expect((await f.owner.call("tasks/" + task.id + "/prompt?revision=" + task.revision)).prompt).toBe(edited)
+})
+
+test("a session title remains editable across disconnection without an uncertain submission", async ({ page, context }) => {
+  const f = await setup()
+  const project = await f.project("Studio")
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await page.getByRole("button", { name: /Workspace/ }).click()
+  await button(page, "New session").click()
+  const title = field(page, "Session title")
+  const create = button(page, "Create session")
+  await title.fill("Unsaved title")
+  await context.setOffline(true)
+  await expect(dialog(page).getByRole("status")).toContainText("Connection lost")
+  await expect(create).toBeDisabled()
+  await title.evaluate(el => (el as HTMLInputElement).form!.requestSubmit())
+  await title.fill("Offline title")
+  await context.setOffline(false)
+  await expect(create).toBeEnabled()
+  await expect(title).toHaveValue("Offline title")
+  expect((await f.owner.call("projects/" + project.id + "/threads")).items).toHaveLength(0)
+  await create.click()
+  await expect(field(page, "Message")).toBeVisible()
+  expect((await f.owner.call("projects/" + project.id + "/threads")).items).toMatchObject([{ title: "Offline title" }])
+})
+
+test("a member walks back through all search pages without mixing new commits into the original search", async ({ page }) => {
+  const f = await setup()
+  const project = await f.project("Archives")
+  const session = await f.owner.start(project.id, { title: "Shared release" })
+  const other = await f.owner.start(project.id, { title: "Other conversation" })
+  const worker = await f.connect(project.key, true)
+  const grants = { [project.id]: { projectRevision: 1, ownerId: f.owner.member.id, bits: 3 } }
+  const invitation = await f.owner.invite("Teammate", grants)
+  const { key } = await f.anonymous("auth/claims", { name: invitation.name, code: invitation.code })
+  async function turn(id: string, label: string) {
+    const task = await f.owner.submit(id, { message: "Release question " + label })
+    await worker.wait("offer")
+    worker.send({ type: "claim", taskId: task.id })
+    await worker.wait("run")
+    worker.send({ type: "result", taskId: task.id, state: "done", text: "Release reply " + label })
+    await worker.wait("settled")
+  }
+  for (let index = 1; index <= 31; index++) {
+    await turn(session.id, String(index))
+    if (index % 8 === 0) await turn(other.id, "Elsewhere")
+  }
+  const search = f.api + "threads/" + session.id + "/messages/search"
+  const requests: boolean[] = []
+  page.on("request", request => {
+    if (request.url() === search) requests.push(!!request.postDataJSON().cursor)
+  })
+  await page.setViewportSize({ width: 375, height: 812 })
+  await page.goto(f.base)
+  await login(page, key)
+  await page.getByRole("button", { name: /Workspace/ }).click()
+  await button(page, session.title).click()
+  await field(page, "Message").fill("Unsent draft")
+  await button(page, "Search messages").click()
+  await dialog(page).getByRole("searchbox").fill("release")
+  await confirm(page, "Search")
+  const first = dialog(page).locator(".pt-search-hit").first()
+  await expect(first).toContainText("Release reply 31")
+  await turn(session.id, "Newer commit")
+  // The time budget can vary page lengths. Record the actual boundaries.
+  const visits: string[] = []
+  while (await button(page, "Search earlier messages").count()) {
+    await expect(dialog(page)).not.toContainText("Elsewhere")
+    const boundary = (await first.textContent())!
+    visits.push(boundary)
+    await confirm(page, "Search earlier messages")
+    await expect(first).not.toHaveText(boundary)
+    await expect(first).toBeEnabled()
+  }
+  expect(visits.length).toBeGreaterThan(3)
+  for (const boundary of visits.reverse()) {
+    await confirm(page, "Newer")
+    await expect(first).toHaveText(boundary)
+  }
+  await expect(button(page, "Newer")).toHaveCount(0)
+  expect(requests.filter(cursor => !cursor)).toHaveLength(1)
+  await confirm(page, "Search again")
+  await expect(first).toContainText("Release reply Newer commit")
+  await confirm(page, "Close")
+  await expect(field(page, "Message")).toHaveValue("Unsent draft")
+})
+
+test("a late copy failure respects the member's decision to hide a new key", async ({ page }) => {
+  const f = await setup()
+  const invited = await f.owner.invite("New user")
+  // Capture no value and never touch the workstation's clipboard.
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "clipboard", { value: {
+      writeText: () => new Promise<void>((_, reject) => {
+        Reflect.set(window, "refuseCopy", () => reject(new Error("Copy denied")))
+      }),
+    } })
+  })
+  await page.goto(f.base)
+  await button(page, "Claim a key with an invitation").click()
+  await field(page, "Invited name").fill(invited.name)
+  await field(page, "Invitation code").fill(invited.code)
+  await button(page, "Claim my key").click()
+  const credential = field(page, "Member login key")
+  await expect(credential).toHaveAttribute("type", "password")
+  await button(page, "Show key").click()
+  await button(page, "Copy").click()
+  await page.waitForFunction(() => typeof Reflect.get(window, "refuseCopy") === "function")
+  await button(page, "Hide key").click()
+  await expect(credential).toHaveAttribute("type", "password")
+  await page.evaluate(() => new Promise<void>(resolve => {
+    Reflect.get(window, "refuseCopy")()
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+  }))
+  await expect(button(page, "Show key")).toBeVisible()
+  await expect(credential).toHaveAttribute("type", "password")
+  await noCredentials(page)
+})
+
+test("denied copy of a hidden member key keeps it masked until the user chooses Show key", async ({ page }) => {
+  const f = await setup()
+  const invited = await f.owner.invite("Private mobile member")
+  await page.setViewportSize({ width: 360, height: 740 })
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "clipboard", { value: { writeText: async () => { throw new Error("Copy denied") } } })
+  })
+  await page.goto(f.base)
+  await button(page, "Claim a key with an invitation").click()
+  await field(page, "Invited name").fill(invited.name)
+  await field(page, "Invitation code").fill(invited.code)
+  await button(page, "Claim my key").click()
+  const credential = field(page, "Member login key")
+  await expect(credential).toHaveAttribute("type", "password")
+  await button(page, "Copy").click()
+  await expect(page.getByRole("status").filter({ hasText: "Choose Show key" })).toBeVisible()
+  expect(await credential.evaluate((input: HTMLInputElement) => input.type)).toBe("password")
+  await button(page, "Show key").click()
+  await expect.poll(() => credential.evaluate((input: HTMLInputElement) =>
+    input.type === "text" && input.selectionStart === 0 && input.selectionEnd === input.value.length)).toBe(true)
+  await button(page, "Hide key").click()
+  await expect(credential).toHaveAttribute("type", "password")
+  await noCredentials(page)
+})
+
+test("closing a stale member review never disables a second click after the user presses the row", async ({ page }) => {
+  const f = await setup()
+  const member = await f.member("Studio colleague")
+  const second = await f.member("Another operator")
+  await f.owner.edit(second.member.id, {}, { role: "admin" })
+  const other = await f.login(second.key)
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await button(page, "Manage members").click()
+  const row = page.locator(".pt-admin-item .pt-item").filter({ hasText: member.member.name })
+  await row.click()
+  await dialog(page).getByRole("checkbox", { name: "Account enabled" }).uncheck()
+  await confirm(page, "Review changes")
+  await other.edit(member.member.id, {}, { role: "admin" })
+  await expect(dialog(page).getByRole("alert")).toContainText("The server changed")
+  await expect(row).toContainText("Administrator")
+  await expect(row).toBeEnabled()
+  // Hold any new member-list request across the pointer press. Loading
+  // details for a specific member can still complete on the real service.
+  const holds = Promise.withResolvers<void>()
+  const requests: string[] = []
+  await page.route(f.api + "admin/members**", async route => {
+    const path = new URL(route.request().url()).pathname
+    if (path.endsWith("/admin/members")) {
+      requests.push(path)
+      await holds.promise
+    }
+    await route.continue()
+  })
+  try {
+    await confirm(page, "Cancel")
+    await row.click({ delay: 140, timeout: 2500 })
+    await expect(dialog(page).getByRole("checkbox", { name: "Administrator" })).toBeChecked({ timeout: 2500 })
+    expect(requests).toEqual([])
+  } finally { holds.resolve() }
+})

@@ -1,4 +1,6 @@
-// Run with node --expose-gc test/labs/attach-history.mjs [optional v5 checkout].
+// Run node --expose-gc test/labs/attach-history.mjs [--long] [optional v5 checkout].
+// --long selects one 18,000-message history with 12 steady appends, plus
+// first-change, preview and recovery checks. All logs are synthetic.
 // Test the same real files and attach code with or without an earlier checkout.
 // Only the WebSocket and final catalog receipt are simulated. The append path
 // bypasses the normal 40ms debounce so the sample measures actual host work.
@@ -11,13 +13,21 @@ import fs from "node:fs"
 import { performance } from "node:perf_hooks"
 import { setImmediate as nextTurn } from "node:timers/promises"
 
-const target = process.argv[2] ? path.resolve(process.argv[2]) : fileURLToPath(new URL("../..", import.meta.url))
+const args = process.argv.slice(2)
+const long = args.includes("--long")
+if (long) args.splice(args.indexOf("--long"), 1)
+if (args.length > 1 || args[0]?.startsWith("--")) {
+  throw new Error("Run node --expose-gc test/labs/attach-history.mjs [--long] [v5 checkout]")
+}
+const target = args[0] ? path.resolve(args[0]) : fileURLToPath(new URL("../..", import.meta.url))
 const load = createRequire(path.join(target, "package.json"))
 const { AttachController } = load("./deploy/attach.cjs")
 const library = load("./deploy/lib/attach-library.cjs")
 const { connectCatalog, preview } = load("./test/helpers/attach-v5.cjs")
 const { encodeCwdDir } = load("./deploy/lib/attach-launch.cjs")
 const MiB = 1024 * 1024
+const denseRecordBytes = 256
+const longMessages = 18_000
 const id = "test-room"
 const row = value => JSON.stringify({ timestamp: "2026-04-28T09:30:10.000Z", ...value }) + "\n"
 const message = (id, parentId, role, content) => row({ type: "message", id, parentId, message: { role, content } })
@@ -33,7 +43,7 @@ function seed(file, cwd, kind, bytes) {
     { type: "image", mimeType: "image/png", data: "A".repeat(bytes) },
   ] : "question 0" + (opening ? "x".repeat(bytes) : "")
   write(message("q", null, "user", question))
-  const count = dense ? Math.ceil(bytes / 256) : kind === "blocks" ? 128 : 1
+  const count = dense ? Math.ceil(bytes / denseRecordBytes) : kind === "blocks" ? 128 : 1
   const output = "x".repeat(dense ? 108 : image || opening ? 512 : Math.ceil(bytes / count))
   for (let i = 0; i < count; i++) {
     const role = dense ? (i % 2 ? "user" : "assistant") : "toolResult"
@@ -110,6 +120,7 @@ async function history(kind, bytes) {
     fs.mkdirSync(cwd)
     fs.mkdirSync(folder, { recursive: true })
     const initialMessages = seed(file, cwd, kind, bytes)
+    if (long) assert.equal(initialMessages, longMessages)
     const fileBytes = fs.statSync(file).size
     ctl = new AttachController({
       agentDir, env: { HOME: home, PI_CODING_AGENT_DIR: agentDir },
@@ -145,7 +156,8 @@ async function history(kind, bytes) {
     measurements.push(await sample("firstPreview", 1, null, read))
     measurements.push(await sample("firstChange", 1, append, hint))
     measurements.push(await sample("secondChange", 1, append, hint))
-    measurements.push(await sample("append", bytes <= MiB ? 41 : 7, append, hint))
+    const repetitions = long ? 12 : bytes <= MiB ? 41 : 7
+    measurements.push(await sample("append", repetitions, append, hint))
     measurements.push(await sample("preview", 5, null, read))
     measurements.push(await sample("rewriteThenAppend", 1, () => rewriteAndGrow(file, append), hint))
     assert.ok(rowOf().firstMessage.startsWith("question 1"), "prefix change must be visible")
@@ -161,9 +173,9 @@ async function history(kind, bytes) {
   }
 }
 
-for (const [kind, bytes] of [
+// The opening question and final reply are also visible messages.
+const cases = long ? [["dense", (longMessages - 2) * denseRecordBytes]] : [
   ["short", 24 * 1024], ["dense", 768 * 1024], ["longQuestion", MiB],
   ["blocks", 32 * MiB], ["image", 12 * MiB], ["single", 24 * MiB],
-]) {
-  await history(kind, bytes)
-}
+]
+for (const [kind, bytes] of cases) await history(kind, bytes)

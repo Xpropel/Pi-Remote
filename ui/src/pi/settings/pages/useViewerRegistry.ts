@@ -22,7 +22,9 @@ export function useViewerRegistry(relay: Relay) {
   const current = useRef<Grant | null>(null)
   const request = useRef<AbortController | null>(null)
   const [result, setResult] = useState<{ grant: Grant; roster: RosterState } | null>(null)
-  const [picked, setRevokeTarget] = useState<AuthorizedViewerRow | null>(null)
+  const [selected, setSelected] = useState<{
+    kind: "edit" | "revoke"; row: AuthorizedViewerRow; button: HTMLButtonElement
+  } | null>(null)
   const isCurrent = useCallback(() => grant === current.current, [grant])
 
   useLayoutEffect(() => {
@@ -64,13 +66,13 @@ export function useViewerRegistry(relay: Relay) {
   }, [available, grant, listViewers, isCurrent])
 
   if (result && result.grant !== grant) {
-    setRevokeTarget(null)
+    setSelected(null)
     setResult(null)
   }
   useEffect(() => { void readPage() }, [readPage])
   const refreshRoster = useCallback(async (cursor?: string) => {
     if (!isCurrent()) return
-    setRevokeTarget(null)
+    setSelected(null)
     setResult(last => last?.grant === grant && last.roster.phase === "ready"
       ? { grant, roster: { ...last.roster, refreshing: true } } : null)
     await readPage(cursor)
@@ -80,7 +82,7 @@ export function useViewerRegistry(relay: Relay) {
     : grant.mode === "offline" ? { phase: "offline" }
     : grant.mode === "required" ? { phase: "admin-only" }
     : result?.grant === grant ? result.roster : { phase: "loading" }
-  const revokeTarget = roster.phase === "ready" && !roster.refreshing && picked && roster.rows.includes(picked) ? picked : null
+  const target = roster.phase === "ready" && !roster.refreshing && selected && roster.rows.includes(selected.row) ? selected : null
   const previousCursor = roster.phase === "ready" && roster.offset > PAGE ? roster.revision + "." + (roster.offset - PAGE) : undefined
-  return { roster, refreshRoster, previousCursor, revokeTarget, setRevokeTarget, isCurrent }
+  return { roster, refreshRoster, previousCursor, target, setSelected, isCurrent }
 }

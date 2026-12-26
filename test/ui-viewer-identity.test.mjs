@@ -495,7 +495,7 @@ test("identity settings use one typed relay owner for every registration, backup
   const relay = {}
   const operations = {
     enable: "enableViewerIdentity", forget: "disableViewerIdentity", exportAck: "exportViewerAck",
-    importAck: "importViewerAck", markBackedUp: "markViewerBackup", revokeViewer: "revokeViewer",
+    importAck: "importViewerAck", markBackedUp: "markViewerBackup", updateViewer: "updateViewer", revokeViewer: "revokeViewer",
   }
   for (const method of Object.values(operations)) relay[method] = async (...args) => calls.push([method, ...args])
   const actions = identityActions(relay)
@@ -706,4 +706,25 @@ test("one browser can bind separate identities and stored content to different r
   assert.equal((await first.get("identity.v1")).viewerId, "A")
   assert.equal((await first.get("ack.v1")).label, "content A")
   assert.equal((await second.get("identity.v1")).viewerId, "B")
+})
+
+test("enrollment is unprivileged by default and a recheck omits the stored role and display name", async () => {
+  for (const [options, admin] of [[undefined, false], [{ name: "  Home computer  ", admin: true }, true]]) {
+    const core = await createViewerIdentityCore(testPlatform())
+    const requests = []
+    const transport = {
+      registerViewer: async frame => {
+        requests.push(frame)
+        return { viewerId: frame.viewerId, keyFp: shaFp(base64ToBytes(frame.signPub)), accountId: ACCOUNT,
+          admin: requests.length === 1 && frame.admin === true }
+      },
+    }
+    assert.equal((await core.enable(transport, undefined, options)).admin, admin)
+    assert.equal(requests[0].admin, admin)
+    assert.equal(requests[0].name, admin ? "Home computer" : undefined)
+    assert.equal((await core.enable(transport, undefined, { admin: true, name: "Should not be applied" })).admin, false)
+    assert.equal(requests[1].viewerId, requests[0].viewerId)
+    assert.equal("admin" in requests[1], false)
+    assert.equal("name" in requests[1], false)
+  }
 })

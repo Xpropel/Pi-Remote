@@ -7,6 +7,12 @@ import { limits, searchTerm, type MessageMatch } from "./generated/models"
 import { findMessages, type SearchBatch, type SearchPosition } from "./messageSearch"
 import { sharedInput } from "./sharedInput"
 
+// Preserve the first page because repeating a cursorless search would
+// include later commits. Keep one recent page for instant Back and only
+// the server's continuation positions for deeper navigation.
+type Visit = { start: SearchPosition; newer?: Visit }
+type Results = { first: SearchBatch; page: SearchBatch; cached?: SearchBatch; visit?: Visit }
+
 type Props = {
   visible: boolean; client: TeamClient; threadId: string; projectId: string; projectRevision: number
   select: (hit: MessageMatch, page: History) => void; close: () => void; refresh: () => void
@@ -14,7 +20,7 @@ type Props = {
 
 export function MessageSearchDialog({ visible, client, threadId, projectId, projectRevision, select, close, refresh }: Props) {
   const [term, edit] = useState("")
-  const [pages, setPages] = useState<SearchBatch[]>([])
+  const [history, setHistory] = useState<Results>()
   const [working, busy] = useState<"find" | "open">()
   const [problem, report] = useState<TeamProblem>()
   const input = useRef<HTMLInputElement>(null)
@@ -24,7 +30,7 @@ export function MessageSearchDialog({ visible, client, threadId, projectId, proj
   const confirming = useRef(false)
   const request = useRef<AbortController>(null)
   const hint = useId()
-  const page = pages.at(-1)
+  const page = history?.page
   useEffect(() => {
     if (!visible) return
     const list = results.current
@@ -55,7 +61,7 @@ export function MessageSearchDialog({ visible, client, threadId, projectId, proj
   const invalidate = () => {
     cancel()
     remember(undefined)
-    setPages([])
+    setHistory(undefined)
   }
   async function read(kind: "find" | "open", perform: (signal: AbortSignal) => Promise<void>) {
     if (request.current || problem?.privateText || !searchTerm.is(term)) return
@@ -72,7 +78,7 @@ export function MessageSearchDialog({ visible, client, threadId, projectId, proj
         refresh()
         return
       }
-      if (err instanceof TeamError && (err.status === 400 || err.message === "invalid_response")) setPages([])
+      if (err instanceof TeamError && (err.status === 400 || err.message === "invalid_response")) setHistory(undefined)
       report(problemOf(err))
     } finally {
       if (request.current === controller) {
@@ -83,14 +89,30 @@ export function MessageSearchDialog({ visible, client, threadId, projectId, proj
   }
   const find = (position?: SearchPosition) => read("find", async signal => {
     const result = await findMessages(client, threadId, projectId, projectRevision, term, signal, position)
-    if (!signal.aborted) setPages(previous => position ? [...previous.slice(-2), result] : [result])
+    if (signal.aborted) return
+    setHistory(position && history
+      ? { first: history.first, page: result, cached: history.page, visit: { start: position, newer: history.visit } }
+      : { first: result, page: result })
   })
+  const newer = () => {
+    if (!history?.visit || request.current) return
+    const { first, cached, visit: { newer: visit } } = history
+    if (!visit || cached) {
+      report(undefined)
+      setHistory({ first, page: cached ?? first, visit })
+      return
+    }
+    void read("find", async signal => {
+      const result = await findMessages(client, threadId, projectId, projectRevision, term, signal, visit.start)
+      if (!signal.aborted) setHistory({ first, page: result, visit })
+    })
+  }
   const open = (hit: MessageMatch) => read("open", async signal => {
-    const history = await client.matchedPage(threadId, projectId, hit, signal)
+    const selected = await client.matchedPage(threadId, projectId, hit, signal)
     if (signal.aborted) return
     const list = results.current
     remember({ seq: hit.seq, top: list?.scrollTop ?? 0, dialogTop: list?.closest("dialog")?.scrollTop ?? 0 })
-    select(hit, history)
+    select(hit, selected)
   })
 
   if (!visible) return null
@@ -151,10 +173,10 @@ export function MessageSearchDialog({ visible, client, threadId, projectId, proj
               ))}
             </div>
           ) : <p role="status">{page.next ? t("No matches so far") : t("No matching messages")}</p>}
-          {(pages.length > 1 || page.next) && (
+          {(history?.visit || page.next) && (
             <div className="pt-pager">
-              {pages.length > 1 && <button type="button" className="pt-link" disabled={!!working}
-                onClick={() => { setPages(pages.slice(0, -1)); report(undefined) }}>{t("Newer")}</button>}
+              {history?.visit && <button type="button" className="pt-link" disabled={!!working}
+                onClick={newer}>{t("Newer")}</button>}
               {page.next && <button type="button" className="pt-link" disabled={!!working}
                 onClick={() => void find(page.next)}>{t("Search earlier messages")}</button>}
             </div>

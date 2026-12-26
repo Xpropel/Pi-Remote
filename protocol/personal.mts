@@ -926,15 +926,22 @@ export function isUpdateFrame(input: unknown): input is UpdateFrame {
 // A read retry or a cancelled subscription can never execute a mutation.
 // A pairing code is a single-use secret. Only issue returns it. The
 // independent reference identifies an offer and later its registration.
+// Display names can include accents, emoji and right-to-left text. Do
+// not accept unpaired surrogates, controls or bidi overrides in this label.
+export const viewerLabel = named("ViewerLabel", text(0, 64, /^[^\p{Cc}\p{Cs}\u2028-\u202e\u2066-\u2069]*$/u))
 const viewerRegistration = object({
-  ...pairingScope, viewerId: sessionId, name: optional(text(1, 64)), admin: optional(bool),
-  signPub: text(1, 256), boxPub: text(1, 256), ifRegistration: optional(token32),
+  ...pairingScope, viewerId: sessionId, name: optional(viewerLabel), admin: optional(bool),
+  signPub: text(1, 256), boxPub: text(1, 256),
 })
 export type ViewerRegistration = Value<typeof viewerRegistration>
 const deviceWrites = {
   "viewers.register": {
     params: viewerRegistration,
     data: object({ ...viewerScope, ...registrationRef, keyFp: text(1, 64), admin: bool }),
+  },
+  "viewers.update": {
+    params: object({ ...pairingScope, viewerId: sessionId, ifRegistration: token32, name: viewerLabel, admin: bool }),
+    data: object({ ...viewerScope, ...registrationRef, name: viewerLabel, admin: bool }),
   },
   "viewers.revoke": {
     params: object({ ...pairingScope, viewerId: sessionId, ifRegistration: token32 }),

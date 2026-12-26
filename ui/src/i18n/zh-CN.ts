@@ -4195,10 +4195,16 @@ export const ZH_CN: Record<string, string> = {
   "Search session titles": "搜索会话标题",
   "Search by title or author": "搜索会话标题或提交人",
   "Revocation disconnects this viewer. It keeps any messages and keys already saved. To protect future messages, rotate the content key and share it only with trusted devices.": "撤销会断开该查看端的连接。它仍会保留已保存的消息和密钥。要保护后续消息，请轮换内容密钥，只分发给受信任的设备。",
-  "This registration changed. Review the viewer again before revoking access.": "这条注册记录已更改。请重新核对查看端身份后再撤销访问权限。",
   "Verification digits": "核对数字",
   "Confirm only if these two digits match the ones on your computer.": "只有这两位数字与电脑上显示的一致时，才确认连接。",
   "This computer will join your personal account. You can revoke its access in Settings under Device.": "这台电脑将加入你的个人账户。你可以在“设置 → 设备”中撤销它的访问权限。",
   "Run attach --link again on your computer. Scan the new QR code or enter the new pairing code below.": "在电脑上重新运行 attach --link，然后扫描新的二维码，或在下方输入新配对码。",
-  "Run attach --link on your computer. Scan its QR code or enter the eight letters and digits below.": "在电脑上运行 attach --link，扫描二维码，或在下方输入包含字母和数字的八位配对码。"
+  "Run attach --link on your computer. Scan its QR code or enter the eight letters and digits below.": "在电脑上运行 attach --link，扫描二维码，或在下方输入包含字母和数字的八位配对码。",
+  "This selection is too long to quote. Choose a shorter excerpt or copy the text.": "选中的内容太长，无法引用。请缩小选区或复制文字。",
+  "Administrators can manage viewers, pair computers and approve restricted actions on this personal relay.": "管理员可以管理这个个人中继的查看端、配对电脑并批准受限操作。",
+  "Grant administrator access": "授予管理员权限",
+  "Remove administrator access": "移除管理员权限",
+  "This registration changed. Review the current viewer before trying again.": "注册记录已变化。请重新核对查看端身份后再试。",
+  "Use a single line without control characters for the display name.": "显示名称请使用单行文本，避免控制字符。",
+  "Copy failed. Choose Show key to copy it manually.": "复制失败。选择“显示密钥”后可手动复制。"
 }

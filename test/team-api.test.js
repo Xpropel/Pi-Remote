@@ -1794,3 +1794,30 @@ test("filtered history reads and counts use the current project and membership r
     }
   } finally { db.close(); }
 });
+
+test("search keeps the same Unicode matches when a local task list grows into multiple pages", async t => {
+  const f = await service(t);
+  const project = await f.project("Pİ", true);
+  const invite = await f.owner.invite("İpek", {
+    [project.id]: { bits: 3, projectRevision: 1, ownerId: f.owner.member.id },
+  });
+  const writer = await f.login((await f.anonymous("auth/claims", { name: invite.name, code: invite.code })).key);
+  const title = "Release Pİ";
+  const thread = await start(f.owner, project, title);
+  const path = projectPath(project);
+  assert.deepEqual(ids((await f.owner.call("admin/members?q=i")).items), [writer.member.id]);
+  assert.deepEqual(ids((await writer.call("projects?q=pi")).items), [project.id]);
+  assert.deepEqual(ids((await writer.call(path + "/threads?q=PI")).items), [thread.id]);
+  assert.deepEqual(ids((await writer.call(path + "/threads?q=" + encodeURIComponent("\u0307"))).items), [thread.id]);
+  const all = [];
+  for (let i = 0; i < 41; i++) all.unshift((await submit(writer, thread, "Draft " + i)).id);
+  for (const [actor, query] of [[writer, "active?q=pi"], [f.owner, "reviews?q=i"]]) {
+    const url = path + "/tasks/" + query;
+    const first = await actor.call(url);
+    assert.equal(first.total, all.length);
+    const second = await actor.call(url + "&before=" + first.page.next);
+    assert.deepEqual(ids([...first.items, ...second.items]), all);
+  }
+  // The combining dot is part of the normalized name and stays significant.
+  assert.equal((await f.owner.call(path + "/tasks/reviews?q=ipek")).total, 0);
+});

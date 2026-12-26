@@ -4195,10 +4195,16 @@ export const JA: Record<string, string> = {
   "Search session titles": "セッション名で検索",
   "Search by title or author": "タイトルまたは依頼者で検索",
   "Revocation disconnects this viewer. It keeps any messages and keys already saved. To protect future messages, rotate the content key and share it only with trusted devices.": "アクセスを取り消すと、このビューアは切断されます。保存済みのメッセージと鍵は残ります。今後のメッセージを保護するには、コンテンツ鍵を更新して信頼できるデバイスだけに共有してください。",
-  "This registration changed. Review the viewer again before revoking access.": "登録情報が変更されました。アクセスを取り消す前に、ビューアをもう一度確認してください。",
   "Verification digits": "確認用の数字",
   "Confirm only if these two digits match the ones on your computer.": "この2桁の数字がコンピュータの表示と一致する場合のみ承認してください。",
   "This computer will join your personal account. You can revoke its access in Settings under Device.": "このコンピュータは個人アカウントに追加されます。「設定」の「デバイス」でアクセスを取り消せます。",
   "Run attach --link again on your computer. Scan the new QR code or enter the new pairing code below.": "コンピュータで attach --link を再実行し、新しい QR コードを読み取るか、新しいペアリングコードを下に入力してください。",
-  "Run attach --link on your computer. Scan its QR code or enter the eight letters and digits below.": "コンピュータで attach --link を実行し、QR コードを読み取るか、8 文字の英数字を下に入力してください。"
+  "Run attach --link on your computer. Scan its QR code or enter the eight letters and digits below.": "コンピュータで attach --link を実行し、QR コードを読み取るか、8 文字の英数字を下に入力してください。",
+  "This selection is too long to quote. Choose a shorter excerpt or copy the text.": "選択範囲が長すぎて引用できません。範囲を短くするか、テキストをコピーしてください。",
+  "Administrators can manage viewers, pair computers and approve restricted actions on this personal relay.": "管理者は、この個人用リレーでビューアの管理、コンピュータのペアリング、制限付き操作の承認ができます。",
+  "Grant administrator access": "管理者権限を付与",
+  "Remove administrator access": "管理者権限を解除",
+  "This registration changed. Review the current viewer before trying again.": "登録情報が変更されました。現在のビューアを確認してからもう一度お試しください。",
+  "Use a single line without control characters for the display name.": "表示名は制御文字を含まない1行で入力してください。",
+  "Copy failed. Choose Show key to copy it manually.": "コピーできませんでした。「キーを表示」を選んで手動でコピーしてください。"
 }

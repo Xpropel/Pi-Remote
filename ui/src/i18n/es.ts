@@ -4195,10 +4195,16 @@ export const ES: Record<string, string> = {
   "Search session titles": "Buscar títulos de sesión",
   "Search by title or author": "Buscar por título o autor",
   "Revocation disconnects this viewer. It keeps any messages and keys already saved. To protect future messages, rotate the content key and share it only with trusted devices.": "Se desconectará este visor. Conservará los mensajes y las claves que ya guardó. Para proteger los mensajes futuros, cambia la clave de contenido y compártela solo con dispositivos de confianza.",
-  "This registration changed. Review the viewer again before revoking access.": "Este registro ha cambiado. Vuelve a comprobar el visor antes de revocar el acceso.",
   "Verification digits": "Dígitos de verificación",
   "Confirm only if these two digits match the ones on your computer.": "Confirma solo si estos dos dígitos coinciden con los de tu ordenador.",
   "This computer will join your personal account. You can revoke its access in Settings under Device.": "Este ordenador se vinculará a tu cuenta personal. Puedes revocar el acceso en Ajustes, en Dispositivo.",
   "Run attach --link again on your computer. Scan the new QR code or enter the new pairing code below.": "Vuelve a ejecutar attach --link en tu ordenador. Escanea el nuevo código QR o escribe el nuevo código de vinculación abajo.",
-  "Run attach --link on your computer. Scan its QR code or enter the eight letters and digits below.": "Ejecuta attach --link en tu ordenador. Escanea el código QR o escribe debajo los ocho caracteres del código."
+  "Run attach --link on your computer. Scan its QR code or enter the eight letters and digits below.": "Ejecuta attach --link en tu ordenador. Escanea el código QR o escribe debajo los ocho caracteres del código.",
+  "This selection is too long to quote. Choose a shorter excerpt or copy the text.": "El texto seleccionado es demasiado largo para citarlo. Selecciona un fragmento más corto o copia el texto.",
+  "Administrators can manage viewers, pair computers and approve restricted actions on this personal relay.": "Los administradores pueden gestionar visores, vincular ordenadores y aprobar acciones restringidas en este servidor personal.",
+  "Grant administrator access": "Conceder permisos de administrador",
+  "Remove administrator access": "Quitar permisos de administrador",
+  "This registration changed. Review the current viewer before trying again.": "Este registro ha cambiado. Comprueba el visor actual antes de volver a intentarlo.",
+  "Use a single line without control characters for the display name.": "El nombre debe ocupar una sola línea y no contener caracteres de control.",
+  "Copy failed. Choose Show key to copy it manually.": "No se pudo copiar. Selecciona Mostrar clave para copiarla manualmente."
 }

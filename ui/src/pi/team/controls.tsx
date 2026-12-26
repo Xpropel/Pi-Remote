@@ -1,4 +1,4 @@
-import { memo, useEffect, useId, useRef, useState, type ReactNode } from "react"
+import { memo, useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react"
 import { Check, Copy, Eye, EyeOff, Search, X } from "lucide-react"
 import { nativeCopyText } from "@/platform/android"
 import { t } from "@/i18n/index"
@@ -21,21 +21,40 @@ export function KeyField({ label, value, onChange, readOnly = false }: {
   const [visible, setVisible] = useState(false)
   const [copied, setCopied] = useState<boolean | null>(null)
   const field = useRef<HTMLInputElement>(null)
-  useEffect(() => {
-    const mask = () => { if (document.hidden) setVisible(false) }
-    document.addEventListener("visibilitychange", mask)
-    return () => document.removeEventListener("visibilitychange", mask)
+  const copyAttempt = useRef(0)
+  const hide = useCallback(() => {
+    copyAttempt.current++
+    setVisible(false)
+    if (field.current?.readOnly) field.current.setSelectionRange(0, 0)
   }, [])
+  useEffect(() => {
+    const mask = () => { if (document.hidden) hide() }
+    document.addEventListener("visibilitychange", mask)
+    window.addEventListener("pagehide", hide)
+    return () => {
+      document.removeEventListener("visibilitychange", mask)
+      window.removeEventListener("pagehide", hide)
+    }
+  }, [hide])
+  useEffect(() => {
+    // A clipboard refusal never grants permission to reveal a credential.
+    // Select it for manual copying only after an explicit reveal.
+    if (readOnly && visible && copied === false && !document.hidden) field.current?.select()
+  }, [readOnly, visible, copied])
   const copy = async () => {
+    // A delayed clipboard denial must not reveal a key that the person
+    // has hidden, or select a replacement field on a different screen.
+    const attempt = ++copyAttempt.current
+    const current = () => attempt === copyAttempt.current && !document.hidden && field.current?.value === value
     try {
       const native = await nativeCopyText(value)
+      if (!current()) return
       if (native === null) await navigator.clipboard.writeText(value)
       if (native === false) throw new Error()
-      setCopied(true)
+      if (current()) setCopied(true)
     } catch {
+      if (!current()) return
       setCopied(false)
-      setVisible(true)
-      field.current?.select()
     }
   }
   return (
@@ -46,7 +65,7 @@ export function KeyField({ label, value, onChange, readOnly = false }: {
           spellCheck={false} autoCapitalize="none" autoCorrect="off" required readOnly={readOnly}
           onChange={e => onChange?.(e.target.value)} />
         <button type="button" className="pt-icon" aria-label={visible ? t("Hide key") : t("Show key")}
-          aria-pressed={visible} onClick={() => setVisible(!visible)}>
+          aria-pressed={visible} onClick={() => visible ? hide() : setVisible(true)}>
           {visible ? <EyeOff size={18} /> : <Eye size={18} />}
         </button>
         {readOnly && (
@@ -55,7 +74,10 @@ export function KeyField({ label, value, onChange, readOnly = false }: {
           </button>
         )}
       </div>
-      {copied !== null && <small role="status">{copied ? t("Copied") : t("Select the text and copy it manually.")}</small>}
+      {copied !== null && <small role="status">
+        {copied ? t("Copied") : visible ? t("Select the text and copy it manually.") :
+          t("Copy failed. Choose Show key to copy it manually.")}
+      </small>}
     </div>
   )
 }

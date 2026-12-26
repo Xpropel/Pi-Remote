@@ -42,8 +42,8 @@ export interface PiTranscriptActions {
   loadImage?: (image: PiImagePart) => void
   /** On-demand load state for an image; undefined if not requested yet. */
   imageLoad?: (image: PiImagePart) => PiImageLoad | undefined
-  /** Desktop selection toolbar "Quote & follow up": insert selected reply snippet into composer as a quote. */
-  quoteSelection?: (text: string) => void
+  /** True only if the complete selection was added to this conversation’s draft. */
+  quoteSelection?: (text: string) => boolean
 }
 
 export const FileRefOriginContext = createContext<FileRefOrigin | undefined>(undefined)

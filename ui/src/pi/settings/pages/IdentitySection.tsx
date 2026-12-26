@@ -22,10 +22,9 @@
  * persisted, or sent anywhere.
  */
 import { useRegistrationToken } from "@/pi/settings/pages/RegistrationToken"
-import { errorCode } from "@/relay/devices"
-import { Fragment, useRef, useState } from "react"
+import { useRef, useState } from "react"
 import { useNow } from "@/pi/hooks/useNow"
-import { KeyRound, MonitorSmartphone, ShieldCheck } from "lucide-react"
+import { ShieldCheck } from "lucide-react"
 import { useSettings } from "../SettingsContext"
 import { SettingsGroup, SettingsNote, SettingsRow } from "../ui"
 import { downloadTextFile } from "./dataTools"
@@ -42,9 +41,7 @@ import {
   backupStatusTextOf,
   formatFingerprintText,
   identityStateViewOf,
-  isSelfViewerRow,
   registrationErrorTextOf,
-  viewerStatusTextOf,
   IDENTITY_BACKUP_RECOMMENDATION,
   IDENTITY_ENABLE_INTRO,
   IDENTITY_INSECURE_CONTEXT_NOTE,
@@ -52,11 +49,9 @@ import {
   IDENTITY_PHASE_NOTE,
   IDENTITY_UNRECOVERABLE_WARNING,
   IDENTITY_WAITING_ACK_TEXT,
-  VIEWERS_UNSUPPORTED_TEXT,
   viewerRosterAdminOnlyOf,
 } from "./identityLogic"
-import { useViewerRegistry } from "./useViewerRegistry"
-import { ViewerKeyAlert, ViewerRegistryAccess, ViewerRegistryPages, ViewerRevocation } from "./ViewerRegistry"
+import { ViewerKeyAlert, ViewerRegistry } from "./ViewerRegistry"
 import { identityActions } from "./identityApi"
 import { lastOnlineTextOf } from "./devicesLogic"
 import { t, tpl } from "../../../i18n/index.ts"
@@ -91,8 +86,6 @@ export function IdentitySection() {
   const bridge = identitySignal.available ? identityActions(p.relay) : null
   const view = identityStateViewOf({ ...identitySignal, webCryptoSupported: !!globalThis.crypto?.subtle })
   const phase = bridge ? view.phase : "unavailable"
-  const revokeButton = useRef<HTMLButtonElement | null>(null)
-  const { roster, refreshRoster, previousCursor, revokeTarget, setRevokeTarget, isCurrent } = useViewerRegistry(p.relay)
   const [panel, setPanel] = useState<PanelKind>("none")
   const [justEnabled, setJustEnabled] = useState(false)
   const [busy, setBusy] = useState<string | null>(null)
@@ -106,7 +99,7 @@ export function IdentitySection() {
     if (!bridge || busy || !p.relay.authed) return
     setBusy("enable")
     try {
-      await bridge.enable(registration.token || undefined)
+      await bridge.enable(registration.token || undefined, phase === "ready" ? undefined : registration.options)
       registration.clear()
       setPanel("none")
       setEnableAcked(false)
@@ -228,31 +221,6 @@ export function IdentitySection() {
     }
   }
 
-  /* ---------------- revoke ---------------- */
-
-  const runRevoke = async () => {
-    if (!bridge?.revokeViewer || !revokeTarget || busy || !isCurrent()) return
-    setBusy("revoke")
-    try {
-      await bridge.revokeViewer(revokeTarget.viewerId, revokeTarget.registration)
-      if (!isCurrent()) return
-      setRevokeTarget(null)
-      await refreshRoster()
-      if (!isCurrent()) return
-      act.notify(tpl`Sign-in access revoked for viewer “${revokeTarget.name}”`)
-    } catch (error) {
-      if (!isCurrent()) return
-      setRevokeTarget(null)
-      await refreshRoster()
-      if (!isCurrent()) return
-      act.notify(errorCode(error) === "access_changed"
-        ? t("This registration changed. Review the viewer again before revoking access.")
-        : tpl`Revocation failed: ${errorTextOf(error)}`, "bad")
-    } finally {
-      setBusy(null)
-    }
-  }
-
   /* ---------------- render ---------------- */
 
   return (
@@ -279,6 +247,7 @@ export function IdentitySection() {
             {view?.webCryptoSupported !== false && panel === "enable" ? (
               <div className="settings-identity-panel" data-settings-identity-panel="enable">
                 {registration.field}
+                {registration.enrollment}
                 <p className="settings-identity-warning">{IDENTITY_UNRECOVERABLE_WARNING}</p>
                 <label className="settings-identity-check">
                   <input type="checkbox" checked={enableAcked} onChange={(event) => setEnableAcked(event.target.checked)} />
@@ -374,7 +343,8 @@ export function IdentitySection() {
             </div>
 
             {(phase === "not-registered" || (phase === "ready" && registration.rejected)) && registration.field}
-                {phase === "not-registered" && view ? (
+            {phase === "not-registered" && registration.enrollment}
+            {phase === "not-registered" && view ? (
               <div className="settings-row">
                 <span className="settings-identity-error">
                   {registrationErrorTextOf(view)}
@@ -507,76 +477,7 @@ export function IdentitySection() {
         label={t("Authorized viewers")}
         tooltip={t("The viewer registry only stores public keys (public data). Private keys and content keys are never sent to the relay.")}
       >
-        {roster.phase === "loading" ? (
-          <div className="settings-row">
-            <span className="settings-device-empty">{t("Reading viewer registry…")}</span>
-          </div>
-        ) : null}
-        {roster.phase === "unsupported" ? (
-          <div className="settings-row">
-            <span className="settings-device-empty">{VIEWERS_UNSUPPORTED_TEXT}</span>
-          </div>
-        ) : null}
-        <ViewerRegistryAccess key={p.relay.viewerGrant.owner} relay={p.relay} phone={false} phase={roster.phase} refresh={refreshRoster} />
-        <ViewerRegistryPages phone={false} roster={roster} previousCursor={previousCursor} refresh={refreshRoster} busy={busy !== null} />
-        {roster.phase === "error" ? (
-          <div className="settings-row">
-            <span className="settings-identity-error">{t("Failed to read viewer registry:")}{roster.text}</span>
-          </div>
-        ) : null}
-        {roster.phase === "ready" && roster.rows.length === 0 ? (
-          <div className="settings-row">
-            <span className="settings-device-empty">{t("No viewer identities have been registered yet")}</span>
-          </div>
-        ) : null}
-        {roster.phase === "ready"
-          ? roster.rows.map((row) => {
-              const self = view ? isSelfViewerRow(row, view) : false
-              return (
-                <Fragment key={row.viewerId}>
-                  <div className="settings-device-row" data-settings-viewer={row.viewerId}>
-                    <span className="settings-device-icon" aria-hidden="true">
-                      {row.admin ? <KeyRound size={19} strokeWidth={1.7} /> : <MonitorSmartphone size={19} strokeWidth={1.7} />}
-                    </span>
-                    <span className="settings-device-meta">
-                      <span className="settings-device-name">
-                        {row.name}
-                        {self ? <span className="settings-device-default">{t("Current browser")}</span> : null}
-                      </span>
-                      <span className="settings-device-status">
-                        <span>{viewerStatusTextOf(row, now)}</span>
-                        <span className="settings-device-sep">·</span>
-                        <span className="settings-identity-fp">{formatFingerprintText(row.keyFp)}</span>
-                      </span>
-                    </span>
-                    <span className="settings-device-actions">
-                      {!row.revoked && !self ? (
-                        <button
-                          type="button"
-                          className="settings-device-action is-danger"
-                          disabled={busy !== null || roster.refreshing || !row.registration || !bridge?.revokeViewer}
-                          title={bridge?.revokeViewer ? undefined : t("The current connection does not support revoking viewers")}
-                          aria-expanded={revokeTarget === row}
-                          onClick={event => {
-                            revokeButton.current = event.currentTarget
-                            setRevokeTarget(revokeTarget === row ? null : row)
-                          }}
-                        >{t("Revoke")}</button>
-                      ) : null}
-                    </span>
-                  </div>
-                  {revokeTarget === row && (
-                    <ViewerRevocation phone={false} row={row} busy={busy}
-                      cancel={() => {
-                        setRevokeTarget(null)
-                        revokeButton.current?.focus()
-                      }}
-                      confirm={() => void runRevoke()} />
-                  )}
-                </Fragment>
-              )
-            })
-          : null}
+        <ViewerRegistry phone={false} view={view} now={now} busy={busy} setBusy={setBusy} />
       </SettingsGroup>
     </>
   )

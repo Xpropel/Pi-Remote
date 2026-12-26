@@ -36,7 +36,7 @@ class DeviceAdmin {
     const prior = this.receipts.get(key);
     if (prior && prior.until > now) {
       if (intent !== prior.intent) throw new ReadFailure("idempotency_conflict");
-      if (op === "viewers.register") {
+      if (op === "viewers.register" || op === "viewers.update") {
         const row = scope.index.getViewerRow(accountId, params.viewerId);
         if (!row || this.viewers.registration(row) !== prior.data.registration) throw new ReadFailure("access_changed");
       }
@@ -58,6 +58,8 @@ class DeviceAdmin {
     let data;
     if (op === "viewers.register") {
       data = { ...base, ...this.viewers.register(scope, params) };
+    } else if (op === "viewers.update") {
+      data = { ...base, ...this.viewers.update(scope, params) };
     } else if (op === "viewers.revoke") {
       data = { ...base, ...this.viewers.revoke(scope, params) };
     } else if (op === "pairings.approve") {

@@ -298,7 +298,7 @@ function readLibraryMetadata(file, current, index, observed, admit) {
 }
 
 function readLibraryPreview(file, current, index) {
-  return stream.collectAsync(archiveSteps(file, { requireHeader: true, index }), current);
+  return stream.collectAsync(archiveSteps(file, { requireHeader: true, index }), current, 3);
 }
 
 function readFirstExcerpt(file, stat, entry) {
@@ -320,7 +320,7 @@ function* archiveSteps(file, options) {
   const learn = options.metadataOnly && index?.startLinear && stat.size <= stream.LARGE;
   if ((index && !learn) || stat.size > stream.LARGE) {
     parsed = yield* stream.scan(file, stat, { strict: false, textOf, clipPreview, perMessage,
-      index, admit: options.admit, metadataOnly: options.metadataOnly });
+      index, admit: options.admit, metadataOnly: options.metadataOnly, preview: !options.metadataOnly });
     if (!parsed) return null;
   } else {
     const raw = yield* stream.contents(file, stat, false, options.admit, false, learn ? index : null);
@@ -361,11 +361,13 @@ function* archiveSteps(file, options) {
   if (next) {
     // The active totals can stand in for the prefix only when its
     // parent chain reaches a real root and the selected leaf is known.
-    const compact = options.metadataOnly && stat.size <= stream.LARGE &&
-      stream.SessionIndexes.sequentialPreview(messageCount);
+    const compact = options.metadataOnly && (previous ||
+      (index.batch && stream.SessionIndexes.exceedsBudget(entries.length)) ||
+      (stat.size <= stream.LARGE && stream.SessionIndexes.sequentialPreview(messageCount)));
     if (compact && (previous || (branch[0]?.parentId === null &&
         byId.get(leafId) === branch.at(-1) && hasTreeEntries(branch)))) {
-      next.linear = { messageCount, models, hasFirstUser: !!(previous?.hasFirstUser || firstUser) };
+      const entryCount = (previous?.entryCount || 0) + entries.length;
+      next.linear = { entryCount, messageCount, models, hasFirstUser: !!(previous?.hasFirstUser || firstUser) };
     } else if (learn) index.next = null;
     else next.firstUser = firstUser;
   }

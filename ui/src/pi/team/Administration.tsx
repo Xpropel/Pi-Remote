@@ -69,10 +69,11 @@ export function Administration({ client, self, channel, setup, openProject, veri
   const completed = (issued?: Ticket) => {
     setDraft(undefined)
     invite(undefined)
-    if (issued) {
-      setTicket(issued)
-      channel.flushChanges()
-    } else channel.changed("", "directory")
+    if (issued) setTicket(issued)
+    else channel.changed("", "directory")
+    // On a committed write invalidate the old selection before making
+    // the directory interactive again, even if its event is still queued.
+    channel.flushChanges()
   }
   return (
     <main className="pt-scroll" ref={frame}>
@@ -152,8 +153,11 @@ export function Administration({ client, self, channel, setup, openProject, veri
         {tab < 2 && !version && !error && <p>{t("Loading…")}</p>}
         {tab === 2 && <Activity client={client} channel={channel} frame={frame} />}
       </div>}
+      {/* The directory stays subscribed while these dialogs are open.
+          Cancel only flushes real changes. A second, delayed invalidation
+          could otherwise disable a row between pointerdown and click. */}
       {draft && <Editor read={read} client={client} draft={draft} self={self} version={version} entries={members.data?.items}
-        channel={channel} completed={completed} close={() => { setDraft(undefined); channel.changed("", "directory") }} />}
+        channel={channel} completed={completed} close={() => { setDraft(undefined); channel.flushChanges() }} />}
       {inviting && <Invitation client={client} channel={channel} verified={ready} {...inviting} completed={completed}
         close={() => { channel.flushChanges(); invite(undefined) }} />}
       {access && (access.memberId ? (
@@ -166,7 +170,7 @@ export function Administration({ client, self, channel, setup, openProject, veri
           project={access.project} version={access.version}
           edit={memberId => viewAccess({ ...access, memberId })} latest={version}
           invite={() => { viewAccess(undefined); invite({ opened: devices.generation ?? -1, scope: access.project }) }}
-          close={() => { viewAccess(undefined); channel.changed("", "directory") }} />
+          close={() => { viewAccess(undefined); channel.flushChanges() }} />
       ))}
       {ready && enrollment && (
         <DeviceEnrollment key={enrollment.version} client={client} channel={channel} ticket={enrollment}
@@ -438,7 +442,14 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
         noteMissing(invite ? "invitation" : "enrollment")
         block(true)
         channel.refresh()
-      } else if (edit && err instanceof TeamError && (err.message === "conflict" || err.message === "missing")) block(true)
+      } else {
+        const staleMember = edit && err instanceof TeamError && (err.message === "conflict" || err.message === "missing")
+        if (staleMember) block(true)
+        if (staleMember || !rejectedWrite(err)) {
+          channel.changed("", "directory")
+          channel.flushChanges()
+        }
+      }
       setError(problemOf(err)); setProof(""); setBusy(false)
     }
   }

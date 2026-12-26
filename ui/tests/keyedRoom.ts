@@ -23,15 +23,14 @@ export async function changeViewer(relay: TestRelay, controller: Controller, vie
     return reply.data
   }
   const { viewers } = await request({ type: "query", op: "viewers.list", params: scope })
-  const { registration } = viewers.find((v: { viewerId: string }) => v.viewerId === viewerId)
+  const { registration, name } = viewers.find((v: { viewerId: string }) => v.viewerId === viewerId)
   const params = { ...scope, viewerId, ifRegistration: registration }
   const mutation = { type: "mutation", idempotencyKey: randomUUID() }
   if (admin === null) return request({ ...mutation, op: "viewers.revoke", params })
-  const { signPub, boxPub } = relay.index.getViewerRow(auth.accountId, viewerId)
-  return request({ ...mutation, op: "viewers.register", params: { ...params, signPub, boxPub, admin } })
+  return request({ ...mutation, op: "viewers.update", params: { ...params, name, admin } })
 }
 
-export async function register(page: Page, relay: TestRelay, admin: string) {
+export async function register(page: Page, relay: TestRelay, admin: string, enrollment: { administrator?: boolean; name?: string } = {}) {
   const requests: string[] = []
   const received: string[] = []
   // Observe protocol decisions only. Never collect credentials, public-key
@@ -61,7 +60,7 @@ export async function register(page: Page, relay: TestRelay, admin: string) {
         policyAuth.push((frame.command ?? type) + ":" + (signed ? "signature" :
           ("adminToken" in frame || "adminSig" in frame) ? "other" : "none"))
       }
-      if (frame.op === "viewers.list" || frame.op === "viewers.revoke") {
+      if (frame.op === "viewers.list" || frame.op === "viewers.revoke" || frame.op === "viewers.update") {
         const signed = !!frame.adminSig && !!frame.adminNonce && frame.adminBy === viewerId && Number.isSafeInteger(frame.adminTs)
         authority.push(frame.op + ":" + (signed && !("adminToken" in frame) ? "signature" :
           !("adminSig" in frame) && !!frame.adminToken ? "token" : "invalid"))
@@ -94,6 +93,10 @@ export async function register(page: Page, relay: TestRelay, admin: string) {
   await open()
   await page.getByRole("button", { name: "Enable viewer identity", exact: true }).click()
   await page.locator("[data-pi-registration] input").fill(admin)
+  const role = page.locator("[data-viewer-enrollment]").getByRole("checkbox", { name: "Administrator" })
+  await expect(role).not.toBeChecked()
+  if (enrollment.name) await page.getByLabel("Display name (optional)", { exact: true }).fill(enrollment.name)
+  if (enrollment.administrator !== false) await role.check()
   await page.getByRole("checkbox", { name: /I understand the risk/ }).check()
   await page.getByRole("button", { name: "Confirm enable", exact: true }).click()
   await expect.poll(() => requests.filter(t => t === "content_key_request").length).toBe(1)

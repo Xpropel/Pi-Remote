@@ -1,7 +1,7 @@
 import type { Relay } from "../../../relay/useRelay.ts"
 
 type IdentityActions = Pick<Relay, "enableViewerIdentity" | "disableViewerIdentity" |
-  "exportViewerAck" | "importViewerAck" | "markViewerBackup" | "revokeViewer">
+  "exportViewerAck" | "importViewerAck" | "markViewerBackup" | "updateViewer" | "revokeViewer">
 
 /** All operations use the current connection owner. Enabling or forgetting
  * a viewer also reconnects with the matching authentication mode. Local
@@ -13,6 +13,7 @@ export function identityActions(relay: IdentityActions) {
     exportAck: relay.exportViewerAck,
     importAck: relay.importViewerAck,
     markBackedUp: relay.markViewerBackup,
+    updateViewer: relay.updateViewer,
     revokeViewer: relay.revokeViewer,
   }
 }

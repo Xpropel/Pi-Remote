@@ -20,7 +20,7 @@ publishing a roster change. See [inbox receipts](../DOC/personal-data-api.md#inb
 
 Computer pairing, cancellation and revocation use the [registration mutations](../DOC/personal-data-api.md#computer-registration). A roster's `pairRef` identifies one registration, independently of the computer ID. Invalidate a pending confirmation if either changes or the administrator loses access.
 
-[Viewer registrations](../DOC/personal-data-api.md#viewer-registrations) use a separate, administrator-only `viewers.list` query and `viewers.register` and `viewers.revoke` mutations. Directory pages and confirmations are valid only for the account and relay boot that issued them. Discard pending reads and confirmations when `viewer.access` changes.
+[Viewer registrations](../DOC/personal-data-api.md#viewer-registrations) use a separate, administrator-only `viewers.list` query and `viewers.register`, `viewers.update` and `viewers.revoke` mutations. Directory pages and confirmations are valid only for the account and relay boot that issued them. Discard pending reads and confirmations when `viewer.access` changes.
 
 For a [computer-initiated link](../DOC/personal-data-api.md#computer-initiated-pairing), the pending local socket owns a single request. `pairings.lookup` takes the short code. `pairings.approve` takes the reviewed reference, including on an explicit retry. Replacing the pending request retires that reference. No administrator proof or wrapped grant belongs in the public receipt.
 

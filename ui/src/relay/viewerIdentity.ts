@@ -375,10 +375,12 @@ export function browserIdentityPlatform(): IdentityPlatform | null {
 /* Transport (installed by useRelay, which owns the socket)            */
 /* ------------------------------------------------------------------ */
 
+export type ViewerEnrollment = { name?: string; admin?: boolean }
+
 /** The active login provides registration. Administrator reads and
  * revocations use the typed relay client without accessing private keys. */
 export interface ViewerIdentityTransport {
-  registerViewer(params: { viewerId: string; signPub: string; boxPub: string; admin: boolean },
+  registerViewer(params: { viewerId: string; signPub: string; boxPub: string } & ViewerEnrollment,
     registrationToken?: string): Promise<{ viewerId: string; keyFp: string; admin: boolean; accountId: string }>
 }
 
@@ -604,22 +606,19 @@ export class ViewerIdentityCore {
     return { viewerId, signPub, boxPub, keyFp }
   }
 
-  /**
-   * Enable flow: ensure keys, register them with the relay through the
-   * transport (admin channel), and persist the binding from the ack data
-   * ({viewerId, keyFp, admin}). The first viewer of an account registers
-   * with admin:true -- the admin gate, not this flag, is what authorizes
-   * the registration itself.
-   */
-  async enable(transport: ViewerIdentityTransport, registrationToken?: string): Promise<ViewerIdentityState> {
+  /** Enrollment is administrator-approved. New identities only request
+   * administrator rights if selected. Rechecking existing keys sends no
+   * role or label, so it cannot undo a later access change. */
+  async enable(transport: ViewerIdentityTransport, registrationToken?: string, options: ViewerEnrollment = {}): Promise<ViewerIdentityState> {
     await this.ensureKeys()
     const info = this.registrationInfo()
     if (!info) throw new Error(t("Failed to generate identity key"))
+    const name = options.name?.trim()
     const frame = {
       viewerId: info.viewerId,
       signPub: info.signPub,
       boxPub: info.boxPub,
-      admin: true,
+      ...(!this.identity?.registered && { admin: options.admin === true, ...(name && { name }) }),
     }
     // A refused registration (e.g. admin_required when no admin token is
     // stored yet) rejects here: the identity stays unregistered, and the
@@ -1138,10 +1137,10 @@ export const viewerIdentity = {
     return core ? core.snapshot() : EMPTY_VIEWER_IDENTITY_STATE
   },
   /** Generate this browser's identity keys and register them with the relay. */
-  async enable(registrationToken?: string): Promise<ViewerIdentityState> {
+  async enable(registrationToken?: string, options?: ViewerEnrollment): Promise<ViewerIdentityState> {
     const transport = requireTransport()
     const core = await requireCore()
-    return core.enable(transport, registrationToken)
+    return core.enable(transport, registrationToken, options)
   },
   /**
    * Forget the local identity entirely (keys and ACK copies wiped), so a

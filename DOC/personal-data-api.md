@@ -8,7 +8,7 @@ Pi Remote uses WebSocket protocol 5 for the personal relay, attach process, Pi e
 | --- | --- |
 | Read the current roster, including devices and access revisions | `roster.get` |
 | Observe connected browsers, phones and tablets | `controllers.watch` |
-| Review browser and app identities, register one or revoke access | `viewers.list`, `viewers.register`, `viewers.revoke` |
+| Review browser and app identities, register one or revoke access | `viewers.list`, `viewers.register`, `viewers.update`, `viewers.revoke` |
 | Inspect and approve a computer’s QR link | `pairings.lookup`, `pairings.approve` |
 | Add a computer, cancel an unused code or revoke a registration | `pairings.create`, `pairings.cancel`, `devices.revoke` |
 | Acknowledge a visible turn or dismiss a settled reminder | `inbox.read`, `inbox.dismiss` |
@@ -67,7 +67,7 @@ When another administrator changes a registered viewer's role, only its authenti
 
 ### Viewer registrations
 
-All three operations require an administrator, including on relays that allow ordinary commands without an administrator credential. Copy `ifAccountId` and `ifBoot` from the current sign-in. The examples use placeholder credentials and references.
+All four operations require an administrator, including on relays that allow ordinary commands without an administrator credential. Copy `ifAccountId` and `ifBoot` from the current sign-in. The examples use placeholder credentials and references.
 
 ```json
 {"type":"query","id":"read_viewers","op":"viewers.list","adminToken":"EXAMPLE_ONLY","params":{"ifAccountId":"admin","ifBoot":"0b6ad14d05e2","limit":40}}
@@ -79,7 +79,15 @@ Read `data.viewers` from the result. Each entry includes the viewer ID, name, ke
 {"type":"mutation","id":"add_viewer","op":"viewers.register","idempotencyKey":"viewer_01_697bb8ffa544","adminToken":"EXAMPLE_ONLY","params":{"ifAccountId":"admin","ifBoot":"0b6ad14d05e2","viewerId":"tablet","name":"Tablet","signPub":"SIGNING_PUBLIC_KEY_BASE64","boxPub":"BOX_PUBLIC_KEY_BASE64","admin":false}}
 ```
 
-Supply the two P-256 public keys as base64 SPKI. Keep the private keys on the viewer. Check the returned `viewerId`, `accountId`, `boot` and `keyFp` before saving a successful enrollment. To change an existing name or role, include `ifRegistration` from the reviewed row and both original public keys. A different signing identity can use a retired label only after revocation. It inherits neither the prior role nor the name.
+Supply the two P-256 public keys as base64 SPKI. The browser requests a regular viewer by default. The enrollment proof alone does not grant an administrator role. Omit the role and name when rechecking already enrolled keys. Keep the private keys on the viewer. Check the returned `viewerId`, `accountId`, `boot` and `keyFp` before saving a successful enrollment. A different signing identity can use a retired label only after revocation. It inherits neither the prior role nor the name.
+
+To edit a viewer, send its reviewed reference, the complete display name (up to 64 characters) and the desired administrator flag. An empty name restores the ID as the display label. A changed name or role rotates the registration reference. Use the new reference for future edits after reviewing the current entry. The viewer keeps its keys. Removing administrator rights also withdraws unused computer pairing codes issued by that viewer.
+
+```json
+{"type":"mutation","id":"edit_viewer","op":"viewers.update","idempotencyKey":"viewer_03_c3aab672cae4","adminToken":"EXAMPLE_ONLY","params":{"ifAccountId":"admin","ifBoot":"0b6ad14d05e2","viewerId":"tablet","ifRegistration":"37c3b7c0c1424873b25ae74cc226a34b","name":"Studio tablet","admin":false}}
+```
+
+To revoke access, use the registration from the last review.
 
 ```json
 {"type":"mutation","id":"retire_viewer","op":"viewers.revoke","idempotencyKey":"viewer_02_b57c910ca233","adminToken":"EXAMPLE_ONLY","params":{"ifAccountId":"admin","ifBoot":"0b6ad14d05e2","viewerId":"tablet","ifRegistration":"e63468b038ce468395247a5d7e09be59"}}
@@ -282,6 +290,7 @@ Run `npm run check:protocol` after generating changes with `npm run sync:protoco
 ```bash
 node --test test/data-contract.test.mjs test/data-api.test.mjs test/catalog-database.test.mjs test/catalog-import.test.mjs test/content-search.test.mjs
 node test/labs/relay-interface.mjs
+node test/labs/viewer-directory.mjs 100 2000
 ```
 
 With a built `web/` and the Chromium used by the UI tests, run `node test/labs/personal-link.mjs`. It starts the local link window, approves a computer, checks that the saved key works and cancels another pending request. The test uses temporary profiles and only loopback connections.

@@ -139,9 +139,10 @@ export function ProjectView({ client, project, channel, phone, thread, select, f
     if (inbox) clearInbox()
     creation.current = null; setUncertain(false); show(undefined); setTitle(""); setFailure(undefined)
   }
+  const canCreate = channel.connected && channel.projectReady && !!title.trim() && !busy && !failure?.privateText
   const create = async (event: FormEvent) => {
     event.preventDefault()
-    if (!title.trim() || busy || failure?.privateText) return
+    if (!canCreate) return
     setBusy(true)
     try {
       creation.current ??= { title: title.trim().normalize("NFC"), operationId: crypto.randomUUID() }
@@ -233,7 +234,8 @@ export function ProjectView({ client, project, channel, phone, thread, select, f
             <p>{t("Everyone with access to this project can read this conversation.")}</p>
             {failure && <Problem problem={failure} />}
             {uncertain && <p>{t("Retry will submit this request only if the server hasn’t already accepted it.")}</p>}
-            <button type="submit" className="pt-action primary" disabled={!title.trim() || busy || failure?.privateText}>
+            {channel.disconnected && <small role="status">{t("Connection lost. Reconnecting to your team…")}</small>}
+            <button type="submit" className="pt-action primary" disabled={!canCreate}>
               {uncertain ? t("Retry") : t("Create session")}
             </button>
           </form>

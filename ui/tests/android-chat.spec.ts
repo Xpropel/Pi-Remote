@@ -11,6 +11,7 @@ async function connectToList(
   native: boolean,
   mobileNav: "list" | "drawer" = "list",
   history?: ReturnType<typeof historyFixture>,
+  restore = false,
 ) {
   await page.addInitScript(({ native, theme, mobileNav }) => {
     if (native) {
@@ -61,8 +62,10 @@ async function connectToList(
     })
   })
   await page.goto("/")
-  await page.getByLabel("Viewer token", { exact: true }).fill("test-viewer")
-  await page.getByRole("button", { name: "Connect", exact: true }).click()
+  if (!restore) {
+    await page.getByLabel("Viewer token", { exact: true }).fill("test-viewer")
+    await page.getByRole("button", { name: "Connect", exact: true }).click()
+  }
   await expect(page.locator('[data-pi-row-key="weekly"]').first()).toBeVisible()
   let seq = 0
   return {
@@ -1275,4 +1278,137 @@ test("a streaming list keeps numbering and the draft across a large indented gap
   await expect(lines.last()).toHaveText("Check the updated results.")
   await expect(page.locator(scroller + " ol")).toHaveCount(1)
   await expect(editor).toHaveValue("Keep the comparison!")
+})
+
+test.describe("desktop selection actions", () => {
+  test.use({ viewport: { width: 1440, height: 960 }, hasTouch: false })
+
+  async function prepare(page: Page, restore = false) {
+    const host = await connectToList(page, "light", false, "list", undefined, restore)
+    if (!(await page.locator('[data-pi-part="transcript"]').isVisible())) {
+      await page.locator('[data-pi-row-key="weekly"]').first().click()
+    }
+    await expect(page.getByText("Message 29", { exact: true })).toBeAttached()
+    return { host, editor: page.locator('[data-cw-id="pi-composer-input"]:visible').first() }
+  }
+
+  async function select(page: Page, selector: string, expected: string) {
+    const source = page.locator('[data-pi-part="assistant"] ' + selector).last()
+    await expect(source).toHaveText(expected, { useInnerText: true })
+    expect(await source.evaluate(async element => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+      element.scrollIntoView({ block: "center" })
+      await new Promise(requestAnimationFrame)
+      await new Promise(requestAnimationFrame)
+      const selection = getSelection()!
+      selection.selectAllChildren(element)
+      element.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }))
+      return selection.toString()
+    })).toBe(expected)
+    const bar = page.locator("[data-pi-selection-toolbar]")
+    await expect(bar).toBeVisible()
+    return {
+      copy: bar.getByRole("button", { name: "Copy", exact: true }),
+      quote: bar.getByRole("button", { name: "Quote in follow-up", exact: true }),
+    }
+  }
+
+  test("wrapped text and indented code reach the draft and clipboard without losing any characters", async ({ page, context }) => {
+    await context.grantPermissions(["clipboard-read", "clipboard-write"])
+    const { host, editor } = await prepare(page)
+    const original = "My previous draft.  \n  "
+    await editor.fill(original)
+    const text = "x".repeat(1199) + "👩🏽‍💻" + "中英混排 ".repeat(90) + "end."
+    streamReply(host).finish(text)
+    await (await select(page, "p", text)).quote.click()
+    const quoted = original + "\n\n> " + text + "\n\n"
+    await expect(editor).toHaveValue(quoted)
+    await page.keyboard.insertText("Continue.")
+    await expect(editor).toHaveValue(quoted + "Continue.")
+    const code = "    const sample = 'value';  "
+    streamReply(host).finish("\x60\x60\x60js\n" + code + "\n\x60\x60\x60")
+    const block = await select(page, '[data-pi-part="code-block"] code', code)
+    await block.copy.click()
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(code)
+    await (await select(page, '[data-pi-part="code-block"] code', code)).quote.click()
+    await expect(editor).toHaveValue(quoted + "Continue.\n\n> " + code + "\n\n")
+    expect(host.sends).toEqual([])
+  })
+
+  test("an oversized quote leaves the original draft and selection available for plain-text copy", async ({ page, context }) => {
+    await context.grantPermissions(["clipboard-read", "clipboard-write"])
+    const { host, editor } = await prepare(page)
+    await editor.fill("Keep my draft")
+    const text = "z".repeat(120002) + "⚙️"
+    streamReply(host).finish("\x60\x60\x60text\n" + text + "\n\x60\x60\x60")
+    const actions = await select(page, '[data-pi-part="code-block"] code', text)
+    await actions.quote.click()
+    await expect(page.getByText(/This selection is too long to quote/).first()).toBeVisible()
+    await expect(editor).toHaveValue("Keep my draft")
+    expect(await page.evaluate(() => getSelection()?.toString().length)).toBe(text.length)
+    await actions.copy.click()
+    await expect.poll(() => page.evaluate(async text => (await navigator.clipboard.readText()) === text, text)).toBe(true)
+    expect(host.sends).toEqual([])
+  })
+
+  test("selection copy survives a denied clipboard write and reports when both paths fail", async ({ page, context }) => {
+    await context.grantPermissions(["clipboard-read", "clipboard-write"])
+    const { host } = await prepare(page)
+    const text = "    retain whitespace  "
+    streamReply(host).finish("\x60\x60\x60text\n" + text + "\n\x60\x60\x60")
+    await page.evaluate(() => {
+      Object.defineProperty(navigator.clipboard, "writeText", {
+        value: () => Promise.reject(new DOMException("Blocked", "NotAllowedError")),
+      })
+    })
+    const selector = '[data-pi-part="code-block"] code'
+    await (await select(page, selector, text)).copy.click()
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(text)
+    expect(await page.evaluate(() => getSelection()?.toString())).toBe(text)
+    await page.evaluate(() => { document.execCommand = () => false })
+    await (await select(page, selector, text)).copy.click()
+    await expect(page.locator('[data-pi-selection-toolbar] [role="status"]')).toContainText("Copy failed")
+    expect(await page.evaluate(() => getSelection()?.toString())).toBe(text)
+  })
+
+  test("a peer can edit independently, and leaving the login cancels a pending clipboard fallback", async ({ page, context }) => {
+    const { host, editor } = await prepare(page)
+    await editor.fill("Original local draft")
+    await expect.poll(() => page.evaluate(() => localStorage.getItem("pi_remote_drafts_v1"))).toContain("Original local draft")
+    const peer = await context.newPage()
+    const { editor: other } = await prepare(peer, true)
+    await expect(other).toHaveValue("Original local draft")
+    await other.fill("Separate review")
+    await expect.poll(() => peer.evaluate(() => localStorage.getItem("pi_remote_drafts_v1"))).toContain("Separate review")
+    await page.bringToFront()
+    const ending = "Select the final paragraph."
+    streamReply(host).finish("More observations.\n\n".repeat(350) + ending)
+    await (await select(page, "p", ending)).quote.click()
+    await expect(editor).toHaveValue("Original local draft\n\n> " + ending + "\n\n")
+    await expect.poll(() => page.evaluate(() => sessionStorage.getItem("pi_remote_tab_drafts_v1"))).toContain(ending)
+    await expect(other).toHaveValue("Separate review")
+
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, "clipboard", { value: { writeText: () => new Promise((_, reject) => {
+        document.addEventListener("deny-copy", () => reject(new Error("Permission denied")), { once: true })
+        document.body.dataset.pendingCopy = "yes"
+      }) } })
+      document.execCommand = () => { document.body.dataset.fallback = "called"; return true }
+    })
+    await (await select(page, "p", ending)).copy.click()
+    await expect(page.locator("body")).toHaveAttribute("data-pending-copy", "yes")
+    await peer.getByRole("button", { name: "Settings", exact: true }).click()
+    await peer.getByRole("button", { name: "Switch server", exact: true }).click()
+    await page.bringToFront()
+    await expect(page.locator("[data-pi-login-card]").first()).toBeVisible()
+    await page.evaluate(async () => {
+      document.dispatchEvent(new Event("deny-copy"))
+      await new Promise(requestAnimationFrame)
+    })
+    await expect(page.locator("[data-pi-selection-toolbar]")).toHaveCount(0)
+    await expect(page.getByText(ending)).toHaveCount(0)
+    expect(await page.evaluate(() => getSelection()?.toString())).toBe("")
+    expect(await page.locator("body").getAttribute("data-fallback")).toBeNull()
+    await peer.close()
+  })
 })

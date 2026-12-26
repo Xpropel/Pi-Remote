@@ -192,11 +192,11 @@ export function formatFingerprintText(fp: string | null | undefined): string {
 /* Authorized viewers roster shaping                                   */
 /* ------------------------------------------------------------------ */
 
-export type AuthorizedViewerRow = RegisteredViewer & { revoked: boolean }
+export type AuthorizedViewerRow = RegisteredViewer & { displayName: string; revoked: boolean }
 
 /** Keep the relay's page order and the reference used for confirmation. */
 export function authorizedViewerRowOf(row: RegisteredViewer): AuthorizedViewerRow {
-  return { ...row, name: row.name.trim() || row.viewerId, revoked: row.revokedAt !== null }
+  return { ...row, displayName: row.name.trim() || row.viewerId, revoked: row.revokedAt !== null }
 }
 
 export function authorizedViewerRowsOf(viewers: readonly RegisteredViewer[]) {

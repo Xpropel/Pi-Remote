@@ -25,6 +25,14 @@ const sender = endpoint => ({
   accountId: endpoint.accountId, from: endpoint.fp, fromBoxPub: endpoint.boxPub,
 });
 
+function matchesViewer(peer, row) {
+  const { ws } = peer;
+  const state = ws._state;
+  return ws.readyState === 1 && state?.authed && state.auth === "key" && state.accountId === peer.accountId &&
+    state.viewerId === peer.id && !!peer.signPub && !!peer.boxPub && row && !row.revokedAt &&
+    row.signPub === peer.signPub && row.boxPub === peer.boxPub;
+}
+
 // One entry per live connection which proved its identity. The roster
 // can change while a window is open. Check both public keys again before
 // routing or reporting. An ID claimed by a room is never evidence of a
@@ -55,11 +63,28 @@ class ContentKeys {
     if (peer.kind === "viewer") {
       if (state.viewerId !== peer.id) return null;
       const row = this.index.getViewerRow(peer.accountId, peer.id);
-      return row && !row.revokedAt && row.signPub === peer.signPub && row.boxPub === peer.boxPub ? peer : null;
+      return matchesViewer(peer, row) ? peer : null;
     }
     if (state.boundDeviceId !== peer.id) return null;
     const keys = this.index.getDeviceRow(peer.accountId, peer.id)?.keys;
     return keys?.sign?.pub === peer.signPub && !keys.sign.revokedAt && keys.box?.pub === peer.boxPub ? peer : null;
+  }
+
+  // Presence is display-only. Use exactly the page of registrations
+  // verified by this read, without opening a credential file per socket.
+  // Issuance and content delivery always perform their own current() check.
+  viewerPresence(accountId, page) {
+    const online = new Set();
+    if (!this.clients.size || !page.length) return online;
+    const rows = new Map(page.map(row => [row.viewerId, row]));
+    for (const peer of this.clients.values()) {
+      if (peer.kind !== "viewer" || peer.accountId !== accountId || !rows.has(peer.id)) continue;
+      if (!matchesViewer(peer, rows.get(peer.id))) continue;
+      online.add(peer.id);
+      rows.delete(peer.id);
+      if (!rows.size) break;
+    }
+    return online;
   }
 
   *online(accountId) {

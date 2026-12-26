@@ -6,13 +6,14 @@ import { t } from "../../../i18n/index.ts"
 
 export interface PiSelectionToolbarProps {
   containerRef: RefObject<HTMLElement | null>
-  onQuote?: (text: string) => void
+  onQuote?: (text: string) => boolean
   disabled?: boolean
 }
 
 interface SelectionAnchor {
   range: Range
   copied?: boolean
+  failed?: boolean
   top: number
   left: number
 }
@@ -29,8 +30,10 @@ function currentSelection(root: HTMLElement | null) {
   const current = selectionRange(root)
   if (!current) return null
   const { range, selection } = current
-  const text = selection.toString().trim()
-  return text.length >= 2 ? { range, text } : null
+  // The browser knows where rendered blocks break, and where a line
+  // only wrapped on screen. Preserve indentation and trailing spaces.
+  const text = selection.toString()
+  return text.trim() ? { range, text } : null
 }
 
 function position(range: Range): SelectionAnchor | null {
@@ -134,9 +137,8 @@ function SelectionActions({ containerRef, onQuote }: PiSelectionToolbarProps) {
           data-pi-press="sm"
           onClick={() => {
             const text = read()
-            if (!text) return
+            if (!text || !onQuote(text)) return
             hapticSelection()
-            onQuote(text)
             window.getSelection?.()?.removeAllRanges()
             setAnchor(null)
           }}
@@ -149,13 +151,19 @@ function SelectionActions({ containerRef, onQuote }: PiSelectionToolbarProps) {
       <button
         type="button"
         data-pi-press="sm"
-        onClick={() => {
+        onClick={(event) => {
           const text = read()
           if (!text) return
-          void piCopyText(text).then((ok) => {
-            if (!ok || currentSelection(containerRef.current)?.range !== anchor.range) return
-            hapticSuccess()
-            setAnchor(old => old === anchor ? { ...old, copied: true } : old)
+          const button = event.currentTarget
+          const current = () => {
+            if (!button.isConnected || !button.ownerDocument.hasFocus()) return false
+            const now = currentSelection(containerRef.current)
+            return now?.range === anchor.range && now.text === text
+          }
+          void piCopyText(text, current).then((ok) => {
+            if (!current()) return
+            if (ok) hapticSuccess()
+            setAnchor(old => old === anchor ? { ...old, copied: ok, failed: !ok } : old)
           })
         }}
         className="inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-(length:--cw-text-xs) font-medium transition hover:opacity-85"
@@ -163,6 +171,14 @@ function SelectionActions({ containerRef, onQuote }: PiSelectionToolbarProps) {
         {copied ? <Check size={12} strokeWidth={2.2} aria-hidden /> : <Copy size={12} strokeWidth={2} aria-hidden />}
         <span>{copied ? t("Copied") : t("Copy")}</span>
       </button>
+      {anchor.failed && (
+        <span role="status" className={
+          "absolute left-1/2 w-52 -translate-x-1/2 rounded-lg bg-(--cw-primary) p-2 text-center text-(length:--cw-text-xs) " +
+          (anchor.top > 120 ? "bottom-full mb-1" : "top-full mt-1")
+        }>
+          {t("Copy failed: Clipboard permission unavailable in this environment")}
+        </span>
+      )}
     </div>
   )
 }

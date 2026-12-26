@@ -43,11 +43,9 @@ class ViewerDirectory {
     const total = order.length;
     const offset = cursor ? Number(cursor.split(".")[1]) : 0;
     if (cursor && (!cursor.startsWith(revision + ".") || offset >= total)) throw new ReadFailure("stale_cursor");
-    const online = new Set();
-    for (const endpoint of this.context.contentKeys.online(accountId)) {
-      if (endpoint.kind === "viewer") online.add(endpoint.id);
-    }
-    const viewers = order.slice(offset, offset + limit).map(row => ({
+    const page = order.slice(offset, offset + limit);
+    const online = this.context.contentKeys.viewerPresence(accountId, page);
+    const viewers = page.map(row => ({
       viewerId: row.viewerId, registration: this.registration(row),
       name: typeof row.name === "string" ? row.name.slice(0, 64) : "",
       keyFp: row.signPub ? keyFingerprint(row.signPub) : null,
@@ -59,34 +57,45 @@ class ViewerDirectory {
       nextCursor: end < total ? revision + "." + end : null };
   }
 
-  register({ index, rooms, config, accountId }, params) {
-    const { viewerId, admin, ifRegistration } = params;
+  register({ index, accountId }, params) {
+    const { viewerId, admin } = params;
     const pubs = cleanViewerPubKeys(params);
     if (!pubs) throw new ReadFailure("bad_args");
     const previous = index.getViewerRow(accountId, viewerId);
-    const active = previous && !previous.revokedAt;
-    if (active && (previous.signPub !== pubs.signPub || previous.boxPub !== pubs.boxPub)) {
-      throw new ReadFailure("device_mismatch");
-    }
-    if (previous?.revokedAt && previous.signPub === pubs.signPub) throw new ReadFailure("device_revoked");
     const name = params.name?.trim();
-    const changed = active && ((admin !== undefined && admin !== (previous.admin === true)) || (name && name !== previous.name));
-    if ((ifRegistration || changed) && (!previous || this.registration(previous) !== ifRegistration)) {
-      throw new ReadFailure("access_changed");
-    }
     let saved = previous;
-    if (!active || changed) {
+    if (previous && !previous.revokedAt) {
+      if (previous.signPub !== pubs.signPub || previous.boxPub !== pubs.boxPub) throw new ReadFailure("device_mismatch");
+      // A first enrollment may have lost its receipt. Retrying it cannot
+      // restore a role or a name changed by a different administrator.
+      if ((admin !== undefined && admin !== (previous.admin === true)) ||
+          (name && name !== previous.name)) throw new ReadFailure("access_changed");
+    } else {
+      if (previous?.signPub === pubs.signPub) throw new ReadFailure("device_revoked");
       const result = index.upsertViewer(accountId, {
-        viewerId, ...pubs, ...(name && { name }), admin: admin ?? (!!active && previous.admin === true),
+        viewerId, ...pubs, ...(name && { name }), admin: admin === true,
         ...(previous?.revokedAt && { revokedAt: null }),
       });
       if (!result?.ok || result.stale || !result.row) throw new ReadFailure("server_error");
       saved = result.row;
     }
-    const viewerAdmin = saved.admin === true;
-    if (active && (previous.admin === true) !== viewerAdmin) {
-      if (!viewerAdmin) this.withdrawOffers(accountId, viewerId);
-      const change = { type: "update", op: "viewer.access", data: { accountId, viewerId, viewerAdmin } };
+    return { viewerId, registration: this.registration(saved), keyFp: keyFingerprint(pubs.signPub), admin: saved.admin === true };
+  }
+
+  update({ index, accountId, rooms, config }, { viewerId, ifRegistration, name, admin }) {
+    const row = index.getViewerRow(accountId, viewerId);
+    if (!row || row.revokedAt || this.registration(row) !== ifRegistration) throw new ReadFailure("access_changed");
+    const label = name.trim();
+    const changedRole = (row.admin === true) !== admin;
+    let saved = row;
+    if (changedRole || label !== (row.name || "")) {
+      const result = index.upsertViewer(accountId, { viewerId, name: label, admin });
+      if (!result?.ok || result.stale || !result.row) throw new ReadFailure("server_error");
+      saved = result.row;
+    }
+    if (changedRole) {
+      if (!admin) this.withdrawOffers(accountId, viewerId);
+      const change = { type: "update", op: "viewer.access", data: { accountId, viewerId, viewerAdmin: admin } };
       for (const peer of rooms.viewers) {
         const identity = peer._state;
         if (identity?.auth === "key" && identity.viewerId === viewerId && identity.accountId === accountId) {
@@ -94,7 +103,7 @@ class ViewerDirectory {
         }
       }
     }
-    return { viewerId, registration: this.registration(saved), keyFp: keyFingerprint(pubs.signPub), admin: viewerAdmin };
+    return { viewerId, registration: this.registration(saved), name: label, admin };
   }
 
   revoke({ rooms, index, accountId, config }, { viewerId, ifRegistration }) {

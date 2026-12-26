@@ -1,5 +1,5 @@
 "use strict";
-const { viewerChange, reviewed } = require("./viewer-admin.cjs");
+const { viewerChange } = require("./viewer-admin.cjs");
 const { issuePairing } = require("./device-admin.cjs");
 // Real disposable key identities and sockets for the personal API tests.
 const assert = require("node:assert/strict");
@@ -146,7 +146,6 @@ async function authedViewer(relay, caps) {
 async function registerViewer(adminConn, { viewerId, keys, admin = false, id }) {
   adminConn.send(viewerChange(adminConn, "viewers.register", id, ADMIN_TOKEN, {
     viewerId, name: "test viewer", signPub: keys.signPub, boxPub: keys.boxPub, admin,
-    ifRegistration: reviewed(adminConn, viewerId),
   }));
   return adminConn.type("result", f => f.id === id);
 }

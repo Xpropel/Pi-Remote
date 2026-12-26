@@ -475,3 +475,114 @@ test("a grammar finishing while a file line is selected keeps its text and scrol
   expect((await row.boundingBox())!.y).toBe(y)
   await expect(row.locator(":scope > span").last()).toHaveText(lines[67])
 })
+
+for (const layout of ["desktop", "Android"] as const) {
+  test(layout + " jumps to a deep file citation and can find and copy earlier wrapped lines, including blank rows", async ({ page, context }) => {
+    const phone = layout === "Android"
+    await page.setViewportSize(phone ? { width: 320, height: 720 } : { width: 1440, height: 900 })
+    await context.grantPermissions(["clipboard-read", "clipboard-write"])
+    const lines = Array.from({ length: 2048 }, (_, i) => (i + 1) % 43 === 0 ? "" :
+      "  const entry_" + String(i + 1).padStart(5, "0") + " = inspect(total[" + i + "]); // 复核小计与税率")
+    if (!phone) lines[709] += "  // " + "Wide desktop row. ".repeat(120)
+    await personal(page, phone, "Check \x60ledger.js:1700-1702\x60 first.", { file: lines.join("\r\n") })
+    await page.locator("[data-pi-citation-pill]").last().click()
+    const panel = page.locator('[data-pi-part="code-view"]')
+    const hit = panel.locator('[data-pi-line="1700"]')
+    // The full desktop row can be much wider than the viewport. Check
+    // the line number and the first visible portion of the actual text.
+    await expect(hit.locator(':scope > span[aria-hidden]')).toBeInViewport({ ratio: 0.5 })
+    expect(await hit.evaluate(row => {
+      const box = row.lastElementChild!.getBoundingClientRect()
+      return row.contains(document.elementFromPoint(box.left + 5, box.top + 10))
+    })).toBe(true)
+    await expect(panel.locator("[data-highlighted=true]")).toHaveCount(3)
+    if (!phone) {
+      // The widest desktop line is initially off screen. Jumping past it
+      // must leave the horizontal scrollbar available immediately.
+      expect(await panel.evaluate(el => el.scrollWidth / el.clientWidth)).toBeGreaterThan(3)
+    }
+    const found = await panel.evaluate(async element => {
+      const selection = getSelection()!
+      selection.removeAllRanges()
+      if (!(window as Window & { find(text: string): boolean }).find("entry_00181")) return false
+      const row = element.querySelector<HTMLElement>('[data-pi-line="181"]')!
+      if (!row.contains(selection.anchorNode)) return false
+      row.scrollIntoView({ block: "center" })
+      for (let frame = 0; frame < 8; frame++) await new Promise(requestAnimationFrame)
+      const box = row.getBoundingClientRect()
+      return selection.toString() === "entry_00181" && row.contains(document.elementFromPoint(box.left + 100, box.top + 10))
+    })
+    expect(found).toBe(true)
+    // Copy a range extending well beyond the visible lines. Line numbers,
+    // wrapping and section boundaries must not change the source.
+    await panel.evaluate(element => {
+      const start = element.querySelector('[data-pi-line="181"]')!.lastElementChild!
+      const end = element.querySelector('[data-pi-line="422"]')!.lastElementChild!
+      getSelection()!.setBaseAndExtent(start, 0, end, end.childNodes.length)
+    })
+    await page.keyboard.press("Control+c")
+    await expect.poll(() => page.evaluate(async expected => (await navigator.clipboard.readText()) === expected,
+      lines.slice(180, 422).join("\n"))).toBe(true)
+  })
+}
+
+test("large file previews keep the full text searchable and wrapped lines numbered after resizing", async ({ page, context }) => {
+  await page.setViewportSize({ width: 320, height: 720 })
+  await context.grantPermissions(["clipboard-read", "clipboard-write"])
+  const code = (n: number) => "entry_" + String(n).padStart(5, "0")
+  const lines = Array.from({ length: 15_000 }, (_, i) => i % 192 === 191 || i % 192 === 0 ? "" :
+    "  const " + code(i + 1) + " = total[" + (i + 1) + "] + previous; // 复核本周计划")
+  await personal(page, true, "Use \x60ledger.js:13910\x60 to verify the total.", { file: lines.join("\n") })
+  await page.locator("[data-pi-citation-pill]").last().click()
+  const panel = page.locator('[data-pi-part="code-view"]')
+  await expect(panel.locator('[data-pi-line="13910"][data-highlighted=true]')).toBeInViewport()
+  // The text is complete but the document does not need a row of DOM
+  // elements for every line of a large log.
+  expect(await panel.locator("*").count()).toBeLessThan(3000)
+  const result = await panel.evaluate((root, expected) => {
+    const selected = getSelection()!
+    selected.removeAllRanges()
+    if (!(window as Window & { find(text: string): boolean }).find(expected)) return false
+    const owner = selected.anchorNode?.parentElement
+    if (!owner || !root.contains(owner)) return false
+    owner.scrollIntoView({ block: "start" })
+    return selected.toString() === expected
+  }, code(25))
+  expect(result).toBe(true)
+  for (const width of [320, 412]) {
+    await page.setViewportSize({ width, height: 790 })
+    await expect.poll(() => panel.evaluate(async (root, expected) => {
+      const selection = getSelection()!
+      if (selection.toString() !== expected) return false
+      const range = selection.getRangeAt(0)
+      const gutter = range.startContainer.parentElement?.previousElementSibling?.firstChild
+      if (!gutter?.textContent) return false
+      const offset = gutter.textContent.indexOf("\n25\n")
+      if (offset < 0) return false
+      const label = document.createRange()
+      label.setStart(gutter, offset + 1)
+      label.setEnd(gutter, offset + 3)
+      return Math.abs(range.getBoundingClientRect().top - label.getBoundingClientRect().top) < 1 && root.contains(gutter)
+    }, code(25))).toBe(true)
+  }
+  await panel.evaluate((root, [first, last]) => {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+    const range = document.createRange()
+    let node: Node | null
+    while ((node = walker.nextNode())) {
+      const value = node.textContent || ""
+      if (value.includes(first)) range.setStart(node, value.indexOf(first))
+      if (value.includes(last)) {
+        range.setEnd(node, value.indexOf(last) + last.length)
+        getSelection()!.removeAllRanges()
+        getSelection()!.addRange(range)
+        return
+      }
+    }
+    throw new Error("File text missing from selection")
+  }, [code(181), code(770)])
+  const selected = lines.slice(180, 770).join("\n")
+  const expected = selected.slice(selected.indexOf(code(181)), selected.lastIndexOf(code(770)) + code(770).length)
+  await page.keyboard.press("Control+c")
+  await expect.poll(() => page.evaluate(async text => (await navigator.clipboard.readText()) === text, expected)).toBe(true)
+})

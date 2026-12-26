@@ -653,6 +653,15 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
     if (!viewerCurrent()) throw new RelayError("closed", t("Connection closed"))
     return page
   }, [dataClient, keyAuthBlockedFpRef, viewerCurrent, viewerScope])
+  const updateViewer = useCallback(async (viewerId: string, ifRegistration: string, name: string, admin: boolean) => {
+    const scope = viewerScope()
+    const result = await dataClient.mutate("viewers.update", { ...scope, viewerId, ifRegistration, name, admin }, viewerCurrent)
+    if (!viewerCurrent() || result.accountId !== scope.ifAccountId || result.boot !== scope.ifBoot ||
+        result.viewerId !== viewerId || result.name !== name || result.admin !== admin) {
+      throw new RelayError("result_unknown", t("Save result could not be confirmed"))
+    }
+    return result
+  }, [viewerScope, dataClient, viewerCurrent])
   const revokeViewer = useCallback(async (viewerId: string, ifRegistration: string) => {
     const scope = viewerScope()
     const result = await dataClient.mutate("viewers.revoke", { ...scope, viewerId, ifRegistration }, viewerCurrent)
@@ -4986,6 +4995,7 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
       if (next !== previous) retryViewerIdentityAuth()
     },
     listViewers,
+    updateViewer,
     revokeViewer,
   }
 }

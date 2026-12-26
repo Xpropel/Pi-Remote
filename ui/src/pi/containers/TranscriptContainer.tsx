@@ -3,6 +3,7 @@ import { createPortal } from "react-dom"
 import type { PiImageLoad, PiTranscriptActions } from "@/components/pi/conversation/actions"
 import { piImageSrcOf } from "@/components/pi/conversation/actions"
 import { LaunchHelp } from "./LaunchHelp"
+import { DRAFTS_MAX_CHARS } from "@/relay/drafts"
 import { piCopyText } from "@/components/pi/conversation/clipboard"
 import { PiLightbox, type PiLightboxImage } from "@/components/pi/conversation/PiLightbox"
 import { PiStreamTopLine, type PiStreamTopLineItem } from "@/components/pi/conversation/PiStreamLines"
@@ -332,19 +333,23 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
         return ref ? loadMap[imageKey(ref)] : undefined
       },
       quoteSelection: (selected) => {
-        if (handlers.current.owner !== owner) return
+        if (handlers.current.owner !== owner) return false
         const { relay } = handlers.current
-        const clean = selected.trim().slice(0, 1200)
-        if (!clean) return
-        const quoted = clean
-          .split(/\r?\n/)
-          .map((line) => `> ${line}`)
-          .join("\n")
-        const prev = relay.draft
-        const next = prev.trim() ? `${prev.trimEnd()}\n\n${quoted}\n\n` : `${quoted}\n\n`
-        relay.setDraft(next)
+        const prev = relay.captureDraft().read()
+        if (prev == null || !selected.trim()) return false
+        // Keep the existing draft byte-for-byte. A trailing double space
+        // can be a Markdown hard break, or part of the user's code.
+        const separator = !prev || prev.endsWith("\n\n") ? "" : prev.endsWith("\n") ? "\n" : "\n\n"
+        const available = DRAFTS_MAX_CHARS - prev.length - separator.length - "> ".length - "\n\n".length
+        const body = selected.length <= available ? selected.replace(/\r\n?|\n/g, "\n> ") : ""
+        if (!body || body.length > available) {
+          notify(t("This selection is too long to quote. Choose a shorter excerpt or copy the text."), "warn")
+          return false
+        }
+        relay.setDraft(prev + separator + "> " + body + "\n\n")
         const input = document.querySelector<HTMLTextAreaElement>('[data-cw-id="pi-composer-input"]')
         input?.focus()
+        return true
       },
     }),
     [act, variant, roomId, owner, scope, setChoices, notify, loadImage, loadMap, itemsRef],

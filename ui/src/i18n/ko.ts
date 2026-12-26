@@ -4195,10 +4195,16 @@ export const KO: Record<string, string> = {
   "Search session titles": "세션 제목 검색",
   "Search by title or author": "제목 또는 요청자로 검색",
   "Revocation disconnects this viewer. It keeps any messages and keys already saved. To protect future messages, rotate the content key and share it only with trusted devices.": "권한을 취소하면 이 뷰어의 연결이 끊깁니다. 이미 저장된 메시지와 키는 남습니다. 이후 메시지를 보호하려면 콘텐츠 키를 교체하고 신뢰하는 기기에만 공유하세요.",
-  "This registration changed. Review the viewer again before revoking access.": "등록 정보가 변경되었습니다. 액세스 권한을 취소하기 전에 뷰어를 다시 확인하세요.",
   "Verification digits": "확인 숫자",
   "Confirm only if these two digits match the ones on your computer.": "이 두 자리 숫자가 컴퓨터에 표시된 숫자와 일치할 때만 승인하세요.",
   "This computer will join your personal account. You can revoke its access in Settings under Device.": "이 컴퓨터가 개인 계정에 추가됩니다. 설정의 기기 메뉴에서 액세스 권한을 취소할 수 있습니다.",
   "Run attach --link again on your computer. Scan the new QR code or enter the new pairing code below.": "컴퓨터에서 attach --link를 다시 실행하세요. 새 QR 코드를 스캔하거나 아래에 새 페어링 코드를 입력하세요.",
-  "Run attach --link on your computer. Scan its QR code or enter the eight letters and digits below.": "컴퓨터에서 attach --link를 실행하세요. QR 코드를 스캔하거나 아래에 8자리 영문자와 숫자를 입력하세요."
+  "Run attach --link on your computer. Scan its QR code or enter the eight letters and digits below.": "컴퓨터에서 attach --link를 실행하세요. QR 코드를 스캔하거나 아래에 8자리 영문자와 숫자를 입력하세요.",
+  "This selection is too long to quote. Choose a shorter excerpt or copy the text.": "선택한 내용이 너무 길어 인용할 수 없습니다. 더 짧은 구절을 선택하거나 텍스트를 복사하세요.",
+  "Administrators can manage viewers, pair computers and approve restricted actions on this personal relay.": "관리자는 이 개인 릴레이에서 뷰어를 관리하고 컴퓨터를 페어링하며 제한된 작업을 승인할 수 있습니다.",
+  "Grant administrator access": "관리자 권한 부여",
+  "Remove administrator access": "관리자 권한 삭제",
+  "This registration changed. Review the current viewer before trying again.": "등록 정보가 변경되었습니다. 현재 뷰어를 확인한 후 다시 시도하세요.",
+  "Use a single line without control characters for the display name.": "표시 이름은 제어 문자 없이 한 줄로 입력하세요.",
+  "Copy failed. Choose Show key to copy it manually.": "복사하지 못했습니다. 키 표시를 선택한 후 직접 복사하세요."
 }

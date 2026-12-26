@@ -4195,10 +4195,16 @@ export const FR: Record<string, string> = {
   "Search session titles": "Chercher un titre de session",
   "Search by title or author": "Chercher par titre ou auteur",
   "Revocation disconnects this viewer. It keeps any messages and keys already saved. To protect future messages, rotate the content key and share it only with trusted devices.": "Ce lecteur sera déconnecté. Il conservera les messages et les clés déjà enregistrés. Pour protéger les prochains messages, renouvelez la clé de contenu et partagez-la uniquement avec des appareils de confiance.",
-  "This registration changed. Review the viewer again before revoking access.": "Cet enregistrement a changé. Vérifiez de nouveau le lecteur avant de révoquer l’accès.",
   "Verification digits": "Chiffres de vérification",
   "Confirm only if these two digits match the ones on your computer.": "Confirmez uniquement si ces deux chiffres correspondent à ceux affichés sur votre ordinateur.",
   "This computer will join your personal account. You can revoke its access in Settings under Device.": "Cet ordinateur sera lié à votre compte personnel. Vous pouvez révoquer son accès dans la rubrique Appareil des paramètres.",
   "Run attach --link again on your computer. Scan the new QR code or enter the new pairing code below.": "Relancez attach --link sur votre ordinateur. Scannez le nouveau code QR ou saisissez le nouveau code d’association ci-dessous.",
-  "Run attach --link on your computer. Scan its QR code or enter the eight letters and digits below.": "Exécutez attach --link sur votre ordinateur. Scannez le code QR ou saisissez les huit lettres et chiffres ci-dessous."
+  "Run attach --link on your computer. Scan its QR code or enter the eight letters and digits below.": "Exécutez attach --link sur votre ordinateur. Scannez le code QR ou saisissez les huit lettres et chiffres ci-dessous.",
+  "This selection is too long to quote. Choose a shorter excerpt or copy the text.": "Le texte sélectionné est trop long pour être cité. Sélectionnez un extrait plus court ou copiez le texte.",
+  "Administrators can manage viewers, pair computers and approve restricted actions on this personal relay.": "Les administrateurs peuvent gérer les lecteurs, associer des ordinateurs et approuver les actions restreintes sur ce relais personnel.",
+  "Grant administrator access": "Accorder les droits d’administration",
+  "Remove administrator access": "Retirer les droits d’administration",
+  "This registration changed. Review the current viewer before trying again.": "L’enregistrement a changé. Vérifiez le lecteur actuel avant de réessayer.",
+  "Use a single line without control characters for the display name.": "Le nom doit tenir sur une seule ligne, sans caractères de contrôle.",
+  "Copy failed. Choose Show key to copy it manually.": "Échec de la copie. Choisissez « Afficher la clé » pour la copier manuellement."
 }

@@ -33,23 +33,29 @@ export function Conversation({ client, project, channel, session, tasks, work, c
         close()
       },
     })
-  const [confirm, setConfirm] = useState(false)
-  const [proof, setProof] = useState("")
+  const ready = channel.connected && channel.threadReady
+  const [review, setReview] = useState<{ connection: number; proof: string; failure?: TeamProblem }>()
   const [busy, setBusy] = useState(false)
-  const [failure, setFailure] = useState<TeamProblem>()
+  // Confirmation and its key belong to this verified subscription. Keep
+  // the operation ID if an earlier deletion lost its receipt.
+  const current = ready && review?.connection === channel.connection ? review : undefined
+  if (review && !current) setReview(undefined)
   const remove = async (event: FormEvent) => {
     event.preventDefault()
-    if ((client.requireAdminProof && !proof.trim()) || busy) return
+    if (!current || (client.requireAdminProof && !current.proof.trim()) || busy) return
     setBusy(true)
     try {
       deletion.current ??= crypto.randomUUID()
       await submit("deleteThread", { threadId: session.id }, {
         projectRevision: project.revision, operationId: deletion.current,
-        ...(client.requireAdminProof ? { proof: proof.trim() } : {}),
+        ...(client.requireAdminProof ? { proof: current.proof.trim() } : {}),
       })
       channel.changed(project.id, "removed", session.id)
       close()
-    } catch (err) { setFailure(problemOf(err)); setProof(""); setBusy(false) }
+    } catch (err) {
+      setReview(value => value && { ...value, failure: problemOf(err), proof: "" })
+      setBusy(false)
+    }
   }
   const identity = (
     <span id={identityId} className="pt-identity">
@@ -68,7 +74,8 @@ export function Conversation({ client, project, channel, session, tasks, work, c
       {jump}
       {work}
       {has(project.bits, "delete") && (
-        <button className="pt-icon" aria-label={t("Delete session")} onClick={() => setConfirm(true)}><Trash2 size={17} /></button>
+        <button className="pt-icon" aria-label={t("Delete session")} disabled={!ready || busy}
+          onClick={() => setReview({ connection: channel.connection, proof: "" })}><Trash2 size={17} /></button>
       )}
     </div>
   )
@@ -81,14 +88,15 @@ export function Conversation({ client, project, channel, session, tasks, work, c
         <Composer client={client} channel={channel} project={project} path={path} tasks={tasks}
           cutoff={!data?.running && data?.messages.at(-1)?.stopReason === "length"} />
       ) : <div className="pt-readonly">{t("Read only. Ask an administrator for permission to send messages.")}</div>}
-      {confirm && (
-        <Dialog title={t("Delete session")} busy={busy} close={() => { setConfirm(false); setProof(""); setFailure(undefined) }}>
+      {current && (
+        <Dialog title={t("Delete session")} busy={busy} close={() => setReview(undefined)}>
           <form className="pt-stack" onSubmit={e => void remove(e)}>
             <strong>{session.title}</strong>
             <p>{t("This removes the shared history and pending tasks for everyone in this project.")}</p>
-            {client.requireAdminProof && <KeyField label={t("Your member key")} value={proof} onChange={setProof} />}
-            {failure && <Problem problem={failure} />}
-            <button className="pt-action destructive" type="submit" disabled={busy || (client.requireAdminProof && !proof.trim())}>{t("Delete session")}</button>
+            {client.requireAdminProof && <KeyField label={t("Your member key")} value={current.proof}
+              onChange={proof => setReview({ ...current, proof })} />}
+            {current.failure && <Problem problem={current.failure} />}
+            <button className="pt-action destructive" type="submit" disabled={busy || (client.requireAdminProof && !current.proof.trim())}>{t("Delete session")}</button>
           </form>
         </Dialog>
       )}
@@ -583,7 +591,9 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
   const input = useRef<HTMLTextAreaElement>(null)
   const sensitive = !!retry && hasTeamCredential(message)
   const blocked = local?.limit || error?.privateText
-  const canSend = !busy && !review && !!message.trim() && authorized && !sensitive && !blocked
+  // Keep editing available when the team service disconnects. A computer
+  // may be offline independently and can still receive server-queued work.
+  const canSend = ready && !busy && !review && !!message.trim() && authorized && !sensitive && !blocked
   const info = useRef<HTMLDivElement>(null)
   const previousEdit = useRef<string | undefined>(undefined)
   const pendingEdit = retry?.replacePending ? retry.taskId : undefined
@@ -695,7 +705,7 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
               input.current?.focus()
             }}>{t("Continue")}</button>
           )}
-          {!project.online && <small>{t("Device offline. Messages will wait in the queue.")}</small>}
+          {channel.connected && !project.online && <small>{t("Device offline. Messages will wait in the queue.")}</small>}
           {project.approval && <small role="status">{project.reviewerAvailable === false
             ? t("No other member can approve your messages. Ask an administrator to assign another reviewer.")
             : retry?.replacePending ? t("The replacement requires new approval.") : t("Another member must approve each message.")}</small>}
