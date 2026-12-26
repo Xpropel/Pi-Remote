@@ -158,7 +158,7 @@ const fixture: PiLiveFixture = {
     ...previewProfiles(MBP.id, previewSettings),
     runCommand: async (command: string) => RESPONSES[command] ?? {},
     runDeviceCommand: async (_deviceId: string, command: string) => RESPONSES[command] ?? {},
-    getUsage: async (deviceId: string) => ({ deviceId, available: true, receivedAt: SNAPSHOT.generatedAt, stale: false, snapshot: { ...SNAPSHOT, deviceId } }),
+    getUsage: async (deviceId: string) => ({ deviceId, available: true, snapshotId: "ab".repeat(16), receivedAt: SNAPSHOT.generatedAt, stale: false, snapshot: { ...SNAPSHOT, deviceId } }),
   },
 }
 export default fixture

@@ -837,7 +837,7 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
   const { relay, ui, act, variant, keyboardOpen } = p
   const phone = variant === "phone"
   const isStatic = usePiStatic()
-  const now = useNow(1000)
+  const now = useNow(relay.retryAt || (!phone && ui.menu?.id === C_IDS.queue) ? 1000 : 0)
   const stick = useTranscriptStick()
   const branch = useGitBranch(relay)
   const resources = useSlashResources(relay)
@@ -1111,10 +1111,7 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
     }
   }
 
-  const settingsPrefs = usePiSettingsPrefs({
-    pollMs: isStatic ? 0 : 1000,
-    storage: isStatic ? null : undefined,
-  })
+  const settingsPrefs = usePiSettingsPrefs({ storage: isStatic ? null : undefined })
   const dictationAllowed = !isStatic && !!roomId && settingsPrefs.speechToText && ui.blockedBy !== "approval" && state !== "S7"
   const dictation = useVoiceDictation({
     enabled: dictationAllowed,
@@ -1468,7 +1465,7 @@ export function ComposerSheets(p: PiContainerProps) {
   const attach = useAttach(p)
   const queue = useQueue(relay)
   useQueueEditRequest(sheetId === C_IDS.queue ? ui.sheet?.arg : undefined, queue, () => act.openSheet({ id: C_IDS.queue }))
-  const now = useNow(1000)
+  const now = useNow(sheetId === C_IDS.queue ? 1000 : 0)
   const isStatic = usePiStatic()
   const modelData = useModelData(relay, sheetId === C_IDS.model)
   const armedScheduleCount = queue.schedules.filter((s) => s.state === "armed").length

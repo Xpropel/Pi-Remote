@@ -25,6 +25,7 @@ services:
       # the published port. Who can reach the port is still governed
       # by the host-side binding below and by the token.
       PI_REMOTE_LOCAL_HOST: "0.0.0.0"
+      PI_REMOTE_VIEWER_HOST: "0.0.0.0"
       # Tokens come from .env next to this file (see .env.example).
       # Compose refuses to start when a required one is missing.
       PI_REMOTE_LOCAL_TOKEN: ${PI_REMOTE_LOCAL_TOKEN:?set PI_REMOTE_LOCAL_TOKEN in .env}
@@ -37,16 +38,16 @@ services:
       # Optional local-deployment QR output in container logs (set PI_REMOTE_QR=1
       # and/or PI_REMOTE_PUBLIC_URL=https://... in .env for temporary domains).
       # Advertise the host mapping to QR tools without moving the container listener.
-      PI_REMOTE_VIEWER_BIND: ${PI_REMOTE_VIEWER_BIND:-0.0.0.0}
+      PI_REMOTE_VIEWER_BIND: ${PI_REMOTE_VIEWER_BIND:-127.0.0.1}
       PI_REMOTE_PUBLISHED_VIEWER_PORT: ${PI_REMOTE_VIEWER_PORT:-7002}
       PI_REMOTE_QR: ${PI_REMOTE_QR:-}
       PI_REMOTE_PUBLIC_URL: ${PI_REMOTE_PUBLIC_URL:-}
       PI_REMOTE_QR_INCLUDE_TOKEN: ${PI_REMOTE_QR_INCLUDE_TOKEN:-}
       PI_REMOTE_NO_BROWSER: "1"
     ports:
-      # The new .env template publishes only on loopback. An older .env
-      # without a binding keeps its existing published host address.
-      - "${PI_REMOTE_VIEWER_BIND:+${PI_REMOTE_VIEWER_BIND}:}${PI_REMOTE_VIEWER_PORT:-7002}:7002"
+      # Only expose a phone address when the operator selects one.
+      # Missing and empty values both stay on the Docker host.
+      - "${PI_REMOTE_VIEWER_BIND:-127.0.0.1}:${PI_REMOTE_VIEWER_PORT:-7002}:7002"
       # Local (extension) channel: published on the host loopback only,
       # so it is not reachable from the network. Attach processes on the
       # same host and SSH tunnels work out of the box. If pi runs on a

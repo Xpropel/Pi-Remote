@@ -244,10 +244,26 @@ export const usageSnapshot = named("UsageSnapshot", object({
   }),
   cache: object({ hit: bool, generatedFrom: choices("incremental", "full") }),
 }))
+// The relay owns the scan request ID. A viewer condition is never an
+// input to the computer and cannot turn into a path or a filter.
+const scanRef = { deviceId: sessionId, requestId }
+export const usageRefresh = named("UsageRefresh", object({ type: literal("usage_refresh"), ...scanRef }))
+export const usageCancel = named("UsageCancel", object({ type: literal("usage_cancel"), ...scanRef }))
+const scanResult = { type: literal("usage_snapshot"), ...scanRef }
+export const usageReply = named("UsageReply", oneOf(
+  object({ ...scanResult, ok: literal(true), snapshot: usageSnapshot }),
+  object({ ...scanResult, ok: literal(false),
+    code: choices("bad_args", "busy", "device_offline", "internal", "timeout", "unsupported") }),
+))
+
+// Version the exact report accepted by this relay. A conditional hit still
+// checks the current sharing grant and carries current freshness information.
+const usageVersion = { deviceId: id, available: literal(true), receivedAt: version, stale: bool, snapshotId: token32 }
 const usage = {
-  params: named("UsageParams", object({ ...deviceAccess, force: optional(bool) })),
+  params: named("UsageParams", object({ ...deviceAccess, force: optional(bool), ifSnapshotId: optional(token32) })),
   data: named("Usage", oneOf(
-    object({ deviceId: id, available: literal(true), receivedAt: version, stale: bool, snapshot: usageSnapshot }),
+    object({ ...usageVersion, snapshot: usageSnapshot }),
+    object({ ...usageVersion, unchanged: literal(true) }),
     object({ deviceId: id, available: literal(false), reason: choices("no_data", "device_offline", "unsupported", "timeout", "stale") }),
   )),
 }
@@ -896,6 +912,7 @@ export function dataSchema() {
       ...mutationNames.flatMap(op => Object.values(mutationEnvelopes[op]).map(frame => frame.schema)),
       update.schema, catalogCheck.schema, catalogPatch.schema, catalogPage.schema, catalogReceipt.schema, catalogHint.schema,
       previewRead.schema, previewCancel.schema, previewReply.schema,
+      usageRefresh.schema, usageCancel.schema, usageReply.schema,
       fileCommand.schema, modelsCommand.schema, mcpCommand.schema],
     $defs: definitions,
   }

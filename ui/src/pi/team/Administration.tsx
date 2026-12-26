@@ -37,15 +37,16 @@ export function Administration({ client, self, channel, setup, openProject }: {
   const firstVisit = useRef(setup)
   const frame = useRef<HTMLElement>(null)
   const [draft, setDraft] = useState<Draft>()
-  const [inviting, invite] = useState<{ version: number; scope?: Device }>()
+  const [inviting, invite] = useState<{ opened: number; scope?: Device }>()
   const [ticket, setTicket] = useState<Ticket>()
   const enrollment = ticket && "device" in ticket ? ticket : undefined
   const [access, viewAccess] = useState<{ project: Device; version: number; memberId?: string }>()
   const people = usePager(), projects = usePager()
-  const members = useTeamData(client, tab === 0 && channel.projectReady ?
-    client.resource("members", {}, people.query) : undefined, channel.workload, { onData: people.received })
-  const devices = useTeamData(client, tab === 1 && channel.projectReady && !enrollment ?
+  const members = useTeamData(client, tab === 0 && channel.projectReady && !ticket ?
+    client.resource("members", {}, people.query) : undefined, channel.workload, { onData: people.received, paused: !!inviting })
+  const devices = useTeamData(client, tab === 1 && channel.projectReady && !ticket ?
     client.resource("devices", {}, projects.query) : undefined, channel.directory, {
+      paused: !!inviting,
       onData: value => {
         projects.received(value)
         if (!firstVisit.current) return
@@ -63,9 +64,10 @@ export function Administration({ client, self, channel, setup, openProject }: {
   const completed = (issued?: Ticket) => {
     setDraft(undefined)
     invite(undefined)
-    if (issued?.code) setTicket(issued)
-    if (issued && "device" in issued) channel.flushChanges()
-    else channel.changed("", "directory")
+    if (issued) {
+      setTicket(issued)
+      channel.flushChanges()
+    } else channel.changed("", "directory")
   }
   return (
     <main className="pt-scroll" ref={frame}>
@@ -73,7 +75,7 @@ export function Administration({ client, self, channel, setup, openProject }: {
         <div className="pt-row">
           <h1>{t("Manage members")}</h1>
           {version && tab < 2 && (
-            <button className="pt-action primary" onClick={() => tab === 0 ? invite({ version }) : open({ type: "register" })}>
+            <button className="pt-action primary" onClick={() => tab === 0 ? invite({ opened: channel.directory }) : open({ type: "register" })}>
               <Plus size={16} />{tab === 0 ? titles.invite : titles.register}
             </button>
           )}
@@ -142,8 +144,8 @@ export function Administration({ client, self, channel, setup, openProject }: {
       </div>
       {draft && <Editor client={client} draft={draft} self={self} version={version} entries={members.data?.items}
         channel={channel} completed={completed} close={() => { setDraft(undefined); channel.changed("", "directory") }} />}
-      {inviting && <Invitation client={client} channel={channel} {...inviting} latest={version} completed={completed}
-        close={() => { invite(undefined); channel.changed("", "directory") }} />}
+      {inviting && <Invitation client={client} channel={channel} {...inviting} completed={completed}
+        close={() => { channel.flushChanges(); invite(undefined) }} />}
       {access && (access.memberId ? (
         <ProjectGrant client={client} self={self} channel={channel} memberId={access.memberId}
           project={access.project}
@@ -152,7 +154,7 @@ export function Administration({ client, self, channel, setup, openProject }: {
       ) : (
         <ProjectAccess client={client} channel={channel} project={access.project} version={access.version}
           edit={memberId => viewAccess({ ...access, memberId })} latest={version}
-          invite={() => { viewAccess(undefined); invite({ version: access.version, scope: access.project }) }}
+          invite={() => { viewAccess(undefined); invite({ opened: devices.generation ?? -1, scope: access.project }) }}
           close={() => { viewAccess(undefined); channel.changed("", "directory") }} />
       ))}
       {enrollment && (
@@ -161,19 +163,88 @@ export function Administration({ client, self, channel, setup, openProject }: {
           close={() => { channel.flushChanges(); setTicket(undefined) }} open={openProject} />
       )}
       {ticket && "grantCount" in ticket && (
-        <Dialog title={t("Member invitation")} close={() => setTicket(undefined)}>
-          <div className="pt-stack">
-            <strong><bdi>{ticket.name}</bdi></strong>
-            <small>{tpl`Projects · ${ticket.grantCount}`}</small>
-            <small>{client.origin}</small>
-            <p>{t("Privately send the address, name and code to this member. They can claim a key from the Team sign-in screen.")}</p>
-            <KeyField label={t("Invitation code")} value={ticket.code} readOnly />
-            <small>{t("Single use")} · {t("Expires")} {new Date(ticket.expires).toLocaleString()}</small>
-            <button className="pt-action primary" onClick={() => setTicket(undefined)}>{t("Done")}</button>
-          </div>
-        </Dialog>
+        <MemberInvitation key={ticket.version} client={client} self={self} channel={channel} ticket={ticket} completed={completed}
+          forget={() => setTicket(item => item === ticket && item.code ? { ...item, code: "" } : item)}
+          close={() => { channel.flushChanges(); setTicket(undefined) }} />
       )}
     </main>
+  )
+}
+
+function invitationStatus({ member, version }: Result<"member">, ticket: Result<"invite">) {
+  if (!member.active || member.name !== ticket.name || version < ticket.version) return "changed"
+  if (member.activated) return member.revision === ticket.memberRevision + 1 ? "accepted" : "changed"
+  if (member.revision !== ticket.memberRevision || member.grantCount !== ticket.grantCount) return "changed"
+  if (member.expires === null) return "expired"
+  return ticket.code === null || member.expires === ticket.expires ? "pending" : "changed"
+}
+
+function MemberInvitation({ client, channel, self, ticket, close, completed, forget }: {
+  client: TeamClient; channel: Channel; self: Self; ticket: Result<"invite">
+  close: () => void; completed: (ticket?: Ticket) => void; forget: () => void
+}) {
+  const [renewal, renew] = useState<Draft>()
+  const [ended, end] = useState(false)
+  const [expired, expire] = useState(false)
+  const status = useTeamData(client, channel.connected && !ended ? client.resource("member", { memberId: ticket.id }) : undefined,
+    channel.directory, {
+      connection: channel.connection,
+      onMissing: () => { forget(); end(true) },
+      onData: value => {
+        if (invitationStatus(value, ticket) !== "pending") forget()
+      },
+    })
+  const current = channel.connected && !status.error && status.generation === channel.directory ? status.data : undefined
+  const state = current && invitationStatus(current, ticket)
+  // The absolute expiry is server time. Expire the display on that
+  // countdown even on a quiet directory or a phone with a skewed clock.
+  useEffect(() => {
+    const until = current?.member.expires
+    if (!current || !until || state !== "pending") return
+    const timer = window.setTimeout(() => expire(true), until - current.asOf)
+    return () => window.clearTimeout(timer)
+  }, [current, state])
+  useEffect(() => { if (expired && ticket.code) forget() }, [expired, ticket.code, forget])
+  const error = status.error || (channel.disconnected && t("Connection lost. Reconnecting to your team…"))
+  const replay = ticket.code === null
+  if (renewal) return <Editor client={client} draft={renewal} self={self} version={current?.version}
+    entries={current && [current.member]} channel={channel} completed={completed} close={() => renew(undefined)} />
+  return (
+    <Dialog title={t("Member invitation")} close={close}>
+      <div className="pt-stack">
+        <strong><bdi>{ticket.name}</bdi></strong>
+        <small>{client.origin}</small>
+        {replay && <p>{t("The member was created. The original invitation code is only shown once.")}</p>}
+        {ended || state === "changed" ? (
+          <p role="status">{t("This invitation changed. Review the member before issuing another one.")}</p>
+        ) : error ? (
+          <>
+            <p role="alert">{error}</p>
+            <button type="button" className="pt-link" onClick={channel.retry}>{t("Retry")}</button>
+          </>
+        ) : !current ? <small role="status">{t("Loading…")}</small>
+          : state === "accepted" ? <strong role="status">{t("First sign-in complete")}</strong>
+            : (
+              <>
+                <small>{tpl`Projects · ${ticket.grantCount}`}</small>
+                {expired || state === "expired" ? <p role="status">{t("Invitation expired")}</p>
+                  : ticket.code && (
+                    <>
+                      <p>{t("Privately send the address, name and code to this member. They can claim a key from the Team sign-in screen.")}</p>
+                      <KeyField label={t("Invitation code")} value={ticket.code} readOnly />
+                      <small>{t("Single use")} · {t("Expires")} {new Date(ticket.expires).toLocaleString()}</small>
+                    </>
+                  )}
+                {(replay || expired || state === "expired") && (
+                  <button className="pt-action" onClick={() => renew({
+                    action: { type: "reset", member: current.member }, version: current.version, administrators: 0,
+                  })}>{t("New invitation")}</button>
+                )}
+              </>
+            )}
+        <button className="pt-action primary" onClick={close}>{t("Done")}</button>
+      </div>
+    </Dialog>
   )
 }
 
@@ -482,6 +553,7 @@ const activityText: Record<AuditLabel, string> = {
   resubmit: t("Request resubmitted"),
   private_content: t("Request blocked because it contained a team key or code."),
   publish_files: t("Shared files updated"),
+  clear_private_tasks: t("Inaccessible task copies cleared"),
   invite: t("Member invited"), permissions: t("Permissions changed"), disable: t("Member disabled"),
   assign_owner: t("Project owner assigned"), clear_owner: t("Project owner cleared"),
   reset_key: t("Login key reset"), recovery: t("Administrator recovered"), restore: t("Backup restored"),

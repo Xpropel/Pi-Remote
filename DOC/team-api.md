@@ -254,12 +254,14 @@ Show both coverage counts alongside totals. The worker supplies these estimates.
 
 ## Administrative workflows
 
-All `admin/` operations require a current administrator login. Directory writes use the directory `version` from a current read. A member PATCH that changes only project permissions instead checks the member, affected work and selected grants. Send `proof` containing the acting member’s own key when `policy.requireAdminProof` is true, the default. This policy also covers shared session deletion. Worker replacement and remote sign-out always require proof. A supplied key is always checked.
+All `admin/` operations require a current administrator login. Role, activation and other directory-wide edits require the current `version`. An invitation checks its unique operation and chosen projects. A member PATCH that changes only project permissions checks the member, affected work and selected grants. Send `proof` containing the acting member’s own key when `policy.requireAdminProof` is true, the default. This policy also covers shared session deletion. Worker replacement and remote sign-out always require proof. A supplied key is always checked.
 
 | Operation | Workflow |
 | --- | --- |
 | `GET admin/members` | Read `version`, activated administrator count and a page of entries including activation, grant count, invitation expiry and affected work. |
-| `POST admin/invitations` | Add `name` and optional `initialGrants`. Verify the returned `grantCount` and privately deliver the single-use code. |
+| `GET admin/members/{memberId}` | Read `version`, `asOf` and one `member`. The result includes activation state and current expiry, without an invitation code. |
+| `POST admin/invitations/check` | Recheck a nonempty `initialGrants` selection. The read returns `version`, the administrator’s `memberId` and a list of `invalid` project IDs. Do not include a name, proof or operation ID in this read. |
+| `POST admin/invitations` | Send a new `operationId`, the invited `name`, optional `initialGrants` and the required proof. Check `receipt.replayed` before displaying a code. |
 | `GET admin/members/{memberId}/grants` | Fetch member details and one page of enrolled projects, including zero masks. Use `?access=granted` to list only current grants. Restart pagination when toggling this filter. |
 | `GET admin/members/{memberId}/grants/{projectId}` | Read one enrolled project with its current mask, including zero, the member's impact and the directory version. Use the ordinary member PATCH with one changed project. |
 | `PATCH admin/members/{memberId}` | Send the observed `memberRevision` and exact `impact`. Include `grants`, `account`, or both. Submit up to 512 explicit project changes. Unseen grants remain intact on active accounts. |
@@ -309,21 +311,25 @@ Success returns `data.id`, the resulting `memberRevision`, directory `version`, 
 
 ### Invite with access
 
-Read `GET admin/projects?enrolled=true` and keep the directory `version` and each chosen project's `revision`. Show the exact permissions to the administrator. A request to `POST admin/invitations` can include up to 512 project IDs. For example, this request grants read access to one enrolled workspace and contributor rights to another.
+Read `GET admin/projects?enrolled=true`. Keep the project revision, current owner ID or `null` and intended permission mask for each selected project. Present these choices for review. An invitation can include up to 512 projects. An example granting read access to one and contributor rights to another follows.
 
 ~~~json
 {
-  "version": 18,
+  "operationId": "new-member-2026-12-26-001",
   "proof": "<acting member key>",
   "name": "Rin",
   "initialGrants": {
-    "11111111111111111111111111111111": { "projectRevision": 1, "bits": 1 },
-    "22222222222222222222222222222222": { "projectRevision": 3, "bits": 7 }
+    "11111111111111111111111111111111": { "projectRevision": 1, "ownerId": null, "bits": 1 },
+    "22222222222222222222222222222222": { "projectRevision": 3, "ownerId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "bits": 7 }
   }
 }
 ~~~
 
-Omit the map for an invitation with no project access. Each mask must be positive and include all prerequisites. Every invitation starts with the `member` role. The request rejects a role field. A single transaction records the invitation, its grants and audit entries. Any invalid choice, replaced worker or stale directory prevents the entire write. Each `invite_grant` audit entry identifies the workspace and recipient and shares the invitation's request ID.
+Omit `initialGrants` for a member with no project access. Each mask must be positive and satisfy its prerequisites. Invitations create ordinary members. A role field is invalid. After a directory change, recheck only the selected grants. Ask the operator to reselect or remove any projects reported as invalid. Unrelated activations and invitations do not require re-entering the form.
+
+The write checks the current administrator, the name and every selected project inside a transaction. An ownership change, revocation, invalid mask or replacement worker prevents the whole write. The same transaction records the member, grants and audit entries. Each `invite_grant` entry identifies the workspace and recipient and shares the invitation's request ID.
+
+Generate a fresh operation ID for each intended member. On a lost response, retry only the same operation with the same administrator, name and grants. A new invitation returns `receipt.replayed: false` with `id`, `name`, `memberRevision`, `version`, `grantCount`, `code` and `expires` in `data`. Disclose the single-use code privately. A valid retry returns the original receipt with `replayed: true`, `code: null` and `expires: null`. It cannot reveal or replace the original code. Read the current member before explicitly issuing a replacement invitation. A conflicting request requires a fresh review.
 
 Access becomes effective on first successful sign-in. An expired or disabled account cannot use a prepared key. Changing permissions before activation invalidates the prepared key, and the member must claim again while the invitation is valid. Issuing a replacement invitation retires the earlier code and key while preserving the current role and grants. Review those grants before renewal. Removing or replacing a project clears its assignments even for members awaiting activation. A future workspace with the same name receives no access from the invitation.
 
@@ -412,6 +418,8 @@ Authenticate within eight seconds. Claim and abort handshakes have 15-second dea
 ## Storage and verification
 
 Schema v5 migrates versions 1 through 4 transactionally. Existing completed replies with a retained assistant message count as unreported. Take a private backup before upgrading. Restore rotates identity and clears authority, including old logins, grants and worker keys. Follow the [recovery procedure](90-private-team-mode.md#storage-and-recovery) to re-enroll workers and members.
+
+The server operator can [preview and explicitly clear inaccessible task copies offline](90-private-team-mode.md#inspect-or-clear-inaccessible-task-copies). This operation has no network endpoint. It preserves the request fingerprints, approval records and revision guards needed for receipt replays. A successful cleanup adds a `clear_private_tasks` activity entry without including any prompt or recipient name. Existing backups and messages are unchanged.
 
 Developers edit [the route table](../team/protocol/contract.mts), [models](../team/protocol/models.mts), [socket frames](../team/protocol/events.mts) and [schema helpers](../team/protocol/schema.mts). Run `node team/protocol/sync.mjs` to regenerate the standalone service JavaScript and browser TypeScript. Check that the exported wire contract, generated copies and handlers agree.
 

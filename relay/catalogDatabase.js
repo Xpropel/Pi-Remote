@@ -230,4 +230,74 @@ function openDatabase(file, account, device, create) {
   }
 }
 
-module.exports = { openDatabase, transaction, revision, putRows, unpack, prepareWriter, fileInfo, unavailable };
+// quick_check only verifies SQLite's storage. The directory and search
+// pages can still disagree after an interrupted manual repair. Compare
+// each projection to the same encoder used for publication. Read words as
+// a blob because the text deliberately contains NUL field separators.
+function verifyEntries(db, total) {
+  const records = db.prepare(`SELECT e.*, CAST(t.words AS BLOB) AS words FROM entries e
+    LEFT JOIN terms t ON t.id=e.id AND t.modified=e.modified`);
+  let visible = 0;
+  for (const record of records.iterate()) {
+    if (!safeId(record.id) || !Number.isSafeInteger(record.modified) ||
+        !/^[A-Za-z0-9_-]{16}$/.test(record.tag)) throw unavailable("catalog_invalid");
+    if (record.gone) {
+      if (record.words !== null || record.body !== null || record.weight !== 0) throw unavailable("catalog_invalid");
+      continue;
+    }
+    const row = unpack(record);
+    const projected = normalizeSession(row, row, Number.MAX_SAFE_INTEGER, record.modified);
+    if (row.id !== record.id || record.modified !== row.updatedAt || JSON.stringify(projected) !== record.body) {
+      throw unavailable("catalog_invalid");
+    }
+    const words = Buffer.from(searchable(row));
+    if (record.weight !== words.length || (record.visible ?
+        !record.words || !words.equals(record.words) : record.words !== null)) throw unavailable("catalog_invalid");
+    if (record.visible) visible++;
+  }
+  if (visible !== total || db.prepare("SELECT count(*) AS n FROM terms").get().n !== total) {
+    throw unavailable("catalog_invalid");
+  }
+}
+
+// Offline verification must not import a legacy file, migrate schema,
+// recover a journal or create any catalog. Only inspect a closed copy.
+function inspectCatalog(file) {
+  const before = fileInfo(file);
+  if (!before || before.size < 100 || ["-journal", "-wal", "-shm"].some(suffix => fileInfo(file + suffix))) {
+    throw unavailable("catalog_offline");
+  }
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+  try {
+    const header = Buffer.alloc(20);
+    if (!sameRevision(before, fs.fstatSync(fd)) || fs.readSync(fd, header, 0, 20, 0) !== 20 ||
+        header.toString("latin1", 0, 16) !== "SQLite format 3\u0000" || header[18] !== 1 || header[19] !== 1) {
+      throw unavailable("catalog_offline");
+    }
+  } finally { fs.closeSync(fd); }
+  const { DatabaseSync } = require("node:sqlite");
+  const db = new DatabaseSync(file, { readOnly: true, allowExtension: false });
+  try {
+    db.exec("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY;");
+    if (db.prepare("PRAGMA application_id").get().application_id !== APPLICATION ||
+        db.prepare("PRAGMA user_version").get().user_version !== SCHEMA ||
+        db.prepare("PRAGMA quick_check(1)").get().quick_check !== "ok") throw unavailable("catalog_invalid");
+    const row = db.prepare("SELECT * FROM catalog WHERE singleton=1").get();
+    if (!row || typeof row.account !== "string" || !row.account || typeof row.device !== "string" || !row.device ||
+        !/^[A-Za-z0-9_-]{16}$/.test(row.revision) || (row.access !== null && !/^[a-f0-9]{32}$/.test(row.access)) ||
+        (row.proof !== null && !/^[a-f0-9]{64}$/.test(row.proof))) throw unavailable("catalog_invalid");
+    const old = file.slice(0, -".sqlite".length) + ".jsonl";
+    if (fileInfo(old) && snapshot(old).hash !== row.imported) throw unavailable("catalog_conflict");
+    verifyEntries(db, row.total);
+    if (!sameRevision(before, fileInfo(file))) throw unavailable("catalog_changed");
+    return row;
+  } finally { db.close(); }
+}
+
+function inspectLegacyCatalog(file) {
+  const source = snapshot(file);
+  if (!source) throw unavailable("catalog_source_invalid");
+  importRows(source);
+}
+
+module.exports = { inspectLegacyCatalog, openDatabase, transaction, revision, putRows, unpack, prepareWriter, fileInfo, unavailable, inspectCatalog };

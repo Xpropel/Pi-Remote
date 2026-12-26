@@ -160,8 +160,10 @@ test("an independently routed HTTP client completes every team operation using t
   const sessions = await call("logins", admin)
   await call("revokeLogin", admin, { sessionId: sessions.items.find(item => !item.current).id }, { proof })
   const guard = async () => ({ proof, version: (await call("members", admin)).version })
-  const invitation = await call("invite", admin, {}, { ...await guard(), name: "Writer" })
+  const invitation = await call("invite", admin, {}, { operationId: randomUUID(), proof, name: "Writer" })
   assert.equal(invitation.grantCount, 0)
+  const pending = await call("member", admin, { memberId: invitation.id })
+  assert.equal(pending.member.activated, false)
   const { key } = await call("join", null, {}, { code: invitation.code, name: invitation.name })
   await call("login", null, {}, { key })
   const project = await call("registerProject", admin, {}, { ...await guard(), name: "Lab", device: "Test host" })
@@ -190,8 +192,12 @@ test("an independently routed HTTP client completes every team operation using t
   assert.equal(accepted.bits, 127)
   const visible = await call("devices", admin, {}, undefined, { enrolled: "true" })
   assert.equal(visible.items[0].id, project.id)
+  const initialGrants = { [project.id]: { projectRevision: 1, ownerId: member.id, bits: 1 } }
+  const check = await call("checkInvitation", admin, {}, { initialGrants })
+  assert.equal(check.memberId, member.id)
+  assert.deepEqual(check.invalid, [])
   const assigned = await call("invite", admin, {}, {
-    ...await guard(), name: "New observer", initialGrants: { [project.id]: { projectRevision: 1, bits: 1 } },
+    proof, operationId: randomUUID(), name: "New observer", initialGrants,
   })
   assert.equal(assigned.grantCount, 1)
   const { items } = await call("projects", admin)

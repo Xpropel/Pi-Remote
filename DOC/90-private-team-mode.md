@@ -123,7 +123,9 @@ The first real prompt may consume model credit. In **Shared projects** check the
 
 Use **Manage members → Invite member**. Enter the name, then use **Choose projects** to assign permission templates across enrolled workspaces. Choose **Done**, review each project and its exact permissions, and confirm the invitation with your own member key. Leaving the selection empty creates a member with no project access. For one project, use **Project access → Grant access → Invite member** and choose a template. Privately share only the server address, invited name and invitation code. The member can open the assigned projects on first sign-in.
 
-An unclaimed invitation expires after 24 hours. If you change access after a member claims a key but before their first sign-in, they must claim again. Before using **New invitation** or **Reset login key**, review the retained role and grants. To withdraw all access, disable the account. If another administrator changes the directory or replaces a worker while you are preparing an invitation, reopen the form and verify the intended workspace.
+An unclaimed invitation expires after 24 hours. If you change access after a member claims a key but before their first sign-in, they must claim again. Before using **New invitation** or **Reset login key**, review the retained role and grants. To withdraw all access, disable the account. Other administrators can invite different people at the same time. A change to an unrelated account keeps your draft and project choices. If a selected workspace changes owner or computer, remove it or select it again before submitting.
+
+If the reply was lost, retry the same invitation in the open form. The server can confirm an existing member without creating a duplicate. It cannot show the original invitation code twice. Check whether the member has already signed in. If they still need a code, review their access and explicitly choose **New invitation**. This retires the earlier code.
 
 To change an existing account, select a member, edit the role and permissions for each enrolled project, then choose **Review changes → Apply changes**. Compare **Current permissions** with **Proposed permissions**. Check the count of affected work, including approvals.
 
@@ -201,6 +203,26 @@ An online backup uses SQLite’s built-in backup operation, verifies integrity a
 Restore a trusted backup into a fresh directory, naming an activated administrator from the backup. Stop the previous service and workers before switching over. Restore rotates the team ID, clears outstanding invitations, credentials, grants, owners and file snapshots, disables other members, and quarantines pending work. Review the restored project names, generate new enrollment codes and register workers in fresh host directories. Re-enable members, reissue invitations and explicitly grant access. Historical conversations in active projects remain available after authorization.
 
 If the administrator loses the key, stop the team service and run `npm run team -- recover --admin Lin` with the original data directory. Restart the same service. To return to personal use, stop the worker and team service, and choose **Personal** in the existing app.
+
+### Inspect or clear inaccessible task copies
+
+Old private requests can remain in the database after a member’s authority changes or a device is replaced. No automatic cleanup runs. On a server with schema v5, stop the team service cleanly and make a private backup. Run the following preview with the same data directory you use for the service.
+
+```sh
+npm run team -- backup --data /private/studio --out /private/before-cleanup.sqlite
+npm --silent run team -- cleanup --data /private/studio --check
+```
+
+The default is a read-only database inspection. It reports task counts and UTF-8 text bytes, without showing requests or member identities. Only rejected, missed, failed or interrupted tasks tied to an older member or project revision qualify. Review the scope and the backup before clearing anything. The following example selects rejected requests last updated before 00:00 UTC on 1 January 2026. A date filter preserves records whose update time is unknown.
+
+```sh
+npm --silent run team -- cleanup --data /private/studio --state rejected --before 2026-01-01 --check
+npm --silent run team -- cleanup --data /private/studio --state rejected --before 2026-01-01 --confirm PLAN
+```
+
+Replace `PLAN` with the exact `confirmation` from the filtered preview. Repeat `--state` to include other eligible states. A null confirmation means there is nothing to clear. If the database or filters changed, review a new preview. If SQLite still has an unfinished journal, keep all files intact and shut down the matching service cleanly before checking again.
+
+Confirmation permanently clears only the selected task text and any retained feedback. The operation preserves shared messages, current history, pending work, usage, receipts, and previous activity. It adds one activity entry. SQLite may reuse space without shrinking the file. Backups and previously viewed copies still contain their original data.
 
 ## Verification
 

@@ -87,6 +87,12 @@ Retry only an unchanged intent with its original key. Reusing the key for a chan
 
 Profile, model and MCP writes include the relevant `ifRevision`. Treat project overrides separately from global defaults. Mask credentials and private transport details. A saved MCP row describes configuration. The live room's `get_mcp_runtime` reports observed tool registration separately.
 
+## Usage reports
+
+Send `usage.get` with the selected `deviceId` and `accessRevision`. A full report includes a `snapshotId`. A later query can send `ifSnapshotId` to recheck it without transferring the daily rows again. Handle `unchanged: true`, `stale: true` and `available: false` separately. Use `force: true` for a manual refresh. Only reuse a body for its original login, computer and sharing revision. See [activity reports](../protocol/usage-activity.md) for the exact envelopes and offline behavior.
+
+To reproduce the payload comparison with 366 days of synthetic local messages, run `node test/labs/relay-usage.mjs`. It measures uncompressed viewer response bytes and checks that repeated reads use a single scan.
+
 ## Computer publication
 
 Only the registered attach process publishes that computer's catalog. One transaction uses a fixed `generation`, positive `sequence`, batch ID, location, part count and total row count. Send `session_manifest` parts with zero-based indices. Use the negotiated `pageBytes`, `maxBytes`, `maxParts` and `maxRows`. Wait for `session_manifest_applied` with the matching generation, sequence and batch ID before advancing the baseline. A partial observation cannot delete unseen sessions.

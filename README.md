@@ -245,6 +245,18 @@ If you need a separate disk copy of the messages, set `persistTranscripts` to `t
 - **Saving is paused.** Stop the relay before repairing its files. Back up the entire affected directory, including numbered segments. Check the disk and restore missing or damaged files from a verified copy. Restart the relay and reopen the original in Pi. The updated extension can refresh the live view while preserving damaged files. It does not repair missing records on disk.
 - **Session at its storage limit.** New replies still reach live viewers. Keep the session in Pi. Start another session or check free space and review `persistMaxRoomBytes` before restarting. Raising the limit does not recover omitted records by itself.
 
+#### Back up a personal relay
+
+Close Pi, run `node deploy/attach.cjs --stop` and stop any separate relay service. Choose a new private directory outside the installation. Its parent must exist. From the Pi Remote directory run the first command and save the printed SHA-256 separately. Replace `SAVED_SHA256` with that value for the other two commands.
+
+```sh
+node deploy/personal.cjs --backup=../private-copy
+node deploy/personal.cjs --verify-backup=../private-copy --expect=SAVED_SHA256
+node deploy/personal.cjs --restore-backup=../private-copy --out=../recovery --expect=SAVED_SHA256
+```
+
+Recovery creates a fresh pair of `accounts/` and `rooms/` directories and leaves your installation unchanged. Keep the backup private even with message persistence off. Save Pi's original session files, configuration, credentials and browser identity backups separately. Review old permissions and pending scheduled messages before using the copy. Follow the [switch and rollback instructions](deploy/README.md#7-backups) or the separate instructions for [Docker](deploy/docker/README.md#back-up-and-restore) and [teams](DOC/90-private-team-mode.md).
+
 #### Preview, hide or delete a session
 
 Choose a device and select **Load older sessions** at the end of the sidebar, phone list or search results. The counter shows how much of that device's library has loaded. Your current selection and search stay open. If you still see a limited list, update the relay, computer launcher, extension and web or mobile client together. Older clients retain their original limit.
@@ -343,7 +355,7 @@ pi                              # run pi directly in any terminal/folder — aut
 
 For production server deployment (systemd, reverse proxy, token management, troubleshooting), see [deploy/README.md](deploy/README.md) or [deploy/docker/README.md](deploy/docker/README.md) (including the Docker `tunnel` profile & QR join flow).
 
-The [Docker template](deploy/docker/README.md) keeps both ports on this computer. Existing Compose files without `PI_REMOTE_VIEWER_BIND` retain their all-interface viewer binding. See [backup and recovery](deploy/docker/README.md#back-up-and-restore) before upgrading.
+Both personal ports now default to this computer. The [Docker template](deploy/docker/README.md) treats a missing or empty `PI_REMOTE_VIEWER_BIND` as `127.0.0.1`. Select the host’s private IPv4 address explicitly to keep LAN access. For a standalone relay, the corresponding setting is `PI_REMOTE_VIEWER_HOST`. See [backup and recovery](deploy/docker/README.md#back-up-and-restore) before upgrading.
 
 ### Tailscale private-network mode
 

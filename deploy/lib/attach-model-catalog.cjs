@@ -5,12 +5,14 @@
 // and resolve every provider just to paint the first page of settings.
 const fs = require("node:fs");
 const path = require("node:path");
+const { setImmediate: yieldTurn } = require("node:timers/promises");
 const { createHmac, randomBytes, createHash } = require("node:crypto");
 const { findOnPath, findPiInfo, findPiPackageDir } = require("./attach-sysops.cjs");
 const { AttachCommandError, attachIsObject, attachReadJsonObjectFile } = require("./config-bridge.cjs");
 const { DATA_LIMITS } = require("./contract.generated.mjs");
 const { access, field, visibleUrl, valid, fail } = require("./attach-model-access.cjs");
 const { checkProfileShape } = require("./config-io.cjs");
+const { sessionFileStamp } = require("./read-file.cjs");
 
 const revisionKey = randomBytes(32);
 const levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -105,8 +107,8 @@ async function loadData(ctl) {
 
 function installed(ctl) {
   if (!ctl.staticModelCache || ctl.staticModelCache.expires <= Date.now()) {
-    // This is the only retained cache. Never retain profile contents,
-    // resolved credentials or a viewer request in this cache.
+    // Static data belongs to the installation. Never retain profile
+    // documents, resolved credentials or viewer requests here.
     ctl.staticModelCache = {
       expires: Date.now() + 60000,
       result: loadData(ctl).catch(empty),
@@ -128,7 +130,7 @@ function documents(ctl, read = attachReadJsonObjectFile) {
   return { models, auth };
 }
 
-function snapshot(ctl, directory, documents, epoch = ctl.modelEpoch || 0) {
+function snapshot(ctl, directory, documents, epoch = ctl.modelEpoch || 0, observe) {
   const { models, auth } = documents;
   const env = { ...ctl.env, ...ctl.childEnv };
   const entries = new Map();
@@ -139,7 +141,7 @@ function snapshot(ctl, directory, documents, epoch = ctl.modelEpoch || 0) {
     if (!valid(id, 120)) continue;
     const cfg = field(models.providers, id) || {};
     const stored = field(auth, id);
-    const granted = access(id, cfg, stored, env);
+    const granted = access(id, cfg, stored, env, observe);
     const builtins = directory.providers.get(id) || new Map();
     const custom = new Map();
     let count = builtins.size;
@@ -186,7 +188,8 @@ function pageFor(frame, state) {
     else result.push(row);
     if (result.length === limit) full = true;
   }
-  for (const { info, builtins, custom } of entries) {
+  for (const entry of entries) {
+    const { info, builtins, custom } = entry;
     const group = !term || info.id.toLowerCase().includes(term) || info.name?.toLowerCase().includes(term);
     if (providers) {
       if (!group) continue;
@@ -199,14 +202,18 @@ function pageFor(frame, state) {
       total += info.modelCount;
       continue;
     }
-    const ids = custom.size ? new Set([...builtins.keys(), ...custom.keys()]) : builtins.keys();
-    for (const id of [...ids].sort()) {
+    let order = entry.order;
+    if (!order) {
+      order = custom.size ? [...new Set([...builtins.keys(), ...custom.keys()])].sort() : [...builtins.keys()].sort();
+      if (state.projected && custom.size && builtins.size <= custom.size) entry.order = order;
+    }
+    for (const id of order) {
       const raw = custom.get(id) || builtins.get(id);
       if (!group && !id.toLowerCase().includes(term) &&
           !(typeof raw.name === "string" && raw.name.toLowerCase().includes(term))) continue;
       if (total++ < offset || full) continue;
       const editable = custom.has(id);
-      include({ provider: info.id, available: info.configured, editable, ...(editable ? spec(raw) : raw) });
+      include({ provider: info.id, available: info.configured, editable, ...(editable && !state.projected ? spec(raw) : raw) });
     }
   }
   if (cursor && offset >= total) throw fail("stale_cursor");
@@ -216,4 +223,140 @@ function pageFor(frame, state) {
     ...(providers ? { providers: result, availableCount } : { models: result }) };
 }
 
-module.exports = { installed, locations, documents, snapshot, pageFor };
+// A single model picker can page through the same catalog dozens of
+// times. Share only detached public fields during that short interaction.
+const views = new WeakMap();
+const preparing = new WeakSet();
+const VIEW_MS = 1500;
+const VIEW_BYTES = 1024 * 1024;
+const VIEW_ROWS = 4096;
+
+function forgetView(ctl) {
+  const view = views.get(ctl);
+  if (view) clearTimeout(view.timer);
+  views.delete(ctl);
+}
+
+function source(ctl) {
+  const files = locations(ctl);
+  const stamp = file => {
+    const info = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    if (!info) return "";
+    if (!info.isFile() || info.nlink !== 1n) throw fail("internal");
+    return sessionFileStamp(info);
+  };
+  try {
+    const models = stamp(files.models);
+    // Pi's bundled models already share the static installation index.
+    if (!models) return null;
+    return JSON.stringify([ctl.accountId, ctl.deviceId, ctl.manifestBatch?.generation, ctl.modelEpoch,
+      files.models, models, stamp(files.auth)]);
+  } catch { return null; }
+}
+
+async function projection(state, detail, bytes, current) {
+  let rows = state.entries.size;
+  if (rows > VIEW_ROWS) return;
+  const entries = new Map();
+  let until = performance.now();
+  for (const { info, builtins, custom } of state.entries.values()) {
+    // Login activity can change with the clock alone.
+    if (info.keySource === "oauth") return;
+    // Detach even sliced labels from the source JSON. Installed models
+    // are already public, owned by the installation's independent cache.
+    const body = JSON.stringify(info);
+    bytes += Buffer.byteLength(body);
+    if (bytes > VIEW_BYTES) return;
+    const copy = JSON.parse(body);
+    const selected = new Map();
+    entries.set(copy.id, { info: copy, builtins, custom: selected });
+    if (!(detail === true || detail === info.id)) continue;
+    rows += custom.size;
+    if (rows > VIEW_ROWS) return;
+    // Limit transient string copies as well as the retained map. On a
+    // longer rebuild let ordinary device commands and cancellation run.
+    const chunk = [];
+    for (const value of custom.values()) {
+      const row = spec(value);
+      if (typeof value.name === "string" && value.name !== row.name) return;
+      chunk.push(row);
+      if (chunk.length < 128 && selected.size + chunk.length < custom.size) continue;
+      const block = JSON.stringify(chunk);
+      bytes += Buffer.byteLength(block);
+      if (bytes > VIEW_BYTES) return;
+      for (const item of JSON.parse(block)) selected.set(item.id, item);
+      chunk.length = 0;
+      if (rows >= 512 && performance.now() >= until) {
+        await yieldTurn();
+        if (!current()) return;
+        until = performance.now() + 3;
+      }
+    }
+  }
+  return { catalog: state.catalog, revision: state.revision, entries, projected: true };
+}
+
+function unchangedEnvironment(ctl, missing) {
+  for (const name of missing) {
+    if (Object.hasOwn(ctl.env ?? {}, name) || Object.hasOwn(ctl.childEnv ?? {}, name)) return false;
+  }
+  return true;
+}
+
+async function readPage(ctl, frame, directory, check, current) {
+  // Allow an abandoned picker to cancel before opening configuration
+  // files again. Read all source versions after this scheduling point.
+  if (!views.has(ctl)) {
+    await yieldTurn();
+    if (!current()) return;
+  }
+  const before = source(ctl);
+  const prior = views.get(ctl);
+  const list = frame.op === "models.list";
+  const front = list && !frame.provider && !frame.cursor && !frame.query;
+  if (before && prior?.source === before && prior.installed === directory.providers &&
+      unchangedEnvironment(ctl, prior.missing)) {
+    if (!list || prior.detail === true || (frame.provider && prior.detail === frame.provider)) {
+      return check(frame.op, pageFor(frame, prior.state));
+    }
+    if (front && prior.front && prior.front.limit === frame.limit && prior.front.available === frame.availableOnly) {
+      return JSON.parse(prior.front.body);
+    }
+  }
+  forgetView(ctl);
+  const missing = new Set();
+  let eligible = !!before;
+  const observe = (name, present) => {
+    if (present || name.length > 200 || (missing.size >= 128 && !missing.has(name))) eligible = false;
+    else missing.add(name);
+  };
+  const state = snapshot(ctl, directory, documents(ctl), undefined, before ? observe : undefined);
+  const data = check(frame.op, pageFor(frame, state));
+  if (!eligible || preparing.has(ctl)) return data;
+  // Summary requests never materialize all model rows. On a broad list,
+  // wait for a continuation to prepare the rest of the picker.
+  const detail = list && (frame.provider || !!frame.cursor);
+  const body = front ? JSON.stringify(data) : "";
+  let projected;
+  preparing.add(ctl);
+  try { projected = await projection(state, detail, Buffer.byteLength(body), current); }
+  finally { preparing.delete(ctl); }
+  if (!current()) return;
+  if (before !== source(ctl) || !unchangedEnvironment(ctl, missing)) {
+    // A local save can arrive while the user is paging through a long
+    // list. Re-evaluate the cursor against the new revision exactly once.
+    return check(frame.op, pageFor(frame, snapshot(ctl, directory, documents(ctl))));
+  }
+  if (projected) {
+    const timer = setTimeout(forgetView, VIEW_MS, ctl);
+    timer.unref?.();
+    views.set(ctl, {
+      source: before, installed: directory.providers, state: projected, detail, timer,
+      missing: JSON.parse(JSON.stringify([...missing])),
+      front: front ? { body, limit: frame.limit, available: frame.availableOnly } : null,
+    });
+  }
+  return data;
+}
+
+module.exports = { installed, locations, documents, snapshot, pageFor, readPage, forgetView };

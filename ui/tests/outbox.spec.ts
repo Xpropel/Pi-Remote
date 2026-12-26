@@ -190,6 +190,51 @@ test("browser offline before socket close shows reconnection controls and keeps 
   expect(sent).toEqual([])
 })
 
+test("ordinary typing avoids preference reads while another tab can change send and privacy settings", async ({ page, context }) => {
+  const key = "pi_remote_pi_settings_v2"
+  await page.addInitScript(key => {
+    const get = Storage.prototype.getItem
+    let reads = 0
+    Storage.prototype.getItem = function(name: string) {
+      if (name === key && this === localStorage) reads++
+      return get.call(this, name)
+    }
+    Object.defineProperty(window, "localSettingReads", { get: () => reads })
+  }, key)
+  const sent = await open(context, page)
+  const peer = await context.newPage()
+  await peer.route("**/preferences-fixture", route => route.fulfill({ contentType: "text/html", body: "<title>Preferences</title>" }))
+  await peer.goto("/preferences-fixture")
+  await page.bringToFront()
+  const input = box(page)
+  await input.focus()
+  const count = () => page.evaluate(() => (window as Window & { localSettingReads?: number }).localSettingReads!)
+  const baseline = await count()
+  const sentence = "Review the draft and keep this line unchanged."
+  await input.pressSequentially(sentence)
+  await expect(input).toHaveValue(sentence)
+  const reads = await count() - baseline
+  const privacy = page.locator('[data-pi-privacy="on"]').first()
+  await peer.evaluate(key => localStorage.setItem(key, JSON.stringify({ v: 1, prefs: { privacyMode: true, sendKey: "ctrl-enter" } })), key)
+  await expect(privacy).toBeAttached()
+  await input.press("Enter")
+  await expect(input).toHaveValue(sentence + "\n")
+  expect(sent).toHaveLength(0)
+  await peer.evaluate(key => localStorage.removeItem(key), key)
+  await expect(privacy).not.toBeAttached()
+  await input.press("Enter")
+  await expect.poll(() => sent.map(item => item.text)).toEqual([sentence])
+  await peer.close()
+  // A same-tab store edit that missed its event must still take effect
+  // before interpreting the very next Enter as a send.
+  await input.fill("Do not send")
+  await page.evaluate(key => localStorage.setItem(key, JSON.stringify({ v: 1, prefs: { privacyMode: true, sendKey: "ctrl-enter" } })), key)
+  await input.press("Enter")
+  await expect(input).toHaveValue("Do not send\n")
+  expect(sent).toHaveLength(1)
+  expect(reads).toBeLessThan(4)
+})
+
 test("preferences survive a bad read and refresh on return without leaking the previous send shortcut", async ({ page, context }) => {
   const sent = await open(context, page)
   const key = "pi_remote_pi_settings_v2"

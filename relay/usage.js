@@ -3,9 +3,9 @@
 // its own files. The relay accepts only counts and documented model labels.
 const fs = require("node:fs");
 const path = require("node:path");
-const { hash } = require("node:crypto");
+const { hash, randomBytes } = require("node:crypto");
 const { limits } = require("./protocol.json");
-const { usageSnapshot } = require("./api/contract.mjs");
+const { usageSnapshot, usageRefresh } = require("./api/contract.mjs");
 const { ReadFailure } = require("./api/replies");
 const { writeMetadata } = require("./metadata");
 const { log } = require("./util");
@@ -27,6 +27,12 @@ function validateUsageSnapshot(raw, deviceId) {
     if (!Number.isInteger(offset) || offset < -840 || offset > 840) return reject("invalid timezone");
     return reject("invalid usage snapshot");
   }
+  return validateTotals(raw, deviceId);
+}
+
+// Invoked only after the standalone or host envelope codec has checked
+// the report shape. Avoid another walk of the same daily counters.
+function validateTotals(raw, deviceId) {
   if (deviceId !== undefined && raw.deviceId !== deviceId) return reject("invalid deviceId");
   if (Buffer.byteLength(JSON.stringify(raw)) > USAGE_SNAPSHOT_MAX_BYTES) return reject("snapshot exceeds limit");
   const { range, coverage, days, summary } = raw;
@@ -85,9 +91,16 @@ function validateUsageSnapshot(raw, deviceId) {
   return { ok: true, snapshot: raw };
 }
 
-function response(deviceId, cached, reason) {
+// An identity belongs to the exact report and grant held in memory.
+// Never restore an old client validator from disk or a timestamp.
+const reportId = () => randomBytes(16).toString("hex");
+
+function response(deviceId, cached, reason, ifSnapshotId) {
   if (!cached) return { deviceId, available: false, reason };
-  return { deviceId, available: true, receivedAt: cached.receivedAt, snapshot: cached.snapshot, stale: !!reason };
+  const { receivedAt, snapshotId } = cached;
+  const data = { deviceId, available: true, receivedAt, snapshotId, stale: !!reason };
+  if (snapshotId === ifSnapshotId) return { ...data, unchanged: true };
+  return { ...data, snapshot: cached.snapshot };
 }
 
 class UsageBroker {
@@ -133,13 +146,13 @@ class UsageBroker {
       if (row.v !== 3 || !accessRevision || row.accessRevision !== accessRevision || row.accountId !== accountId || row.deviceId !== deviceId ||
           !Number.isSafeInteger(row.receivedAt) || row.receivedAt <= 0 ||
           !validateUsageSnapshot(row.snapshot, deviceId).ok) return null;
-      return this.remember(key, { receivedAt: row.receivedAt, snapshot: row.snapshot, accessRevision });
+      return this.remember(key, { snapshotId: reportId(), receivedAt: row.receivedAt, snapshot: row.snapshot, accessRevision });
     } catch { return null; }
   }
 
   writeCache(accountId, deviceId, snapshot, owner, accessRevision) {
     const receivedAt = Date.now();
-    const entry = { receivedAt, snapshot, owner, accessRevision };
+    const entry = { snapshotId: reportId(), receivedAt, snapshot, owner, accessRevision };
     // A short scan is useful now, but cannot replace the last verified
     // offline report or satisfy a later request as fresh.
     if (snapshot.coverage.skippedFiles || snapshot.coverage.errors || snapshot.coverage.truncated) {
@@ -156,7 +169,8 @@ class UsageBroker {
     return entry;
   }
 
-  read(accountId, { deviceId, force, accessRevision }, reader) {
+  read(accountId, { deviceId, force, accessRevision, ifSnapshotId }, reader) {
+    const condition = force ? undefined : ifSnapshotId;
     const current = this.devices.get(deviceId);
     if (current && current.accountId !== accountId) return reader.reply(response(deviceId, null, "no_data"));
     const known = this.index.getDeviceRow(accountId, deviceId);
@@ -164,37 +178,42 @@ class UsageBroker {
     const cached = this.readCache(accountId, deviceId, accessRevision);
     let device;
     try { device = this.host.select(accountId, deviceId); }
-    catch { return reader.reply(response(deviceId, cached, "device_offline")); }
+    catch { return reader.reply(response(deviceId, cached, "device_offline", condition)); }
     const key = keyOf(accountId, deviceId);
     const owner = device.conn._state.connId;
     const age = cached ? Date.now() - cached.receivedAt : Infinity;
     if (cached && !force && cached.owner === owner && age >= 0 && age < USAGE_CACHE_TTL_MS) {
-      return reader.reply(response(deviceId, cached));
+      return reader.reply(response(deviceId, cached, null, condition));
     }
     let job = this.pending.get(key);
     if (!job) {
-      const readers = new Set();
-      const complete = result => {
-        if (!this.pending.delete(key)) return;
-        for (const peer of readers) peer.reply(result);
+      // A forced read can join an ordinary scan. Preserve each reader's
+      // condition independently, including on an offline fallback.
+      const readers = new Map();
+      const finish = () => this.pending.get(key) === job && this.pending.delete(key);
+      const complete = (entry, reason) => {
+        if (!finish()) return;
+        for (const [peer, match] of readers) peer.reply(response(deviceId, entry, reason, match));
       };
       job = {
         readers,
         fail: code => {
-          if (["device_offline", "timeout", "unsupported"].includes(code)) return complete(response(deviceId, cached, code));
-          if (!this.pending.delete(key)) return;
-          for (const peer of readers) peer.fail(code);
+          if (["device_offline", "timeout", "unsupported"].includes(code)) return complete(cached, code);
+          if (!finish()) return;
+          for (const peer of readers.keys()) peer.fail(code);
         },
-        reply: snapshot => complete(response(deviceId, this.writeCache(accountId, deviceId, snapshot, owner, accessRevision))),
+        reply: snapshot => {
+          if (this.pending.get(key) === job) complete(this.writeCache(accountId, deviceId, snapshot, owner, accessRevision));
+        },
       };
       this.host.request({
         device, type: "usage_refresh", result: "usage_snapshot", cancel: "usage_cancel",
-        params: {}, timeout: USAGE_REQUEST_TIMEOUT_MS,
-      }, job, data => validateUsageSnapshot(data, deviceId).ok ? data : null);
+        params: {}, timeout: USAGE_REQUEST_TIMEOUT_MS, check: usageRefresh.is,
+      }, job, data => validateTotals(data, deviceId).ok ? data : null);
       this.pending.set(key, job);
     }
     if (job.readers.size >= 128) throw new ReadFailure("busy", 500);
-    job.readers.add(reader);
+    job.readers.set(reader, condition);
     reader.cancel = () => {
       job.readers.delete(reader);
       if (!job.readers.size && this.pending.get(key) === job) {

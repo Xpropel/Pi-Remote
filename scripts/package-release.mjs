@@ -60,7 +60,7 @@ function materialize(dir) {
   for (const required of [
     ...common, ...ui, "extension/pi-remote-sync.ts", "protocol/v5.json", "protocol/personal-v5.schema.json",
     "deploy/attach.cjs", "deploy/lib/contract.generated.mjs", "deploy/lib/account-keys.cjs",
-    "deploy/lib/personal-web.cjs", "deploy/team.cjs", "team/server.js", "team/protocol/contract.mjs",
+    "deploy/lib/personal-web.cjs", "deploy/lib/personal-data.cjs", "deploy/personal.cjs", "deploy/team.cjs", "team/server.js", "team/protocol/contract.mjs",
     "team/protocol/openapi.cjs", "relay/server.js", "relay/api/contract.mjs", "ui/src/pi/main.tsx",
   ]) if (!paths.includes(required)) throw new Error("Required file missing from the Git index: " + required)
   run("git", ["checkout-index", "--prefix=" + dir + path.sep, "-z", "--stdin"], root,

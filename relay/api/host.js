@@ -3,6 +3,7 @@ const { randomBytes } = require("node:crypto");
 const { ReadFailure } = require("./replies");
 const { send } = require("../wire");
 const { errors } = require("../protocol.json");
+const { usageReply } = require("./contract.mjs");
 
 const MAX_REQUESTS = 512;
 const PER_HOST = 32;
@@ -82,7 +83,7 @@ class HostRequests {
     const invalid = () => reader.fail(item.write ? "result_unknown" : "invalid_response");
     // Never relay a host-provided message, stack trace or configuration
     // document. Every result has a closed envelope and a typed payload.
-    if (Object.keys(frame).length !== 5) return invalid();
+    if (item.result === "usage_snapshot" ? !usageReply.is(frame) : Object.keys(frame).length !== 5) return invalid();
     if (frame.ok === false) {
       if (typeof frame.code !== "string" || !Object.hasOwn(errors, frame.code)) return invalid();
       return reader.fail(frame.code);

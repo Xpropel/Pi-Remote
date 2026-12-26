@@ -5,7 +5,7 @@
 import test from "node:test"
 import { readFileSync } from "node:fs"
 import assert from "node:assert/strict"
-import { watchDisplayClock } from "../ui/src/pi/hooks/displayClock.ts"
+import { createDisplayClock, watchDisplayClock, watchVisibleClock } from "../ui/src/pi/hooks/displayClock.ts"
 import { BREAKPOINTS, PI_LAYOUT_BREAKPOINT, bpOf, isDesktop, isDesktopBreakpoint } from "../ui/src/shell/breakpoints.ts"
 import {
   LINK_DEGRADE_MS,
@@ -365,6 +365,20 @@ test("connectionChip 30s degradation: transitions to disconnected on timeout, ne
   assert.equal(connectionChip({ ...base, trying: true, downFor: 30_000 }).state, "offline")
 })
 
+test("a fresh display cadence samples immediately, while fixed gallery clocks have no running timer", t => {
+  let now = 10_000
+  t.mock.method(Date, "now", () => now)
+  const idle = createDisplayClock(0, null)
+  const fixed = createDisplayClock(1000, 77)
+  const cleanup = fixed.subscribe(() => assert.fail("a pinned clock cannot tick"))
+  assert.equal(idle.snapshot(), now)
+  now += 180_000
+  assert.equal(idle.snapshot(), 10_000, "stable until notified")
+  assert.equal(createDisplayClock(1000, null).snapshot(), now, "no stale first second after a long pause")
+  assert.equal(fixed.snapshot(), 77)
+  cleanup()
+})
+
 test("one display timer per interval, no hidden ticks, immediate resume and no retained listeners", (t) => {
   const timers = new Map()
   let id = 0
@@ -440,9 +454,102 @@ test("one display timer per interval, no hidden ticks, immediate resume and no r
   assert.deepEqual(active(), [])
 })
 
+test("reply clocks observe only visible times and release their shared observer and timer", t => {
+  const saved = { window: globalThis.window, document: globalThis.document, IntersectionObserver: globalThis.IntersectionObserver }
+  const timers = new Map()
+  let now = 100_000
+  t.mock.method(Date, "now", () => now)
+  let handle = 0
+  const view = Object.assign(new EventTarget(), {
+    setTimeout(fn, ms) {
+      const id = ++handle
+      timers.set(id, { ms, fn() { timers.delete(id); fn() } })
+      return id
+    },
+    clearTimeout(id) { timers.delete(id) },
+    setInterval(fn, ms) {
+      timers.set(++handle, { fn, ms })
+      return handle
+    },
+    clearInterval(id) { timers.delete(id) },
+  })
+  const doc = Object.assign(new EventTarget(), { hidden: false })
+  const observed = new Set()
+  const observers = []
+  const cleanup = []
+  globalThis.window = view
+  globalThis.document = doc
+  globalThis.IntersectionObserver = class {
+    constructor(receive) {
+      this.receive = receive
+      observers.push(this)
+    }
+    observe(node) { observed.add(node) }
+    unobserve(node) { observed.delete(node) }
+    disconnect() { this.closed = true }
+  }
+  t.after(() => {
+    for (const off of cleanup) off()
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete globalThis[k]
+      else globalThis[k] = v
+    }
+  })
+  const seen = []
+  const first = { n: 1 }, second = { n: 2 }
+  const add = node => {
+    const off = watchVisibleClock(node, at => at + 1000 * node.n, () => seen.push(node))
+    cleanup.push(off)
+    return off
+  }
+  const a = add(first)
+  const b = add(second)
+  assert.equal(observers.length, 1)
+  assert.equal(timers.size, 0)
+  assert.equal(observed.size, 2)
+  const show = (target, isIntersecting) => observers[0].receive([{ target, isIntersecting }])
+  show(first, true)
+  show(first, true)
+  show(second, true)
+  assert.deepEqual(seen, [first, second], "each newly visible label catches up immediately")
+  assert.equal(timers.size, 1)
+  assert.equal(timers.values().next().value.ms, 1000)
+  show(first, false)
+  assert.equal(timers.values().next().value.ms, 2000, "schedule only the remaining visible label")
+  now += 2000
+  timers.values().next().value.fn()
+  assert.deepEqual(seen, [first, second, second], "scrolling away pauses only the old row")
+  doc.hidden = true
+  doc.dispatchEvent(new Event("visibilitychange"))
+  assert.equal(timers.size, 0)
+  now += 300_000
+  doc.hidden = false
+  doc.dispatchEvent(new Event("visibilitychange"))
+  assert.deepEqual(seen, [first, second, second, second], "return refreshes the current label before rescheduling")
+  assert.equal(timers.size, 1)
+  show(second, false)
+  assert.equal(timers.size, 0)
+  show(first, true)
+  assert.equal(timers.size, 1)
+  a()
+  assert.equal(timers.size, 0)
+  assert.equal(observed.size, 1)
+  b()
+  assert.equal(observers[0].closed, true)
+  assert.equal(observed.size, 0)
+  show(first, true)
+  assert.equal(timers.size, 0, "late observer delivery cannot revive a detached label")
+
+  delete globalThis.IntersectionObserver
+  const fallback = add(first)
+  assert.equal(timers.size, 1)
+  fallback()
+  assert.equal(timers.size, 0)
+})
+
 test("U-5/U-6: retry and link status share a 1s display tick; useRelay exposes real retryCount / trying", () => {
   const container = source("../ui/src/pi/containers/LinkStatusContainer.tsx")
-  assert.match(container, /const now = useNow\(1000\)[\s\S]*?useLinkState\(relay, now\)/)
+  assert.match(container, /useNow\(relay\.authed && relay\.browserOnline \? 0 : 1000\)[\s\S]*?useLinkState\(relay, now\)/)
   assert.doesNotMatch(useLinkStateTs, /setInterval\(/, "no duplicate reconnect clock")
   assert.match(useRelayTs, /const \[retryCount, setRetryCount\] = useState\(0\)/)
   const ops = source("../ui/src/relay/useRelayConnectionOps.ts")

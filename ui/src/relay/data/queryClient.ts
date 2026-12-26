@@ -6,6 +6,7 @@ import { payloadLimitMessage, type CommandChannel, type SocketLike } from "../co
 import { COPY, GET_SESSIONS_TIMEOUT_MS, RelayError } from "../devices.ts"
 import { RequestReaders } from "../requestReaders.ts"
 import { MutationClient, type AuthorizeMutation } from "./mutationClient.ts"
+import { ComputerUsage } from "./computerUsage.ts"
 import { PreviewStream, type WatchPreview } from "./previewStream.ts"
 import { isQueryFrame, isResultFrame, type QueryMap, type QueryOp } from "./contract.generated.ts"
 
@@ -55,6 +56,7 @@ function requestKey(op: ReadOp, params: Params<ReadOp>) {
  * refill hints. Writes and live subscriptions never wait behind page reads.
  * A retry receives a fresh wire ID but keeps its original local readers. */
 export class QueryClient {
+  readonly usage: ComputerUsage = new ComputerUsage((params, options) => this.query("usage.get", params, options))
   private connection: Connection | null = null
   private readonly preview = new PreviewStream()
   private readonly writes = new MutationClient()
@@ -77,6 +79,7 @@ export class QueryClient {
   }
 
   disconnect() {
+    this.usage.clear()
     this.connection = null
     this.preview.disconnect()
     this.writes.disconnect()
@@ -90,6 +93,7 @@ export class QueryClient {
   /** Drop one device's history work before publishing an access change.
    * A queued read must not start while earlier jobs are being removed. */
   retireHistory(deviceId: string) {
+    this.usage.clear(deviceId)
     this.preview.retire(deviceId)
     const pumping = this.pumping
     this.pumping = true
@@ -172,7 +176,9 @@ export class QueryClient {
     }
     const data = frame.data
     if (("deviceId" in job.params && (!("deviceId" in data) || job.params.deviceId !== data.deviceId)) ||
-        ("snapshot" in data && data.snapshot.deviceId !== data.deviceId)) {
+        ("snapshot" in data && data.snapshot.deviceId !== data.deviceId) ||
+        ("unchanged" in data && (!("ifSnapshotId" in job.params) || job.params.force ||
+          data.snapshotId !== job.params.ifSnapshotId))) {
       job.readers.reject(invalidData())
       return true
     }

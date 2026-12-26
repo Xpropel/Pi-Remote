@@ -287,7 +287,7 @@ function resolveDeploymentAccess(config, relayContext, deps = {}) {
   } catch {}
   const liveTsServe = normalizeAccessOrigin(relayContext && relayContext.tailscaleServeUrl);
   const tailscaleUrl = liveTsServe || (publicIsTs ? publicUrl : "");
-  const host = String(config?.viewerHost || "0.0.0.0").trim();
+  const host = String(config?.viewerHost || "127.0.0.1").trim();
   const strictLocalOnly = config?.personalAccess === "local" && config?.deploymentMode !== "tailscale" && config?.lanPolicy !== "private-subnet";
   // Raw Tailscale IP URLs (http://100.x:port/) require the listener to actually accept on that interface.
   // HTTPS `tailscaleUrl` (via `tailscale serve`) proxies to 127.0.0.1 and works cleanly alongside personalAccess.

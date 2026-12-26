@@ -61,7 +61,6 @@ import { t, tpl } from "../../i18n/index.ts"
 export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessionExtras }) {
   const { relay, ui, act, variant, extras } = props
   const { autoScroll } = usePiSettingsPrefs()
-  const now = useNow(1000)
   const roomId = relay.roomId
   const owner = relay.draftKey || roomId
   const liveItems: Item[] = roomId ? relay.transcript.items : EMPTY_ITEMS
@@ -77,6 +76,30 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
   )
   const archiveItems = archive?.items
   const source = liveItems.length > 0 ? liveItems : (archiveItems ?? fallbackItems)
+
+  // Card awaiting input (approval / legacy confirm signal): waiting state lives on the card only, no running row at stream tail (§5)
+  const waiting = relay.dialogs.length > 0 || relay.uiPrompt != null
+  const activeLazySend = relay.lazySend && relay.lazySend.sessionId === roomId ? relay.lazySend : null
+  const activePendingStart =
+    relay.pendingStart && relay.pendingStart.kind === "session" && relay.pendingStart.key === roomId
+      ? relay.pendingStart
+      : null
+  const launchingAt = useSessionLaunching(roomId)
+  const lastLive = liveItems.length > 0 ? liveItems[liveItems.length - 1] : null
+  const awaitingTail =
+    !lazy &&
+    !relay.busy &&
+    !activeLazySend &&
+    !activePendingStart &&
+    launchingAt == null &&
+    lastLive?.kind === "user" && !lastLive.failed &&
+    (lastLive.status === "sending" || lastLive.status === "awaiting")
+  const activeRetry = !lazy && !activeLazySend && !activePendingStart && launchingAt == null ? (relay.autoRetry ?? null) : null
+  const busy = (relay.busy && !lazy) || Boolean(activeLazySend) || Boolean(activePendingStart) || launchingAt != null || Boolean(activeRetry)
+  const subagents = useMemo(() => subagentsOf(relay.agentState), [relay.agentState])
+  // Running rows need full-second updates. Settled replies refresh
+  // their own relative labels without rendering the whole history.
+  const now = useNow(busy || awaitingTail || subagents.length || (lastLive?.kind === "assistant" && lastLive.live) ? 1000 : 0)
 
   // Live thinking duration tracking: after snapshot settles, inspect the active trailing thinking block on transcript changes (adjust state during render per React docs;
   // reads 1s clock from useNow, error <= 1s, matching whole-second "Thought Ns" display)
@@ -127,31 +150,12 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
     return changed ? next : items
   }, [items, remoteQueue])
 
-  // Card awaiting input (approval / legacy confirm signal): waiting state lives on the card only, no running row at stream tail (§5)
-  const waiting = relay.dialogs.length > 0 || relay.uiPrompt != null
-  const activeLazySend = relay.lazySend && relay.lazySend.sessionId === roomId ? relay.lazySend : null
-  const activePendingStart =
-    relay.pendingStart && relay.pendingStart.kind === "session" && relay.pendingStart.key === roomId
-      ? relay.pendingStart
-      : null
-  const launchingAt = useSessionLaunching(roomId)
   const [lazyStart, setLazyStart] = useState<{ token: number; at: number } | null>(null)
   if (activeLazySend) {
     if (lazyStart?.token !== activeLazySend.token) setLazyStart({ token: activeLazySend.token, at: now })
   } else if (lazyStart !== null) {
     setLazyStart(null)
   }
-  const lastLive = liveItems.length > 0 ? liveItems[liveItems.length - 1] : null
-  const awaitingTail =
-    !lazy &&
-    !relay.busy &&
-    !activeLazySend &&
-    !activePendingStart &&
-    launchingAt == null &&
-    lastLive?.kind === "user" && !lastLive.failed &&
-    (lastLive.status === "sending" || lastLive.status === "awaiting")
-  const activeRetry = !lazy && !activeLazySend && !activePendingStart && launchingAt == null ? (relay.autoRetry ?? null) : null
-  const busy = (relay.busy && !lazy) || Boolean(activeLazySend) || Boolean(activePendingStart) || launchingAt != null || Boolean(activeRetry)
   const loadingSnapshot = !lazy && !busy && !awaitingTail && snapshotPending
   const running = activeLazySend
     ? { since: lazyStart?.token === activeLazySend.token ? lazyStart.at : null, line: !waiting }
@@ -189,7 +193,6 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
     [liveItems, busy, waiting, variant, ui.pane],
   )
   const expanded = useMemo(() => JSON.parse(expandedKey) as string[], [expandedKey])
-  const subagents = useMemo(() => subagentsOf(relay.agentState), [relay.agentState])
 
   // Fetch original image (get_image): tracks loading state per entryId + blockIndex; clears on session switch
   const [loads, setLoads] = useState<{ room: string; map: Record<string, PiImageLoad> }>(() => ({ room: owner, map: {} }))

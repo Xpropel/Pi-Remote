@@ -4,10 +4,10 @@
 import { array, bool, choice, integer, literal, model, nullable, object, optional, string, union,                         } from "./schema.mjs"
 import {
   BASE, VERSION, auditEntry, auditLabels, bits, collection, credential, currentProject, cursor, device, enrollment, entry, fileContent,
-  fileName, granted, id, impact, invitation, limits, loginDevice, member, messages, name, operationId, owner, project, projectMember, prompt,
+  fileName, granted, id, impact, invitation, invitationReceipt, limits, loginDevice, member, messages, name, operationId, owner, project, projectMember, prompt,
   listedProject, memberEdit, receipt, rejectionReason, revision, snapshot, taskIssue, taskItem, taskPrompt, taskResult, taskState, taskSummary, thread, timestamp, title,
   hasTeamCredential, initialGrants, messageMatches, messageSearch, retrySource, sharedFiles,
-  snapshotInventory, snapshotPublication, usageReport, usageScope,
+  receiptFields, replayedInvitation, snapshotInventory, snapshotPublication, usageReport, usageScope,
 } from "./models.mjs"
 
 const noQuery = object({})
@@ -108,6 +108,7 @@ export const operations = {
   members: read("admin/members", "admin", object({
     version: revision, administrators: integer(1), ...collection(entry),
   }), directoryQuery),
+  member: read("admin/members/{memberId}", "admin", object({ version: revision, asOf: timestamp, member: entry })),
   grants: read("admin/members/{memberId}/grants", "admin", object({
     version: revision, member: entry, ...collection(granted),
   }), grantQuery),
@@ -125,9 +126,21 @@ export const operations = {
     ...projectGuard, ownerId: nullable(id),
   }), object({ projectId: id, owner })),
   audit: read("admin/audit", "admin", object({ ...collection(auditEntry) }), auditQuery),
-  invite: action("POST", "admin/invitations", "admin", object({
-    ...guard, name, initialGrants: optional(initialGrants),
-  }), invitation),
+  checkInvitation: {
+    ...action("POST", "admin/invitations/check", "admin", object({ initialGrants }), object({
+      version: revision, memberId: id, invalid: array(id, limits.grantChanges),
+    })),
+    readOnly: true         ,
+  },
+  invite: {
+    ...action("POST", "admin/invitations", "admin", object({
+      operationId, proof: optional(credential), name, initialGrants: optional(initialGrants),
+    }), invitationReceipt, true),
+    success: union(
+      object({ ok: literal(true), requestId: id, data: invitation, receipt: object({ ...receiptFields, replayed: literal(false) }) }),
+      object({ ok: literal(true), requestId: id, data: replayedInvitation, receipt: object({ ...receiptFields, replayed: literal(true) }) }),
+    ),
+  },
   editMember: action("PATCH", "admin/members/{memberId}", "admin", memberEdit, object({
     id, memberRevision: revision, version: revision, changed: bool, invitation: nullable(invitation),
   })),

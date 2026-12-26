@@ -45,7 +45,7 @@ export const SETTINGS_STORAGE_VERSION = SETTINGS_LOCAL_VERSION
 
 /**
  * Same-tab preference change broadcast: dispatched after settings writes storage so `PiSettingsHost` re-reads immediately.
- * Signal only (carries no payload); cross-tab sync still relies on `storage` event + polling fallback.
+ * Signal only (carries no payload); cross-tab sync uses the storage event and foreground checks.
  */
 export const SETTINGS_PREFS_EVENT = "pi-remote:settings-prefs"
 

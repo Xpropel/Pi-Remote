@@ -101,6 +101,7 @@
     "test/notify.test.js",
     "test/pair-qr-link.test.js",
     "test/path-normalize-r3.test.mjs",
+    "test/personal-data.test.cjs",
     "test/personal.test.js",
     "test/pi-composer-mention-queue.test.mjs",
     "test/pi-delete-route.test.mjs",

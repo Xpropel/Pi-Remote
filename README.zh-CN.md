@@ -245,6 +245,18 @@ Pi 在电脑上保留自己的会话文件。中继默认只在内存中缓存�
 - **已暂停保存**　修复文件前先停止中继。备份整个相关目录，保留所有带编号的分段文件。检查磁盘，从已核实的备份恢复缺失或损坏的文件，再重启中继并用 Pi 打开原会话。新版扩展可在保护受损文件的同时刷新实时画面，无法凭空还原磁盘缺失的记录。
 - **达到会话存储上限**　在线设备仍可收到新回复。请保留 Pi 会话，另开新会话，或检查可用空间并核对 `persistMaxRoomBytes` 后再重启。提高上限本身无法补回遗漏的记录。
 
+#### 备份个人中继
+
+关闭 Pi，运行 `node deploy/attach.cjs --stop`，并停止另外启动的中继服务。为备份选择安装目录以外的私有位置，父目录需要已经存在，目标目录必须是新的。在 Pi Remote 目录中执行第一条命令，单独保存输出的 SHA-256 值。执行后两条命令时，用这个值替换 `SAVED_SHA256`。
+
+```sh
+node deploy/personal.cjs --backup=../private-copy
+node deploy/personal.cjs --verify-backup=../private-copy --expect=SAVED_SHA256
+node deploy/personal.cjs --restore-backup=../private-copy --out=../recovery --expect=SAVED_SHA256
+```
+
+恢复操作会在新目录下生成 `accounts/` 和 `rooms/`，原来的安装保持不变。即使未开启消息持久化，也要妥善保管备份。请另行备份 Pi 原始会话、配置、凭据和浏览器身份。启用恢复副本前，先复核历史授权和待发送的定时消息。详见[切换和回退](deploy/README.md#7-backups)、[Docker 恢复](deploy/docker/README.md#back-up-and-restore)和[团队版说明](DOC/90-private-team-mode.zh-CN.md)。
+
 #### 预览、隐藏和删除会话
 
 选好设备后，可以在桌面侧栏、手机会话列表或搜索结果底部点「加载更早的会话」。计数显示该设备已加载的条数和总数。当前会话和搜索词都会保留。如果仍然只能看到最近一部分记录，请一起更新中继、电脑端启动器、扩展和网页或手机应用。旧版客户端仍有原来的条数限制。
@@ -343,7 +355,7 @@ pi                              # 任意终端/目录直接运行 pi —— 无�
 
 云服务器长期部署（systemd、反向代理、令牌管理与排障）请参阅 [deploy/README.md](deploy/README.md)，Docker Compose 一键部署（含本地 `tunnel` profile 与扫码加入）请参阅 [deploy/docker/README.md](deploy/docker/README.md)。
 
-新建 [Docker 配置](deploy/docker/README.md)时两个端口都只供本机使用。旧的 `.env` 缺少 `PI_REMOTE_VIEWER_BIND` 时，网页端口仍会监听所有网卡。私用可加上 `PI_REMOTE_VIEWER_BIND=127.0.0.1`，再执行 `docker compose up -d`。升级前请先[备份并验证恢复副本](deploy/docker/README.md#back-up-and-restore)。
+个人模式两个端口默认只供本机访问。使用新版 [Docker 配置](deploy/docker/README.md)时，`PI_REMOTE_VIEWER_BIND` 缺失或留空均视为 `127.0.0.1`。如需保留局域网访问，请明确设置主机的内网 IPv4 地址。独立中继对应的变量是 `PI_REMOTE_VIEWER_HOST`。升级前请先[备份并验证恢复副本](deploy/docker/README.md#back-up-and-restore)。
 
 ### Tailscale 私网模式
 

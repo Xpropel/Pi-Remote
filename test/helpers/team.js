@@ -99,17 +99,19 @@ async function service(t, setup = fixture(t), options = {}) {
     // Fixtures create first-revision projects. Tests that replace a host
     // pass its new revision explicitly, including for negative tests.
     const mutation = data => ({ operationId: opaqueId(), projectRevision: 1, ...data });
+    const invite = (name, initialGrants, status) =>
+      call("admin/invitations", { proof: key, operationId: opaqueId(), name, initialGrants }, status);
     const start = (projectId, data, status) => call("projects/" + projectId + "/threads", mutation(data), status);
     const submit = (threadId, data, status) => call("threads/" + threadId + "/tasks", mutation(data), status);
     const remove = (threadId, data = {}, status) => call("threads/" + threadId, mutation({ proof: key, ...data }), status, "DELETE");
     const decide = (taskId, data, status) => call("tasks/" + taskId + "/decisions", mutation({ taskRevision: 1, ...data }), status);
     const history = (threadId, status) => call("threads/" + threadId + "/messages", undefined, status);
     const summary = projectId => call("projects/" + projectId + "/tasks/summary");
-    return { call, exchange, guard, planEdit, edit, start, submit, remove, decide, history, summary, key, member, session };
+    return { call, exchange, guard, planEdit, edit, invite, start, submit, remove, decide, history, summary, key, member, session };
   };
   const owner = await login(setup.first.key);
   const member = async (name, admin = owner) => {
-    const { code } = await admin.call("admin/invitations", { ...await admin.guard(), name });
+    const { code } = await admin.invite(name);
     const { key } = await anonymous("auth/claims", { code, name });
     return login(key);
   };
@@ -123,11 +125,12 @@ async function service(t, setup = fixture(t), options = {}) {
     const p = await owner.call("admin/projects", { ...await owner.guard(), name: "Workspace", device });
     const details = await anonymous("hosts/inspections", { code: p.code });
     assert.equal(details.operator, "Owner");
-    return enroll({
+    const enrolled = await enroll({
       projectId: details.project.id, code: p.code, approval,
       grantOwner: grant,
       files: [{ name: "info.md", content: "Shared on " + device }],
     });
+    return { ...enrolled, owner: grant ? { id: owner.member.id, name: owner.member.name } : null };
   };
   async function connect(token, worker = false) {
     const ws = new WebSocket(base.replace("http:", "ws:") + (worker ? sockets.worker : sockets.viewer));

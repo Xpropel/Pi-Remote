@@ -6,6 +6,8 @@ const { log } = require("./util");
 
 // The existing .relay.lock format is also read by the Docker pre-upgrade check.
 const owners = new Map();
+const BACKUP_MARKER = ".pi-remote-offline-backup";
+const RESTORE_MARKER = ".pi-remote-restore-incomplete";
 const processStarted = Date.now() - process.uptime() * 1000;
 
 // Signal 0 also succeeds for an unreaped child on Linux. The state and
@@ -128,15 +130,39 @@ function releaseDataDirLock(locks) {
   }
 }
 
+// Offline snapshots and partially restored pairs must stay read-only.
+// Check before creating a missing folder and again after resolving any
+// alias, before publishing a lock or initializing an empty database.
+function requireLiveDirectory(directory) {
+  const parent = path.dirname(directory);
+  if (fs.lstatSync(path.join(parent, RESTORE_MARKER), { throwIfNoEntry: false })) {
+    throw Object.assign(new Error("Incomplete restore. Restore the original backup into a new directory."), {
+      code: "RESTORE_INCOMPLETE",
+    });
+  }
+  if (fs.lstatSync(path.join(parent, BACKUP_MARKER), { throwIfNoEntry: false })) {
+    throw Object.assign(new Error("Offline backup. Use --restore-backup to prepare a separate data directory."), {
+      code: "BACKUP_DIRECTORY",
+    });
+  }
+}
+
 function acquireDataDirLock(...directories) {
   const locks = [];
   try {
     for (const target of directories) {
       if (typeof target !== "string" || !target.trim()) throw new Error("Expected a non-empty data directory");
+      const requested = path.resolve(target);
+      requireLiveDirectory(requested);
       fs.mkdirSync(target, { recursive: true });
       const dir = fs.realpathSync.native(target);
+      if (dir !== requested) requireLiveDirectory(dir);
       if (locks.some(lock => lock.dir === dir)) continue;
-      if (owners.has(dir)) throw new Error("Data directory " + dir + " is already in use by another relay instance in this process.");
+      if (owners.has(dir)) {
+        throw Object.assign(new Error("Data directory " + dir + " is already in use by another relay instance in this process."), {
+          code: "LOCK_BUSY",
+        });
+      }
       const file = path.join(dir, ".relay.lock");
       const lock = { file, dir, raw: publishLock(file) };
       locks.push(lock);
@@ -149,4 +175,4 @@ function acquireDataDirLock(...directories) {
   }
 }
 
-module.exports = { acquireDataDirLock, releaseDataDirLock, withProcessLock, acquireProcessLock, processActive, processIdentity };
+module.exports = { RESTORE_MARKER, BACKUP_MARKER, acquireDataDirLock, releaseDataDirLock, withProcessLock, acquireProcessLock, processActive, processIdentity };

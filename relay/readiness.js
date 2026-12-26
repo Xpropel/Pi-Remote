@@ -20,7 +20,7 @@ function proof(cfg, info, nonce, root) {
   const fields = [
     "pi-remote/ready/v1", nonce, info.instance, info.channel, info.proto, info.localPort, info.viewerPort,
     info.lanReady, data, accounts, path.resolve(root, cfg.webRoot || "web"), cfg.accountId || "admin",
-    cfg.localHost || "127.0.0.1", cfg.viewerHost || "0.0.0.0", String(cfg.viewerToken || "").trim(),
+    cfg.localHost || "127.0.0.1", cfg.viewerHost || "127.0.0.1", String(cfg.viewerToken || "").trim(),
     String(cfg.adminToken || "").trim(),
   ];
   if (info.credentialsPending === true) fields.push("credentials_pending");

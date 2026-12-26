@@ -4109,5 +4109,18 @@ export const FR: Record<string, string> = {
   "Save session policy": "Enregistrer la politique de la session",
   "Remove leading and trailing spaces.": "Supprimez les espaces au début et à la fin.",
   "Inaccessible task copies cleared": "Copies de tâches devenues inaccessibles supprimées",
-  "Admin access is required to start in Ask only mode.": "Le démarrage en mode « Questions uniquement » nécessite des droits d’administration."
+  "Admin access is required to start in Ask only mode.": "Le démarrage en mode « Questions uniquement » nécessite des droits d’administration.",
+  "Remove this project or select it again.": "Retirez ce projet ou sélectionnez-le à nouveau.",
+  "The member was created. The original invitation code is only shown once.": "Le compte a été créé. Le code d’invitation initial ne s’affiche qu’une seule fois.",
+  "This invitation changed. Review the member before issuing another one.": "Cette invitation a changé. Vérifiez les informations du membre avant de le réinviter.",
+  "First sign-in complete": "Première connexion effectuée",
+  "This member key is no longer valid. Claim another key or ask an administrator for a new invitation.": "Cette clé de membre n’est plus valide. Obtenez une nouvelle clé ou demandez une nouvelle invitation à un administrateur.",
+  "Discard this key from this screen? It stays valid until it expires or you claim another key.": "Retirer cette clé de l’écran ? Elle reste valide jusqu’à son expiration ou jusqu’à l’obtention d’une autre clé.",
+  "Waiting for session access": "En attente de l’accès aux sessions",
+  "Connect the computer to verify which sessions count toward usage.": "Connectez l’ordinateur pour vérifier quelles sessions sont prises en compte dans l’utilisation.",
+  "Previous day": "Jour précédent",
+  "Next day": "Jour suivant",
+  "Go to today": "Revenir à aujourd’hui",
+  "{0} (device time)": "{0} (heure de l’appareil)",
+  "Weeks start on Monday": "Les semaines commencent le lundi"
 }

@@ -366,3 +366,182 @@ test("malformed, oversized or unsafe model patches, symlinks and hard links cann
     assert.deepEqual(read(c.models).providers, invalid);
   }
 });
+
+test("public model pages reuse the selected catalog, including across simultaneous settings tabs", async t => {
+  const c = fixture(t, { installed: { bundled: [{ id: "starter", name: "Local builtin" }] } });
+  const rows = Array.from({ length: 342 }, (_, i) => ({ id: "M-" + String(i).padStart(3, "0"), name: "Example " + i }));
+  set(c, { name: "Examples", models: rows });
+  const open = fs.openSync;
+  let reads = 0;
+  t.mock.method(fs, "openSync", (file, ...args) => {
+    if (file === c.models) reads++;
+    return open(file, ...args);
+  });
+  const summaries = await Promise.all(Array.from({ length: 8 }, () => c.providers()));
+  assert.equal(new Set(summaries.map(item => item.revision)).size, 1);
+  assert.equal(summaries[0].total, 2);
+  assert.equal(reads, 1, "the provider list is read once");
+  const all = [];
+  let cursor;
+  do {
+    const page = await c.list({ provider: "local", limit: 55, ...(cursor ? { cursor } : {}) });
+    assert.equal(page.total, rows.length);
+    assert.equal(page.revision, summaries[0].revision);
+    all.push(...page.models);
+    cursor = page.nextCursor;
+  } while (cursor);
+  assert.deepEqual(all.map(row => row.id), rows.map(row => row.id));
+  assert.ok(all.every(row => row.editable && row.provider === "local"));
+  assert.equal(reads, 2, "only the requested provider is expanded");
+  const search = await c.list({ provider: "local", query: "EXAMPLE 30" });
+  assert.equal(search.total, 11);
+  assert.equal(reads, 2);
+  const first = await c.list({ limit: 80 });
+  assert.equal(first.total, rows.length + 1);
+  assert.equal(first.models[0].editable, false);
+  assert.deepEqual(await c.list({ limit: 80 }), first);
+  assert.equal(reads, 3);
+  const second = await c.list({ limit: 80, cursor: first.nextCursor });
+  assert.equal(reads, 4);
+  const third = await c.list({ limit: 80, cursor: second.nextCursor });
+  assert.equal(reads, 4);
+  assert.equal(new Set([...first.models, ...second.models, ...third.models].map(row => row.id)).size, 240);
+  assert.equal((await c.list({ provider: "bundled" })).models[0].id, "starter");
+  assert.equal(reads, 4);
+});
+
+test("local catalog edits, a newly present document and switching Pi profiles invalidate the public view", async t => {
+  const c = fixture(t);
+  const rows = [{ id: "A" }, { id: "B" }, { id: "C" }];
+  set(c, { models: rows });
+  const first = await c.list({ provider: "local", limit: 1 });
+  const list = async () => (await c.list({ provider: "local", limit: 100 })).models.map(x => x.id);
+  assert.deepEqual(await list(), ["A", "B", "C"]);
+  set(c, { models: [{ id: "D" }, ...rows] });
+  rejected(await c.request("models.list", { provider: "local", limit: 1, cursor: first.nextCursor }), "stale_cursor");
+  assert.deepEqual(await list(), ["A", "B", "C", "D"]);
+  const before = await c.providers();
+  assert.equal(before.total, 1);
+  write(c.auth, { additional: {} });
+  const next = await c.providers();
+  assert.equal(next.total, 2);
+  assert.notEqual(before.revision, next.revision);
+  fs.unlinkSync(c.auth);
+  assert.equal((await c.providers()).total, 1);
+  const alternate = path.join(c.root, "second-profile");
+  fs.mkdirSync(alternate);
+  let profile = c.agentDir;
+  t.mock.method(c.ctl, "configAgentDir", () => profile);
+  assert.deepEqual(await list(), ["A", "B", "C", "D"]);
+  profile = alternate;
+  assert.equal((await c.providers()).total, 0);
+  write(path.join(alternate, "models.json"), { providers: { local: { ...service, models: [{ id: "Z" }] } } });
+  assert.deepEqual(await list(), ["Z"]);
+  profile = c.agentDir;
+  assert.deepEqual(await list(), ["A", "B", "C", "D"]);
+});
+
+test("public catalog rechecks a newly populated optional environment setting and bypasses dynamic reuse", async t => {
+  const c = fixture(t);
+  const key = "PI_SAMPLE_PROJECT_NAME";
+  set(c, { headers: { "X-Project-Label": "$" + key }, models: [{ id: "demo" }] });
+  const open = fs.openSync;
+  let reads = 0;
+  t.mock.method(fs, "openSync", (file, ...args) => {
+    if (file === c.models) reads++;
+    return open(file, ...args);
+  });
+  const initial = await c.providers();
+  assert.equal(initial.providers[0].canDiscover, false);
+  assert.deepEqual(await c.providers(), initial);
+  assert.equal(reads, 1);
+  c.ctl.childEnv[key] = "Example workspace";
+  const enabled = await c.providers();
+  assert.equal(enabled.providers[0].canDiscover, true);
+  assert.notEqual(initial.revision, enabled.revision);
+  assert.deepEqual(await c.providers(), enabled);
+  assert.equal(reads, 3, "a populated environment value is never retained or fingerprinted for reuse");
+  c.ctl.childEnv[key] = "Another workspace";
+  assert.notEqual((await c.providers()).revision, enabled.revision);
+  assert.equal(reads, 4);
+  delete c.ctl.childEnv[key];
+  assert.deepEqual(await c.providers(), initial);
+  assert.deepEqual(await c.providers(), initial);
+  assert.equal(reads, 5);
+});
+
+test("leaving a model picker after the short read window cancels its rebuild before file I/O", async t => {
+  const c = fixture(t);
+  set(c, { models: [{ id: "A" }, { id: "B" }] });
+  const open = fs.openSync;
+  let reads = 0;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(fs, "openSync", (name, ...args) => {
+    if (name === c.models) reads++;
+    return open(name, ...args);
+  });
+  const first = await c.list({ provider: "local", limit: 1 });
+  assert.equal(reads, 1);
+  t.mock.timers.tick(2000);
+  const next = { provider: "local", limit: 1, cursor: first.nextCursor };
+  const frame = c.frame("models.list", next);
+  const pending = c.ctl.handleMessage(frame);
+  await Promise.resolve();
+  c.ctl.handleMessage({ type: "models_cancel", deviceId: c.deviceId, requestId: frame.requestId });
+  await pending;
+  assert.equal(c.ctl.modelRequests.size, 0);
+  assert.ok(!c.frames.some(reply => reply.requestId === frame.requestId));
+  assert.equal(reads, 1);
+  const second = await c.list(next);
+  assert.equal(reads, 2);
+  assert.equal(second.revision, first.revision);
+  assert.equal(second.models[0].id, "B");
+});
+
+test("a provider larger than the temporary view budget keeps its complete paged catalog", async t => {
+  const c = fixture(t);
+  const rows = Array.from({ length: 4100 }, (_, i) => ({ id: "item-" + String(i).padStart(4, "0") }));
+  set(c, { models: rows });
+  const open = fs.openSync;
+  let reads = 0;
+  t.mock.method(fs, "openSync", (name, ...args) => {
+    if (name === c.models) reads++;
+    return open(name, ...args);
+  });
+  const first = await c.list({ provider: "local", limit: 100 });
+  const second = await c.list({ provider: "local", limit: 100, cursor: first.nextCursor });
+  assert.equal(first.total, rows.length);
+  assert.equal(second.revision, first.revision);
+  assert.equal(second.models[0].id, rows[100].id);
+  assert.equal(reads, 2);
+});
+
+test("an active model-page rebuild can yield to cancellation and a concurrent local save", async t => {
+  const c = fixture(t);
+  const rows = Array.from({ length: 1300 }, (_, i) => ({ id: "model-" + String(i).padStart(4, "0") }));
+  set(c, { models: rows });
+  const first = await c.list({ limit: 1 });
+  const next = { limit: 1, cursor: first.nextCursor };
+  const open = fs.openSync;
+  let callback;
+  t.mock.method(fs, "openSync", (file, ...args) => {
+    if (file === c.models && callback) {
+      setImmediate(callback);
+      callback = undefined;
+    }
+    return open(file, ...args);
+  });
+  const frame = c.frame("models.list", next);
+  callback = () => c.ctl.handleMessage({ type: "models_cancel", deviceId: c.deviceId, requestId: frame.requestId });
+  await c.ctl.handleMessage(frame);
+  assert.equal(callback, undefined);
+  assert.equal(c.ctl.modelRequests.size, 0);
+  assert.ok(!c.frames.some(reply => reply.requestId === frame.requestId));
+  callback = () => set(c, { models: [{ id: "current" }] });
+  rejected(await c.request("models.list", next), "stale_cursor");
+  assert.equal(callback, undefined);
+  const latest = await c.list({ provider: "local" });
+  assert.equal(latest.total, 1);
+  assert.equal(latest.models[0].id, "current");
+  assert.notEqual(first.revision, latest.revision);
+});

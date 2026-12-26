@@ -1,5 +1,5 @@
 "use strict";
-const { check, exact, text, identity, checkedMask, permits, issue, digest, opaqueId, secretHash, matches } = require("./access");
+const { check, exact, text, identity, checkedMask, permits, issue, digest, opaqueId, secretHash, matches, requestId } = require("./access");
 
 const { page, search } = require("./pages");
 const { id: resourceId, initialGrants, limits, memberEdit, required, searchKey } = require("./protocol/models.mjs");
@@ -228,6 +228,13 @@ class Membership {
     return member;
   }
 
+  memberStatus(actor, id) {
+    const member = memberEntry(this.memberRow(actor, id));
+    const asOf = Date.now();
+    if (member.expires && member.expires <= asOf) member.expires = null;
+    return { version: this.db.team().version, asOf, member };
+  }
+
   // The project editor reads exactly one grant and the very same member
   // impact guard as the directory editor. Both use one sparse write path.
   grant(actor, id, projectId) {
@@ -326,8 +333,9 @@ class Membership {
     this.db.run("DELETE FROM invitations WHERE subject=?", subject);
     this.db.run("INSERT INTO invitations VALUES(?,?,?,?,?)", digest(code), subject, issuer, kind, expires);
     if (kind !== "invite") return { code, expires };
-    const grants = this.db.one("SELECT count(*) AS n FROM grants WHERE member=?", subject);
-    return { code, expires, grantCount: grants.n };
+    const row = this.db.one(`SELECT revision,(SELECT count(*) FROM grants WHERE member=m.id) AS n
+      FROM members m WHERE m.id=?`, subject);
+    return { code, expires, grantCount: row.n, memberRevision: row.revision, version: this.db.team().version };
   }
   inspectInvitation(kind, code) {
     const hash = secretHash(kind, this.id, code);
@@ -342,29 +350,84 @@ class Membership {
     return ticket;
   }
 
-  invite(actor, body) {
-    exact(body, ["proof","version","name","initialGrants"]);
+  grantRows(id, keys) {
+    return this.db.all(`SELECT p.id,p.revision,p.owner,coalesce(g.bits,0) AS bits
+      FROM json_each(?) ids JOIN projects p ON p.id=ids.value
+      LEFT JOIN grants g ON g.project=p.id AND g.member=?
+      WHERE p.active=1 AND p.host_hash IS NOT NULL`, JSON.stringify(keys), id);
+  }
+  inspectSelection(grants, id = null) {
+    check(initialGrants.is(grants));
+    const keys = Object.keys(grants);
+    const rows = this.grantRows(id, keys);
+    const projects = new Map(rows.map(item => [item.id, item]));
+    const invalid = keys.filter(key => {
+      const choice = grants[key], row = projects.get(key);
+      checkedMask(choice.bits);
+      return !row || row.revision !== choice.projectRevision || row.owner !== choice.ownerId;
+    });
+    return { rows, invalid, missing: rows.length !== keys.length };
+  }
+  checkInvitation(actor, body) {
+    requireAdmin(actor);
+    const { invalid } = this.inspectSelection(body.initialGrants);
+    return { memberId: actor.id, invalid, version: this.db.team().version };
+  }
+  invite(actor, body, outcome = {}) {
+    exact(body, ["proof","operationId","name","initialGrants"]);
+    requestId(body.operationId);
     return this.db.write(() => {
-      this.guard(actor, body);
-      const grants = body.initialGrants === undefined ? {} : body.initialGrants;
-      check(initialGrants.is(grants));
+      this.authorizeAdmin(actor, body.proof);
       const name = text(body.name);
       const login = identity(name);
+      // This is a stable lookup key, never a credential. Scope it to the
+      // issuing account and team. A retry cannot name a second recipient.
+      const id = digest(JSON.stringify(["invite", this.id, actor.id, body.operationId])).slice(0, 32);
+      const prior = this.db.one(`SELECT name,active,role,revision,key_hash IS NOT NULL AS activated,
+        (SELECT count(*) FROM grants WHERE member=m.id) AS grantCount FROM members m WHERE id=?`, id);
+      const grants = body.initialGrants ?? {};
+      const keys = Object.keys(grants);
+      if (prior) {
+        check(prior.name === name && prior.active && prior.role === "member" &&
+          prior.revision === 1 + prior.activated && keys.length === prior.grantCount, "conflict", 409);
+        const original = this.db.one(`SELECT seq,request_id,version FROM audit WHERE target=? AND actor=? AND action='invite'
+          ORDER BY seq LIMIT 1`, id, actor.id);
+        check(original, "conflict", 409);
+        // An unbound device deletes grants without advancing every member
+        // revision. The original audit rows prevent an empty or substituted
+        // selection from masquerading as the original request.
+        const events = original.request_id
+          ? this.db.all("SELECT target FROM audit WHERE request_id=? AND related_member=? AND action='invite_grant'", original.request_id, id)
+          : this.db.all("SELECT target FROM audit WHERE version=? AND related_member=? AND action='invite_grant'", original.version, id);
+        check(events.length === keys.length && events.every(event => Object.hasOwn(grants, event.target)), "conflict", 409);
+        if (keys.length) {
+          const { rows, invalid } = this.inspectSelection(grants, id);
+          check(!invalid.length && rows.every(row => row.bits === grants[row.id].bits), "conflict", 409);
+          // A member edit clears contacts before it advances the directory
+          // version. Compare audit order to include that intervening change.
+          check(!this.db.one(`SELECT 1 FROM json_each(?) ids JOIN audit a ON a.target=ids.value
+            WHERE a.seq>? AND a.action IN ('assign_owner','clear_owner','reset_host','revoke_project') LIMIT 1`,
+          JSON.stringify(keys), original.seq), "conflict", 409);
+        }
+        // Never persist, return again or rotate the one-time code on retry.
+        outcome.replayed = true;
+        return { id, name, version: original.version, memberRevision: 1, grantCount: keys.length, code: null, expires: null };
+      }
       check(!this.db.one("SELECT 1 FROM members WHERE login=?", login), "duplicate_member", 409);
-      const id = opaqueId();
+      if (body.initialGrants !== undefined) {
+        const { missing, invalid } = this.inspectSelection(body.initialGrants);
+        check(!missing, "missing", 404);
+        check(!invalid.length, "conflict", 409);
+      }
       this.db.run("INSERT INTO members(id,name,login,role,active,revision,key_hash,created) VALUES(?,?,?,'member',1,1,NULL,?)",
         id, name, login, Date.now());
       // Grants only become effective when a valid candidate activates the
       // account. A replaced workspace or one invalid mask cancels everything.
-      for (const [projectId, choice] of Object.entries(grants)) {
-        const project = this.db.one("SELECT revision FROM projects WHERE id=? AND active=1 AND host_hash IS NOT NULL", projectId);
-        check(project, "missing", 404);
-        check(project.revision === choice.projectRevision, "conflict", 409);
-        this.db.run("INSERT INTO grants(member,project,bits) VALUES(?,?,?)", id, projectId, checkedMask(choice.bits));
-      }
+      if (keys.length) this.db.run(`INSERT INTO grants(member,project,bits)
+        SELECT ?,key,json_extract(value,'$.bits') FROM json_each(?)`, id, JSON.stringify(grants));
       this.bump();
       this.db.audit(actor.id, "invite", id);
-      for (const projectId of Object.keys(grants)) this.db.audit(actor.id, "invite_grant", projectId, id);
+      for (const projectId of keys) this.db.audit(actor.id, "invite_grant", projectId, id);
       return { id, name, ...this.issueCode(actor.id, id, "invite") };
     });
   }
@@ -423,10 +486,7 @@ class Membership {
   // still conflict even if the member or number of jobs looks unchanged.
   updateGrants(id, edits) {
     const keys = Object.keys(edits);
-    const rows = this.db.all(`SELECT p.id,p.revision,p.owner,coalesce(g.bits,0) AS bits
-      FROM json_each(?) ids JOIN projects p ON p.id=ids.value
-      LEFT JOIN grants g ON g.project=p.id AND g.member=?
-      WHERE p.active=1 AND p.host_hash IS NOT NULL`, JSON.stringify(keys), id);
+    const rows = this.grantRows(id, keys);
     check(rows.length === keys.length, "conflict", 409);
     const remove = [], set = {};
     for (const row of rows) {

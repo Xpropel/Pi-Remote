@@ -537,16 +537,42 @@ test("the browser rejects mixed, impossible or over-disclosing usage reports", a
 })
 
 test("an invitation response must identify the intended recipient and all selected grants", async t => {
-  const data = { name: "Renée", code: access.issue("invite", team.id), id: access.opaqueId(), expires: Date.now() + 60000, grantCount: 1 }
+  const data = {
+    name: "Renée", code: access.issue("invite", team.id), id: access.opaqueId(), expires: Date.now() + 60000,
+    grantCount: 1, memberRevision: 1, version: 2,
+  }
+  let response = data
+  const receipt = { resourceId: data.id, operationId: access.opaqueId(), replayed: false }
+  const origin = await endpoint(t, (_req, send) => send(200, response, receipt))
+  const client = clientAt(t, origin)
+  const initialGrants = { [thread.projectId]: { projectRevision: 1, ownerId: null, bits: 7 } }
+  const body = { operationId: receipt.operationId, proof: key, name: " Rene\u0301e ", initialGrants }
+  const send = () => client.write("invite", {}, body)
+  assert.deepEqual(await send(), data)
+  const invalid = error => error instanceof TeamError && error.message === "invalid_response"
+  for (const changed of [{ grantCount: 0 }, { name: "Other" }, { grantCount: 2 }, { grantCount: undefined },
+    { memberRevision: 2 }, { code: null }, { expires: null }, { code: null, expires: null }]) {
+    response = { ...data, ...changed }
+    await assert.rejects(send, invalid)
+  }
+  receipt.replayed = true
+  assert.deepEqual(await send(), response)
+  response = data
+  await assert.rejects(send, invalid)
+})
+
+test("the invitation check cannot reject a project outside the selected set or speak for another login", async t => {
+  const data = { memberId: member.id, invalid: [thread.projectId], version: 1 }
   let response = data
   const origin = await endpoint(t, (_req, send) => send(200, response))
   const client = clientAt(t, origin)
-  const body = { version: 1, proof: key, name: " Rene\u0301e ", initialGrants: { [thread.projectId]: { projectRevision: 1, bits: 7 } } }
-  const send = () => client.write("invite", {}, body)
-  assert.deepEqual(await send(), data)
-  for (const changed of [{ grantCount: 0 }, { name: "Other" }, { grantCount: 2 }, { grantCount: undefined }]) {
+  const initialGrants = { [thread.projectId]: { projectRevision: 1, ownerId: member.id, bits: 1 } }
+  const read = () => client.checkInvitation({ initialGrants }, signal)
+  assert.deepEqual(await read(), data)
+  for (const changed of [{ invalid: [thread.projectId, thread.projectId] },
+    { invalid: [access.opaqueId()] }, { memberId: access.opaqueId() }]) {
     response = { ...data, ...changed }
-    await assert.rejects(send, error => error instanceof TeamError && error.message === "invalid_response")
+    await assert.rejects(read, error => error instanceof TeamError && error.message === "invalid_response")
   }
 })
 
@@ -616,14 +642,16 @@ test("the team client catches a key in shared text before any request, including
     ["createThread", { projectId: thread.projectId }, { ...body, title: marker }],
     ["submitTask", { threadId: thread.id }, { ...body, message: "Before\n" + marker + "x".repeat(43) }],
     ["decideTask", { taskId: access.opaqueId() }, { ...body, taskRevision: 1, action: "reject", rejectionReason: marker }],
-    ["invite", {}, { ...guard, name: marker }],
+    ["invite", {}, { proof: key, operationId: body.operationId, name: marker }],
     ["registerProject", {}, { ...guard, name: "Lab", device: marker.toUpperCase() }],
   ]) {
     await assert.rejects(client.write(operation, params, content),
       error => error instanceof TeamError && error.message === "private_content" && rejectedWrite(error))
   }
   assert.equal(posts, 0)
-  await assert.rejects(client.write("invite", {}, { ...guard, name: "Test" }), error => error.message === "invalid")
+  await assert.rejects(client.write("invite", {}, {
+    proof: key, operationId: body.operationId, name: "Test",
+  }), error => error.message === "invalid")
   assert.equal(posts, 1)
 })
 
@@ -1001,7 +1029,10 @@ test("a member edit confirms the exact target and outcome, and a grant alone nev
   const grant = { ...observed, grants }
   const account = { ...observed, account: { version: 11, active: true, role: "member" } }
   const released = { id, memberRevision: 6, version: 12, changed: true, invitation: null }
-  const invitation = { id, name: "Member", code: access.issue("invite", team.id), expires: Date.now() + 30000, grantCount: 0 }
+  const invitation = {
+    id, name: "Member", code: access.issue("invite", team.id), expires: Date.now() + 30000, grantCount: 0,
+    version: 12, memberRevision: 6,
+  }
   const invalid = err => err instanceof TeamError && err.message === "invalid_response"
   const unchanged = { ...released, memberRevision: 5, changed: false }
   for (const body of [observed, { ...observed, grants: {} }, { ...grant, version: 11 }]) {

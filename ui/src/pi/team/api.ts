@@ -247,7 +247,7 @@ export class TeamClient {
     if (signal?.aborted) throw signal.reason
     if (body && "proof" in body && body.proof !== undefined &&
       (typeof body.proof !== "string" || !body.proof.startsWith("ptm1." + this.team + "."))) {
-      throw new TeamError("verify_key")
+      throw new TeamError("verify_key", 403)
     }
     this.controller.signal.addEventListener("abort", cancel, { once: true })
     signal?.addEventListener("abort", cancel, { once: true })
@@ -288,6 +288,9 @@ export class TeamClient {
     const result = await this.exchange("searchMessages", { threadId }, {}, body, signal)
     if (result.projectId !== projectId) throw new TeamError("invalid_response")
     return result
+  }
+  checkInvitation(body: Body<"checkInvitation">, signal: AbortSignal) {
+    return this.exchange("checkInvitation", {}, {}, body, signal)
   }
   async matchedPage(threadId: string, projectId: string, hit: MessageMatch, signal: AbortSignal) {
     const page = await this.earlier(threadId, hit.seq + 1, signal, projectId)

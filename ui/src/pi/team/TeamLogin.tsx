@@ -5,7 +5,7 @@ import { t } from "@/i18n/index"
 import { LanguagePicker } from "../containers/LanguagePicker"
 import { ModePicker } from "./ModeGate"
 import { isTeamPage } from "./mode"
-import { addressFromTeamPage, describe, enterTeam, savedTeams, saveTeam, TeamClient, teamOrigin } from "./api"
+import { addressFromTeamPage, describe, enterTeam, savedTeams, saveTeam, TeamClient, TeamError, teamOrigin } from "./api"
 import { KeyField } from "./controls"
 import { sharedInput } from "./sharedInput"
 
@@ -18,16 +18,35 @@ export function TeamLogin({ initial, notice, onLogin }: {
   const [name, setName] = useState("")
   const [secret, setSecret] = useState("")
   const [issued, setIssued] = useState<{ key: string; name: string; expires: number } | null>(null)
+  const [discard, confirmDiscard] = useState(false)
   const [error, setError] = useState(notice)
   const [busy, setBusy] = useState(false)
   const active = useRef<AbortController | null>(null)
   const origin = teamOrigin(address)
-  useEffect(() => () => active.current?.abort(), [])
+  useEffect(() => {
+    const clear = () => {
+      active.current?.abort()
+      active.current = null
+      setBusy(false)
+      setSecret("")
+      setName("")
+      setIssued(null)
+      setError("")
+      confirmDiscard(false)
+    }
+    window.addEventListener("pagehide", clear)
+    return () => {
+      window.removeEventListener("pagehide", clear)
+      active.current?.abort()
+      active.current = null
+    }
+  }, [])
 
   const reset = () => {
     setSecret("")
     setName("")
     setIssued(null)
+    confirmDiscard(false)
     setError("")
   }
   const choose = (input: string) => {
@@ -57,11 +76,18 @@ export function TeamLogin({ initial, notice, onLogin }: {
       if (result instanceof TeamClient) onLogin(result)
       else setIssued(result)
     } catch (err) {
-      setError(describe(err))
+      if (active.current === controller) {
+        if (!join && name && err instanceof TeamError && err.message === "bad_key") {
+          setSecret("")
+          setError(t("This member key is no longer valid. Claim another key or ask an administrator for a new invitation."))
+        } else setError(describe(err))
+      }
     } finally {
       clearTimeout(timer)
-      active.current = null
-      setBusy(false)
+      if (active.current === controller) {
+        active.current = null
+        setBusy(false)
+      }
     }
   }
   return (
@@ -76,7 +102,15 @@ export function TeamLogin({ initial, notice, onLogin }: {
           </div>
         </div>
         <ModePicker disabled={busy || !!issued} />
-        {issued ? (
+        {issued && discard ? (
+          <div className="pt-stack">
+            <p>{t("Discard this key from this screen? It stays valid until it expires or you claim another key.")}</p>
+            <button type="button" className="pt-action" onClick={() => confirmDiscard(false)}>{t("Back")}</button>
+            <button type="button" className="pt-link" onClick={() => {
+              setIssued(null); setName(issued.name); confirmDiscard(false)
+            }}>{t("Discard")}</button>
+          </div>
+        ) : issued ? (
           <div className="pt-stack">
             <p>{t("Save your personal member key now. It is shown only once.")}</p>
             <small>{t("Sign in to activate this key. Requesting another key replaces it.")}</small>
@@ -84,8 +118,9 @@ export function TeamLogin({ initial, notice, onLogin }: {
             <small>{origin}</small>
             <KeyField label={t("Member login key")} value={issued.key} readOnly />
             <button type="button" className="pt-action primary" onClick={() => {
-              setSecret(issued.key); setJoin(false); setIssued(null); setName("")
+              setSecret(issued.key); setJoin(false); setIssued(null); setName(issued.name)
             }}>{t("I saved my key")}</button>
+            <button type="button" className="pt-link" onClick={() => confirmDiscard(true)}>{t("Cancel")}</button>
           </div>
         ) : (
           <fieldset className="pt-stack" disabled={busy}>
@@ -115,13 +150,17 @@ export function TeamLogin({ initial, notice, onLogin }: {
                 autoComplete="off" maxLength={64} required />
             </label>}
             <KeyField key={(join ? "join" : "login") + origin} label={join ? t("Invitation code") : t("Member login key")}
-              value={secret} onChange={value => { setSecret(value); setError("") }} />
+              value={secret} onChange={value => { setSecret(value); setError(""); if (!join) setName("") }} />
             {error && <p className="pt-error" role="alert">{error}</p>}
             <button type="submit" className="pt-action primary"
               disabled={!origin || !secret.trim() || (join && !name.trim()) || busy}>
               {busy ? t("Connecting…") : join ? t("Claim my key") : t("Sign in to team")} <ArrowRight size={17} />
             </button>
-            <button type="button" className="pt-link" onClick={() => { reset(); setJoin(!join) }}>
+            <button type="button" className="pt-link" onClick={() => {
+              reset()
+              if (!join) setName(name)
+              setJoin(!join)
+            }}>
               {!join && <Mail size={16} aria-hidden />}{join ? t("Back to sign in") : t("Claim a key with an invitation")}
             </button>
           </fieldset>

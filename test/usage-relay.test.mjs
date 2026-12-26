@@ -188,3 +188,69 @@ test("a malformed aggregate resolves immediately with invalid_response and never
   host.send(result(await host.next(scan)))
   assert.ok((await valid).available)
 })
+
+test("conditional usage reads recheck grants, distinguish new reports and keep forced and stale replies separate", async t => {
+  const { host, a, b } = await setup(t)
+  const first = a.call("usage.get", target)
+  const report = usage()
+  host.send(result(await host.next(scan), report))
+  const full = await first
+  assert.match(full.snapshotId, /^[a-f0-9]{32}$/)
+  const conditional = { ...target, ifSnapshotId: full.snapshotId }
+  const same = await a.call("usage.get", conditional)
+  assert.deepEqual(same, { deviceId, available: true, unchanged: true, snapshotId: full.snapshotId,
+    receivedAt: full.receivedAt, stale: false })
+  assert.deepEqual((await b.call("usage.get", { ...target, ifSnapshotId: "a".repeat(32) })).snapshot, report)
+  assert.deepEqual(host.messages.filter(scan), [])
+  const denied = await b.request("usage.get", { ...conditional, accessRevision: "b".repeat(32) })
+  assert.equal(denied.error.code, "access_changed")
+  assert.equal(JSON.stringify(denied).includes(full.snapshotId), false)
+  const invalid = await a.request("usage.get", { ...target, ifSnapshotId: "unexpected" })
+  assert.equal(invalid.error?.code ?? invalid.code, "bad_args")
+
+  const refresh = b.call("usage.get", { ...conditional, force: true })
+  const next = await host.next(scan)
+  assert.equal(next.ifSnapshotId, undefined)
+  host.send(result(next, report))
+  const updated = await refresh
+  assert.deepEqual(updated.snapshot, report)
+  assert.notEqual(updated.snapshotId, full.snapshotId)
+  assert.deepEqual(await a.call("usage.get", conditional), updated)
+  const offline = { ...target, ifSnapshotId: updated.snapshotId }
+  const requested = b.call("usage.get", { ...offline, force: true })
+  await host.next(scan)
+  host.socket.terminate()
+  const fallback = await requested
+  assert.deepEqual(fallback.snapshot, report)
+  assert.ok(fallback.stale)
+  const retained = await a.call("usage.get", offline)
+  assert.equal(retained.unchanged, true)
+  assert.equal(retained.stale, true)
+  assert.equal(retained.snapshotId, updated.snapshotId)
+  assert.ok(!Object.hasOwn(retained, "snapshot"))
+})
+
+test("each reader of a merged usage scan gets its own conditional decision on fallback", async t => {
+  const { host, a, b } = await setup(t)
+  const first = a.call("usage.get", target)
+  const report = usage()
+  host.send(result(await host.next(scan), report))
+  const { snapshotId } = await first
+  // An incomplete report cannot replace the offline copy.
+  const partial = usage()
+  partial.coverage.truncated = true
+  const short = a.call("usage.get", force)
+  host.send(result(await host.next(scan), partial))
+  assert.notEqual((await short).snapshotId, snapshotId)
+  const known = b.call("usage.get", { ...target, ifSnapshotId: snapshotId })
+  const request = await host.next(scan)
+  const fresh = a.call("usage.get", { ...force, ifSnapshotId: snapshotId })
+  await sync(a)
+  host.send({ ...request, type: "usage_snapshot", ok: false, code: "unsupported" })
+  const [unchanged, full] = await Promise.all([known, fresh])
+  assert.deepEqual(unchanged, { available: true, deviceId, snapshotId, receivedAt: full.receivedAt, unchanged: true, stale: true })
+  assert.deepEqual(full.snapshot, report)
+  assert.equal(full.snapshotId, snapshotId)
+  assert.ok(full.stale)
+  assert.deepEqual(host.messages.filter(scan), [])
+})

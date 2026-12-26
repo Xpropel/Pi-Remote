@@ -2746,6 +2746,15 @@
       "$ref": "#/$defs/PreviewReply"
     },
     {
+      "$ref": "#/$defs/UsageRefresh"
+    },
+    {
+      "$ref": "#/$defs/UsageCancel"
+    },
+    {
+      "$ref": "#/$defs/UsageReply"
+    },
+    {
       "$ref": "#/$defs/FileCommand"
     },
     {
@@ -4334,6 +4343,113 @@
       ],
       "additionalProperties": false
     },
+    "UsageRefresh": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "usage_refresh"
+        },
+        "deviceId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "requestId": {
+          "$ref": "#/$defs/RequestId"
+        }
+      },
+      "required": [
+        "type",
+        "deviceId",
+        "requestId"
+      ],
+      "additionalProperties": false
+    },
+    "UsageCancel": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "usage_cancel"
+        },
+        "deviceId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "requestId": {
+          "$ref": "#/$defs/RequestId"
+        }
+      },
+      "required": [
+        "type",
+        "deviceId",
+        "requestId"
+      ],
+      "additionalProperties": false
+    },
+    "UsageReply": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "usage_snapshot"
+            },
+            "deviceId": {
+              "$ref": "#/$defs/SessionId"
+            },
+            "requestId": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "ok": {
+              "const": true
+            },
+            "snapshot": {
+              "$ref": "#/$defs/UsageSnapshot"
+            }
+          },
+          "required": [
+            "type",
+            "deviceId",
+            "requestId",
+            "ok",
+            "snapshot"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "usage_snapshot"
+            },
+            "deviceId": {
+              "$ref": "#/$defs/SessionId"
+            },
+            "requestId": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "ok": {
+              "const": false
+            },
+            "code": {
+              "enum": [
+                "bad_args",
+                "busy",
+                "device_offline",
+                "internal",
+                "timeout",
+                "unsupported"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "deviceId",
+            "requestId",
+            "ok",
+            "code"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
     "UsageParams": {
       "type": "object",
       "properties": {
@@ -4345,6 +4461,9 @@
         },
         "force": {
           "type": "boolean"
+        },
+        "ifSnapshotId": {
+          "$ref": "#/$defs/Token32"
         }
       },
       "required": [
@@ -4372,6 +4491,9 @@
             "stale": {
               "type": "boolean"
             },
+            "snapshotId": {
+              "$ref": "#/$defs/Token32"
+            },
             "snapshot": {
               "$ref": "#/$defs/UsageSnapshot"
             }
@@ -4381,7 +4503,42 @@
             "available",
             "receivedAt",
             "stale",
+            "snapshotId",
             "snapshot"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "deviceId": {
+              "$ref": "#/$defs/Identity"
+            },
+            "available": {
+              "const": true
+            },
+            "receivedAt": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "stale": {
+              "type": "boolean"
+            },
+            "snapshotId": {
+              "$ref": "#/$defs/Token32"
+            },
+            "unchanged": {
+              "const": true
+            }
+          },
+          "required": [
+            "deviceId",
+            "available",
+            "receivedAt",
+            "stale",
+            "snapshotId",
+            "unchanged"
           ],
           "additionalProperties": false
         },

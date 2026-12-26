@@ -30,6 +30,16 @@ export function piAgo(ts: number | null | undefined, now: number): string {
 
 const MONTHS_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
+/** First instant at which this label can change. Dated replies no longer
+ * need a clock; future timestamps remain "just now" through their first minute. */
+export function nextReplyTime(at: number, now: number): number | null {
+  if (!at || !Number.isFinite(at)) return null
+  const diff = Math.max(0, now - at)
+  if (diff >= 7 * DAY) return null
+  const step = diff < HOUR ? MIN : diff < DAY ? HOUR : DAY
+  return at + (Math.floor(diff / step) + 1) * step
+}
+
 /** English relative timestamp for conversation reply metadata: just now / 5m ago / 3h ago / 1d ago / Oct 21. */
 export function piAgoEn(ts: number | null | undefined, now: number): string {
   const at = Number(ts) || 0

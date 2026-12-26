@@ -3,6 +3,10 @@ import { usageCoverageText } from "./format.ts"
 import type { UsageActivityFailureReason, UseUsageActivityState } from "./useUsage.ts"
 
 export const USAGE_UNAVAILABLE = {
+  access: {
+    title: t("Waiting for session access"),
+    body: t("Connect the computer to verify which sessions count toward usage."),
+  },
   unsupported: {
     title: t("Usage activity data unavailable"),
     body: t("Connect the computer to collect usage data."),
@@ -40,7 +44,7 @@ export function usageStatus(
     coverage: usageCoverageText(snapshot),
     warning,
     offline,
-    canRefresh: !!deviceId && !loading && !offline,
+    canRefresh: !!deviceId && !loading && !offline && reason !== "access",
     refreshLabel: loading ? t("Refreshing…") : t("Refresh"),
     detail: usage.error?.replace(/\s+/g, " ").trim().slice(0, 160) || null,
   }

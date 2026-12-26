@@ -59,20 +59,27 @@ function visibleUrl(raw) {
   } catch {}
 }
 
-function resolveSetting(raw, env) {
+// Only absence can be rechecked without retaining any configuration
+// value. A populated environment dependency disables read sharing.
+function environmentField(env, name, observe) {
+  observe?.(name, Object.hasOwn(env, name));
+  return field(env, name);
+}
+
+function resolveSetting(raw, env, observe) {
   if (!valid(raw, 16384) || raw.startsWith("!")) return;
   let missing = false;
   const value = raw.replace(/\$(?:([$!])|\{([^}]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g, (match, literal, braced, bare) => {
     if (literal) return literal;
     const key = braced ?? bare;
-    const resolved = /^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && field(env, key);
+    const resolved = /^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && environmentField(env, key, observe);
     if (typeof resolved !== "string" || !resolved.trim()) { missing = true; return ""; }
     return resolved;
   });
   if (!missing && valid(value, 16384)) return value;
 }
 
-function credential(id, cfg, stored, env) {
+function credential(id, cfg, stored, env, observe) {
   if (stored !== undefined) {
     if (stored?.type === "oauth") {
       const active = !!stored.access && typeof stored.access === "string" &&
@@ -87,18 +94,18 @@ function credential(id, cfg, stored, env) {
     if (raw.trimStart().startsWith("!")) return { source: "command" };
     const source = raw.includes("$") ? "env" : stored ? "auth" : "models";
     const vars = attachIsObject(stored?.env) ? { ...env, ...stored.env } : env;
-    return { source, value: resolveSetting(raw, vars) };
+    return { source, value: resolveSetting(raw, vars, observe) };
   }
   for (const name of field(ENVIRONMENT, id) || field(DEFAULTS, id)?.envVars || []) {
-    const value = field(env, name);
+    const value = environmentField(env, name, observe);
     if (valid(value, 16384)) return { source: "env", value, implicit: true };
   }
   return { source: "none" };
 }
 
-function access(id, cfg, stored, env) {
+function access(id, cfg, stored, env, observe) {
   const builtin = field(DEFAULTS, id);
-  const key = credential(id, cfg, stored, env);
+  const key = credential(id, cfg, stored, env, observe);
   const target = cfg.baseUrl || builtin?.baseUrl;
   const hidden = !visibleUrl(target);
   // A built-in environment credential belongs to the built-in service.
@@ -110,7 +117,7 @@ function access(id, cfg, stored, env) {
   if (cfg.headers !== undefined) {
     if (!attachIsObject(cfg.headers) || Object.keys(cfg.headers).length > 32) supported = false;
     else for (const [name, raw] of Object.entries(cfg.headers)) {
-      const value = resolveSetting(raw, env);
+      const value = resolveSetting(raw, env, observe);
       if (!value || !/^[A-Za-z0-9_-]+$/.test(name) ||
           /^(?:host|proxy-.*|connection|content-length|transfer-encoding|__proto__|prototype|constructor)$/i.test(name)) {
         supported = false;

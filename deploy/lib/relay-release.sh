@@ -23,7 +23,7 @@ check_host() {
     [ ! -L "$item" ] || fail data_symlink
     if [ -e "$item" ]; then [ -d "$item" ] || fail unexpected_file; fi
   done
-  for item in "$unit" "$envfile" "$dropin" relay/config.json; do
+  for item in "$unit" "$envfile" "$dropin" relay/config.json package.json; do
     [ ! -L "$item" ] || fail linked_configuration
     if [ -e "$item" ]; then [ -f "$item" ] && [ -r "$item" ] || fail unreadable_configuration; fi
   done
@@ -43,6 +43,17 @@ install_unit() {
   unit_temp=
 }
 
+# Only staged release code is safe to make readable. Unrelated files at
+# the application root may include private archives and deployment notes.
+# Apply permissions before carrying local settings into the release.
+prepare_code() (
+  set -eu
+  local source=$1
+  chown -R root:root "$source" || { echo "FAIL perms_tree_owner"; exit 1; }
+  find "$source" -type d -exec chmod 755 {} + || { echo "FAIL perms_norm_dir"; exit 1; }
+  find "$source" -type f -exec chmod 644 {} + || { echo "FAIL perms_norm_file"; exit 1; }
+)
+
 check_release() {
   local sha=$1 actual source runtime
   actual=$(sha256sum <"$upload")
@@ -51,7 +62,9 @@ check_release() {
   tar -xzf "$upload" --no-same-owner --no-same-permissions -C "$staging" || fail bad_archive
   source=$staging/relay
   [ -f "$staging/pi-remote.service" ] && [ -d "$source" ] || fail missing_release
-  [ -z "$(find "$staging" ! -type f ! -type d -print -quit)" ] || fail invalid_release_entry
+  local invalid
+  invalid=$(find "$staging" \( ! -type f ! -type d -o -type f -links +1 \) -print -quit) || fail invalid_release_entry
+  [ -z "$invalid" ] || fail invalid_release_entry
   [ -z "$(find "$source" -type f ! -name '*.js' ! -name '*.mjs' ! -name '*.cjs' ! -name protocol.json -print -quit)" ] ||
     fail unexpected_release_file
   if grep -Eiq '^[[:space:]]*Environment[[:space:]]*=.*PI_REMOTE_((LOCAL|VIEWER|ADMIN)_TOKEN|PERSIST_TRANSCRIPTS)[[:space:]]*=' "$staging/pi-remote.service"; then
@@ -82,6 +95,7 @@ check_release() {
   ' >/dev/null 2>&1); then
     fail "release_load_failed (check Node 22.18+, ws, SQLite and the relay file list)"
   fi
+  prepare_code "$source"
   echo "OK checksum_and_runtime"
   # Preserve local configuration, never a removed executable or API tree.
   if [ -d relay ]; then
@@ -152,25 +166,14 @@ if ! id pi-remote >/dev/null 2>&1; then
   useradd --system --home "$app" --shell /usr/sbin/nologin pi-remote || { echo "FAIL useradd_pi_remote"; exit 1; }
 fi
 mkdir -p "$app/data/accounts" "$app/data/rooms" "$app/logs" || { echo "FAIL mkdir_data $app"; exit 1; }
-# Code is owned by root and only data/logs belong to the service user so a compromised relay cannot rewrite its own code.
-# Keep recovery copies and private staging directories restricted to the installer.
-# chown -R does not follow symlinks. Abort immediately on any error without printing OK code_owned_by_root.
+# The staged files already have final modes. Do not recurse over a
+# deployment root, web builds, dependencies, backups or private notes.
 chown root:root "$app" || { echo "FAIL perms_app_owner $app"; exit 1; }
-chmod 755 "$app" || { echo "FAIL perms_app_mode $app"; exit 1; }
-find "$app" -mindepth 1 -maxdepth 1 ! -name data ! -name logs ! -name 'relay.*' ! -name '.relay-*' -exec chown -R root:root {} + || { echo "FAIL perms_tree_owner $app"; exit 1; }
-find "$app" -mindepth 1 -maxdepth 1 ! -name data ! -name logs ! -name 'relay.*' ! -name '.relay-*' -exec chmod -R go-w {} + || { echo "FAIL perms_tree_mode $app"; exit 1; }
-# Uploads can carry macOS working-copy modes (files 600, dirs 700) through scp,
-# and the go-w pass above only strips write bits: a 600 file stays unreadable
-# for the service user (EACCES crash-loop). Normalize explicitly: dirs 755,
-# shell scripts and already-executable files 755, plain files 644.
-# node_modules is excluded on purpose: it is installed on the server, and
-# rewriting its modes once stripped the exec bits from its .bin shims.
-# data/ and logs/ are pruned here (locked down by the steps below), and
-# Never give world read permission to configuration or credential files.
-find "$app" -mindepth 1 \( -path "$app/data" -o -path "$app/logs" -o -name node_modules -o -path "$app/relay.*" -o -path "$app/.relay-*" \) -prune -o -type d -exec chmod 755 {} + || { echo "FAIL perms_norm_dir $app"; exit 1; }
-find "$app" -mindepth 1 \( -path "$app/data" -o -path "$app/logs" -o -name node_modules -o -path "$app/relay.*" -o -path "$app/.relay-*" \) -prune -o -type f -name '*.sh' -exec chmod 755 {} + || { echo "FAIL perms_norm_script $app"; exit 1; }
-find "$app" -mindepth 1 \( -path "$app/data" -o -path "$app/logs" -o -name node_modules -o -path "$app/relay.*" -o -path "$app/.relay-*" \) -prune -o -type f ! -name 'config.json' ! -name '.env*' ! -name '*.sh' \( -perm -100 -o -perm -010 -o -perm -001 \) -exec chmod 755 {} + || { echo "FAIL perms_norm_exec $app"; exit 1; }
-find "$app" -mindepth 1 \( -path "$app/data" -o -path "$app/logs" -o -name node_modules -o -path "$app/relay.*" -o -path "$app/.relay-*" \) -prune -o -type f ! -name 'config.json' ! -name '.env*' ! -name '*.sh' ! \( -perm -100 -o -perm -010 -o -perm -001 \) -exec chmod 644 {} + || { echo "FAIL perms_norm_file $app"; exit 1; }
+chmod u+rwx,go-w,go+x "$app" || { echo "FAIL perms_app_mode $app"; exit 1; }
+if [ -f "$app/package.json" ]; then
+  chown root:pi-remote "$app/package.json" || { echo "FAIL perms_package_owner"; exit 1; }
+  chmod 640 "$app/package.json" || { echo "FAIL perms_package_mode"; exit 1; }
+fi
 service_uid=$(id -u pi-remote) || { echo "FAIL perms_service_uid"; exit 1; }
 service_gid=$(id -g pi-remote) || { echo "FAIL perms_service_gid"; exit 1; }
 find "$app/data" "$app/logs" ! -type l \( ! -uid "$service_uid" -o ! -gid "$service_gid" \) -exec chown pi-remote:pi-remote {} + || { echo "FAIL perms_data_owner $app/data $app/logs"; exit 1; }

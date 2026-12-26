@@ -1,7 +1,7 @@
 {
   "_note": "Complete server-side settings template for the Pi-Remote personal relay (no real tokens). Copy to relay/config.json (gitignored) or configure via PI_REMOTE_* environment variables (env wins over config.json). Keys starting with _ are documentation only and ignored by the relay. IMPORTANT: These settings are server-only and CANNOT be modified from the Web, iOS, or Android UI. User appearance/editor/sync preferences live separately in the frontend. Defaults match DEFAULT_CONFIG in relay/config.js; omitting a key uses the default. localToken, viewerToken, and adminToken must each be at least 16 characters; the placeholder change-me and shorter values are treated as unset.",
 
-  "_mode": "Deployment mode (server-only): \"direct\" (default, backward-compatible LAN/cloud deployments) or \"tailscale\" (private Tailscale Serve preset: defaults localHost/viewerHost to 127.0.0.1 and allowLegacyLocal to false unless explicitly overridden below or by env vars). Overridable via PI_REMOTE_MODE.",
+  "_mode": "Deployment mode (server-only): \"direct\" (default, private listeners) or \"tailscale\" (private Tailscale Serve preset: defaults localHost/viewerHost to 127.0.0.1 and allowLegacyLocal to false unless explicitly overridden below or by env vars). Overridable via PI_REMOTE_MODE.",
   "deploymentMode": "direct",
 
   "_tokens": "localToken: shared secret for extension/attach on port 7001 (compatibility period). viewerToken: shared secret for web/mobile on port 7002 (exposed to browsers, must be independent and random). adminToken: OPTIONAL in personal mode for daily use; required only for creating pairing codes, revoking devices, managing viewer identity keys, or when requireAdminForCommands / requireAdminForStt are set to true (at least 16 chars and distinct from the other two). All three can be overridden by PI_REMOTE_LOCAL_TOKEN, PI_REMOTE_VIEWER_TOKEN, and PI_REMOTE_ADMIN_TOKEN.",
@@ -25,7 +25,7 @@
   "allowLanLocal": false,
   "allowIpv6Lan": false,
 
-  "_listen": "Listen addresses and ports. In \"direct\" mode, localHost defaults to 127.0.0.1 and viewerHost defaults to 0.0.0.0 for LAN/mobile access when the key is absent (kept for existing installs); this template narrows viewerHost to 127.0.0.1, so set 0.0.0.0 to accept other computers directly; in \"tailscale\" mode, both default to 127.0.0.1 so you expose HTTPS via `tailscale serve --bg https / http://127.0.0.1:7002`. Setting localHost or viewerHost to \"tailscale\" binds only to the detected Tailscale IPv4 address (100.64.0.0/10). Override via PI_REMOTE_LOCAL_HOST / PI_REMOTE_VIEWER_HOST / PI_REMOTE_LOCAL_PORT / PI_REMOTE_VIEWER_PORT. port=0 picks a random port (for tests).",
+  "_listen": "Both listeners default to 127.0.0.1. Select a trusted private address explicitly for other devices, or use a private HTTPS proxy. The phone connects to viewerHost. Keep the computer channel private.",
   "localPort": 7001,
   "viewerPort": 7002,
   "localHost": "127.0.0.1",

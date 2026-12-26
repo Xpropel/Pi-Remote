@@ -2,17 +2,17 @@ import { historyRevision, type HistoryDevice } from "../../relay/data/sessionAcc
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { t, tpl } from "../../i18n/index.ts"
 import { errorCode } from "../../relay/devices.ts"
-import type { UsageData } from "../../relay/data/contract.generated.ts"
+import { checkedUsage, type UsageOptions, type UsageReport } from "../../relay/data/computerUsage.ts"
 import { settingsSessionKey } from "../settings/pages/useSettingsOperationTarget.ts"
-import { validateUsageSnapshot } from "./validate.ts"
 import type { UsageSnapshotV1, UsageUnavailableReason } from "./types.ts"
 
-export type UsageActivityFailureReason = UsageUnavailableReason | "invalid"
+export type UsageActivityFailureReason = UsageUnavailableReason | "invalid" | "access"
 export interface UsageActivityRelayLike {
   settingsSession?: { id: string; current: () => boolean }
   sidebarOwner?: { relayId: string; accountId: string }
   devices?: readonly (HistoryDevice & { online?: boolean })[]
-  getUsage?: (deviceId: string, opts: { accessRevision: string; force?: boolean; signal?: AbortSignal }) => Promise<UsageData>
+  getUsage?: (deviceId: string, opts: UsageOptions) => Promise<UsageReport>
+  peekUsage?: (deviceId: string, accessRevision: string) => UsageReport | undefined
   authed?: boolean
 }
 
@@ -52,18 +52,18 @@ function summary(errors: readonly string[], droppedDays = 0) {
 export function usageFailure(reason: UsageActivityFailureReason, previous?: Display, error?: string): Display {
   // A completed empty scan supersedes old data. A failed refresh cannot
   // overwrite a successful scan with fictitious zeroes.
-  const cached = previous?.snapshot && reason !== "no_data" && reason !== "unsupported" ? previous : null
+  const cached = previous?.snapshot && reason !== "no_data" && reason !== "unsupported" && reason !== "access" ? previous : null
   return { ...(cached ?? EMPTY), reason, error: error || null, stale: !!cached }
 }
 
 /** QueryClient validates the closed wire schema. Calendar validity,
  * ordering and aggregate coverage are domain-specific constraints. */
-export function usageDisplay(data: UsageData, deviceId: string, previous?: Display): Display {
+export function usageDisplay(data: UsageReport, deviceId: string, previous?: Display): Display {
   if (!usageFrameDeviceMatches(data, deviceId) || (data.available && !usageFrameDeviceMatches(data.snapshot, deviceId))) {
     return usageFailure("invalid", previous, t("Response device does not match requested device (relay may have returned the wrong device)"))
   }
   if (!data.available) return usageFailure(data.reason, previous)
-  const checked = validateUsageSnapshot(data.snapshot)
+  const checked = checkedUsage(data.snapshot)
   if (!checked.ok) return usageFailure("invalid", previous, summary(checked.errors))
   return {
     snapshot: checked.snapshot, stale: data.stale, reason: null, updatedAt: data.receivedAt,
@@ -87,6 +87,12 @@ export function useUsageActivity(
   const connected = relay?.authed === true
   const request = useMemo(() => ({ owner, online, connected, tick, enabled, read }),
     [owner, online, connected, tick, enabled, read])
+  const peek = relay?.peekUsage
+  const preview = useMemo(() => {
+    if (!request.connected || !request.enabled || !accessRevision || !target) return undefined
+    const saved = peek?.(target, accessRevision)
+    return saved && usageDisplay(saved, target)
+  }, [request, peek, target, accessRevision])
   const prior = useRef<Attempt | null>(null)
   const manual = useRef<string | null>(null)
   const refresh = useCallback(() => {
@@ -104,24 +110,26 @@ export function useUsageActivity(
     const controller = new AbortController()
     const settle = (render: (cached?: Display) => Display) => {
       if (controller.signal.aborted) return
-      setOutcome(last => ({ request, display: render(last?.request.owner === owner ? last.display : undefined) }))
+      setOutcome(last => ({ request, display: render(last?.request.owner === owner ? last.display : preview) }))
     }
     void read(target, { accessRevision, force: !!force, signal: controller.signal }).then(data => {
       settle(cached => usageDisplay(data, target, cached))
     }, error => {
       const code = errorCode(error)
-      const reason = code === "invalid_response" ? "invalid" :
+      const reason = code === "access_changed" || code === "session_outside_root" ? "access" :
+        code === "invalid_response" ? "invalid" :
         code === "offline" || code === "device_offline" ? "device_offline" :
         code === "unsupported" ? "unsupported" : "timeout"
       settle(cached => usageFailure(reason, cached, error instanceof Error ? error.message : undefined))
     })
     return () => controller.abort()
-  }, [request, owner, target, accessRevision, enabled, read, connected, online])
+  }, [request, owner, target, accessRevision, enabled, read, connected, online, preview])
 
   // A render of the next computer must never show the previous one's
   // counters, including the render before effect cleanup runs.
-  const cached = outcome?.request.owner === owner ? outcome.display : undefined
-  if (!enabled || !target || !accessRevision) return { ...usageFailure("no_data"), loading: false, refresh }
+  const cached = outcome?.request.owner === owner ? outcome.display : preview
+  if (!enabled || !target) return { ...usageFailure("no_data"), loading: false, refresh }
+  if (!accessRevision) return { ...usageFailure("access"), loading: false, refresh }
   if (!read) return { ...usageFailure("unsupported"), loading: false, refresh }
   if (!connected) return { ...usageFailure("device_offline", cached), loading: false, refresh }
   if (outcome?.request === request) return { ...outcome.display, loading: false, refresh }

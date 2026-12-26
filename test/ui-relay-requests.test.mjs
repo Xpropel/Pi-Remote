@@ -124,9 +124,26 @@ test("query results require a matching op, strict envelope, complete rows and a 
   }
   const task = query("usage.get", { accessRevision, deviceId: "d" })
   reply(ws.sent.at(-1), {
-    deviceId: "d", available: true, receivedAt: 1, stale: false, snapshot: piUsageEmptySnapshot({ deviceId: "other" }),
+    deviceId: "d", available: true, snapshotId: "b".repeat(32), receivedAt: 1, stale: false, snapshot: piUsageEmptySnapshot({ deviceId: "other" }),
   })
   await rejected(task, "invalid_response")
+  assert.equal(client.size, 0)
+})
+
+test("usage acknowledgements must match an explicitly conditional read and never satisfy a forced scan", async () => {
+  const { ws, query, reply, client } = transport()
+  const snapshotId = "2".repeat(32)
+  const current = { deviceId: "d", accessRevision, ifSnapshotId: snapshotId }
+  const same = { deviceId: "d", available: true, receivedAt: 1, stale: false, snapshotId, unchanged: true }
+  for (const params of [{ deviceId: "d", accessRevision }, { ...current, force: true },
+    { ...current, ifSnapshotId: "3".repeat(32) }]) {
+    const task = query("usage.get", params)
+    reply(ws.sent.at(-1), same)
+    await rejected(task, "invalid_response")
+  }
+  const check = query("usage.get", current)
+  reply(ws.sent.at(-1), same)
+  assert.deepEqual(await check, same)
   assert.equal(client.size, 0)
 })
 

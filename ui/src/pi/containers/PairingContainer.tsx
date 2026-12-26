@@ -25,8 +25,8 @@ type Pair = { code: string; expiresAt: number; pairRef?: string; baseline: Recor
 function PairingBody(props: PiContainerProps) {
   const { relay, variant } = props
   const isStatic = usePiStatic()
-  const now = useNow(1000)
   const [pair, setPair] = useState<Pair | null>(null)
+  const now = useNow(pair ? 1000 : 30_000)
   const [creating, setCreating] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [editing, setEditing] = useState(false)

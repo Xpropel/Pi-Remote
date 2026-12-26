@@ -7,6 +7,7 @@ const { join } = require("node:path");
 const { randomUUID } = require("node:crypto");
 const { fixture, service, cleanup } = require("./helpers/team");
 const { createTeam, openTeam, backupTeam, restoreTeam } = require("../team/database");
+const { cleanupTeam } = require("../team/cleanup");
 const { TeamStore, CONTEXT_BYTES } = require("../team/jobs");
 const { startTeamServer } = require("../team/server");
 const { permits, checkedMask, issue } = require("../team/access");
@@ -58,7 +59,7 @@ test("an audit failure rolls back the sensitive operation and the previous versi
   cleanup(t, () => db.close());
   const store = new TeamStore(db);
   const owner = store.session(store.login({ key: first.key }).session);
-  const body = { version: 1, proof: first.key, name: "New user" };
+  const body = { operationId: randomUUID(), proof: first.key, name: "New user" };
   db.db.exec("CREATE TRIGGER broken BEFORE INSERT ON audit BEGIN SELECT RAISE(ABORT, 'full'); END");
   assert.throws(() => store.invite(owner, body));
   assert.equal(store.members(owner).items.length, 1);
@@ -92,7 +93,7 @@ test("online backup and staged restoration preserve history, rotate identities a
   h.send({ type: "claim", taskId: job.id });
   await h.wait("run");
   const queued = await send({ due: Date.now() + 100000 });
-  const invite = await owner.call("admin/invitations", { ...await owner.guard(), name: "New" });
+  const invite = await owner.invite("New");
   const copy = join(root, "copy.sqlite"), dir = join(root, "restored");
   await backupTeam(f.dir, copy);
   await assert.rejects(backupTeam(f.dir, copy), { code: "output_exists" });
@@ -424,7 +425,7 @@ test("expired and interrupted first sign-ins never leave a half-activated member
   cleanup(t, () => db.close());
   const store = new TeamStore(db);
   const owner = store.session(store.login({ key: setup.first.key }).session);
-  const ticket = store.invite(owner, { name: "Pending", version: 1, proof: setup.first.key });
+  const ticket = store.invite(owner, { name: "Pending", operationId: randomUUID(), proof: setup.first.key });
   const input = { name: ticket.name, code: ticket.code };
   const stale = store.join(input);
   db.run("UPDATE member_claims SET expires=1 WHERE member=?", ticket.id);
@@ -531,3 +532,180 @@ for (const feedback of [false, true]) {
     } finally { clean.close(); }
   });
 }
+
+test("an offline cleanup keeps authorized history, shared messages, pending work and the original decision receipt through restart", async t => {
+  const setup = fixture(t);
+  const f = await service(t, setup);
+  const gated = await f.project("Review", true);
+  const open = await f.project("Studio");
+  const review = await f.owner.start(gated.id, { title: "Review" });
+  const shared = await f.owner.start(open.id, { title: "Shared" });
+  const member = await f.member("Writer");
+  const grants = { [gated.id]: 7, [open.id]: 7 };
+  await f.owner.edit(member.member.id, grants);
+  const first = await f.login(member.key);
+  const privateText = "Confidential 💬 ".repeat(900);
+  const old = await first.submit(review.id, { message: privateText });
+  const { reviewId } = await f.owner.call("tasks/" + old.id + "/prompt?revision=1");
+  const operation = {
+    action: "reject", operationId: randomUUID(), taskRevision: 1, projectRevision: 1, reviewId, rejectionReason: "Needs work",
+  };
+  const path = "tasks/" + old.id + "/decisions";
+  const receipt = await f.owner.exchange(path, operation);
+  const worker = await f.connect(open.key, true);
+  const visible = "A shared request";
+  const failed = await first.submit(shared.id, { message: visible });
+  await worker.wait("offer");
+  worker.send({ type: "claim", taskId: failed.id });
+  await worker.wait("run");
+  worker.send({ type: "result", taskId: failed.id, state: "failed", issue: "worker_failed" });
+  await worker.wait("settled");
+  await f.owner.edit(member.member.id, { [gated.id]: 0 });
+  await f.owner.edit(member.member.id, grants);
+  const writer = await f.login(member.key);
+  const { id } = await writer.submit(review.id, { message: "Keep in private history" });
+  await f.owner.decide(id, { action: "reject", rejectionReason: "Current feedback" });
+  const pending = await writer.submit(review.id, { message: "Awaiting a decision" });
+  assert.equal((await writer.summary(gated.id)).history, 1);
+  await f.app.close();
+
+  const file = join(f.dir, "team.sqlite");
+  const contents = fs.readFileSync(file);
+  const files = fs.readdirSync(f.dir);
+  const all = cleanupTeam(f.dir);
+  assert.equal(all.status, "preview");
+  assert.equal(all.tasks, 2);
+  assert.equal(all.textBytes, Buffer.byteLength(privateText + visible));
+  assert.deepEqual(all.states.rejected, { tasks: 1, textBytes: Buffer.byteLength(privateText) });
+  assert.deepEqual(all.states.failed, { tasks: 1, textBytes: Buffer.byteLength(visible) });
+  assert.deepEqual(fs.readdirSync(f.dir), files);
+  assert(contents.equals(fs.readFileSync(file)));
+  for (const value of ["Writer", "Confidential", visible, "feedback", reviewId, member.member.id, failed.id, pending.id]) {
+    assert(!JSON.stringify(all).includes(value));
+  }
+  const filter = { states: ["rejected"] };
+  const selected = cleanupTeam(f.dir, filter);
+  assert.equal(selected.tasks, 1);
+  assert.match(selected.confirmation, /^[0-9a-f]{64}$/);
+  assert.throws(() => cleanupTeam(f.dir, { ...filter, confirm: all.confirmation }), { code: "stale_cleanup" });
+  assert(contents.equals(fs.readFileSync(file)));
+  const copy = join(f.root, "prior.sqlite");
+  await backupTeam(f.dir, copy);
+  const result = cleanupTeam(f.dir, { ...filter, confirm: selected.confirmation });
+  assert.equal(result.status, "cleared");
+  assert.equal(result.textBytes, selected.textBytes);
+  assert.equal(result.confirmation, undefined);
+  assert.equal(cleanupTeam(f.dir, filter).confirmation, null);
+  assert.throws(() => cleanupTeam(f.dir, { confirm: all.confirmation }), { code: "stale_cleanup" });
+  const remaining = cleanupTeam(f.dir);
+  assert.equal(remaining.tasks, 1);
+  assert.equal(remaining.textBytes, Buffer.byteLength(visible));
+  cleanupTeam(f.dir, { confirm: remaining.confirmation });
+  assert.equal(cleanupTeam(f.dir).textBytes, 0);
+  const db = openTeam(f.dir);
+  try {
+    assert.equal(db.one("SELECT count(*) AS n FROM jobs WHERE prompt=''").n, 2);
+    assert.equal(db.one("SELECT count(*) AS n FROM audit WHERE action='clear_private_tasks'").n, 2);
+    assert.equal(db.one("SELECT count(*) AS n FROM audit WHERE target=? AND action='reject'", old.id).n, 1);
+    assert.equal(db.one("PRAGMA integrity_check").integrity_check, "ok");
+    assert.deepEqual(db.all("PRAGMA foreign_key_check"), []);
+  } finally { db.close(); }
+  const after = await service(t, setup);
+  const current = await after.login(member.key);
+  const events = await after.owner.call("admin/audit?labels=clear_private_tasks");
+  assert.equal(events.items.length, 2);
+  assert(events.items.every(event => event.action === "clear_private_tasks" && event.actor === null &&
+    event.target === null && event.relatedMember === null));
+  await current.call("admin/audit?labels=clear_private_tasks", undefined, 403);
+  assert.deepEqual((await current.history(shared.id)).items.map(row => row.body), [visible]);
+  const history = await current.call("projects/" + gated.id + "/tasks/history");
+  assert.equal(history.total, 1);
+  assert.equal(history.items[0].preview, "Keep in private history");
+  assert.equal(history.items[0].rejectionReason, "Current feedback");
+  assert.equal((await current.call("tasks/" + pending.id + "/prompt?revision=1")).prompt, "Awaiting a decision");
+  const replay = await after.owner.exchange(path, operation);
+  assert.equal(replay.receipt.replayed, true);
+  assert.equal(replay.receipt.operationId, receipt.receipt.operationId);
+  assert.deepEqual(replay.data, receipt.data);
+  await after.owner.exchange(path, { ...operation, rejectionReason: "Altered" }, 409);
+  const restoredDir = join(f.root, "restore");
+  await restoreTeam(restoredDir, copy, "Owner");
+  assert.equal(cleanupTeam(restoredDir).tasks, 3);
+  assert.throws(() => cleanupTeam(restoredDir, { confirm: all.confirmation }), { code: "stale_cleanup" });
+});
+
+test("offline cleanup binds state and exact UTC boundaries, skips uncertain ages and ignores any temporary loss of grants", async t => {
+  const f = await service(t);
+  const project = await f.project("A");
+  const thread = await f.owner.start(project.id, { title: "Keep" });
+  const member = f.owner.member.id;
+  await f.app.close();
+  const cutoff = Date.UTC(2026, 11, 1);
+  const db = openTeam(f.dir);
+  try {
+    db.run("UPDATE projects SET revision=2,host_hash=NULL WHERE id=?", project.id);
+    db.run("DELETE FROM grants");
+    const seed = (state, revision, updated) => db.run(
+      "INSERT INTO jobs(id,request,fingerprint,member,member_rev,project,project_rev,thread,prompt,created,updated,state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+      randomUUID(), randomUUID(), "metadata", member, 1, project.id, revision, thread.id, "文字", cutoff - 5000, updated, state);
+    for (const state of ["missed", "interrupted", "failed", "rejected"]) {
+      seed(state, 1, cutoff - 1);
+      seed(state, 1, cutoff);
+      seed(state, 1, null);
+      seed(state, 2, cutoff - 1);
+    }
+    for (const state of ["approval", "queued", "running"]) seed(state, 1, cutoff - 1);
+  } finally { db.close(); }
+  const before = "2026-12-01";
+  assert.equal(cleanupTeam(f.dir).tasks, 12);
+  assert.equal(cleanupTeam(f.dir, { before }).tasks, 4);
+  const states = ["interrupted", "missed"];
+  const selected = cleanupTeam(f.dir, { before, states });
+  assert.equal(selected.tasks, 2);
+  assert.equal(selected.textBytes, 12);
+  const confirm = selected.confirmation;
+  assert.throws(() => cleanupTeam(f.dir, { before: "2026-12-02", states, confirm }), { code: "stale_cleanup" });
+  assert.throws(() => cleanupTeam(f.dir, { states, confirm }), { code: "stale_cleanup" });
+  assert.throws(() => cleanupTeam(f.dir, { before, states: ["rejected", "failed"], confirm }), { code: "stale_cleanup" });
+  assert.equal(cleanupTeam(f.dir, { states: states.reverse(), before, confirm }).tasks, 2);
+  const saved = openTeam(f.dir);
+  try {
+    assert.equal(saved.one("SELECT count(*) AS n FROM jobs WHERE prompt='' AND project_rev=1 AND updated<?", cutoff).n, 2);
+    assert.equal(saved.one("SELECT count(*) AS n FROM jobs WHERE prompt!='' AND project_rev=2").n, 4);
+    assert.equal(saved.one("SELECT count(*) AS n FROM jobs WHERE prompt!='' AND state IN ('approval','queued','running')").n, 3);
+  } finally { saved.close(); }
+});
+
+test("a failed offline cleanup audit rolls back every change and leaves the earlier records usable", async t => {
+  const f = await service(t);
+  const project = await f.project("Review", true);
+  const thread = await f.owner.start(project.id, { title: "Wait" });
+  const user = await f.member("Submitter");
+  await f.owner.edit(user.member.id, { [project.id]: 3 });
+  const author = await f.login(user.key);
+  const first = await author.submit(thread.id, { message: "One" });
+  const last = await author.submit(thread.id, { message: "Two" });
+  for (const item of [first, last]) await f.owner.decide(item.id, { action: "reject" });
+  await f.owner.call("admin/members/" + user.member.id + "/invitations", await f.owner.guard(user.member.id));
+  await f.app.close();
+  const original = cleanupTeam(f.dir);
+  const db = openTeam(f.dir);
+  try {
+    db.run("UPDATE jobs SET prompt='New' WHERE id=?", last.id);
+    db.db.exec("CREATE TRIGGER deny_cleanup BEFORE INSERT ON audit WHEN new.action='clear_private_tasks' " +
+      "BEGIN SELECT RAISE(ABORT,'storage unavailable'); END");
+  } finally { db.close(); }
+  const preview = cleanupTeam(f.dir);
+  assert.equal(preview.tasks, 2);
+  assert.equal(preview.textBytes, original.textBytes);
+  assert.throws(() => cleanupTeam(f.dir, { confirm: original.confirmation }), { code: "stale_cleanup" });
+  assert.throws(() => cleanupTeam(f.dir, { confirm: preview.confirmation }), /storage unavailable/);
+  const after = openTeam(f.dir);
+  try {
+    assert.equal(after.one("SELECT count(*) AS n FROM jobs WHERE prompt!=''").n, 2);
+    assert.equal(after.one("SELECT count(*) AS n FROM audit WHERE action='clear_private_tasks'").n, 0);
+    after.db.exec("DROP TRIGGER deny_cleanup");
+  } finally { after.close(); }
+  const current = cleanupTeam(f.dir);
+  assert.equal(cleanupTeam(f.dir, { confirm: current.confirmation }).tasks, 2);
+});

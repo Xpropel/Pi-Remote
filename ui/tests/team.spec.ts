@@ -1421,7 +1421,7 @@ test("an administrator applies a template, assigns a project contact and revokes
 
 test("a phone can retry a lost invitation reply before first sign-in, then no candidate can replace the activated key", async ({ page }) => {
   const f = await setup()
-  const issued = await f.owner.call("admin/invitations", { ...await f.owner.guard(), name: "Activation" })
+  const issued = await f.owner.invite("Activation")
   const status = async () => (await f.owner.call("admin/members/" + issued.id + "/grants")).member.activated
   let attempts = 0, staleKey = ""
   await page.route(f.api + "auth/claims", async route => {
@@ -1451,6 +1451,47 @@ test("a phone can retry a lost invitation reply before first sign-in, then no ca
   expect(await status()).toBe(true)
   expect(attempts).toBe(2)
   await f.anonymous("auth/claims", { name: issued.name, code: issued.code }, 401)
+  await noCredentials(page)
+})
+
+test("a phone can discard an unsaved candidate and recover from a newer claim without reusing any key", async ({ page }) => {
+  const f = await setup()
+  const ticket = await f.owner.invite("Taylor")
+  await page.setViewportSize({ width: 320, height: 700 })
+  await page.goto(f.base)
+  await button(page, "Claim a key with an invitation").click()
+  await field(page, "Invited name").fill(ticket.name)
+  const claim = async () => {
+    await field(page, "Invitation code").fill(ticket.code)
+    await button(page, "Claim my key").click()
+    await expect(button(page, "I saved my key")).toBeVisible()
+    return field(page, "Member login key").inputValue()
+  }
+  const first = await claim()
+  await button(page, "Cancel").click()
+  await expect(page.getByText(/Discard this key/)).toBeVisible()
+  await expect(field(page, "Member login key")).toHaveCount(0)
+  await button(page, "Back").click()
+  expect((await field(page, "Member login key").inputValue()) === first).toBe(true)
+  await button(page, "Cancel").click()
+  await button(page, "Discard").click()
+  await expect(field(page, "Invited name")).toHaveValue(ticket.name)
+  await expect(field(page, "Invitation code")).toHaveValue("")
+  const second = await claim()
+  expect(first !== second).toBe(true)
+  await f.anonymous("auth/sessions", { key: first }, 401)
+  await button(page, "I saved my key").click()
+  await f.anonymous("auth/claims", { code: ticket.code, name: ticket.name })
+  await button(page, "Sign in to team").click()
+  await expect(page.getByRole("alert")).toContainText("member key is no longer valid")
+  await expect(field(page, "Member login key")).toHaveValue("")
+  await button(page, "Claim a key with an invitation").click()
+  await expect(field(page, "Invited name")).toHaveValue(ticket.name)
+  await claim()
+  await page.evaluate(() => dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true })))
+  await expect(field(page, "Member login key")).toHaveCount(0)
+  await expect(field(page, "Invited name")).toHaveValue("")
+  await expect(field(page, "Invitation code")).toHaveValue("")
   await noCredentials(page)
 })
 
@@ -2495,8 +2536,8 @@ test("a phone administrator sends a single invitation with explicit access acros
   const code = await field(page, "Invitation code").inputValue()
   await expect(dialog(page)).toContainText("Projects · 2")
   expect(writes).toEqual([{ path: "admin/invitations", proof: true, grants: {
-    [projects[2].id]: { projectRevision: 1, bits: 7 },
-    [projects[42].id]: { projectRevision: 1, bits: 35 },
+    [projects[2].id]: { projectRevision: 1, ownerId: f.owner.member.id, bits: 7 },
+    [projects[42].id]: { projectRevision: 1, ownerId: f.owner.member.id, bits: 35 },
   } }])
   await member.goto(f.base)
   await button(member, "Claim a key with an invitation").click()
@@ -2512,6 +2553,8 @@ test("a phone administrator sends a single invitation with explicit access acros
   await button(member, "Back").click()
   await member.getByRole("button", { name: /Desk 042/ }).click()
   await expect(button(member, "New session")).toHaveCount(0)
+  await expect(dialog(page).getByRole("status")).toHaveText("First sign-in complete")
+  await expect(field(page, "Invitation code")).toHaveCount(0)
   await confirm(page, "Done")
   await button(page, "Activity").click()
   await field(page, "Search activity").fill("invite_grant")
@@ -2594,8 +2637,162 @@ test("replacement while an administrator previews invitation permissions never g
   await f.enroll({ projectId: p.id, code: replacement.code, grantOwner: true, approval: false })
   await expect(dialog(page).getByRole("alert")).toContainText("The server changed")
   await expect(dialog(page).getByRole("button", { name: "Invite member" })).toBeDisabled()
+  await expect(dialog(page)).toContainText("Remove this project or select it again.")
+  await confirm(page, "Choose projects")
+  await expect(dialog(page).getByLabel("Permission template")).toHaveValue("0")
+  await dialog(page).getByLabel("Permission template").selectOption({ label: "Contributor" })
+  await confirm(page, "Done")
+  await expect(dialog(page).getByRole("button", { name: "Invite member" })).toBeEnabled()
+  await expect(dialog(page)).not.toContainText("Delete sessions")
   await button(page, "Cancel").click()
   expect((await f.owner.call("admin/members?q=Recipient")).items).toHaveLength(0)
+  await noCredentials(page)
+})
+
+test("one in-flight invitation check coalesces directory changes and preserves the mobile form after a failed read", async ({ page }) => {
+  const f = await setup()
+  const left = await f.project("First")
+  const right = await f.project("Second")
+  const waiting = await f.owner.invite("Waiting")
+  const key = (await f.anonymous("auth/claims", { code: waiting.code, name: waiting.name })).key
+  const directory: number[] = []
+  page.on("websocket", socket => socket.on("framereceived", ({ payload }) => {
+    if (JSON.parse(String(payload)).resource === "directory") directory.push(directory.length + 1)
+  }))
+  await page.setViewportSize({ width: 360, height: 740 })
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await button(page, "Manage members").click()
+  await button(page, "Invite member").click()
+  await field(page, "Invited name").fill("Later")
+  await confirm(page, "Choose projects")
+  for (const device of ["First", "Second"]) {
+    await dialog(page).getByRole("group", { name: new RegExp(device) }).getByLabel("Permission template")
+      .selectOption({ label: "Contributor" })
+  }
+  await confirm(page, "Done")
+  await field(page, "Your member key").fill(f.owner.key)
+  const requests: string[] = []
+  const count = () => requests.filter(url => url === "admin/invitations/check").length
+  page.on("request", req => { if (req.url().startsWith(f.api + "admin/")) requests.push(req.url().slice(f.api.length)) })
+  const pending = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  after.push(() => { release.resolve() })
+  let failed = false
+  await page.route(f.api + "admin/invitations/check", async route => {
+    const request = route.request()
+    const body = request.postDataJSON()
+    expect(Object.keys(body)).toEqual(["initialGrants"])
+    expect(request.postData()?.includes(f.owner.key)).toBe(false)
+    expect(request.postData()?.includes("Later")).toBe(false)
+    if (!failed) { failed = true; return route.abort("failed") }
+    const response = await route.fetch()
+    if (count() === 2) {
+      pending.resolve()
+      await release.promise
+    }
+    return route.fulfill({ response })
+  })
+  const submit = dialog(page).getByRole("button", { name: "Invite member", exact: true })
+  await f.login(key)
+  const retry = dialog(page).getByRole("button", { name: /Retry/ })
+  await expect(retry).toBeVisible()
+  await expect(submit).toBeDisabled()
+  expect((await field(page, "Your member key").inputValue()) === f.owner.key).toBe(true)
+  await retry.click()
+  await pending.promise
+  await expect(submit).toBeDisabled()
+  const before = directory.length
+  await Promise.all(Array.from({ length: 4 }, (_, i) => f.owner.invite("Parallel " + i)))
+  await f.owner.call("admin/projects/" + right.id, { ...await f.owner.guard(), projectRevision: 1, ownerId: null }, 200, "PATCH")
+  await expect.poll(() => directory.length).toBeGreaterThanOrEqual(before + 5)
+  // Let the browser process this burst while the first HTTP reply is held.
+  await page.evaluate(async () => { for (let i = 0; i < 8; i++) await new Promise(requestAnimationFrame) })
+  expect(count()).toBe(2)
+  release.resolve()
+  await expect(dialog(page).getByRole("alert")).toContainText("The server changed")
+  await expect(submit).toBeDisabled()
+  await expect(field(page, "Invited name")).toHaveValue("Later")
+  await expect(dialog(page).locator(".pt-invite-grant")).toHaveCount(2)
+  await expect(dialog(page).locator(".pt-invite-grant").first()).toContainText("Second")
+  expect(requests).toEqual(Array(3).fill("admin/invitations/check"))
+  await dialog(page).getByRole("button", { name: /Remove Second/ }).click()
+  await expect(field(page, "Your member key")).toHaveValue("")
+  await field(page, "Your member key").fill(f.owner.key)
+  await submit.click()
+  const code = await field(page, "Invitation code").inputValue()
+  const account = await f.login((await f.anonymous("auth/claims", { code, name: "Later" })).key)
+  const projects = await account.call("projects")
+  expect(projects.items.map((p: { id: string }) => p.id)).toEqual([left.id])
+  await expect(dialog(page).getByRole("status")).toHaveText("First sign-in complete")
+  await expect(field(page, "Invitation code")).toHaveCount(0)
+  expect(requests.filter(path => path.startsWith("admin/members?") || path === "admin/members")).toEqual([])
+  await noCredentials(page)
+})
+
+test("a lost invitation receipt retries one target and requires explicit confirmation to replace an unseen code", async ({ page }) => {
+  const f = await setup()
+  const other = await f.member("Other")
+  await f.project("Notes")
+  const name = "Lost response"
+  const requests: string[] = []
+  let first: { id: string; code: string } | undefined
+  await page.route(f.api + "admin/invitations", async route => {
+    requests.push(route.request().postDataJSON().operationId)
+    const response = await route.fetch()
+    const reply = await response.json()
+    if (!first) {
+      first = reply.data
+      return route.abort("failed")
+    }
+    if (response.status() === 200) {
+      expect(reply.receipt.replayed).toBe(true)
+      expect(reply.data.code === null && reply.data.expires === null).toBe(true)
+    }
+    return route.fulfill({ response })
+  })
+  await page.setViewportSize({ width: 320, height: 700 })
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await button(page, "Manage members").click()
+  await button(page, "Invite member").click()
+  await field(page, "Invited name").fill(name)
+  await confirm(page, "Choose projects")
+  await dialog(page).getByLabel("Permission template").selectOption({ label: "Contributor" })
+  await confirm(page, "Done")
+  await field(page, "Your member key").fill(f.owner.key)
+  await confirm(page, "Invite member")
+  await expect(dialog(page)).toContainText("Retry will submit this request only")
+  await expect(field(page, "Invited name")).toBeDisabled()
+  await expect(field(page, "Your member key")).toHaveValue("")
+  await expect(button(page, "Choose projects")).toBeDisabled()
+  await field(page, "Your member key").fill(other.key)
+  await confirm(page, "Retry")
+  await expect(dialog(page).getByRole("alert")).toContainText("Enter your own member key")
+  await field(page, "Your member key").fill(f.owner.key)
+  await confirm(page, "Retry")
+  await expect(dialog(page)).toContainText("The member was created. The original invitation code is only shown once.")
+  await expect(field(page, "Invitation code")).toHaveCount(0)
+  expect(requests).toHaveLength(3)
+  expect(new Set(requests).size).toBe(1)
+  expect((await f.owner.call("admin/members?q=Lost")).items).toHaveLength(1)
+  const candidate = await f.anonymous("auth/claims", { code: first!.code, name })
+  await confirm(page, "New invitation")
+  await expect(dialog(page)).toContainText("The old key, open sessions and previous invitation will stop working.")
+  await expect(dialog(page)).toContainText("Notes")
+  await expect(dialog(page)).toContainText("Start sessions")
+  await confirm(page, "Cancel")
+  await confirm(page, "New invitation")
+  await field(page, "Your member key").fill(f.owner.key)
+  await confirm(page, "New invitation")
+  const code = await field(page, "Invitation code").inputValue()
+  expect(code !== first!.code).toBe(true)
+  await f.anonymous("auth/claims", { code: first!.code, name }, 401)
+  await f.anonymous("auth/sessions", { key: candidate.key }, 401)
+  const active = await f.login((await f.anonymous("auth/claims", { code, name })).key)
+  expect(active.member.id).toBe(first!.id)
+  await expect(dialog(page)).toContainText("First sign-in complete")
+  await expect(field(page, "Invitation code")).toHaveCount(0)
   await noCredentials(page)
 })
 
@@ -2672,9 +2869,7 @@ test("a phone returns to the previous neighborhood when an open session moves or
 test("disabling a pending account invalidates a key already claimed on a phone before any permission takes effect", async ({ page, browser }) => {
   const f = await setup()
   const desk = await f.project("Protected", true)
-  const pending = await f.owner.call("admin/invitations", {
-    ...await f.owner.guard(), name: "River", initialGrants: { [desk.id]: { bits: 35, projectRevision: 1 } },
-  })
+  const pending = await f.owner.invite("River", { [desk.id]: { bits: 35, projectRevision: 1, ownerId: f.owner.member.id } })
   const member = await browser.newPage({ viewport: { width: 360, height: 740 }, isMobile: true, hasTouch: true, serviceWorkers: "block" })
   after.push(() => member.close())
   await member.goto(f.base)
@@ -4441,7 +4636,7 @@ test("a fresh code, replacement device or project removal retires the displayed 
     await expect(button(page, "Open project")).toHaveCount(0)
   }
   try {
-    await f.owner.call("admin/invitations", { ...await f.owner.guard(), name: "Unrelated" })
+    await f.owner.invite("Unrelated")
     await read.promise
     await expect(fieldForCode).toHaveCount(0)
     await f.owner.call(path + "/enrollments", { ...await f.owner.guard(), projectRevision: 1 })

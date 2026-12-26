@@ -43,7 +43,6 @@ export function PaneContainer(props: PiContainerProps) {
   const view: PiPaneKind = ui.pane ?? "changes"
   const roomEncrypted = isRoomEncrypted(relay)
   const showShell = shellAvailable(relay)
-  const now = useNow(1000)
   const items: Item[] = relay.roomId ? relay.transcript.items : EMPTY_ITEMS
   const unloaded = !sessionLoaded(relay)
 
@@ -65,6 +64,8 @@ export function PaneContainer(props: PiContainerProps) {
     () => terminalSessionItems(items, relay.terminalItems, busy).map(withExitTrailer),
     [items, relay.terminalItems, busy],
   )
+  const timing = view === "terminal" && terminals.some(t => t.state === "running" && t.startedAt != null)
+  const now = useNow(timing ? 1000 : 0)
   const [lineNumbers, setLineNumbers] = useState<boolean | null>(null)
   const numbers = lineNumbers ?? !phone
   const terminalActions = useMemo<PiTerminalActions>(

@@ -24,7 +24,7 @@ test("a key resolves a unique identity. A code is scoped to its recipient, purpo
   const info = await anonymous("service");
   assert.equal(info.mode, "team");
   assert.equal(info.team.id, f.first.id);
-  const invite = await owner.call("admin/invitations", { ...await owner.guard(), name: "妮妮" });
+  const invite = await owner.invite("妮妮");
   await anonymous("auth/claims", { code: invite.code, name: "Owner" }, 401);
   await second.anonymous("auth/claims", { name: invite.name, code: invite.code }, 401);
   await anonymous("auth/sessions", { key: invite.code }, 401);
@@ -41,8 +41,8 @@ test("a key resolves a unique identity. A code is scoped to its recipient, purpo
   assert.deepEqual((await user.call("projects")).items, []);
   await user.call("admin/members", null, 403);
   await user.call("admin/audit", null, 403);
-  await user.call("admin/invitations", { ...await owner.guard(), name: "Other" }, 403);
-  await owner.call("admin/invitations", { ...await owner.guard(), name: "ＯＷＮＥＲ" }, 409);
+  await user.call("admin/invitations", { operationId: randomUUID(), proof: owner.key, name: "Other" }, 403);
+  await owner.invite("ＯＷＮＥＲ", undefined, 409);
   const audit = JSON.stringify(await owner.call("admin/audit"));
   for (const text of [invite.code, member.key, owner.key, owner.session]) assert(!audit.includes(text));
   await user.call("auth/session", {}, 200, "DELETE");
@@ -188,15 +188,14 @@ test("rate limits ignore forwarded headers by default, honor them only with trus
   // Separate buckets: login lockout must not block authenticated WS or admin proof verification.
   const ws = await untrusted.connect(untrusted.owner.session);
   ws.ws.close();
-  await untrusted.owner.call("admin/invitations", { ...await untrusted.owner.guard(), name: "Allowed" });
+  await untrusted.owner.invite("Allowed");
 
   // Empty proof must not penalize admin, login, or WS buckets.
   for (let i = 0; i < 25; i++) {
-    const version = (await untrusted.owner.call("admin/members")).version;
-    await untrusted.owner.call("admin/invitations", { version, proof: "", name: "Empty" + i }, 403);
-    await untrusted.owner.call("admin/invitations", { version, proof: "   ", name: "Space" + i }, 403);
+    await untrusted.owner.call("admin/invitations", { operationId: randomUUID(), proof: "", name: "Empty" + i }, 403);
+    await untrusted.owner.call("admin/invitations", { operationId: randomUUID(), proof: "   ", name: "Space" + i }, 403);
   }
-  await untrusted.owner.call("admin/invitations", { ...await untrusted.owner.guard(), name: "StillWorks" });
+  await untrusted.owner.invite("StillWorks");
   const ws2 = await untrusted.connect(untrusted.owner.session);
   ws2.ws.close();
 
@@ -424,7 +423,7 @@ test("removing a reviewer's permissions notifies the submitting member without a
 
 test("lost and concurrent claims cannot consume the invitation or overwrite a committed member", async t => {
   const f = await service(t);
-  const invitation = await f.owner.call("admin/invitations", { ...await f.owner.guard(), name: "Candidate" });
+  const invitation = await f.owner.invite("Candidate");
   const input = { code: invitation.code, name: invitation.name };
   const lost = await f.anonymous("auth/claims", input);
   assert(lost.expires <= Date.now() + 15 * 60_000 && lost.expires <= invitation.expires);
@@ -455,7 +454,7 @@ test("lost and concurrent claims cannot consume the invitation or overwrite a co
 test("a reset cancels pending activations and a disable clears grants and administrator status before re-enrollment", async t => {
   const f = await service(t);
   const p = await f.project("Account lifecycle");
-  const invited = await f.owner.call("admin/invitations", { ...await f.owner.guard(), name: "Rin" });
+  const invited = await f.owner.invite("Rin");
   const prepare = ticket => f.anonymous("auth/claims", { name: ticket.name, code: ticket.code });
   const stale = await prepare(invited);
   const reset = () => f.owner.guard(invited.id).then(guard => f.owner.call("admin/members/" + invited.id + "/invitations", guard));

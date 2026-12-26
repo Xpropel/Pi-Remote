@@ -4109,5 +4109,18 @@ export const ES: Record<string, string> = {
   "Save session policy": "Guardar política de la sesión",
   "Remove leading and trailing spaces.": "Elimina los espacios al principio y al final.",
   "Inaccessible task copies cleared": "Copias de tareas sin acceso eliminadas",
-  "Admin access is required to start in Ask only mode.": "Se requieren permisos de administración para iniciar en el modo «Solo preguntar»."
+  "Admin access is required to start in Ask only mode.": "Se requieren permisos de administración para iniciar en el modo «Solo preguntar».",
+  "Remove this project or select it again.": "Quita este proyecto o vuelve a seleccionarlo.",
+  "The member was created. The original invitation code is only shown once.": "Se creó la cuenta. El código de invitación original solo se muestra una vez.",
+  "This invitation changed. Review the member before issuing another one.": "La invitación cambió. Revisa los datos del miembro antes de volver a invitarlo.",
+  "First sign-in complete": "Primer inicio de sesión completado",
+  "This member key is no longer valid. Claim another key or ask an administrator for a new invitation.": "Esta clave de miembro ya no es válida. Obtén otra clave o pide una nueva invitación a un administrador.",
+  "Discard this key from this screen? It stays valid until it expires or you claim another key.": "¿Quitar esta clave de la pantalla? Seguirá siendo válida hasta que caduque u obtengas otra.",
+  "Waiting for session access": "Esperando acceso a las sesiones",
+  "Connect the computer to verify which sessions count toward usage.": "Conecta el equipo para verificar qué sesiones se incluyen en el uso.",
+  "Previous day": "Día anterior",
+  "Next day": "Día siguiente",
+  "Go to today": "Ir a hoy",
+  "{0} (device time)": "{0} (hora del dispositivo)",
+  "Weeks start on Monday": "Las semanas empiezan el lunes"
 }

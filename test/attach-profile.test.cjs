@@ -321,3 +321,78 @@ test("device registration declares when plaintext content is unavailable", t => 
   ctl.archiveAckKey = () => Buffer.alloc(32);
   assert.equal(ctl.registerFrame().device.requiresSealedContent, true);
 });
+
+test("a burst of settings reads shares the visible snapshot and each viewer receives a separate copy", t => {
+  const { read, file, project, first, second, ctl } = fixture(t);
+  write(file, { defaultProvider: "example", defaultModel: "first", enabledModels: ["example/first"] });
+  write(project, { hideThinkingBlock: true });
+  const open = fs.openSync;
+  let reads = 0;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(fs, "openSync", (name, ...args) => {
+    if (name === file || name === project) reads++;
+    return open(name, ...args);
+  });
+  const initial = read();
+  for (let i = 0; i < 12; i++) assert.deepEqual(read(), initial);
+  assert.equal(reads, 1);
+  const local = read(first);
+  assert.equal(reads, 3);
+  assert.equal(local.projectOverride.hideThinkingBlock, true);
+  local.settings.enabledModels.push("unsaved");
+  local.projectOverride.hideThinkingBlock = false;
+  assert.deepEqual(read(first).settings, initial.settings);
+  assert.equal(read(first).projectOverride.hideThinkingBlock, true);
+  assert.equal(reads, 3);
+  assert.deepEqual(read(second).projectOverride, {});
+  assert.equal(reads, 4);
+  assert.deepEqual(read(), initial);
+  t.mock.timers.tick(2000);
+  assert.deepEqual(read(), initial);
+  assert.equal(reads, 5, "the temporary projection is released after the burst");
+  ctl.childEnv.PI_REMOTE_IDLE_TIMEOUT_MINUTES = "27";
+  const changed = read();
+  assert.notEqual(changed.revision, initial.revision);
+  assert.equal(changed.settings.piRemote.idleTimeoutMinutes, 27);
+  assert.equal(changed.settings.piRemote.idleTimeoutLocked, true);
+});
+
+test("local profile and project edits appear immediately even with several readers open", t => {
+  const { file, read, project, first, save } = fixture(t);
+  const empty = read();
+  write(file, { defaultProvider: "example", defaultModel: "model-a" });
+  const a = read(first);
+  assert.notEqual(read().revision, empty.revision);
+  assert.equal(a.settings.defaultModel, "model-a");
+  write(project, { defaultThinkingLevel: "low" });
+  const b = read(first);
+  assert.notEqual(b.revision, a.revision);
+  assert.equal(b.projectOverride.defaultThinkingLevel, "low");
+  write(file, { defaultProvider: "example", defaultModel: "model-b" });
+  const c = read(first);
+  assert.equal(c.settings.defaultModel, "model-b");
+  assert.notEqual(c.revision, b.revision);
+  const saved = save(c.revision, { defaultThinkingLevel: "high" }, first);
+  assert.equal(read(first).revision, saved.revision);
+  assert.equal(read(first).projectOverride.defaultThinkingLevel, "high");
+  assert.equal(read().settings.defaultModel, "model-b");
+});
+
+test("large resource collections stay complete even when they exceed the short-lived projection budget", t => {
+  const { file, read } = fixture(t);
+  const packages = Array.from({ length: 160 }, (_, i) => ({
+    source: "sample-package-" + i,
+    skills: Array.from({ length: 24 }, (_, j) => "./packages/" + i + "/feature-" + j + "/" + "a".repeat(64)),
+  }));
+  write(file, { packages });
+  const open = fs.openSync;
+  let reads = 0;
+  t.mock.method(fs, "openSync", (name, ...args) => {
+    if (name === file) reads++;
+    return open(name, ...args);
+  });
+  const first = read();
+  assert.deepEqual(first.settings.packages, packages);
+  assert.deepEqual(read(), first);
+  assert.equal(reads, 2);
+});

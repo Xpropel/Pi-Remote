@@ -38,7 +38,7 @@ async function serverSmoke(root, scratch) {
   const page = fs.readFileSync(path.join(root, "web/index.html"), "utf8")
   const relay = await from("./relay/server.js").startRelay({
     localPort: 0, viewerPort: 0, localHost: "127.0.0.1", viewerHost: "127.0.0.1",
-    webRoot: path.join(root, "web"), dataDir: path.join(scratch, "personal"),
+    webRoot: path.join(root, "web"), dataDir: path.join(scratch, "personal/rooms"),
     localToken: token(), viewerToken: token(), adminToken: token(), quiet: true, exitOnListenError: false,
   })
   try {
@@ -46,6 +46,17 @@ async function serverSmoke(root, scratch) {
     assert.ok(health.ok && health.proto === 5)
     await delivery(relay.viewerPort, page)
   } finally { await relay.close() }
+
+  const copy = path.join(scratch, "personal copy")
+  const restore = path.join(scratch, "restored")
+  const dataTool = (...args) => JSON.parse(execFileSync(process.execPath,
+    ["--no-experimental-strip-types", "deploy/personal.cjs", ...args, "--json"],
+    { cwd: root, encoding: "utf8" }))
+  const report = dataTool("--backup", copy, "--data", path.join(scratch, "personal"))
+  assert.ok(report.ok && report.files > 0)
+  assert.ok(dataTool("--verify-backup", copy, "--expect", report.sha256).ok)
+  assert.ok(dataTool("--restore-backup", copy, "--out", restore, "--expect", report.sha256).ok)
+  assert.equal(digest(path.join(restore, "accounts/.relay-id")), digest(path.join(scratch, "personal/accounts/.relay-id")))
 
   const dir = path.join(scratch, "team")
   const user = from("./team/database.js").createTeam(dir, "Private", "First admin")
@@ -102,7 +113,7 @@ async function verify() {
     execFileSync("npm", ["ci", "--omit=dev", "--ignore-scripts", "--prefer-offline", "--no-audit", "--no-fund"],
       { cwd: relay, stdio: "pipe" })
     await serverSmoke(relay, temp)
-    console.log(JSON.stringify({ tag, assets: bundled.files.length, personal: true, team: true, device: true }))
+    console.log(JSON.stringify({ tag, assets: bundled.files.length, personal: true, backup: true, team: true, device: true }))
   } finally { fs.rmSync(temp, { recursive: true, force: true }) }
 }
 

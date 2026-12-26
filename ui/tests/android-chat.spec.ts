@@ -87,6 +87,141 @@ async function openConversation(page: Page, theme: "light" | "dark", native: boo
 
 test.use({ hasTouch: true, viewport: { width: 390, height: 844 } })
 
+test("timestamps follow the mobile reader after sleep without moving the draft selection or reading position", async ({ page }) => {
+  const base = Date.now()
+  await page.clock.setFixedTime(base)
+  const host = await openConversation(page, "light", false)
+  const editor = page.locator('textarea[data-cw-id="pi-composer-input"]:visible')
+  await editor.fill("Review this input later")
+  await editor.evaluate(el => (el as HTMLTextAreaElement).setSelectionRange(7, 17))
+  const list = page.locator(scroller)
+  const ages = list.locator('[data-pi-part="reply-actions"] .pi-tabular')
+  await expect(ages.last()).toHaveText("just now")
+  await list.dispatchEvent("touchstart")
+  await list.evaluate(el => { el.scrollTop = el.scrollHeight / 3 })
+  await expect(list.locator('[data-pi-part="transcript"]')).toHaveAttribute("data-pi-stick", "free")
+  const reading = () => list.evaluate(el => {
+    const { top, bottom } = el.getBoundingClientRect()
+    const rows = [...el.querySelectorAll('[data-pi-part="reply-actions"] .pi-tabular')]
+    const visible = rows.find(r => {
+      const rect = r.getBoundingClientRect()
+      return rect.top > top + 72 && rect.bottom < bottom - 32
+    })
+    const input = document.querySelector<HTMLTextAreaElement>('textarea[data-cw-id="pi-composer-input"]')!
+    return {
+      top: el.scrollTop, time: visible?.textContent,
+      row: visible?.closest('[data-pi-part="turn"]')?.querySelector('[data-pi-part="user-turn"]')?.textContent,
+      focused: document.activeElement === input,
+      start: input.selectionStart, end: input.selectionEnd, draft: input.value,
+    }
+  })
+  const before = await reading()
+  expect(before).toMatchObject({ time: "just now", start: 7, end: 17, focused: true })
+  // Simulate the document events fired when a WebView pauses. Only its
+  // wall clock moves; the active tab still uses real timers.
+  const visible = (shown: boolean) => page.evaluate(on => {
+    Object.defineProperties(document, {
+      hidden: { configurable: true, value: !on },
+      visibilityState: { configurable: true, value: on ? "visible" : "hidden" },
+    })
+    document.dispatchEvent(new Event("visibilitychange"))
+  }, shown)
+  await visible(false)
+  await page.clock.setFixedTime(base + 6 * 60_000)
+  await visible(true)
+  // Android deliberately blurs on pause to avoid reserving space for
+  // a dismissed keyboard. The draft and its selection must survive.
+  await expect.poll(reading).toEqual({ ...before, time: "6m ago", focused: false })
+  await list.evaluate(el => { el.scrollTop = 0 })
+  await expect(ages.first()).toHaveText("6m ago")
+  await expect(editor).toHaveValue("Review this input later")
+  await editor.focus()
+  await page.keyboard.insertText("the report")
+  await expect(editor).toHaveValue("Review the report later")
+  expect(host.sends).toHaveLength(0)
+})
+
+test("a fresh running turn and reconnect countdown start at the actual time after idle", async ({ page }) => {
+  const base = Date.now()
+  await page.clock.setFixedTime(base)
+  const host = await openConversation(page, "light", true)
+  const timestamp = base + 360_000
+  await page.clock.setFixedTime(timestamp)
+  host.event({ type: "message_end", message: { role: "user", timestamp, content: "Start now" } })
+  host.event({ type: "agent_start" })
+  host.event({ type: "message_start", message: { role: "assistant", timestamp, content: [], provider: "local", model: "test" } })
+  host.event({ type: "message_update", assistantMessageEvent: { contentIndex: 0, type: "thinking_start" } })
+  host.event({ type: "message_update", assistantMessageEvent: { contentIndex: 0, type: "thinking_delta", delta: "Review" } })
+  const timer = page.locator(scroller + ' [data-pi-part="receipt"] .pi-tabular').last()
+  await expect(timer).toHaveText("0s")
+  const thought = page.locator(scroller + ' [data-pi-part="thinking"]')
+  await expect(thought).toBeVisible()
+  await expect(thought.locator(".pi-tabular")).toHaveCount(0)
+  await page.clock.setFixedTime(timestamp + 3_000)
+  await expect(timer).toHaveText("3s")
+  await expect(thought.locator(".pi-tabular")).toHaveText("3s")
+  host.event({ type: "message_end", message: { role: "assistant", timestamp, content: "Done", stopReason: "stop" } })
+  host.event({ type: "agent_end" })
+  await expect(timer).toHaveCount(0)
+  await page.clock.setFixedTime(timestamp + 600_000)
+  await host.close()
+  const status = page.locator(".pm-session-host [data-pi-status-line]")
+  await expect(status).toHaveAttribute("data-pi-status-line", /^(waiting|reconnecting)$/)
+  await page.clock.setFixedTime(timestamp + 631_000)
+  await expect(status).toHaveAttribute("data-pi-status-line", "offline")
+  await expect(status.getByRole("link", { name: "Reconnect now" })).toBeVisible()
+})
+
+test("returning to the command log catches up a running timer and a finished result stays fixed", async ({ page }) => {
+  const base = Date.now()
+  await page.clock.setFixedTime(base)
+  const host = await openConversation(page, "dark", true)
+  const pane = page.locator('[data-pi-part="terminal-pane"]:visible')
+  const open = async () => {
+    await page.locator('[data-cw-id="pi-phone-pane-trigger"]:visible').click()
+    await page.getByText("Terminal", { exact: true }).first().click()
+    await expect(pane).toBeVisible()
+  }
+  await open()
+  await expect(pane).toHaveAttribute("data-empty", "")
+  const startedAt = base + 120_000
+  await page.clock.setFixedTime(startedAt)
+  const tool = { toolName: "bash", toolCallId: "sample", args: { command: "demo command" } }
+  host.event({ type: "agent_start" })
+  host.event({ type: "tool_execution_start", startedAt, ...tool })
+  const card = pane.locator('[data-pi-part="terminal-card"]')
+  await expect(card).toContainText("demo command")
+  await expect(card).toContainText("0s")
+  await page.clock.setFixedTime(startedAt + 3_000)
+  await expect(card).toContainText("3s")
+  await page.getByRole("button", { name: "Back", exact: true }).first().click()
+  await expect(pane).toHaveCount(0)
+  await page.clock.setFixedTime(startedAt + 65_000)
+  await open()
+  await expect(card).toContainText("1m 5s")
+  host.event({ type: "tool_execution_end", ...tool, startedAt, endedAt: startedAt + 65_000, isError: false,
+    result: { content: [{ type: "text", text: "Demo ready" }] },
+  })
+  host.event({ type: "agent_end" })
+  await expect(card).toHaveAttribute("data-state", "succeeded")
+  await page.clock.setFixedTime(startedAt + 70_000)
+  await page.evaluate(() => dispatchEvent(new Event("pageshow")))
+  await expect(card).toContainText("1m 5s")
+  expect(host.sends).toHaveLength(0)
+})
+
+test("a visible reply advances at its own minute boundary without a navigation event", async ({ page }) => {
+  await page.clock.install({ time: Date.now() })
+  await openConversation(page, "light", false)
+  const last = page.locator(scroller + ' [data-pi-part="reply-actions"] .pi-tabular').last()
+  await expect(last).toBeInViewport()
+  await expect(last).toHaveText("just now")
+  await page.clock.fastForward(34_000)
+  await expect(last).toHaveText("1m ago")
+  await page.clock.fastForward(60_000)
+  await expect(last).toHaveText("2m ago")
+})
+
 test("Android reconnect keeps the notice below the controls", async ({ page }) => {
   const relay = await openConversation(page, "dark", true)
   const bar = page.locator(header)

@@ -158,6 +158,7 @@ function defaults(): Relay {
     abort: resolved,
     runCommand: resolved,
     getFile: unavailable,
+    peekUsage: () => undefined,
     getUsage: async (deviceId: string) => ({ deviceId, available: false, reason: "unsupported" as const }),
     serverName: null,
     profiles: new ComputerProfiles(unavailable, unavailable),

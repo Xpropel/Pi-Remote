@@ -94,7 +94,7 @@ async function profileWrite(relay, viewer, requireAdmin) {
 
 test("relay config keeps convenient personal defaults and supports tailscale mode + explicit overrides", () => {
   assert.equal(DEFAULT_CONFIG.deploymentMode, "direct");
-  assert.equal(DEFAULT_CONFIG.viewerHost, "0.0.0.0");
+  assert.equal(DEFAULT_CONFIG.viewerHost, "127.0.0.1");
   assert.equal(DEFAULT_CONFIG.localHost, "127.0.0.1");
   assert.equal(DEFAULT_CONFIG.allowLegacyLocal, true);
   assert.equal(DEFAULT_CONFIG.requireAdminForCommands, false);
@@ -354,15 +354,13 @@ test("team config defaults, file loading, env precedence, and optional requireAd
 
   // An explicit opt-out permits omitted proof. Supplied proof still has to match.
   const relaxed = await startTeamFixture(t, undefined, { requireAdminProof: false });
-  const version1 = (await relaxed.owner.call("admin/members")).version;
-  await relaxed.owner.call("admin/invitations", { version: version1, name: "NoProofOK" }, 200);
-  const version2 = (await relaxed.owner.call("admin/members")).version;
-  await relaxed.owner.call("admin/invitations", { version: version2, proof: "wrong", name: "BadProof" }, 403);
+  const operationId = () => require("node:crypto").randomUUID();
+  await relaxed.owner.call("admin/invitations", { operationId: operationId(), name: "NoProofOK" }, 200);
+  await relaxed.owner.call("admin/invitations", { operationId: operationId(), proof: "wrong", name: "BadProof" }, 403);
 
   const strict = await startTeamFixture(t);
-  const version3 = (await strict.owner.call("admin/members")).version;
-  await strict.owner.call("admin/invitations", { version: version3, name: "NeedsProof" }, 403);
-  await strict.owner.call("admin/invitations", { ...await strict.owner.guard(), name: "HasProof" }, 200);
+  await strict.owner.call("admin/invitations", { operationId: operationId(), name: "NeedsProof" }, 403);
+  await strict.owner.invite("HasProof", undefined, 200);
 });
 
 test("setup buildLocalRelayConfig defaults to loopback, gates remote exec on --lan, and supports the tailscale preset", () => {
@@ -684,4 +682,36 @@ test("second-review fixes: STT headers, IPv6 serve URL, tailscale empty host, te
   assert.equal(setupMain(["--local", "--lan", "--local-only"]), 2);
   assert.equal(setupMain(["--local", "--allow-remote-exec"]), 2);
   assert.equal(setupMain(["--local", "--public-url", "--tailscale"]), 2);
+});
+
+test("private listeners stay on loopback for missing or blank settings, with explicit LAN addresses preserved", async t => {
+  const { resolveNetworkConfig } = require("../relay/config.js");
+  const { viewerAddress } = require("../relay/access.js");
+  const net = require("node:net");
+  for (const source of [{}, { deploymentMode: "direct", viewerHost: "", localHost: "  " }]) {
+    const selected = resolveNetworkConfig(source, { PI_REMOTE_VIEWER_HOST: " " });
+    assert.equal(selected.viewerHost, "127.0.0.1");
+    assert.equal(selected.localHost, "127.0.0.1");
+    assert.equal(viewerAddress(source), "", "There is no reachable phone address without an explicit LAN listener");
+  }
+  const configured = { viewerHost: "192.168.8.12" };
+  assert.equal(resolveNetworkConfig(configured, {}).viewerHost, configured.viewerHost);
+  assert.equal(resolveNetworkConfig(configured, { PI_REMOTE_VIEWER_HOST: "127.0.0.1" }).viewerHost, "127.0.0.1");
+  assert.equal(resolveNetworkConfig({ lanPolicy: "private-subnet" }, {}).viewerHost, "0.0.0.0");
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const listen = net.Server.prototype.listen;
+  const listeners = [];
+  t.mock.method(net.Server.prototype, "listen", function (...args) {
+    listeners.push(this);
+    return listen.apply(this, args);
+  });
+  const app = await startRelay({ dataDir: path.join(dir, "rooms"), localPort: 0, viewerPort: 0,
+    localToken: LOCAL_TOKEN, viewerToken: VIEWER_TOKEN, quiet: true, exitOnListenError: false });
+  try {
+    const bound = listeners.map(s => s.address()).filter(a => [app.localPort, app.viewerPort].includes(a?.port));
+    assert.equal(bound.length, 2);
+    for (const address of bound) assert.equal(address.address, "127.0.0.1");
+    assert.ok((await (await fetch("http://127.0.0.1:" + app.viewerPort + "/healthz")).json()).ok);
+  } finally { await app.close(); }
 });

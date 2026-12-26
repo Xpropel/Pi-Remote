@@ -90,11 +90,11 @@ The build uses the public npm registry and verifies each package against its loc
 3. Open `http://192.168.1.42:7002/` using your own address, or run `docker compose exec relay node deploy/qr.cjs` and scan the QR code. Enter the viewer token on the phone.
 4. To return to this computer only, set `PI_REMOTE_VIEWER_BIND=127.0.0.1`, rerun `docker compose up -d` and check the binding again.
 
-**Existing installations** that omit or clear `PI_REMOTE_VIEWER_BIND` keep the original all-interface port mapping. To make one local, add the loopback value explicitly. The relay still listens inside Docker so the published ports can reach it. HTTP on the LAN is unencrypted. Use trusted networks, restrict the firewall, and use HTTPS when crossing network boundaries.
+**Upgrading from an earlier Compose file**. An omitted or empty `PI_REMOTE_VIEWER_BIND` now publishes only on `127.0.0.1`. Select the host's private IPv4 address explicitly to keep LAN access. Compose sets both internal listeners to `0.0.0.0` so the selected host mappings work. The published ports determine who can reach them from outside Docker. Use a private HTTPS endpoint for remote access.
 
 ### Tailscale-only mode (recommended for remote access)
 
-Use the optional `docker-compose.tailscale.yml` overlay to keep both channels on host loopback, set `PI_REMOTE_MODE=tailscale`, and disable legacy shared `localToken` logins by default:
+Use Docker Compose 2.24.4 or later for this overlay. Its `!override` replaces any existing LAN port mapping. Check `docker compose version` first. Use the optional `docker-compose.tailscale.yml` overlay to keep both channels on host loopback, set `PI_REMOTE_MODE=tailscale`, and disable legacy shared `localToken` logins by default:
 
 ```sh
 docker compose -f docker-compose.yml -f docker-compose.tailscale.yml up -d
@@ -134,14 +134,16 @@ sh data.sh backup ./backup/relay.tgz
 docker compose start relay
 ```
 
-To recover on a machine with the relay image already built, first copy a trusted archive and restore the required `.env` settings. The helper creates a separate Docker volume and runs the pre-upgrade check there. A corrupt archive or an existing output file stops the operation. The original volume stays in place.
+Save the printed SHA-256 in a separate trusted place. The helper uses the local image selected by Compose. It checks the stopped container's actual volume in a network-isolated, read-only container, checks the tar stream and creates a new private archive. It refuses to overwrite an existing file. If validation fails, preserve the original volume, including any database journals. Do not remove files to make a check pass.
+
+To recover on a machine with the relay image already built, first copy a trusted archive and restore the required `.env` settings. The helper creates a separate Docker volume and runs the pre-upgrade check there. A corrupt archive or an existing output file stops the operation. The original volume stays in place. Replace `SAVED_SHA256` with the independently recorded digest. The optional `--expect` checks it before any recovery volume is created.
 
 ```sh
-sh data.sh restore ./backup/relay.tgz ./backup/recovered.yml
+sh data.sh restore ./backup/relay.tgz ./backup/recovered.yml --expect SAVED_SHA256
 docker compose -f docker-compose.yml -f backup/recovered.yml config --quiet
 ```
 
-After the check succeeds, select the recovered volume and verify the expected sessions and a test reply.
+After the check succeeds, stop the old relay and keep the Pi computers disconnected. Review any registrations that were revoked after the backup and any scheduled messages that may already have been sent. Keep the service on loopback while selecting the recovered volume. Check the account and grants before reconnecting one trusted computer to verify the expected sessions and a test reply.
 
 ```sh
 docker compose -f docker-compose.yml -f backup/recovered.yml up -d
@@ -154,25 +156,25 @@ For a host bind mount, set the service's volume entry to `./data:/app/data` and 
 
 ## Upgrading
 
-Upgrading replaces the code, rebuilds the image, and restarts in place while leaving the data volume untouched:
+Use a matching checkout or device archive with `ui/`. Save the previous image and configuration. Keep computers and viewers disconnected until the relay and their clients have been updated to the same personal protocol.
 
-```bash
-# 1) Fetch the new version of the code (git pull or extract the new release archive)
+1. Stop the relay and create a verified backup as above. Leave the original stopped container and volume in place. A freshly built image can verify a volume mounted by its predecessor.
+2. Rebuild the personal target. Run the verification command from the same Compose project, with the same override files that select the volume. The helper is read-only. It will not install, migrate or repair a catalog.
+3. Start the new relay only after verification succeeds. Check the listener addresses before reconnecting any computer.
 
-# 2) Pre-upgrade self-check (read-only, modifies no data; stop and fix issues if it fails instead of forcing the upgrade)
-docker compose exec relay node deploy/docker/pre-upgrade-check.cjs
-#    If the container is not running yet, run the same check in a one-off container:
-#    docker compose run --rm relay node deploy/docker/pre-upgrade-check.cjs
-
-# 3) Rebuild and restart
-docker compose build
-docker compose up -d
-curl -s http://127.0.0.1:7002/healthz
+```sh
+docker compose build relay
+docker compose run --rm --no-deps -T relay node deploy/docker/pre-upgrade-check.cjs --offline
+docker compose up -d --no-build --wait relay
+docker compose ps
+curl --fail http://127.0.0.1:7002/healthz
 ```
 
-The self-check script verifies that the account index (`index.jsonl`, `devices.jsonl`, and session manifests) is readable and each line parses, room files are readable, directories are writable, and no other relay process is holding the data directory. Individual corrupt lines only warn (the relay skips bad lines on load as well); an unreadable file or a non-empty file with zero parseable lines fails with exit code 1. Taking a volume backup as shown above before upgrading is also recommended.
+Use the configured viewer port if different. Look for `ok: true` and `proto: 5`. An online check with `docker compose exec relay node deploy/docker/pre-upgrade-check.cjs` is preliminary. Repeat offline before upgrading.
 
-Rollback: switch back to the previous code version and repeat steps 2 and 3. The data format is backward-compatible; do not delete the data volume.
+The offline check requires both directories and checks for live locks, unfinished restores, linked files, unreadable registrations, invalid transcript owner markers and outstanding journals. It compares SQLite ownership, row projections, totals and search records. An interrupted final activity line after a complete registration can produce a warning. An invalid authorization record fails the check. Preserve the original volume and inspect the problem privately.
+
+To roll back a data migration, use the matching previous service and clients with a separate recovery volume from the pre-upgrade backup. A code rollback alone cannot undo a storage migration. Retain newer data for reconciliation.
 
 ## Common commands
 

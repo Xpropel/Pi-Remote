@@ -8,22 +8,39 @@ import { findMessages, type SearchBatch, type SearchPosition } from "./messageSe
 import { sharedInput } from "./sharedInput"
 
 type Props = {
-  client: TeamClient; threadId: string; projectId: string; projectRevision: number
+  visible: boolean; client: TeamClient; threadId: string; projectId: string; projectRevision: number
   select: (hit: MessageMatch, page: History) => void; close: () => void; refresh: () => void
 }
 
-export function MessageSearchDialog({ client, threadId, projectId, projectRevision, select, close, refresh }: Props) {
+export function MessageSearchDialog({ visible, client, threadId, projectId, projectRevision, select, close, refresh }: Props) {
   const [term, edit] = useState("")
   const [pages, setPages] = useState<SearchBatch[]>([])
   const [working, busy] = useState<"find" | "open">()
   const [problem, report] = useState<TeamProblem>()
   const input = useRef<HTMLInputElement>(null)
+  const results = useRef<HTMLDivElement>(null)
+  const [place, remember] = useState<{ seq: number; top: number; dialogTop: number }>()
   const composing = useRef(false)
   const confirming = useRef(false)
   const request = useRef<AbortController>(null)
   const hint = useId()
   const page = pages.at(-1)
-  useEffect(() => { input.current?.focus() }, [])
+  useEffect(() => {
+    if (!visible) return
+    const list = results.current
+    const row = list?.querySelector<HTMLButtonElement>('[aria-current="true"]')
+    if (!place || !list || !row) {
+      input.current?.focus()
+      return
+    }
+    // Returning to a result must not reopen a phone keyboard. Keep the
+    // selected row in view even after a change in screen size.
+    list.scrollTop = place.top
+    const dialog = list.closest("dialog")
+    if (dialog) dialog.scrollTop = place.dialogTop
+    row.focus({ preventScroll: true })
+    row.scrollIntoView({ block: "nearest" })
+  }, [visible, place])
   useLayoutEffect(() => () => {
     request.current?.abort()
     request.current = null
@@ -37,6 +54,7 @@ export function MessageSearchDialog({ client, threadId, projectId, projectRevisi
   const field = sharedInput(edit, report)
   const invalidate = () => {
     cancel()
+    remember(undefined)
     setPages([])
   }
   async function read(kind: "find" | "open", perform: (signal: AbortSignal) => Promise<void>) {
@@ -69,9 +87,13 @@ export function MessageSearchDialog({ client, threadId, projectId, projectRevisi
   })
   const open = (hit: MessageMatch) => read("open", async signal => {
     const history = await client.matchedPage(threadId, projectId, hit, signal)
-    if (!signal.aborted) select(hit, history)
+    if (signal.aborted) return
+    const list = results.current
+    remember({ seq: hit.seq, top: list?.scrollTop ?? 0, dialogTop: list?.closest("dialog")?.scrollTop ?? 0 })
+    select(hit, history)
   })
 
+  if (!visible) return null
   return (
     <Dialog title={t("Search messages")} className="pt-find-dialog" close={() => { cancel(); close() }}>
       <form className="pt-stack compact" onSubmit={event => {
@@ -114,9 +136,10 @@ export function MessageSearchDialog({ client, threadId, projectId, projectRevisi
       {page && (
         <>
           {page.items.length ? (
-            <div className="pt-card pt-scroll pt-find-results" key={page.checked}>
+            <div ref={results} className="pt-card pt-scroll pt-find-results" key={page.checked}>
               {page.items.map(hit => (
                 <button type="button" className="pt-item pt-search-hit" key={hit.seq} title={t("Open message")}
+                  aria-current={place?.seq === hit.seq ? true : undefined}
                   disabled={!!working} onClick={() => void open(hit)}>
                   <span>
                     <small><bdi>{hit.author}</bdi> · {new Date(hit.created).toLocaleString()}</small>

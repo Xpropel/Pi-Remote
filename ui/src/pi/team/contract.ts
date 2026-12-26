@@ -75,7 +75,8 @@ const checks: Partial<{ [K in Operation]: Validate<K> }> = {
   login: (data, c) => credential(data.session, credentialKinds.session, c.team),
   logins: data => unique(data.items) && data.items.filter(row => row.current).length === 1,
   revokeLogin: (data, c) => data.id === c.params.sessionId,
-  join: (data, c) => credential(data.key, credentialKinds.member, c.team),
+  join: (data, c) => credential(data.key, credentialKinds.member, c.team) &&
+    typeof c.body?.name === "string" && data.name.normalize("NFKC").toLowerCase() === c.body.name.trim().normalize("NFKC").toLowerCase(),
   me: ({ team, member }, c) => team.id === c.team && member.id === c.account?.id &&
     member.revision === c.account.revision && member.role === c.account.role,
   projects: (data, c) => {
@@ -181,6 +182,9 @@ const checks: Partial<{ [K in Operation]: Validate<K> }> = {
   },
   members: (data, c) => pageValid(data, c) && unique(data.items) &&
     data.items.filter(row => row.role === "admin" && row.active && row.activated).length <= data.administrators,
+  member: ({ member, asOf }, c) => member.id === c.params.memberId &&
+    (!member.activated || member.active) && (member.active || !member.grantCount) &&
+    (member.expires === null || (member.active && !member.activated && member.expires > asOf)),
   grants: (data, c) => data.member.id === c.params.memberId && pageValid(data, c) && unique(data.items) &&
     data.items.every(row => grant(row, c.query.access !== "granted")),
   grant: (data, c) => data.member.id === c.params.memberId && data.project.id === c.params.projectId &&
@@ -206,7 +210,13 @@ const checks: Partial<{ [K in Operation]: Validate<K> }> = {
       (labels.includes("denied") && row.action.startsWith("deny_")) || labels.includes(row.action) ||
       (term && [row.actor, row.action, row.targetName, row.relatedMember].some(value => value && searchKey(value).includes(term))))
   },
-  invite: (data, c) => credential(data.code, credentialKinds.invite, c.team) &&
+  checkInvitation: ({ memberId, invalid }, c) => {
+    const choices = c.body?.initialGrants
+    return memberId === c.account?.id && objectValue(choices) &&
+      new Set(invalid).size === invalid.length && invalid.every(id => Object.hasOwn(choices, id))
+  },
+  invite: (data, c) => data.memberRevision === 1 &&
+    (data.code === null || credential(data.code, credentialKinds.invite, c.team)) &&
     data.grantCount === Object.keys(c.body?.initialGrants ?? {}).length &&
     typeof c.body?.name === "string" && data.name === c.body.name.trim().normalize("NFC"),
   editMember: ({ id, memberRevision, changed, version, invitation }, c) => {
@@ -220,9 +230,11 @@ const checks: Partial<{ [K in Operation]: Validate<K> }> = {
       if (edited !== changed && (edited || !account)) return false
     }
     return !invitation || (changed && objectValue(account) && account.active === true && invitation.id === id &&
+      invitation.memberRevision === memberRevision && invitation.version === version &&
       credential(invitation.code, credentialKinds.invite, c.team))
   },
-  resetMember: (data, c) => data.id === c.params.memberId && credential(data.code, credentialKinds.invite, c.team),
+  resetMember: (data, c) => data.id === c.params.memberId && data.version === Number(c.body?.version) + 1 &&
+    credential(data.code, credentialKinds.invite, c.team),
   registerProject: (data, c) => enrollment(data, c, 1) && typeof c.body?.name === "string" && typeof c.body.device === "string" &&
     data.name === c.body.name.trim().normalize("NFC") && data.device === c.body.device.trim().normalize("NFC"),
   renewProject: (data, c) => data.id === c.params.projectId && enrollment(data, c, Number(c.body?.projectRevision)),

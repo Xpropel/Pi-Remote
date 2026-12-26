@@ -333,7 +333,7 @@ test("a failed result and failed disconnect transaction recover without a repeat
   const replacement = await f.connect(p.key, true);
   assert.equal((await f.owner.call("tasks/" + first.id)).state, "running");
   assert.equal((await f.owner.call("projects/" + p.id)).project.online, false);
-  await f.owner.call("admin/invitations", { ...await f.owner.guard(), name: "Recovered" });
+  await f.owner.invite("Recovered");
   await claim(replacement, next.id);
   const stopped = await f.owner.call("tasks/" + first.id);
   assert.equal(stopped.state, "interrupted");

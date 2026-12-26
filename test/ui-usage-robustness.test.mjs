@@ -26,6 +26,8 @@ import {
   weekdayOfDayKey,
 } from "../ui/src/pi/usage/format.ts"
 import { USAGE_UNAVAILABLE, usageStatus } from "../ui/src/pi/usage/activityStatus.ts"
+import { QueryClient } from "../ui/src/relay/data/queryClient.ts"
+import { ComputerUsage } from "../ui/src/relay/data/computerUsage.ts"
 import { usageDisplay, usageFailure, usageFrameDeviceMatches } from "../ui/src/pi/usage/useUsage.ts"
 import { USAGE_REQUEST_TIMEOUT_MS, USAGE_VIEWER_TIMEOUT_MS } from "../ui/src/pi/usage/types.ts"
 
@@ -281,4 +283,93 @@ test("aggregates outside the schema or representable calendar never replace a pr
     assert.equal(rejected.stale, true)
     assert.equal(rejected.snapshot, good.snapshot)
   }
+})
+
+test("usage reopens conditionally within one login and scope and always requests a full manual refresh", async t => {
+  const frames = []
+  const socket = { readyState: 1, send(raw) { frames.push(JSON.parse(raw)) } }
+  const client = new QueryClient()
+  t.after(() => client.disconnect())
+  const connect = () => client.connect(socket, { acceptsFrame: () => true })
+  const answer = data => {
+    const frame = frames.at(-1)
+    assert.equal(client.receive(socket, { type: "result", op: frame.op, id: frame.id, ok: true, data }), true)
+  }
+  const deviceId = "dev-usage", accessRevision = "ab".repeat(16)
+  const data = { available: true, deviceId, snapshotId: "cd".repeat(16), receivedAt: 123, stale: false, snapshot: snapshotOf([]) }
+  const read = () => client.usage.read(deviceId, { accessRevision })
+  connect()
+  const first = read()
+  assert.deepEqual(frames.at(-1).params, { deviceId, accessRevision })
+  answer(data)
+  const good = await first
+  assert.equal(client.usage.peek(deviceId, accessRevision), good)
+  assert.equal(client.usage.peek("another", accessRevision), undefined)
+  assert.equal(client.usage.peek(deviceId, "12".repeat(16)), undefined)
+  const second = read()
+  assert.deepEqual(frames.at(-1).params, { deviceId, accessRevision, ifSnapshotId: data.snapshotId })
+  const { snapshot, ...version } = data
+  answer({ ...version, receivedAt: 124, stale: true, unchanged: true })
+  const verified = await second
+  assert.equal(verified.snapshot, snapshot)
+  assert.equal(verified.stale, true)
+  assert.equal(verified.receivedAt, 124)
+  assert.equal("unchanged" in verified, false)
+  const force = client.usage.read(deviceId, { accessRevision, force: true })
+  assert.deepEqual(frames.at(-1).params, { deviceId, accessRevision, force: true })
+  answer({ ...data, snapshotId: "ef".repeat(16) })
+  assert.equal((await force).snapshotId, "ef".repeat(16))
+  client.retireHistory("another")
+  assert.ok(client.usage.peek(deviceId, accessRevision))
+  client.retireHistory(deviceId)
+  assert.equal(client.usage.peek(deviceId, accessRevision), undefined)
+  const fresh = read()
+  assert.deepEqual(frames.at(-1).params, { deviceId, accessRevision })
+  answer(data)
+  await fresh
+  connect()
+  assert.equal(client.usage.peek(deviceId, accessRevision), undefined)
+})
+
+test("a conditional hit overtaken by a refresh fetches one full report and never combines mismatched bodies", async () => {
+  const requests = []
+  const client = new ComputerUsage(params => new Promise(resolve => requests.push({ params, resolve })))
+  const deviceId = "dev-usage", accessRevision = "ab".repeat(16)
+  const version = { deviceId, available: true, receivedAt: 123, snapshotId: "22".repeat(16), stale: false }
+  const saved = { ...version, snapshot: snapshotOf([]) }
+  const changed = { ...version, snapshotId: "33".repeat(16), receivedAt: 456, snapshot: snapshotOf([usageDay("2026-10-25")]) }
+  const first = client.read(deviceId, { accessRevision })
+  requests[0].resolve(saved)
+  await first
+  const conditional = client.read(deviceId, { accessRevision })
+  const refresh = client.read(deviceId, { accessRevision, force: true })
+  requests[2].resolve(changed)
+  await refresh
+  requests[1].resolve({ ...version, unchanged: true })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(requests.length, 4)
+  assert.deepEqual(requests[3].params, { deviceId, accessRevision })
+  requests[3].resolve(changed)
+  assert.equal((await conditional).snapshot, changed.snapshot)
+  assert.equal(client.peek(deviceId, accessRevision), changed)
+  const cancelled = client.read(deviceId, { accessRevision })
+  client.clear()
+  requests[4].resolve({ ...version, unchanged: true })
+  await assert.rejects(cancelled, { name: "AbortError" })
+  assert.equal(requests.length, 5, "scope retirement must not start an unconditioned read")
+  assert.equal(client.peek(deviceId, accessRevision), undefined)
+})
+
+test("unverified access and malformed reports cannot seed a usage cache or a misleading retry", async () => {
+  const deviceId = "dev-usage", accessRevision = "aa".repeat(16)
+  const data = { deviceId, available: true, receivedAt: 123, snapshotId: "11".repeat(16), stale: false, snapshot: snapshotOf([]) }
+  const previous = usageDisplay(data, deviceId)
+  const access = usageFailure("access", previous)
+  assert.equal(access.snapshot, null)
+  const status = usageStatus(access, deviceId, false)
+  assert.equal(status.canRefresh, false)
+  assert.match(status.unavailable.title, /session access/i)
+  const client = new ComputerUsage(async () => ({ ...data, snapshot: { ...data.snapshot, summary: null } }))
+  assert.equal(usageDisplay(await client.read(deviceId, { accessRevision }), deviceId).reason, "invalid")
+  assert.equal(client.peek(deviceId, accessRevision), undefined)
 })

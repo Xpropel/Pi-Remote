@@ -4109,5 +4109,18 @@ export const ZH_CN: Record<string, string> = {
   "Save session policy": "保存会话策略",
   "Remove leading and trailing spaces.": "请去掉命令开头和结尾的空格。",
   "Inaccessible task copies cleared": "已清理不再可访问的任务副本",
-  "Admin access is required to start in Ask only mode.": "以“仅提问”模式启动需要管理员权限。"
+  "Admin access is required to start in Ask only mode.": "以“仅提问”模式启动需要管理员权限。",
+  "Remove this project or select it again.": "请移除此项目，或重新选择。",
+  "The member was created. The original invitation code is only shown once.": "成员已创建。最初的邀请码只显示一次。",
+  "This invitation changed. Review the member before issuing another one.": "邀请已变更。请核对成员信息后再重新邀请。",
+  "First sign-in complete": "成员已完成首次登录",
+  "This member key is no longer valid. Claim another key or ask an administrator for a new invitation.": "此成员密钥已失效。请重新领取密钥，或请管理员重新邀请。",
+  "Discard this key from this screen? It stays valid until it expires or you claim another key.": "要从此界面移除密钥吗？密钥在到期或重新领取前仍然有效。",
+  "Waiting for session access": "等待确认会话访问权限",
+  "Connect the computer to verify which sessions count toward usage.": "请连接电脑，以确认哪些会话可以计入用量。",
+  "Previous day": "前一天",
+  "Next day": "后一天",
+  "Go to today": "回到今天",
+  "{0} (device time)": "{0}（设备时间）",
+  "Weeks start on Monday": "每周从周一开始"
 }

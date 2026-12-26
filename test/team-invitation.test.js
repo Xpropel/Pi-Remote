@@ -7,11 +7,10 @@ const { openTeam } = require("../team/database");
 const { opaqueId } = require("../team/access");
 const { limits } = require("../team/protocol/models.mjs");
 
-const choice = (project, bits) => ({ projectRevision: project.revision, bits });
+const choice = (project, bits) => ({ projectRevision: project.revision, ownerId: project.owner?.id ?? null, bits });
 const grants = (...pairs) => Object.fromEntries(pairs.map(([project, bits]) => [project.id, choice(project, bits)]));
-const invite = async (f, name, initialGrants) => f.owner.call("admin/invitations", {
-  ...await f.owner.guard(), name, initialGrants,
-});
+const request = (account, name, initialGrants) => ({ proof: account.key, operationId: opaqueId(), name, initialGrants });
+const invite = (f, name, initialGrants) => f.owner.invite(name, initialGrants);
 const claim = (f, ticket, status) => f.anonymous("auth/claims", { name: ticket.name, code: ticket.code }, status);
 const renewal = async (f, id) => f.owner.call("admin/members/" + id + "/invitations", await f.owner.guard(id));
 const current = (f, id) => f.owner.call("admin/members/" + id + "/grants");
@@ -36,9 +35,7 @@ test("an invitation activates exactly the selected access on one first sign-in, 
   const owner = await f.connect(f.owner.session);
   await owner.watch(board.id);
   const settings = await f.owner.guard();
-  const issued = await f.owner.exchange("admin/invitations", {
-    ...settings, name: "Nia", initialGrants: grants([board, 35], [desk, 7]),
-  });
+  const issued = await f.owner.exchange("admin/invitations", request(f.owner, "Nia", grants([board, 35], [desk, 7])));
   const ticket = issued.data;
   assert.equal(ticket.grantCount, 2);
   const access = await current(f, ticket.id);
@@ -72,6 +69,175 @@ test("an invitation activates exactly the selected access on one first sign-in, 
   assert(!JSON.stringify(events).includes(ticket.code));
 });
 
+test("independent administrators can invite at once even when another account activates during review", async t => {
+  const f = await service(t);
+  const board = await f.project("Shared");
+  const admins = [f.owner];
+  for (let i = 1; i < 4; i++) {
+    const next = await f.member("Manager " + i);
+    await f.owner.edit(next.member.id, {}, { role: "admin" });
+    admins.push(await f.login(next.key));
+  }
+  const waiting = await f.owner.invite("Pending");
+  const selected = grants([board, 7]);
+  const requests = admins.map((admin, i) => request(admin, "Invitee " + i, selected));
+  const op = opaqueId();
+  // IDs are local to an issuing account. Another account cannot claim
+  // someone else's receipt by using the same client-generated ID.
+  requests.forEach(body => { body.operationId = op; });
+  const snapshots = await Promise.all(admins.map(admin =>
+    admin.call("admin/invitations/check", { initialGrants: selected })));
+  const activated = await f.login((await claim(f, waiting)).key);
+  const results = await Promise.all(admins.map((admin, i) => admin.exchange("admin/invitations", requests[i])));
+  assert.equal(new Set(results.map(r => r.data.id)).size, admins.length);
+  assert.equal(new Set(results.map(r => r.data.version)).size, admins.length);
+  for (const [i, result] of results.entries()) {
+    assert.deepEqual(result.receipt, { operationId: op, resourceId: result.data.id, replayed: false });
+    assert(result.data.version > snapshots[i].version);
+    assert.equal(result.data.memberRevision, 1);
+    assert.equal(result.data.grantCount, 1);
+  }
+  const memberId = results[0].data.id;
+  await activated.call("admin/members/" + memberId, undefined, 403);
+  await activated.call("admin/invitations/check", { initialGrants: selected }, 403);
+  await admins[1].call("admin/invitations", { ...requests[0], proof: admins[1].key }, 409);
+  await f.owner.call("admin/invitations", { ...requests[0], proof: admins[1].key }, 403);
+  await f.owner.edit(admins[1].member.id, {}, { role: "member" });
+  await admins[1].call("admin/invitations", requests[1], 401);
+  await admins[1].call("admin/invitations/check", { initialGrants: selected }, 401);
+  await admins[1].call("admin/members/" + memberId, undefined, 401);
+  const account = await f.login(admins[1].key);
+  await account.call("admin/invitations", requests[1], 403);
+});
+
+test("a lost creation receipt can be recovered after restart without storing, returning or rotating its code", async t => {
+  let f = await service(t);
+  const board = await f.project("Destination");
+  const alternative = await f.project("Alternative");
+  const body = request(f.owner, "New account", grants([board, 7]));
+  const responses = await Promise.all(Array.from({ length: 4 }, () => f.owner.exchange("admin/invitations", body)));
+  const first = responses.find(r => !r.receipt.replayed);
+  assert.equal(responses.filter(r => !r.receipt.replayed).length, 1);
+  const ticket = first.data;
+  const expected = { ...ticket, code: null, expires: null };
+  assert(ticket.code);
+  assert.equal(new Set(responses.map(r => r.requestId)).size, 4);
+  for (const response of responses.filter(r => r.receipt.replayed)) assert.deepEqual(response.data, expected);
+  const read = () => f.owner.call("admin/members/" + ticket.id);
+  const pending = await read();
+  assert.equal(pending.member.revision, ticket.memberRevision);
+  assert.equal(pending.member.expires, ticket.expires);
+  assert.equal(pending.member.activated, false);
+  assert.equal(pending.member.grantCount, 1);
+  assert(!JSON.stringify(pending).includes(ticket.code));
+  const candidate = await claim(f, ticket);
+  await f.app.close();
+  const saved = openTeam(f.dir);
+  try {
+    const row = saved.one("SELECT * FROM invitations WHERE subject=?", ticket.id);
+    assert(row);
+    assert(!JSON.stringify(row).includes(ticket.code));
+  } finally { saved.close(); }
+  f = await service(t, f);
+  const retry = async () => {
+    const result = await f.owner.exchange("admin/invitations", body);
+    assert.deepEqual(result.data, expected);
+    assert.deepEqual(result.receipt, { operationId: body.operationId, resourceId: ticket.id, replayed: true });
+  };
+  await retry();
+  for (const changes of [
+    { name: "Different" }, { initialGrants: grants([board, 35]) }, { initialGrants: grants([alternative, 7]) },
+    { initialGrants: grants([{ ...board, owner: null }, 7]) }, { initialGrants: undefined }, { operationId: opaqueId() },
+  ]) await f.owner.call("admin/invitations", { ...body, ...changes }, 409);
+  assert.equal((await read()).version, pending.version);
+  await f.owner.call("admin/invitations", { ...body, proof: undefined }, 403);
+  await f.login(candidate.key);
+  await retry();
+  const accepted = await read();
+  assert.equal(accepted.member.activated, true);
+  assert.equal(accepted.member.expires, null);
+  assert.equal(accepted.member.revision, pending.member.revision + 1);
+  const audit = await f.owner.call("admin/audit?q=" + ticket.id);
+  assert.equal(audit.items.filter(row => row.action === "invite").length, 1);
+  await renewal(f, ticket.id);
+  await f.owner.call("admin/invitations", body, 409);
+  await f.anonymous("auth/sessions", { key: candidate.key }, 401);
+});
+
+test("a batched preview is advisory and only commits active, unchanged destinations under the observed contact", async t => {
+  const f = await service(t);
+  const p = await f.project("A");
+  const q = await f.project("B");
+  const r = await f.project("C");
+  const body = request(f.owner, "At risk", grants([p, 7], [q, 35], [r, 1]));
+  const check = () => f.owner.call("admin/invitations/check", { initialGrants: body.initialGrants });
+  const snapshot = await check();
+  assert.deepEqual(snapshot.invalid, []);
+  assert.equal(snapshot.memberId, f.owner.member.id);
+  const owner = async ownerId => f.owner.call("admin/projects/" + p.id, {
+    ...await f.owner.guard(), projectRevision: 1, ownerId,
+  }, 200, "PATCH");
+  await owner(null);
+  await f.owner.call("admin/invitations", body, 409);
+  assert.deepEqual((await check()).invalid, [p.id]);
+  await f.owner.call("admin/projects/" + q.id, { ...await f.owner.guard(), projectRevision: 1 }, 200, "DELETE");
+  assert.deepEqual(new Set((await check()).invalid), new Set([p.id, q.id]));
+  assert.deepEqual((await f.owner.call("admin/members?q=At+risk")).items, []);
+  await owner(f.owner.member.id);
+  body.initialGrants = grants([p, 7], [r, 1]);
+  const sent = await f.owner.exchange("admin/invitations", body);
+  await owner(null);
+  await f.owner.call("admin/invitations", { ...body, initialGrants: grants([{ ...p, owner: null }, 7], [r, 1]) }, 409);
+  await f.owner.call("admin/projects/" + p.id, { ...await f.owner.guard(), projectRevision: 1 }, 200, "DELETE");
+  await f.owner.call("admin/invitations", { ...body, initialGrants: grants([r, 1]) }, 409);
+  assert.equal((await current(f, sent.data.id)).member.grantCount, 1);
+});
+
+test("an automatic contact removal within the next edit cannot rebind a receipt to a different owner", async t => {
+  const f = await service(t);
+  const p = await f.project("Shared");
+  const contact = await f.member("Contact");
+  await f.owner.edit(contact.member.id, { [p.id]: 1 });
+  await f.owner.call("admin/projects/" + p.id, {
+    ...await f.owner.guard(), projectRevision: 1, ownerId: contact.member.id,
+  }, 200, "PATCH");
+  const body = request(f.owner, "Distinct", grants([{ ...p, owner: contact.member }, 1]));
+  await f.owner.call("admin/invitations", body);
+  await f.owner.edit(contact.member.id, { [p.id]: 0 });
+  await f.owner.call("admin/invitations", body, 409);
+  body.initialGrants[p.id].ownerId = null;
+  await f.owner.call("admin/invitations", body, 409);
+});
+
+test("activation and code replacement cannot both consume the same pending identity", async t => {
+  const f = await service(t);
+  const p = await f.project("Desk");
+  for (const first of ["login", "renew", "race"]) {
+    const ticket = await f.owner.invite("Join " + first, grants([p, 7]));
+    const candidate = await claim(f, ticket);
+    const guard = await f.owner.guard(ticket.id);
+    const login = () => post(f, "auth/sessions", { key: candidate.key });
+    const reset = () => post(f, "admin/members/" + ticket.id + "/invitations", guard, f.owner.session);
+    const [activated, renewed] = first === "race" ? await Promise.all([login(), reset()]) :
+      first === "login" ? [await login(), await reset()] : [await reset(), await login()].reverse();
+    assert.notEqual(activated.ok, renewed.ok);
+    const { member } = await f.owner.call("admin/members/" + ticket.id);
+    assert.equal(member.revision, ticket.memberRevision + 1);
+    assert.equal(member.activated, activated.ok);
+    if (activated.ok) {
+      assert.equal(renewed.status, 409);
+      assert.equal(member.expires, null);
+      await f.login(candidate.key);
+    } else {
+      assert.equal(activated.status, 401);
+      assert.equal(member.expires, renewed.data.expires);
+      await f.anonymous("auth/sessions", { key: candidate.key }, 401);
+      await f.login((await claim(f, renewed.data)).key);
+    }
+    await claim(f, ticket, 401);
+  }
+});
+
 test("invalid, oversized, mismatched and stale grant sets issue no account, ticket or partial permission", async t => {
   const f = await service(t);
   const a = await f.project("Existing");
@@ -80,31 +246,33 @@ test("invalid, oversized, mismatched and stale grant sets issue no account, tick
   const person = await f.member("Ordinary");
   const guard = await f.owner.guard();
   const name = "Incomplete";
-  const body = { ...guard, name, initialGrants: grants([a, 7]) };
+  const body = request(f.owner, name, grants([a, 7]));
   const malformed = [
-    null, [], { broken: choice(a, 3) }, { [a.id]: 7 }, { [a.id]: { bits: 7 } },
+    null, [], {}, { [a.id]: { projectRevision: 1, bits: 7 } }, { broken: choice(a, 3) }, { [a.id]: 7 }, { [a.id]: { bits: 7 } },
     { [a.id]: { ...choice(a, 7), role: "admin" } }, grants([a, 0]), grants([a, 128]),
     grants([a, 7], [b, 32]), grants([a, 7], [b, 4]), grants([a, -1]),
     Object.fromEntries(Array.from({ length: limits.grantChanges + 1 }, () => [opaqueId(), choice(a, 7)])),
   ];
   for (const initialGrants of malformed) {
     await f.owner.call("admin/invitations", { ...body, initialGrants }, 400);
+    await f.owner.call("admin/invitations/check", { initialGrants }, 400);
   }
+  await f.owner.call("admin/invitations/check", body, 400);
   await f.owner.call("admin/invitations", { ...body, role: "admin" }, 400);
   await f.owner.call("admin/invitations", { ...body, proof: undefined }, 403);
   await person.call("admin/invitations", { ...body, proof: person.key }, 403);
   await f.owner.call("admin/invitations", { ...body, initialGrants: {
-    ...body.initialGrants, [unbound.id]: { projectRevision: 1, bits: 7 },
+    ...body.initialGrants, [unbound.id]: { projectRevision: 1, ownerId: null, bits: 7 },
   } }, 404);
   await f.owner.call("admin/invitations", { ...body, initialGrants: {
-    ...body.initialGrants, [b.id]: { projectRevision: b.revision + 1, bits: 7 },
+    ...body.initialGrants, [b.id]: { ...choice(b, 7), projectRevision: b.revision + 1 },
   } }, 409);
   assert.equal((await f.owner.guard()).version, guard.version);
   assert.deepEqual((await f.owner.call("admin/members?q=" + name)).items, []);
   assert.deepEqual((await f.owner.call("admin/audit?q=invite_grant")).items, []);
   await f.owner.call("admin/projects/" + a.id, { ...guard, projectRevision: a.revision }, 200, "DELETE");
-  await f.owner.call("admin/invitations", body, 409);
-  await f.owner.call("admin/invitations", { ...body, ...await f.owner.guard() }, 404);
+  await f.owner.call("admin/invitations", body, 404);
+  await f.owner.call("admin/invitations", { ...body, ...await f.owner.guard() }, 400);
   assert.deepEqual((await f.owner.call("admin/members?q=" + name)).items, []);
   const empty = await invite(f, name);
   assert.equal(empty.grantCount, 0);
@@ -116,7 +284,7 @@ test("concurrent invitations and candidate claims cannot combine grants or repla
   const p = await f.project("One");
   const q = await f.project("Two");
   const name = "One account";
-  const shared = { ...await f.owner.guard(), name };
+  const shared = request(f.owner, name);
   const submissions = await Promise.all([p, q].map(project => post(f, "admin/invitations",
     { ...shared, initialGrants: grants([project, 3]) }, f.owner.session)));
   assert.deepEqual(submissions.map(r => r.status).sort(), [200, 409]);
@@ -151,6 +319,7 @@ test("an expired invitation confers no access and renewal preserves only the adm
   await f.anonymous("auth/sessions", { key: first.key }, 401);
   const second = await claim(f, ticket);
   now = ticket.expires;
+  assert.equal((await f.owner.call("admin/members/" + ticket.id)).member.expires, null);
   await f.anonymous("auth/sessions", { key: second.key }, 401);
   await claim(f, ticket, 401);
   assert.equal((await f.owner.call("projects/" + p.id)).project.reviewerAvailable, false);
@@ -168,7 +337,7 @@ test("permission changes invalidate an outstanding candidate and disabling the a
   const f = await service(t, undefined, { requireAdminProof: false });
   const p = await f.project("Production");
   const ticket = await f.owner.call("admin/invitations", {
-    version: (await f.owner.guard()).version, name: "Unclaimed", initialGrants: grants([p, 127]),
+    operationId: opaqueId(), name: "Unclaimed", initialGrants: grants([p, 127]),
   });
   const candidate = await claim(f, ticket);
   await f.owner.edit(ticket.id, { [p.id]: 1 });
@@ -201,9 +370,7 @@ test("project revocation and worker replacement cannot transfer invitation grant
   assert.deepEqual((await active.call("projects")).items.map(p => [p.id, p.bits]), [[c.id, 1]]);
   assert.equal((await current(f, ticket.id)).member.grantCount, 1);
   await active.call("projects/" + b.id, undefined, 404);
-  await f.owner.call("admin/invitations", {
-    ...await f.owner.guard(), name: "Stale workspace", initialGrants: grants([b, 127]),
-  }, 409);
+  await f.owner.invite("Stale workspace", grants([b, 127]), 409);
 });
 
 test("a failing invitation audit transaction leaves no partial user or outstanding grant", async t => {
@@ -215,7 +382,7 @@ test("a failing invitation audit transaction leaves no partial user or outstandi
   const f = await service(t, setup);
   const p = await f.project("Critical");
   const guard = await f.owner.guard();
-  await f.owner.call("admin/invitations", { ...guard, name: "Atomic", initialGrants: grants([p, 7]) }, 503);
+  await f.owner.invite("Atomic", grants([p, 7]), 503);
   assert.equal((await f.owner.guard()).version, guard.version);
   assert.deepEqual((await f.owner.call("admin/members?q=Atomic")).items, []);
   await f.app.close();
@@ -238,7 +405,7 @@ test("the enrollment filter has a separate cursor and a maximum invitation remai
         const enabled = n < limits.grantChanges;
         db.run("INSERT INTO projects(id,device,name,active,revision,host_hash) VALUES(?,?,?,1,1,?)",
           id, "Desk " + String(n).padStart(3, "0"), "Task", enabled ? opaqueId() : null);
-        if (enabled) selected[id] = { bits: n % 2 ? 7 : 1, projectRevision: 1 };
+        if (enabled) selected[id] = { bits: n % 2 ? 7 : 1, projectRevision: 1, ownerId: null };
       }
     });
   } finally { db.close(); }
@@ -253,6 +420,13 @@ test("the enrollment filter has a separate cursor and a maximum invitation remai
   await f.owner.call(path + "?enrolled=false", undefined, 400);
   await f.owner.call(path + "?enrolled=true&before=" + all.page.next, undefined, 400);
   await f.owner.call(path + "?before=" + head.page.next, undefined, 400);
+  assert(Buffer.byteLength(JSON.stringify({ initialGrants: selected })) < 200 * 1024);
+  const audit = async () => (await f.owner.call("admin/audit")).items.map(row => row.seq);
+  const before = await audit();
+  const checked = await f.owner.call("admin/invitations/check", { initialGrants: selected });
+  assert.deepEqual(checked.invalid, []);
+  assert.equal(checked.version, head.version);
+  assert.deepEqual(await audit(), before);
   const invitee = await invite(f, "Roster", selected);
   assert.equal(invitee.grantCount, limits.grantChanges);
   const account = await f.login((await claim(f, invitee)).key);
@@ -283,9 +457,7 @@ test("a demoted issuer's unclaimed invitations cannot survive demotion and a lat
   const account = await f.member("Issuer");
   await f.owner.edit(account.member.id, {}, { role: "admin" });
   const issuer = await f.login(account.key);
-  const invitee = await issuer.call("admin/invitations", {
-    ...await issuer.guard(), name: "Potential member", initialGrants: grants([p, 127]),
-  });
+  const invitee = await issuer.invite("Potential member", grants([p, 127]));
   const candidate = await claim(f, invitee);
   await f.owner.edit(account.member.id, {}, { role: "member" });
   await f.owner.edit(account.member.id, {}, { role: "admin" });

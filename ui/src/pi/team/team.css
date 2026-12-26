@@ -366,6 +366,7 @@
 .pt-title-search svg { color: var(--pt-muted); margin-inline-end: 5px; }
 .pt-title-search:hover svg { color: var(--pt-brand); }
 .pt-transcript { overflow-anchor: none; }
+.pt-transcript:focus-visible { outline: 2px solid var(--pt-brand); outline-offset: -2px; }
 /* Keep navigation outside text, gap controls and the message send target. */
 .pt-link.pt-latest { flex-shrink: 0; padding-inline: 12px; border-radius: 20px; background: var(--pt-tint); }
 .pt-thread, .pt-compose { width: min(100%,800px); margin: 0 auto; padding: 16px 24px; }
@@ -384,6 +385,7 @@
   background: var(--cw-bg);
 }
 .pt-found-actions .pt-link { min-height: 44px; text-align: start; }
+.pt-return-results { min-width: 44px; }
 .pt-found-actions .pt-icon { width: 44px; height: 44px; }
 .pt-found mark, .pt-search-hit mark {
   color: var(--cw-text);
@@ -464,6 +466,8 @@
   .pt-title-search { min-height: 44px; }
   .pt-link.pt-latest { width: 44px; height: 44px; border-radius: 50%; }
   .pt-latest span { display: none; }
+  .pt-found-actions { gap: 6px; }
+  .pt-return-results span { display: none; }
   .pt-project { grid-template-columns: minmax(0,1fr); grid-template-rows: minmax(0,1fr); }
   .pt-side { border: none; }
   .pt-compose, .pt-thread { padding-inline: 15px; }
@@ -544,7 +548,22 @@
 .pt-find-results { min-height: min(125px, 24dvh); margin-block: 12px 6px; }
 .pt-search-hit small { margin: 0 0 6px; white-space: normal; }
 .pt-search-hit { overflow-wrap: anywhere; line-height: 1.5; }
+.pt-search-hit[aria-current="true"] { background: var(--pt-tint); }
+.pt-app :is(.pt-found-actions button, .pt-search-hit):focus-visible { outline-offset: -2px; }
 .pt-find-dialog p { margin-top: 12px; }
+/* In landscape or above a keyboard the results pane may be shorter than
+   one match. Give the dialog a single scrollbar and keep Close in reach. */
+@container team (max-height: 480px) {
+  .pt-find-dialog[open] { display: block; overflow-y: auto; padding-block: 8px; scroll-padding-top: 54px; }
+  .pt-find-dialog > .pt-row {
+    position: sticky;
+    top: -8px;
+    z-index: 1;
+    background: var(--cw-surface);
+    margin-bottom: 4px;
+  }
+  .pt-find-results { min-height: 0; overflow: visible; }
+}
 .pt-side .pt-pager { gap: 8px; }
 .pt-side .pt-search { background: var(--cw-bg); }
 .pt-grant-pages {

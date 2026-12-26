@@ -30,9 +30,13 @@ function sameRevision(a, b) {
 }
 
 function syncParent(file) {
+  syncDirectory(path.dirname(file));
+}
+
+function syncDirectory(dir) {
   let fd;
   try {
-    fd = fs.openSync(path.dirname(file), "r");
+    fd = fs.openSync(dir, "r");
     fs.fsyncSync(fd);
   } catch (error) {
     const unsupported = ["EINVAL", "ENOTSUP", "ENOSYS", "EISDIR"].includes(error.code) ||
@@ -104,4 +108,4 @@ function removedEntries(entries, isDeleted) {
   return removed;
 }
 
-module.exports = { readMetadata, writeMetadata, writeText, sameRevision, syncParent, ensureParent, removedEntries };
+module.exports = { readMetadata, writeMetadata, writeText, sameRevision, syncParent, syncDirectory, ensureParent, removedEntries };

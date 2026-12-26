@@ -16,6 +16,8 @@ const usage = `Pi Remote · private team
   npm run team -- recover --admin NAME [--out NEW_FILE]
   npm run team -- backup  --out NEW_FILE
   npm run team -- restore --from BACKUP --admin NAME --data NEW_DIR [--out NEW_FILE]
+  npm run team -- cleanup [--state rejected|missed|failed|interrupted ...] [--before YYYY-MM-DD]
+                          [--check | --confirm PLAN]
   npm run team -- enroll  --server URL --host-dir NEW_DIR [--code-file FILE]
                           [--root FOLDER --share RELATIVE_FILE ...] [--require-approval] [--grant-owner]
                           [--confirm PROJECT_ID]
@@ -27,6 +29,7 @@ const usage = `Pi Remote · private team
   npm run team -- snapshots --host-dir DIR --clear [--check | --confirm CHANGE_ID]
 
 Use --data DIR to override ~/.pi-remote-team for server commands.
+Cleanup previews inaccessible task copies offline. Back up the team, then confirm the exact plan to clear their text.
 Paste the enrollment code at the hidden terminal prompt. Automation requires a private --code-file.
 --grant-owner grants all project permissions and names the requesting administrator as project owner.
 Snapshots replace the whole shared file list. Review --check before using --confirm.
@@ -38,6 +41,7 @@ const allowed = {
   recover: "data admin out",
   backup: "data out",
   restore: "data admin out from",
+  cleanup: "data state before check confirm",
   enroll: "server code-file root host-dir share require-approval grant-owner confirm resume",
   host: "host-dir model check",
   snapshots: "host-dir root share clear check confirm",
@@ -49,7 +53,7 @@ function options(command, args) {
   try {
     const { values } = parseArgs({ args, allowNegative: true, options: Object.fromEntries(names.map(name => [name, {
       type: ["require-approval","grant-owner","check","trust-proxy","clear","resume"].includes(name) ? "boolean" : "string",
-      multiple: ["share","allow-origin"].includes(name),
+      multiple: ["share","allow-origin","state"].includes(name),
     }])) });
     check(Object.values(values).every(v => v !== ""), "usage");
     return values;
@@ -250,6 +254,13 @@ async function main([command, ...args]) {
     console.log("Team database backed up. Keep this file private.");
     return;
   }
+  if (command === "cleanup") {
+    check(!(o.check && o.confirm), "usage");
+    const { cleanupTeam } = require("../team/cleanup");
+    const result = cleanupTeam(dir, { before: o.before, states: o.state, confirm: o.confirm });
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
   if (command === "serve") {
     const { startTeamServer } = require("../team/server");
     const { loadTeamConfig } = require("../team/config");
@@ -323,7 +334,11 @@ if (require.main === module) {
       pi_check_failed: "Could not read Pi's offline model catalog. Check the team Pi profile.",
       pi_required: "Install Pi 1.10.0 or newer via npm on the host.",
       node_upgrade: "Use a Node.js release supported by the installed Pi version.",
-      LOCK_BUSY: "Stop the team service before offline recovery.",
+      LOCK_BUSY: "Stop the team service before offline maintenance.",
+      cleanup_filter: "Select eligible task states once each and use a valid UTC date in YYYY-MM-DD format.",
+      stale_cleanup: "The selection changed or the plan does not match. Check again before clearing any text.",
+      pending_journal: "A SQLite journal is still present. Keep it intact. Start the team service and stop it cleanly before trying again.",
+      unsupported_database: "Use the matching service version and take a backup before upgrading. Cleanup requires schema v5.",
       not_initialized: "Run npm run team -- init with your team and administrator names.",
       wrong_team: "Check the team address and project enrollment code.",
       enrollment_pending: "Keep the private host directory. Run enroll --server URL --host-dir DIR --resume to confirm the result.",

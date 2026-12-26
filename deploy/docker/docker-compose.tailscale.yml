@@ -18,6 +18,8 @@ services:
       PI_REMOTE_REQUIRE_ADMIN_FOR_STT: ${PI_REMOTE_REQUIRE_ADMIN_FOR_STT:-0}
       PI_REMOTE_ALLOW_BASH: ${PI_REMOTE_ALLOW_BASH:-1}
       PI_REMOTE_ALLOW_SHELL: ${PI_REMOTE_ALLOW_SHELL:-1}
-    ports:
+    # Requires Compose 2.24.4+. The default merge would retain the
+    # original LAN port alongside loopback when switching an existing .env.
+    ports: !override
       - "127.0.0.1:${PI_REMOTE_VIEWER_PORT:-7002}:7002"
       - "127.0.0.1:${PI_REMOTE_LOCAL_PORT:-7001}:7001"

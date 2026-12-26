@@ -99,10 +99,13 @@ test("deploy/attach.cjs size reduction, deploy/lib modules, and 100% export pari
   assert.ok(libFiles.length >= 6);
   for (const runtimeFile of ["relay/access.js", "relay/readiness.js", "relay/protocol.json", "deploy/run-pi-hidden.cjs", "deploy/lib/config-io.cjs", "deploy/lib/sync-profile.cjs", "deploy/lib/diagnostic-text.cjs"]) assert.ok(pushSh.includes(runtimeFile));
   const installerOnly = new Set([
-    "personal-config.cjs", "personal-diagnostics.cjs", "personal-folders.cjs", "personal-move.cjs", "personal-network.cjs", "personal-runtime.cjs", "personal-web.cjs", "web-releases.cjs",
+    "personal-config.cjs", "personal-data.cjs", "personal-diagnostics.cjs", "personal-folders.cjs", "personal-move.cjs", "personal-network.cjs", "personal-runtime.cjs", "personal-web.cjs", "web-releases.cjs",
   ]);
   for (const file of libFiles) {
-    if (installerOnly.has(file)) continue;
+    if (installerOnly.has(file)) {
+      assert.ok(!pushSh.includes(`deploy/lib/${file}`), `keep server-only helper ${file} out of the device kit`);
+      continue;
+    }
     assert.ok(pushSh.includes(`deploy/lib/${file}`), `push.sh kit_files must include deploy/lib/${file}`);
   }
 });

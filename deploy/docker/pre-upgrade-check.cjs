@@ -1,191 +1,156 @@
 "use strict";
-/**
- * Pre-upgrade data check for the Pi-Remote relay.
- *
- * Read-only by design: it never writes, moves or deletes anything (the
- * writability probe uses access(2), not a test file). Run it before
- * replacing the relay -- new Docker image or new release -- to confirm
- * the data directory is intact, so an upgrade never starts on top of a
- * broken accounts index or an unreadable room store.
- *
- * What is a hard failure (exit 1, do not upgrade):
- *   - a data directory that exists but cannot be read or written;
- *   - an accounts/rooms file that cannot be read at all;
- *   - a non-empty JSONL index file without a single parseable record.
- * What is only a warning (exit 0):
- *   - individual unparseable JSONL lines -- the relay loader skips them
- *     the same way (relay/index.js readMap), so they must not block an
- *     upgrade; they are counted and reported for a later look;
- *   - a leftover .relay.lock whose pid is still alive (stop the old
- *     relay first), or low free disk space.
- * Missing directories mean "no data yet" and pass: a first install has
- * nothing to protect.
- *
- * Usage:
- *   node deploy/docker/pre-upgrade-check.cjs [--data-dir <roomsDir>]
- *                                            [--accounts-dir <accountsDir>]
- * Directory resolution matches relay/config.js: explicit flag >
- * PI_REMOTE_DATA_DIR / PI_REMOTE_ACCOUNTS_DIR > <root>/data/rooms and
- * <root>/data/accounts. Inside the Docker deployment the data lives
- * in the container's volume, so run the check there:
- *   docker compose -f deploy/docker/docker-compose.yml exec relay \
- *     node deploy/docker/pre-upgrade-check.cjs
- * In the image layout the defaults already resolve to the volume
- * subdirectories (/app/data/rooms and /app/data/accounts).
- */
+
+// Read-only. Use --data-dir for rooms and --accounts-dir for registrations.
+// A running service can change a catalog during a check. Stop it before
+// the definitive check, backup or upgrade. Never start it to inspect data.
 const fs = require("node:fs");
 const path = require("node:path");
+const { RESTORE_MARKER, BACKUP_MARKER, processActive } = require("../../relay/dirLock.js");
+const { inspectDataFile } = require("../../relay/inspectData.js");
+const { sameRevision } = require("../../relay/metadata.js");
 
 const ROOT = path.resolve(__dirname, "..", "..");
+const counts = { files: 0, bytes: 0, registries: 0, catalogs: 0 };
+const warnings = new Set();
+const failures = new Set();
+let busy = false;
+// An offline copy may be mounted read-only in a throwaway container.
+// Require a complete stopped volume, but do not require write access.
+const offline = process.argv.slice(2).includes("--offline");
 
-function argValue(name) {
-  const i = process.argv.indexOf(name);
-  return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : "";
-}
-
-function resolveDir(flag, envName, fallback) {
-  const raw = argValue(flag) || process.env[envName] || fallback;
-  return path.isAbsolute(raw) ? raw : path.join(ROOT, raw);
-}
-
-const dataDir = resolveDir("--data-dir", "PI_REMOTE_DATA_DIR", path.join("data", "rooms"));
-const accountsDir = resolveDir("--accounts-dir", "PI_REMOTE_ACCOUNTS_DIR", path.join("data", "accounts"));
-
-const failures = [];
-const warnings = [];
-let totalBytes = 0;
-let totalFiles = 0;
-
-function isWritableDir(dir) {
-  try {
-    fs.accessSync(dir, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK);
-    return true;
-  } catch {
-    return false;
+function paths(args) {
+  const parsed = {};
+  let modeSeen = false;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--offline" && !modeSeen) {
+      modeSeen = true;
+      continue;
+    }
+    const name = { "--data-dir": "rooms", "--accounts-dir": "accounts" }[args[i]];
+    const value = args[++i];
+    if (typeof name !== "string" || parsed[name] || !value?.trim() || value.startsWith("--")) return null;
+    parsed[name] = value;
   }
+  const rooms = path.resolve(ROOT, parsed.rooms || process.env.PI_REMOTE_DATA_DIR || "data/rooms");
+  const accounts = path.resolve(ROOT, parsed.accounts || process.env.PI_REMOTE_ACCOUNTS_DIR || "data/accounts");
+  return rooms === accounts ? null : { rooms, accounts };
 }
 
-/** Recursively stat every file under dir; unreadable entries are failures. */
-function walkFiles(dir, out) {
-  let entries;
-  try {
-    entries = fs.readdirSync(dir, { withFileTypes: true });
-  } catch (e) {
-    failures.push(`cannot list directory ${dir}: ${e.message}`);
+function checkLock(dir, label) {
+  const file = path.join(dir, ".relay.lock");
+  const version = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!version) return;
+  if (!version.isFile() || version.size > 4096 || version.nlink !== 1) {
+    failures.add("Cannot verify the " + label + " lock.");
     return;
   }
-  for (const ent of entries) {
-    const p = path.join(dir, ent.name);
-    if (ent.isDirectory()) walkFiles(p, out);
-    else if (ent.isFile()) out.push(p);
+  let owner;
+  try { owner = JSON.parse(fs.readFileSync(file, "utf8").split("\n", 1)[0]); }
+  catch { warnings.add("The " + label + " lock is incomplete. Check the previous service."); }
+  const pid = Number(owner?.pid ?? owner);
+  if (processActive(pid, owner?.birth)) {
+    busy = true;
+    warnings.add("A relay process (pid " + pid + ") still holds the " + label + " directory. Stop it before upgrading.");
   }
 }
 
-/** Parse one JSONL index file the way the relay loader does: count good
- *  records, tolerate (but report) bad lines, fail on unreadable files
- *  and on files with content but zero parseable records. */
-function checkJsonl(file) {
-  let text;
-  try {
-    text = fs.readFileSync(file, "utf8");
-  } catch (e) {
-    failures.push(`cannot read index file ${file}: ${e.message}`);
+function inspect(relative, file) {
+  switch (inspectDataFile(relative, file)) {
+    case "invalid_owner":
+      failures.add("The transcript owner binding cannot be verified. Restore the original profile marker.");
+      break;
+    case "invalid_credentials":
+      failures.add("Registration data is incomplete or invalid. Keep the original files and use a verified backup.");
+      break;
+    case "invalid_catalog":
+      failures.add("A session catalog is incomplete, belongs to another location or has an outstanding journal.");
+      break;
+    case "registry":
+      counts.registries++;
+      break;
+    case "interrupted":
+      counts.registries++;
+      warnings.add("A registration ends with an interrupted activity record. Keep a private backup.");
+      break;
+    case "legacy":
+    case "catalog":
+      counts.catalogs++;
+      break;
+  }
+}
+
+function walk(dir, relative, depth, roots) {
+  const before = fs.lstatSync(dir);
+  if (!before.isDirectory() || depth > 40) {
+    failures.add("A data directory is linked, unreadable or too deeply nested.");
     return;
   }
-  let good = 0;
-  let bad = 0;
-  for (const line of text.split("\n")) {
-    const t = line.trim();
-    if (!t) continue;
-    try {
-      JSON.parse(t);
-      good++;
-    } catch {
-      bad++;
+  fs.accessSync(dir, fs.constants.R_OK | fs.constants.X_OK | (offline ? 0 : fs.constants.W_OK));
+  for (const name of fs.readdirSync(dir)) {
+    const file = path.join(dir, name);
+    if (file === roots.accounts || file === roots.rooms) continue;
+    const entry = fs.lstatSync(file);
+    const child = relative + "/" + name;
+    if (entry.isDirectory()) {
+      walk(file, child, depth + 1, roots);
+    } else if (entry.isFile() && entry.nlink === 1) {
+      fs.accessSync(file, fs.constants.R_OK);
+      counts.files++;
+      counts.bytes += entry.size;
+      inspect(child, file);
+    } else {
+      failures.add("Data contains a link or a non-regular file. Inspect the private volume.");
     }
   }
-  if (bad > 0 && good === 0) {
-    failures.push(`index file ${file} has ${bad} line(s) and none of them parse; treating it as corrupt`);
-  } else if (bad > 0) {
-    warnings.push(`index file ${file} has ${bad} unparseable line(s) (the relay skips them; inspect when convenient)`);
-  }
+  if (!sameRevision(before, fs.lstatSync(dir))) failures.add("Data changed during the check. Check again while stopped.");
 }
 
-function checkLock(dir) {
-  const lock = path.join(dir, ".relay.lock");
-  let raw;
-  try {
-    raw = fs.readFileSync(lock, "utf8");
-  } catch {
-    return; // no lock file: the common case
-  }
-  const firstLine = String(raw).split("\n", 1)[0].trim();
-  let pid = 0;
-  try {
-    const parsed = JSON.parse(firstLine);
-    if (parsed && typeof parsed === "object") pid = Number(parsed.pid);
-    else pid = Number(parsed);
-  } catch {
-    pid = Number(firstLine);
-  }
-  if (Number.isSafeInteger(pid) && pid > 0) {
-    let alive = false;
-    try {
-      process.kill(pid, 0);
-      alive = true;
-    } catch (err) {
-      alive = !!(err && err.code === "EPERM");
-    }
-    if (alive) warnings.push(`a relay process (pid ${pid}) still holds ${dir}; stop it before upgrading`);
-  }
-}
-
-function checkTree(label, dir, { jsonl }) {
-  if (!fs.existsSync(dir)) {
-    console.log(`[check] ${label}: ${dir} does not exist yet (nothing to protect)`);
+function checkTree(roots, label) {
+  const dir = roots[label];
+  if (fs.lstatSync(path.join(path.dirname(dir), RESTORE_MARKER), { throwIfNoEntry: false })) {
+    failures.add("The selected data is part of an unfinished restore.");
     return;
   }
-  if (!isWritableDir(dir)) failures.push(`${label} directory ${dir} is not readable/writable by this user`);
-  const files = [];
-  walkFiles(dir, files);
-  for (const f of files) {
-    try {
-      const st = fs.statSync(f);
-      totalBytes += st.size;
-      totalFiles++;
-      fs.accessSync(f, fs.constants.R_OK);
-    } catch (e) {
-      failures.push(`cannot read file ${f}: ${e.message}`);
-    }
-    if (jsonl && f.endsWith(".jsonl")) checkJsonl(f);
+  if (fs.lstatSync(path.join(path.dirname(dir), BACKUP_MARKER), { throwIfNoEntry: false })) {
+    failures.add("This is an offline backup. Restore it to a separate directory before use.");
+    return;
   }
-  console.log(`[check] ${label}: ${files.length} file(s) under ${dir}`);
+  if (!fs.lstatSync(dir, { throwIfNoEntry: false })) {
+    if (offline) failures.add("Missing " + label + " directory. Verify the selected volume.");
+    else console.log("[check] " + label + " directory is not initialized.");
+    return;
+  }
+  if (!fs.lstatSync(dir).isDirectory()) {
+    failures.add("Expected a regular " + label + " directory.");
+    return;
+  }
+  checkLock(dir, label);
+  walk(dir, label, 0, roots);
+  try {
+    const volume = fs.statfsSync(dir);
+    if (volume.bavail * volume.bsize < counts.bytes) warnings.add("Free space may be insufficient for a backup on the same disk.");
+  } catch { /* Optional capacity estimate. */ }
 }
 
 function main() {
-  console.log(`[check] data directory (rooms):    ${dataDir}`);
-  console.log(`[check] accounts directory:        ${accountsDir}`);
-  checkTree("rooms", dataDir, { jsonl: false });
-  checkTree("accounts", accountsDir, { jsonl: true });
-  checkLock(dataDir);
-
-  try {
-    const free = fs.statfsSync(dataDir).bavail * fs.statfsSync(dataDir).bsize;
-    if (free < totalBytes) {
-      warnings.push(`free disk space (${free} bytes) is smaller than the data size (${totalBytes} bytes); a backup copy would not fit`);
-    }
-  } catch {
-    /* statfs is best-effort only */
+  const roots = paths(process.argv.slice(2));
+  if (!roots) failures.add("Use distinct --data-dir and --accounts-dir directories.");
+  else for (const label of ["rooms", "accounts"]) {
+    try { checkTree(roots, label); }
+    catch { failures.add("Could not inspect " + label + ". Check mounts and file permissions."); }
   }
-
-  console.log(`[check] total data: ${totalFiles} file(s), ${totalBytes} byte(s)`);
-  for (const w of warnings) console.log(`[check] WARNING: ${w}`);
-  if (failures.length) {
-    for (const f of failures) console.error(`[check] FAILURE: ${f}`);
-    console.error("[check] result: STOP -- fix the failures above before upgrading. No data was modified.");
-    process.exit(1);
+  console.log("[check] " + counts.files + " files, " + counts.bytes + " bytes, " +
+    counts.registries + " registration files, " + counts.catalogs + " session catalogs.");
+  for (const message of warnings) console.log("[check] WARNING: " + message);
+  if (busy && offline) failures.add("An offline check requires a stopped relay.");
+  if (failures.size) {
+    for (const message of failures) console.error("[check] FAILURE: " + message);
+    console.error("[check] Stop and resolve these issues before upgrading. No data was modified.");
+    process.exitCode = 1;
+  } else {
+    console.log(busy ? "[check] Preliminary check only. Repeat with the relay stopped." :
+      "[check] Data verification passed. No data was modified.");
   }
-  console.log("[check] result: OK -- safe to upgrade. No data was modified.");
 }
 
 main();

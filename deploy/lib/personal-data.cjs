@@ -1,0 +1,317 @@
+"use strict";
+
+// Offline maintenance only. Never construct an AccountIndex, install
+// packages, start a listener or write to a configured data file here.
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const path = require("node:path");
+const { RESTORE_MARKER, BACKUP_MARKER, acquireDataDirLock, releaseDataDirLock } = require("../../relay/dirLock.js");
+const { sameRevision, syncParent, syncDirectory } = require("../../relay/metadata.js");
+const { inspectDataFile } = require("../../relay/inspectData.js");
+const { readObject } = require("./personal-config.cjs");
+
+const FORMAT = "pi-remote-personal-backup.v1";
+const archiveFlag = FORMAT + "\nUse --restore-backup to prepare a separate data directory.\n";
+const actions = ["backup", "verify-backup", "restore-backup"];
+const sourceNames = ["accounts", "rooms"];
+const digest = /^[a-f0-9]{64}$/;
+const privateFile = { flag: "wx", mode: 0o600, flush: true };
+const privateDir = { mode: 0o700 };
+const messages = {
+  options: "Use one backup operation with its own options. See npm run personal -- --help.",
+  source: "Cannot identify both personal data folders. Check the relay configuration, data paths and permissions.",
+  running: "The personal relay owns this data. Stop the relay and automatic attach before making a backup.",
+  backup_source: "Selected an offline backup. Use --restore-backup to prepare a separate data directory.",
+  destination: "Choose a new directory with an existing parent, outside the source, backup and web folders.",
+  incomplete: "The backup is incomplete or the backup format is not supported.",
+  changed: "Data changed during the operation. Keep the original, stop background writers and use a new destination.",
+  files: "A linked or unsupported data file was found. Use a private directory containing only regular files and folders.",
+  owner: "Cannot verify the account that owns these transcripts. Keep the original profile binding.",
+  credentials: "Registration records could not be verified. Keep the original files and run personal --diagnose.",
+  catalog: "A session database is incomplete or cannot be verified. Keep the original database and any journal together.",
+  integrity: "Backup contents or timestamps differ from the recorded fingerprint. Use a verified copy.",
+  io: "The operation did not finish. Check disk space and file permissions. Keep any unfinished copy private.",
+};
+
+class DataError extends Error {
+  constructor(code) {
+    super(messages[code]);
+    this.name = "PersonalDataError";
+    this.code = code;
+  }
+}
+function fail(code) { throw new DataError(code); }
+
+function options(args, root) {
+  const values = new Map();
+  for (let i = 0; i < args.length; i++) {
+    const match = /^--([a-z-]+)(?:=(.*))?$/.exec(args[i]);
+    if (!match || values.has(match[1])) fail("options");
+    const key = match[1];
+    if (key === "json" && match[2] === undefined) {
+      values.set(key, true);
+      continue;
+    }
+    if (![...actions, "data", "out", "expect"].includes(key)) fail("options");
+    const value = match[2] ?? args[++i];
+    if (!value || value.startsWith("--") || !value.trim() || value.includes("\0")) fail("options");
+    if (key === "expect" && !digest.test(value)) fail("options");
+    values.set(key, key === "expect" ? value : path.resolve(root, value));
+  }
+  const selected = actions.filter(key => values.has(key));
+  const op = selected[0];
+  if (selected.length !== 1 || (values.has("out") !== (op === "restore-backup")) ||
+      (op === "backup" ? values.has("expect") : values.has("data"))) fail("options");
+  return { op, location: values.get(op), data: values.get("data"), out: values.get("out"), expected: values.get("expect") };
+}
+
+function directory(dir, reason) {
+  try {
+    if (fs.lstatSync(dir).isDirectory()) return fs.realpathSync.native(dir);
+  } catch {}
+  fail(reason);
+}
+
+function inside(ancestor, entry) {
+  const rel = path.relative(ancestor, entry);
+  return !rel || (!path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + path.sep));
+}
+
+function outputFolder(file, avoid) {
+  const parent = directory(path.dirname(file), "destination");
+  const target = path.join(parent, path.basename(file));
+  if (avoid.some(dir => inside(dir, target)) || fs.lstatSync(target, { throwIfNoEntry: false })) fail("destination");
+  return target;
+}
+
+function configured(root, env) {
+  let config;
+  try { config = readObject(path.join(root, "relay", "config.json"), "relay/config.json") || {}; }
+  catch { fail("source"); }
+  const locate = (name, setting, variable) => {
+    const value = env[variable] || config[setting] || path.join("data", name);
+    if (typeof value !== "string" || !value.trim()) fail("source");
+    return path.resolve(root, value);
+  };
+  const accounts = locate("accounts", "accountsDir", "PI_REMOTE_ACCOUNTS_DIR");
+  const rooms = locate("rooms", "dataDir", "PI_REMOTE_DATA_DIR");
+  // A private copy must never become a public static asset, even when
+  // a different source was chosen with --data or a web root is a link.
+  const avoid = [accounts, rooms, path.resolve(root, "web"), path.resolve(root, "ui/public")];
+  if (typeof config.webRoot === "string" && config.webRoot) avoid.push(path.resolve(root, config.webRoot));
+  for (const dir of avoid.slice()) {
+    if (fs.existsSync(dir)) avoid.push(fs.realpathSync.native(dir));
+  }
+  return { accounts, rooms, avoid };
+}
+
+function sources(root, data, settings) {
+  const roots = {};
+  for (const name of sourceNames) {
+    roots[name] = directory(data ? path.join(data, name) : settings[name], "source");
+  }
+  if (roots.accounts === roots.rooms || Object.values(roots).some(dir => inside(dir, root))) fail("source");
+  return roots;
+}
+
+function copyFile(file, version, output, buffer, hash) {
+  if (!version.isFile() || version.nlink !== 1 || !Number.isSafeInteger(version.size)) fail("files");
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+  try {
+    if (!sameRevision(version, fs.fstatSync(fd))) fail("changed");
+    const to = output ? fs.openSync(output, "wx", 0o600) : undefined;
+    try {
+      for (let offset = 0; offset < version.size;) {
+        const length = fs.readSync(fd, buffer, 0, Math.min(buffer.length, version.size - offset), offset);
+        if (!length) fail("changed");
+        hash.update(buffer.subarray(0, length));
+        if (output) {
+          for (let written = 0; written < length;) {
+            const amount = fs.writeSync(to, buffer, written, length - written, offset + written);
+            if (!amount) fail("io");
+            written += amount;
+          }
+        }
+        offset += length;
+      }
+      if (output) {
+        // Expiration and idle clocks must not turn old history into new
+        // activity simply because it was moved to a replacement server.
+        const modified = new Date(Math.round(version.mtimeMs));
+        fs.futimesSync(to, modified, modified);
+        fs.fsyncSync(to);
+        if (fs.fstatSync(to).size !== version.size) fail("io");
+      }
+    } finally { if (to !== undefined) fs.closeSync(to); }
+    if (!sameRevision(version, fs.fstatSync(fd)) || !sameRevision(version, fs.lstatSync(file))) fail("changed");
+  } finally { fs.closeSync(fd); }
+}
+
+function inspect(name, file, stats) {
+  const result = inspectDataFile(name, file);
+  if (result?.startsWith("invalid_")) fail(result.slice(8));
+  if (result === "catalog" || result === "legacy") stats.catalogs++;
+  if (result === "interrupted") stats.interrupted++;
+  if (result === "registry" || result === "interrupted") stats.registries++;
+}
+
+// Walk the actual directory. No paths from the manifest are interpreted.
+// Sorted length-delimited metadata and exact bytes cover extra files,
+// missing files, empty directories and changed timestamps. Memory is
+// bounded by one listing per active level and one reusable copy buffer.
+function mirror(roots, dest, { held = false, validate = false, createdAt, versions, statOnly = false }) {
+  const buffer = statOnly ? null : Buffer.allocUnsafe(256 * 1024);
+  const hash = crypto.createHash("sha256").update(JSON.stringify([FORMAT, createdAt]) + "\n");
+  const observe = (name, st) => versions?.update(JSON.stringify(
+    [name, st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs, st.nlink],
+  ) + "\n");
+  const stats = { files: 0, directories: 0, bytes: 0, catalogs: 0, registries: 0, interrupted: 0 };
+  function walk(dir, relative, level) {
+    const before = fs.lstatSync(dir);
+    if (!before.isDirectory() || level > 40) fail("files");
+    observe(relative, before);
+    hash.update(JSON.stringify(["directory", relative]) + "\n");
+    const out = dest && path.join(dest, relative);
+    if (out) fs.mkdirSync(out, privateDir);
+    stats.directories++;
+    for (const name of fs.readdirSync(dir).sort()) {
+      const file = path.join(dir, name);
+      if (held && (file === roots.accounts || file === roots.rooms || (!level && name === ".relay.lock"))) continue;
+      if (name === ".relay.lock" || name.includes("\uFFFD") || name.includes("\\")) fail("files");
+      const child = relative + "/" + name;
+      const version = fs.lstatSync(file);
+      if (version.isDirectory()) {
+        walk(file, child, level + 1);
+        continue;
+      }
+      observe(child, version);
+      if (statOnly) continue;
+      hash.update(JSON.stringify(["file", child, version.size, Math.round(version.mtimeMs)]) + "\n");
+      copyFile(file, version, out && path.join(out, name), buffer, hash);
+      if (validate) inspect(child, file, stats);
+      stats.files++;
+      stats.bytes += version.size;
+      if (!Number.isSafeInteger(stats.bytes)) fail("files");
+    }
+    if (!sameRevision(before, fs.lstatSync(dir))) fail("changed");
+    if (out) syncDirectory(out);
+  }
+  for (const key of sourceNames) walk(roots[key], key, 0);
+  return { ...stats, sha256: hash.digest("hex") };
+}
+
+function layout(dir) {
+  const names = fs.readdirSync(dir).sort();
+  if (names.length !== 3 || names[0] !== BACKUP_MARKER || names[1] !== "accounts" || names[2] !== "rooms") fail("incomplete");
+  const file = path.join(dir, BACKUP_MARKER);
+  const stat = fs.lstatSync(file);
+  if (!stat.isFile() || stat.nlink !== 1 || stat.size !== Buffer.byteLength(archiveFlag) ||
+      fs.readFileSync(file, "utf8") !== archiveFlag) fail("incomplete");
+  return { accounts: directory(path.join(dir, "accounts"), "files"), rooms: directory(path.join(dir, "rooms"), "files") };
+}
+
+// A directory's mtime misses edits to the contents of files that were
+// already visited. Verify the whole read set with one more metadata walk,
+// without buffering a list of all file versions or reading bodies twice.
+function stableMirror(roots, dest, options) {
+  const versions = crypto.createHash("sha256");
+  const result = mirror(roots, dest, { ...options, versions });
+  const current = crypto.createHash("sha256");
+  mirror(roots, null, { held: options.held, createdAt: options.createdAt, versions: current, statOnly: true });
+  if (versions.digest("hex") !== current.digest("hex")) fail("changed");
+  return result;
+}
+
+function verify(backup, expected) {
+  const manifest = path.join(backup, "manifest.json");
+  const stat = fs.lstatSync(manifest, { throwIfNoEntry: false });
+  if (!stat?.isFile() || stat.nlink !== 1 || stat.size > 4096) fail("incomplete");
+  let note;
+  try { note = JSON.parse(fs.readFileSync(manifest, "utf8")); } catch { fail("incomplete"); }
+  if (note?.format !== FORMAT || !digest.test(note.sha256) || !Number.isSafeInteger(note.createdAt) || note.createdAt < 1) {
+    fail("incomplete");
+  }
+  if (expected && note.sha256 !== expected) fail("integrity");
+  const roots = layout(directory(path.join(backup, "data"), "incomplete"));
+  const result = stableMirror(roots, null, { validate: true, createdAt: note.createdAt });
+  if (!sameRevision(stat, fs.lstatSync(manifest))) fail("changed");
+  if (Object.entries(result).some(([key, value]) => note[key] !== value)) fail("integrity");
+  return { roots, result, createdAt: note.createdAt };
+}
+
+function backup(roots, out) {
+  const locks = acquireDataDirLock(...Object.values(roots));
+  try {
+    fs.mkdirSync(out, privateDir);
+    const data = path.join(out, "data");
+    fs.mkdirSync(data, privateDir);
+    const createdAt = Date.now();
+    const flag = path.join(data, BACKUP_MARKER);
+    fs.writeFileSync(flag, archiveFlag, privateFile);
+    syncParent(flag);
+    const copied = stableMirror(roots, data, { held: true, createdAt });
+    syncDirectory(data);
+    const result = stableMirror(layout(data), null, { validate: true, createdAt });
+    if (result.sha256 !== copied.sha256) fail("integrity");
+    const report = { format: FORMAT, createdAt, ...result };
+    const manifest = path.join(out, "manifest.json");
+    fs.writeFileSync(manifest, JSON.stringify(report) + "\n", privateFile);
+    syncParent(manifest);
+    syncParent(out);
+    return report;
+  } finally { releaseDataDirLock(locks); }
+}
+
+function restore(snapshot, out) {
+  // Verify before creating anything. Keep the copy separate from the
+  // installed service even after success. Never merge restored records
+  // into a more recent set of grants or delivery receipts.
+  fs.mkdirSync(out, privateDir);
+  const pending = path.join(out, RESTORE_MARKER);
+  fs.writeFileSync(pending, "Do not activate this private data directory.\n", privateFile);
+  syncParent(pending);
+  const copied = mirror(snapshot.roots, out, { createdAt: snapshot.createdAt });
+  if (copied.sha256 !== snapshot.result.sha256) fail("changed");
+  const result = stableMirror({ accounts: path.join(out, "accounts"), rooms: path.join(out, "rooms") }, null, { validate: true, createdAt: snapshot.createdAt });
+  if (result.sha256 !== copied.sha256) fail("integrity");
+  fs.unlinkSync(pending);
+  syncParent(pending);
+  syncParent(out);
+  return { format: FORMAT, createdAt: snapshot.createdAt, ...result };
+}
+
+function run({ args, root, env, write }) {
+  try {
+    const { op, location, expected, data, out } = options(args, root);
+    let report;
+    if (op === "backup") {
+      const settings = configured(root, env);
+      const roots = sources(root, data, settings);
+      report = backup(roots, outputFolder(location, [...Object.values(roots), ...settings.avoid]));
+    } else {
+      const origin = directory(location, "incomplete");
+      const snapshot = verify(origin, expected);
+      report = op === "verify-backup" ? { format: FORMAT, createdAt: snapshot.createdAt, ...snapshot.result }
+        : restore(snapshot, outputFolder(out, [origin, ...configured(root, env).avoid]));
+    }
+    const result = { ok: true, operation: op, ...report };
+    if (args.includes("--json")) write(JSON.stringify(result));
+    else {
+      const status = op === "backup" ? "Backup created and verified" :
+        op === "verify-backup" ? "Backup verified" : "Restored to a new data directory and verified";
+      write(status + ". " + report.files + " files, " + report.bytes + " bytes, " + report.catalogs + " session catalogs.");
+      write("SHA-256 " + report.sha256);
+      if (report.interrupted) write("An interrupted activity record was preserved. Run personal --diagnose before returning to service.");
+      if (op !== "verify-backup") write("Keep the copy private. Pi sessions, server configuration and browser keys need separate backups.");
+      if (op === "restore-backup") write("No installation was changed. Review registrations and scheduled messages before switching directories.");
+    }
+    return result;
+  } catch (error) {
+    if (error instanceof DataError) throw error;
+    if (error.code === "BACKUP_DIRECTORY") fail("backup_source");
+    if (error.code === "RESTORE_INCOMPLETE") fail("incomplete");
+    fail(error.code === "LOCK_BUSY" ? "running" : error.code === "EEXIST" ? "destination" : "io");
+  }
+}
+
+module.exports = { run, DataError };

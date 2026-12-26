@@ -1,0 +1,84 @@
+import { useState } from "react"
+import { createRoot } from "react-dom/client"
+import "../src/pi/styles/tokens.local.css"
+import "../src/pi/styles/tokens.css"
+import "../src/pi/styles/index.css"
+import "../src/pi/team/team.css"
+import { PiRoot } from "../src/components/pi/shared/PiRoot"
+import { PiLayerProvider } from "../src/components/pi/shared/layers"
+import { usePiDevice } from "../src/pi/hooks/usePiDevice"
+import { ProjectView } from "../src/pi/team/ProjectView"
+import { TeamDrafts } from "../src/pi/team/drafts"
+import { TeamPreview } from "../src/pi/team/stream"
+import { messageLiteral } from "../src/pi/team/generated/models"
+import type { SessionRef, TeamClient, History } from "../src/pi/team/api"
+import type { Channel } from "../src/pi/team/useTeam"
+
+// Mount the normal project reader with a local member and several pages of hits.
+// Any extra lookup is visible to the test even when it returns the same data.
+const sessions = [{ id: "plans", title: "发布计划" }, { id: "notes", title: "Project notes" }]
+const reads: string[] = []
+Object.assign(window, { reads })
+const paragraph = "交付时间 · Review the dates and confirm the estimates. **最新进展** 🧑🏽‍💻\n\n"
+const long = "项目".repeat(9500) + "a".repeat(110000)
+const messages: History["messages"] = Array.from({ length: 60 }, (_, index) => {
+  const seq = index + 1
+  const user = seq % 2 === 1
+  return {
+    seq, taskId: "job" + Math.floor(index / 2), author: user ? "小白" : "Pi", role: user ? "user" : "assistant",
+    created: 1_750_000_000_000 + seq * 1000,
+    body: user ? "Question " + seq : (seq === 20 ? long : paragraph) + "Release 计划 " + seq + "\n\n" + paragraph,
+  }
+})
+const history = (id: string, projectId: string, end: number): History => ({
+  thread: { id, projectId, title: "Team" }, running: null, more: end > 40,
+  messages: id === "plans" ? messages.slice(Math.max(0, end - 40), end) : [],
+})
+const client = {
+  account: { role: "member" },
+  drafts: new TeamDrafts(),
+  resource: (key: string, { projectId }: { projectId: string }) => ({
+    key, read: async () => key === "threads" ? { projectId, items: sessions, page: {} } : { total: 0, pending: [] },
+  }),
+  transcript: (id: string, project: string) => ({ key: id, read: async () => history(id, project, messages.length) }),
+  matchedPage: async (id: string, project: string, hit: { seq: number }) => {
+    reads.push("open " + hit.seq)
+    return history(id, project, hit.seq)
+  },
+  searchMessages: async (_id: string, _project: string, { term, cursor }: { term: string; cursor?: string }) => {
+    const start = Number(cursor ?? messages.length)
+    reads.push("find " + start)
+    const rows = messages.slice(Math.max(0, start - 24), start).reverse()
+    const items = rows.flatMap(({ body, ...message }) => {
+      const match = messageLiteral(term).exec(body)
+      if (!match) return []
+      const offset = match.index, end = offset + match[0].length
+      return [{ ...message, offset, match: match[0], units: body.length, prefix: body.slice(Math.max(0, offset - 75), offset),
+        suffix: body.slice(end, end + 80), newer: message.seq < messages.length ? message.seq + 1 : null }]
+    })
+    return { items, upper: messages.length, scan: { count: rows.length, bytes: 1000, first: start, last: rows.at(-1)!.seq },
+      page: { next: start > rows.length ? String(start - rows.length) : null } }
+  },
+} as unknown as TeamClient
+const channel = { connected: true, threadReady: true, messages: 1, threads: 1, tasks: 1, preview: new TeamPreview() } as Channel
+
+export function Reader() {
+  const device = usePiDevice()
+  const [thread, select] = useState<SessionRef | undefined>(sessions[0])
+  const [name, change] = useState("Studio")
+  const project = { id: name, name, device: "Lab", bits: 3, online: true, revision: 1, owner: null, approval: false, reviewerAvailable: null }
+  return (
+    <PiRoot ui="cursor" viewport={device.viewport} theme="light" device={device.frame}>
+      <PiLayerProvider>
+        <div className="pt-app"><div className="pt-shell">
+          <header className="pt-header">
+            <button className="pt-link" onClick={() => change("Archive")}>Switch project</button>
+          </header>
+          <ProjectView key={project.id} client={client} project={project} channel={channel} phone={!device.desktop}
+            thread={thread} select={select} inbox={false} clearInbox={() => {}} />
+        </div></div>
+      </PiLayerProvider>
+    </PiRoot>
+  )
+}
+createRoot(document.getElementById("root")!).render(<Reader />)

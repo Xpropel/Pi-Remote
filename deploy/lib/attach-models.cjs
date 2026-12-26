@@ -10,7 +10,7 @@ const { AttachCommandError } = require("./config-bridge.cjs");
 const { openAckJson } = require("./attach-launch.cjs");
 const { projectLocation } = require("./attach-profile.cjs");
 const { checkedUrl, fail, discover } = require("./attach-model-access.cjs");
-const { installed, documents, locations, snapshot, pageFor } = require("./attach-model-catalog.cjs");
+const { installed, documents, locations, snapshot, readPage, forgetView } = require("./attach-model-catalog.cjs");
 
 const UPDATE = "models.update";
 const DISCOVER = "models.discover";
@@ -225,6 +225,7 @@ function update(ctl, frame, directory) {
 
 function cancel(ctl, frame) {
   if (!frame) {
+    forgetView(ctl);
     for (const item of ctl.modelRequests.values()) item.abort.abort();
     ctl.modelRequests.clear();
     return;
@@ -255,17 +256,17 @@ async function handle(ctl, frame) {
     const directory = await installed(ctl);
     if (!current()) return;
     let data;
-    if (op === UPDATE) data = update(ctl, frame, directory);
-    else {
+    if (op === UPDATE) {
+      forgetView(ctl);
+      data = update(ctl, frame, directory);
+    } else if (op === DISCOVER) {
       const state = snapshot(ctl, directory, documents(ctl));
-      if (op === DISCOVER) {
-        if (frame.ifRevision !== state.revision) throw conflict();
-        data = await discover(frame, state, item.abort.signal);
-        if (!current()) return;
-        if (snapshot(ctl, directory, documents(ctl)).revision !== state.revision) throw conflict();
-      } else data = pageFor(frame, state);
+      if (frame.ifRevision !== state.revision) throw conflict();
+      data = await discover(frame, state, item.abort.signal);
+      if (!current()) return;
+      if (snapshot(ctl, directory, documents(ctl)).revision !== state.revision) throw conflict();
       checkedResult(op, data);
-    }
+    } else data = await readPage(ctl, frame, directory, checkedResult, current);
     if (current()) ctl.send({ ...ack, ok: true, data });
   } catch (error) {
     if (current()) reject(error instanceof AttachCommandError ? error.code : "internal");

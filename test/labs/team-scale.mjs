@@ -51,7 +51,7 @@ function seed(profile) {
     const readers = []
     for (let i = 0; i < dimensions.viewers; i++) {
       const name = "Viewer " + i
-      const invite = store.invite(owner, { ...guard(), name })
+      const invite = store.invite(owner, { proof: profile.first.key, operationId: opaqueId(), name })
       const { key } = store.join({ name, code: invite.code })
       store.login({ key })
       const { member } = store.grant(owner, invite.id, shared.projectId)

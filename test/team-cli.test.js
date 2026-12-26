@@ -118,7 +118,7 @@ test("serve accepts --trust-proxy and requires administrator proof on a fresh pr
     assert.equal(data.policy.requireAdminProof, true);
     const rejected = await fetch(api + "admin/invitations", {
       method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + data.session },
-      body: JSON.stringify({ version: 1, name: "No proof" }),
+      body: JSON.stringify({ operationId: require("node:crypto").randomUUID(), name: "No proof" }),
     });
     assert.equal(rejected.status, 403);
     assert.equal((await rejected.json()).error.code, "verify_key");
@@ -485,4 +485,89 @@ test("a terminal enrollment hides the code and rejects a pasted second line befo
   const project = (await f.owner.call("projects/" + ticket.id)).project;
   assert.equal(project.bits, 127);
   assert.equal(project.owner.id, f.owner.member.id);
+});
+
+test("offline cleanup defaults to a metadata-only preview and binds confirmation to the private database", async t => {
+  const f = await service(t);
+  const project = await f.project("Retention", true);
+  const session = await f.owner.start(project.id, { title: "Keep" });
+  const peer = await f.member("Submitter");
+  await f.owner.edit(peer.member.id, { [project.id]: 7 });
+  const author = await f.login(peer.key);
+  const text = "Private request 💬";
+  const job = await author.submit(session.id, { message: text });
+  await f.owner.decide(job.id, { action: "reject", rejectionReason: "Reviewer note" });
+  await f.owner.edit(peer.member.id, undefined, { active: false });
+  const args = ["cleanup", "--data", f.dir];
+  assert.match(run(f.root, args, 1), /LOCK_BUSY/);
+  await f.app.close();
+  const call = (extra, expected = 0) => {
+    const child = spawnSync(process.execPath, [cli, ...args, ...extra], {
+      env: { ...process.env, HOME: f.root, USERPROFILE: f.root }, encoding: "utf8", timeout: 12000,
+    });
+    assert.equal(child.status, expected);
+    const output = child.stdout + child.stderr;
+    for (const value of [peer.key, f.owner.key, "Submitter", "Private request", job.id, session.id, "Reviewer note"]) {
+      assert(!output.includes(value));
+    }
+    return expected ? output : JSON.parse(child.stdout);
+  };
+  const initial = call([]);
+  assert.equal(initial.status, "preview");
+  assert.equal(initial.textBytes, Buffer.byteLength(text));
+  assert.equal(initial.tasks, 1);
+  assert.match(initial.notice, /private backup/);
+  assert.deepEqual(call(["--check"]), initial);
+  assert.equal(call(["--state", "failed"]).confirmation, null);
+  assert.equal(call(["--state", "missed", "--state", "interrupted"]).tasks, 0);
+  for (const invalid of [["--before","2025-02-29"], ["--before","2024-01-01T00:00Z"], ["--state","running"],
+    ["--state","failed","--state","failed"]]) assert.match(call(invalid, 1), /cleanup_filter/);
+  assert.match(call(["--check", "--confirm", initial.confirmation], 1), /usage/);
+  assert.match(call(["--state","rejected","--confirm",initial.confirmation], 1), /stale_cleanup/);
+  const copy = path.join(f.root, "other");
+  fs.mkdirSync(copy, { mode: 0o700 });
+  const saved = path.join(copy, "team.sqlite");
+  fs.copyFileSync(path.join(f.dir, "team.sqlite"), saved);
+  assert.match(run(f.root, ["cleanup", "--data", copy, "--confirm", initial.confirmation], 1), /stale_cleanup/);
+  const result = call(["--confirm", initial.confirmation]);
+  assert.equal(result.status, "cleared");
+  assert.equal(result.textBytes, initial.textBytes);
+  assert.equal(call([]).tasks, 0);
+  assert.match(call(["--confirm", initial.confirmation], 1), /stale_cleanup/);
+  const backup = openTeam(copy);
+  try { assert.equal(backup.one("SELECT count(*) AS n FROM jobs WHERE prompt!=''").n, 1); }
+  finally { backup.close(); }
+});
+
+test("cleanup preview cannot initialize, upgrade or ignore an uncheckpointed database", t => {
+  const f = fixture(t);
+  const missing = path.join(f.root, "nothing");
+  assert.match(run(f.root, ["cleanup", "--data", missing], 1), /not_initialized/);
+  assert(!fs.existsSync(missing));
+  const args = ["cleanup", "--data", f.dir];
+  const file = path.join(f.dir, "team.sqlite");
+  const raw = fs.readFileSync(file);
+  for (const suffix of ["-wal", "-journal"]) {
+    const sidecar = file + suffix;
+    fs.writeFileSync(sidecar, "Remaining pages", { mode: 0o600 });
+    assert.match(run(f.root, args, 1), /pending_journal/);
+    assert.equal(fs.readFileSync(sidecar, "utf8"), "Remaining pages");
+    assert(raw.equals(fs.readFileSync(file)));
+    fs.unlinkSync(sidecar);
+  }
+  const extra = path.join(f.root, "linked");
+  fs.linkSync(file, extra);
+  assert.match(run(f.root, args, 1), /unsafe_database/);
+  fs.unlinkSync(extra);
+  if (process.platform !== "win32") {
+    fs.symlinkSync(file, file + "-shm");
+    assert.match(run(f.root, args, 1), /unsafe_database/);
+    fs.unlinkSync(file + "-shm");
+  }
+  const db = openTeam(f.dir);
+  db.db.exec("PRAGMA user_version=4");
+  db.close();
+  const prior = fs.readFileSync(file);
+  assert.match(run(f.root, args, 1), /unsupported_database/);
+  assert(prior.equals(fs.readFileSync(file)));
 });

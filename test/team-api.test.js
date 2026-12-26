@@ -36,7 +36,7 @@ function seed(t, count, busy = false) {
       for (let i = 1; i <= count; i++) insert.run(thread(i), project.id, "Session " + i, 1700000000000, 1700000000000);
     });
     if (busy) {
-      const invitation = store.invite(owner, { name: "Reviewer", proof: setup.first.key, version: version() });
+      const invitation = store.invite(owner, { name: "Reviewer", proof: setup.first.key, operationId: randomUUID() });
       const peer = store.join({ name: invitation.name, code: invitation.code });
       store.login({ key: peer.key });
       const { member } = store.grant(owner, invitation.id, project.id);
@@ -558,7 +558,7 @@ test("server-side policy applies even when clients omit proof or replay an old i
     const member = await f.member("Read only");
     await owner.edit(member.member.id, { [p.id]: 1 });
     const reader = await f.login(member.key);
-    await reader.call("admin/invitations", { name: "Escalation", version: 1 }, 403);
+    await reader.call("admin/invitations", { name: "Escalation", operationId: randomUUID() }, 403);
     await reader.remove(th.id, { proof: reader.key }, 403);
     await owner.remove(th.id, { proof: reader.key }, 403);
     const { version } = await owner.guard();
@@ -677,7 +677,7 @@ test("only activated reviewers count, a sole reviewer cannot cover themselves an
   assert.equal((await directory()).find(p => p.id === other.id).reviewers, null);
   assert.equal((await f.owner.call(projectPath(other))).project.reviewerAvailable, null);
   const name = "Future reviewer";
-  const invitation = await f.owner.call("admin/invitations", { ...await f.owner.guard(), name });
+  const invitation = await f.owner.invite(name);
   await f.owner.edit(invitation.id, { [project.id]: 35 });
   assert.equal(await reviewers(), 1);
   assert.equal(await coverage(f.owner), false);
@@ -871,7 +871,7 @@ test("team keys and truncated key prefixes cannot enter new shared labels, promp
       await f.owner.submit(thread.id, { message: "A".repeat(2000) + shortened.toUpperCase() }, 400),
       await f.owner.call("admin/projects", { ...guard, name: shortened, device: "Sample" }, 400),
       await f.owner.call("admin/projects", { ...guard, name: "Sample", device: shortened }, 400),
-      await f.owner.call("admin/invitations", { ...guard, name: shortened }, 400),
+      await f.owner.invite(shortened, undefined, 400),
     ]) assert.equal(outcome.code, "private_content");
     for (const file of [{ name: sample + ".md", content: "Notes" }, { name: "readme.md", content: "Note " + sample }]) {
       const result = await f.anonymous("hosts/enrollments", {

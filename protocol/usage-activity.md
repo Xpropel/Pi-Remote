@@ -11,13 +11,25 @@ Read `deviceId` and `accessRevision` together from the current roster. Send a qu
 ```
 
 - The optional `force:true` bypasses a fresh relay cache entry. Concurrent reads can still share one scan.
-- An `ok:true` result has `data.deviceId` and `data.available`. When available, read `snapshot`, `receivedAt` and `stale`. Show the coverage and date of a partial report. An unavailable response has a `reason` such as `device_offline` or `timeout`. Do not turn missing data into zero usage.
+- An `ok:true` result has `data.deviceId` and `data.available`. A full response carries `snapshot`, `snapshotId`, `receivedAt` and `stale`. Show the coverage and date of a partial report. An unavailable response has a `reason` such as `device_offline` or `timeout`. Do not turn missing data into zero usage.
 - Handle an `ok:false` result separately. On an access change, remove the old report from the viewer and refresh the roster.
 - To stop reading, send `{"type":"cancel","id":"activity_1","op":"usage.get"}`. The last cancellation withdraws the computer request. A reply to an obsolete request cannot update the report.
 
+### Conditional reads
+
+Keep at most the last validated report in memory for the current connection, computer and access revision. To reopen that report, include its `snapshotId` as `params.ifSnapshotId`. The relay checks the current permission and computer state again. A hit returns `unchanged: true` and the current freshness without any `snapshot` body. A miss returns the complete report when available. For example, a hit can now be stale if the computer just went offline.
+
+```json
+{"type":"result","id":"activity_2","op":"usage.get","ok":true,"data":{"available":true,"deviceId":"desk","receivedAt":1798228800000,"snapshotId":"aa0123456789abcdef0123456789abcd","stale":true,"unchanged":true}}
+```
+
+Accept an acknowledgement only for the same conditional request and identifier. If the matching body was evicted while the request was in flight, make one ordinary read. `force: true` takes precedence over a condition. When data is available, a forced read always gets a complete body, including on offline fallback. Shared scans retain each reader's own condition. A new accepted report gets a new identifier even if two reports arrived in the same millisecond.
+
+The identifier is opaque and valid only for the relay's in-memory report. It cannot confer access. A relay restart or memory eviction may require a full response. Clear the report on logout, disconnection, computer switch or access change. Never mix a missing body with data from another computer.
+
 ## Computer and relay
 
-The relay chooses the attachment that owns the selected computer. It sends `usage_refresh` with a fresh `requestId` and `deviceId`. The [attach process](../deploy/lib/attach-usage.cjs) reads the configured Pi session directories locally. An open conversation is unnecessary. It sends `usage_snapshot` with the same request ID and device ID plus `ok:true,snapshot` or `ok:false,code`. The relay checks the sending connection, request ownership and exact result shape. A `usage_cancel` removes that reader from the active scan.
+The generated `UsageRefresh`, `UsageReply` and `UsageCancel` schemas cover the computer channel. Viewer conditions stay at the relay. The relay chooses the attachment that owns the selected computer. It sends `usage_refresh` with a fresh `requestId` and `deviceId`. The [attach process](../deploy/lib/attach-usage.cjs) reads the configured Pi session directories locally. An open conversation is unnecessary. It sends `usage_snapshot` with the same request ID and device ID plus `ok:true,snapshot` or `ok:false,code`. The relay checks the sending connection, request ownership and exact result shape. A `usage_cancel` removes that reader from the active scan.
 
 The request timeout is 8 seconds. The scanner aims to finish within 75% of that window to leave time for the reply. A snapshot can contain up to 400 days and 8 model summaries and must fit within 256 KiB. The report contains day counts, token counts, model and provider names, timezone, scan coverage and cache information. It does not include message bodies, file paths, credentials or costs. Model and provider names can identify private services. Keep the report and the caches private.
 

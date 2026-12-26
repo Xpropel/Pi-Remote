@@ -82,6 +82,7 @@ const handlers = {
 
   audit: ({ store, actor, query }) => store.auditPage(actor, query),
   members: ({ store, actor, query }) => store.members(actor, query),
+  member: ({ store, actor, params }) => store.memberStatus(actor, params.memberId),
   devices: ({ store, actor, query, live }) => presence(live, store.devices(actor, query)),
   device({ store, actor, params, live }) {
     const data = store.device(actor, params.projectId);
@@ -94,7 +95,8 @@ const handlers = {
     const data = store.grant(actor, params.memberId, params.projectId);
     return { ...data, project: online(live, data.project) };
   },
-  invite: ({ store, actor, body }) => store.invite(actor, body),
+  checkInvitation: ({ store, actor, body }) => store.checkInvitation(actor, body),
+  invite: ({ store, actor, body, outcome }) => store.invite(actor, body, outcome),
   editMember: ({ store, actor, params, body, outcome }) => store.edit(actor, params.memberId, body, outcome),
   resetMember: ({ store, actor, params, body, outcome }) => store.reset(actor, params.memberId, body, outcome),
   registerProject: ({ store, actor, body }) => store.propose(actor, body),
@@ -172,7 +174,7 @@ function execute(context, req, limiter) {
     check(actor, "unauthorized", 401);
     if (spec.surface === "admin") requireAdmin(actor);
     const guarded = operation === "deleteThread" || operation === "revokeLogin" ||
-      (spec.surface === "admin" && spec.method !== "GET");
+      (spec.surface === "admin" && spec.method !== "GET" && !spec.readOnly);
     if (guarded && (store.requireAdminProof || ["replaceHost", "revokeLogin"].includes(operation) || body?.proof !== undefined)) {
       check(typeof body?.proof === "string" && body.proof.trim(), "verify_key", 403);
     }

@@ -289,7 +289,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     if (typeof onError === "function") onError(socketError);
     else if (config.exitOnListenError !== false) process.exit(1);
   });
-  server.listen({ port: config.viewerPort, host: config.viewerHost || "0.0.0.0" }, () => {
+  server.listen({ port: config.viewerPort, host: config.viewerHost || "127.0.0.1" }, () => {
     const actualPort = server.address().port;
     relayContext.viewerPort = actualPort;
     log(`viewer channel listening on :${actualPort}`);

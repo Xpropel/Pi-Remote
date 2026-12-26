@@ -4109,5 +4109,18 @@ export const KO: Record<string, string> = {
   "Save session policy": "세션 정책 저장",
   "Remove leading and trailing spaces.": "앞뒤 공백을 제거하세요.",
   "Inaccessible task copies cleared": "더 이상 접근할 수 없는 작업 사본 삭제됨",
-  "Admin access is required to start in Ask only mode.": "질문 전용 모드로 시작하려면 관리자 권한이 필요합니다."
+  "Admin access is required to start in Ask only mode.": "질문 전용 모드로 시작하려면 관리자 권한이 필요합니다.",
+  "Remove this project or select it again.": "이 프로젝트를 목록에서 빼거나 다시 선택하세요.",
+  "The member was created. The original invitation code is only shown once.": "멤버가 생성되었습니다. 최초 초대 코드는 한 번만 표시됩니다.",
+  "This invitation changed. Review the member before issuing another one.": "초대 내용이 변경되었습니다. 다시 초대하기 전에 멤버 정보를 확인하세요.",
+  "First sign-in complete": "첫 로그인 완료",
+  "This member key is no longer valid. Claim another key or ask an administrator for a new invitation.": "이 멤버 키는 더 이상 유효하지 않습니다. 새 키를 받거나 관리자에게 다시 초대해 달라고 요청하세요.",
+  "Discard this key from this screen? It stays valid until it expires or you claim another key.": "이 화면에서 키를 지울까요? 만료되거나 다른 키를 받기 전까지는 계속 유효합니다.",
+  "Waiting for session access": "세션 접근 권한 확인 중",
+  "Connect the computer to verify which sessions count toward usage.": "사용량에 포함할 수 있는 세션을 확인하려면 컴퓨터를 연결하세요.",
+  "Previous day": "이전 날짜",
+  "Next day": "다음 날짜",
+  "Go to today": "오늘로 이동",
+  "{0} (device time)": "{0} (기기 시간)",
+  "Weeks start on Monday": "월요일이 한 주의 시작입니다"
 }

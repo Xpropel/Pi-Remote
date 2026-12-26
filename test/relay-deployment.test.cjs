@@ -133,6 +133,32 @@ test("the deployment manifest accounts for every executable source file and no l
   assert.equal(new Set(manifest).size, manifest.length);
 });
 
+test("deploy and rollback preserve unrelated files and the privacy of recovery copies", { skip: !linux }, t => {
+  const h = lab(t);
+  const paths = [
+    "saved-data/accounts/registrations.jsonl", "before-move/rooms/history.jsonl", "operator/sharing.json",
+    "relay/recovery/schedules.json", "relay/user-data/cache.db", "logs.previous/trace.log", ".local/notes.sh",
+  ];
+  for (const file of paths) {
+    const target = join(h.app, file);
+    fs.mkdirSync(dirname(target), { mode: 0o700, recursive: true });
+    fs.writeFileSync(target, "protected fixture", { mode: 0o600 });
+  }
+  for (const rollback of [false, true]) {
+    const result = h.run(false, { rollback });
+    assert.equal(result.status, 0, result.output);
+    for (const file of paths) {
+      const target = join(h.app, file);
+      assert.equal(h.read(target), "protected fixture");
+      assert.equal(fs.statSync(dirname(target)).mode & 0o777, 0o700, dirname(file));
+      assert.equal(fs.statSync(target).mode & 0o777, 0o600, file);
+    }
+    if (!rollback) {
+      for (const file of manifest) assert.equal(fs.statSync(join(h.app, "relay", file)).mode & 0o777, 0o644, file);
+    }
+  }
+});
+
 for (const ps of [false, true]) {
   const name = ps ? "PowerShell" : "Bash";
   test(name + " installs a clean runnable relay and recovers the prior unit and code", { skip: ps ? !powershell : !linux }, t => {

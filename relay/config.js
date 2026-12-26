@@ -28,11 +28,10 @@ const DEFAULT_CONFIG = {
   deploymentMode: "direct",
   localPort: 7001,
   viewerPort: 7002,
-  // Listen addresses: local defaults to loopback (extension/attach connect locally or via tunnel);
-  // set PI_REMOTE_LOCAL_HOST=0.0.0.0 explicitly to expose publicly. Viewer defaults to all interfaces
-  // for mobile access and can be narrowed via PI_REMOTE_VIEWER_HOST.
+  // Private by default on both channels. A LAN policy or an explicit
+  // address can opt into non-loopback access.
   localHost: "127.0.0.1",
-  viewerHost: "0.0.0.0",
+  viewerHost: "127.0.0.1",
   // Default tokens are empty placeholders and must be configured explicitly via
   // PI_REMOTE_LOCAL_TOKEN / PI_REMOTE_VIEWER_TOKEN (> relay/config.json > default; config.json is gitignored).
   localToken: "",
@@ -331,17 +330,16 @@ function resolveNetworkConfig(source, env = process.env, { getInterfaces, warn =
     warn(`[config] invalid deploymentMode value (expected "direct" or "tailscale"): falling back to "direct"`);
     config.deploymentMode = "direct";
   }
-  // Tailscale preset: default listeners to loopback and require paired device tokens/keys unless explicitly overridden.
-  // Empty strings in config.json are treated as unset so tailscale mode never accidentally binds all interfaces.
-  if (config.deploymentMode === "tailscale") {
-    const hasExplicitLocal = fileKeys.has("localHost") && typeof config.localHost === "string" && config.localHost.trim() !== "";
-    const hasExplicitViewer = fileKeys.has("viewerHost") && typeof config.viewerHost === "string" && config.viewerHost.trim() !== "";
-    if (!hasExplicitLocal && !env.PI_REMOTE_LOCAL_HOST?.trim()) config.localHost = "127.0.0.1";
-    if (!hasExplicitViewer && !env.PI_REMOTE_VIEWER_HOST?.trim()) config.viewerHost = "127.0.0.1";
-    if (!fileKeys.has("allowLegacyLocal")) {
-      config.allowLegacyLocal = false;
+  // Blank values must not become an implicit wildcard in server.listen.
+  // LAN policy below still distinguishes a selected host from this default.
+  for (const key of ["localHost", "viewerHost"]) {
+    config[key] = config[key].trim();
+    if (!config[key]) {
+      fileKeys.delete(key);
+      config[key] = DEFAULT_CONFIG[key];
     }
   }
+  if (config.deploymentMode === "tailscale" && !fileKeys.has("allowLegacyLocal")) config.allowLegacyLocal = false;
   if (env.PI_REMOTE_LOCAL_HOST?.trim()) config.localHost = env.PI_REMOTE_LOCAL_HOST.trim();
   if (env.PI_REMOTE_VIEWER_HOST?.trim()) config.viewerHost = env.PI_REMOTE_VIEWER_HOST.trim();
   for (const [hostKey, envName] of [["localHost", "PI_REMOTE_LOCAL_HOST"], ["viewerHost", "PI_REMOTE_VIEWER_HOST"]]) {
@@ -374,7 +372,7 @@ function resolveNetworkConfig(source, env = process.env, { getInterfaces, warn =
     if (!env.PI_REMOTE_LOCAL_HOST?.trim()) config.localHost = "127.0.0.1";
     if (!env.PI_REMOTE_VIEWER_HOST?.trim()) config.viewerHost = "127.0.0.1";
   } else if (config.lanPolicy === "private-subnet") {
-    const hasExplicitViewer = fileKeys.has("viewerHost") && typeof config.viewerHost === "string" && config.viewerHost.trim() !== "";
+    const hasExplicitViewer = fileKeys.has("viewerHost");
     if (!hasExplicitViewer && !env.PI_REMOTE_VIEWER_HOST?.trim()) {
       if (config.deploymentMode === "tailscale") {
         warn(`[config] lanPolicy="private-subnet" overrides deploymentMode="tailscale" loopback viewerHost default (binding all interfaces with private-subnet source filtering). Set viewerHost explicitly if you want loopback-only.`);
@@ -382,7 +380,7 @@ function resolveNetworkConfig(source, env = process.env, { getInterfaces, warn =
       config.viewerHost = config.allowIpv6Lan ? "::" : "0.0.0.0";
     }
     if (config.allowLanLocal) {
-      const hasExplicitLocal = fileKeys.has("localHost") && typeof config.localHost === "string" && config.localHost.trim() !== "";
+      const hasExplicitLocal = fileKeys.has("localHost");
       if (!hasExplicitLocal && !env.PI_REMOTE_LOCAL_HOST?.trim()) {
         config.localHost = config.allowIpv6Lan ? "::" : "0.0.0.0";
       }

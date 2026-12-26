@@ -11,7 +11,7 @@ import {
 } from "../ui/src/pi/usage/format.ts"
 import { validateUsageSnapshot, piUsageEmptySnapshot, USAGE_SENSITIVE_KEY_POLICY } from "../ui/src/pi/usage/validate.ts"
 import usage from "../deploy/lib/attach-usage.cjs"
-import { usageSnapshot, isQueryFrame } from "../deploy/lib/contract.generated.mjs"
+import { usageSnapshot, usageRefresh, usageCancel, usageReply, isQueryFrame, isResultFrame } from "../deploy/lib/contract.generated.mjs"
 import { CLIENT_CAPS } from "../deploy/lib/attach-env.cjs"
 import { USAGE_ACTIVITY_VERSION, USAGE_DAYS_MAX, USAGE_MODELS_MAX, USAGE_SNAPSHOT_MAX_BYTES, USAGE_REQUEST_TIMEOUT_MS, USAGE_CACHE_TTL_MS } from "../ui/src/pi/usage/types.ts"
 
@@ -96,8 +96,42 @@ test("usage.get needs a device and accepts an optional force, with a closed resp
   assert.equal(isQueryFrame({ ...request, params: { deviceId: "one" } }), false)
   assert.equal(isQueryFrame({ ...request, params: { ...request.params, room: "active" } }), false)
   const snapshot = usage.usageEmptySnapshot({ deviceId: "one" })
+  const snapshotId = "4".repeat(32)
+  const params = { ...request.params, ifSnapshotId: snapshotId }
+  assert.ok(isQueryFrame({ ...request, params }))
+  for (const ifSnapshotId of [null, "old", "4".repeat(33), "z".repeat(32), 1]) {
+    assert.equal(isQueryFrame({ ...request, params: { ...params, ifSnapshotId } }), false)
+  }
+  const frame = { type: "result", id: request.id, op: request.op, ok: true }
+  const data = { deviceId: "one", available: true, receivedAt: 10, stale: false, snapshotId }
+  assert.ok(isResultFrame({ ...frame, data: { ...data, unchanged: true } }))
+  assert.ok(isResultFrame({ ...frame, data: { ...data, snapshot } }))
+  for (const value of [data, { ...data, unchanged: false }, { ...data, snapshot, unchanged: true },
+    { ...data, unchanged: true, privateNote: "no" }, { ...data, snapshot, snapshotId: "" }]) {
+    assert.equal(isResultFrame({ ...frame, data: value }), false)
+  }
   assert.equal(usageSnapshot.is(snapshot), true)
   assert.equal(validateUsageSnapshot(snapshot).ok, true)
   assert.equal(usageSnapshot.is({ ...snapshot, cwd: "/private" }), false)
   assert.equal(usageSnapshot.is({ ...snapshot, coverage: { ...snapshot.coverage, text: "local" } }), false)
+})
+
+test("the generated protocol covers each computer usage frame, without viewer conditions", () => {
+  const ref = { deviceId: "workstation", requestId: "sample_request" }
+  const snapshot = usage.usageEmptySnapshot(ref)
+  const refresh = { type: "usage_refresh", ...ref }
+  const cancel = { type: "usage_cancel", ...ref }
+  const reply = { type: "usage_snapshot", ...ref, ok: true, snapshot }
+  for (const [codec, frame] of [[usageRefresh, refresh], [usageCancel, cancel], [usageReply, reply]]) {
+    assert.ok(codec.is(frame))
+    assert.equal(codec.is({ ...frame, deviceId: "../work" }), false)
+    assert.equal(codec.is({ ...frame, ifSnapshotId: "3".repeat(32) }), false)
+    assert.equal(codec.is({ ...frame, privateNote: "unexpected" }), false)
+  }
+  assert.equal(usageRefresh.is(cancel), false)
+  assert.equal(usageCancel.is(refresh), false)
+  const error = { type: "usage_snapshot", ...ref, ok: false, code: "busy" }
+  assert.ok(usageReply.is(error))
+  assert.equal(usageReply.is({ ...error, snapshot }), false)
+  assert.equal(usageReply.is({ ...error, code: "admin_required" }), false)
 })

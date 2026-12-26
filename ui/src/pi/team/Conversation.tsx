@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react"
-import { ArrowDownToLine, ArrowUp, Clock3, Maximize2, Minimize2, Search, Trash2 } from "lucide-react"
+import { ArrowDownToLine, ArrowUp, Clock3, List, Maximize2, Minimize2, Search, Trash2 } from "lucide-react"
 import { PiUserTurn } from "@/components/pi/conversation/PiTurnParts"
 import { PiReply } from "@/components/pi/conversation/PiReply"
 import { t } from "@/i18n/index"
@@ -158,7 +158,10 @@ function Transcript({ client, path, data, channel, readError, header, projectRev
 }) {
   const [held, hold] = useState<ReadingWindow>()
   const gapLabel = useId()
-  const [searching, search] = useState(false)
+  const [searchView, search] = useState<"dialog" | "source">()
+  const results = useRef<HTMLButtonElement>(null)
+  const opener = useRef<HTMLButtonElement>(null)
+  const matchId = useId()
   const [focus, highlight] = useState<{ seq: number; start: number; end: number; expanded?: boolean }>()
   const mark = useRef<HTMLElement>(null)
   const formatted = useRef<{ seq: number; literal: string }>(null)
@@ -166,12 +169,26 @@ function Transcript({ client, path, data, channel, readError, header, projectRev
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<TeamProblem>()
   const list = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    // Capture the focused trigger before the dialog takes focus.
+    if (searchView === "dialog" && document.activeElement instanceof HTMLButtonElement) opener.current = document.activeElement
+  }, [searchView])
+  useEffect(() => {
+    // The dialog is unmounted on selection. On explicit dismissal its
+    // opener may also have gone away along with the previous results.
+    if (searchView === "dialog") return
+    const button = searchView === "source" ? results.current : opener.current
+    opener.current = null
+    if (!button) return
+    const target = button.isConnected ? button : list.current
+    target?.focus({ preventScroll: true })
+  }, [searchView])
   const request = useRef<AbortController>(null)
   useEffect(() => () => request.current?.abort(), [])
   const follow = useRef(true)
   const followedAt = useRef(0)
   const last = useRef(data)
-  const anchor = useRef<{ node: HTMLElement; edge: "top" | "bottom"; offset: number; scroll?: number; literal?: string } | null>(null)
+  const anchor = useRef<{ node: HTMLElement; edge: "top" | "bottom"; offset: number | "match"; scroll?: number; literal?: string } | null>(null)
   const { preview } = channel
   const pause = useCallback(() => {
     if (!follow.current) return
@@ -191,7 +208,10 @@ function Transcript({ client, path, data, channel, readError, header, projectRev
       return
     }
     const target = saved.literal ? visibleMatch(saved.node, saved.literal) ?? saved.node : saved.node
-    const shift = target.getBoundingClientRect()[saved.edge] - root.getBoundingClientRect().top - saved.offset
+    // A phone can rotate or regain the space occupied by the keyboard.
+    // Keep a hit relative to the reading area, and page boundaries in pixels.
+    const offset = saved.offset === "match" ? root.clientHeight * .42 : saved.offset
+    const shift = target.getBoundingClientRect()[saved.edge] - root.getBoundingClientRect().top - offset
     // A lazy reply above the boundary may already have compensated part
     // of a layout change. Only release for a scroll with no such change.
     const movement = root.scrollTop - (saved.scroll ?? root.scrollTop)
@@ -293,7 +313,7 @@ function Transcript({ client, path, data, channel, readError, header, projectRev
     const range = restore && visibleMatch(node, restore.literal)
     const section = range?.startContainer.parentElement?.closest<HTMLElement>(".pi-reply-section")
     anchor.current = {
-      node: section ?? node, edge: "top", offset: focus || range ? root.clientHeight * .42 : 24,
+      node: section ?? node, edge: "top", offset: focus || range ? "match" : 24,
       literal: range ? restore.literal : undefined,
     }
     align()
@@ -321,6 +341,7 @@ function Transcript({ client, path, data, channel, readError, header, projectRev
     hold(undefined)
     el.scrollTop = el.scrollHeight
     followedAt.current = el.scrollTop
+    el.focus({ preventScroll: true })
   }
   const openMatch = (hit: MessageMatch, page: History) => {
     const el = list.current
@@ -335,7 +356,7 @@ function Transcript({ client, path, data, channel, readError, header, projectRev
     // Keep only the location. Render the match from the verified history
     // page so Markdown punctuation and link targets remain discoverable.
     highlight({ seq: hit.seq, start: hit.offset, end: hit.offset + hit.match.length })
-    search(false)
+    search("source")
   }
   const load = async (direction: "earlier" | "gap") => {
     const base = held ?? holdPage(data)
@@ -384,8 +405,15 @@ function Transcript({ client, path, data, channel, readError, header, projectRev
           <small><bdi>{item.author}</bdi> · {new Date(item.created).toLocaleString()}
             {expandable && !focus.expanded && <> · {t("Preview")}</>}</small>
           <div className="pt-row pt-found-actions">
+            {searchView && (
+              <button ref={results} type="button" className="pt-link pt-return-results" aria-haspopup="dialog"
+                aria-label={t("Search results")} aria-describedby={matchId} title={t("Search results")} onClick={() => search("dialog")}>
+                <List size={18} aria-hidden /><span>{t("Search results")}</span>
+              </button>
+            )}
             <button type="button" className="pt-link" onClick={() => {
               formatted.current = { seq: item.seq, literal }
+              list.current?.focus({ preventScroll: true })
               highlight(undefined)
             }}>{t("Show formatted message")}</button>
             {expandable && (
@@ -396,7 +424,7 @@ function Transcript({ client, path, data, channel, readError, header, projectRev
             )}
           </div>
           <pre dir="auto" data-earlier={left > 0 || undefined} data-later={right < item.body.length || undefined}>
-            {item.body.slice(left, focus.start)}<mark ref={mark}>{literal}</mark>{item.body.slice(focus.end, right)}
+            {item.body.slice(left, focus.start)}<mark id={matchId} ref={mark}>{literal}</mark>{item.body.slice(focus.end, right)}
           </pre>
         </article>
       )
@@ -426,8 +454,8 @@ function Transcript({ client, path, data, channel, readError, header, projectRev
           aria-label={t("Jump to latest")} title={t("Jump to latest")}>
           <ArrowDownToLine size={19} /><span>{t("Jump to latest")}</span>
         </button>
-      ), () => search(true))}
-      <div ref={list} className="pt-scroll pt-transcript" onScroll={event => {
+      ), () => search("dialog"))}
+      <div ref={list} className="pt-scroll pt-transcript" role="region" aria-label={t("Conversation")} tabIndex={0} onScroll={event => {
         const el = event.currentTarget
         const pin = anchor.current
         if (pin?.scroll !== undefined && Math.abs(el.scrollTop - pin.scroll) > 2) align()
@@ -463,9 +491,11 @@ function Transcript({ client, path, data, channel, readError, header, projectRev
           {readError && <button className="pt-link" onClick={channel.refresh}>{readError} · {t("Retry")}</button>}
         </div>
       </div>
-      {searching && (
-        <MessageSearchDialog client={client} projectId={data.thread.projectId} threadId={path}
-          projectRevision={projectRevision} select={openMatch} close={() => search(false)} refresh={channel.refresh} />
+      {/* Keep the bounded result pages only while reading a highlighted
+          source. Formatting, leaving the hit or closing search drops them. */}
+      {(searchView === "dialog" || (searchView === "source" && focus)) && (
+        <MessageSearchDialog visible={searchView === "dialog"} client={client} projectId={data.thread.projectId} threadId={path}
+          projectRevision={projectRevision} select={openMatch} close={() => search(undefined)} refresh={channel.refresh} />
       )}
     </>
   )

@@ -8,6 +8,7 @@ const path = require("node:path");
 const { randomBytes, createHmac } = require("node:crypto");
 const { samePinnedDir, normalizeDir } = require("./attach-env.cjs");
 const { resolveLauncher } = require("./attach-launch.cjs");
+const { sessionFileStamp } = require("./read-file.cjs");
 const { requestId, isProfileData, isProfileUpdate } = require("./contract.generated.mjs");
 const { editProfileFiles, readProfileDocument, sessionProjectKey } = require("./config-io.cjs");
 const {
@@ -66,6 +67,67 @@ function snapshot(ctl, workspace, defaults, project) {
   };
 }
 
+// Several viewers can open the same settings page at once. Share only
+// a short-lived, bounded copy of the validated public projection. Never
+// cache a source document or use this result to authorize a write.
+const projections = new WeakMap();
+const MAX_PROJECTED_BYTES = 256 * 1024;
+const READ_BURST_MS = 1500;
+
+function readIdentity(ctl, globalFile, project) {
+  const stamp = file => {
+    const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    if (!stat) return "";
+    if (stat.nlink !== 1n || !stat.isFile()) throw invalid();
+    return sessionFileStamp(stat);
+  };
+  try {
+    return JSON.stringify([
+      ctl.accountId, ctl.deviceId, ctl.manifestBatch?.generation, ctl.platform, ctl.launcherDefault,
+      profileRuntimeOverrides(ctl.runtimeEnv()), globalFile, stamp(globalFile), project?.file,
+      project ? stamp(project.file) : null,
+    ]);
+  } catch { return null; }
+}
+
+function readSettings(ctl, globalFile, target, read) {
+  const source = readIdentity(ctl, globalFile, target);
+  const workspace = target?.workspace ?? null;
+  let memo = projections.get(ctl);
+  const previous = memo?.entries.get(workspace);
+  if (source && previous?.source === source) return JSON.parse(previous.body);
+  const data = read();
+  if (!isProfileData(data)) throw new AttachCommandError("internal", "Invalid profile response");
+  if (!source || readIdentity(ctl, globalFile, target) !== source) return data;
+  const body = JSON.stringify(data);
+  const bytes = Buffer.byteLength(body);
+  if (bytes > MAX_PROJECTED_BYTES) return data;
+  if (!memo) {
+    memo = { entries: new Map(), bytes: 0 };
+    projections.set(ctl, memo);
+  }
+  if (!memo.timer) {
+    memo.timer = setTimeout(() => {
+      memo.entries.clear();
+      memo.bytes = 0;
+      memo.timer = null;
+    }, READ_BURST_MS);
+    memo.timer.unref?.();
+  }
+  if (previous) {
+    memo.entries.delete(workspace);
+    memo.bytes -= previous.bytes;
+  }
+  while (memo.entries.size >= 8 || memo.bytes + bytes > MAX_PROJECTED_BYTES) {
+    const [key, item] = memo.entries.entries().next().value;
+    memo.bytes -= item.bytes;
+    memo.entries.delete(key);
+  }
+  memo.entries.set(workspace, { source, body, bytes });
+  memo.bytes += bytes;
+  return data;
+}
+
 function profile(ctl, frame) {
   const update = frame.type === "profile_update";
   const allowed = update ? ["type", "deviceId", "requestId", "workspace", "ifRevision", "patch"]
@@ -81,10 +143,11 @@ function profile(ctl, frame) {
     target ? read(target.file, "settings.json").data : null,
   );
   const read = () => current((file, label) => readProfileDocument(file, label, fs, AttachCommandError));
-  if (!update) {
-    const data = read();
-    if (!isProfileData(data)) throw new AttachCommandError("internal", "Invalid profile response");
-    return data;
+  if (!update) return readSettings(ctl, globalFile, target, read);
+  const memo = projections.get(ctl);
+  if (memo) {
+    clearTimeout(memo.timer);
+    projections.delete(ctl);
   }
 
   const patch = validateProfilePatch(frame.patch, ctl.runtimeEnv(), !!target);

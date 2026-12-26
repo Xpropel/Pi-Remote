@@ -17,7 +17,7 @@ let liveExpandedOf, turnStartOf, httpStatusOf, turnErrorOf
 let retryTurnOf, runningTurnOf, splitTurns, turnDurationOf, turnViewsOf
 let APPROVAL_ANNOUNCE_IDLE, approvalAnnounceStep
 let APPROVAL_REASON_WAIT_MS, approvalEndedOf, endedReceiptView
-let dialogCardState, settlePendingStarts, piAgo, piAgoEn, piThinkSeconds
+let dialogCardState, settlePendingStarts, nextReplyTime, piAgo, piAgoEn, piThinkSeconds
 try {
   ;({ liveExpandedOf, turnStartOf } = await import("../ui/src/pi/model/transcriptView.ts"))
   ;({ httpStatusOf, turnErrorOf } = await import("../ui/src/pi/model/turnError.ts"))
@@ -26,7 +26,7 @@ try {
   ;({ APPROVAL_REASON_WAIT_MS, approvalEndedOf, endedReceiptView } = await import("../ui/src/pi/model/approvalReceipt.ts"))
   ;({ dialogCardState } = await import("../ui/src/pi/model/dialogCard.ts"))
   ;({ settlePendingStarts } = await import("../ui/src/relay/devices.ts"))
-  ;({ piAgo, piAgoEn, piThinkSeconds } = await import("../ui/src/components/pi/shared/format.ts"))
+  ;({ nextReplyTime, piAgo, piAgoEn, piThinkSeconds } = await import("../ui/src/components/pi/shared/format.ts"))
 } finally {
   if (_prevNav) Object.defineProperty(globalThis, "navigator", _prevNav)
   else delete globalThis.navigator
@@ -980,6 +980,22 @@ describe("stream English status and compact terminal card regressions", () => {
     assert.equal(piAgoEn(now - 10 * 24 * 3600_000, now), "Oct 15")
     assert.equal(piAgo(now - 20_000, now), "Just now")
     assert.equal(piAgo(now - 5 * 60_000, now), "5 minutes ago")
+  })
+
+  test("reply labels only wake at a display boundary, then stop after a week", () => {
+    const at = Date.UTC(2026, 9, 25, 12)
+    const minute = 60_000, hour = 60 * minute, day = 24 * hour
+    for (const [elapsed, boundary] of [
+      [-3000, minute], [0, minute], [minute - 1, minute], [minute, 2 * minute],
+      [hour - 1, hour], [hour, 2 * hour], [day - 1, day], [day, 2 * day], [7 * day - 1, 7 * day],
+    ]) {
+      const next = nextReplyTime(at, at + elapsed)
+      assert.equal(next, at + boundary)
+      assert.equal(piAgoEn(at, at + elapsed), piAgoEn(at, next - 1))
+      assert.notEqual(piAgoEn(at, next - 1), piAgoEn(at, next))
+    }
+    assert.equal(nextReplyTime(at, at + 7 * day), null)
+    assert.equal(nextReplyTime(0, at), null)
   })
 
   test("piThinkSeconds formats compact English duration", () => {

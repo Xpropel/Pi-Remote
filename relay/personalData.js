@@ -74,4 +74,4 @@ function personalDataDir(config, index) {
   return dir;
 }
 
-module.exports = { personalDataDir };
+module.exports = { personalDataDir, readBinding };

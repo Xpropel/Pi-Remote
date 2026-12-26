@@ -25,6 +25,12 @@ npm run personal -- --diagnose
   Check installation, profile, local service and recovery steps without changing files.
 npm run --silent personal -- --diagnose --json
   Print a shareable JSON report to stdout. No file paths, credentials or logs.
+npm run personal -- --backup=NEW_FOLDER [--data=DATA_FOLDER]
+  Stop the personal relay first. Copy its account and room data and verify the copy.
+npm run personal -- --verify-backup=FOLDER [--expect=SHA256]
+  Check a saved copy without changing it or starting a service.
+npm run personal -- --restore-backup=FOLDER --out=NEW_DATA_FOLDER [--expect=SHA256]
+  Verify before restoring into a new folder. Existing installations stay in place.
 npm run personal -- --status
   Check the two running listeners and web app without starting a service.
 npm run personal -- --lan[=<private IPv4 address>]
@@ -112,6 +118,10 @@ function webReady(...args) {
   return require("./lib/personal-web.cjs").webReady(...args);
 }
 
+function dataCommand(args) {
+  return args.some(value => /^--(?:backup|verify-backup|restore-backup)(?:=|$)/.test(value));
+}
+
 function configure({ root = ROOT, env = process.env, args = [], write = console.log, run = runNpm, inspectPi, getInterfaces } = {}) {
   if (args.includes("--help")) return write(HELP);
   if (args.includes("--diagnose")) {
@@ -125,6 +135,10 @@ function configure({ root = ROOT, env = process.env, args = [], write = console.
       present(report, args.includes("--json"), write);
       return report;
     });
+  }
+  if (dataCommand(args)) {
+    if (!readyNode(process.versions.node)) throw new Error("Install Node.js 22.18 or newer, then retry.");
+    return require("./lib/personal-data.cjs").run({ root: path.resolve(root), env, args, write });
   }
   const { networkOption } = require("./lib/personal-network.cjs");
   const { restorePrevious } = require("./lib/personal-web.cjs");
@@ -269,6 +283,14 @@ if (require.main === module) {
             code: options ? "options" : source ? "incomplete" : "unavailable", message },
         ] }));
       } else console.error(message);
+      process.exitCode = 1;
+      return;
+    }
+    if (dataCommand(args)) {
+      const known = error.name === "PersonalDataError";
+      const message = known ? error.message : "The data tool could not start. Check Node.js and the installation files.";
+      if (args.includes("--json")) console.log(JSON.stringify({ ok: false, code: known ? error.code : "unavailable", message }));
+      else console.error(message);
       process.exitCode = 1;
       return;
     }

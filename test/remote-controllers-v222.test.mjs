@@ -152,7 +152,7 @@ test("relay/controllers.js detects LAN URLs excluding 198.18.0.0/15 fake-IP and 
 
   // Keeper tunnel is used when neither live nor config publicUrl is set
   const fromKeeper = controllers.resolveDeploymentAccess(
-    { viewerPort: 7002, publicUrl: "", serverName: "Studio" },
+    { viewerPort: 7002, publicUrl: "", serverName: "Studio", viewerHost: "0.0.0.0" },
     { viewerPort: 7002, publicUrl: "" },
     { keeperStateFile: keeperFile, networkInterfaces: fakeIfaces },
   );
@@ -167,6 +167,7 @@ test("relay/controllers.js detects LAN URLs excluding 198.18.0.0/15 fake-IP and 
     { keeperStateFile: keeperFile, networkInterfaces: fakeIfaces },
   );
   assert.equal(fromLive.publicUrl, "https://live-tunnel.trycloudflare.com/");
+  assert.deepEqual(fromLive.lanUrls, [], "no implicit LAN address for a viewer on loopback");
 
   // Dead tunnelPid or mismatched port is ignored
   const stale = controllers.readActiveLocalTunnelUrl(7002, {

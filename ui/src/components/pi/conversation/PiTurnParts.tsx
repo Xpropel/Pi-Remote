@@ -1,11 +1,14 @@
-import { useEffect, useRef, useState, type ReactNode } from "react"
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { t } from "@/i18n"
 import { GhostIconButton, InlineLink, MediaImage, UserMessage } from "@/components/kit"
 import { PiDeliveryReview } from "@/components/pi/shared/PiDeliveryReview"
 import { usePiStatic } from "@/components/pi/shared/layers"
 import { Check, ImageOff, Smartphone } from "@/components/kit/icons"
 import { cn } from "@/lib/utils"
-import { piBytes } from "@/components/pi/shared/format"
+import { nextReplyTime, piAgoEn, piBytes } from "@/components/pi/shared/format"
+import { useFixedNow } from "@/pi/hooks/useNow"
+import { watchVisibleClock } from "@/pi/hooks/displayClock"
+import { itemEndOf } from "./turns"
 import { hapticSelection, hapticSuccess } from "@/platform/haptics"
 import { compressedImageText, remoteImageRef } from "@/conversation/remoteImage"
 import { piImageSrcOf, usePiTranscriptActions } from "./actions"
@@ -361,6 +364,8 @@ export function PiReplyActions({
 }) {
   const phone = variant === "phone"
   const isStatic = usePiStatic()
+  const fixed = useFixedNow()
+  const end = !isStatic && fixed == null && item ? itemEndOf(item) : undefined
   const btn = cn(phone && REPLY_TOUCH, "text-(--cw-text-3)")
   const actions = usePiTranscriptActions()
   // Keep checkmark visible for 1.2s after copying (same as code block copy button)
@@ -443,7 +448,28 @@ export function PiReplyActions({
         {retry && <GhostIconButton size={phone ? "md" : "sm"} label="Regenerate" icon={<GptRegenerateIcon />} className={btn} onClick={onRegenerate} />}
         {isStatic && <GhostIconButton size={phone ? "md" : "sm"} label="More" icon={<GptMoreIcon />} className={btn} />}
       </div>
-      {meta ? <span className={cn(phone ? "ml-0.5" : "ml-1.5", "pi-tabular truncate text-(length:--cw-text-sm) leading-(--cw-leading-sm)", T_SECONDARY)}>{meta}</span> : null}
+      {meta ? <ReplyTime end={end} initial={meta} phone={phone} /> : null}
     </div>
+  )
+}
+
+/** Only the visible labels whose age actually changed need to render.
+ * Gallery and static views retain their fixed timestamp. */
+function ReplyTime({ end, initial, phone }: { end?: number; initial: string; phone: boolean }) {
+  const node = useRef<HTMLTimeElement>(null)
+  const subscribe = useCallback((notify: () => void) => {
+    if (!node.current || !end) return () => {}
+    return watchVisibleClock(node.current, now => nextReplyTime(end, now), notify)
+  }, [end])
+  const label = useSyncExternalStore(subscribe, () => end ? piAgoEn(end, Date.now()) : initial, () => initial)
+  const stamp = end && Math.abs(end) <= 8.64e15 ? new Date(end).toISOString() : undefined
+  return (
+    <time
+      ref={node}
+      dateTime={stamp}
+      className={cn(phone ? "ml-0.5" : "ml-1.5", "pi-tabular truncate text-(length:--cw-text-sm) leading-(--cw-leading-sm)", T_SECONDARY)}
+    >
+      {label}
+    </time>
   )
 }

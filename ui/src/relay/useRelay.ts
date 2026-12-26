@@ -4268,10 +4268,14 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
       if (library.accessRevision(deviceId) !== opts.accessRevision) {
         throw new RelayError("access_changed", t("Session access changed. Review the list and try again."))
       }
-      return dataClient.query("usage.get", { deviceId, accessRevision: opts.accessRevision, ...(opts.force && { force: true }) }, { signal: opts.signal })
+      return dataClient.usage.read(deviceId, opts)
     },
     [dataClient, library],
   )
+
+  const peekUsage = useCallback((deviceId: string, accessRevision: string) =>
+    library.accessRevision(deviceId) === accessRevision ? dataClient.usage.peek(deviceId, accessRevision) : undefined,
+  [dataClient, library])
 
   const { getFile, getImage } = useRelayFilePreview({
     roomId, draftKey, draftOwnerRef, lazySessionRef, roomsRef, roomRef, selectedDeviceRef, devicesRef,
@@ -4941,6 +4945,7 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
       refreshRemoteControllers?: () => boolean
     }),
     getUsage,
+    peekUsage,
     profiles,
     models,
     mcp,

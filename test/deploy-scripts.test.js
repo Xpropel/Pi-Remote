@@ -386,11 +386,8 @@ test("deploy-relay RESTART (same body in .sh and .ps1): no || true in permission
     "FAIL perms_env_mode",
     "FAIL perms_unit_mode",
     "FAIL perms_app_owner",
-    "FAIL perms_tree_owner",
-    "FAIL perms_norm_dir",
-    "FAIL perms_norm_script",
-    "FAIL perms_norm_exec",
-    "FAIL perms_norm_file",
+    "FAIL perms_package_owner",
+    "FAIL perms_package_mode",
     "FAIL perms_data_owner",
     "FAIL perms_config_mode",
   ]) {
@@ -577,13 +574,13 @@ test("linux/push.sh: stages build then swaps atomically; keeps old version on fa
   assert.equal(fs.readFileSync(path.join(home, "pi-remote.failed", "version.txt"), "utf8"), "new\n", "new version kept in .failed/");
 });
 
-test("deploy-relay RESTART: a 600/700 tree is normalized, node_modules untouched, scripts stay executable", { skip: process.platform === "win32" }, (t) => {
+test("deploy-relay normalizes only staged code and leaves dependencies and other files untouched", { skip: process.platform === "win32" }, (t) => {
+  const prepare = relayBody("prepare_code");
   const body = relayBody("restart_release");
-  // The normalization must prune node_modules: rewriting its modes once
-  // stripped the exec bits from its .bin shims and broke the build.
-  assert.match(body, /-name node_modules/, "normalization must exclude node_modules");
-  assert.match(body, /FAIL perms_norm_dir/);
-  assert.match(body, /FAIL perms_norm_file/);
+  assert.match(prepare, /FAIL perms_tree_owner/);
+  assert.match(prepare, /FAIL perms_norm_dir/);
+  assert.match(prepare, /FAIL perms_norm_file/);
+  assert.doesNotMatch(body, /find "\$app" /, "must never widen permissions across the installation");
 
   const mode = (p) => fs.statSync(p).mode & 0o777;
   const dir = makeTemp(t, "pi-restart-norm-");
@@ -637,15 +634,20 @@ test("deploy-relay RESTART: a 600/700 tree is normalized, node_modules untouched
     PI_REMOTE_UNIT_FILE: unit,
     PI_REMOTE_DROPIN_FILE: path.join(dir, "no-dropin.conf"),
   };
+  // Run exactly the staged-code operation before adding private settings.
+  fs.renameSync(cfg, path.join(dir, "private.json"));
+  const staged = runBody(`prepare_code() (\n${prepare}\n)\nprepare_code "$1"`, env, [path.join(app, "relay")]);
+  assert.equal(staged.status, 0, staged.stderr + staged.stdout);
+  fs.renameSync(path.join(dir, "private.json"), cfg);
   const r = runBody(body, env);
   assert.equal(r.status, 0, r.stderr + r.stdout);
   assert.match(r.stdout, /^OK code_owned_by_root$/m);
   assert.equal(mode(serverJs), 0o644, "600 code file must become readable (644)");
   assert.equal(mode(storeJs), 0o644);
   assert.equal(mode(subDir), 0o755, "700 dir must become traversable (755)");
-  assert.equal(mode(startSh), 0o755, "shell script must gain its exec bit (755)");
-  assert.equal(mode(toolBin), 0o755, "an already-executable payload keeps 755");
-  assert.equal(mode(pkgJson), 0o644);
+  assert.equal(mode(startSh), 0o600, "a private operator script must keep its original permissions");
+  assert.equal(mode(toolBin), 0o700, "keep an unrelated executable private");
+  assert.equal(mode(pkgJson), 0o640, "the service can read the runtime package manifest");
   assert.equal(mode(nmFile), 0o600, "node_modules is excluded: its files keep their modes");
   assert.equal(mode(nmShim), 0o755, "node_modules .bin shims keep their exec bits");
   assert.equal(mode(dataFile) & 0o077, 0, "data/ stays locked down (no group/other access)");

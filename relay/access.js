@@ -194,7 +194,7 @@ function viewerAddress(config, getInterfaces = os.networkInterfaces) {
     if (!privateAddress(addr)) return "";
     return privateInterfaces(getInterfaces).some(item => item.address === addr) ? addr : "";
   }
-  const host = String(config?.viewerHost || "0.0.0.0").trim();
+  const host = String(config?.viewerHost || "127.0.0.1").trim();
   if (host === "0.0.0.0" || host === "::") return null;
   return privateAddress(host) && privateInterfaces(getInterfaces).some(item => item.address === host) ? host : "";
 }

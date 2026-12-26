@@ -4109,5 +4109,18 @@ export const JA: Record<string, string> = {
   "Save session policy": "セッションポリシーを保存",
   "Remove leading and trailing spaces.": "先頭と末尾の空白を削除してください。",
   "Inaccessible task copies cleared": "アクセスできなくなったタスクのコピーを削除",
-  "Admin access is required to start in Ask only mode.": "「質問のみ」モードで開始するには管理者権限が必要です。"
+  "Admin access is required to start in Ask only mode.": "「質問のみ」モードで開始するには管理者権限が必要です。",
+  "Remove this project or select it again.": "このプロジェクトを削除するか、選び直してください。",
+  "The member was created. The original invitation code is only shown once.": "メンバーを作成しました。最初の招待コードは一度しか表示されません。",
+  "This invitation changed. Review the member before issuing another one.": "招待内容が変更されました。再招待する前にメンバー情報を確認してください。",
+  "First sign-in complete": "初回サインインが完了しました",
+  "This member key is no longer valid. Claim another key or ask an administrator for a new invitation.": "このメンバーキーは無効です。もう一度キーを取得するか、管理者に再招待を依頼してください。",
+  "Discard this key from this screen? It stays valid until it expires or you claim another key.": "この画面からキーを消去しますか？有効期限が切れるか、新しいキーを取得するまで利用できます。",
+  "Waiting for session access": "セッションへのアクセスを確認中",
+  "Connect the computer to verify which sessions count toward usage.": "使用量の集計対象となるセッションを確認するには、パソコンを接続してください。",
+  "Previous day": "前の日",
+  "Next day": "次の日",
+  "Go to today": "今日に戻る",
+  "{0} (device time)": "{0}（端末の時刻）",
+  "Weeks start on Monday": "週の始まりは月曜日です"
 }

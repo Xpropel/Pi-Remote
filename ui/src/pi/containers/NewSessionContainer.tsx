@@ -354,7 +354,6 @@ function NewComposer(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick)
   const { relay, ui, act, variant } = p
   const phone = variant === "phone"
   const isStatic = usePiStatic()
-  const now = useNow(1000)
   const state = useNewState()
   const draft = useSyncExternalStore(subscribeNewSessionDraft, newSessionDraftOf, newSessionDraftOf)
   const { device, folder, recent, knownFolders, scopeLabel, browse, liveRooms, askOnly } = useSelection(relay, state)
@@ -390,6 +389,7 @@ function NewComposer(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick)
           : openId === C_IDS.newModel
             ? "model"
             : null
+  const now = useNow(starting ? 1000 : !phone && open === "device" ? 30_000 : 0)
   const idOf: Partial<Record<PiEmptyMenu, string>> = { device: C_IDS.newDevice, folder: C_IDS.newFolder, plus: C_IDS.newPlus, model: C_IDS.newModel }
   const onOpenChange = (which: PiEmptyMenu | null) => {
     const id = which ? idOf[which] : undefined
@@ -563,10 +563,10 @@ function NewComposer(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick)
 /** Device, folder, attachment and model sheets on the new-session page. */
 function NewSheets(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick) => void }) {
   const { relay, ui, act } = p
-  const now = useNow(1000)
   const state = useNewState()
   const { device, folder, recent, knownFolders, scopeLabel, browse } = useSelection(relay, state)
   const id = ui.sheet?.id
+  const now = useNow(id === C_IDS.newDevice ? 30_000 : 0)
   const close = act.closeSheet
   const onOpenChange = (open: boolean) => {
     if (!open) close()
@@ -679,8 +679,8 @@ function NewSheets(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick) =
 
 function PhoneNewHero({ relay }: { relay: Relay }) {
   const state = useNewState()
-  const now = useNow(1000)
   const starting = state.starting
+  const now = useNow(starting ? 1000 : 0)
   if (starting) {
     const devName = relay.devices.find((d) => d.id === starting.deviceId)?.name ?? t("Device")
     return (

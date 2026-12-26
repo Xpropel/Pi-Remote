@@ -1,5 +1,5 @@
-import { createContext, createElement, useContext, useEffect, useState, type ReactNode } from "react"
-import { watchDisplayClock } from "./displayClock.ts"
+import { createContext, createElement, useContext, useMemo, useSyncExternalStore, type ReactNode } from "react"
+import { createDisplayClock } from "./displayClock.ts"
 
 /*
  * Container clock (plan §7.0: "containers displaying relative time call useNow(1000) and pass now into view models; view models never read the clock").
@@ -13,13 +13,15 @@ export function PiNowProvider({ now, children }: { now: number; children?: React
   return createElement(PiNowContext.Provider, { value: now }, children)
 }
 
-/** Current timestamp (ms): returns fixed value when PiNowProvider is present; else updates every intervalMs */
+/** Keep relative labels deterministic in gallery fixtures, including live devices. */
+export function useFixedNow() {
+  return useContext(PiNowContext)
+}
+
+/** A zero interval pauses display updates. On activation, always sample
+ * the current time before rendering the next clock-dependent component. */
 export function useNow(intervalMs = 1000): number {
-  const fixed = useContext(PiNowContext)
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => {
-    if (fixed != null) return
-    return watchDisplayClock(intervalMs, setNow)
-  }, [fixed, intervalMs])
-  return fixed ?? now
+  const fixed = useFixedNow()
+  const clock = useMemo(() => createDisplayClock(intervalMs, fixed), [intervalMs, fixed])
+  return useSyncExternalStore(clock.subscribe, clock.snapshot, clock.snapshot)
 }

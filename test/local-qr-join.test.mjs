@@ -177,7 +177,7 @@ test("127.0.0.1 QR window server serves join/app/url SVGs, never exposes raw tok
   assert.equal(parsedApp.name, "Office-Mac");
 });
 
-test("parseRelayCliArgs & startRelayLocalCompanion handle --tunnel / --qr / --public-url and clean shutdown", async () => {
+test("parseRelayCliArgs & startRelayLocalCompanion handle --tunnel / --qr / --public-url and clean shutdown", async t => {
   const parsed = localQr.parseRelayCliArgs(
     ["--tunnel", "--no-browser", "--qr-port", "0"],
     {},
@@ -203,7 +203,7 @@ test("parseRelayCliArgs & startRelayLocalCompanion handle --tunnel / --qr / --pu
   let stoppedTunnel = false;
   const token = "companion-viewer-tok-9876543210abcdef";
   const companion = await localQr.startRelayLocalCompanion({
-    cfg: { localPort: 7001, viewerPort: 7002, viewerToken: token, serverName: "HomeMac" },
+    cfg: { localPort: 7001, viewerPort: 7002, viewerToken: token, serverName: "HomeMac", viewerHost: "0.0.0.0" },
     cli: parsed,
     out: (l) => outLines.push(String(l)),
     err: (l) => outLines.push(String(l)),
@@ -231,7 +231,7 @@ test("parseRelayCliArgs & startRelayLocalCompanion handle --tunnel / --qr / --pu
     },
   });
 
-  await new Promise((r) => setTimeout(r, 20));
+  t.after(() => companion.stop());
   assert.ok(companion.win, "local 127.0.0.1 QR window server started");
   const joinedOut = outLines.join("\n");
   assert.ok(joinedOut.includes("http://192.168.50.10:7002/"), "LAN URL printed");
