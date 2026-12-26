@@ -10,7 +10,7 @@
  * DOM focus only, no business logic; triggers are remembered by aria-label so focus restores cleanly when the phone top bar remounts on exit.
  */
 import { translate } from "@/i18n"
-import { useEffect, useLayoutEffect, useRef } from "react"
+import { useEffect, useEffectEvent, useLayoutEffect, useRef } from "react"
 
 export interface SettingsRootRef {
   readonly current: HTMLElement | null
@@ -131,10 +131,8 @@ export function useSettingsDialogFocus({
   onEscape,
   escapeBlocked,
 }: SettingsDialogFocusOptions): void {
-  const escapeRef = useRef(onEscape)
-  const blockedRef = useRef(escapeBlocked)
-  escapeRef.current = onEscape
-  blockedRef.current = escapeBlocked
+  const close = useEffectEvent(onEscape)
+  const isBlocked = useEffectEvent(() => escapeBlocked?.() === true)
   const restoreFrame = useRef(0)
   const returnFocus = useRef<HTMLElement | null>(null)
   /** Track in capture phase whether Esc belongs to a higher overlay (some overlays close without preventDefault). */
@@ -179,13 +177,13 @@ export function useSettingsDialogFocus({
         escapeClaimed.current = true
         return
       }
-      const claimed = blockedRef.current?.() === true || hasOpenNestedOverlay(root)
+      const claimed = isBlocked() || hasOpenNestedOverlay(root)
       escapeClaimed.current = claimed
       if (claimed || event.defaultPrevented) return
       event.preventDefault()
       // Prevent mobile / desktop shell bubble listeners from closing settings a second time.
       event.stopPropagation()
-      escapeRef.current()
+      close()
     }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {

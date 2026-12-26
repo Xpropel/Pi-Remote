@@ -1,4 +1,5 @@
 import { StrictMode, useLayoutEffect, useMemo, useState } from "react"
+import { Configuration } from "./settings-dialogs.fixture"
 import { createRoot } from "react-dom/client"
 import type { Relay } from "../src/relay/useRelay"
 import { DeviceSystemOps } from "../src/pi/settings/pages/DeviceSystemOps"
@@ -162,7 +163,7 @@ createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <PiLayerProvider>
       {scenario === "restart" ? <RestartControls /> : scenario?.startsWith("diag")
-        ? <Diagnostics mobile={scenario === "diag-phone"} /> : <Settings />}
+        ? <Diagnostics mobile={scenario === "diag-phone"} /> : scenario ? <Configuration kind={scenario} /> : <Settings />}
     </PiLayerProvider>
   </StrictMode>,
 )

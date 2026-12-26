@@ -7,7 +7,8 @@
  * Note: secrets and env/headers are write-only; the model catalog contains only safe configuration metadata.
  * All styles reuse `.settings-modal-*` classes and tokens.css variables with no literal color values.
  */
-import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react"
+import { useEffect, useEffectEvent, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react"
+import { useCommittedCallback } from "../hooks/useCommittedCallback"
 import { createPortal } from "react-dom"
 import { X } from "lucide-react"
 import { localizeServerMessage } from "../../i18n/serverMessages.ts"
@@ -138,10 +139,9 @@ export function SettingsModal({
 }) {
   const titleId = useId()
   const panelRef = useRef<HTMLDivElement | null>(null)
-  const onCloseRef = useRef(onClose)
-  const busyRef = useRef(busy)
-  onCloseRef.current = onClose
-  busyRef.current = busy
+  const closeOnEscape = useEffectEvent(() => {
+    if (!busy) onClose()
+  })
 
   useEffect(() => {
     if (!open || typeof document === "undefined") return
@@ -161,7 +161,7 @@ export function SettingsModal({
         if (event.isComposing) return
         event.preventDefault()
         event.stopPropagation()
-        if (!busyRef.current) onCloseRef.current()
+        closeOnEscape()
         return
       }
       if (event.key !== "Tab") return
@@ -266,39 +266,74 @@ export interface ProviderConfigModalProps {
   onDelete?: (providerId: string) => Promise<void>
 }
 
-export function ProviderConfigModal({ open, initialProvider, canSeal = false, onClose, onSave, onDelete }: ProviderConfigModalProps) {
+function ProviderCredentials({ initialProvider, busy, canSeal }: {
+  initialProvider?: ModelConfigProvider | null
+  busy: boolean
+  canSeal: boolean
+}) {
   const managedSignIn = initialProvider?.managedSignIn
-  const isEdit = Boolean(initialProvider)
-  const [id, setId] = useState("")
-  const [name, setName] = useState("")
-  const [api, setApi] = useState("openai-completions")
-  const [apiTouched, setApiTouched] = useState(false)
-  const [baseUrl, setBaseUrl] = useState("")
   const [apiKey, setApiKey] = useState("")
   const [clearApiKey, setClearApiKey] = useState(false)
-  const [authHeader, setAuthHeader] = useState(true)
+  const keyHintParts = [
+    initialProvider?.apiKeySource ? tpl`Source: ${initialProvider.apiKeySource}` : null,
+  ].filter(Boolean)
+
+  return <>
+    <label className="settings-modal-field">
+      <span className="settings-modal-label">API Key</span>
+      <input
+        type="password"
+        name="apiKey"
+        className="settings-modal-input settings-modal-mono"
+        value={apiKey}
+        onChange={(e) => {
+          setApiKey(e.target.value)
+          if (e.target.value.trim()) setClearApiKey(false)
+        }}
+        placeholder={initialProvider?.hasApiKey ? t("Configured key (leave blank to keep unchanged)") : "sk-..."}
+        disabled={busy || managedSignIn || !canSeal}
+        autoComplete="new-password"
+      />
+      {!managedSignIn && !canSeal && <span className="settings-modal-hint">{t("A matching content key is required to replace an API key.")}</span>}
+      {managedSignIn && <span className="settings-modal-hint">{t("Manage this sign-in in Pi on the computer. API key changes cannot replace it.")}</span>}
+      {keyHintParts.length > 0 ? <span className="settings-modal-hint">{keyHintParts.join(" · ")}</span> : null}
+    </label>
+
+    {initialProvider?.hasApiKey && !managedSignIn ? (
+      <label className="settings-modal-check">
+        <input
+          type="checkbox"
+          name="clearApiKey"
+          checked={clearApiKey}
+          onChange={(e) => setClearApiKey(e.target.checked)}
+          disabled={busy || apiKey.trim().length > 0}
+        />
+        <span>{t("Clear stored API Key")}</span>
+      </label>
+    ) : null}
+  </>
+}
+
+export function ProviderConfigModal(props: ProviderConfigModalProps) {
+  if (!props.open) return null
+  return <ProviderForm key={props.initialProvider?.id ?? ""} {...props} />
+}
+
+function ProviderForm({ initialProvider, canSeal = false, onClose, onSave, onDelete }: ProviderConfigModalProps) {
+  const closeAfterWrite = useCommittedCallback(onClose)
+  const managedSignIn = initialProvider?.managedSignIn
+  const isEdit = Boolean(initialProvider)
+  const [id, setId] = useState(initialProvider?.id ?? "")
+  const [name, setName] = useState(initialProvider?.name && initialProvider.name !== initialProvider.id ? initialProvider.name : "")
+  const [api, setApi] = useState(initialProvider ? initialProvider.api ?? "" : "openai-completions")
+  const [apiTouched, setApiTouched] = useState(false)
+  const [baseUrl, setBaseUrl] = useState(initialProvider?.baseUrl ?? "")
+  const [authHeader, setAuthHeader] = useState(initialProvider?.authHeader !== false)
   const [authHeaderTouched, setAuthHeaderTouched] = useState(false)
   const [saving, setSaving] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [error, setError] = useState<string | null>(null)
-
-  useEffect(() => {
-    if (!open) return
-    setId(initialProvider?.id ?? "")
-    setName(initialProvider?.name && initialProvider.name !== initialProvider.id ? initialProvider.name : "")
-    setApi(initialProvider ? (initialProvider.api ?? "") : "openai-completions")
-    setApiTouched(false)
-    setBaseUrl(initialProvider?.baseUrl ?? "")
-    setApiKey("")
-    setClearApiKey(false)
-    setAuthHeader(initialProvider ? initialProvider.authHeader !== false : true)
-    setAuthHeaderTouched(false)
-    setSaving(false)
-    setDeleting(false)
-    setConfirmDelete(false)
-    setError(null)
-  }, [open, initialProvider])
 
   const busy = saving || deleting
   const apiOptions = [...API_TYPE_OPTIONS]
@@ -306,13 +341,17 @@ export function ProviderConfigModal({ open, initialProvider, canSeal = false, on
     ? initialProvider.api
     : null
 
-  const submit = async (event: FormEvent) => {
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (busy) return
     const trimmedId = id.trim()
     const trimmedName = name.trim()
     const trimmedBaseUrl = baseUrl.trim()
-    const trimmedKey = apiKey.trim()
+    // Disabled or replaced credential controls must not submit an earlier
+    // draft. Other fields can survive a change in encryption availability.
+    const form = new FormData(event.currentTarget)
+    const trimmedKey = canSeal && !managedSignIn ? String(form.get("apiKey") ?? "").trim() : ""
+    const clearApiKey = !managedSignIn && form.has("clearApiKey")
     if (!trimmedId) {
       setError(t("Please enter a provider ID (e.g. openai, deepseek, or a custom identifier)"))
       return
@@ -343,7 +382,7 @@ export function ProviderConfigModal({ open, initialProvider, canSeal = false, on
         clearApiKey,
       })
       if (Object.keys(payload).length > 1) await onSave(payload)
-      onClose()
+      closeAfterWrite()
     } catch (err) {
       setError(errorMessageOf(err))
     } finally {
@@ -361,7 +400,7 @@ export function ProviderConfigModal({ open, initialProvider, canSeal = false, on
     setDeleting(true)
     try {
       await onDelete(initialProvider.id)
-      onClose()
+      closeAfterWrite()
     } catch (err) {
       setError(errorMessageOf(err))
       setConfirmDelete(false)
@@ -370,13 +409,9 @@ export function ProviderConfigModal({ open, initialProvider, canSeal = false, on
     }
   }
 
-  const keyHintParts = [
-    initialProvider?.apiKeySource ? tpl`Source: ${initialProvider.apiKeySource}` : null,
-  ].filter(Boolean)
-
   return (
     <SettingsModal
-      open={open}
+      open
       title={isEdit ? tpl`Configure provider · ${initialProvider?.id}` : t("Add provider")}
       subtitle={isEdit ? t("Modify connection settings or update the API key; leave the key blank to keep the current value.") : t("Configure model providers compatible with OpenAI / Anthropic / Google APIs")}
       busy={busy}
@@ -452,36 +487,10 @@ export function ProviderConfigModal({ open, initialProvider, canSeal = false, on
             />
           </label>
 
-          <label className="settings-modal-field">
-            <span className="settings-modal-label">API Key</span>
-            <input
-              type="password"
-              className="settings-modal-input settings-modal-mono"
-              value={apiKey}
-              onChange={(e) => {
-                setApiKey(e.target.value)
-                if (e.target.value.trim()) setClearApiKey(false)
-              }}
-              placeholder={initialProvider?.hasApiKey ? t("Configured key (leave blank to keep unchanged)") : "sk-..."}
-              disabled={busy || managedSignIn || !canSeal}
-              autoComplete="new-password"
-            />
-            {!managedSignIn && !canSeal && <span className="settings-modal-hint">{t("A matching content key is required to replace an API key.")}</span>}
-            {managedSignIn && <span className="settings-modal-hint">{t("Manage this sign-in in Pi on the computer. API key changes cannot replace it.")}</span>}
-            {keyHintParts.length > 0 ? <span className="settings-modal-hint">{keyHintParts.join(" · ")}</span> : null}
-          </label>
-
-          {initialProvider?.hasApiKey && !managedSignIn ? (
-            <label className="settings-modal-check">
-              <input
-                type="checkbox"
-                checked={clearApiKey}
-                onChange={(e) => setClearApiKey(e.target.checked)}
-                disabled={busy || apiKey.trim().length > 0}
-              />
-              <span>{t("Clear stored API Key")}</span>
-            </label>
-          ) : null}
+          <ProviderCredentials
+            key={managedSignIn ? "managed" : canSeal ? "sealed" : "unavailable"}
+            initialProvider={initialProvider} busy={busy} canSeal={canSeal}
+          />
 
           <label className="settings-modal-check">
             <input
@@ -535,8 +544,12 @@ export interface ModelConfigModalProps {
   onDelete?: (providerId: string, modelId: string) => Promise<void>
 }
 
-export function ModelConfigModal({
-  open,
+export function ModelConfigModal(props: ModelConfigModalProps) {
+  if (!props.open) return null
+  return <ModelForm key={JSON.stringify([props.providerId, props.initialModel?.id])} {...props} />
+}
+
+function ModelForm({
   providerId,
   providerLabel,
   initialModel,
@@ -546,15 +559,16 @@ export function ModelConfigModal({
   onDelete,
 }: ModelConfigModalProps) {
   const isEdit = Boolean(initialModel)
-  const [id, setId] = useState("")
-  const [name, setName] = useState("")
-  const [api, setApi] = useState("")
-  const [baseUrl, setBaseUrl] = useState("")
-  const [reasoning, setReasoning] = useState(false)
-  const [supportsImage, setSupportsImage] = useState(false)
-  const [contextWindow, setContextWindow] = useState("")
+  const closeAfterWrite = useCommittedCallback(onClose)
+  const [id, setId] = useState(initialModel?.id ?? "")
+  const [name, setName] = useState(initialModel?.name && initialModel.name !== initialModel.id ? initialModel.name : "")
+  const [api, setApi] = useState(initialModel?.api ?? "")
+  const [baseUrl, setBaseUrl] = useState(initialModel?.baseUrl ?? "")
+  const [reasoning, setReasoning] = useState(Boolean(initialModel?.reasoning))
+  const [supportsImage, setSupportsImage] = useState(initialModel?.input?.includes("image") ?? false)
+  const [contextWindow, setContextWindow] = useState(String(initialModel?.contextWindow ?? ""))
   const [contextCustomMode, setContextCustomMode] = useState(false)
-  const [maxTokens, setMaxTokens] = useState("")
+  const [maxTokens, setMaxTokens] = useState(String(initialModel?.maxTokens ?? ""))
   const [outputCustomMode, setOutputCustomMode] = useState(false)
   const [saving, setSaving] = useState(false)
   const [deleting, setDeleting] = useState(false)
@@ -582,27 +596,6 @@ export function ModelConfigModal({
     [id, providerId, catalogModels, initialModel?.maxTokens],
   )
 
-  useEffect(() => {
-    if (!open) return
-    const nextId = initialModel?.id ?? ""
-    const initCw = typeof initialModel?.contextWindow === "number" ? initialModel.contextWindow : null
-    const initMt = typeof initialModel?.maxTokens === "number" ? initialModel.maxTokens : null
-    setId(nextId)
-    setName(initialModel?.name && initialModel.name !== initialModel.id ? initialModel.name : "")
-    setApi(initialModel?.api ?? "")
-    setBaseUrl(initialModel?.baseUrl ?? "")
-    setReasoning(Boolean(initialModel?.reasoning))
-    setSupportsImage(Array.isArray(initialModel?.input) ? initialModel.input.includes("image") : false)
-    setContextWindow(initCw != null ? String(initCw) : "")
-    setContextCustomMode(false)
-    setMaxTokens(initMt != null ? String(initMt) : "")
-    setOutputCustomMode(false)
-    setSaving(false)
-    setDeleting(false)
-    setConfirmDelete(false)
-    setError(null)
-  }, [open, initialModel, providerId])
-
   const contextField = tokenPresetField(contextPlan, contextWindow, contextCustomMode)
   const outputField = tokenPresetField(outputPlan, maxTokens, outputCustomMode)
   const aboveReference = t("This value exceeds the reference limit. Check your provider’s settings before saving.")
@@ -626,7 +619,7 @@ export function ModelConfigModal({
     ? initialModel.api
     : null
 
-  const submit = async (event: FormEvent) => {
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (busy) return
     const trimmedId = id.trim()
@@ -678,7 +671,7 @@ export function ModelConfigModal({
       if (!original || original.id !== model.id || Object.keys(model).length > 1) {
         await onSave({ provider: providerId, ...(original ? { originalId: original.id } : {}), model })
       }
-      onClose()
+      closeAfterWrite()
     } catch (err) {
       setError(errorMessageOf(err))
     } finally {
@@ -696,7 +689,7 @@ export function ModelConfigModal({
     setDeleting(true)
     try {
       await onDelete(providerId, initialModel.id)
-      onClose()
+      closeAfterWrite()
     } catch (err) {
       setError(errorMessageOf(err))
       setConfirmDelete(false)
@@ -707,7 +700,7 @@ export function ModelConfigModal({
 
   return (
     <SettingsModal
-      open={open}
+      open
       title={isEdit ? tpl`Edit model · ${initialModel?.id}` : t("Add model")}
       subtitle={tpl`Provider: ${providerLabel || providerId}`}
       busy={busy}
@@ -946,43 +939,41 @@ function formatTokenShort(count?: number): string | null {
   return String(count)
 }
 
-export function ProviderModelsFetchModal({
-  open,
-  providerLabel,
-  result,
-  onClose,
-  onImport,
-}: ProviderModelsFetchModalProps) {
+export function ProviderModelsFetchModal(props: ProviderModelsFetchModalProps) {
+  const { result } = props
+  if (!props.open || !result) return null
+  const key = JSON.stringify([result.provider, result.protocol, result.endpoint])
+  return <ModelSelection key={key} {...props} result={result} />
+}
+
+function ModelSelection({
+  providerLabel, result, onClose, onImport,
+}: ProviderModelsFetchModalProps & { result: FetchedProviderModelsResult }) {
+  const closeAfterWrite = useCommittedCallback(onClose)
   const [query, setQuery] = useState("")
   const [onlyNew, setOnlyNew] = useState(false)
-  const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
-
-  const existingSet = useMemo(() => new Set(result?.existingIds ?? []), [result?.existingIds])
-
-  useEffect(() => {
-    if (!open || !result) return
-    setQuery("")
-    setOnlyNew(false)
-    setSaving(false)
-    setError(null)
-    // Preselect all when newly discovered count is small (<= 12) for quick import; otherwise let users search/pick to avoid flooding.
-    const freshIds = result.models.filter((m) => !result.existingIds.includes(m.id)).map((m) => m.id)
-    setSelectedIds(freshIds.length > 0 && freshIds.length <= 12 ? freshIds : [])
-  }, [open, result])
-
-  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds])
+  const existingSet = useMemo(() => new Set(result.existingIds), [result.existingIds])
+  const [selectedIds, setSelectedIds] = useState<string[]>(() => {
+    // Preselect only small batches, and never implicitly add new arrivals.
+    const fresh = result.models.filter(m => !existingSet.has(m.id))
+    return fresh.length <= 12 ? fresh.map(m => m.id) : []
+  })
+  const selectedSet = useMemo(() => {
+    const selected = new Set(selectedIds)
+    return new Set(result.models.filter(m => selected.has(m.id) && !existingSet.has(m.id)).map(m => m.id))
+  }, [selectedIds, existingSet, result.models])
 
   const filtered = useMemo(() => {
-    const list = result?.models ?? []
+    const list = result.models
     const needle = query.trim().toLowerCase()
     return list.filter((m) => {
       if (onlyNew && existingSet.has(m.id)) return false
       if (!needle) return true
       return m.id.toLowerCase().includes(needle) || (m.name?.toLowerCase().includes(needle) ?? false)
     })
-  }, [result?.models, query, onlyNew, existingSet])
+  }, [result.models, query, onlyNew, existingSet])
 
   const toggleId = (id: string) => {
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]))
@@ -1000,9 +991,9 @@ export function ProviderModelsFetchModal({
 
   const clearSelected = () => setSelectedIds([])
 
-  const submit = async (event: FormEvent) => {
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (!result || saving) return
+    if (saving) return
     const chosen = result.models.filter((m) => selectedSet.has(m.id))
     if (chosen.length === 0) {
       setError(t("Select at least one model to import"))
@@ -1012,7 +1003,7 @@ export function ProviderModelsFetchModal({
     setError(null)
     try {
       await onImport(chosen)
-      onClose()
+      closeAfterWrite()
     } catch (err) {
       setError(errorMessageOf(err))
     } finally {
@@ -1020,15 +1011,13 @@ export function ProviderModelsFetchModal({
     }
   }
 
-  const totalFound = result?.totalFound ?? 0
-  const subtitle = result
-    ? tpl`${result.endpoint ? tpl`Source ${result.endpoint} · ` : ""}Found ${totalFound} available models${result.truncated ? tpl` (showing first ${result.models.length})` : ""}`
-    : ""
+  const totalFound = result.totalFound
+  const subtitle = tpl`${result.endpoint ? tpl`Source ${result.endpoint} · ` : ""}Found ${totalFound} available models${result.truncated ? tpl` (showing first ${result.models.length})` : ""}`
 
   return (
     <SettingsModal
-      open={open && Boolean(result)}
-      title={tpl`Fetch models · ${providerLabel || result?.provider || ""}`}
+      open
+      title={tpl`Fetch models · ${providerLabel || result.provider}`}
       subtitle={subtitle}
       busy={saving}
       onClose={onClose}
@@ -1065,7 +1054,7 @@ export function ProviderModelsFetchModal({
           </div>
 
           <div className="settings-fetch-actions">
-            <span>{tpl`${selectedIds.length} / ${result?.models.length ?? 0} selected`}</span>
+            <span>{tpl`${selectedSet.size} / ${result.models.length} selected`}</span>
             <span className="settings-fetch-quick">
               <button
                 type="button"
@@ -1076,7 +1065,7 @@ export function ProviderModelsFetchModal({
               <button
                 type="button"
                 className="settings-fetch-link"
-                disabled={saving || selectedIds.length === 0}
+                disabled={saving || selectedSet.size === 0}
                 onClick={clearSelected}
               >{t("Clear selection")}</button>
             </span>
@@ -1103,7 +1092,7 @@ export function ProviderModelsFetchModal({
                     <input
                       type="checkbox"
                       checked={checked}
-                      disabled={saving}
+                      disabled={saving || already}
                       onChange={() => toggleId(model.id)}
                     />
                     <span className="settings-fetch-item-main">
@@ -1131,9 +1120,9 @@ export function ProviderModelsFetchModal({
           <button
             type="submit"
             className="settings-modal-btn settings-modal-btn--primary"
-            disabled={saving || selectedIds.length === 0}
+            disabled={saving || selectedSet.size === 0}
           >
-            {saving ? t("Importing…") : tpl`Import selected (${selectedIds.length})`}
+            {saving ? t("Importing…") : tpl`Import selected (${selectedSet.size})`}
           </button>
         </div>
       </form>

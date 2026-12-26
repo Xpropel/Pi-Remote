@@ -2,7 +2,8 @@
  * Add-resource modal for Settings > Extensions (skill / prompt template / extension / Pi package).
  * Reuses SettingsModal and `.settings-modal-*` classes with no hardcoded color literals.
  */
-import { useEffect, useState, type FormEvent } from "react"
+import { useState, type FormEvent } from "react"
+import { useCommittedCallback } from "../hooks/useCommittedCallback"
 import { SettingsModal } from "./ConfigModals.tsx"
 import type { ExtensionResourceKind } from "./pages/extensionsLogic.ts"
 import { t } from "../../i18n/index.ts"
@@ -70,23 +71,22 @@ export interface ExtensionResourceModalProps {
   onAdd: (kind: ExtensionResourceKind, source: string) => Promise<boolean | void> | boolean | void
 }
 
-export function ExtensionResourceModal({ open, kind, onClose, onAdd }: ExtensionResourceModalProps) {
+export function ExtensionResourceModal(props: ExtensionResourceModalProps) {
+  if (!props.open || !props.kind) return null
+  return <ResourceForm key={props.kind} {...props} kind={props.kind} />
+}
+
+function ResourceForm({ kind, onClose, onAdd }: ExtensionResourceModalProps & { kind: ExtensionResourceKind }) {
+  const closeAfterWrite = useCommittedCallback(onClose)
   const [source, setSource] = useState("")
   const [error, setError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
 
-  useEffect(() => {
-    if (!open) return
-    setSource("")
-    setError(null)
-    setSaving(false)
-  }, [open, kind])
-
-  const meta = kind ? RESOURCE_META[kind] : RESOURCE_META.extension
+  const meta = RESOURCE_META[kind]
 
   const submit = async (event: FormEvent) => {
     event.preventDefault()
-    if (!kind || saving) return
+    if (saving) return
     const checked = validateResourceInput(source, meta.emptyError)
     if (!checked.ok) {
       setError(checked.error)
@@ -96,7 +96,7 @@ export function ExtensionResourceModal({ open, kind, onClose, onAdd }: Extension
     setError(null)
     try {
       const ok = await onAdd(kind, checked.value)
-      if (ok !== false) onClose()
+      if (ok !== false) closeAfterWrite()
     } catch (err: unknown) {
       setError(err instanceof Error && err.message ? err.message : t("Failed to save"))
     } finally {
@@ -105,7 +105,7 @@ export function ExtensionResourceModal({ open, kind, onClose, onAdd }: Extension
   }
 
   return (
-    <SettingsModal open={open && kind !== null} title={meta.title} subtitle={meta.subtitle} busy={saving} onClose={onClose}>
+    <SettingsModal open title={meta.title} subtitle={meta.subtitle} busy={saving} onClose={onClose}>
       <form className="settings-modal-form" noValidate onSubmit={(event) => void submit(event)}>
         <div className="settings-modal-body">
           {error ? (
