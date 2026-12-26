@@ -11,7 +11,7 @@ if ($Server -notmatch '^([a-zA-Z0-9_][a-zA-Z0-9_.-]*@)?[a-zA-Z0-9_][a-zA-Z0-9_.-
 }
 $root = Split-Path -Parent $PSScriptRoot
 $relay = Join-Path $root "relay"
-$sshOptions = @("-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=$PSScriptRoot\known_hosts")
+$sshOptions = @("-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=./known_hosts")
 function Read-ReleaseItem([string]$Path) {
   $item = Get-Item -Force -LiteralPath $Path
   if ($item.PSIsContainer -or $item.Length -eq 0 -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
@@ -25,8 +25,14 @@ function Invoke-RelayPhase([string]$Command) {
   # Windows PowerShell adds CRLF to stdin. Normalize it before Bash reads
   # the script. Only fixed verbs, a random file name and hex digest enter
   # the command. Private settings stay on the server.
-  $scriptText | & ssh @sshOptions $Server "tr -d '\r' | bash -s -- $Command"
-  if ($LASTEXITCODE -ne 0) { throw "Relay deployment failed. Check the preceding server diagnostics." }
+  # The OpenSSH option parser separates trust files at spaces.
+  Push-Location -LiteralPath $PSScriptRoot
+  try {
+    $scriptText | & ssh @sshOptions $Server "tr -d '\r' | bash -s -- $Command"
+    if ($LASTEXITCODE -ne 0) { throw "Relay deployment failed. Check the preceding server diagnostics." }
+  } finally {
+    Pop-Location
+  }
 }
 if ($Rollback) {
   Invoke-RelayPhase "rollback"
@@ -73,8 +79,13 @@ try {
   $upload = ".pi-remote-$nonce.tgz"
   Invoke-RelayPhase "preflight"
   Write-Host "Uploading $($files.Length) relay files and the service definition in one archive"
-  & scp -q @sshOptions $archive "${Server}:$upload"
-  if ($LASTEXITCODE -ne 0) { throw "Upload failed. The installation is unchanged." }
+  Push-Location -LiteralPath $PSScriptRoot
+  try {
+    & scp -q @sshOptions $archive "${Server}:$upload"
+    if ($LASTEXITCODE -ne 0) { throw "Upload failed. The installation is unchanged." }
+  } finally {
+    Pop-Location
+  }
   Invoke-RelayPhase "install $upload $hash"
   Write-Host "DONE. Relay updated and verified."
   Write-Host "Rollback with deploy\deploy-relay.ps1 -Server $Server -Rollback"

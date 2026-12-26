@@ -13,7 +13,9 @@ set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 deploy_dir=$(cd "$here/.." && pwd)
 root=$(cd "$deploy_dir/.." && pwd)
-ssh_opts=(-o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$deploy_dir/known_hosts")
+# OpenSSH splits the option value at spaces even inside a single argv
+# entry. Run both tools in deploy/ with a fixed trust file name.
+ssh_opts=(-o StrictHostKeyChecking=yes -o UserKnownHostsFile=./known_hosts)
 remote_tar=pi-remote-device-kit.tar
 kit_files=(
   package.json
@@ -117,10 +119,10 @@ die() {
 case "$server" in
   "" | *"<"* | *">"* | *your-server-ip*) die "Replace --server with a real user@host or ssh alias. The placeholder default never initiates a connection." ;;
 esac
-printf '%s' "$server" | grep -Eq '^([^@[:space:]]+@[^@[:space:]]+|[A-Za-z0-9._-]+)$' ||
+[[ "$server" =~ ^([a-zA-Z0-9_][a-zA-Z0-9_.-]*@)?[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] ||
   die "--server must be user@host (or a host alias from ~/.ssh/config)."
 if [ -n "$user" ]; then
-  printf '%s' "$user" | grep -Eq '^[a-z_][a-z0-9_-]{0,31}$' || die "--user must be a Linux username (lowercase letters, digits, _, and -): $user"
+  [[ "$user" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "--user must be a Linux username (lowercase letters, digits, _, and -): $user"
 fi
 login_user=""
 case "$server" in *@*) login_user=${server%%@*} ;; esac
@@ -128,7 +130,7 @@ if [ "${user:-$login_user}" = root ] && [ "$allow_root" != 1 ]; then
   die "Device user is root: the web UI can execute commands via pi, so do not run it as root. Pass --user <regular-user> (create one with adduser on the server first), or --allow-root if you really mean it."
 fi
 if [ -n "$dir" ]; then
-  printf '%s' "$dir" | grep -Eq '^/[A-Za-z0-9._/-]+$' || die "--dir must be an absolute path containing only letters, digits, and ._/-: $dir"
+  [[ "$dir" =~ ^/[A-Za-z0-9._/-]+$ ]] || die "--dir must be an absolute path containing only letters, digits, and ._/-: $dir"
   case "$dir/" in
     */./* | */../* | / | //*) die "--dir cannot be / or contain . or .. segments: $dir" ;;
   esac
@@ -139,8 +141,9 @@ for f in "${kit_files[@]}"; do
 done
 
 step "==> 1/3 Packing device kit (${#kit_files[@]} files, excluding .env and node_modules)"
-tar_file=$(mktemp "${TMPDIR:-/tmp}/pi-device-kit.XXXXXX")
-sh_file=$(mktemp "${TMPDIR:-/tmp}/pi-device-push.XXXXXX")
+tmp_base=$(cd "${TMPDIR:-/tmp}" && pwd -P)
+tar_file=$(mktemp "$tmp_base/pi-device-kit.XXXXXX")
+sh_file=$(mktemp "$tmp_base/pi-device-push.XXXXXX")
 trap 'rm -f "$tar_file" "$sh_file"' EXIT
 # macOS bsdtar includes ._ resource forks and xattr headers by default, which extract as junk files and warnings on GNU tar.
 tar_flags=()
@@ -148,7 +151,7 @@ if tar --version 2>/dev/null | grep -q bsdtar; then tar_flags=(--no-mac-metadata
 (cd "$root" && COPYFILE_DISABLE=1 tar ${tar_flags[@]+"${tar_flags[@]}"} -cf "$tar_file" "${kit_files[@]}") || die "Packing failed"
 
 step "==> 2/3 Uploading to ${server} (login user's home directory, bypassing /tmp)"
-scp -q "${ssh_opts[@]}" "$tar_file" "$server:$remote_tar" || die "Upload failed"
+(cd "$deploy_dir" && scp -q "${ssh_opts[@]}" "$tar_file" "$server:$remote_tar") || die "Upload failed"
 
 # Runs on the server: extract, install deps, sync extension, and run doctor as the device user. Args: device user (empty=login user), dir (empty=~user/pi-remote), allow_root.
 # Stage under <dir>.new.<pid> first: swap only after extraction and npm ci both succeed so any failure leaves the old directory untouched.
@@ -230,6 +233,23 @@ if ! (cd "$staging" && as_user node -e '
   exit 1
 fi
 echo "OK device_checked"
+# Have the new helper check the selected profile before rotating any
+# directories. Standalone bundles have no profile transaction to inspect.
+kit_extension() {
+  as_user node -e '
+    const installer = require(process.argv[1]);
+    try {
+      if (!installer.syncDeviceKit(process.argv[2], process.argv[3])) process.exitCode = 3;
+    } catch (error) {
+      console.error(installer.installError(error));
+      process.exitCode = 1;
+    }
+  ' "$1/deploy/lib/sync-profile.cjs" "$2" "$dir"
+}
+if [ -f "$staging/deploy/lib/sync-profile.cjs" ] && ! kit_extension "$staging" preflight; then
+  echo "FAIL extension_preflight"
+  exit 1
+fi
 # Atomic swap: keep the previous dir as <dir>.prev (and the one before as .prev.1), then move staging into place.
 rm -rf "$dir.prev.1"
 if [ -d "$dir.prev" ]; then mv "$dir.prev" "$dir.prev.1" || { echo "FAIL rotate_prev $dir.prev"; exit 1; }; fi
@@ -245,15 +265,28 @@ if ! mv "$staging" "$dir"; then
   exit 1
 fi
 echo "OK swapped $dir"
-# Extension sync is the final side effect: if it fails, restore the previous kit and re-sync the old extension.
-if ! as_user bash "$dir/deploy/sync-extension.sh" >/dev/null; then
+# Extension sync uses its own transaction. Restore only the kit here.
+# Running an older installer could overwrite the very local edits that
+# caused this version to stop.
+sync_exit=0
+if [ -f "$dir/deploy/lib/sync-profile.cjs" ]; then
+  if ! kit_extension "$dir" install; then
+    kit_extension "$dir" recover || sync_exit=$?
+    if [ "$sync_exit" != 0 ] && [ "$sync_exit" != 3 ]; then
+      echo "FAIL extension_recovery"
+      exit 1
+    fi
+  fi
+else
+  as_user bash "$dir/deploy/sync-extension.sh" >/dev/null || sync_exit=$?
+fi
+if [ "$sync_exit" != 0 ]; then
   echo "FAIL extension_sync"
   if [ -d "$dir.prev" ]; then
     rm -rf "$dir.failed"
     mv "$dir" "$dir.failed" || { echo "FAIL rollback_new $dir"; exit 1; }
     mv "$dir.prev" "$dir" || { echo "FAIL rollback_old $dir"; exit 1; }
     if [ -d "$dir.prev.1" ]; then mv "$dir.prev.1" "$dir.prev"; fi
-    as_user bash "$dir/deploy/sync-extension.sh" >/dev/null || echo "WARN extension_resync_old"
     echo "OK restored $dir"
   else
     echo "WARN no_prev_to_restore"
@@ -270,7 +303,7 @@ printf '%s\n' "$PUSH_BODY" | tr -d '\r' >"$sh_file"
 
 step "==> 3/3 Extracting in staging, installing deps, swapping atomically, syncing extension, and running doctor as device user"
 set +e
-remote_out=$(ssh "${ssh_opts[@]}" "$server" "bash -s -- '$user' '$dir' '$allow_root'" <"$sh_file")
+remote_out=$(cd "$deploy_dir" && ssh "${ssh_opts[@]}" "$server" "bash -s -- '$user' '$dir' '$allow_root'" <"$sh_file")
 remote_exit=$?
 set -e
 
@@ -312,9 +345,10 @@ while IFS= read -r line; do
     "FAIL no_npm") red "  npm not found on server (see deploy/README.md section 3 for installing node)" ;;
     "FAIL npm_ci "*) red "  npm ci failed: run cd ${line#FAIL npm_ci } && npm ci --omit=dev on the server for details (previous version untouched)" ;;
     "FAIL swap_old "* | "FAIL swap_new "* | "FAIL rotate_prev "*) red "  Swap failed: ${line} (previous version remains in <dir>.prev/ or original directory)" ;;
+    "FAIL extension_preflight") red "  Pi extension check failed. Review local edits and the selected profile on the device. The previous kit was kept." ;;
+    "FAIL extension_recovery") red "  Pi extension recovery needs attention. Stop Pi, check disk space and permissions, keep the private recovery record and the .prev directory, then run deploy/sync-extension.sh in the new kit." ;;
     "FAIL extension_sync") red "  Extension sync failed; see OK restored / WARN lines above for whether the previous version was restored" ;;
     "WARN no_prev_to_restore") yellow "  Warning: first install has no previous version to roll back to; new version is active but extension sync failed" ;;
-    "WARN extension_resync_old") yellow "  Warning: failed to re-sync the old extension after rollback; run sync-extension.sh manually" ;;
     FAIL*) red "  $line" ;;
     *) echo "  $line" ;;
   esac

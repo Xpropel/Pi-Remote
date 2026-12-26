@@ -153,9 +153,27 @@ the recovery check stops and preserves both copies for inspection.
 
 `deploy/setup.cjs` generates a template only when `.env` is missing; **it refuses to overwrite an existing `.env`** (which holds device ID, device token, allowlist, and launcher settings). Edit `.env` directly to change only the relay URL, or pass `--force` to recreate from template.
 
-When packaging `web/` on macOS, `COPYFILE_DISABLE=1` and `--no-mac-metadata --no-xattrs` suppress `._*` AppleDouble files and xattrs so GNU tar extracts cleanly on the server.
+The viewer packager sets `COPYFILE_DISABLE=1` on macOS to keep AppleDouble metadata out of the upload.
 
 For a protocol change, stop the launchers and back up the service. Deploy the relay and web client together. Update each Pi host, restart Pi, and update the mobile app before reconnecting it. Use the private viewer URL to check `/healthz` and the home page. A web deployment via these scripts also supplies `/verify.html`. Do not put a login token in a URL.
+
+### Extension recovery
+
+Check the Pi profile on the computer that runs Pi. Its root is `PI_CODING_AGENT_DIR` or, by default, `~/.pi/agent`. The private `.pi-remote-extension.json` receipt tracks the installed entry and its managed runtime. Keep it with the profile. An unknown file, manual edit or mismatched receipt can stop setup. Review the files before deciding which copy to keep.
+
+| Task | Command |
+| --- | --- |
+| Inspect the active setup in a full checkout | `npm run personal -- --plan` |
+| Preview replacement without changing files | `npm run personal -- --replace-extension --plan` |
+| Replace a conflicting copy in a full checkout | `npm run personal -- --replace-extension` |
+| Replace it using a complete device kit on macOS or Linux | `bash deploy/sync-extension.sh --replace-extension` |
+| Replace it using a complete device kit in PowerShell | `.\deploy\sync-extension.ps1 -ReplaceExtension` |
+
+Close Pi and the launcher before replacing or restoring files. Use only the command for your installation. A replacement saves the conflicting files in a private `pi-remote-extension-backup-*/` directory under the profile root. The files have `.bak` suffixes and are outside the extension search path. The single-file installer cannot replace a conflicting extension.
+
+**To restore a backup**, follow its `RESTORE.txt`. Move the current `extensions/pi-remote-sync.ts`, `extensions/.pi-remote-sync.cjs` and `.pi-remote-extension.json` somewhere private outside the extension directory. Copy back only the files listed as present in that backup. Keep previously absent files absent. Restart Pi and check which version loaded.
+
+**If an update was interrupted**, keep `.pi-remote-extension.pending` in the profile and `.pi-remote-device.pending` in the installation directory if present. Free any missing disk space and run `npm run personal` from the same checkout with the same profile. For a device kit, first run `node deploy/attach.cjs --help` to resolve a pending component update, then run the normal sync script without a replacement flag. Neither `--plan` nor `--check` repairs an interrupted update. A component update that needs the receipt can stop before switching if the requested package lacks support for restoring it.
 
 ## 5. Data Directories
 
@@ -253,7 +271,7 @@ The account directory grows with the number of computers and indexed sessions. C
 | `data/rooms` keeps growing | Check if `PI_REMOTE_PERSIST_TRANSCRIPTS` is set in `/etc/pi-remote.env` or a drop-in. Deploy scripts warn but will not edit it |
 | Extension connects and drops | Local `PI_REMOTE_TOKEN` mismatches server `localToken`. Restart `pi` after editing `.env` |
 | Page 404 / blank | Re-run `deploy-web.ps1` and check `verify.html` |
-| Extension edits don't take effect | Run `sync-extension.ps1` and restart `pi` |
+| Extension changes don't appear | Check the active Pi profile, run the normal sync script and restart Pi. For conflicts see [extension recovery](#extension-recovery). |
 | UI room list is empty | Ensure `pi` is running; check `~/.pi/agent/pi-remote-sync.log`; verify `PI_REMOTE_RELAY` points to your relay |
 
 Set `PI_REMOTE_DEBUG=1` to mirror extension logs to stderr. Set `PI_REMOTE_LOG` to override the extension log path.

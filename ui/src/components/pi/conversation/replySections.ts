@@ -60,16 +60,27 @@ export function plainParagraph(text: string): string[] | null {
 
 // A complete rectangular table of unformatted cells needs no inline parser.
 // Reject escapes, links, entities, alignment and continuation rows. Leave
-// incomplete rows to the streaming parser so cell boundaries stay accurate.
-export function plainTableRows(text: string): string[] | null {
+// malformed tables to the Markdown parser. If the current stream ends in
+// a partial row, project just that row into the existing column count so
+// appending one token doesn't replace the table and the reader's selection.
+export function plainTableRows(text: string, streaming = false): string[] | null {
   if (text.length < TARGET || text[0] !== "|") return null
   if (/[\x60\\<>[\]#_*~&@/]|\bwww\.|\r(?!\n)|[^\S \r\n]/i.test(text) || text.includes("\0")) return null
   const rows = text.trimEnd().split(/\r?\n/)
-  if (rows.length < 8 || !/^\|(?: *-{3,} *\|)+$/.test(rows[1])) return null
+  if (rows.length < 8 || !/^\|(?: *-+ *\|)+$/.test(rows[1])) return null
   // Count the two outer pipes and at most one unexpected cell. A malformed
   // row of only pipes must not allocate an array proportional to its length.
   const columns = rows[1].split("|", MAX_PLAIN_COLUMNS + 3).length - 2
   if (columns < 1 || columns > MAX_PLAIN_COLUMNS) return null
+  if (streaming && !text.endsWith("\n")) {
+    const tail = rows.at(-1)!
+    if (tail[0] !== "|") return null
+    const pipes = tail.split("|", columns + 3).length - 1
+    if (pipes <= columns) {
+      if (/^[ |]+$/.test(tail)) rows.pop()
+      else rows[rows.length - 1] += "|".repeat(columns + 1 - pipes)
+    }
+  }
   for (const row of rows) {
     if (row[0] !== "|" || !row.endsWith("|") || row.split("|", columns + 3).length !== columns + 2) return null
   }

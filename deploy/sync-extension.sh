@@ -1,56 +1,58 @@
 #!/usr/bin/env bash
-# sync-extension.sh -- sync the pi-remote extension to pi's personal extensions directory (macOS / Linux; Windows uses sync-extension.ps1)
-# Usage: deploy/sync-extension.sh
-# When to run: after every edit to extension/pi-remote-sync.ts; restart pi for changes to take effect.
+# Sync Pi-Remote after updating a checkout. Windows uses sync-extension.ps1.
 set -euo pipefail
-
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-# Complete installations share the transactional installer with PowerShell.
-# Keep a copy-only fallback for older, standalone extension bundles.
+if [ "$#" = 1 ] && [ "$1" = --help ]; then
+  echo "Usage: deploy/sync-extension.sh [--replace-extension]"
+  echo "Keep local edits by default. With a full installation, stop Pi and use"
+  echo "--replace-extension to back up the previous extension before replacing it."
+  exit 0
+fi
+if [ "$#" -gt 1 ] || { [ "$#" = 1 ] && [ "$1" != --replace-extension ]; }; then
+  echo "Unknown option. Run deploy/sync-extension.sh --help." >&2
+  exit 1
+fi
 if [ -f "$root/deploy/lib/sync-profile.cjs" ]; then
   command -v node >/dev/null 2>&1 || { echo "Install Node.js to sync the extension." >&2; exit 1; }
-  exec node "$root/deploy/lib/sync-profile.cjs"
+  exec node "$root/deploy/lib/sync-profile.cjs" "$@"
 fi
+
+# Standalone bundles have no installer or private backup machinery.
+# Accept a new destination, a link to this source, or an exact copy only.
 src="$root/extension/pi-remote-sync.ts"
 agent_dir="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
 dst_dir="$agent_dir/extensions"
 dst="$dst_dir/pi-remote-sync.ts"
-
-if [ ! -f "$src" ]; then
-  echo "Extension source not found: $src" >&2
+if [ ! -f "$src" ] || [ ! -s "$src" ]; then
+  echo "Extension source missing or empty: $src" >&2
   exit 1
 fi
-if [ -e "$agent_dir/pi-remote.json" ] || [ -L "$agent_dir/pi-remote.json" ]; then
-  echo "Existing Pi profile detected. Use the full checkout to sync the extension." >&2
+if [ -L "$dst_dir" ]; then
+  echo "Check the selected Pi extensions directory link before syncing." >&2
   exit 1
 fi
-# During development the extension is often symlinked to the source file: skip copying so we do not replace the link with a stale copy.
-if [ "$src" -ef "$dst" ]; then
-  echo "OK extension is already linked to source; no sync needed -> $dst"
-else
-  mkdir -p "$dst_dir"
-  # Write to a temp file and rename atomically so a starting pi never reads a half-written extension and failures leave no partial temp file.
-  tmp="$dst.tmp.$$"
-  trap 'rm -f -- "$tmp"' EXIT
-  cp "$src" "$tmp"
-  mv -f "$tmp" "$dst"
-
-  md5_of() {
-    if command -v md5sum >/dev/null 2>&1; then
-      md5sum "$1" | cut -d' ' -f1
-    else
-      md5 -q "$1"
-    fi
-  }
-  h1=$(md5_of "$src")
-  h2=$(md5_of "$dst")
-  if [ "$h1" != "$h2" ]; then
-    echo "MD5 mismatch, sync failed: $h1 vs $h2" >&2
+for marker in pi-remote.json .pi-remote-extension.pending .pi-remote-extension.json; do
+  if [ -e "$agent_dir/$marker" ] || [ -L "$agent_dir/$marker" ]; then
+    echo "Existing Pi profile detected. Use the full checkout to sync the extension." >&2
     exit 1
   fi
-
+done
+if [ "$src" -ef "$dst" ]; then
+  echo "OK extension is already linked to source; no sync needed -> $dst"
+elif [ -e "$dst" ] || [ -L "$dst" ]; then
+  if [ ! -L "$dst" ] && [ -f "$dst" ] && cmp -s "$src" "$dst"; then
+    echo "OK extension is already current -> $dst"
+  else
+    echo "Existing extension kept. Review it, then use deploy/sync-extension.sh --replace-extension from the full checkout to back it up and replace it." >&2
+    exit 1
+  fi
+else
+  mkdir -p "$dst_dir"
+  tmp=$(mktemp "$dst.tmp.XXXXXXXX")
+  trap 'rm -f -- "$tmp"' EXIT
+  cp "$src" "$tmp"
+  cmp -s "$src" "$tmp" || { echo "Extension copy could not be verified." >&2; exit 1; }
+  ln "$tmp" "$dst"
   echo "OK extension synced -> $dst"
-  echo "  md5 = $h1"
 fi
-
 echo "Standalone copy only. Restart Pi to load it. Run npm run personal in the full checkout for auto-attach."

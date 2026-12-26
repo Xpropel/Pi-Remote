@@ -6,7 +6,8 @@ import { LanguagePicker } from "../containers/LanguagePicker"
 import { ModePicker } from "./ModeGate"
 import { isTeamPage } from "./mode"
 import { addressFromTeamPage, describe, enterTeam, savedTeams, saveTeam, TeamClient, TeamError, teamOrigin } from "./api"
-import { KeyField } from "./controls"
+import { Dialog, KeyField } from "./controls"
+import { credentialKinds, hasTeamCredential } from "./generated/models"
 import { sharedInput } from "./sharedInput"
 
 export function TeamLogin({ initial, notice, onLogin }: {
@@ -21,13 +22,32 @@ export function TeamLogin({ initial, notice, onLogin }: {
   const [discard, confirmDiscard] = useState(false)
   const [error, setError] = useState(notice)
   const [busy, setBusy] = useState(false)
+  const [help, showHelp] = useState(false)
   const active = useRef<AbortController | null>(null)
+  const focusNext = useRef(false)
+  const invited = useRef<HTMLInputElement>(null)
+  const signIn = useRef<HTMLButtonElement>(null)
   const origin = teamOrigin(address)
+  // This is only a local hint. enterTeam still checks the complete format
+  // and the destination team before any credential can leave this form.
+  const kind = hasTeamCredential(secret) ? secret.trim().split(".", 1)[0] : ""
+  const misplaced = kind === (join ? credentialKinds.member : credentialKinds.invite)
+  const unsupported = kind === credentialKinds.host || kind === credentialKinds.enrollment
+    ? t("This is for a work device. Use a member key or invitation code here.")
+    : kind === credentialKinds.session ? t("To sign in on another device, use your member key instead of a session token.") : ""
+
+  useEffect(() => {
+    if (!focusNext.current) return
+    focusNext.current = false
+    if (join) invited.current?.focus()
+    else signIn.current?.focus()
+  }, [join])
   useEffect(() => {
     const clear = () => {
       active.current?.abort()
       active.current = null
       setBusy(false)
+      showHelp(false)
       setSecret("")
       setName("")
       setIssued(null)
@@ -49,6 +69,17 @@ export function TeamLogin({ initial, notice, onLogin }: {
     confirmDiscard(false)
     setError("")
   }
+  const switchForm = () => {
+    reset()
+    if (!join) setName(name)
+    // A deliberate move within this address carries just the misplaced
+    // value. Every other switch starts with an empty, masked field.
+    if (misplaced) {
+      setSecret(secret.trim())
+      focusNext.current = true
+    }
+    setJoin(!join)
+  }
   const choose = (input: string) => {
     reset()
     const value = addressFromTeamPage(input)
@@ -60,7 +91,7 @@ export function TeamLogin({ initial, notice, onLogin }: {
   }
   const submit = async (event: FormEvent) => {
     event.preventDefault()
-    if (busy || !origin || issued || !secret.trim() || (join && !name.trim())) return
+    if (busy || !origin || issued || misplaced || unsupported || !secret.trim() || (join && !name.trim())) return
     const controller = active.current = new AbortController()
     const timer = setTimeout(() => controller.abort(), 20000)
     setBusy(true)
@@ -80,6 +111,10 @@ export function TeamLogin({ initial, notice, onLogin }: {
         if (!join && name && err instanceof TeamError && err.message === "bad_key") {
           setSecret("")
           setError(t("This member key is no longer valid. Claim another key or ask an administrator for a new invitation."))
+        } else if (name && (err instanceof TypeError || controller.signal.aborted)) {
+          const hint = join ? t("If no key appeared, try claiming again with the same invitation.")
+            : t("Sign-in was interrupted. Try your saved member key again before claiming another.")
+          setError(describe(err) + " " + hint)
         } else setError(describe(err))
       }
     } finally {
@@ -92,13 +127,18 @@ export function TeamLogin({ initial, notice, onLogin }: {
   }
   return (
     <div className="pi-hub-surface pt-login-page">
-      <LanguagePicker />
+      {/* Language changes reload the page and would discard a key shown only once. */}
+      <fieldset className="contents" disabled={busy || !!issued}>
+        <LanguagePicker />
+      </fieldset>
       <form className="pt-login" autoComplete="off" data-pi-login-card="team" onSubmit={e => void submit(e)} aria-label={t("Connect to Pi-Remote")}>
         <div className="pt-title">
           <div className="pt-mark"><PiMark size={28} /></div>
           <div>
             <h1>{t("Connect to Pi-Remote")}</h1>
-            <p>{issued ? issued.name : t("Use the address and key for your team.")}</p>
+            {issued || join ? <p>{issued?.name ?? t("Use the address and key for your team.")}</p>
+              : <button type="button" className="pt-link text-left" style={{ marginTop: 0 }} disabled={busy}
+                  onClick={() => showHelp(true)}>{t("New device or lost key?")}</button>}
           </div>
         </div>
         <ModePicker disabled={busy || !!issued} />
@@ -146,26 +186,41 @@ export function TeamLogin({ initial, notice, onLogin }: {
                 : <small>{t("Enter an IP address or domain with an optional port. Use HTTPS outside localhost.")}</small>}
             </div>
             {join && <label className="pt-field">{t("Invited name")}
-              <input value={name} {...sharedInput(setName, issue => setError(issue?.message ?? ""))}
+              <input ref={invited} value={name} {...sharedInput(setName, issue => setError(issue?.message ?? ""))}
                 autoComplete="off" maxLength={64} required />
             </label>}
             <KeyField key={(join ? "join" : "login") + origin} label={join ? t("Invitation code") : t("Member login key")}
               value={secret} onChange={value => { setSecret(value); setError(""); if (!join) setName("") }} />
-            {error && <p className="pt-error" role="alert">{error}</p>}
-            <button type="submit" className="pt-action primary"
-              disabled={!origin || !secret.trim() || (join && !name.trim()) || busy}>
-              {busy ? t("Connecting…") : join ? t("Claim my key") : t("Sign in to team")} <ArrowRight size={17} />
-            </button>
-            <button type="button" className="pt-link" onClick={() => {
-              reset()
-              if (!join) setName(name)
-              setJoin(!join)
-            }}>
-              {!join && <Mail size={16} aria-hidden />}{join ? t("Back to sign in") : t("Claim a key with an invitation")}
-            </button>
+            {(unsupported || error) && <p className="pt-error" role="alert">{unsupported || error}</p>}
+            {misplaced ? (
+              <button type="button" className="pt-action primary" onClick={switchForm}>
+                {join ? t("Move this member key to sign-in") : t("Move this code to the invitation form")} <ArrowRight size={17} />
+              </button>
+            ) : (
+              <>
+                <button type="submit" className="pt-action primary" ref={signIn}
+                  disabled={!origin || !!unsupported || !secret.trim() || (join && !name.trim()) || busy}>
+                  {busy ? t("Connecting…") : join ? t("Claim my key") : t("Sign in to team")} <ArrowRight size={17} />
+                </button>
+                <button type="button" className="pt-link" onClick={switchForm}>
+                  {!join && <Mail size={16} aria-hidden />}{join ? t("Back to sign in") : t("Claim a key with an invitation")}
+                </button>
+              </>
+            )}
           </fieldset>
         )}
       </form>
+      {help && (
+        <Dialog title={t("New device or lost key?")} close={() => showHelp(false)}>
+          <div className="pt-stack">
+            <p>{t("There is no default team password. On a new device, use your saved member key.")}</p>
+            <p>{t("After signing in, open Signed-in devices to sign out an old device.")}</p>
+            <p>{t("If you lost your key, ask an administrator to reset it and send a new invitation. This signs you out on every device.")}</p>
+            <p>{t("If no administrator can sign in, use administrator recovery on the team server.")}</p>
+            <button type="button" className="pt-action primary" onClick={() => showHelp(false)}>{t("Done")}</button>
+          </div>
+        </Dialog>
+      )}
     </div>
   )
 }

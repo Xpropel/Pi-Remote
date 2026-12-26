@@ -4174,5 +4174,16 @@ export const FR: Record<string, string> = {
   "The replacement requires new approval.": "La nouvelle demande doit être approuvée à nouveau.",
   "The replacement will have no scheduled time.": "La nouvelle demande n’aura pas d’heure programmée.",
   "Include viewer token in the app link": "Inclure le jeton d’accès dans le lien de l’application",
-  "Anyone with this link or QR code can connect as a viewer.": "Toute personne disposant de ce lien ou de ce code QR peut se connecter en tant que lecteur."
+  "Anyone with this link or QR code can connect as a viewer.": "Toute personne disposant de ce lien ou de ce code QR peut se connecter en tant que lecteur.",
+  "Move this member key to sign-in": "Utiliser cette clé sur l’écran de connexion",
+  "Move this code to the invitation form": "Utiliser ce code dans le formulaire d’invitation",
+  "This is for a work device. Use a member key or invitation code here.": "Cet identifiant est destiné à un appareil de travail. Utilisez ici une clé de membre ou un code d’invitation.",
+  "To sign in on another device, use your member key instead of a session token.": "Pour vous connecter sur un autre appareil, utilisez votre clé de membre à la place du jeton de session.",
+  "If no key appeared, try claiming again with the same invitation.": "Si aucune clé ne s’est affichée, réessayez avec la même invitation.",
+  "Sign-in was interrupted. Try your saved member key again before claiming another.": "Connexion interrompue. Réessayez avec la clé de membre enregistrée avant d’en demander une autre.",
+  "New device or lost key?": "Nouvel appareil ou clé perdue ?",
+  "There is no default team password. On a new device, use your saved member key.": "L’équipe n’a pas de mot de passe par défaut. Sur un nouvel appareil, utilisez la clé de membre que vous avez enregistrée.",
+  "After signing in, open Signed-in devices to sign out an old device.": "Après la connexion, ouvrez « Appareils connectés » pour déconnecter un ancien appareil.",
+  "If you lost your key, ask an administrator to reset it and send a new invitation. This signs you out on every device.": "Si vous avez perdu votre clé, demandez à un administrateur de la réinitialiser et de vous envoyer une nouvelle invitation. Toutes vos sessions seront fermées.",
+  "If no administrator can sign in, use administrator recovery on the team server.": "Si aucun administrateur ne peut se connecter, lancez la récupération du compte administrateur sur le serveur de l’équipe."
 }

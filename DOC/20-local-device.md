@@ -1,17 +1,17 @@
 # Local Device Detailed Design (Windows / macOS / Linux): `attach` Command + Extension Window Gate and Manifest Reporting
 
-> Scope: everything on the device side (connect command, pi extension, `.env`, scripts).
-> Shared conventions for frames and commands are in `DOC/50-protocol-delta.md` and `readyUI/data-interface.md`.
+> This guide covers the personal device launcher, Pi extension, `.env` and setup scripts.
+> For the live protocol and request examples, use the [personal data API](personal-data-api.md). Team devices use the [team API](team-api.md).
 > Windows, macOS and Linux default to a hidden Pi RPC process. Optional interactive launchers are described in §3.4.1. The Linux device supervisor can use tmux independently of the Pi launch mode.
 
 ## 1. Component Overview
 
 | Component | Location | Action |
 |---|---|---|
-| `deploy/attach.cjs` | Project `deploy/` | **New**: connection window command (cross-platform Node implementation, Windows wrapper `attach.cmd`) |
+| `deploy/attach.cjs` | Project `deploy/` | Cross-platform device launcher and session catalog publisher. Windows uses `attach.cmd`. |
 | `deploy/start-pi.cmd` | Existing | Reused as the spawn target (unchanged) |
 | `.env` / `.env.example` | Project root | Add `PI_REMOTE_ACCOUNT` / `PI_REMOTE_DEVICE_ID` / `PI_REMOTE_DEVICE_NAME` / `PI_REMOTE_PROJECTS` |
-| `extension/pi-remote-sync.ts` | Inside pi process | Window gate, extended `room_register` fields, `session_manifest` reporting, `resend_snapshot` response |
+| `extension/pi-remote-sync.ts` | Inside Pi | Window gate, `room_register`, `session_changed` hints for the active session and snapshot recovery |
 
 ## 2. `.env` Additions (Single Configuration Entry on Device)
 
@@ -124,11 +124,13 @@ The web UI checks for the room to come online. A startup failure or a retry does
 | Replaced | Receive `device_replaced` -> print notice and exit (delete state file) |
 | `--stop` or `--pause` | Close this window and respect the selected restart policy |
 | pi launch failed | ack `spawn_failed` + reason; window stays open |
-| User runs `pi` directly in terminal (no window) | Extension gate is closed -> does not connect to relay (terminal works normally, no mirroring) |
+| User runs `pi` directly in a terminal | A configured profile can start a background device window. With automatic attach disabled, Pi stays local until you start the window. |
 
 ## 4. Extension Changes (`extension/pi-remote-sync.ts`)
 
-### 4.1 Window Gate (Runs Before Everything Else)
+### 4.1 Window gate
+
+Starting Pi directly can load the active profile and start the device launcher in the background. Set `PI_REMOTE_AUTO_ATTACH=0` to require a manual window. A user pause stops automatic attach until `--resume`.
 
 ```
 shouldConnect():
@@ -147,40 +149,41 @@ fs.watch(attachFile directory) -> re-evaluate shouldConnect immediately on chang
 
 Carries `accountId/deviceId/deviceName/platform` (all from `.env`; defaults defined in contract §2.1).
 
-### 4.3 `session_manifest` Reporting
+### 4.3 Updating the session list
 
-| Trigger | Payload |
+Only the registered device launcher publishes the catalog. A Pi extension can tell the launcher that its own session has changed. The `session_changed` notice contains device and session IDs. It carries no path, title, text or deletion instruction.
+
+| Event | What happens |
 |---|---|
-| Connect and bind session | `full:true` snapshot from Pi with the active flag. A negotiated bridge sends additional [manifest pages](personal-data-api.md) beyond the first 200 entries |
-| `session_start` (`new`/`resume`/`fork`/`reload`) | Incremental: new session `active:true`, previous active cleared to `false` |
-| `set_session_name` / `fork` / `clone` completes | Incremental: affected row |
-| `delete_session` succeeds | `removed:[sessionId]` |
-| `agent_settled` | Incremental: current active session `updatedAt/messageCount` (throttled >= 60s) |
-| Window close / disconnect | Nothing sent (relay reflects it naturally via `room_offline`) |
+| Connection or requested rescan | The launcher observes the allowed files, sends bounded pages and waits for the relay to confirm them. |
+| User message or assistant reply | The extension groups nearby events. It allows up to 250 ms for a user message and four seconds for an ongoing reply before checking whether Pi has appended it. |
+| End of a turn or a session change | A 40 ms delay groups related events. A session switch can flush a pending notice for the outgoing session. |
+| An update arrives mid-scan | The launcher queues another check. A known session can be rechecked directly. New IDs and large bursts trigger a broader scan. |
+| A folder is unreadable or files move during a scan | Keep the previous record until a subsequent observation can confirm the change. |
+| Device access changes | The relay retires stale reads and requires requests to use the current access revision. |
 
-- Data source: `SessionManager.list` (official API, accurate `messageCount`) + `sm.getSessionFile/getCwd`.
-- Strictly **read-only** pi APIs + existing WS sends; no new execution surface.
+See the [catalog transaction and receipt rules](personal-data-api.md) for the conditions under which the relay accepts, replaces or removes records.
 
 ### 4.4 `resend_snapshot` Response
 
 On receiving `{type:"resend_snapshot", room}` -> immediately push a fresh `snapshot` (reusing existing `pushSnapshot`, using the room id from the frame).
 
-## 5. Install / Upgrade / Init (Windows)
+## 5. Install, update and recover
 
-| Scenario | Action |
-|---|---|
-| New machine | Copy project -> `deploy\attach.cjs --init` (generates `deviceId`/name) -> `deploy\sync-extension.ps1` (installs extension) -> first `attach` |
-| Extension upgrade | `sync-extension.ps1` (MD5 verified) -> restart pi (gate logic changes require restart) |
-| Command upgrade | Pull updated `deploy/attach.cjs`; takes effect immediately (stateless) |
-| Uninstall | Delete `~/.pi/agent/extensions/pi-remote-sync.ts` + `PI_REMOTE_*` entries in `.env` |
+A full checkout supports `npm run personal -- --plan` to inspect the profile and `npm run personal` to install or update it. For a standalone device kit, run the sync script supplied with that kit. Restart Pi after a successful extension update.
+
+- On Windows use `.\deploy\sync-extension.ps1`. On macOS or Linux use `bash deploy/sync-extension.sh`.
+- If setup reports a conflict, inspect the affected files and keep any changes you need. Follow [extension recovery](../deploy/README.md#extension-recovery) before using an explicit replacement option or restoring a private backup.
+- Keep the matching launcher, extension and protocol files together when updating a device. Stop the launcher and close Pi before a manual replacement. Preserve the private device state, profile and `.env`.
+- To take a computer offline, use `--pause`. To disconnect it permanently, also revoke its registration from **Settings → Devices**. Keep an independent copy of your sessions before removing local files.
 
 ## 6. Testing and Acceptance (Local Side)
 
 **Local loop** (relay on `127.0.0.1`, no cloud needed):
 1. `attach --init` -> `.env` snippet generated; running a second time does not overwrite.
-2. `attach` -> terminal shows connected; device appears in viewer list with `online=true`; **extension does not connect when `attach` is not running** (gate).
+2. `attach` -> terminal shows connected; device appears in viewer list with `online=true`; with automatic attach disabled, verify that the extension waits for the device window.
 3. `attach D:\pi-myself` -> new console launches pi -> room comes online -> viewer sees it and can send messages.
-4. Run `attach D:\pi-myself` again -> receives `device_replaced` and exits; the old window's rooms **stay online**.
+4. Run `attach D:\pi-myself` again -> receives `device_replaced` and exits; the old window's rooms stay with the new owner.
 5. Ctrl+C -> state file deleted -> extension disconnects -> device flips to disconnected; pi processes keep running.
 6. Leave a window running, pause it with `--pause`, then use `--resume`. Check that each Pi session reappears exactly once.
 7. Fake viewer sends `harness_start{cwd}` -> spawns pi in new console; `{sessionId}` -> spawns specified session; two concurrent requests -> second is blocked by `starting` lock.
@@ -190,17 +193,17 @@ On receiving `{type:"resend_snapshot", room}` -> immediately push a fresh `snaps
 
 | File | Change |
 |---|---|
-| `deploy/attach.cjs` | New: CLI / state file / `device_register` / status display / spawn / `harness_start` handling / exit cleanup |
+| `deploy/attach.cjs` | Launcher CLI, state file, `device_register`, session catalog, process management and cleanup |
 | `deploy/attach.cmd` | Windows wrapper: probes `node` (`PATH` -> `where node.exe` -> `%ProgramFiles%\nodejs` / `%LOCALAPPDATA%\Programs\nodejs` / nvm-windows), prints an actionable error and exits 127 if missing; otherwise runs `node "%~dp0attach.cjs" %*`, passing args and exit code through |
 | `deploy/start-pi.cmd` | Unchanged (spawn target) |
 | `.env.example` | Add 4 variables with comments |
-| `extension/pi-remote-sync.ts` | 4 changes in §4 (gate / register / manifest / `resend_snapshot`) |
-| `deploy/sync-extension.ps1` | Matches `sync-extension.sh` semantics: never overwrites when target is already symlinked/hardlinked to source; writes temp file then renames; verifies MD5 after sync |
+| `extension/pi-remote-sync.ts` | Generated extension. Edit `extension/src/` and rebuild before syncing. |
+| `deploy/sync-extension.ps1` | Syncs the active Pi profile and checks for local edits. See [extension recovery](../deploy/README.md#extension-recovery). |
 
 ## 8. Boundaries and Red Lines
 
-- The `attach` command **never reads model keys** and never relays session content; it only manages device identity and process launching.
-- Never build command lines from web input; directories come strictly from the allowlist.
+- The launcher can use locally configured provider credentials to retrieve available models. Keep credentials out of viewer responses, diagnostics and logs. Only return session content for authorized requests in the active device scope.
+- Pass launch arguments directly. Check remote working directories against the device’s project and browse-root policy.
 - The window is the exposure boundary: when the gate is closed, the extension makes zero connections (does not even retry).
 - Windows-specific: console spawn / `%USERPROFILE%` / `.cmd` wrapper; macOS / Linux substitute the launch table in §3.4.1 and `.sh` wrappers, with the same state file path `~/.pi/agent/remote-attach.json`.
 
@@ -210,7 +213,7 @@ On receiving `{type:"resend_snapshot", room}` -> immediately push a fresh `snaps
 |---|---|
 | `deploy/start-pi.sh` | Loads `.env` into env vars and runs `exec pi "$@"` (counterpart to `start-pi.cmd`); when `PI_REMOTE_EXIT_FILE` is set, waits for pi in the foreground and writes exit code to disk; supplements `PATH` with `node`, follows symlinks (see §3.4.1) |
 | `deploy/attach.sh` | `exec node attach.cjs "$@"` (counterpart to `attach.cmd`); locates `attach.cjs` even when invoked via symlink; if `node` is missing from `PATH`, tries nvm first, then `/opt/homebrew/bin` and `/usr/local/bin` |
-| `deploy/sync-extension.sh` | Extension sync + MD5 (counterpart to `sync-extension.ps1`); does not overwrite when target is already symlinked to source; leaves no temp file on failure |
+| `deploy/sync-extension.sh` | Uses the same extension and profile checks as the PowerShell command. |
 | `deploy/deploy-relay.sh` / `deploy-web.sh` | Cloud deployment (the PowerShell and Bash entry points use the same installers) |
 | Optional `.env` additions | `PI_REMOTE_LAUNCHER` (`terminal` / `tmux`), `PI_REMOTE_TERMINAL_APP`, `PI_REMOTE_PI_BIN`, `PI_REMOTE_KEEP_AWAKE` (macOS / Linux, default on), `PI_REMOTE_LAUNCH_WAIT_MS` |
 

@@ -93,7 +93,7 @@ const Section = memo(function Section({ text, eager, live, scrollRoot }: Section
     if (old.end) root.scrollTop = root.scrollHeight
     else if (old.above) root.scrollTop += node.current.offsetHeight - old.height
   }, [rich])
-  const table = rich && plainTableRows(text)
+  const table = rich && plainTableRows(text, live)
   const plain = rich && plainParagraph(text)
   const active = live && (!text.endsWith("\n\n") || /^ {0,3}(?:\x60{3,}|~{3,})/m.test(text))
   return (
@@ -126,7 +126,9 @@ interface PiReplyProps {
  */
 export const PiReply = memo(function PiReply({ text, streaming, scrollRoot = "[data-pi-scroller], [data-cw-scroller]" }: PiReplyProps) {
   const sections = replySections(text)
-  const eager = sections.at(-1)!.length < 720 ? 2 : 1
+  // A short introduction can sit just above a long table or code block.
+  // Its placeholder otherwise changes height while the reader selects a row.
+  const eager = sections.at(-1)!.length < 720 || (sections.at(-2)?.length ?? Infinity) < 128 ? 2 : 1
   return sections.map((part, index) => (
     <Section
       key={index}

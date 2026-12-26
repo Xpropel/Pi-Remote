@@ -64,8 +64,10 @@ test("sync-extension.ps1 matches .sh: protects same-file/symlink and writes temp
   assert.match(ps, /LinkType/, "detects symlinks/hardlinks");
   assert.match(ps, /GetFullPath/, "compares resolved canonical paths");
   assert.match(ps, /hardlink list/);
-  assert.ok(ps.includes('$tmp = "$dst.tmp.$PID"'), "temp file created next to destination");
-  assert.ok(ps.includes('Move-Item -LiteralPath $tmp -Destination $dst -Force'));
+  assert.ok(ps.includes('$tmp = "$dst.tmp.'), "temp file created next to destination");
+  assert.ok(ps.includes('[System.IO.File]::Move($tmp, $dst)'), "publication must refuse a concurrent local file");
+  assert.doesNotMatch(ps, /Move-Item[^\n]+-Force|Remove-Item -LiteralPath \$dst/);
+  assert.ok(ps.includes('-ReplaceExtension') && ps.includes('node $syncModule --replace-extension'));
   assert.ok(ps.includes('Remove-Item -LiteralPath $tmp'), "cleans up temp file on failure");
   assert.doesNotMatch(ps, /Copy-Item -LiteralPath \$src -Destination \$dst -Force/, "must not overwrite destination directly");
 });
@@ -278,6 +280,11 @@ test("sync-extension.ps1: honors PI_CODING_AGENT_DIR; defaults to %USERPROFILE%\
     assert.equal(fs.readFileSync(path.join(agent, "extensions", "pi-remote-sync.ts"), "utf8"), body);
     assert.equal(fs.existsSync(path.join(home, ".pi")), false, "setting PI_CODING_AGENT_DIR must skip default dir");
 
+    const target = path.join(agent, "extensions", "pi-remote-sync.ts");
+    fs.writeFileSync(target, "local edits");
+    r = run({ PI_CODING_AGENT_DIR: agent });
+    assert.notEqual(r.status, 0);
+    assert.equal(fs.readFileSync(target, "utf8"), "local edits");
     r = run({});
     assert.equal(r.status, 0, r.stdout + r.stderr);
     assert.equal(fs.readFileSync(path.join(home, ".pi", "agent", "extensions", "pi-remote-sync.ts"), "utf8"), body);

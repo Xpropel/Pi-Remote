@@ -1264,7 +1264,7 @@ function componentTransaction(t) {
   put(paths.root, entry, old);
   put(paths.root, "deploy/local.sh", "# user script");
   put(paths.root, ext, "export default function previous() {}\n");
-  put(agent, "extensions/pi-remote-sync.ts", "// earlier installed copy");
+  put(agent, "extensions/pi-remote-sync.ts", read(path.join(paths.root, ext)));
   put(source, entry, next);
   kitProtocol(source, "export default function updated() {}\n");
   put(source, "deploy/lib/new/module.cjs", "module.exports = {}");
@@ -1304,7 +1304,8 @@ for (const last of ["source", "@installed", "@restart"]) {
     assert.equal(update.recover(paths), false);
     const committed = last === "@restart";
     assert.equal(read(path.join(paths.root, entry)), committed ? next : old);
-    assert.equal(read(paths.installed), committed ? read(path.join(paths.root, ext)) : "// earlier installed copy");
+    assert.equal(read(paths.installed), read(path.join(paths.root, ext)));
+    assert.equal(fs.existsSync(path.join(path.dirname(paths.marker), ".pi-remote-extension.json")), committed);
     assert.equal(fs.existsSync(paths.marker), committed);
     assert.equal(fs.existsSync(path.join(paths.root, "deploy/lib")), committed);
     assert.equal(fs.existsSync(path.join(paths.root, "relay/dirLock.js")), committed);

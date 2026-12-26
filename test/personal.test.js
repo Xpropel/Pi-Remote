@@ -276,7 +276,8 @@ test("setup rejects incomplete source before issuing credentials or overwriting 
     const file = path.join(root, target);
     const previous = fs.readFileSync(file);
     fs.writeFileSync(file, source);
-    assert.throws(() => setup(), error => /does not parse|Cannot load/.test(error.message) && !error.message.includes("private marker"));
+    assert.throws(() => setup(), /replace-extension/);
+    assert.throws(() => setup(["--replace-extension"]), error => /does not parse|Cannot load/.test(error.message) && !error.message.includes("private marker"));
     assert.equal(fs.readFileSync(dest, "utf8"), "known prior build");
     assert.equal(fs.existsSync(path.join(root, ".env")), false);
     assert.equal(fs.existsSync(path.join(agent, "pi-remote.json")), false);
@@ -551,7 +552,9 @@ test("extension sync validates the previous profile before replacing any extensi
   }
   const manual = "\uFEFF" + JSON.stringify({ ...valid, autoAttach: false, metadata: [1, 2, 3] });
   fs.writeFileSync(file, manual);
-  syncProfile({ root, env, write() {} });
+  assert.throws(() => syncProfile({ root, env, write() {} }), /replace-extension/);
+  assert.equal(fs.readFileSync(dst, "utf8"), "installed");
+  syncProfile({ root, env, write() {}, replaceExtension: true });
   assert.equal(fs.readFileSync(file, "utf8"), manual);
   setup(["--check"]);
 });
@@ -1069,4 +1072,42 @@ test("personal diagnostics identify damaged local registrations without creating
   assert.equal(JSON.stringify(result).includes(marker), false);
   assert.equal(JSON.stringify(result).includes(root), false);
   assert.deepEqual(roster.map(snapshot), before);
+});
+
+test("customized same-name entry appears in the plan and diagnostics before setup and requires a local replacement option", async t => {
+  const { setup, root, agent, commands, logs } = fixture(t);
+  const installed = path.join(agent, "extensions/pi-remote-sync.ts");
+  const helper = path.join(agent, "extensions/local.ts");
+  fs.mkdirSync(path.dirname(installed), { recursive: true });
+  fs.writeFileSync(installed, "// hand-maintained extension");
+  fs.writeFileSync(helper, "// independent extension");
+  const existing = () => {
+    assert.equal(fs.readFileSync(installed, "utf8"), "// hand-maintained extension");
+    assert.deepEqual(fs.readdirSync(agent), ["extensions"]);
+    assert.equal(fs.existsSync(path.join(root, ".env")), false);
+    assert.equal(fs.existsSync(path.join(root, "relay/config.json")), false);
+    assert.equal(commands.length, 0);
+  };
+  setup(["--plan"]);
+  assert.match(logs.at(-1), /would stop.*--replace-extension/);
+  existing();
+  const report = await setup(["--diagnose", "--json"]);
+  const info = report.checks.find(check => check.id === "extension");
+  assert.equal(info.code, "conflict");
+  assert.match(info.action, /--replace-extension/);
+  assert.ok(!JSON.stringify(info).includes(root));
+  assert.throws(() => setup(), /--replace-extension/);
+  assert.throws(() => setup(["--replace-extension", "--check"]), /alone or with --plan/);
+  setup(["--replace-extension", "--plan"]);
+  assert.ok(logs.some(line => line.includes("Back up the customized extension")));
+  existing();
+
+  setup(["--replace-extension"]);
+  setup(["--check"]);
+  const backup = fs.readdirSync(agent).filter(name => name.startsWith("pi-remote-extension-backup-"));
+  assert.equal(backup.length, 1);
+  assert.equal(fs.readFileSync(path.join(agent, backup[0], "entry.ts.bak"), "utf8"), "// hand-maintained extension");
+  assert.equal(fs.readFileSync(helper, "utf8"), "// independent extension");
+  assert.ok(logs.some(line => line.includes(path.join(agent, backup[0], "RESTORE.txt"))));
+  assert.ok(!logs.some(line => line.includes("hand-maintained extension")));
 });

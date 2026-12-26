@@ -4174,5 +4174,16 @@ export const KO: Record<string, string> = {
   "The replacement requires new approval.": "교체한 요청은 다시 승인을 받아야 합니다.",
   "The replacement will have no scheduled time.": "교체한 요청에는 예약 시간이 지정되지 않습니다.",
   "Include viewer token in the app link": "앱 링크에 뷰어 토큰 포함",
-  "Anyone with this link or QR code can connect as a viewer.": "이 링크나 QR 코드가 있으면 누구나 뷰어로 연결할 수 있습니다."
+  "Anyone with this link or QR code can connect as a viewer.": "이 링크나 QR 코드가 있으면 누구나 뷰어로 연결할 수 있습니다.",
+  "Move this member key to sign-in": "멤버 키를 로그인 화면으로 옮기기",
+  "Move this code to the invitation form": "이 코드를 초대 양식으로 옮기기",
+  "This is for a work device. Use a member key or invitation code here.": "작업 기기용 인증 정보입니다. 여기에는 멤버 키나 초대 코드를 입력하세요.",
+  "To sign in on another device, use your member key instead of a session token.": "다른 기기에서 로그인하려면 세션 토큰 대신 멤버 키를 사용하세요.",
+  "If no key appeared, try claiming again with the same invitation.": "키가 표시되지 않았다면 같은 초대로 다시 받아 보세요.",
+  "Sign-in was interrupted. Try your saved member key again before claiming another.": "로그인이 중단되었습니다. 새 키를 받기 전에 저장한 멤버 키로 다시 시도하세요.",
+  "New device or lost key?": "기기를 바꾸거나 키를 잃어버렸나요?",
+  "There is no default team password. On a new device, use your saved member key.": "팀에는 기본 비밀번호가 없습니다. 새 기기에서는 저장한 멤버 키를 사용하세요.",
+  "After signing in, open Signed-in devices to sign out an old device.": "로그인한 뒤 ‘로그인한 기기’를 열어 이전 기기에서 로그아웃하세요.",
+  "If you lost your key, ask an administrator to reset it and send a new invitation. This signs you out on every device.": "키를 잃어버렸다면 관리자에게 키 재설정과 새 초대를 요청하세요. 재설정하면 모든 기기에서 로그아웃됩니다.",
+  "If no administrator can sign in, use administrator recovery on the team server.": "관리자가 아무도 로그인할 수 없다면 팀 서버에서 관리자 계정을 복구하세요."
 }

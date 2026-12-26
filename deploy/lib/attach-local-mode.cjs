@@ -207,9 +207,12 @@ async function doctorMain(args, envPath, options = {}) {
   const repoExt = path.join(ROOT, "extension", "pi-remote-sync.ts");
   if (!fs.existsSync(extFile)) add("fail", "pi extension not installed", "Run deploy/sync-extension.sh" + (platform === "win32" ? " (Windows: deploy\\sync-extension.ps1)" : ""));
   else {
-    let same = false;
-    try { same = require("./sync-profile.cjs").extensionMatches(repoExt, extFile); } catch {}
-    if (!same) add("warn", "Extension differs from repo", "Run deploy/sync-extension.sh before restarting pi");
+    let state;
+    try { state = require("./sync-profile.cjs").extensionStatus(repoExt, extFile); } catch {}
+    if (state?.problem) add("warn", "Local extension edits were kept",
+      "Review the files before running node deploy/lib/sync-profile.cjs --replace-extension to back up and replace them.");
+    else if (!state) add("warn", "Cannot verify the Pi extension", "Check PI_CODING_AGENT_DIR, file permissions and links.");
+    else if (!state.current) add("warn", "Extension differs from repo", "Run node deploy/lib/sync-profile.cjs before restarting pi");
     else add("ok", "pi extension", extFile);
   }
 

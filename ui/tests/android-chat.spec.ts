@@ -949,3 +949,72 @@ test("keyboard geometry follows visual viewport changes while a reply arrives an
   await expect(page.locator(scroller + ' [data-pi-part="transcript"]')).toHaveAttribute("data-pi-stick", "bottom")
   await expect.poll(() => page.locator(scroller).evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)).toBeLessThan(3)
 })
+
+test("streaming table fragments preserve a selected earlier cell and finish with the full Markdown reply", async ({ page }) => {
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"])
+  const host = await openConversation(page, "light", true)
+  const draft = page.locator('[data-cw-id="pi-composer-input"]:visible').first()
+  await draft.fill("Keep this draft")
+  const stamp = Date.now()
+  const base = { role: "assistant", timestamp: stamp, provider: "local", model: "test" }
+  const update = (fields: object) => host.event({ type: "message_update", assistantMessageEvent: { contentIndex: 0, ...fields } })
+  host.event({ type: "message_end", message: { role: "user", timestamp: stamp - 10, content: "Show the table" } })
+  host.event({ type: "agent_start" })
+  host.event({ type: "message_start", message: { ...base, content: [] } })
+  update({ type: "text_start" })
+  let source = ""
+  const append = (delta: string) => {
+    source += delta
+    update({ type: "text_delta", delta })
+  }
+  append([
+    "### Review\n\n| Task | Status | Budget | Days |",
+    "| --- | --- | --- | --- |",
+    ...Array.from({ length: 180 }, (_, n) => "| 项目 " + n + " | Ready | 50 | 2 |"),
+  ].join("\n"))
+  const panel = page.locator(scroller + ' [data-pi-part="table"]')
+  const rows = panel.locator("tbody tr")
+  await expect(rows).toHaveCount(180)
+  await expect(page.locator(scroller).getByRole("heading", { name: "Review", exact: true })).toHaveCount(1)
+  await draft.blur()
+  const cell = rows.nth(23).locator("td").first()
+  const reading = await cell.evaluate(async cell => {
+    await document.fonts.ready
+    cell.scrollIntoView({ block: "center" })
+    const panel = cell.closest('[data-pi-part="table"]')!
+    panel.scrollLeft = 40
+    const selection = getSelection()!
+    selection.selectAllChildren(cell)
+    await new Promise(requestAnimationFrame)
+    await new Promise(requestAnimationFrame)
+    return { y: cell.getBoundingClientRect().top, x: panel.scrollLeft, text: selection.toString() }
+  })
+  expect(reading.x).toBeGreaterThan(0)
+  expect(reading.text).toBe("项目 23")
+  append("\n|")
+  append(" 新项目 | Pre")
+  await expect(rows.last().locator("td")).toHaveText(["新项目", "Pre", "", ""])
+  append("pare | 90 | 3 |\n")
+  await expect(rows.last().locator("td")).toHaveText(["新项目", "Prepare", "90", "3"])
+  const held = await cell.evaluate(cell => ({
+    y: cell.getBoundingClientRect().top, x: cell.closest('[data-pi-part="table"]')!.scrollLeft, text: getSelection()?.toString(),
+  }))
+  expect(held).toMatchObject({ text: reading.text, x: reading.x })
+  expect(Math.abs(held.y - reading.y)).toBeLessThan(3)
+  await page.keyboard.press("Control+c")
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("项目 23")
+  await page.evaluate(() => getSelection()?.removeAllRanges())
+  // A different cell now needs the complete Markdown parser. Its escaped
+  // pipe stays inside the inline code and the next paragraph is not a row.
+  append("| Detail | \x60")
+  await expect(rows.last().locator("td").first()).toHaveText("Detail")
+  append("left\\|right\x60 | **完成** | 1 |\n\nThe next paragraph.")
+  await expect(rows.last().locator("strong")).toHaveText("完成")
+  update({ type: "text_end", content: source })
+  host.event({ type: "message_end", message: { ...base, content: [{ type: "text", text: source }], stopReason: "stop" } })
+  host.event({ type: "agent_end" })
+  await expect(rows).toHaveCount(182)
+  await expect(rows.last().locator("td")).toHaveText(["Detail", "left|right", "完成", "1"])
+  await expect(page.locator(scroller + " p").filter({ hasText: "The next paragraph." })).toHaveCount(1)
+  await expect(draft).toHaveValue("Keep this draft")
+})

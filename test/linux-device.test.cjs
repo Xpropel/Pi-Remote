@@ -711,7 +711,7 @@ test("device.sh: picks newest node under ~/.nvm/versions/node/*/bin when node is
 function pushSandbox(t, { live = false } = {}) {
   const root = tmp("pi-linux-push-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const repo = path.join(root, "repo");
+  const repo = path.join(root, "my repo %folder");
   const files = ["package.json", "package-lock.json", "deploy/run-pi-hidden.cjs", "relay/dirLock.js", "relay/util.js", "relay/readiness.js", "relay/protocol.json", "relay/access.js", ".env.example", "protocol/v5.json", "extension/pi-remote-sync.ts", "deploy/attach.cjs", ...DEPLOY_LIB_FILES, "deploy/session-library.cjs", "deploy/attach.sh", "deploy/start-pi.sh", "deploy/sync-extension.sh", "deploy/linux/device.cjs", "deploy/linux/device.sh", "deploy/linux/push.sh", "deploy/linux/supervise-attach.sh"];
   for (const rel of files) {
     fs.mkdirSync(path.dirname(path.join(repo, rel)), { recursive: true });
@@ -719,7 +719,7 @@ function pushSandbox(t, { live = false } = {}) {
     fs.chmodSync(path.join(repo, rel), fs.statSync(path.join(REPO, rel)).mode & 0o777);
   }
   fs.writeFileSync(path.join(repo, ".env"), "PI_REMOTE_DEVICE_TOKEN=must-not-ship\n");
-  fs.writeFileSync(path.join(repo, "deploy", "known_hosts"), "");
+  fs.writeFileSync(path.join(repo, "deploy", "known_hosts"), "fixture trust file");
   const bin = path.join(root, "bin");
   const remoteHome = path.join(root, "remote-home");
   fs.mkdirSync(bin);
@@ -729,15 +729,16 @@ function pushSandbox(t, { live = false } = {}) {
     for (const tool of ["ssh", "scp", "npm"]) fs.writeFileSync(path.join(bin, tool), `#!/bin/sh\necho "${tool} $*" >> '${calls}'\nexit 1\n`, { mode: 0o755 });
   } else {
     // Fake ssh: strips -o options and host, runs remote command in local bash with HOME set to remoteHome.
-    fs.writeFileSync(path.join(bin, "ssh"), `#!/bin/bash\necho "ssh $*" >> '${calls}'\nwhile [ "$1" = -o ]; do shift 2; done\nshift\nexport HOME='${remoteHome}'\nexec bash -c "$1"\n`, { mode: 0o755 });
+    fs.writeFileSync(path.join(bin, "ssh"), `#!/bin/bash\n[ "$2" = StrictHostKeyChecking=yes ] && [ "$4" = UserKnownHostsFile=./known_hosts ] && [ "$(cat ./known_hosts)" = "fixture trust file" ] || exit 21\necho "ssh $*" >> '${calls}'\nwhile [ "$1" = -o ]; do shift 2; done\nshift\nexport HOME='${remoteHome}'\nexec bash -c "$1"\n`, { mode: 0o755 });
     // Fake scp: copies host:relpath into remoteHome.
-    fs.writeFileSync(path.join(bin, "scp"), `#!/bin/bash\necho "scp $*" >> '${calls}'\nfor a; do last=$a; done\nsrc=\${@: -2:1}\ncp "$src" '${remoteHome}'/"\${last#*:}"\n`, { mode: 0o755 });
+    fs.writeFileSync(path.join(bin, "scp"), `#!/bin/bash\n[ "$3" = StrictHostKeyChecking=yes ] && [ "$5" = UserKnownHostsFile=./known_hosts ] && [ "$(cat ./known_hosts)" = "fixture trust file" ] || exit 21\necho "scp $*" >> '${calls}'\nfor a; do last=$a; done\nsrc=\${@: -2:1}\ncp "$src" '${remoteHome}'/"\${last#*:}"\n`, { mode: 0o755 });
     // Fake npm: symlinks repo node_modules during ci (offline).
     fs.writeFileSync(path.join(bin, "npm"), `#!/bin/sh\necho "npm $* @ $PWD" >> '${calls}'\n[ "$1" = ci ] && ln -s '${path.join(REPO, "node_modules")}' node_modules\nexit 0\n`, { mode: 0o755 });
   }
   const run = (args) => {
     const r = spawnSync("/bin/bash", [path.join(repo, "deploy", "linux", "push.sh"), ...args], {
-      env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH, HOME: path.join(root, "local-home") },
+      env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH, HOME: path.join(root, "local-home"),
+        PI_CODING_AGENT_DIR: path.join(remoteHome, ".pi", "agent") },
       encoding: "utf8",
     });
     return { ...r, calls: fs.existsSync(calls) ? fs.readFileSync(calls, "utf8") : "" };
@@ -751,6 +752,10 @@ test("push.sh: rejects placeholder server, bad username, root, and bad dir befor
     [],
     ["--server", "root@<your-server-ip>", "--user", "piagent"],
     ["--server", "has space@host"],
+    ["--server", "-invalid"],
+    ["--server", "test\ninvalid"],
+    ["--server", "devbox", "--user", "valid\ninvalid"],
+    ["--server", "devbox", "--dir", "/home/folder\ninvalid"],
     ["--server", "root@1.2.3.4"],
     ["--server", "root@1.2.3.4", "--user", "root"],
     ["--server", "1.2.3.4", "--user", "Pi Agent"],
@@ -802,3 +807,78 @@ test("push.sh full flow (fake ssh runs server script locally): ships kit without
   assert.match(r.stdout, /DONE\./);
   assert.match(r.stdout, /device\.sh init --projects/);
 });
+
+for (const priorKind of ["standalone", "managed"]) {
+  test("push.sh preserves " + priorKind + " edits and recovers a stopped install without running the previous installer", {
+    skip: process.platform === "win32",
+  }, t => {
+    const me = os.userInfo().username;
+    if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(me) || me === "root") return t.skip("needs a regular local account");
+    const box = pushSandbox(t, { live: true });
+    const dir = path.join(box.remoteHome, "pi-remote");
+    const push = () => box.run(["--server", me + "@devbox", "--dir", dir]);
+    const agent = path.join(box.remoteHome, ".pi", "agent");
+    const source = path.join(dir, "extension", "pi-remote-sync.ts");
+    const entry = path.join(agent, "extensions", "pi-remote-sync.ts");
+    const body = path.join(agent, "extensions", ".pi-remote-sync.cjs");
+    const receipt = path.join(agent, ".pi-remote-extension.json");
+    const current = () => [source, entry, body, receipt, path.join(agent, "pi-remote.json")].map(file =>
+      fs.existsSync(file) ? fs.readFileSync(file) : null);
+    const first = push();
+    assert.equal(first.status, 0, first.stderr);
+    if (priorKind === "standalone") {
+      fs.copyFileSync(source, entry);
+      fs.unlinkSync(body);
+      fs.unlinkSync(receipt);
+    }
+    const before = current();
+    const called = path.join(box.root, "old-installer-marker");
+    fs.writeFileSync(path.join(dir, "deploy", "sync-extension.sh"), '#!/bin/sh\ntouch "' + called + '"\nexit 0\n');
+    fs.appendFileSync(path.join(box.repo, "extension", "pi-remote-sync.ts"), "\n// next official revision\n");
+
+    // A locally edited entry blocks even before rotating old backups.
+    const oldBackup = path.join(dir + ".prev", "kept");
+    fs.mkdirSync(path.dirname(oldBackup), { recursive: true });
+    fs.writeFileSync(oldBackup, "kept");
+    fs.appendFileSync(entry, "\n// private customization\n");
+    const edited = current();
+    const blocked = push();
+    assert.notEqual(blocked.status, 0);
+    assert.deepEqual(current(), edited);
+    assert.ok(fs.existsSync(oldBackup));
+    assert.ok(!fs.existsSync(called));
+    fs.writeFileSync(entry, before[1]);
+
+    // Exercise a real child-process exit after publishing one file.
+    const installer = path.join(box.repo, "deploy", "lib", "local-config.cjs");
+    const normal = fs.readFileSync(installer, "utf8");
+    const interrupt = name => {
+      const marker = path.join(box.root, name + ".stopped");
+      fs.writeFileSync(installer, normal.replace("    syncParent(file);", [
+        "    syncParent(file);",
+        "    if (path.basename(file) === " + JSON.stringify(name) + " && !fs.existsSync(" + JSON.stringify(marker) + ")) {",
+        "      fs.writeFileSync(" + JSON.stringify(marker) + ", 'stopped'); process.exit(73);",
+        "    }",
+      ].join("\n")));
+      const result = push();
+      assert.ok(fs.existsSync(marker), "the intended publication step must be reached");
+      assert.equal(fs.existsSync(path.join(agent, ".pi-remote-extension.pending")), false);
+      assert.equal(fs.existsSync(called), false, "never rerun an older installer on failure");
+      return result;
+    };
+    const stopped = interrupt(path.basename(body));
+    assert.notEqual(stopped.status, 0);
+    assert.deepEqual(current(), before, "restore the original kit, entry, runtime, receipt and profile");
+    assert.ok(fs.existsSync(oldBackup));
+
+    // A completed installation only needs its journal cleared. Reapplying
+    // the old package would mismatch the entry that Pi already sees.
+    const finished = interrupt(path.basename(receipt));
+    assert.equal(finished.status, 0, finished.stderr);
+    assert.notDeepEqual(current()[0], before[0]);
+    const { extensionMatches } = require("../deploy/lib/sync-profile.cjs");
+    assert.ok(extensionMatches(source, entry));
+    assert.equal(fs.existsSync(body), true);
+    assert.equal(fs.existsSync(receipt), true);
+  });
+}

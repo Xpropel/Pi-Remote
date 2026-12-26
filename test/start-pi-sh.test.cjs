@@ -523,3 +523,36 @@ test("wrapper-only signals reach the running Pi and supervised attach, including
     }
   }
 });
+
+test("sync-extension.sh: local edits require the full installer's explicit backup option", {
+  skip: process.platform === "win32",
+}, t => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-local-edits-")));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const agent = path.join(dir, "Pi profile");
+  const entry = path.join(agent, "extensions", "pi-remote-sync.ts");
+  fs.mkdirSync(path.dirname(entry), { recursive: true });
+  fs.writeFileSync(entry, "local customization");
+  const copy = path.join(dir, "deploy", "sync-extension.sh");
+  fs.mkdirSync(path.dirname(copy));
+  fs.copyFileSync(SYNC_SH, copy);
+  fs.mkdirSync(path.join(dir, "extension"));
+  fs.copyFileSync(EXT_SRC, path.join(dir, "extension", "pi-remote-sync.ts"));
+  const run = (script, ...args) => spawnSync("/bin/bash", [script, ...args], {
+    env: { HOME: dir, PATH: process.env.PATH, PI_CODING_AGENT_DIR: agent }, encoding: "utf8",
+  });
+  for (const script of [copy, SYNC_SH]) {
+    assert.match(run(script, "--help").stdout, /--replace-extension/);
+    assert.notEqual(run(script).status, 0);
+    assert.notEqual(run(script, "--replace").status, 0);
+    assert.equal(fs.readFileSync(entry, "utf8"), "local customization");
+  }
+  assert.notEqual(run(copy, "--replace-extension").status, 0);
+  assert.equal(fs.readFileSync(entry, "utf8"), "local customization");
+  const result = run(SYNC_SH, "--replace-extension");
+  assert.equal(result.status, 0, result.stderr);
+  const [folder] = fs.readdirSync(agent).filter(name => name.startsWith("pi-remote-extension-backup-"));
+  assert.equal(fs.readFileSync(path.join(agent, folder, "entry.ts.bak"), "utf8"), "local customization");
+  assert.ok(result.stdout.includes(path.join(agent, folder, "RESTORE.txt")));
+  assert.ok(require("../deploy/lib/sync-profile.cjs").extensionMatches(EXT_SRC, entry));
+});

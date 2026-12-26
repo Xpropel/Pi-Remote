@@ -11,7 +11,7 @@ import { sharedInput } from "./sharedInput"
 import { draftLimitMessage, taskNames } from "./labels"
 import { MessageSearchDialog } from "./MessageSearchDialog"
 import { sourceWindow } from "./messageSearch"
-import { canDeferReply, liveTableText } from "./replyDisplay"
+import { canDeferReply } from "./replyDisplay"
 import { HistoryReply } from "./HistoryReply"
 import { addEarlierPage, fillInterval, holdPage, visibleRows, type ReadingWindow } from "./reading"
 import { useTeamData, useViewAction, type Channel } from "./useTeam"
@@ -157,7 +157,7 @@ const Reply = memo(function Reply({ taskId, item, preview, disconnected, stick, 
       {item ? <small><bdi>{item.author}</bdi> · {new Date(item.created).toLocaleString()}</small>
         : <small>Pi · {disconnected ? t("Reconnecting…") : t("Running")}</small>}
       {defer ? <HistoryReply text={text} />
-        : <PiReply text={item ? text : liveTableText(text)} streaming={!item} scrollRoot=".pt-transcript" />}
+        : <PiReply text={text} streaming={!item} scrollRoot=".pt-transcript" />}
       {item?.stopReason === "length" && <small role="status">{t("Length limit reached; reply was truncated")}</small>}
     </article>
   )

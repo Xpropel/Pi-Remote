@@ -85,43 +85,117 @@ function build(source) {
   }
 }
 
-function payload(entryPath) {
-  const file = runtimePath(entryPath);
+const receiptName = ".pi-remote-extension.json";
+const receiptPath = target => path.join(path.dirname(path.dirname(target)), receiptName);
+const fileLimit = 16 * 1024 * 1024;
+const hasCompiler = process.features.typescript !== false && typeof stripTypeScriptTypes === "function";
+
+// The profile itself can be explicitly selected via a symlink, but its
+// extensions directory must not redirect a write to some other location.
+function checkDirectory(target) {
+  const stat = fs.lstatSync(path.dirname(target), { throwIfNoEntry: false });
+  if (stat && !stat.isDirectory()) {
+    throw new Error("Pi's extensions path is not a regular directory. Check PI_CODING_AGENT_DIR and any directory link. No files were replaced.");
+  }
+}
+
+function readPart(file, limit = fileLimit) {
   const stat = fs.lstatSync(file, { throwIfNoEntry: false });
   if (!stat) return null;
-  return stat.isFile() && stat.size < 16 * 1024 * 1024 ? fs.readFileSync(file) : false;
+  if (!stat.isFile() || stat.nlink !== 1 || stat.size >= limit) {
+    throw new Error("Expected a single regular file for " + path.basename(file) +
+      ". Check its size and any links in the selected Pi profile before retrying.");
+  }
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+  try {
+    const current = fs.fstatSync(fd);
+    if (current.dev !== stat.dev || current.ino !== stat.ino || current.size !== stat.size || current.nlink !== 1) {
+      throw new Error("Pi extension files changed. Check the selected profile and retry.");
+    }
+    return fs.readFileSync(fd);
+  } finally { fs.closeSync(fd); }
 }
 
-function matches(source, entryPath, installed) {
-  if (!installed) return false;
-  if (installed.equals(source)) return true;
-  return installed.equals(entry) && installedData(payload(entryPath))?.source === digest(source);
+function receiptOf(bytes) {
+  if (!bytes) return null;
+  try {
+    const value = JSON.parse(bytes.toString("utf8"));
+    const hex = v => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
+    if (value?.format === "pi-remote.extension.v1" && Object.keys(value).length === 4 &&
+        hex(value.source) && hex(value.entry) && (value.runtime === null || hex(value.runtime))) return value;
+  } catch {}
+  return null;
 }
 
-// An unrelated sibling is left intact. Standalone copies and explicit
-// Node configurations without type stripping use the original Pi source.
-function plan(source, target) {
+function conflict(part, command = "node deploy/lib/sync-profile.cjs --replace-extension") {
+  return Object.assign(new Error("The Pi extension " + part +
+    " is customized or unrecognized. It was kept. Review the files first. To back up and replace this installation, run " + command + "."), {
+    code: "extension_conflict",
+  });
+}
+
+// Entry and runtime are checked independently. The installation receipt
+// lives outside Pi discovery. It is local update bookkeeping, never a
+// signature or a reason to trust a downloaded package.
+function inspect(source, target) {
+  checkDirectory(target);
+  const canonical = path.basename(target) === "pi-remote-sync.ts" && path.basename(path.dirname(target)) === "extensions";
+  const prior = readPart(target);
+  const before = canonical ? readPart(runtimePath(target)) : null;
+  const record = canonical ? readPart(receiptPath(target), 4096) : null;
+  const known = receiptOf(record);
+  const currentSource = digest(source);
+  const raw = prior?.equals(source);
+  const loader = prior?.equals(entry);
+  const data = installedData(before);
+  let owned = before && known?.runtime && known.runtime === digest(before);
+  // An installation from before receipts can be adopted if both artifacts
+  // are reproducible from the actual source. A generated banner on its own
+  // is not evidence that a local TypeScript file is unmodified.
+  if (!record && loader && before && data?.source === currentSource && hasCompiler) {
+    owned = before.equals(build(source));
+  }
+  let problem = null;
+  if (record && !known) problem = "receipt";
+  else if (prior && !raw && !loader && known?.entry !== digest(prior)) problem = "entry";
+  else if (before && (loader || known?.runtime) && !owned) problem = "runtime";
+  const current = !problem && !!(raw || (loader && data?.source === currentSource && owned));
+  return { target, canonical, prior, before, record, known, data, owned, current, problem };
+}
+
+function plan(source, state, { replace = false, managed = true } = {}) {
   if (!source.length) throw new Error("The Pi extension source is empty.");
-  if (path.basename(target) !== "pi-remote-sync.ts" || !source.subarray(0, banner.length).equals(Buffer.from(banner)) ||
-      process.features.typescript === false || typeof stripTypeScriptTypes !== "function") return { entry: source };
-  const before = payload(target);
-  const prior = installedData(before);
-  if (before !== null && !prior) return { entry: source };
+  if (state.problem && !replace) throw conflict(state.problem);
   const expected = digest(source);
-  const next = prior?.source === expected ? before : build(source);
-  if (installedData(next)?.source !== expected) throw new Error("Pi extension verification failed.");
-  return { entry, next, before };
+  const generated = source.subarray(0, banner.length).equals(Buffer.from(banner));
+  // An unrelated, inactive sibling is left alone. A modified active
+  // runtime can only be replaced after an explicit backup of the pair.
+  const available = !state.before || state.owned ||
+    (replace && state.problem && (state.prior?.equals(entry) || state.known?.runtime));
+  const compile = managed && state.canonical && hasCompiler && generated && available;
+  const next = compile ? (state.owned && state.data?.source === expected ? state.before : build(source)) : null;
+  if (next && installedData(next)?.source !== expected) throw new Error("Pi extension verification failed.");
+  const installed = next ? entry : source;
+  const receipt = state.canonical ? Buffer.from(JSON.stringify({
+    format: "pi-remote.extension.v1", source: expected, entry: digest(installed),
+    runtime: next ? digest(next) : state.owned ? digest(state.before) : null,
+  }) + "\n") : null;
+  // A rename can overwrite a read-only file on POSIX. Respect a local
+  // read-only choice even when its parent directory would allow that.
+  for (const [file, previous, replacement] of [[state.target, state.prior, installed],
+    [runtimePath(state.target), state.before, next], [receiptPath(state.target), state.record, receipt]]) {
+    if (!previous || !replacement || previous.equals(replacement)) continue;
+    if (process.platform !== "win32" && !(fs.lstatSync(file).mode & 0o222)) {
+      throw Object.assign(new Error("Read-only Pi extension file. Check permissions before retrying."), { code: "EACCES" });
+    }
+    fs.accessSync(file, fs.constants.W_OK);
+  }
+  return { entry: installed, next, receipt };
 }
 
 function installedSource(file) {
   const installed = fs.readFileSync(file);
-  return installed.equals(entry) ? installedData(payload(file))?.body : installed;
+  return installed.equals(entry) ? installedData(readPart(runtimePath(file)))?.body : installed;
 }
 
-function backupPayload(file, installed) {
-  if (!installed.equals(entry)) return null;
-  const bytes = payload(file);
-  return installedData(bytes) ? bytes : null;
-}
-
-module.exports = { runtimeName, runtimePath, installedSource, backupPayload, matches, plan };
+module.exports = { runtimeName, runtimePath, receiptName, receiptPath, installedSource, checkDirectory, inspect, plan, conflict };

@@ -12,7 +12,7 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { extensionMatches } = require("../lib/sync-profile.cjs");
+const { extensionStatus } = require("../lib/sync-profile.cjs");
 const { spawnSync } = require("node:child_process");
 const attach = require("../attach.cjs");
 // Display path restoration (shared with attach.cjs): used for device.sh output, hints, and allowlist paths.
@@ -319,9 +319,11 @@ function readWindow(context) {
 function extensionState(context) {
   if (!fs.existsSync(context.extSrc)) return { synced: false, text: "Kit is missing extension/pi-remote-sync.ts (re-push the kit)" };
   if (!fs.existsSync(context.extDst)) return { synced: false, text: `Extension is not installed at ${tilde(context, context.extDst)}: run ${tilde(context, path.join(context.kit, "deploy", "sync-extension.sh"))}` };
-  let same = false;
-  try { same = extensionMatches(context.extSrc, context.extDst); } catch {}
-  if (!same) return { synced: false, text: `Installed extension does not match this kit version: run ${tilde(context, path.join(context.kit, "deploy", "sync-extension.sh"))}, then restart pi` };
+  let state;
+  try { state = extensionStatus(context.extSrc, context.extDst); }
+  catch { return { synced: false, text: "Cannot verify the installed extension. Check the selected Pi profile, file permissions and links." }; }
+  if (state.problem) return { synced: false, text: "Local Pi extension files were kept. Review them before running deploy/sync-extension.sh --replace-extension to back up and replace them." };
+  if (!state.current) return { synced: false, text: `Installed extension does not match this kit version: run ${tilde(context, path.join(context.kit, "deploy", "sync-extension.sh"))}, then restart pi` };
   return { synced: true, text: "Extension synced" };
 }
 

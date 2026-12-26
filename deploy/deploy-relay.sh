@@ -26,11 +26,13 @@ done
 case "$server" in ""|-*|*your-server-ip*|*[!a-zA-Z0-9@._-]*) die "Provide --server user@host or a configured SSH alias." ;; esac
 [[ "$server" =~ ^([a-zA-Z0-9_][a-zA-Z0-9_.-]*@)?[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] || die "Invalid server name"
 [ -s "$release" ] && [ ! -L "$release" ] || die "Missing deploy/lib/relay-release.sh"
-ssh_opts=(-o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$here/known_hosts")
+# OpenSSH interprets spaces in an absolute path as multiple trust files.
+# Resolve a fixed name from deploy/ for both SSH and SCP.
+ssh_opts=(-o StrictHostKeyChecking=yes -o UserKnownHostsFile=./known_hosts)
 remote_phase() {
   # Only fixed operation names, a random file name and a hexadecimal
   # checksum are passed as shell arguments. No local settings are sent.
-  ssh "${ssh_opts[@]}" "$server" "bash -s -- $*" <"$release"
+  (cd "$here" && ssh "${ssh_opts[@]}" "$server" "bash -s -- $*" <"$release")
 }
 if [ "$rollback" = 1 ]; then
   remote_phase rollback
@@ -46,6 +48,7 @@ fi
 manifest="$here/relay-files.txt"
 [ -s "$manifest" ] && [ ! -L "$manifest" ] || die "Missing deploy/relay-files.txt"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/pi-relay.XXXXXXXXXXXX")
+tmp=$(cd "$tmp" && pwd -P)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/relay"
 count=0
@@ -79,7 +82,7 @@ name=".pi-remote-${tmp##*.}.tgz"
 [[ "$name" =~ ^\.pi-remote-[a-zA-Z0-9]+\.tgz$ ]] || die "Invalid temporary file name"
 remote_phase preflight
 echo "Uploading $count relay files and the service definition in one archive"
-scp -q "${ssh_opts[@]}" "$archive" "$server:$name" || die "Upload failed. The installation is unchanged."
+(cd "$here" && scp -q "${ssh_opts[@]}" "$archive" "$server:$name") || die "Upload failed. The installation is unchanged."
 remote_phase install "$name" "$digest"
 echo "DONE. Relay updated and verified."
 echo "Rollback with deploy/deploy-relay.sh --server $server --rollback"

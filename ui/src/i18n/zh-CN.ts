@@ -4174,5 +4174,16 @@ export const ZH_CN: Record<string, string> = {
   "The replacement requires new approval.": "替换后的请求需要重新审批。",
   "The replacement will have no scheduled time.": "替换后的请求将取消定时。",
   "Include viewer token in the app link": "在应用链接中包含查看令牌",
-  "Anyone with this link or QR code can connect as a viewer.": "任何拿到链接或二维码的人都能以查看者身份连接。"
+  "Anyone with this link or QR code can connect as a viewer.": "任何拿到链接或二维码的人都能以查看者身份连接。",
+  "Move this member key to sign-in": "将成员密钥移到登录页",
+  "Move this code to the invitation form": "将邀请码移到邀请页",
+  "This is for a work device. Use a member key or invitation code here.": "这是工作设备的凭据。请在这里使用成员密钥或邀请码。",
+  "To sign in on another device, use your member key instead of a session token.": "在其他设备登录时，请使用成员密钥。会话令牌不能用于登录。",
+  "If no key appeared, try claiming again with the same invitation.": "如果没有看到密钥，请用同一份邀请重新领取。",
+  "Sign-in was interrupted. Try your saved member key again before claiming another.": "登录中断。请先用已保存的成员密钥重试，再考虑重新领取。",
+  "New device or lost key?": "换了设备或丢失密钥？",
+  "There is no default team password. On a new device, use your saved member key.": "团队没有默认口令。换设备时，请使用已保存的成员密钥。",
+  "After signing in, open Signed-in devices to sign out an old device.": "登录后，打开「已登录设备」可让旧设备退出登录。",
+  "If you lost your key, ask an administrator to reset it and send a new invitation. This signs you out on every device.": "如果密钥丢失，请管理员重置并发送新邀请。重置会让所有设备退出登录。",
+  "If no administrator can sign in, use administrator recovery on the team server.": "如果管理员都无法登录，请在团队服务器上执行管理员恢复。"
 }

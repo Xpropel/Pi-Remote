@@ -139,3 +139,36 @@ describe("source contract: PiProse memoizes prefix by chunk (med-5)", () => {
     assert.match(src, /const MarkdownBlock = memo\(function MarkdownBlock/)
   })
 })
+
+test("only the last fragment of a streaming plain table may be incomplete", () => {
+  for (const separator of ["-", "--", "---"]) {
+    const lines = [
+      "| 项目 | Status | Days |",
+      "| " + separator + " | " + separator + " | " + separator + " |",
+      ...Array.from({ length: 160 }, (_, i) => "| 第 " + i + " 轮 | Complete | 2 |"),
+    ]
+    const body = lines.join("\n")
+    assert.deepEqual(plainTableRows(body), lines)
+    assert.deepEqual(plainTableRows(body + "\n|", true), lines)
+    const tail = "| 新项目 | Review 任务 | 24 |"
+    for (let n = 3; n <= tail.length; n++) {
+      const input = body + "\n" + tail.slice(0, n)
+      const rows = plainTableRows(input, true)
+      assert.deepEqual(rows.slice(0, -1), lines)
+      const table = marked.lexer(input)[0]
+      assert.equal(table.type, "table")
+      assert.deepEqual(
+        rows.at(-1).slice(1, -1).split("|").map(cell => cell.trim()),
+        table.rows.at(-1).map(cell => cell.text),
+      )
+    }
+    for (const text of [
+      "| A | \x60", "| \x60code\x60 | 23 | 4 |", "| A\\|B | C | 5 |", "| A | B | C | 4 |", "| 未完成\n", "Next paragraph.",
+      "\n| Another table |", "|\t|", "|".repeat(100_000),
+    ]) assert.equal(plainTableRows(body + "\n" + text, true), null)
+    assert.equal(plainTableRows(body + "\n| A | B"), null)
+    const fenced = "~~~txt\n" + body + "\n| 换行 |"
+    assert.deepEqual(replySections(fenced), [fenced])
+    assert.equal(plainTableRows(fenced, true), null)
+  }
+})

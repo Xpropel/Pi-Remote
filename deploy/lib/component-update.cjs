@@ -7,6 +7,9 @@ const { createHash, randomUUID } = require("node:crypto");
 const { spawnSync } = require("node:child_process");
 const pendingFile = root => path.join(root, ".pi-remote-device.pending");
 const extension = "extension/pi-remote-sync.ts";
+// Stable on-disk feature declaration. A stopped swap can restart with
+// either version of this module before any other code is available.
+const RECEIPT_RECOVERY = 1;
 const support = new Set(["protocol/v5.json", "relay/protocol.json", "relay/dirLock.js",
   "relay/util.js", "relay/access.js", "relay/readiness.js"]);
 const digest = bytes => bytes === null ? null : createHash("sha256").update(bytes).digest("hex");
@@ -34,9 +37,15 @@ function regular(file) {
 }
 
 function target(paths, name) {
-  if (name === "@installed") return paths.installed;
   // Recovery runs before any newly installed helper can be required.
-  if (name === "@runtime") return path.join(path.dirname(paths.installed), ".pi-remote-sync.cjs");
+  if (name === "@installed" || name === "@runtime" || name === "@receipt") {
+    const dir = path.dirname(paths.installed);
+    const info = stat(dir);
+    if (info && !info.isDirectory()) throw new Error("Check the Pi extensions directory before recovering.");
+    if (name === "@runtime") return path.join(dir, ".pi-remote-sync.cjs");
+    if (name === "@receipt") return path.join(path.dirname(dir), ".pi-remote-extension.json");
+    return paths.installed;
+  }
   if (name === "@restart") return paths.marker;
   if (!allowed(name)) throw new Error("Unknown component file.");
   const parts = name.split("/");
@@ -156,7 +165,24 @@ function validatePackage(root, source) {
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
 }
 
+// Do not download or rotate a customized extension. Repeat this check
+// immediately before preparing the transaction in case a local edit raced
+// the download. Only an interactive local installer can accept replacement.
+function inspectInstalled(root, installed) {
+  const runtime = require("./extension-runtime.cjs");
+  const profile = path.dirname(path.dirname(installed));
+  if (path.basename(path.dirname(installed)) === "extensions" && stat(path.join(profile, ".pi-remote-extension.pending"))) {
+    throw new Error("A Pi extension sync is pending. Let it finish or rerun the local extension sync before updating components.");
+  }
+  const previous = regular(target({ root }, extension)).bytes;
+  const state = runtime.inspect(previous || Buffer.alloc(0), installed);
+  if (state.problem) throw runtime.conflict(state.problem);
+  if (state.known && previous && state.known.source !== digest(previous)) throw runtime.conflict("source");
+  return state;
+}
+
 function copyBackup(root, agent, installed) {
+  const state = inspectInstalled(root, installed);
   const parent = path.join(agent, "component-backup");
   fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
   const dir = fs.mkdtempSync(path.join(parent, Date.now() + "-"));
@@ -165,13 +191,10 @@ function copyBackup(root, agent, installed) {
     fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 });
     fs.copyFileSync(path.join(root, name), dest);
   }
-  if (stat(installed)?.isFile()) {
-    const bytes = fs.readFileSync(installed);
-    fs.writeFileSync(path.join(dir, "previous-installed-extension.ts"), bytes, { mode: 0o600 });
-    const runtime = require("./extension-runtime.cjs");
-    const active = runtime.backupPayload(installed, bytes);
-    if (active) fs.writeFileSync(path.join(dir, runtime.runtimeName), active, { mode: 0o600 });
-  }
+  const backup = (name, bytes) => fs.writeFileSync(path.join(dir, name), bytes, { flag: "wx", mode: 0o600 });
+  if (state.prior) backup("previous-installed-extension.ts", state.prior);
+  if (state.owned) backup(".pi-remote-sync.cjs", state.before);
+  if (state.record) backup(".pi-remote-extension.json", state.record);
   return dir;
 }
 
@@ -265,9 +288,9 @@ function validateRecord(record, paths) {
   const valid = record?.v === 1 && /^[a-f0-9-]{36}$/.test(record.id) &&
     record.scope === scopeOf(paths) && Number.isSafeInteger(record.pid) && record.pid > 0 && record.pid <= 0x7fffffff &&
     (record.birth == null || (typeof record.birth === "string" && /^\d+$/.test(record.birth))) &&
-    Array.isArray(entries) && entries.length > 0 && entries.length <= MAX_FILES + 3 &&
+    Array.isArray(entries) && entries.length > 0 && entries.length <= MAX_FILES + 4 &&
     new Set(entries.map(e => e?.name)).size === entries.length &&
-    entries.every(e => typeof e?.name === "string" && (allowed(e.name) || e.name === "@installed" || e.name === "@runtime" || e.name === "@restart") &&
+    entries.every(e => typeof e?.name === "string" && (allowed(e.name) || e.name === "@installed" || e.name === "@runtime" || e.name === "@receipt" || e.name === "@restart") &&
       validDigest(e.after) && validMode(e.mode) && (e.before === null
         ? e.bytes === null && e.priorMode === null
         : validMode(e.priorMode) && validDigest(e.before) && typeof e.bytes === "string" && digest(Buffer.from(e.bytes, "base64")) === e.before)) &&
@@ -357,14 +380,25 @@ function prepare(paths, source, names, restart) {
   }
   if (restart) {
     const original = target(paths, extension);
-    const targetInfo = stat(paths.installed);
-    const linked = targetInfo?.isSymbolicLink() && fs.realpathSync(paths.installed) === fs.realpathSync(original);
-    if (!linked && paths.installed !== original) {
+    if (paths.installed !== original) {
       const runtime = require("./extension-runtime.cjs");
-      const prior = regular(paths.installed).bytes;
-      const install = runtime.plan(regular(target({ root: source }, extension)).bytes, paths.installed);
-      if (install.next) add("@runtime", install.next, 0o600, install.before);
-      add("@installed", install.entry, 0o600, prior);
+      const state = inspectInstalled(paths.root, paths.installed);
+      const helper = "deploy/lib/extension-runtime.cjs";
+      // A future release may use a different loader. The incoming
+      // standalone source is portable across both installers.
+      const compatible = !names.includes("deploy/lib/sync-profile.cjs") || (names.includes(helper) &&
+        regular(target({ root: source }, helper)).bytes.equals(fs.readFileSync(require.resolve("./extension-runtime.cjs"))));
+      const install = runtime.plan(regular(target({ root: source }, extension)).bytes, state, { managed: compatible });
+      if (install.next) add("@runtime", install.next, 0o600, state.before);
+      add("@installed", install.entry, 0o600, state.prior);
+      if (install.receipt) add("@receipt", install.receipt, 0o600, state.record);
+    }
+    const recovery = changes.get("deploy/lib/component-update.cjs");
+    if (changes.has("@receipt") && recovery) {
+      const declared = /^const RECEIPT_RECOVERY = (\d+);\r?$/m.exec(recovery.next.toString("utf8"));
+      if (!declared || Number(declared[1]) < RECEIPT_RECOVERY) {
+        throw new Error("This device package cannot recover an extension receipt update. No files were replaced. Use a newer device package.");
+      }
     }
     if (stat(paths.marker)) throw new Error("An earlier device operation is still pending. Check the operation record.");
     add("@restart", Buffer.from(JSON.stringify(restart)), 0o600);
@@ -383,7 +417,7 @@ function prepare(paths, source, names, restart) {
     },
     apply(group) {
       for (const [name, { entry, next }] of changes) {
-        const phase = name === "@runtime" ? "@installed" : name.startsWith("@") ? name : "source";
+        const phase = name === "@runtime" || name === "@receipt" ? "@installed" : name.startsWith("@") ? name : "source";
         if (group !== phase) continue;
         if (stateOf(paths, entry) !== "before") throw new Error("A component changed during the update.");
         publish(target(paths, name), next, entry.mode, entry.before, record.id);
@@ -403,4 +437,4 @@ function prepare(paths, source, names, restart) {
   };
 }
 
-module.exports = { validateRuntime, validatePackage, filesUnder, copyBackup, prepare, recover, recoverAtStartup };
+module.exports = { validateRuntime, validatePackage, filesUnder, inspectInstalled, copyBackup, prepare, recover, recoverAtStartup };

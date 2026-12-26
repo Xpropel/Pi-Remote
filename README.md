@@ -318,6 +318,14 @@ Run `npm run personal` first. Close Pi, run `node deploy/attach.cjs --stop` and 
 - **A session cannot be verified.** For sessions managed by the current extension, the launcher checks the history file before stopping Pi. Restore access to the original folder and retry. If multiple files have the same ID, keep copies of both and check which one belongs to this project. On Pi 0.76 or later a verified empty session can reopen with its original ID even before the first message creates a history file. Older launchers without session markers may open a new session in the same directory.
 - **Recover an interrupted device update.** Keep `.pi-remote-device.pending` private. Let any active update finish. With the original profile, start the same attach command again or run `npm run personal` in a full checkout. A complete update is retained. Partial changes are rolled back unless you independently edited the same files. In that case, save the current copies and compare them to `component-backup/` in the device state directory before retrying. Existing local logs can contain private information.
 
+#### Keep a customized Pi extension
+
+Ordinary installs and verified updates use `npm run personal`. If setup detects an unrecognized or edited extension, it stops before replacing it. Keep your copy if you need its changes.
+
+1. Run `npm run personal -- --plan` and check the Pi profile and the conflicting files. To preview a replacement, run `npm run personal -- --replace-extension --plan`.
+2. Only if you want the bundled extension, finish any work, close Pi and the device launcher, then run `npm run personal -- --replace-extension`. On a conflict, setup saves the original files outside the extensions folder before switching. Restart Pi to load the new version.
+3. Keep the private backup with its `RESTORE.txt`. See [extension recovery](deploy/README.md#extension-recovery) for restoring a custom version, a device-only install or an interrupted update.
+
 ### Manual setup with LAN access
 
 For a separate fresh installation that accepts phones on your trusted LAN, follow these steps. The viewer port is reachable by other devices. Keep viewer credentials private and use a trusted connection.

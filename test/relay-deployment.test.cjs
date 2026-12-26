@@ -35,7 +35,7 @@ function lab(t) {
   write(join(source, "relay/config.json"), canary);
   write(join(source, "relay/extra.js"), canary);
   write(join(source, ".env"), canary);
-  write(join(source, "deploy/known_hosts"), "");
+  write(join(source, "deploy/known_hosts"), "test fixture");
   fs.mkdirSync(home);
   fs.cpSync(join(root, "node_modules/ws"), join(app, "node_modules/ws"), { recursive: true });
   write(join(app, "package.json"), '{"type":"commonjs"}\n');
@@ -48,6 +48,9 @@ function lab(t) {
   write(unit, "[Service]\nDescription=previous\n");
   write(calls, "");
   tool("ssh", `
+[ "$2" = StrictHostKeyChecking=yes ]
+[ "$4" = UserKnownHostsFile=./known_hosts ]
+[ "$(cat ./known_hosts)" = "test fixture" ]
 while [ "$1" = -o ]; do shift 2; done
 [ "$1" = relaybox ]
 shift
@@ -55,6 +58,9 @@ printf 'ssh %s\\n' "$*" >>"$CALLS"
 export HOME="$REMOTE_HOME"
 exec bash -c "$*"`);
   tool("scp", `
+[ "$3" = StrictHostKeyChecking=yes ]
+[ "$5" = UserKnownHostsFile=./known_hosts ]
+[ "$(cat ./known_hosts)" = "test fixture" ]
 archive=\${@: -2:1}
 dest=\${!#}
 [ "\${dest%%:*}" = relaybox ]

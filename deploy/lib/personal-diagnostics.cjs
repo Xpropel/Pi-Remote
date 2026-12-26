@@ -7,7 +7,7 @@ const { usableToken, normalizeAccount } = require("../../relay/config.js");
 const { privateAddress, validateAccess, viewerAddress, usesPinnedViewer } = require("../../relay/access.js");
 const { inspectRelay } = require("../../relay/readiness.js");
 const { autoProfilePath, resolveAttachFile, inspectAttachWindow, resolvePiBinary, parseEnv } = require("./attach-env.cjs");
-const { extensionMatches } = require("./sync-profile.cjs");
+const { extensionStatus } = require("./sync-profile.cjs");
 const { lockedWebSocket, inspectRuntime, runtimeReady, verifyEntryPoints } = require("./personal-runtime.cjs");
 const { inspectWeb } = require("./personal-web.cjs");
 const { regular, readObject, readPair, validateProfile, validateEnvironment, autoAttachEnabled, effectiveNetwork, pairingIssue } = require("./personal-config.cjs");
@@ -79,7 +79,10 @@ function checkFiles(add, root, agent, inspectPi, env) {
   try {
     const source = path.join(root, sources[0]);
     const target = path.join(agent, "extensions", "pi-remote-sync.ts");
-    if (fs.existsSync(source) && extensionMatches(source, target)) add("extension", "ok", "current", "Pi has the matching extension.");
+    const state = fs.existsSync(source) && extensionStatus(source, target);
+    if (state?.problem) add("extension", "fail", "conflict", "Pi's installed extension has local edits or unrecognized files. They were kept.",
+      "Review the installed extension. To back it up and replace it, stop Pi and run npm run personal -- --replace-extension.");
+    else if (state?.current) add("extension", "ok", "current", "Pi has the matching extension.");
     else add("extension", "fail", "outdated", "The installed Pi extension is missing or out of date.", REPAIR);
   } catch {
     add("extension", "fail", "conflict", "The extension cannot be verified.", "Check permissions and any link to another installation in Pi's extensions directory.");

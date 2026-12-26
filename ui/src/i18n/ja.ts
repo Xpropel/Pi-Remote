@@ -4174,5 +4174,16 @@ export const JA: Record<string, string> = {
   "The replacement requires new approval.": "置換後のリクエストには再承認が必要です。",
   "The replacement will have no scheduled time.": "置換後のリクエストには実行時刻が指定されません。",
   "Include viewer token in the app link": "アプリのリンクに閲覧用トークンを含める",
-  "Anyone with this link or QR code can connect as a viewer.": "このリンクまたは QR コードを入手した人は、閲覧者として接続できます。"
+  "Anyone with this link or QR code can connect as a viewer.": "このリンクまたは QR コードを入手した人は、閲覧者として接続できます。",
+  "Move this member key to sign-in": "メンバーキーをログイン画面に移す",
+  "Move this code to the invitation form": "このコードを招待フォームに移す",
+  "This is for a work device. Use a member key or invitation code here.": "これは作業デバイス用です。ここにはメンバーキーまたは招待コードを入力してください。",
+  "To sign in on another device, use your member key instead of a session token.": "別の端末でログインするには、セッショントークンではなくメンバーキーを使用してください。",
+  "If no key appeared, try claiming again with the same invitation.": "キーが表示されなかった場合は、同じ招待でもう一度キーを受け取ってください。",
+  "Sign-in was interrupted. Try your saved member key again before claiming another.": "ログインが中断されました。新しいキーを取得する前に、保存したメンバーキーでもう一度お試しください。",
+  "New device or lost key?": "機種変更やキーの紛失について",
+  "There is no default team password. On a new device, use your saved member key.": "チームに初期パスワードはありません。新しい端末では保存済みのメンバーキーを使ってください。",
+  "After signing in, open Signed-in devices to sign out an old device.": "ログイン後に「ログイン中のデバイス」を開くと、以前の端末からログアウトできます。",
+  "If you lost your key, ask an administrator to reset it and send a new invitation. This signs you out on every device.": "キーを紛失した場合は、管理者にキーのリセットと再招待を依頼してください。リセットすると、すべての端末でログアウトされます。",
+  "If no administrator can sign in, use administrator recovery on the team server.": "管理者が誰もログインできない場合は、チームサーバーで管理者アカウントを復旧してください。"
 }

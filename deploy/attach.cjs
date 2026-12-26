@@ -3043,6 +3043,7 @@ class AttachController {
       } catch {}
     };
     try {
+      componentUpdate.inspectInstalled(this.deployRoot, this.extensionSyncTargetPath());
       this.setOperationPhase("downloading");
       const fetchJson = this.opsFetchJson || httpsGetJson;
       const release = await fetchJson(this.releaseApiUrl());
@@ -3083,7 +3084,11 @@ class AttachController {
       await this.exitForSupervisedRestart("update_components", true);
     } catch (e) {
       cleanupStaging();
-      this.failOperation(e && e.message ? e.message : String(e));
+      if (e?.code === "ENOSPC" || e?.code === "EDQUOT") {
+        this.failOperation("Insufficient disk space. Keep the recovery record, free space in the Pi profile and installation folder, then restart attach with this profile.");
+      } else if (["EACCES", "EPERM", "EROFS"].includes(e?.code)) {
+        this.failOperation("Cannot write the device files. Check the installation and Pi profile permissions on the computer, then retry.");
+      } else this.failOperation(e && e.message ? e.message : String(e));
     }
   }
 
