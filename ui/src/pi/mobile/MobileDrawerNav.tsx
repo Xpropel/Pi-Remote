@@ -5,7 +5,8 @@ import { usePiMotion } from "../hooks/useReducedMotion.ts"
 import { MOBILE_GROUP_TONE_LABEL, mobileGroupToneOf } from "./groupTone.ts"
 import { IconArchive, IconChevronDown, IconCompose, IconFolder, IconInbox, IconMonitor, IconPin, IconSearch, IconSettings } from "./icons"
 import { LongPressCard } from "./LongPressCard"
-import { MobileDeviceMenu, useMobileDeviceMenu } from "./MobileListHome"
+import { MobileDeviceMenu } from "./MobileListHome"
+import { useMobileDeviceMenu } from "./useMobileDeviceMenu"
 import type { PiMobileNavProps } from "./types.ts"
 import { t, tpl } from "../../i18n/index.ts"
 
@@ -48,7 +49,7 @@ export function MobileDrawerNav({
    */
   const [phase, setPhase] = useState<"open" | "closing" | "closed">(open ? "open" : "closed")
   const interactive = phase === "open"
-  const dev = useMobileDeviceMenu(data, actions, interactive)
+  const { wrapRef, triggerRef, closeIfOpen, activeDevice, online, open: menuOpen, toggle } = useMobileDeviceMenu(data, actions, interactive)
   const phaseRef = useRef(phase)
   const onCloseRef = useRef(onClose)
   const slideRef = useRef(sheetSlide)
@@ -65,7 +66,7 @@ export function MobileDrawerNav({
   }, [])
   const beginClose = useCallback(() => {
     if (phaseRef.current !== "open") return
-    dev.closeIfOpen()
+    closeIfOpen()
     if (!slideRef.current) {
       finishClose()
       return
@@ -73,7 +74,7 @@ export function MobileDrawerNav({
     phaseRef.current = "closing"
     setPhase("closing")
     closeTimerRef.current = window.setTimeout(finishClose, DRAWER_CLOSE_MS)
-  }, [dev.closeIfOpen, finishClose])
+  }, [closeIfOpen, finishClose])
   const beginCloseRef = useRef(beginClose)
   useLayoutEffect(() => {
     beginCloseRef.current = beginClose
@@ -158,28 +159,28 @@ export function MobileDrawerNav({
           ) : null}
         </div>
         <div className="pm-drawer-scroll">
-          <div ref={dev.wrapRef} className="pm-drawer-device-wrap">
+          <div ref={wrapRef} className="pm-drawer-device-wrap">
             <button
-              ref={dev.triggerRef}
+              ref={triggerRef}
               type="button"
               className="pm-drawer-device"
-              aria-expanded={dev.open}
+              aria-expanded={menuOpen}
               aria-haspopup="menu"
-              aria-label={tpl`Switch device: current ${dev.activeDevice?.name ?? t("Local")}`}
-              onClick={() => dev.toggle(!dev.open)}
+              aria-label={tpl`Switch device: current ${activeDevice?.name ?? t("Local")}`}
+              onClick={() => toggle(!menuOpen)}
             >
               <IconMonitor size={19} />
-              <span className="pm-device-name">{dev.activeDevice?.name ?? t("Local")}</span>
-              <span className="pm-online-dot" data-online={dev.online ? "" : undefined} aria-label={dev.online ? t("Online") : t("Offline")} />
+              <span className="pm-device-name">{activeDevice?.name ?? t("Local")}</span>
+              <span className="pm-online-dot" data-online={online ? "" : undefined} aria-label={online ? t("Online") : t("Offline")} />
               <IconChevronDown size={15} className="pm-device-chevron" />
             </button>
-            {dev.open ? (
+            {menuOpen ? (
               <MobileDeviceMenu
                 data={data}
                 actions={actions}
-                activeDeviceId={dev.activeDevice?.id}
+                activeDeviceId={activeDevice?.id}
                 menuClassName="pm-drawer-device-menu"
-                onClose={() => dev.toggle(false)}
+                onClose={() => toggle(false)}
                 onLeave={beginClose}
               />
             ) : null}

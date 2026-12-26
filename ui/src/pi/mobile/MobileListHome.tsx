@@ -1,6 +1,7 @@
 import { SessionRows } from "../sidebar/components/SessionRows.tsx"
 import { OlderSessions } from "../sidebar/components/OlderSessions"
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { useMobileDeviceMenu } from "./useMobileDeviceMenu"
+import { useCallback, useMemo, useRef, useState } from "react"
 import { hapticImpact, hapticSelection } from "@/platform/haptics"
 import { PI_SIDEBAR_COPY, type PiSidebarActions, type PiSidebarData, type PiSidebarGroup, type PiSidebarSession } from "../sidebar/types.ts"
 import { MOBILE_GROUP_TONE_LABEL, mobileGroupToneOf } from "./groupTone.ts"
@@ -17,56 +18,6 @@ function IconPlus() {
       <path d="M12 5v14M5 12h14" />
     </svg>
   )
-}
-
-/** Mobile device switcher state and outside/Escape dismissal (returns focus to trigger). */
-export function useMobileDeviceMenu(
-  data: Pick<PiSidebarData, "devices" | "selectedDeviceId" | "deviceMenuOpen" | "online">,
-  actions: Pick<PiSidebarActions, "toggleDeviceMenu">,
-  enabled = true,
-) {
-  const [internalOpen, setInternalOpen] = useState(false)
-  const wrapRef = useRef<HTMLDivElement>(null)
-  const triggerRef = useRef<HTMLButtonElement>(null)
-  const activeDevice = data.devices.find((device) => device.id === data.selectedDeviceId) ?? data.devices.find((device) => device.current) ?? data.devices[0]
-  const online = Boolean(data.online) && Boolean(activeDevice?.online ?? true)
-  const open = data.deviceMenuOpen ?? internalOpen
-  const toggle = (next: boolean) => {
-    if (data.deviceMenuOpen === undefined) setInternalOpen(next)
-    actions.toggleDeviceMenu?.(next)
-  }
-  const toggleRef = useRef(toggle)
-  const openRef = useRef(open)
-  useLayoutEffect(() => {
-    toggleRef.current = toggle
-    openRef.current = open
-  })
-  const closeIfOpen = useCallback(() => {
-    if (openRef.current) toggleRef.current(false)
-  }, [])
-  useEffect(() => {
-    if (!enabled || !open) return
-    const onPointerDown = (event: Event) => {
-      if (event.target instanceof Node && wrapRef.current?.contains(event.target)) return
-      toggleRef.current(false)
-    }
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return
-      event.preventDefault()
-      event.stopPropagation()
-      toggleRef.current(false)
-      triggerRef.current?.focus()
-    }
-    document.addEventListener("pointerdown", onPointerDown, true)
-    document.addEventListener("mousedown", onPointerDown, true)
-    document.addEventListener("keydown", onKeyDown, true)
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown, true)
-      document.removeEventListener("mousedown", onPointerDown, true)
-      document.removeEventListener("keydown", onKeyDown, true)
-    }
-  }, [enabled, open])
-  return { wrapRef, triggerRef, activeDevice, online, open, toggle, closeIfOpen }
 }
 
 /** Mobile device dropdown menu (shared by list home and drawer): device radio list + separator + "Device hub... / Add device..." primary actions. */
@@ -165,7 +116,7 @@ export function MobileListHome({
   }, [])
   const [showFolders, setShowFolders] = useState(false)
   const scrollRef = useRef<HTMLDivElement>(null)
-  const dev = useMobileDeviceMenu(data, actions)
+  const { wrapRef, triggerRef, activeDevice, online, open: menuOpen, toggle } = useMobileDeviceMenu(data, actions)
   const groups = useMemo(() => data.groups.filter((group) => group.kind !== "archive"), [data.groups])
   const visibleCount = useMemo(() => groups.reduce((count, group) => count + group.count, 0), [groups])
   // Flat recent conversations list (ChatGPT mobile style): deduplicated, pinned first, newest eventAt first.
@@ -185,7 +136,7 @@ export function MobileListHome({
     return [...pinnedRows.sort(byRecent), ...regularRows.sort(byRecent)]
   }, [groups])
   const inboxCount = data.inboxCount ?? 0
-  const activeDeviceName = dev.activeDevice?.name ?? t("Local")
+  const activeDeviceName = activeDevice?.name ?? t("Local")
   return (
     <div
       className="pm-list-page"
@@ -213,24 +164,24 @@ export function MobileListHome({
                 <IconHome size={25} className="pm-home-nav-icon" />
                 <span className="pm-home-nav-label">{t("Home")}</span>
               </button>
-              <div ref={dev.wrapRef} className="pm-device-strip-wrap" data-pi-mobile-surface="P11-MOB-05">
+              <div ref={wrapRef} className="pm-device-strip-wrap" data-pi-mobile-surface="P11-MOB-05">
                 <button
-                  ref={dev.triggerRef}
+                  ref={triggerRef}
                   type="button"
                   className="pm-home-nav-row pm-device-strip"
-                  aria-expanded={dev.open}
+                  aria-expanded={menuOpen}
                   aria-haspopup="menu"
                   aria-label={tpl`Switch device: current ${activeDeviceName}`}
                   onClick={() => {
                     hapticSelection()
-                    dev.toggle(!dev.open)
+                    toggle(!menuOpen)
                   }}
                 >
                   <IconMonitor size={25} className="pm-home-nav-icon" />
                   <span className="pm-home-nav-label pm-device-name">{activeDeviceName}</span>
-                  <span className="pm-online-dot" data-online={dev.online ? "" : undefined} aria-label={dev.online ? t("Online") : t("Offline")} />
+                  <span className="pm-online-dot" data-online={online ? "" : undefined} aria-label={online ? t("Online") : t("Offline")} />
                 </button>
-                {dev.open ? <MobileDeviceMenu data={data} actions={actions} activeDeviceId={dev.activeDevice?.id} onClose={() => dev.toggle(false)} /> : null}
+                {menuOpen ? <MobileDeviceMenu data={data} actions={actions} activeDeviceId={activeDevice?.id} onClose={() => toggle(false)} /> : null}
               </div>
               {data.inboxCount !== undefined && actions.openInbox && (
                 <button

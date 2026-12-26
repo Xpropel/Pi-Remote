@@ -1,0 +1,79 @@
+import { test, expect } from "@playwright/test"
+import { browserFixture } from "./browserFixture"
+
+browserFixture("layout.fixture.tsx")
+
+for (const action of ["exit", "collapse", "blur", "cancel"]) {
+  test("sidebar resize releases listeners and prior styles on " + action, async ({ page }) => {
+    await page.goto("http://127.0.0.1/?sidebar")
+    await page.evaluate(() => { Object.assign(document.body.style, { cursor: "help", userSelect: "text" }) })
+    const separator = page.getByRole("separator")
+    const box = (await separator.boundingBox())!
+    await page.mouse.move(box.x + 1, box.y + 1)
+    await page.mouse.down()
+    await expect(separator).toHaveAttribute("data-dragging", "")
+    await page.mouse.move(box.x + 41, box.y + 1)
+    await expect(separator).toHaveAttribute("aria-valuenow", "310")
+    await page.evaluate(action => {
+      if (action === "blur") window.dispatchEvent(new Event("blur"))
+      else if (action === "cancel") window.dispatchEvent(new PointerEvent("pointercancel", { pointerId: 1 }))
+      else document.getElementById(action)!.click()
+    }, action)
+    await expect(page.locator("[data-dragging]")).toHaveCount(0)
+    expect(await page.evaluate(() => [document.body.style.cursor, document.body.style.userSelect])).toEqual(["help", "text"])
+    await page.mouse.move(box.x + 60, box.y + 1)
+    await page.mouse.up()
+    expect(await page.evaluate(() => Reflect.get(window, "widths"))).toEqual([310])
+  })
+}
+
+test("resize ignores foreign pointers and deduplicates repeated edge widths", async ({ page }) => {
+  await page.goto("http://127.0.0.1/?sidebar")
+  const handle = page.getByRole("separator")
+  const box = (await handle.boundingBox())!
+  await page.mouse.move(box.x + 1, box.y + 1)
+  await page.mouse.down()
+  await page.evaluate(() => {
+    window.dispatchEvent(new PointerEvent("pointermove", { pointerId: 99, clientX: 20 }))
+    window.dispatchEvent(new PointerEvent("pointerup", { pointerId: 99 }))
+  })
+  await page.mouse.move(box.x + 201, box.y + 1)
+  await page.mouse.move(box.x + 211, box.y + 1)
+  await page.mouse.move(box.x + 51, box.y + 1)
+  await page.mouse.up()
+  await expect(handle).toHaveAttribute("aria-valuenow", "320")
+  expect(await page.evaluate(() => Reflect.get(window, "widths"))).toEqual([360, 320])
+  await handle.press("Home")
+  await expect(handle).toHaveAttribute("aria-valuenow", "220")
+  await handle.press("End")
+  await expect(handle).toHaveAttribute("aria-valuenow", "360")
+})
+
+for (const mode of ["list", "drawer"]) {
+  test(mode + " closes the device menu with Escape and returns focus to the trigger", async ({ page }) => {
+    await page.goto("http://127.0.0.1/?" + mode)
+    const trigger = page.getByRole("button", { name: /Switch device/ })
+    await trigger.click()
+    await expect(trigger).toHaveAttribute("aria-expanded", "true")
+    await page.keyboard.press("Tab")
+    await page.keyboard.press("Escape")
+    await expect(trigger).toHaveAttribute("aria-expanded", "false")
+    await expect(trigger).toBeFocused()
+    await trigger.click()
+    await page.locator("#exit").click()
+    await expect.poll(() => page.evaluate(() => Reflect.get(window, "dismissals"))).toEqual([true, false, true, false])
+    if (mode === "drawer") await expect(page.getByRole("dialog")).toHaveCount(0)
+  })
+}
+
+test("layout hysteresis survives a return into the same width band", async ({ page }) => {
+  await page.setViewportSize({ width: 640, height: 850 })
+  await page.goto("http://127.0.0.1/?metrics")
+  for (const [width, expected] of [
+    [640, "compact"], [712, "compact"], [716, "tablet-compact"], [700, "tablet-compact"], [683, "compact"],
+    [1041, "tablet-regular"], [1012, "tablet-regular"], [1007, "tablet-compact"],
+  ] as const) {
+    await page.setViewportSize({ width, height: 850 })
+    await expect(page.locator("#metrics")).toHaveText(width + "-" + expected)
+  }
+})

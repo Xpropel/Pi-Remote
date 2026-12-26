@@ -1,34 +1,9 @@
 import { test, expect } from "@playwright/test"
-import { resolve } from "node:path"
-import { build } from "vite"
+import { browserFixture } from "./browserFixture"
 
 // Render real settings and event handlers. Hold the device responses until
 // after a navigation that reuses a local device ID on another server.
-const files = new Map<string, string | Buffer>()
-test.beforeAll(async () => {
-  const root = resolve(import.meta.dirname, "..")
-  const result = await build({
-    root, configFile: false, publicDir: false, logLevel: "error",
-    resolve: { alias: { "@": resolve(root, "src") } },
-    build: { write: false, target: "esnext", rolldownOptions: {
-      input: resolve(root, "tests/lifecycle.fixture.tsx"),
-      external: ["shiki"], output: { entryFileNames: "main.js" },
-    } },
-  })
-  if (!("output" in result)) throw new Error("Missing fixture")
-  for (const file of result.output) files.set("/" + file.fileName, file.type === "chunk" ? file.code : Buffer.from(file.source))
-})
-test.afterAll(() => files.clear())
-test.beforeEach(async ({ page }) => {
-  await page.route("**/*", route => {
-    const { pathname } = new URL(route.request().url())
-    if (pathname === "/") return route.fulfill({ contentType: "text/html",
-      body: '<!doctype html><div id="root"></div><script src="/main.js" type="module"></script>' })
-    const body = files.get(pathname)
-    return body ? route.fulfill({ contentType: "text/javascript", body }) : route.abort()
-  })
-  await page.goto("http://127.0.0.1/")
-})
+browserFixture("lifecycle.fixture.tsx", true)
 
 for (const action of ["finish", "reject"]) {
   test("a late sleep-prevention " + action + " cannot settle a different computer's save", async ({ page }) => {

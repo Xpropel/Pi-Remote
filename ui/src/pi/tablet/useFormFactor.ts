@@ -6,7 +6,7 @@
  * `data-pi-hw-keyboard`, `--pi-fold-*`, and `--pi-kb-inset` onto `document.documentElement`
  * with +/-16px hysteresis so Stage Manager / freeform drags never flicker.
  */
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useLayoutEffect, useMemo, useState } from "react"
 import {
   readWebWindowMetricsSnapshot,
   subscribeWindowMetrics,
@@ -46,9 +46,6 @@ export function useFormFactor(): FormFactorState {
     }
   })
 
-  const prevFormFactorRef = useRef<FormFactor>(state.formFactor)
-  prevFormFactorRef.current = state.formFactor
-
   useLayoutEffect(() => {
     if (typeof document === "undefined") return
     applyFormFactorToDocument(document, state.snapshot, state.formFactor)
@@ -56,13 +53,14 @@ export function useFormFactor(): FormFactorState {
 
   useEffect(() => {
     return subscribeWindowMetrics((nextSnapshot) => {
-      const nextFormFactor = resolveFormFactor({
-        width: nextSnapshot.width,
-        foldingFeatures: nextSnapshot.foldingFeatures,
-        prev: prevFormFactorRef.current,
-      })
-      prevFormFactorRef.current = nextFormFactor
-      setState({ snapshot: nextSnapshot, formFactor: nextFormFactor })
+      setState(previous => ({
+        snapshot: nextSnapshot,
+        formFactor: resolveFormFactor({
+          width: nextSnapshot.width,
+          foldingFeatures: nextSnapshot.foldingFeatures,
+          prev: previous.formFactor,
+        }),
+      }))
     })
   }, [])
 
