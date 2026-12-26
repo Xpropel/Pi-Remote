@@ -170,12 +170,26 @@ function validateAccess(config) {
   }
 }
 
+function usesPinnedViewer(config) {
+  return Object.hasOwn(config || {}, "personalAccess") && !["off", "private-subnet"].includes(config.lanPolicy);
+}
+
+function viewerIpv6Candidates(config, getInterfaces) {
+  if (config?.allowIpv6Lan !== true || config.lanPolicy === "off" || usesPinnedViewer(config)) return [];
+  const host = normalizeRemoteIp(config.viewerHost);
+  if (!net.isIPv6(host) || isLoopbackIp(host)) return [];
+  const candidates = lanIpv6Candidates(getInterfaces);
+  if (host === "::") return candidates;
+  const wanted = expandIpv6Groups(host)?.join(":");
+  return candidates.filter(item => expandIpv6Groups(item.address)?.join(":") === wanted);
+}
+
 // null means the listener accepts connections on all interfaces.
 // An empty string means there is no eligible LAN address for a phone.
 function viewerAddress(config, getInterfaces = os.networkInterfaces) {
-  if (config?.lanPolicy === "private-subnet") return null;
   if (config?.lanPolicy === "off") return "";
-  if (Object.hasOwn(config || {}, "personalAccess")) {
+  // private-subnet filters sources. An explicit bind still limits the listener.
+  if (usesPinnedViewer(config)) {
     const addr = config.personalAccess;
     if (!privateAddress(addr)) return "";
     return privateInterfaces(getInterfaces).some(item => item.address === addr) ? addr : "";
@@ -211,5 +225,7 @@ module.exports = {
   isAllowedPrivateSource,
   validateAccess,
   viewerAddress,
+  viewerIpv6Candidates,
+  usesPinnedViewer,
   keeperFile,
 };

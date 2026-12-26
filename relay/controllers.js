@@ -17,7 +17,7 @@
  */
 const fs = require("node:fs");
 const os = require("node:os");
-const { keeperFile, viewerAddress, lanIpv6Candidates } = require("./access");
+const { keeperFile, viewerAddress, viewerIpv6Candidates, usesPinnedViewer, lanIpv6Candidates } = require("./access");
 const { isTailscaleIpv4, tailscaleInterfaces } = require("./tailscale");
 const crypto = require("node:crypto");
 const { hasCap, send } = require("./wire");
@@ -277,7 +277,7 @@ function resolveDeploymentAccess(config, relayContext, deps = {}) {
   const publicUrl = livePublic || cfgPublic || keeperTunnel || "";
   const selected = viewerAddress(config, deps.networkInterfaces);
   // Personal LAN access is advertised only after the additional listener is live (private-subnet shares the main listener).
-  const usesPinnedLan = !!config?.personalAccess && config?.lanPolicy !== "private-subnet" && config?.lanPolicy !== "off";
+  const usesPinnedLan = usesPinnedViewer(config);
   const bound = !usesPinnedLan || relayContext?.lanAddress === selected;
   const lanUrls = selected === null ? detectLanUrls(viewerPort, deps) :
     selected && bound ? [`http://${selected}:${viewerPort}/`] : [];
@@ -296,9 +296,8 @@ function resolveDeploymentAccess(config, relayContext, deps = {}) {
   const tailscaleUrls = allowTsUrls
     ? (isTailscaleIpv4(host) ? [`http://${host}:${viewerPort}/`] : detectTailscaleUrls(viewerPort, deps))
     : [];
-  const ipv6Urls = config?.allowIpv6Lan === true && (host === "::" || config?.lanPolicy === "private-subnet")
-    ? detectIpv6LanUrls(viewerPort, deps)
-    : [];
+  const ipv6Urls = viewerIpv6Candidates(config, deps.networkInterfaces)
+    .slice(0, 3).map(item => `http://[${item.address}]:${viewerPort}/`);
   const serverName = cleanShortText((config && config.serverName) || "", 64);
   return {
     publicUrl,

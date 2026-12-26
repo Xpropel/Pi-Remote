@@ -160,7 +160,7 @@ function install({ root, env, write, run, inspectPi, check, status, preview, reb
   const { inspectRuntime, verifyEntryPoints, lockedWebSocket, runtimeReady, prepareRuntime } = require("./lib/personal-runtime.cjs");
   const { reportNetwork, setNetwork, showStatus } = require("./lib/personal-network.cjs");
   const { planMove, recoverMove } = require("./lib/personal-move.cjs");
-  const { regular, readObject, readPair, validateProfile, validateEnvironment, autoAttachEnabled } = require("./lib/personal-config.cjs");
+  const { regular, readObject, readPair, validateProfile, validateEnvironment, autoAttachEnabled, effectiveNetwork, pairingIssue } = require("./lib/personal-config.cjs");
   const source = path.join(root, "extension", "pi-remote-sync.ts");
   const profileFile = autoProfilePath(env);
   const dest = path.join(path.dirname(profileFile), "extensions", "pi-remote-sync.ts");
@@ -179,7 +179,7 @@ function install({ root, env, write, run, inspectPi, check, status, preview, reb
   const existingExtension = extensionMatches(source, dest);
   let pair = readPair(root, { requireIdentity: check });
   if (!move) validateEnvironment(root, profileFile, env, pair);
-  if (pair) require("../relay/access").validateAccess(pair.config);
+  if (pair) require("../relay/access").validateAccess(effectiveNetwork(pair.config, env, getInterfaces));
   if (folders && pair && profile && !preview) return changeFolders({ root, env, profileFile, folders, write });
   const piBin = resolvePiBinary(path.join(root, ".env"), env, move?.vars || pair?.vars);
   const piEnv = { ...env, PI_REMOTE_PI_BIN: piBin };
@@ -195,7 +195,12 @@ function install({ root, env, write, run, inspectPi, check, status, preview, reb
     write(!pair ? "Create local credentials and a device ID." : "Keep the existing credentials and initialize any missing device ID.");
     if (folders?.PI_REMOTE_PROJECTS) write("Replace the configured project list. Active Pi sessions and history stay shared.");
     reportFolders(root, { ...(pair?.vars || { PI_REMOTE_PROJECTS: root }), ...folders }, env, write);
-    if (pair) reportNetwork(pair.config, write, getInterfaces);
+    if (pair) {
+      const effective = effectiveNetwork(pair.config, env, getInterfaces);
+      reportNetwork(effective, write, getInterfaces);
+      const issue = pairingIssue(root, effective, pair.vars, env);
+      if (issue) write(issue);
+    }
     write(existingExtension ? "Keep the installed Pi extension." : "Install the Pi extension.");
     write(profile ? "Preserve existing Pi profile settings." : "Register this checkout with Pi.");
     return;
@@ -225,13 +230,16 @@ function install({ root, env, write, run, inspectPi, check, status, preview, reb
   const installed = readObject(profileFile, "Pi auto-attach profile");
   validateProfile(installed, root, true);
   validateEnvironment(root, profileFile, env, pair);
-  const { config, vars } = pair;
+  const { vars } = pair;
+  const config = effectiveNetwork(pair.config, env, getInterfaces);
+  const issue = pairingIssue(root, config, vars, env);
+  if (check && issue) throw new Error(issue);
   write("Personal installation files verified. Pi " + piVersion + ", ws " + wsVersion + ".");
-  if (!autoAttachEnabled(installed, vars, env)) {
+  if (!issue && !autoAttachEnabled(installed, vars, env)) {
     write("Manual mode. Auto-attach is disabled. Start node deploy/attach.cjs in this directory before starting Pi.");
   }
   reportFolders(root, vars, env, write);
-  write("Run pi in your project. On first use, select a model and confirm Pi can reply.");
+  write(issue || "Run pi in your project. On first use, select a model and confirm Pi can reply.");
   write("Open http://127.0.0.1:" + config.viewerPort + "/ on this computer.");
   reportNetwork(config, write, getInterfaces);
   write("The sign-in field uses viewerToken from relay/config.json. Keep all tokens private.");

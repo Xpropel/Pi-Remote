@@ -260,6 +260,7 @@ async function lanForViewer(cfg, deps = {}, legacy = detectLanOrigin) {
   const port = Number(cfg.viewerPort) || 7002;
   const unavailable = hint => ({ address: "", origin: "", candidates: [], alternatives: [], hint });
   const access = require("../../relay/access");
+  if (cfg.lanPolicy === "off") return unavailable("LAN access is disabled by the relay policy.");
   if (!cfg.personalAccess && cfg.publishedViewer) {
     const { address, port: publishedPort } = cfg.publishedViewer;
     if (!access.privateAddress(address) || !Number.isSafeInteger(publishedPort) || publishedPort < 1 || publishedPort > 65535) {
@@ -275,7 +276,7 @@ async function lanForViewer(cfg, deps = {}, legacy = detectLanOrigin) {
       ? "The selected LAN address is unavailable. Stop the relay and run npm run personal -- --lan to choose a new address."
       : "This viewer is local only. To connect a phone, stop the relay and run npm run personal -- --lan on a trusted network.");
   }
-  if (cfg.personalAccess && !await (deps.lanRunning || lanRunning)(port, cfg)) {
+  if (access.usesPinnedViewer(cfg) && !await (deps.lanRunning || lanRunning)(port, cfg)) {
     return unavailable("LAN access is not active. Start Pi and check the relay before generating a phone link.");
   }
   const origin = `http://${selected}:${port}/`;

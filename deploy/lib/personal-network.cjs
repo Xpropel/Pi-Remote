@@ -1,9 +1,9 @@
 "use strict";
 const path = require("node:path");
-const { privateInterfaces, privateAddress, validateAccess, viewerAddress } = require("../../relay/access");
+const { privateInterfaces, privateAddress, validateAccess, viewerAddress, usesPinnedViewer } = require("../../relay/access");
 const { withStoppedRelay, changeJson } = require("./personal-move.cjs");
 const { readCurrent, saveChanges } = require("./local-config.cjs");
-const { readPair, validateEnvironment } = require("./personal-config.cjs");
+const { readPair, validateEnvironment, effectiveNetwork, pairingIssue } = require("./personal-config.cjs");
 const { parseEnv } = require("./attach-env.cjs");
 
 async function showStatus({ root, profileFile, env, write, profile }) {
@@ -13,8 +13,10 @@ async function showStatus({ root, profileFile, env, write, profile }) {
   const pair = readPair(root, { requireIdentity: true });
   if (!pair) throw new Error("No installation found. Run npm run personal first.");
   validateEnvironment(root, profileFile, env, pair);
-  const { config, vars } = pair;
+  const { vars } = pair;
+  const config = effectiveNetwork(pair.config, env);
   validateAccess(config);
+  const issue = pairingIssue(root, config, vars, env);
   const { pauseHint, liveOwner } = require("./window-control.cjs");
   const stateFile = resolveAttachFile(path.join(root, ".env"), env);
   const owner = liveOwner(stateFile);
@@ -29,14 +31,16 @@ async function showStatus({ root, profileFile, env, write, profile }) {
     "Start node deploy/attach.cjs before starting Pi.");
   if (result.state === "offline") {
     if (window.running || owner) throw new Error("The attach window is starting or restarting. Check again shortly.");
+    if (issue) throw new Error("Stopped. Both ports are idle. " + issue);
     write("Stopped. Both ports are idle. " + next);
     return result;
   }
   write("Verified the same relay on device port " + config.localPort + " and viewer port " + config.viewerPort + ".");
+  if (issue) throw new Error(issue);
   write(window.running ? "The attach window is open." : "The attach window is closed. " + next);
   if (!result.webReady) throw new Error("The relay is running but the web app is incomplete. Run npm run personal to repair it.");
   write("Web app available at http://127.0.0.1:" + config.viewerPort + "/");
-  if (privateAddress(config.personalAccess) && !result.lanReady) {
+  if (usesPinnedViewer(config) && privateAddress(config.personalAccess) && !result.lanReady) {
     throw new Error("LAN listener unavailable. Stop the relay, check the selected address and port, then run npm run personal -- --lan.");
   }
   reportNetwork(config, write);
@@ -72,7 +76,9 @@ function chooseLan(address, getInterfaces) {
 function reportNetwork(config, write, getInterfaces) {
   if (config.localHost !== "127.0.0.1" || config.viewerHost !== "127.0.0.1") {
     write("Existing network settings may allow other computers. To limit access, stop the relay and run npm run personal -- --local-only.");
-  } else if (privateAddress(config.personalAccess)) {
+  } else if (config.lanPolicy === "private-subnet") {
+    write("This computer only. The explicit loopback listener takes precedence over private-subnet. Use --lan for one trusted LAN address.");
+  } else if (usesPinnedViewer(config) && privateAddress(config.personalAccess)) {
     if (!viewerAddress(config, getInterfaces)) {
       write("Selected LAN address is unavailable. Local use remains available. Stop the relay and rerun npm run personal -- --lan to choose a new address.");
     } else {
@@ -116,13 +122,18 @@ function setNetwork({ root, profileFile, env, write, network, getInterfaces }) {
   const updates = network.access ? {
     localHost: "127.0.0.1", viewerHost: "127.0.0.1",
     personalAccess: network.access === "lan" ? chooseLan(network.address, getInterfaces) : "local",
+    ...(config.lanPolicy ? { lanPolicy: network.access === "lan" ? "pinned" : "off" } : {}),
   } : network;
   const nextConfig = { ...config, ...updates };
   const text = prior[1].toString("utf8");
   const nextText = network.localPort ? portText(text, nextConfig) : text;
   const vars = parseEnv(nextText);
   if (vars.PI_REMOTE_RELAY !== "ws://127.0.0.1:" + nextConfig.localPort) throw new Error("Check PI_REMOTE_RELAY in .env before changing ports.");
-  validateAccess(nextConfig);
+  const effective = effectiveNetwork(nextConfig, env, getInterfaces);
+  if (network.access === "lan" && !usesPinnedViewer(effective)) {
+    throw new Error("PI_REMOTE_LAN_POLICY overrides the selected LAN address. Check that override before changing access.");
+  }
+  validateAccess(effective);
   validateEnvironment(root, profileFile, env, { config: nextConfig, vars });
   const next = [changeJson(prior[0], updates), nextText];
   if (!prior.every((file, i) => file.equals(Buffer.from(next[i])))) {
@@ -136,7 +147,7 @@ function setNetwork({ root, profileFile, env, write, network, getInterfaces }) {
     }
   } else write("Network settings are unchanged.");
   write("Local viewer address is http://127.0.0.1:" + nextConfig.viewerPort + "/.");
-  reportNetwork(nextConfig, write, getInterfaces);
+  reportNetwork(effective, write, getInterfaces);
 }
 
 module.exports = { networkOption, reportNetwork, setNetwork, showStatus };

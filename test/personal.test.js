@@ -917,3 +917,30 @@ test("findPiPackageDir walks host paths even when caller passes another platform
   assert.equal(found?.version, "1.10.0");
   assert.equal(found?.minimumNode, "99.9.9");
 });
+
+test("paired-only setup distinguishes a reachable service from a configured device", async t => {
+  const { root, env, setup, logs } = fixture(t);
+  setup();
+  const file = path.join(root, "relay/config.json");
+  const original = JSON.parse(fs.readFileSync(file));
+  fs.writeFileSync(file, JSON.stringify({ ...original, deploymentMode:"tailscale", allowLegacyLocal:false }));
+  logs.length = 0;
+  setup();
+  assert.match(logs.join("\n"), /attach\.cjs --link/);
+  assert.doesNotMatch(logs.join("\n"), /Run pi in your project/);
+  assert.throws(() => setup(["--check"]), /requires a paired device/);
+  const report = await setup(["--diagnose", "--json"]);
+  assert.equal(report.ok, false);
+  const row = report.checks.find(c=>c.id==="pairing");
+  assert.equal(row.status,"fail");
+  assert.match(row.action,/--link/);
+  assert(!JSON.stringify(report).includes(original.localToken));
+  env.PI_REMOTE_ALLOW_LEGACY_LOCAL="true";
+  setup(["--check"]);
+  delete env.PI_REMOTE_ALLOW_LEGACY_LOCAL;
+  fs.appendFileSync(path.join(root,".env"),"\nPI_REMOTE_DEVICE_TOKEN=synthetic-device-token\n");
+  setup(["--check"]);
+  const after = await setup(["--diagnose", "--json"]);
+  assert.equal(after.checks.find(c=>c.id==="pairing").code, "configured");
+  assert(!JSON.stringify(after).includes("synthetic-device-token"));
+});

@@ -494,3 +494,34 @@ test("standalone QR respects a Compose binding and URL-only choice in files and 
     assert(!web.output.includes("embeds the viewer token"))
   }
 })
+
+test("phone addresses follow effective LAN policy, IPv6 listeners and the relay's public origin", async t => {
+  const root = mkTmp(t, "qr-network-")
+  fs.mkdirSync(path.join(root, "relay"))
+  const networkInterfaces = () => ({ wlan0: [
+    {family:"IPv4",internal:false,address:"192.168.12.34"},
+    {family:"IPv6",internal:false,address:"fd01:11::123"},
+  ] })
+  const run = async (file,env={}) => {
+    fs.writeFileSync(path.join(root,"relay/config.json"),JSON.stringify(file))
+    const lines = []
+    const code = await qrCli.main(["--url-only"],{root,env,lanDeps:{networkInterfaces, defaultRouteAddress:""},
+      tailscaleProbe:()=>({running:false}),writeOut:s=>lines.push(s),writeErr:s=>lines.push(s)})
+    return {code,text:lines.join("\n")}
+  }
+  const loopback = {viewerHost:"127.0.0.1", lanPolicy:"private-subnet",allowIpv6Lan:true}
+  for(const result of [
+    await run(loopback), await run({...loopback,viewerHost:"::",lanPolicy:"off"}),
+    await run({viewerHost:"0.0.0.0"},{PI_REMOTE_LAN_POLICY:"off"}),
+  ]){
+    assert.equal(result.code,1)
+    assert.doesNotMatch(result.text,/fd01:11|192\.168\.12\.34/)
+  }
+  const file = {viewerHost:"127.0.0.1",publicUrl:"https://qa.invalid"}
+  assert.match((await run(file)).text,/https:\/\/qa\.invalid/)
+  assert.doesNotMatch((await run(file,{PI_REMOTE_PUBLIC_URL:""})).text,/qa\.invalid/)
+  const wildcard=await run({lanPolicy:"private-subnet"},{PI_REMOTE_ALLOW_IPV6_LAN:"true"})
+  assert.equal(wildcard.code,0)
+  assert.match(wildcard.text,/fd01:11/)
+  assert.match(wildcard.text,/192\.168\.12\.34/)
+})

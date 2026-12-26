@@ -2,7 +2,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { parseEnv } = require("./attach-env.cjs");
-const { usableToken, MIN_TOKEN_LENGTH } = require("../../relay/config.js");
+const { usableToken, MIN_TOKEN_LENGTH, resolveNetworkConfig } = require("../../relay/config.js");
 
 function regular(file, label) {
   const st = fs.lstatSync(file, { throwIfNoEntry: false });
@@ -125,6 +125,23 @@ function validateEnvironment(root, profileFile, env, pair) {
   }
 }
 
+function effectiveNetwork(config, env, getInterfaces) {
+  return { ...config, ...resolveNetworkConfig(config, env, { getInterfaces, warn() {} }) };
+}
+
+// Read only the configured device's pairing state. A reachable relay and
+// matching shared tokens cannot prove that this device is allowed to join.
+function pairingIssue(root, config, vars, env) {
+  if (config.allowLegacyLocal !== false) return "";
+  const { deviceKeyState } = require("./attach-keys.cjs");
+  const keys = deviceKeyState(path.join(root, ".env"), { env, deviceId: vars.PI_REMOTE_DEVICE_ID });
+  if (keys.state === "corrupt" || keys.state === "mismatch") {
+    return "Check the device identity file with node deploy/attach.cjs --doctor before pairing again.";
+  }
+  if (vars.PI_REMOTE_DEVICE_ID && (vars.PI_REMOTE_DEVICE_TOKEN?.trim() || keys.state === "ok")) return "";
+  return "This relay requires a paired device. Run node deploy/attach.cjs --link, approve the device, then rerun npm run personal -- --check.";
+}
+
 function autoAttachEnabled(profile, vars, env) {
   const merged = { ...vars };
   for (const key of ["PI_REMOTE_AUTO_ATTACH", "PI_REMOTE_NO_AUTO_ATTACH", "PI_REMOTE_REQUIRE_ATTACH"]) {
@@ -136,4 +153,4 @@ function autoAttachEnabled(profile, vars, env) {
   return profile?.autoAttach !== false || yes(env.PI_REMOTE_AUTO_ATTACH);
 }
 
-module.exports = { regular, readObject, readPair, validateProfile, validateEnvironment, autoAttachEnabled };
+module.exports = { regular, readObject, readPair, validateProfile, validateEnvironment, autoAttachEnabled, effectiveNetwork, pairingIssue };

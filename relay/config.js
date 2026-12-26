@@ -314,9 +314,86 @@ function parseBoolEnv(raw, fallback) {
   return fallback;
 }
 
+// Use exactly the same precedence for listeners, QR output, and installation
+// checks. Never copy unrelated environment variables or credentials to callers.
+function resolveNetworkConfig(source, env = process.env, { getInterfaces, warn = console.warn } = {}) {
+  const config = {};
+  const fileKeys = new Set();
+  for (const key of ["deploymentMode", "lanPolicy", "allowLanLocal", "allowIpv6Lan", "localHost", "viewerHost",
+    "publicUrl", "allowLegacyLocal", "allowRemoteBash", "allowRemoteShell"]) {
+    if (Object.hasOwn(source, key) && typeof source[key] === typeof DEFAULT_CONFIG[key]) fileKeys.add(key);
+    config[key] = fileKeys.has(key) ? source[key] : DEFAULT_CONFIG[key];
+  }
+  const modeEnv = env.PI_REMOTE_MODE;
+  if (modeEnv != null && String(modeEnv).trim() !== "") config.deploymentMode = String(modeEnv).trim().toLowerCase();
+  else config.deploymentMode = typeof config.deploymentMode === "string" ? config.deploymentMode.trim().toLowerCase() : "direct";
+  if (config.deploymentMode !== "direct" && config.deploymentMode !== "tailscale") {
+    warn(`[config] invalid deploymentMode value (expected "direct" or "tailscale"): falling back to "direct"`);
+    config.deploymentMode = "direct";
+  }
+  // Tailscale preset: default listeners to loopback and require paired device tokens/keys unless explicitly overridden.
+  // Empty strings in config.json are treated as unset so tailscale mode never accidentally binds all interfaces.
+  if (config.deploymentMode === "tailscale") {
+    const hasExplicitLocal = fileKeys.has("localHost") && typeof config.localHost === "string" && config.localHost.trim() !== "";
+    const hasExplicitViewer = fileKeys.has("viewerHost") && typeof config.viewerHost === "string" && config.viewerHost.trim() !== "";
+    if (!hasExplicitLocal && !env.PI_REMOTE_LOCAL_HOST?.trim()) config.localHost = "127.0.0.1";
+    if (!hasExplicitViewer && !env.PI_REMOTE_VIEWER_HOST?.trim()) config.viewerHost = "127.0.0.1";
+    if (!fileKeys.has("allowLegacyLocal")) {
+      config.allowLegacyLocal = false;
+    }
+  }
+  if (env.PI_REMOTE_LOCAL_HOST?.trim()) config.localHost = env.PI_REMOTE_LOCAL_HOST.trim();
+  if (env.PI_REMOTE_VIEWER_HOST?.trim()) config.viewerHost = env.PI_REMOTE_VIEWER_HOST.trim();
+  for (const [hostKey, envName] of [["localHost", "PI_REMOTE_LOCAL_HOST"], ["viewerHost", "PI_REMOTE_VIEWER_HOST"]]) {
+    if (String(config[hostKey] || "").trim().toLowerCase() === "tailscale") {
+      const tsIp = pickTailscaleIp(getInterfaces);
+      if (!tsIp) {
+        throw new Error(`${hostKey} is set to "tailscale", but no Tailscale IPv4 address (100.64.0.0/10) was detected on this machine. Start Tailscale or set ${envName} explicitly.`);
+      }
+      config[hostKey] = tsIp;
+    }
+  }
+  if (env.PI_REMOTE_PUBLIC_URL != null) config.publicUrl = String(env.PI_REMOTE_PUBLIC_URL).trim();
+  else config.publicUrl = typeof config.publicUrl === "string" ? config.publicUrl.trim() : "";
+  const legacyEnv = env.PI_REMOTE_ALLOW_LEGACY_LOCAL;
+  if (legacyEnv != null && legacyEnv !== "") config.allowLegacyLocal = parseBoolEnv(legacyEnv, config.allowLegacyLocal);
+  else config.allowLegacyLocal = config.allowLegacyLocal !== false;
+  const disableShell = parseBoolEnv(env.PI_REMOTE_DISABLE_SHELL, false);
+  config.allowRemoteBash = disableShell ? false : parseBoolEnv(env.PI_REMOTE_ALLOW_BASH, config.allowRemoteBash !== false);
+  config.allowRemoteShell = disableShell ? false : parseBoolEnv(env.PI_REMOTE_ALLOW_SHELL, config.allowRemoteShell !== false);
+  const lanPolicyEnv = env.PI_REMOTE_LAN_POLICY;
+  if (lanPolicyEnv != null && String(lanPolicyEnv).trim() !== "") config.lanPolicy = String(lanPolicyEnv).trim().toLowerCase();
+  else config.lanPolicy = typeof config.lanPolicy === "string" ? config.lanPolicy.trim().toLowerCase() : "";
+  if (config.lanPolicy && !["off", "pinned", "private-subnet"].includes(config.lanPolicy)) {
+    warn(`[config] invalid lanPolicy value (expected "", "off", "pinned", or "private-subnet"): falling back to ""`);
+    config.lanPolicy = "";
+  }
+  config.allowLanLocal = parseBoolEnv(env.PI_REMOTE_ALLOW_LAN_LOCAL, config.allowLanLocal === true);
+  config.allowIpv6Lan = parseBoolEnv(env.PI_REMOTE_ALLOW_IPV6_LAN, config.allowIpv6Lan === true);
+  if (config.lanPolicy === "off") {
+    if (!env.PI_REMOTE_LOCAL_HOST?.trim()) config.localHost = "127.0.0.1";
+    if (!env.PI_REMOTE_VIEWER_HOST?.trim()) config.viewerHost = "127.0.0.1";
+  } else if (config.lanPolicy === "private-subnet") {
+    const hasExplicitViewer = fileKeys.has("viewerHost") && typeof config.viewerHost === "string" && config.viewerHost.trim() !== "";
+    if (!hasExplicitViewer && !env.PI_REMOTE_VIEWER_HOST?.trim()) {
+      if (config.deploymentMode === "tailscale") {
+        warn(`[config] lanPolicy="private-subnet" overrides deploymentMode="tailscale" loopback viewerHost default (binding all interfaces with private-subnet source filtering). Set viewerHost explicitly if you want loopback-only.`);
+      }
+      config.viewerHost = config.allowIpv6Lan ? "::" : "0.0.0.0";
+    }
+    if (config.allowLanLocal) {
+      const hasExplicitLocal = fileKeys.has("localHost") && typeof config.localHost === "string" && config.localHost.trim() !== "";
+      if (!hasExplicitLocal && !env.PI_REMOTE_LOCAL_HOST?.trim()) {
+        config.localHost = config.allowIpv6Lan ? "::" : "0.0.0.0";
+      }
+    }
+  }
+  return config;
+}
+
 function loadConfig(configPath = path.join(__dirname, "config.json")) {
   const config = { ...DEFAULT_CONFIG, cspExtraConnectSrc: [...DEFAULT_CONFIG.cspExtraConnectSrc], notifyEvents: { ...DEFAULT_CONFIG.notifyEvents } };
-  let fileKeys = new Set();
+  let source = {};
   if (fs.existsSync(configPath)) {
     let text;
     try {
@@ -337,27 +414,10 @@ function loadConfig(configPath = path.join(__dirname, "config.json")) {
     }
     sanitizeNumericConfig(fileConfig);
     sanitizeTypedConfig(fileConfig);
-    fileKeys = new Set(Object.keys(fileConfig));
+    source = fileConfig;
     Object.assign(config, fileConfig);
   }
-  const modeEnv = process.env.PI_REMOTE_MODE;
-  if (modeEnv != null && String(modeEnv).trim() !== "") config.deploymentMode = String(modeEnv).trim().toLowerCase();
-  else config.deploymentMode = typeof config.deploymentMode === "string" ? config.deploymentMode.trim().toLowerCase() : "direct";
-  if (config.deploymentMode !== "direct" && config.deploymentMode !== "tailscale") {
-    console.warn(`[config] invalid deploymentMode value (expected "direct" or "tailscale"): falling back to "direct"`);
-    config.deploymentMode = "direct";
-  }
-  // Tailscale preset: default listeners to loopback and require paired device tokens/keys unless explicitly overridden.
-  // Empty strings in config.json are treated as unset so tailscale mode never accidentally binds all interfaces.
-  if (config.deploymentMode === "tailscale") {
-    const hasExplicitLocal = fileKeys.has("localHost") && typeof config.localHost === "string" && config.localHost.trim() !== "";
-    const hasExplicitViewer = fileKeys.has("viewerHost") && typeof config.viewerHost === "string" && config.viewerHost.trim() !== "";
-    if (!hasExplicitLocal && !process.env.PI_REMOTE_LOCAL_HOST) config.localHost = "127.0.0.1";
-    if (!hasExplicitViewer && !process.env.PI_REMOTE_VIEWER_HOST) config.viewerHost = "127.0.0.1";
-    if (!fileKeys.has("allowLegacyLocal") && (process.env.PI_REMOTE_ALLOW_LEGACY_LOCAL == null || process.env.PI_REMOTE_ALLOW_LEGACY_LOCAL === "")) {
-      config.allowLegacyLocal = false;
-    }
-  }
+  Object.assign(config, resolveNetworkConfig(source));
   config.localPort = clampPort(process.env.PI_REMOTE_LOCAL_PORT, config.localPort);
   config.viewerPort = clampPort(process.env.PI_REMOTE_VIEWER_PORT, config.viewerPort);
   const rawLocalToken = process.env.PI_REMOTE_LOCAL_TOKEN || config.localToken;
@@ -376,38 +436,19 @@ function loadConfig(configPath = path.join(__dirname, "config.json")) {
   if (!config.adminToken) {
     console.error(`[relay] adminToken is not configured (PI_REMOTE_ADMIN_TOKEN or config.json adminToken); admin features are disabled (creating pairing codes and revoking devices unavailable).`);
   }
-  if (process.env.PI_REMOTE_LOCAL_HOST) config.localHost = String(process.env.PI_REMOTE_LOCAL_HOST).trim();
-  if (process.env.PI_REMOTE_VIEWER_HOST) config.viewerHost = String(process.env.PI_REMOTE_VIEWER_HOST).trim();
-  for (const [hostKey, envName] of [["localHost", "PI_REMOTE_LOCAL_HOST"], ["viewerHost", "PI_REMOTE_VIEWER_HOST"]]) {
-    if (String(config[hostKey] || "").trim().toLowerCase() === "tailscale") {
-      const tsIp = pickTailscaleIp();
-      if (!tsIp) {
-        throw new Error(`${hostKey} is set to "tailscale", but no Tailscale IPv4 address (100.64.0.0/10) was detected on this machine. Start Tailscale or set ${envName} explicitly.`);
-      }
-      config[hostKey] = tsIp;
-    }
-  }
   if (process.env.PI_REMOTE_DATA_DIR) config.dataDir = process.env.PI_REMOTE_DATA_DIR;
   config.dataDir = path.isAbsolute(config.dataDir || "") ? config.dataDir : path.join(ROOT, config.dataDir || "data/rooms");
   if (process.env.PI_REMOTE_ACCOUNTS_DIR) config.accountsDir = process.env.PI_REMOTE_ACCOUNTS_DIR;
   config.accountsDir = path.isAbsolute(config.accountsDir || "") ? config.accountsDir : path.join(ROOT, config.accountsDir || "data/accounts");
   if (process.env.PI_REMOTE_SERVER_NAME != null) config.serverName = process.env.PI_REMOTE_SERVER_NAME;
   config.serverName = cleanServerName(config.serverName);
-  if (process.env.PI_REMOTE_PUBLIC_URL != null) config.publicUrl = String(process.env.PI_REMOTE_PUBLIC_URL).trim();
-  else config.publicUrl = typeof config.publicUrl === "string" ? config.publicUrl.trim() : "";
   if (process.env.PI_REMOTE_RELAY_ACCOUNT) config.accountId = process.env.PI_REMOTE_RELAY_ACCOUNT;
   config.accountId = normalizeAccount(config.accountId);
   const persistEnv = process.env.PI_REMOTE_PERSIST_TRANSCRIPTS;
   if (persistEnv != null && persistEnv !== "") config.persistTranscripts = persistEnv === "1" || /^true$/i.test(persistEnv);
   else config.persistTranscripts = !!config.persistTranscripts;
-  const legacyEnv = process.env.PI_REMOTE_ALLOW_LEGACY_LOCAL;
-  if (legacyEnv != null && legacyEnv !== "") config.allowLegacyLocal = parseBoolEnv(legacyEnv, config.allowLegacyLocal);
-  else config.allowLegacyLocal = config.allowLegacyLocal !== false;
   config.requireAdminForCommands = parseBoolEnv(process.env.PI_REMOTE_REQUIRE_ADMIN_FOR_COMMANDS, config.requireAdminForCommands === true);
   config.requireAdminForStt = parseBoolEnv(process.env.PI_REMOTE_REQUIRE_ADMIN_FOR_STT, config.requireAdminForStt === true);
-  const disableShell = parseBoolEnv(process.env.PI_REMOTE_DISABLE_SHELL, false);
-  config.allowRemoteBash = disableShell ? false : parseBoolEnv(process.env.PI_REMOTE_ALLOW_BASH, config.allowRemoteBash !== false);
-  config.allowRemoteShell = disableShell ? false : parseBoolEnv(process.env.PI_REMOTE_ALLOW_SHELL, config.allowRemoteShell !== false);
   config.securityHeaders = parseBoolEnv(process.env.PI_REMOTE_SECURITY_HEADERS, config.securityHeaders !== false);
   if (!Array.isArray(config.cspConnectSrc)) config.cspConnectSrc = null;
   if (!Array.isArray(config.cspExtraConnectSrc)) config.cspExtraConnectSrc = [];
@@ -416,33 +457,6 @@ function loadConfig(configPath = path.join(__dirname, "config.json")) {
   if (process.env.PI_REMOTE_NOTIFY_WEBHOOK_URL != null) config.notifyWebhookUrl = String(process.env.PI_REMOTE_NOTIFY_WEBHOOK_URL).trim();
   else config.notifyWebhookUrl = typeof config.notifyWebhookUrl === "string" ? config.notifyWebhookUrl.trim() : "";
   config.notifyEvents = sanitizeNotifyEvents(config.notifyEvents);
-  const lanPolicyEnv = process.env.PI_REMOTE_LAN_POLICY;
-  if (lanPolicyEnv != null && String(lanPolicyEnv).trim() !== "") config.lanPolicy = String(lanPolicyEnv).trim().toLowerCase();
-  else config.lanPolicy = typeof config.lanPolicy === "string" ? config.lanPolicy.trim().toLowerCase() : "";
-  if (config.lanPolicy && !["off", "pinned", "private-subnet"].includes(config.lanPolicy)) {
-    console.warn(`[config] invalid lanPolicy value (expected "", "off", "pinned", or "private-subnet"): falling back to ""`);
-    config.lanPolicy = "";
-  }
-  config.allowLanLocal = parseBoolEnv(process.env.PI_REMOTE_ALLOW_LAN_LOCAL, config.allowLanLocal === true);
-  config.allowIpv6Lan = parseBoolEnv(process.env.PI_REMOTE_ALLOW_IPV6_LAN, config.allowIpv6Lan === true);
-  if (config.lanPolicy === "off") {
-    if (!process.env.PI_REMOTE_LOCAL_HOST) config.localHost = "127.0.0.1";
-    if (!process.env.PI_REMOTE_VIEWER_HOST) config.viewerHost = "127.0.0.1";
-  } else if (config.lanPolicy === "private-subnet") {
-    const hasExplicitViewer = fileKeys.has("viewerHost") && typeof config.viewerHost === "string" && config.viewerHost.trim() !== "";
-    if (!hasExplicitViewer && !process.env.PI_REMOTE_VIEWER_HOST) {
-      if (config.deploymentMode === "tailscale") {
-        console.warn(`[config] lanPolicy="private-subnet" overrides deploymentMode="tailscale" loopback viewerHost default (binding all interfaces with private-subnet source filtering). Set viewerHost explicitly if you want loopback-only.`);
-      }
-      config.viewerHost = config.allowIpv6Lan ? "::" : "0.0.0.0";
-    }
-    if (config.allowLanLocal) {
-      const hasExplicitLocal = fileKeys.has("localHost") && typeof config.localHost === "string" && config.localHost.trim() !== "";
-      if (!hasExplicitLocal && !process.env.PI_REMOTE_LOCAL_HOST) {
-        config.localHost = config.allowIpv6Lan ? "::" : "0.0.0.0";
-      }
-    }
-  }
   // Only the three documented values survive; anything else warns and falls
   // back to "allow" (same sanitize pattern as the rest of this loader).
   if (config.cryptoPlaintextRooms !== "allow" && config.cryptoPlaintextRooms !== "readonly" && config.cryptoPlaintextRooms !== "deny") {
@@ -508,6 +522,7 @@ module.exports = {
   STRING_CONFIG_FIELDS,
   BOOLEAN_CONFIG_FIELDS,
   loadConfig,
+  resolveNetworkConfig,
   parseBoolEnv,
   usableToken,
   positiveInt,

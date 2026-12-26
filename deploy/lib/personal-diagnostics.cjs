@@ -4,13 +4,13 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { usableToken } = require("../../relay/config.js");
-const { privateAddress, validateAccess, viewerAddress } = require("../../relay/access.js");
+const { privateAddress, validateAccess, viewerAddress, usesPinnedViewer } = require("../../relay/access.js");
 const { inspectRelay } = require("../../relay/readiness.js");
 const { autoProfilePath, resolveAttachFile, inspectAttachWindow, resolvePiBinary, parseEnv } = require("./attach-env.cjs");
 const { extensionMatches } = require("./sync-profile.cjs");
 const { lockedWebSocket, inspectRuntime, runtimeReady, verifyEntryPoints } = require("./personal-runtime.cjs");
 const { inspectWeb } = require("./personal-web.cjs");
-const { regular, readObject, readPair, validateProfile, validateEnvironment, autoAttachEnabled } = require("./personal-config.cjs");
+const { regular, readObject, readPair, validateProfile, validateEnvironment, autoAttachEnabled, effectiveNetwork, pairingIssue } = require("./personal-config.cjs");
 const { liveOwner, pauseHint, paused } = require("./window-control.cjs");
 
 const REPAIR = "Run npm run personal, restart Pi and check again.";
@@ -136,7 +136,7 @@ function configuration(add, root, profileFile, env, getInterfaces) {
     return null;
   }
 
-  const { config } = pair;
+  let { config } = pair;
   const admin = usableToken(config.adminToken);
   if (config.localToken.trim() === config.viewerToken.trim() || (admin && [config.localToken.trim(), config.viewerToken.trim()].includes(admin))) {
     add("credentials", "warn", "reused", "More than one role uses the same token.",
@@ -167,11 +167,19 @@ function configuration(add, root, profileFile, env, getInterfaces) {
   }
 
   try {
+    config = effectiveNetwork(config, env, getInterfaces);
     validateAccess(config);
-    if (!config.personalAccess || config.publicUrl) {
+    pair.config = config;
+    const issue = pairingIssue(root, config, pair.vars, env);
+    if (issue) add("pairing", "fail", "required", "The relay requires a paired device. The local profile is not ready.", issue);
+    else if (config.allowLegacyLocal === false) add("pairing", "ok", "configured", "Device credentials are configured. Live authentication was not tested.");
+    if (config.lanPolicy === "private-subnet" && config.viewerHost === "127.0.0.1") {
+      add("access", "warn", "loopback_override", "The viewer listens only on this computer despite private-subnet mode.",
+        "Keep this setting for local use, or run npm run personal -- --lan on a trusted network.");
+    } else if (!config.personalAccess || config.publicUrl || config.viewerHost !== "127.0.0.1" || config.localHost !== "127.0.0.1") {
       add("access", "warn", "custom", "An existing custom network configuration may allow access from other computers.",
         "For local access only, stop any external proxy and run npm run personal -- --local-only.");
-    } else if (privateAddress(config.personalAccess)) {
+    } else if (usesPinnedViewer(config) && privateAddress(config.personalAccess)) {
       if (!viewerAddress(config, getInterfaces)) add("access", "warn", "missing_lan", "The selected LAN address is unavailable.",
         "Local access is still possible. Stop the relay and choose the address again on trusted Wi-Fi with npm run personal -- --lan.");
       else add("access", "info", "lan", "Viewer access is enabled on a private LAN over HTTP. The device channel stays local.");
@@ -227,7 +235,7 @@ async function checkPorts(add, root, pair, window, inspect) {
         "Check npm run personal -- --status. Stop only your own service or select two free ports with --ports.");
     } else if (!result.webReady) {
       add("ports", "fail", "no_page", "The verified relay cannot serve the browser or its entry script.", REPAIR);
-    } else if (privateAddress(pair.config.personalAccess) && !result.lanReady) {
+    } else if (usesPinnedViewer(pair.config) && privateAddress(pair.config.personalAccess) && !result.lanReady) {
       add("ports", "warn", "no_lan", "The local relay is available but the extra LAN listener is not.",
         "Check --status, stop the relay and select the trusted address again.");
     } else add("ports", "ok", "ready", "Both local listeners and the web entry point were verified.");
@@ -283,10 +291,10 @@ async function diagnose({ root, env, inspectPi, inspect = inspectRelay, getInter
     // Optional read-only probe.
   }
   if (pair && pair.config) {
-    if (pair.config.lanPolicy === "private-subnet") {
+    if (pair.config.lanPolicy === "private-subnet" && pair.config.viewerHost !== "127.0.0.1") {
       add("lan_policy", "ok", "private_subnet", "LAN access uses private-subnet source filtering (resilient to DHCP changes).");
     }
-    if (pair.config.allowIpv6Lan === true) {
+    if (pair.config.allowIpv6Lan === true && pair.config.lanPolicy !== "off" && pair.config.viewerHost === "::") {
       add("ipv6_lan", "warn", "enabled", "Same-/64 IPv6 LAN access is enabled; verify TLS or firewall rules since ISP/campus IPv6 is globally routable.");
     }
     try {
