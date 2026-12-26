@@ -34,8 +34,9 @@ import { readOnlyHintOf, useSettingsDocument, useSettingsWriter } from "../../pa
 import { MobileSettingsWriteNote } from "../../pages/settingsWriteFeedback.tsx"
 import { settingsPiRestartBannerOf } from "../../pages/settingsPiRestart.ts"
 import { settingsPiUpdateRowOf } from "../../pages/settingsPiUpdate.ts"
-import { SettingsPiRestartDialog, useSettingsPiRestart } from "../../pages/useSettingsPiRestart.tsx"
-import { SettingsPiUpdateDialog, useSettingsPiUpdate } from "../../pages/useSettingsPiUpdate.tsx"
+import { SettingsPiRestartDialog, SettingsPiUpdateDialog } from "../../pages/SettingsPiDialogs.tsx"
+import { useSettingsPiRestart } from "../../pages/useSettingsPiRestart.ts"
+import { useSettingsPiUpdate } from "../../pages/useSettingsPiUpdate.ts"
 import { MobileSttSettingsRows } from "../../pages/SttSection.tsx"
 import { MobilePiRemoteRuntimeGroup } from "../../pages/PiRemoteRuntimeSection.tsx"
 import {

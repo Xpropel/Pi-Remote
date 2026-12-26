@@ -21,8 +21,9 @@ import { SettingsProvider, useSettings, useSettingsLocalState } from "./Settings
 import { getRememberedSettingsPage, rememberSettingsPage as setRememberedSettingsPage } from "./rememberPage"
 import { settingsPiRestartBannerOf } from "./pages/settingsPiRestart.ts"
 import { settingsPiUpdateRowOf } from "./pages/settingsPiUpdate.ts"
-import { SettingsPiRestartDialog, useSettingsPiRestart } from "./pages/useSettingsPiRestart.tsx"
-import { SettingsPiUpdateDialog, useSettingsPiUpdate } from "./pages/useSettingsPiUpdate.tsx"
+import { SettingsPiRestartDialog, SettingsPiUpdateDialog } from "./pages/SettingsPiDialogs.tsx"
+import { useSettingsPiRestart } from "./pages/useSettingsPiRestart.ts"
+import { useSettingsPiUpdate } from "./pages/useSettingsPiUpdate.ts"
 import {
   SETTINGS_PAGE_GROUP_LABELS,
   SETTINGS_PAGES,

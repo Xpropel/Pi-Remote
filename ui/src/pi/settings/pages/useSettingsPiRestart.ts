@@ -1,12 +1,12 @@
 /**
- * Settings > Pi restart -- React hook and shared confirmation dialog.
+ * Settings > Pi restart -- React hook for all settings entry points.
  *
  * Reuses the system-ops `harness_restart` + `get_operation_status` / `get_host_diag` polling protocol,
  * keeping per-device state at module scope so all settings entry points (sidebar, inline notes,
  * general, model & session) see a consistent restarting / succeeded / failed state with a single poller.
  */
 import { sameSettingsSession, settingsSessionKey, useSettingsOperationTarget } from "./useSettingsOperationTarget.ts"
-import { useCallback, useEffect, useRef, useLayoutEffect, useSyncExternalStore } from "react"
+import { useCallback, useEffect, useId, useRef, useLayoutEffect, useSyncExternalStore } from "react"
 import { notifySettingsPiRestarted, useSettingsPendingRestart } from "./settingsWriteHooks.ts"
 import {
   SETTINGS_PI_RESTART_TIMEOUT_TEXT,
@@ -15,7 +15,6 @@ import {
   type SettingsPiRestartRelay,
   type SettingsPiRestartTarget,
 } from "./settingsPiRestart.ts"
-import { SystemOpsConfirm } from "./SystemOpsConfirm.tsx"
 import {
   isFreshTerminalOperationStatus,
   restartFailureTextOf,
@@ -36,6 +35,7 @@ export interface PiRestartEntry {
   phase: SettingsPiRestartPhase
   error: string
   startedAt: number
+  initiator?: string
 }
 
 const IDLE_ENTRY: PiRestartEntry = { phase: "idle", error: "", startedAt: 0 }
@@ -86,11 +86,13 @@ function stopAllPollers(): void {
 }
 
 function startPoller({
+  initiator,
   deviceId,
   roomId,
   baseline,
   operationId,
 }: {
+  initiator: string
   operationId?: string
   deviceId: string
   roomId: string | null | undefined
@@ -102,6 +104,7 @@ function startPoller({
   const session = latestRelay
   const canPoll = () => sameSettingsSession(session, latestRelay) && latestRelay?.authed !== false
   const startedAt = Date.now()
+  setEntry(deviceId, { phase: "running", error: "", startedAt, initiator })
   let seenRunning = false
 
   const finish = (phase: "succeeded" | "failed", error: string) => {
@@ -109,7 +112,7 @@ function startPoller({
     cancelled = true
     activePollers.delete(deviceId)
     window.clearInterval(timer)
-    setEntry(deviceId, { phase, error, startedAt })
+    setEntry(deviceId, { phase, error, startedAt, initiator })
     if (phase === "succeeded") {
       notifySettingsPiRestarted(deviceId, roomId, latestRelay?.sidebarOwner, startedAt)
       latestNotify?.(t("Pi has restarted. Saved settings are now in effect"))
@@ -189,6 +192,7 @@ export interface UseSettingsPiRestartResult {
   phase: SettingsPiRestartPhase
   error: string
   running: boolean
+  triggeredHere: boolean
   confirmOpen: boolean
   setConfirmOpen: (open: boolean) => void
   requestRestart: () => void
@@ -201,6 +205,7 @@ export function useSettingsPiRestart(
   notify?: (message: string, tone?: "warn" | "bad") => void,
 ): UseSettingsPiRestartResult {
   useSyncExternalStore(subscribeStore, epochSnapshot, epochSnapshot)
+  const initiator = useId()
   const relayRef = useRef(relay)
   useLayoutEffect(() => {
     relayRef.current = relay
@@ -273,14 +278,14 @@ export function useSettingsPiRestart(
     } catch (error: unknown) {
       throw new Error(operationErrorTextOf(error))
     }
-    setEntry(deviceId, { phase: "running", error: "", startedAt: Date.now() })
     startPoller({
+      initiator,
       deviceId,
       roomId: currentRelay.roomId,
       baseline,
       operationId,
     })
-  }, [checkTarget])
+  }, [checkTarget, initiator])
 
   const resetFeedback = useCallback(() => {
     if (!target.deviceId) return
@@ -297,31 +302,11 @@ export function useSettingsPiRestart(
     phase: entry.phase,
     error: entry.error,
     running: entry.phase === "running",
+    triggeredHere: entry.initiator === initiator,
     confirmOpen,
     setConfirmOpen,
     requestRestart,
     confirmRestart,
     resetFeedback,
   }
-}
-
-export function SettingsPiRestartDialog({
-  viewport,
-  restart,
-}: {
-  viewport: "desktop" | "phone"
-  restart: Pick<UseSettingsPiRestartResult, "confirmOpen" | "setConfirmOpen" | "target" | "confirmRestart">
-}) {
-  return (
-    <SystemOpsConfirm
-      viewport={viewport}
-      open={restart.confirmOpen}
-      onOpenChange={restart.setConfirmOpen}
-      kind="harness_restart"
-      deviceName={restart.target.deviceName}
-      busy={restart.target.busy}
-      update={null}
-      onConfirm={restart.confirmRestart}
-    />
-  )
 }

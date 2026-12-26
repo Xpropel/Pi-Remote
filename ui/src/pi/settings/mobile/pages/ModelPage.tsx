@@ -26,7 +26,8 @@ import {
 import { readOnlyHintOf, settingsFeedbackFor, useSettingsDocument, useSettingsWriter } from "../../pages/settingsWriteHooks.ts"
 import { MobileSettingsWriteNote } from "../../pages/settingsWriteFeedback.tsx"
 import { settingsPiRestartBannerOf } from "../../pages/settingsPiRestart.ts"
-import { SettingsPiRestartDialog, useSettingsPiRestart } from "../../pages/useSettingsPiRestart.tsx"
+import { SettingsPiRestartDialog } from "../../pages/SettingsPiDialogs.tsx"
+import { useSettingsPiRestart } from "../../pages/useSettingsPiRestart.ts"
 import {
   MobileActionButton, MobileField, MobileGroup, MobileNote, MobilePageBody, MobileSelect, MobileSwitchRow,
 } from "../atoms.tsx"

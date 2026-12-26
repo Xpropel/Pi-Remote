@@ -1,5 +1,5 @@
 /**
- * Settings > Pi update React hook and shared confirmation dialog.
+ * Settings > Pi update React hook for all settings entry points.
  *
  * Reuses system ops polling (`get_pi_update_info` / `update_pi` / `get_operation_status`),
  * keeping a module-level per-device store so General / About / left nav share live version and update progress,
@@ -10,7 +10,6 @@ import { useCallback, useEffect, useRef, useLayoutEffect, useSyncExternalStore }
 import { settingsPiRestartTargetOf, type SettingsPiRestartRelay, type SettingsPiRestartTarget } from "./settingsPiRestart.ts"
 import { SETTINGS_PI_UPDATE_TIMEOUT_TEXT, settingsPiUpdateRowOf } from "./settingsPiUpdate.ts"
 import { notifySettingsPiRestarted } from "./settingsWriteHooks.ts"
-import { SystemOpsConfirm } from "./SystemOpsConfirm.tsx"
 import {
   IDLE_OPERATION_STATUS,
   isFreshTerminalOperationStatus,
@@ -462,25 +461,4 @@ export function useSettingsPiUpdate(
     confirmUpdate,
     triggerPrimaryAction,
   }
-}
-
-export function SettingsPiUpdateDialog({
-  viewport,
-  piUpdate,
-}: {
-  viewport: "desktop" | "phone"
-  piUpdate: Pick<UseSettingsPiUpdateResult, "confirmOpen" | "setConfirmOpen" | "target" | "update" | "confirmUpdate">
-}) {
-  return (
-    <SystemOpsConfirm
-      viewport={viewport}
-      open={piUpdate.confirmOpen}
-      onOpenChange={piUpdate.setConfirmOpen}
-      kind="update_pi"
-      deviceName={piUpdate.target.deviceName}
-      busy={piUpdate.target.busy}
-      update={piUpdate.update}
-      onConfirm={piUpdate.confirmUpdate}
-    />
-  )
 }

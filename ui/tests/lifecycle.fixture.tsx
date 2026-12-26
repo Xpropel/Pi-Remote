@@ -1,5 +1,11 @@
 import { StrictMode, useMemo, useState } from "react"
 import { createRoot } from "react-dom/client"
+import { PiLayerProvider } from "../src/components/pi/shared/layers"
+import { settingsPiRestartTargetOf } from "../src/pi/settings/pages/settingsPiRestart"
+import { SettingsWriteNote } from "../src/pi/settings/pages/settingsWriteFeedback"
+import { SETTINGS_WRITE_PENDING_RESTART_TEXT } from "../src/pi/settings/pages/settingsWrite"
+import { SettingsPiRestartDialog, SettingsPiUpdateDialog } from "../src/pi/settings/pages/SettingsPiDialogs.tsx"
+import { useSettingsPiRestart } from "../src/pi/settings/pages/useSettingsPiRestart.ts"
 import { SettingsProvider } from "../src/pi/settings/SettingsContext"
 import type { SettingsContextValue } from "../src/pi/settings/types"
 import { useHostCommand } from "../src/pi/settings/mobile/data"
@@ -73,5 +79,46 @@ export function Settings() {
   </SettingsProvider>
 }
 
+let accepted = 0
+const restartRelay = {
+  ...connection("private"),
+  devices: [{ id: "laptop", online: true, features: ["device.ops"] }],
+  runDeviceCommand: async (_id: string, command: string) => {
+    if (command === "harness_restart") {
+      accepted++
+      return { accepted: true }
+    }
+    if (command === "get_operation_status") {
+      return accepted ? {
+        state: "succeeded", kind: "harness_restart", startedAt: accepted, finishedAt: accepted + 1,
+      } : { state: "idle" }
+    }
+    throw new Error("Unexpected command")
+  },
+}
+
+function RestartControls() {
+  const context = { p: { relay: restartRelay }, act: {} } as unknown as SettingsContextValue
+  const restart = useSettingsPiRestart(restartRelay)
+  const [confirmOpen, setConfirmOpen] = useState(false)
+  const piUpdate = {
+    confirmOpen, setConfirmOpen, target: settingsPiRestartTargetOf(restartRelay), update: null,
+    confirmUpdate: () => new Promise<void>((resolve, reject) => pending.set("update", {
+      finish: resolve, reject: () => reject(new Error("Stale error")),
+    })),
+  }
+  return <SettingsProvider {...context}>
+    <div id="note"><SettingsWriteNote feedback={null} fallback={SETTINGS_WRITE_PENDING_RESTART_TEXT} /></div>
+    <button onClick={restart.requestRestart}>Open restart</button>
+    <button onClick={() => setConfirmOpen(true)}>Open update</button>
+    <SettingsPiUpdateDialog viewport="desktop" piUpdate={piUpdate} />
+    <output id="phase">{restart.phase}</output>
+    <SettingsPiRestartDialog viewport="desktop" restart={restart} />
+  </SettingsProvider>
+}
+
+const scenario = new URLSearchParams(location.search).get("case")
 Object.assign(window, { pending, counts, gate })
-createRoot(document.getElementById("root")!).render(<StrictMode><Settings /></StrictMode>)
+createRoot(document.getElementById("root")!).render(
+  <StrictMode><PiLayerProvider>{scenario === "restart" ? <RestartControls /> : <Settings />}</PiLayerProvider></StrictMode>,
+)

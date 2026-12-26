@@ -278,8 +278,8 @@ describe("H-16: module pollers inFlight guard, logout cleanup, and clock-skew-sa
   })
 
   test("useSettingsPiRestart and useSettingsPiUpdate have inFlight guard, module-level relay, authed stop, and no browser-vs-host 120s check", () => {
-    const restartSrc = read("ui/src/pi/settings/pages/useSettingsPiRestart.tsx")
-    const updateSrc = read("ui/src/pi/settings/pages/useSettingsPiUpdate.tsx")
+    const restartSrc = read("ui/src/pi/settings/pages/useSettingsPiRestart.ts")
+    const updateSrc = read("ui/src/pi/settings/pages/useSettingsPiUpdate.ts")
     for (const [name, src] of [["useSettingsPiRestart", restartSrc], ["useSettingsPiUpdate", updateSrc]]) {
       assert.match(src, /let inFlight = false/, `${name}: missing inFlight guard`)
       assert.match(src, /if \(cancelled \|\| inFlight\) return/, `${name}: tick must bail when inFlight`)
@@ -349,10 +349,30 @@ describe("M-19: prevent-sleep readiness and optimistic state reset", () => {
     assert.equal(settingsWrite.settingsCommandsReady(fallbackOnline, "get_prevent_sleep"), true)
   })
 
-  test("deviceBehaviorHook uses settingsFallbackDeviceIdOf and clears optimistic state when query.data refreshes", () => {
-    const hook = read("ui/src/pi/settings/pages/deviceBehaviorHook.ts")
-    assert.match(hook, /settingsFallbackDeviceIdOf\(relay\) \?\? relay\.selectedDeviceId \?\? ""/)
-    assert.match(hook, /cur\.baseData !== query\.data \? null : cur/)
+  test("a sleep preference follows the sole eligible computer and is scoped to one login", async () => {
+    // The browser tests also deliver stale reads and writes to the real hook.
+    const observed = []
+    const relay = {
+      authed: true, selectedDeviceId: null, devices: [{ id: "dev-on", online: true }],
+      sidebarOwner: { relayId: "server", accountId: "user" },
+      settingsSession: { id: "login", current: () => true },
+      runDeviceCommand: async (id, command) => {
+        observed.push([id, command])
+        return { enabled: command === "set_prevent_sleep" }
+      },
+    }
+    assert.equal(settingsWrite.settingsFallbackDeviceIdOf(relay), "dev-on")
+    const key = settingsWrite.settingsEditorKey(relay)
+    for (const change of [
+      { devices: [{ id: "dev-next", online: true }] },
+      { sidebarOwner: { relayId: "other", accountId: "user" } },
+      { sidebarOwner: { relayId: "server", accountId: "other" } },
+      { settingsSession: { id: "new", current: () => true } },
+    ]) assert.notEqual(settingsWrite.settingsEditorKey({ ...relay, ...change }), key)
+    await settingsWrite.settingsRunCommand(relay, "set_prevent_sleep", { enabled: true })
+    const read = await settingsWrite.settingsRunCommand(relay, "get_prevent_sleep")
+    assert.equal(read.enabled, false)
+    assert.deepEqual(observed, [["dev-on", "set_prevent_sleep"], ["dev-on", "get_prevent_sleep"]])
   })
 })
 

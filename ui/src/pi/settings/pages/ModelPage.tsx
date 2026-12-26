@@ -31,7 +31,8 @@ import {
 } from "./settingsWriteHooks.ts"
 import { SettingsWriteNote } from "./settingsWriteFeedback.tsx"
 import { settingsPiRestartBannerOf } from "./settingsPiRestart.ts"
-import { SettingsPiRestartDialog, useSettingsPiRestart } from "./useSettingsPiRestart.tsx"
+import { SettingsPiRestartDialog } from "./SettingsPiDialogs.tsx"
+import { useSettingsPiRestart } from "./useSettingsPiRestart.ts"
 import {
   SettingsActionButton, SettingsGroup, SettingsPageTitle, SettingsRadioGroup, SettingsRow, SettingsSelect, SettingsSwitch,
 } from "../ui"

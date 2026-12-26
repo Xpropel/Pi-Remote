@@ -4,15 +4,15 @@
  * Design: board-mobile.png #1 / m-settings-index.png. Three cards + single "Mobile" section header.
  * 12 entries lead to 12 detail pages; this index is the 13th view (title = Settings).
  */
-import { useEffect, useState } from "react"
 import { ArrowUpCircle, PanelLeft, RotateCw } from "lucide-react"
 import { useNow } from "@/pi/hooks/useNow"
 import { isNativeApp } from "@/relay/relayEndpoint"
 import { useSettings } from "../../SettingsContext.tsx"
 import { settingsPiRestartBannerOf } from "../../pages/settingsPiRestart.ts"
 import { settingsPiUpdateRowOf } from "../../pages/settingsPiUpdate.ts"
-import { SettingsPiRestartDialog, useSettingsPiRestart } from "../../pages/useSettingsPiRestart.tsx"
-import { SettingsPiUpdateDialog, useSettingsPiUpdate } from "../../pages/useSettingsPiUpdate.tsx"
+import { SettingsPiRestartDialog, SettingsPiUpdateDialog } from "../../pages/SettingsPiDialogs.tsx"
+import { useSettingsPiRestart } from "../../pages/useSettingsPiRestart.ts"
+import { useSettingsPiUpdate } from "../../pages/useSettingsPiUpdate.ts"
 import { SETTINGS_PAGE_META } from "../../types.ts"
 import { SettingsIcon } from "../../ui.tsx"
 import { MobileActionRow, MobileCard, MobileGroup, MobilePageBody } from "../atoms.tsx"
@@ -36,11 +36,7 @@ export function MobileIndexPage({ onNavigate, query = "" }: { onNavigate: (page:
   const restart = useSettingsPiRestart(p.relay, act.notify)
   const piUpdate = useSettingsPiUpdate(p.relay, act.notify, { autoCheck: false })
   const now = useNow(piUpdate.running ? 1000 : 60_000)
-  const [triggeredHere, setTriggeredHere] = useState(false)
-
-  useEffect(() => {
-    if (restart.phase === "idle") setTriggeredHere(false)
-  }, [restart.phase])
+  const { triggeredHere } = restart
 
   const updateFailed = piUpdate.status.state === "failed" && piUpdate.status.kind === "update_pi"
   const updateAvailable = Boolean(piUpdate.update?.canUpdate && piUpdate.update.latestVersion)
@@ -120,10 +116,7 @@ export function MobileIndexPage({ onNavigate, query = "" }: { onNavigate: (page:
                 data-settings-mobile-restart-btn=""
                 disabled={banner.buttonDisabled}
                 title={!restart.target.canRestart ? restart.target.reason : undefined}
-                onClick={() => {
-                  setTriggeredHere(true)
-                  restart.requestRestart()
-                }}
+                onClick={restart.requestRestart}
               >
                 <RotateCw size={13} strokeWidth={2} aria-hidden="true" />
                 <span>{banner.buttonLabel}</span>

@@ -42,8 +42,9 @@ import { readOnlyHintOf, useSettingsDocument, useSettingsWriter } from "./settin
 import { SettingsWriteNote } from "./settingsWriteFeedback.tsx"
 import { settingsPiRestartBannerOf } from "./settingsPiRestart.ts"
 import { settingsPiUpdateRowOf } from "./settingsPiUpdate.ts"
-import { SettingsPiRestartDialog, useSettingsPiRestart } from "./useSettingsPiRestart.tsx"
-import { SettingsPiUpdateDialog, useSettingsPiUpdate } from "./useSettingsPiUpdate.tsx"
+import { SettingsPiRestartDialog, SettingsPiUpdateDialog } from "./SettingsPiDialogs.tsx"
+import { useSettingsPiRestart } from "./useSettingsPiRestart.ts"
+import { useSettingsPiUpdate } from "./useSettingsPiUpdate.ts"
 import { DesktopSttSettingsRows } from "./SttSection.tsx"
 import { DesktopPiRemoteRuntimeGroup } from "./PiRemoteRuntimeSection.tsx"
 import {

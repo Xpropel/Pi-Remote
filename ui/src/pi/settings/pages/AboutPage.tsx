@@ -25,8 +25,9 @@ import {
 } from "./aboutData"
 import { settingsPiRestartBannerOf } from "./settingsPiRestart.ts"
 import { settingsPiUpdateRowOf } from "./settingsPiUpdate.ts"
-import { SettingsPiRestartDialog, useSettingsPiRestart } from "./useSettingsPiRestart.tsx"
-import { SettingsPiUpdateDialog, useSettingsPiUpdate } from "./useSettingsPiUpdate.tsx"
+import { SettingsPiRestartDialog, SettingsPiUpdateDialog } from "./SettingsPiDialogs.tsx"
+import { useSettingsPiRestart } from "./useSettingsPiRestart.ts"
+import { useSettingsPiUpdate } from "./useSettingsPiUpdate.ts"
 import {
   CACHE_HINT,
   cacheNotice,
