@@ -862,22 +862,37 @@ export function bridgeRetryAuthLater(bridge: any, code: string, error: any) {
   bridge.scheduleReconnect();
 }
 
-/** P10: run a usage refresh (serialized; returns empty snapshot on scan failure; aggregate counts only). */
+/** A cancelled refresh cannot publish a partial usage cache, respond on
+ * another connection, or delay the next reader with queued work. */
 export function bridgeRefreshUsage(bridge: any, msg: any): Promise<any> {
   const requestId = typeof msg?.requestId === "string" ? msg.requestId : "";
   const deviceId = String((process.env.PI_REMOTE_DEVICE_ID || "").trim());
+  if (!bridge.authed || !bridge.connected || (msg?.deviceId && msg.deviceId !== deviceId)) return Promise.resolve();
+  const socket = bridge.ws;
+  const prior = bridge.usageReads.get(requestId);
+  if (prior && prior.socket === socket && !prior.controller.signal.aborted) return bridge.usageQueue;
+  prior?.controller.abort();
+  const controller = new AbortController();
+  const read = { deviceId, socket, controller };
+  bridge.usageReads.set(requestId, read);
+  const current = () => bridge.ws === socket && bridge.authed && bridge.connected &&
+    !controller.signal.aborted && bridge.usageReads.get(requestId) === read;
   bridge.usageQueue = bridge.usageQueue.then(async () => {
+    if (!current()) return;
     let snapshot: any = null;
     try {
-      const result = await usageScanSnapshot({ deviceId: deviceId || undefined, sources: piSessionSources(bridge) });
+      const result = await usageScanSnapshot({ deviceId: deviceId || undefined, sources: piSessionSources(bridge), signal: controller.signal });
       snapshot = result && result.snapshot;
     } catch (e: any) {
+      if (!current()) return;
       log("Usage refresh failed (returning empty snapshot):", e?.message);
     }
-    if (!bridge.authed || !bridge.connected) return;
+    if (!current()) return;
     if (!snapshot) snapshot = usageEmptySnapshot({ deviceId: deviceId || undefined });
-    try { bridge.send({ type: "usage_snapshot", deviceId, requestId, snapshot }); } catch (e: any) { log("Failed to send usage_snapshot:", e?.message); }
-  }).catch((e: any) => { log("Usage refresh queue error:", e?.message); });
+    bridge.send({ type: "usage_snapshot", deviceId, requestId, snapshot });
+  }).catch((e: any) => { log("Usage refresh queue error:", e?.message); }).finally(() => {
+    if (bridge.usageReads.get(requestId) === read) bridge.usageReads.delete(requestId);
+  });
   return bridge.usageQueue;
 }
 
@@ -1104,6 +1119,12 @@ export function bridgeHandle(bridge: any, msg: any) {
     // re-send the full snapshot so the relay can cache it and the
     // viewer can adopt the device switch truth.
     try { bridge.emitExtStatus(); } catch {}
+    return;
+  }
+  if (msg.type === "usage_cancel") {
+    const read = bridge.usageReads.get(msg.requestId);
+    if (bridge.authed && bridge.relayCaps?.has("usage.cancel") && read && read.socket === bridge.ws &&
+        read.deviceId === msg.deviceId) read.controller.abort();
     return;
   }
   if (msg.type === "usage_refresh") {

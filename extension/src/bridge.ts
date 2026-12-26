@@ -159,6 +159,7 @@ export class Bridge {
 
   /** P10: serial queue for usage refreshes (coalesces relay usage_refresh requests to avoid concurrent scans) */
   usageQueue: Promise<any> = Promise.resolve();
+  usageReads = new Map<string, { deviceId: string; socket: unknown; controller: AbortController }>();
 
   /** Relay responded with unknown_type(room_label): legacy relay, fall back to full room_register for renames */
   noRoomLabel = false;

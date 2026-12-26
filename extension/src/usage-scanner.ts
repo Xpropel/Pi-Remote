@@ -195,7 +195,7 @@ export async function usageContributionOfText(text: string, timezone: UsageTimez
 
 /** File entry point (used by usage scan): streams chunks, splits lines, and aggregates incrementally without loading the whole file.
  *  Line-by-line semantics match usageContributionOfText (skips empty lines, passes \r straight to JSON.parse, handles last line without newline). */
-async function usageContributionOfFile(file: string, timezone: UsageTimezoneShape, owners?: Set<string> | null): Promise<UsageContributionResult | null> {
+async function usageContributionOfFile(file: string, timezone: UsageTimezoneShape, owners?: Set<string> | null, signal?: AbortSignal): Promise<UsageContributionResult | null> {
   const agg = usageAggregator(timezone);
   let errors = 0;
   let lines = 0;
@@ -233,7 +233,7 @@ async function usageContributionOfFile(file: string, timezone: UsageTimezoneShap
     }
     return true;
   };
-  const stream = fs.createReadStream(file);
+  const stream = fs.createReadStream(file, { signal });
   const decoder = new StringDecoder("utf8");
   try {
     for await (const chunk of stream) {
@@ -247,7 +247,7 @@ async function usageContributionOfFile(file: string, timezone: UsageTimezoneShap
         tail = "";
         rest = rest.slice(nl + 1);
         lines += 1;
-        if (lines % USAGE_PARSE_YIELD_LINES === 0) await usageYield();
+        if (lines % USAGE_PARSE_YIELD_LINES === 0) { await usageYield(); signal?.throwIfAborted(); }
       }
     }
     // End of file: flush decoder remainder + final line with no trailing newline.
@@ -292,7 +292,7 @@ const usageRevision = (st: fs.Stats) => [st.dev, st.ino, st.ctimeMs, st.mtimeMs,
 
 // Directory order tends to put the oldest sessions first. Keep the latest
 // files even after hitting the cap, with a bounded working set.
-async function usageWalkJsonl(sources: UsageSources, limit: number) {
+async function usageWalkJsonl(sources: UsageSources, limit: number, signal?: AbortSignal) {
   const files: UsageFile[] = [];
   const flat = new Set([...sources.flat.keys()].map(usageCanonical));
   let truncated = sources.incomplete;
@@ -308,6 +308,7 @@ async function usageWalkJsonl(sources: UsageSources, limit: number) {
     try {
       for await (const entry of await fs.promises.opendir(dir)) {
         if (performance.now() - slice >= 7) { await usageYield(); slice = performance.now(); }
+        signal?.throwIfAborted();
         const file = path.join(dir, entry.name);
         if (entry.isDirectory() && owners === undefined) {
           const key = usageCanonical(file);
@@ -322,6 +323,7 @@ async function usageWalkJsonl(sources: UsageSources, limit: number) {
         }
       }
     } catch (error: any) {
+      signal?.throwIfAborted();
       if (error?.code !== "ENOENT") { truncated = true; skipped++; }
     }
   };
@@ -475,7 +477,7 @@ export function usageSnapshotFromContributions(
 
 /**
  * Scan and aggregate (called when the extension receives usage_refresh, or directly by tests).
- * @returns snapshot (usage.activity.v1) and diagnostics; never throws (returns an empty snapshot with errors count on failure).
+ * Returns a snapshot and diagnostics. An explicit abort rejects instead of publishing partial counts.
  */
 export async function usageScanSnapshot(options: any = {}): Promise<any> {
   const now = Number(options.now) || Date.now();
@@ -485,13 +487,16 @@ export async function usageScanSnapshot(options: any = {}): Promise<any> {
   const maxFiles = Math.min(USAGE_MAX_FILES, Math.max(1, Math.floor(Number(options.maxFiles) || USAGE_MAX_FILES)));
   const maxFileBytes = Number(options.maxFileBytes) || USAGE_MAX_FILE_BYTES;
   const useCache = options.useCache !== false;
+  const signal: AbortSignal | undefined = options.signal;
+  signal?.throwIfAborted();
   const started = Date.now();
   const merged: UsageContribution = { days: {}, models: {} };
   const filesMeta: UsageCacheFileShape["files"] = {};
   let files = 0, parsedFiles = 0, cacheHitFiles = 0, skippedFiles = 0, errors = 0, truncated = false;
   try {
     const sources: UsageSources = options.sources || { tree: root, flat: new Map(), excluded: new Set(), incomplete: false };
-    const walk = await usageWalkJsonl(sources, maxFiles);
+    const walk = await usageWalkJsonl(sources, maxFiles, signal);
+    signal?.throwIfAborted();
     truncated = walk.truncated;
     skippedFiles = walk.skipped;
     files = walk.files.length;
@@ -500,6 +505,7 @@ export async function usageScanSnapshot(options: any = {}): Promise<any> {
     let slice = performance.now();
     for (const { path: file, stat, owners } of walk.files) {
       if (performance.now() - slice >= 7) { await usageYield(); slice = performance.now(); }
+      signal?.throwIfAborted();
       if (stat.size > maxFileBytes) { skippedFiles++; truncated = true; continue; }
       // The path and folder policy remain local. Changing a root or the
       // authorized projects must not reuse another directory's statistics.
@@ -515,15 +521,16 @@ export async function usageScanSnapshot(options: any = {}): Promise<any> {
       }
       let parsed;
       try {
-        parsed = await usageContributionOfFile(file, timezone, owners);
+        parsed = await usageContributionOfFile(file, timezone, owners, signal);
         if (!parsed) { files--; continue; }
         if (usageRevision(fs.lstatSync(file)) !== revision) { skippedFiles++; truncated = true; continue; }
-      } catch { skippedFiles++; truncated = true; continue; }
+      } catch { signal?.throwIfAborted(); skippedFiles++; truncated = true; continue; }
       parsedFiles++;
       errors += parsed.errors;
       usageMergeContribution(merged, parsed.contribution);
       filesMeta[key] = { revision, size: stat.size, errors: parsed.errors, ...parsed.contribution };
     }
+    signal?.throwIfAborted();
     if (useCache) {
       usageWriteCache(cachePath, { v: USAGE_CACHE_VERSION, generatedAt: now, timezone, files: filesMeta });
     }
@@ -534,6 +541,7 @@ export async function usageScanSnapshot(options: any = {}): Promise<any> {
     });
     return { snapshot, diagnostics: { files, parsedFiles, cacheHitFiles, skippedFiles, errors, truncated, scanMs: Date.now() - started, cacheHit } };
   } catch (e: any) {
+    signal?.throwIfAborted();
     try { log("usage scan failed (returning empty snapshot):", e?.message); } catch {}
     const empty = usageSnapshotFromContributions({ days: {}, models: {} }, {
       files, parsedFiles, cacheHitFiles, skippedFiles, errors: errors + 1, truncated,

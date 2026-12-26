@@ -257,10 +257,27 @@ class UsageBroker {
     return send(conn, { type: "usage_refresh", deviceId, requestId: entry.relayRequestId }, this.config);
   }
 
-  _finishUnavailable(deviceId, entry, reason) {
+  _stop(deviceId, entry) {
     if (this.pending.get(deviceId) !== entry) return;
     this.pending.delete(deviceId);
     clearTimeout(entry.timer);
+    if (hasCap(entry.conn, "usage.cancel") && entry.relayRequestId) {
+      send(entry.conn, { type: "usage_cancel", deviceId, requestId: entry.relayRequestId }, this.config);
+    }
+  }
+
+  cancel(ws, msg, accountId) {
+    const { deviceId, requestId } = msg;
+    if (typeof requestId !== "string" || !requestId || requestId.length > 64) return;
+    const entry = this.pending.get(deviceId);
+    if (!entry || entry.accountId !== accountId) return;
+    entry.viewers = entry.viewers.filter(reader => reader.ws !== ws || reader.requestId !== requestId);
+    if (!entry.viewers.length) this._stop(deviceId, entry);
+  }
+
+  _finishUnavailable(deviceId, entry, reason) {
+    if (this.pending.get(deviceId) !== entry) return;
+    this._stop(deviceId, entry);
     const last = this.readCache(entry.accountId, deviceId);
     for (const { ws, requestId } of entry.viewers) {
       const reply = last
@@ -283,8 +300,9 @@ class UsageBroker {
   }
 
   viewerDisconnected(socket) {
-    for (const entry of this.pending.values()) {
+    for (const [deviceId, entry] of this.pending) {
       entry.viewers = entry.viewers.filter(viewer => viewer.ws !== socket);
+      if (!entry.viewers.length) this._stop(deviceId, entry);
     }
   }
 
@@ -327,7 +345,9 @@ class UsageBroker {
     const existing = this.pending.get(deviceId);
     if (existing && existing.accountId === accountId) {
       // Coalesce: send only one usage_refresh; all waiting viewers receive the same snapshot
-      existing.viewers.push({ ws, requestId });
+      if (!requestId || !existing.viewers.some(reader => reader.ws === ws && reader.requestId === requestId)) {
+        existing.viewers.push({ ws, requestId });
+      }
       return;
     }
     // Re-registration under a new owner retires the old scan. It cannot
@@ -341,8 +361,7 @@ class UsageBroker {
   }
 
   dispose() {
-    for (const pending of this.pending.values()) clearTimeout(pending.timer);
-    this.pending.clear();
+    for (const [deviceId, entry] of this.pending) this._stop(deviceId, entry);
   }
 }
 

@@ -1306,6 +1306,10 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
           return;
         }
         switch (frame.type) {
+          case "usage_cancel": {
+            if (hasCap(socket, "usage.cancel")) relayContext.usage?.cancel(socket, frame, viewerAccount());
+            break;
+          }
           case "usage_get": {
             // P10: read-only aggregated usage activity for the account's devices.
             if (!relayContext.usage) { send(socket, { type: "usage_snapshot", deviceId: typeof frame.deviceId === "string" ? frame.deviceId : "", available: false, reason: "unsupported", requestId: typeof frame.requestId === "string" ? frame.requestId : undefined }, config); break; }

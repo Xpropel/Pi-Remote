@@ -7,7 +7,7 @@ import assert from "node:assert/strict"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { createRequire } from "node:module"
+import { createRequire, syncBuiltinESMExports } from "node:module"
 import { createJiti } from "jiti"
 import { addDaysToDayKey, localDayKey } from "../ui/src/pi/usage/format.ts"
 
@@ -407,4 +407,69 @@ test("streaming preserves usage after long text, binary data, escapes and split 
     assert.equal(snapshot.coverage.errors, 0)
     assert.equal(snapshot.coverage.truncated, false)
   } finally { fs.rmSync(root, { recursive: true, force: true }) }
+})
+
+test("an aborted scan closes the open stream and preserves the last complete usage cache", async t => {
+  const root = mkTemp(), cachePath = path.join(root, "last.json")
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const file = writeSession(root, "abort", [sessionRow(), msg("user", SESSION_DAY)])
+  await ext.usageScanSnapshot({ sessionRoot: root, cachePath, now: SESSION_DAY })
+  const before = fs.readFileSync(cachePath)
+  fs.appendFileSync(file, (JSON.stringify(msg("user", SESSION_DAY)) + "\n").repeat(5000))
+  const controller = new AbortController()
+  const original = fs.createReadStream
+  let opened = 0, closed
+  const open = t.mock.method(fs, "createReadStream", (target, options) => {
+    const input = original(target, options)
+    if (target === file) {
+      opened++
+      closed = new Promise(resolve => input.once("close", resolve))
+      input.once("data", () => controller.abort())
+    }
+    return input
+  })
+  // The bundled extension imports the node:fs namespace. Update that
+  // live binding as well as the CommonJS default used by the harness.
+  syncBuiltinESMExports()
+  t.after(() => { open.mock.restore(); syncBuiltinESMExports() })
+  await assert.rejects(ext.usageScanSnapshot({ sessionRoot: root, cachePath, signal: controller.signal }), { name: "AbortError" })
+  assert.equal(opened, 1)
+  await closed
+  assert.deepEqual(fs.readFileSync(cachePath), before)
+  await assert.rejects(ext.usageScanSnapshot({ sessionRoot: root, cachePath, signal: controller.signal }), { name: "AbortError" })
+  assert.equal(opened, 1, "pre-cancelled request never opens a file")
+})
+
+test("a queued usage refresh stays with its original device socket and a cancelled request never emits a snapshot", async t => {
+  const home = mkTemp()
+  for (const [key, value] of Object.entries({ PI_CODING_AGENT_DIR: home, PI_REMOTE_DEVICE_ID: "usage-host" })) {
+    const saved = process.env[key]
+    process.env[key] = value
+    t.after(() => { if (saved == null) delete process.env[key]; else process.env[key] = saved })
+  }
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  const bridge = new ext.Bridge()
+  bridge.ws = {}
+  bridge.connected = bridge.authed = true
+  bridge.cwd = home
+  bridge.relayCaps = new Set(["usage.cancel"])
+  const frames = []
+  bridge.send = frame => { frames.push(frame); return true }
+  let unblock
+  bridge.usageQueue = new Promise(resolve => { unblock = resolve })
+  const request = { type: "usage_refresh", deviceId: "usage-host", requestId: "old" }
+  const first = bridge.refreshUsage(request)
+  bridge.handle({ ...request, type: "usage_cancel", deviceId: "unrelated" })
+  assert.equal(bridge.usageReads.get("old").controller.signal.aborted, false)
+  bridge.handle({ ...request, type: "usage_cancel" })
+  assert.equal(bridge.usageReads.get("old").controller.signal.aborted, true)
+  const stale = bridge.refreshUsage({ ...request, requestId: "stale" })
+  bridge.ws = {}
+  unblock()
+  await Promise.all([first, stale])
+  assert.equal(bridge.usageReads.size, 0)
+  assert.deepEqual(frames, [])
+  await bridge.refreshUsage({ ...request, requestId: "current" })
+  assert.deepEqual(frames.map(x => [x.type, x.requestId]), [["usage_snapshot", "current"]])
+  assert.equal(bridge.usageReads.size, 0)
 })

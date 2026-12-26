@@ -126,6 +126,7 @@ const PROTOCOL = {
     "fs.browse": "Device folder browsing (P9 C, declared by attach): attach can execute list_dirs{path?,showHidden?,after?}, returning directory names inside allowed roots with data{root,path,parent,entries,truncated,nextAfter?}. Each page is capped at dirListMax. When nextAfter is present, request the same path and showHidden value with after set to that last name. Earlier clients and devices retain first-page behavior.",
     "device.ops": "On devices advertising device.ops, get_pi_update_info and get_operation_status are read-only. harness_restart, update_pi, restart_host and update_components are addressed to deviceId and return acceptance only. When operationStatusById is true, pass the returned operationId to get_operation_status and match both ID and kind. operationUnavailable means the outcome is unknown. For update_pi send expectedVersion to confirm a specific release. A change is refused with update_version_changed. A completed installation can report installedVersion and result {restarted, failed} separately from the overall status. Use supervised and launchedPiCount from the update-info reply when a room supplies the diagnostic reply.",
     "agent.state": "agent_state full-snapshot event capability bit (reserved for subagent pill: protocol and channel ready ahead of any producer)",
+    "usage.cancel": "An authenticated viewer can withdraw its usage_get with usage_cancel{deviceId,requestId}. Only that socket's matching reader is removed. The relay cancels the extension's usage_refresh using its own device-scoped requestId only after the last reader leaves or the read expires. Cancelled scans never replace the cache or emit a snapshot. No command, prompt, or model run is affected.",
     "usage.activity.v1": "Usage activity aggregation (P10): extension reads local pi session jsonl read-only, aggregates daily tokens/messages/sessions, model distribution, active/streak days, and peaks (local-timezone day buckets, role=user basis, excluding cost), and reports usage_snapshot{deviceId,requestId,snapshot} over the local channel; relay validates and caches per account+device, serving viewer usage_get{deviceId,requestId,force} -> usage_snapshot{available,reason?,snapshot?,receivedAt?,stale?}; snapshots carry aggregate counts only (no bodies, titles, cwds, or costs). Legacy compatibility: relays without this cap return unknown_type for usage_get (UI empty state), legacy extensions ignore or return unknown_type for usage_refresh (relay degrades to unsupported/timeout), and new relays never proactively send usage frames to viewers without this cap",
     "viewer.live-replay": "After skipping streaming updates for a slow viewer, send a bounded room_event.live_preview to replace only the current live assistant content and replay cached tool progress. Existing full and incremental snapshots are unchanged. A partial flag marks an incomplete preview. Oversized snapshots omit older whole records and set transportLimited and truncated. A limited snapshot always replaces the transcript. An oversized command response reports result_unknown when the device may have completed the operation.",
     "viewer.controllers": "Online remote controller roster and deployment access origins (v2.2.2): relay tracks all authenticated remote controller connections for the current account (Web / Phone / Tablet, native Android/iOS App or browser, platform/browser summary, connected time, current session, and self flag, excluding IPs and tokens), and aggregates reachable deployment origins (publicUrl / live temporary tunnel URL / LAN IPs, filtering out fake 198.18.0.0/15 IPs); viewers fetch the full snapshot controllers_state{controllers,counts,access} via controllers_get, and connections declaring this cap receive live controllers_update pushes when controllers connect/disconnect or tunnel origins change, powering the Pi remote controller list and Add Controller QR code on web/App Devices pages",
@@ -422,7 +423,7 @@ export const EXT_VERSION = "4.0.0";
 /** Capabilities declared by this extension (keys of protocol/v4.json caps).
  *  dialog.observe: declared only because O1 observation frames (dialog_open/close, ext_status, ext_notify) are live;
  *  dialog.respond: declared only because O2 takeover (beginDialog/noteDialogAnswer) is implemented. */
-export const CLIENT_CAPS = ["err.v4", "msg.cid", "msg.receipts", "session.resync", "session.batch", "device.token", "room.label", "sync.v3", "dialog.observe", "dialog.respond", "usage.activity.v1", "crypto.content", "crypto.dialog"];
+export const CLIENT_CAPS = ["err.v4", "msg.cid", "msg.receipts", "session.resync", "session.batch", "device.token", "room.label", "sync.v3", "dialog.observe", "dialog.respond", "usage.cancel", "usage.activity.v1", "crypto.content", "crypto.dialog"];
 
 /** Failure of a remote command or injection: code comes from PROTOCOL.errors (unknown codes become internal). */
 export class RemoteError extends Error {
@@ -6969,7 +6970,7 @@ export async function usageContributionOfText(text: string, timezone: UsageTimez
 
 /** File entry point (used by usage scan): streams chunks, splits lines, and aggregates incrementally without loading the whole file.
  *  Line-by-line semantics match usageContributionOfText (skips empty lines, passes \r straight to JSON.parse, handles last line without newline). */
-async function usageContributionOfFile(file: string, timezone: UsageTimezoneShape, owners?: Set<string> | null): Promise<UsageContributionResult | null> {
+async function usageContributionOfFile(file: string, timezone: UsageTimezoneShape, owners?: Set<string> | null, signal?: AbortSignal): Promise<UsageContributionResult | null> {
   const agg = usageAggregator(timezone);
   let errors = 0;
   let lines = 0;
@@ -7007,7 +7008,7 @@ async function usageContributionOfFile(file: string, timezone: UsageTimezoneShap
     }
     return true;
   };
-  const stream = fs.createReadStream(file);
+  const stream = fs.createReadStream(file, { signal });
   const decoder = new StringDecoder("utf8");
   try {
     for await (const chunk of stream) {
@@ -7021,7 +7022,7 @@ async function usageContributionOfFile(file: string, timezone: UsageTimezoneShap
         tail = "";
         rest = rest.slice(nl + 1);
         lines += 1;
-        if (lines % USAGE_PARSE_YIELD_LINES === 0) await usageYield();
+        if (lines % USAGE_PARSE_YIELD_LINES === 0) { await usageYield(); signal?.throwIfAborted(); }
       }
     }
     // End of file: flush decoder remainder + final line with no trailing newline.
@@ -7066,7 +7067,7 @@ const usageRevision = (st: fs.Stats) => [st.dev, st.ino, st.ctimeMs, st.mtimeMs,
 
 // Directory order tends to put the oldest sessions first. Keep the latest
 // files even after hitting the cap, with a bounded working set.
-async function usageWalkJsonl(sources: UsageSources, limit: number) {
+async function usageWalkJsonl(sources: UsageSources, limit: number, signal?: AbortSignal) {
   const files: UsageFile[] = [];
   const flat = new Set([...sources.flat.keys()].map(usageCanonical));
   let truncated = sources.incomplete;
@@ -7082,6 +7083,7 @@ async function usageWalkJsonl(sources: UsageSources, limit: number) {
     try {
       for await (const entry of await fs.promises.opendir(dir)) {
         if (performance.now() - slice >= 7) { await usageYield(); slice = performance.now(); }
+        signal?.throwIfAborted();
         const file = path.join(dir, entry.name);
         if (entry.isDirectory() && owners === undefined) {
           const key = usageCanonical(file);
@@ -7096,6 +7098,7 @@ async function usageWalkJsonl(sources: UsageSources, limit: number) {
         }
       }
     } catch (error: any) {
+      signal?.throwIfAborted();
       if (error?.code !== "ENOENT") { truncated = true; skipped++; }
     }
   };
@@ -7249,7 +7252,7 @@ export function usageSnapshotFromContributions(
 
 /**
  * Scan and aggregate (called when the extension receives usage_refresh, or directly by tests).
- * @returns snapshot (usage.activity.v1) and diagnostics; never throws (returns an empty snapshot with errors count on failure).
+ * Returns a snapshot and diagnostics. An explicit abort rejects instead of publishing partial counts.
  */
 export async function usageScanSnapshot(options: any = {}): Promise<any> {
   const now = Number(options.now) || Date.now();
@@ -7259,13 +7262,16 @@ export async function usageScanSnapshot(options: any = {}): Promise<any> {
   const maxFiles = Math.min(USAGE_MAX_FILES, Math.max(1, Math.floor(Number(options.maxFiles) || USAGE_MAX_FILES)));
   const maxFileBytes = Number(options.maxFileBytes) || USAGE_MAX_FILE_BYTES;
   const useCache = options.useCache !== false;
+  const signal: AbortSignal | undefined = options.signal;
+  signal?.throwIfAborted();
   const started = Date.now();
   const merged: UsageContribution = { days: {}, models: {} };
   const filesMeta: UsageCacheFileShape["files"] = {};
   let files = 0, parsedFiles = 0, cacheHitFiles = 0, skippedFiles = 0, errors = 0, truncated = false;
   try {
     const sources: UsageSources = options.sources || { tree: root, flat: new Map(), excluded: new Set(), incomplete: false };
-    const walk = await usageWalkJsonl(sources, maxFiles);
+    const walk = await usageWalkJsonl(sources, maxFiles, signal);
+    signal?.throwIfAborted();
     truncated = walk.truncated;
     skippedFiles = walk.skipped;
     files = walk.files.length;
@@ -7274,6 +7280,7 @@ export async function usageScanSnapshot(options: any = {}): Promise<any> {
     let slice = performance.now();
     for (const { path: file, stat, owners } of walk.files) {
       if (performance.now() - slice >= 7) { await usageYield(); slice = performance.now(); }
+      signal?.throwIfAborted();
       if (stat.size > maxFileBytes) { skippedFiles++; truncated = true; continue; }
       // The path and folder policy remain local. Changing a root or the
       // authorized projects must not reuse another directory's statistics.
@@ -7289,15 +7296,16 @@ export async function usageScanSnapshot(options: any = {}): Promise<any> {
       }
       let parsed;
       try {
-        parsed = await usageContributionOfFile(file, timezone, owners);
+        parsed = await usageContributionOfFile(file, timezone, owners, signal);
         if (!parsed) { files--; continue; }
         if (usageRevision(fs.lstatSync(file)) !== revision) { skippedFiles++; truncated = true; continue; }
-      } catch { skippedFiles++; truncated = true; continue; }
+      } catch { signal?.throwIfAborted(); skippedFiles++; truncated = true; continue; }
       parsedFiles++;
       errors += parsed.errors;
       usageMergeContribution(merged, parsed.contribution);
       filesMeta[key] = { revision, size: stat.size, errors: parsed.errors, ...parsed.contribution };
     }
+    signal?.throwIfAborted();
     if (useCache) {
       usageWriteCache(cachePath, { v: USAGE_CACHE_VERSION, generatedAt: now, timezone, files: filesMeta });
     }
@@ -7308,6 +7316,7 @@ export async function usageScanSnapshot(options: any = {}): Promise<any> {
     });
     return { snapshot, diagnostics: { files, parsedFiles, cacheHitFiles, skippedFiles, errors, truncated, scanMs: Date.now() - started, cacheHit } };
   } catch (e: any) {
+    signal?.throwIfAborted();
     try { log("usage scan failed (returning empty snapshot):", e?.message); } catch {}
     const empty = usageSnapshotFromContributions({ days: {}, models: {} }, {
       files, parsedFiles, cacheHitFiles, skippedFiles, errors: errors + 1, truncated,
@@ -11193,22 +11202,37 @@ export function bridgeRetryAuthLater(bridge: any, code: string, error: any) {
   bridge.scheduleReconnect();
 }
 
-/** P10: run a usage refresh (serialized; returns empty snapshot on scan failure; aggregate counts only). */
+/** A cancelled refresh cannot publish a partial usage cache, respond on
+ * another connection, or delay the next reader with queued work. */
 export function bridgeRefreshUsage(bridge: any, msg: any): Promise<any> {
   const requestId = typeof msg?.requestId === "string" ? msg.requestId : "";
   const deviceId = String((process.env.PI_REMOTE_DEVICE_ID || "").trim());
+  if (!bridge.authed || !bridge.connected || (msg?.deviceId && msg.deviceId !== deviceId)) return Promise.resolve();
+  const socket = bridge.ws;
+  const prior = bridge.usageReads.get(requestId);
+  if (prior && prior.socket === socket && !prior.controller.signal.aborted) return bridge.usageQueue;
+  prior?.controller.abort();
+  const controller = new AbortController();
+  const read = { deviceId, socket, controller };
+  bridge.usageReads.set(requestId, read);
+  const current = () => bridge.ws === socket && bridge.authed && bridge.connected &&
+    !controller.signal.aborted && bridge.usageReads.get(requestId) === read;
   bridge.usageQueue = bridge.usageQueue.then(async () => {
+    if (!current()) return;
     let snapshot: any = null;
     try {
-      const result = await usageScanSnapshot({ deviceId: deviceId || undefined, sources: piSessionSources(bridge) });
+      const result = await usageScanSnapshot({ deviceId: deviceId || undefined, sources: piSessionSources(bridge), signal: controller.signal });
       snapshot = result && result.snapshot;
     } catch (e: any) {
+      if (!current()) return;
       log("Usage refresh failed (returning empty snapshot):", e?.message);
     }
-    if (!bridge.authed || !bridge.connected) return;
+    if (!current()) return;
     if (!snapshot) snapshot = usageEmptySnapshot({ deviceId: deviceId || undefined });
-    try { bridge.send({ type: "usage_snapshot", deviceId, requestId, snapshot }); } catch (e: any) { log("Failed to send usage_snapshot:", e?.message); }
-  }).catch((e: any) => { log("Usage refresh queue error:", e?.message); });
+    bridge.send({ type: "usage_snapshot", deviceId, requestId, snapshot });
+  }).catch((e: any) => { log("Usage refresh queue error:", e?.message); }).finally(() => {
+    if (bridge.usageReads.get(requestId) === read) bridge.usageReads.delete(requestId);
+  });
   return bridge.usageQueue;
 }
 
@@ -11435,6 +11459,12 @@ export function bridgeHandle(bridge: any, msg: any) {
     // re-send the full snapshot so the relay can cache it and the
     // viewer can adopt the device switch truth.
     try { bridge.emitExtStatus(); } catch {}
+    return;
+  }
+  if (msg.type === "usage_cancel") {
+    const read = bridge.usageReads.get(msg.requestId);
+    if (bridge.authed && bridge.relayCaps?.has("usage.cancel") && read && read.socket === bridge.ws &&
+        read.deviceId === msg.deviceId) read.controller.abort();
     return;
   }
   if (msg.type === "usage_refresh") {
@@ -15255,7 +15285,14 @@ export function bridgeStop(bridge: any) {
   setTimeout(() => { try { ws && ws.close(); } catch {} }, 150);
 }
 
+function stopUsageReads(bridge: any) {
+  if (!bridge.usageReads) return;
+  for (const read of bridge.usageReads.values()) read.controller.abort();
+  bridge.usageReads.clear();
+}
+
 export function bridgeClearTimers(bridge: any) {
+  stopUsageReads(bridge);
   if (bridge.reconnectTimer) { clearTimeout(bridge.reconnectTimer); bridge.reconnectTimer = null; }
   bridge.clearAuthDeadline();
   if (bridge.syncTimer) { clearTimeout(bridge.syncTimer); bridge.syncTimer = null; }
@@ -15576,6 +15613,7 @@ export function bridgeClearAuthDeadline(bridge: any) {
 
 /** Current connection is gone (closed or dropped as half-open): clear per-connection state. */
 export function bridgeSocketGone(bridge: any) {
+  stopUsageReads(bridge);
   bridge.connected = false;
   bridge.authed = false;
   bridge.ws = null;
@@ -16227,6 +16265,7 @@ export class Bridge {
 
   /** P10: serial queue for usage refreshes (coalesces relay usage_refresh requests to avoid concurrent scans) */
   usageQueue: Promise<any> = Promise.resolve();
+  usageReads = new Map<string, { deviceId: string; socket: unknown; controller: AbortController }>();
 
   /** Relay responded with unknown_type(room_label): legacy relay, fall back to full room_register for renames */
   noRoomLabel = false;

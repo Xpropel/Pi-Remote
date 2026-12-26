@@ -233,7 +233,14 @@ export function bridgeStop(bridge: any) {
   setTimeout(() => { try { ws && ws.close(); } catch {} }, 150);
 }
 
+function stopUsageReads(bridge: any) {
+  if (!bridge.usageReads) return;
+  for (const read of bridge.usageReads.values()) read.controller.abort();
+  bridge.usageReads.clear();
+}
+
 export function bridgeClearTimers(bridge: any) {
+  stopUsageReads(bridge);
   if (bridge.reconnectTimer) { clearTimeout(bridge.reconnectTimer); bridge.reconnectTimer = null; }
   bridge.clearAuthDeadline();
   if (bridge.syncTimer) { clearTimeout(bridge.syncTimer); bridge.syncTimer = null; }
@@ -554,6 +561,7 @@ export function bridgeClearAuthDeadline(bridge: any) {
 
 /** Current connection is gone (closed or dropped as half-open): clear per-connection state. */
 export function bridgeSocketGone(bridge: any) {
+  stopUsageReads(bridge);
   bridge.connected = false;
   bridge.authed = false;
   bridge.ws = null;

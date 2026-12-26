@@ -28,12 +28,15 @@ pi session jsonl (local on device) -> extension aggregate scan
 |---|---|---|
 | viewer -> relay | `usage_get` | `deviceId` (required, device under this account), `requestId` (viewer-generated, echoed verbatim in response), `force?` (`true` = bypass relay cache, Settings refresh button) |
 | relay -> extension | `usage_refresh` | `deviceId`, `requestId` (relay-generated) |
+| viewer → relay, relay → extension | `usage_cancel` | Negotiated `usage.cancel` only. `deviceId` and the original `requestId` for that link |
 | extension -> relay | `usage_snapshot` | `deviceId`, `requestId?`, `snapshot` (`UsageSnapshotV1`) |
 | relay -> viewer | `usage_snapshot` | `deviceId`, `requestId?`, `available`, `reason?`, `snapshot?`, `receivedAt?`, `stale?` |
 
 - When `available=false`, `reason` ∈ `no_data | device_offline | unsupported | timeout | stale`; the UI renders an empty state with a short reason instead of throwing an error.
 - Relay cache freshness window is 5 min (`USAGE_CACHE_TTL_MS`); the relay only sends `usage_refresh` when expired or `force` is set.
   Concurrent requests for the same device coalesce into a single refresh, and all waiting viewers receive the same snapshot.
+- Leaving the usage page withdraws only its own read. Each browser shares its request among remaining consumers. The relay cancels the corresponding device operation only after its last reader leaves or the read expires. A cancellation matches both the socket and the request ID. An older extension can finish its scan, but late results cannot overwrite a newer snapshot.
+- An extension that supports `usage.cancel` stops queued work and open file reads on cancellation or socket loss. It leaves the last complete local cache intact. A new connection cannot inherit a response from a previous login. Cancellation has no effect on prompts, model calls or the open conversation.
 - **Request ID reconciliation (low-22)**: while the relay has a pending refresh, `usage_snapshot` must echo the matching
   `requestId` (`relayRequestId` sent in `usage_refresh`) to settle it. Snapshots with a missing or mismatched ID
   are treated as late/unsolicited pushes and **neither settle the request nor update the cache** (otherwise an old snapshot could overwrite a freshly triggered `force` refresh).
