@@ -1466,12 +1466,13 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             } catch { deferred(); }
             break;
           }
+          case "search_sessions":
           case "get_sessions": {
             // Synchronous read. Only the authenticated socket determines
             // scope, even when a client supplies an account in the frame.
             send(socket, sessionList(frame, {
               accountId: viewerAccount(), index, rooms, config, paged: hasCap(socket, "session.pages"),
-              changes: hasCap(socket, "session.changes"), tokens: state.tokens,
+              changes: hasCap(socket, "session.changes"), search: hasCap(socket, "session.search"), tokens: state.tokens,
             }), config);
             break;
           }

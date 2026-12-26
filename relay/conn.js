@@ -83,7 +83,7 @@ function attachCommon(ws, config, handlers) {
       if (state.tokens < cost) {
         const type = parsedMessage?.type;
         const read = state.authed && ((type === "list_rooms" && hasCap(ws, "room.delta")) ||
-          ((type === "get_sessions" || type === "usage_get") && hasCap(ws, "session.pages")));
+          ((type === "get_sessions" || type === "search_sessions" || type === "usage_get") && hasCap(ws, "session.pages")));
         const id = parsedMessage?.id ?? (read && type === "usage_get" ? parsedMessage.requestId : undefined);
         const error = errorFrame("rate_limited", "Too many requests", {
           id: typeof id === "string" ? id : undefined,

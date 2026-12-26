@@ -61,21 +61,58 @@ function publicRow(row, view, paged) {
   };
 }
 
+// Search the visible index from an ordinary page boundary or an earlier
+// match cursor. Keep neither query strings nor extra result caches. Even
+// when no rows match, one request has a bounded number of rows to inspect.
+function matchPage(view, response, needle, start, limit, budget, fail) {
+  const { rows, revision } = view;
+  const sessions = [];
+  const page = { ...response, type: "session_matches", revision, sessions };
+  const end = Math.min(rows.length, start + limits.sessionScanMax);
+  let bytes = Buffer.byteLength(JSON.stringify({ ...page, truncated: false, nextCursor: revision + "." + rows.length }));
+  const includes = value => typeof value === "string" && value.toLowerCase().includes(needle);
+  let i = start, chars = 0;
+  for (; i < end; i++) {
+    const row = rows[i];
+    // A few unusually long previews can otherwise occupy the event loop
+    // for far longer than an ordinary 8k-row scan. Always advance one row.
+    chars += (row.name?.length || 0) + (row.cwd?.length || 0) + (row.firstMessage?.length || 0);
+    if (i > start && chars > limits.sessionScanChars) break;
+    if (!includes(row.name) && !includes(canonicalCwd(row.cwd || "", view.platform)) &&
+        (row.firstMessageEnc || !includes(row.firstMessage))) continue;
+    if (sessions.length >= limit) break;
+    const entry = publicRow(row, view, true);
+    bytes += Buffer.byteLength(JSON.stringify(entry)) + (sessions.length ? 1 : 0);
+    if (bytes > budget) {
+      if (!sessions.length) return fail("payload_too_large");
+      break;
+    }
+    sessions.push(entry);
+  }
+  const truncated = i < rows.length;
+  return { ...page, truncated, nextCursor: truncated ? revision + "." + i : null };
+}
+
 // Only page when both ends opted in. Filter pending removals BEFORE
 // slicing even on the legacy path so they cannot displace visible rows.
-function sessionList(frame, { accountId, index, rooms, config, paged, changes, tokens }) {
+function sessionList(frame, { accountId, index, rooms, config, paged, changes, search, tokens }) {
   const id = frame.id ? String(frame.id) : null;
   const deviceId = typeof frame.deviceId === "string" ? frame.deviceId.trim() : "";
   const fail = (code, message) => errorFrame(code, message, { id, deviceId });
   if (!deviceId) return fail("no_device");
   const max = config.maxSessionsListed || limits.sessionPageMax;
-  const limit = paged && frame.limit !== undefined ? frame.limit : limits.sessionPageMax;
+  const searching = frame.type === "search_sessions";
+  if (searching && (!paged || !search)) return fail("unsupported");
+  const cap = searching ? limits.sessionMatchesMax : limits.sessionPageMax;
+  const limit = paged && frame.limit !== undefined ? frame.limit : cap;
+  if (searching && (typeof frame.query !== "string" || frame.query.length > limits.sessionSearchChars || !frame.query.trim() ||
+      frame.ifRevision !== undefined || frame.loaded !== undefined)) return fail("bad_args");
   let cursor = null;
   const history = paged && changes && rooms.sessionChanges;
   if (paged) {
     if (history && frame.loaded !== undefined && (frame.ifRevision === undefined ||
         !Number.isSafeInteger(frame.loaded) || frame.loaded <= 0)) return fail("bad_args");
-    if (deviceId.length > 256 || !Number.isSafeInteger(limit) || limit < 1 || limit > limits.sessionPageMax ||
+    if (deviceId.length > 256 || !Number.isSafeInteger(limit) || limit < 1 || limit > cap ||
         (frame.ifRevision !== undefined && (typeof frame.ifRevision !== "string" || !REVISION.test(frame.ifRevision))) ||
         (frame.cursor !== undefined && (frame.ifRevision !== undefined || typeof frame.cursor !== "string" ||
           !(cursor = CURSOR.exec(frame.cursor))))) return fail("bad_args");
@@ -98,6 +135,7 @@ function sessionList(frame, { accountId, index, rooms, config, paged, changes, t
     const page = end => ({ ...response, revision, total, truncated: end < total, nextCursor: end < total ? revision + "." + end : null });
     const unchanged = paged && frame.ifRevision === revision;
     const budget = config.viewerMaxBufferBytes || Infinity;
+    if (searching) return matchPage(view, response, frame.query.trim().toLowerCase(), start, count, budget, fail);
     if (unchanged && view.pageEnds.has(count)) {
       if (history && frame.loaded <= total) history.remember(accountId, deviceId, view, frame.loaded);
       return { ...page(view.pageEnds.get(count)), unchanged: true };
@@ -135,7 +173,7 @@ function sessionList(frame, { accountId, index, rooms, config, paged, changes, t
     if (!start) view.pageEnds.set(count, end);
     return { ...page(end), ...(unchanged ? { unchanged: true } : { sessions }) };
   } catch (error) {
-    log("get_sessions failed:", error.message);
+    log("Session index read failed:", error.message);
     return fail("server_error", "Failed to read session list");
   }
 }

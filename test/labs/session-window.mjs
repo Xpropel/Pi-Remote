@@ -9,6 +9,14 @@ const { relay, populate, connect, close } = await openDataRelay()
 try {
   const rows = sessionRows(6301)
   populate(rows)
+  const lookup = await connect(["session.pages", "session.search"])
+  const recent = await lookup.query({ limit: 100 })
+  const target = await lookup.query({ type: "search_sessions", query: rows.at(-1).name, cursor: recent.nextCursor })
+  assert.equal(target.type, "session_matches")
+  assert.deepEqual(target.sessions.map(row => row.id), [rows.at(-1).id])
+  assert.equal(target.nextCursor, null)
+  const search = { initialRows: recent.sessions.length, matchReplies: 1, matches: target.sessions.length,
+    bytes: Buffer.byteLength(JSON.stringify(target)) }
   async function reader(changes) {
     const client = await connect(changes ? ["session.pages", "session.changes"] : ["session.pages"])
     const loader = new SessionPageLoader()
@@ -54,5 +62,5 @@ try {
   assert.equal(changes.frames, 1)
   assert.equal(pages.retries, 0)
   assert.equal(changes.retries, 0)
-  console.log(JSON.stringify({ unit: "uncompressed session_list JSON bytes", pages, changes }, null, 2))
+  console.log(JSON.stringify({ unit: "uncompressed JSON response bytes", search, pages, changes }, null, 2))
 } finally { await close() }

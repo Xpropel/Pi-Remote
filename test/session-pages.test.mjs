@@ -307,3 +307,92 @@ test("only paged readers near the connection budget receive a bounded refill hin
   assert.equal(query(0, { config: { ...config, rateBurst: 1 } }).nextReadAfterMs, 50)
   assert.ok(!("nextReadAfterMs" in query(0, { paged: false })))
 })
+
+const searchCaps = [...activeCaps, "session.search"]
+test("a targeted search crosses 63 pages without growing the browser's normal session window", async t => {
+  const { rows, relay, connect, populate, viewer } = await setup(t, 6301)
+  populate([{ id: "foreign", name: "Notes for session 6300" }], 0, "pc", "another-account")
+  const { query } = await connect(searchCaps)
+  const first = await query({ limit: 100 })
+  const request = { type: "search_sessions", cursor: first.nextCursor, query: "  NOTES FOR SESSION 6300 " }
+  const found = await query({ ...request, accountId: "another-account" })
+  assert.equal(found.type, "session_matches")
+  assert.equal(found.revision, first.revision)
+  assert.equal(found.truncated, false)
+  assert.equal(found.nextCursor, null)
+  assert.deepEqual(found.sessions.map(r => r.id), [rows.at(-1).id])
+  assert.ok(!("query" in found))
+  assert.ok(Buffer.byteLength(JSON.stringify(found)) < 800)
+  assert.equal(relay.rooms.sessionChanges.count, 100)
+  assert.equal((await query({ cursor: first.nextCursor, limit: 100 })).sessions[0].id, rows[100].id)
+  assert.equal((await viewer.query(request)).code, "unsupported")
+  assert.equal((await (await connect(["session.search"])).query(request)).code, "unsupported")
+  for (const invalid of [{ query: null }, { query: "  " }, { query: "x".repeat(101) }, { limit: 41 },
+    { ifRevision: first.revision, cursor: undefined }, { loaded: 10 }, { cursor: "bad" }]) {
+    const bad = await query({ ...request, ...invalid })
+    assert.equal(bad.code, "bad_args")
+    assert.equal(bad.deviceId, "pc")
+  }
+  relay.index.applyManifest("admin", "pc", { updatedAt: 100001, sessions: [{ ...rows[0], name: "Changed" }] })
+  assert.equal((await query(request)).code, "stale_cursor")
+  assert.equal((await query({ ...request, cursor: undefined })).sessions.length, 1)
+})
+
+test("metadata search respects cleanup, sealed previews, Unicode and transport-sized continuations", async t => {
+  const { relay, connect, populate } = await setup(t, 0, { viewerMaxBufferBytes: 4100 })
+  const rows = sessionRows(43).map((r, i) => ({
+    ...r, name: i === 0 ? "Other" : "资料 [a.*] ".repeat(42),
+    ...(i === 0 ? { firstMessage: null, firstMessageEnc: { enc: 1, ct: "RU5W" } } : {}),
+  }))
+  populate(rows)
+  const { query } = await connect(searchCaps)
+  const search = (text, cursor) => query({ type: "search_sessions", query: text, cursor })
+  assert.deepEqual((await search("RU5W")).sessions, [])
+  assert.deepEqual((await search("file-not-present")).sessions, [])
+  assert.ok((await search("/WORK/PROJECT-2")).sessions.length)
+  assert.equal((await search("review THE latest")).sessions[0].id, rows[1].id)
+  assert.ok(relay.rooms.cleanup.begin("admin", "pc", [rows[4].id]))
+  const ids = []
+  let cursor
+  do {
+    const reply = await search("资料 [A.*]", cursor)
+    assert.equal(reply.type, "session_matches")
+    assert.ok(Buffer.byteLength(JSON.stringify(reply)) <= 4100)
+    assert.ok(reply.sessions.length > 0)
+    ids.push(...reply.sessions.map(s => s.id))
+    assert.ok(ids.length <= rows.length)
+    cursor = reply.nextCursor
+  } while (cursor)
+  assert.deepEqual(ids, rows.slice(1).filter(row => row !== rows[4]).map(row => row.id))
+  assert.equal(relay.rooms.sessionChanges.count, 0)
+  assert.ok(relay.rooms.cleanup.finish("pc", [rows[4].id], "admin"))
+})
+
+test("a sparse search advances through a bounded empty page", async t => {
+  const { connect, rows } = await setup(t, 8200)
+  const { query } = await connect(searchCaps)
+  const frame = { type: "search_sessions", query: "Notes for session 8199" }
+  const first = await query(frame)
+  assert.deepEqual(first.sessions, [])
+  assert.equal(first.truncated, true)
+  assert.ok(first.nextCursor)
+  const end = await query({ ...frame, cursor: first.nextCursor })
+  assert.equal(end.sessions[0].id, rows.at(-1).id)
+  assert.equal(end.nextCursor, null)
+})
+
+test("the search work limit advances across large unmatched previews without skipping the first hit", async t => {
+  const { relay, connect } = await setup(t, 0)
+  const rows = sessionRows(6).map((row, i) => ({
+    ...row, firstMessage: i === 5 ? "Final phrase" : "a".repeat(1024 * 1024),
+  }))
+  assert.ok(relay.index.applyManifest("admin", "pc", { updatedAt: 100002, sessions: rows }).ok)
+  const { query } = await connect(searchCaps)
+  const find = { type: "search_sessions", query: "Final phrase" }
+  const first = await query(find)
+  assert.deepEqual(first.sessions, [])
+  assert.ok(first.nextCursor)
+  const final = await query({ ...find, cursor: first.nextCursor })
+  assert.deepEqual(final.sessions.map(s => s.id), [rows[5].id])
+  assert.equal(final.nextCursor, null)
+})
