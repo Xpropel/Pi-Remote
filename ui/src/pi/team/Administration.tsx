@@ -7,7 +7,7 @@ import { roleLabel } from "./labels"
 import { useTeamData, type Channel } from "./useTeam"
 
 type Device = Roster["projects"][number]
-type Action = { type: "edit" | "reset"; member: Entry } | { type: "revoke" | "renew"; project: Device } | { type: "invite" | "register" }
+type Action = { type: "edit" | "reset"; member: Entry } | { type: "revoke" | "renew" | "replace"; project: Device } | { type: "invite" | "register" }
 type Draft = { action: Action; snapshot: Roster }
 
 const labels: Record<Right, string> = {
@@ -16,7 +16,7 @@ const labels: Record<Right, string> = {
 }
 const titles = {
   edit: t("Edit member"), reset: t("Reset login key"), revoke: t("Revoke project"), renew: t("New enrollment code"),
-  invite: t("Invite member"), register: t("Register project"),
+  invite: t("Invite member"), register: t("Register project"), replace: t("Replace device"),
 }
 function status(m: Entry) {
   if (!m.active) return t("Disabled")
@@ -88,6 +88,7 @@ export function Administration({ client, self, channel }: { client: TeamClient; 
                     <span className="pt-symbol"><Monitor size={19} /></span>
                     <span><strong><bdi>{project.name}</bdi></strong><small><bdi>{project.device}</bdi> · {projectStatus(project)}</small></span>
                   </div>
+                  {project.enrolled && <button className="pt-link" onClick={() => open({ type: "replace", project })}>{titles.replace}</button>}
                   {!project.enrolled && <button className="pt-link" onClick={() => open({ type: "renew", project })}>{titles.renew}</button>}
                   <button className="pt-link danger" onClick={() => open({ type: "revoke", project })}>{t("Revoke")}</button>
                 </div>
@@ -168,6 +169,9 @@ function Editor({ client, draft, self, latest, close, completed }: {
         case "invite": completed(await client.call("invites", { ...guard, name })); break
         case "register": completed(await client.call("projects", { ...guard, name, device })); break
         case "revoke": completed(await client.call("projects/" + action.project.id, guard, "DELETE")); break
+        case "replace": completed(await client.call("projects/" + action.project.id + "/reset-host", {
+          ...guard, revision: action.project.revision,
+        })); break
         case "renew": completed(await client.call("projects/" + action.project.id + "/renew", guard)); break
       }
     } catch (err) { setError(describe(err)); setProof(""); setBusy(false) }
@@ -222,6 +226,7 @@ function Editor({ client, draft, self, latest, close, completed }: {
           </>
         )}
         {action.type === "reset" && <p>{t("The old key, open sessions and previous invitation will stop working. The member must claim a new key.")}</p>}
+        {action.type === "replace" && <p>{t("Keep the conversations and issue a new enrollment code. This disconnects the old device, stops pending work and removes shared files and project access. Grant access again after enrollment.")}</p>}
         {action.type === "revoke" && <p>{t("This disconnects the device and removes all project access. Running work may already have reached Pi.")}</p>}
         {member && (review || !edit) && <div>
           <p>{tpl`Running ${member.running} · Pending ${member.queued}`}</p>
@@ -247,7 +252,7 @@ const auditLabels: Record<string, string> = {
   invite: t("Member invited"), permissions: t("Permissions changed"), disable: t("Member disabled"),
   reset_key: t("Login key reset"), recovery: t("Administrator recovered"), restore: t("Backup restored"),
   register_project: t("Project registered"), enroll: t("Device enrolled"), revoke_project: t("Project revoked"),
-  renew_registration: titles.renew, host_grant: t("Access granted by device owner"),
+  reset_host: t("Device replaced"), renew_registration: titles.renew, host_grant: t("Access granted by device owner"),
   create_session: t("Session created"), delete_session: t("Session deleted"), schedule: t("Scheduled"),
   queue: t("Queued"), dispatch: t("Sent to Pi"), failed: t("Failed"), interrupted: t("Interrupted"),
   done: t("Completed"), approve: t("Approved"), reject: t("Rejected"), dismiss: t("Dismissed"), cancel: t("Canceled"),

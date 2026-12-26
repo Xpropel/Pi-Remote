@@ -49,16 +49,36 @@ class Projects extends Membership {
       return { id, name: p.name, device: p.device, ...this.issueCode(actor.id, id, "enrollment") };
     });
   }
+  resetHost(actor, id, body) {
+    exact(body, ["version", "proof", "revision"]);
+    return this.db.write(() => {
+      this.guard(actor, body);
+      // A replacement machine can read prior conversations. Require fresh
+      // administrator proof even on servers with optional proof elsewhere.
+      this.verify(actor, body.proof);
+      const p = this.db.one("SELECT * FROM projects WHERE id=? AND active=1 AND host_hash IS NOT NULL", id);
+      check(p, "missing", 404);
+      check(body.revision === p.revision, "conflict", 409);
+      this.unbind(id, false);
+      this.bump();
+      this.db.audit(actor.id, "reset_host", id);
+      return { id, name: p.name, device: p.device, ...this.issueCode(actor.id, id, "enrollment") };
+    });
+  }
+  unbind(id, revoke) {
+    check(this.db.run("UPDATE projects SET host_hash=NULL,active=?,revision=revision+1 WHERE id=? AND active=1",
+      revoke ? 0 : 1, id).changes, "missing", 404);
+    this.db.run("DELETE FROM invitations WHERE subject=?", id);
+    this.db.run("DELETE FROM grants WHERE project=?", id);
+    this.db.run("DELETE FROM files WHERE project=?", id);
+    this.db.run(`UPDATE jobs SET state=CASE WHEN state='running' THEN 'interrupted' ELSE 'blocked' END,prompt=''
+      WHERE project=? AND state IN ('queued','approval','running')`, id);
+  }
   removeProject(actor, id, body) {
     exact(body, ["version","proof"]);
     return this.db.write(() => {
       this.guard(actor, body);
-      check(this.db.run("UPDATE projects SET host_hash=NULL,active=0,revision=revision+1 WHERE id=? AND active=1", id).changes, "missing", 404);
-      this.db.run("DELETE FROM invitations WHERE subject=?", id);
-      this.db.run("DELETE FROM grants WHERE project=?", id);
-      this.db.run("DELETE FROM files WHERE project=?", id);
-      this.db.run(`UPDATE jobs SET state=CASE WHEN state='running' THEN 'interrupted' ELSE 'blocked' END,prompt=''
-        WHERE project=? AND state IN ('queued','approval','running')`, id);
+      this.unbind(id, true);
       this.bump();
       this.db.audit(actor.id, "revoke_project", id);
       return {};
@@ -70,10 +90,10 @@ class Projects extends Membership {
       JOIN members m ON m.id=i.issuer WHERE i.hash=? AND i.kind='enrollment' AND i.expires>?
       AND p.active=1 AND p.host_hash IS NULL AND m.active=1 AND m.role='admin' AND m.key_hash IS NOT NULL`, hash, Date.now());
     check(p, "bad_invite", 401);
-    return { ...projectInfo(p), operator: p.operator };
+    return { ...projectInfo(p), operator: p.operator, stagedEnrollment: true };
   }
   enroll(body) {
-    exact(body, ["code","project","approval","files","grant"]);
+    exact(body, ["code","project","approval","files","grant","hostKey"]);
     check(typeof body.approval === "boolean");
     return this.db.write(() => {
       const ticket = this.redeem("enrollment", body.code);
@@ -81,7 +101,10 @@ class Projects extends Membership {
       const project = this.db.one("SELECT * FROM projects WHERE id=? AND active=1 AND host_hash IS NULL", ticket.subject);
       check(project, "bad_invite", 401);
       const files = sharedFiles(body.files ?? []);
-      const key = issue("host", this.id);
+      // New clients durably stage a random key before committing. Retain
+      // server-issued keys for existing clients using the original protocol.
+      const key = body.hostKey === undefined ? issue("host", this.id) : body.hostKey;
+      check(secretHash("host", this.id, key), "invalid_host");
       this.db.run("UPDATE projects SET host_hash=?,approval=? WHERE id=?", digest(key), Number(body.approval), project.id);
       for (const file of files) {
         this.db.run("INSERT INTO files VALUES(?,?,?,?)", opaqueId(), project.id, file.name, file.content);
@@ -97,7 +120,7 @@ class Projects extends Membership {
       }
       this.bump();
       this.db.audit(null, "enroll", project.id);
-      return { key, project: { ...projectInfo(project), approval: body.approval } };
+      return { ...(body.hostKey === undefined ? { key } : {}), project: { ...projectInfo(project), approval: body.approval } };
     });
   }
   host(key) {

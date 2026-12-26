@@ -1,5 +1,8 @@
 /** Simplified Chinese UI message catalog keyed by English source string. */
 export const ZH_CN: Record<string, string> = {
+  "Replace device": "更换设备",
+  "Device replaced": "已更换设备",
+  "Keep the conversations and issue a new enrollment code. This disconnects the old device, stops pending work and removes shared files and project access. Grant access again after enrollment.": "保留对话并生成新的登记码。旧设备将断开，待处理任务将停止，共享文件和项目授权将清除。登记后请重新授权。",
   "Account enabled": "启用账号",
   "Connection lost. Reconnecting to your team…": "连接已断开，正在重新连接团队…",
   "This includes work the member approved for others. A stop request cannot undo work already performed.": "包含这位成员为他人审批的任务。请求停止无法撤销已执行的操作。",

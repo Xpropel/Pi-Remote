@@ -282,6 +282,13 @@ function route(store, live, limiter, req, url, body, context) {
     return result;
   }
   if (action === "POST join") return policy(store.join(body));
+  if (action === "POST host/check") {
+    check(req.headers.origin === undefined, "forbidden", 403);
+    exact(body, ["key", "project"]);
+    const host = store.host(body.key);
+    check(host.id === body.project, "bad_key", 401);
+    return { id: host.id };
+  }
   if (action === "POST host/inspect" || action === "POST host/enroll") {
     check(req.headers.origin === undefined, "forbidden", 403);
     if (path === "host/enroll") return policy(store.enroll(body));
@@ -332,6 +339,7 @@ function route(store, live, limiter, req, url, body, context) {
       if (method === "GET") return { ...store.overview(actor, target), pending: store.pending(actor, target) };
       if (method === "DELETE") return policy(store.removeProject(actor, target, body));
     }
+    if (method === "POST" && operation === "reset-host" && child === undefined) return policy(store.resetHost(actor, target, body));
     if (method === "POST" && operation === "renew" && child === undefined) return policy(store.renewProject(actor, target, body));
     if (method === "GET" && operation === "files" && /^[a-f0-9]{32}$/.test(child)) return store.file(actor, target, child);
     if (method === "POST" && operation === "sessions" && child === undefined) return update(target, store.start(actor, target, body));
@@ -420,7 +428,7 @@ async function startTeamServer({ dir, host = "127.0.0.1", port = 8443, tls, publ
         check(["GET","POST","PATCH","DELETE"].includes(req.method), "method", 405);
         check([...url.searchParams.keys()].every(key => key === "before" && req.method === "GET"));
         const actionPath = url.pathname.slice(api.length);
-        const isLoginSurface = ["login","join","host/inspect","host/enroll"].includes(actionPath);
+        const isLoginSurface = ["login","join","host/inspect","host/enroll","host/check"].includes(actionPath);
         if (isLoginSurface) check(!limiter.blocked("login", address), "slow_down", 429);
         const limit = actionPath === "host/enroll" ? 2400 * 1024 : 200 * 1024;
         const body = req.method === "GET" ? null : await readBody(req, limit);

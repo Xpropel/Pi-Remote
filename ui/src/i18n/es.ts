@@ -1,5 +1,8 @@
 /** Spanish UI message catalog keyed by English source string. */
 export const ES: Record<string, string> = {
+  "Replace device": "Reemplazar dispositivo",
+  "Device replaced": "Dispositivo reemplazado",
+  "Keep the conversations and issue a new enrollment code. This disconnects the old device, stops pending work and removes shared files and project access. Grant access again after enrollment.": "Se conservarán las conversaciones y se emitirá un nuevo código de registro. Se desconectará el dispositivo anterior, se detendrán las tareas pendientes y se eliminarán los archivos compartidos y los permisos del proyecto. Vuelve a conceder acceso después del registro.",
   "Account enabled": "Cuenta activa",
   "Connection lost. Reconnecting to your team…": "Conexión perdida. Reconectando al equipo…",
   "This includes work the member approved for others. A stop request cannot undo work already performed.": "Se incluyen las tareas aprobadas para otros. Pedir que se detengan no deshace acciones ya realizadas.",

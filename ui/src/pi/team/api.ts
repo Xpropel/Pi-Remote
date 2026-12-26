@@ -3,7 +3,7 @@ import { t } from "../../i18n/index.ts"
 import { hasTeamCredential } from "../../relay/relayEndpoint.ts"
 
 export type Member = { id: string; name: string; role: "admin" | "member"; revision: number }
-export type Project = { id: string; device: string; name: string; online: boolean; approval: boolean }
+export type Project = { id: string; revision: number; device: string; name: string; online: boolean; approval: boolean }
 export type Granted = Project & { bits: number }
 export type Self = { team: { id: string; name: string }; member: Member; projects: Granted[] }
 export type Entry = Member & {

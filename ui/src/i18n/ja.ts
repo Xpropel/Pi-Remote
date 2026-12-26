@@ -1,5 +1,8 @@
 /** Japanese UI message catalog keyed by English source string. */
 export const JA: Record<string, string> = {
+  "Replace device": "デバイスを交換",
+  "Device replaced": "デバイスを交換しました",
+  "Keep the conversations and issue a new enrollment code. This disconnects the old device, stops pending work and removes shared files and project access. Grant access again after enrollment.": "会話を保持して新しい登録コードを発行します。古いデバイスの接続を切り、保留中のタスクを停止し、共有ファイルとプロジェクトのアクセス権を削除します。登録後にアクセス権を再設定してください。",
   "Account enabled": "アカウントを有効にする",
   "Connection lost. Reconnecting to your team…": "接続が切れました。チームに再接続しています…",
   "This includes work the member approved for others. A stop request cannot undo work already performed.": "他の人のために承認した作業も含みます。停止を要求しても実行済みの操作は取り消せません。",

@@ -3,7 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { WebSocket } = require("ws");
-const { check, TeamError, secretHash, opaqueId } = require("./access");
+const { check, TeamError, secretHash, opaqueId, issue, digest } = require("./access");
 const { privateDir } = require("./database");
 const { sharedFiles, FILE_LIMIT } = require("./projects");
 const { serverOrigin } = require("./server");
@@ -53,40 +53,92 @@ async function contact(base, route, body) {
     ...(body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
   });
   const result = await res.json();
-  check(res.ok, ["bad_invite","slow_down"].includes(result.error) ? result.error : "registration_failed");
+  check(res.ok, ["bad_invite","slow_down","bad_key"].includes(result.error) ? result.error : "registration_failed");
   return result;
+}
+
+function syncFolder(dir) {
+  if (process.platform === "win32") return;
+  const fd = fs.openSync(dir, "r");
+  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+}
+
+function writePrivate(file, value) {
+  fs.writeFileSync(file, JSON.stringify(value) + "\n", { flag: "wx", mode: 0o600, flush: true });
+  syncFolder(path.dirname(file));
+}
+
+async function confirmed(base, pending) {
+  try {
+    const result = await contact(base, "host/check", { project: pending.project, key: pending.key });
+    return result.id === pending.project;
+  } catch (error) {
+    if (error.code === "bad_key") return false;
+    throw new TeamError("enrollment_pending");
+  }
 }
 
 async function enrollHost({ server, dir, code, root, share = [], approval = false, grantOwner = false, confirm }) {
   const base = serverOrigin(server);
   const info = await contact(base, "info");
-  check(info.mode === "team" && info.version === 1 && /^[a-f0-9]{32}$/.test(info.id) &&
-    secretHash("enrollment", info.id, code), "wrong_team");
+  const ticket = secretHash("enrollment", info.id, code);
+  check(info.mode === "team" && info.version === 1 && /^[a-f0-9]{32}$/.test(info.id) && ticket, "wrong_team");
+  // Nothing is published until the operator confirms. Only the matching
+  // private directory can resume an interrupted transaction.
+  const folder = fs.existsSync(dir) ? privateDir(dir) : path.resolve(dir);
+  const stage = path.join(folder, "host.pending.json");
+  const config = path.join(folder, "host.json");
+  const agent = path.join(folder, "pi");
+  const settings = path.join(agent, "settings.json");
+  const activate = id => {
+    check(!fs.existsSync(config), "host_dir_in_use");
+    fs.renameSync(stage, config);
+    syncFolder(folder);
+    return { agent, project: id };
+  };
+  let pending;
+  if (fs.existsSync(stage)) {
+    check(!fs.existsSync(config), "host_dir_in_use");
+    pending = JSON.parse(readPrivate(stage));
+    check(pending.server === base && pending.team === info.id && pending.ticket === ticket &&
+      /^[a-f0-9]{32}$/.test(pending.project) && secretHash("host", info.id, pending.key), "host_dir_in_use");
+    if (await confirmed(base, pending)) return activate(pending.project);
+  }
   const project = await contact(base, "host/inspect", { code });
   check(/^[a-f0-9]{32}$/.test(project.id), "wrong_team");
   const files = collect(root, share);
+  const request = { project: project.id, code, approval, files,
+    grant: grantOwner ? { name: project.operator, bits: 127 } : undefined };
+  const fingerprint = digest(JSON.stringify(request));
+  if (pending) check(pending.project === project.id && pending.fingerprint === fingerprint, "host_dir_in_use");
   check(await confirm({ team: info.name, server: base, project, files: files.map(f => f.name), approval, grantOwner }), "not_confirmed");
-  const folder = privateDir(dir);
-  check(!fs.readdirSync(folder).length, "host_dir_in_use");
-  const config = path.join(folder, "host.json");
-  const fd = fs.openSync(config, "wx", 0o600);
-  try {
-    const result = await contact(base, "host/enroll", {
-      project: project.id, code, approval, files,
-      grant: grantOwner ? { name: project.operator, bits: 127 } : undefined,
-    });
-    check(result.project?.id === project.id && secretHash("host", info.id, result.key), "wrong_team");
-    fs.writeFileSync(fd, JSON.stringify({ server: base, team: info.id, project: project.id, key: result.key }));
-    fs.fsyncSync(fd);
-  } catch (err) {
-    fs.closeSync(fd);
-    fs.unlinkSync(config);
-    throw err;
+  privateDir(folder);
+  if (!pending) {
+    check(!fs.readdirSync(folder).length, "host_dir_in_use");
+    privateDir(agent);
+    writePrivate(settings, { cacheWarming: "off", retry: { enabled: false } });
+    if (!project.stagedEnrollment) {
+      // Earlier servers issue their key in the final response.
+      const result = await contact(base, "host/enroll", request);
+      check(result.project?.id === project.id && secretHash("host", info.id, result.key), "wrong_team");
+      writePrivate(config, { server: base, team: info.id, project: project.id, key: result.key });
+      return { agent, project: project.id };
+    }
+    pending = { server: base, team: info.id, project: project.id, key: issue("host", info.id), ticket, fingerprint };
+    writePrivate(stage, pending);
   }
-  fs.closeSync(fd);
-  const agent = privateDir(path.join(folder, "pi"));
-  fs.writeFileSync(path.join(agent, "settings.json"), JSON.stringify({ cacheWarming: "off", retry: { enabled: false } }) + "\n", { mode: 0o600, flag: "wx" });
-  return { agent, project: project.id };
+  try {
+    const result = await contact(base, "host/enroll", { ...request, hostKey: pending.key });
+    check(result.project?.id === pending.project, "wrong_team");
+  } catch (error) {
+    // A transport error can arrive after SQLite committed the enrollment.
+    // Check ownership without consuming the invitation a second time.
+    if (!await confirmed(base, pending)) {
+      if (error instanceof TeamError) throw error;
+      throw new TeamError("enrollment_pending");
+    }
+  }
+  return activate(pending.project);
 }
 
 function startHost({ dir, model, log = () => {}, execute, onStop = () => {} }) {

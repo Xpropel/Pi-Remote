@@ -388,3 +388,79 @@ test("one-sided TCP loss lets the same process resume but never admits a second 
   const pending = (await f.owner.call("projects/" + project.id)).pending;
   assert.equal(pending.find(job => job.id === first.id).state, "interrupted");
 });
+
+test("enrollment survives a lost commit reply and a failed confirmation without consuming a second ticket", async t => {
+  const { once } = require("node:events");
+  const http = require("node:http");
+  const f = await service(t);
+  const ticket = await f.owner.call("projects", { ...await f.owner.guard(), name:"Docs", device:"Desk" });
+  const dir = path.join(f.root,"recovery");
+  let commits = 0, checks = 0;
+  const proxy = http.createServer(async (req, res) => {
+    const bytes = [];
+    for await (const chunk of req) bytes.push(chunk);
+    const r = await fetch(f.base + req.url, { method:req.method, headers:{"Content-Type":"application/json"},
+      body:bytes.length ? Buffer.concat(bytes) : undefined });
+    const data = await r.text();
+    if (req.url.endsWith("/host/enroll") && r.ok) { commits++; return res.destroy(); }
+    if (req.url.endsWith("/host/check") && ++checks === 1) return res.destroy();
+    res.writeHead(r.status, {"Content-Type":"application/json"});
+    res.end(data);
+  });
+  proxy.listen(0,"127.0.0.1");
+  await once(proxy,"listening");
+  cleanup(t, () => new Promise(resolve => { proxy.closeAllConnections(); proxy.close(resolve); }));
+  const settings = {dir, server:"http://127.0.0.1:" + proxy.address().port, code:ticket.code, root:f.root, grantOwner:true, confirm:()=>true};
+  await assert.rejects(enrollHost(settings), {code:"enrollment_pending"});
+  assert.equal(commits,1);
+  const stage = path.join(dir,"host.pending.json");
+  assert(!fs.readFileSync(stage,"utf8").includes(ticket.code));
+  assert(!fs.existsSync(path.join(dir,"host.json")));
+  await assert.rejects(enrollHost({...settings,server:f.base}), {code:"host_dir_in_use"});
+  const result = await enrollHost(settings);
+  assert.equal(result.project,ticket.id);
+  assert.equal(commits,1);
+  assert(!fs.existsSync(stage));
+  const {key} = JSON.parse(fs.readFileSync(path.join(dir,"host.json")));
+  const live = await f.connect(key,true);
+  assert.equal(live.ready.project,ticket.id);
+});
+
+test("replacing an enrolled host requires fresh administrator proof and preserves only project history", async t => {
+  const f = await service(t);
+  const p = await f.project("Office");
+  const thread = await f.owner.call("projects/" + p.id + "/sessions", {title:"Keep"});
+  const path = "sessions/" + thread.id;
+  const guest = await f.member("Guest");
+  await f.owner.edit(guest.member.id,{[p.id]:3});
+  const reader = await f.login(guest.key);
+  const host = await f.connect(p.key,true);
+  const send = message => f.owner.call(path + "/messages", {request:randomUUID(),message});
+  const first = await send("past");
+  await host.wait("offer");
+  host.send({type:"claim",id:first.id});
+  await host.wait("run");
+  host.send({type:"result", id:first.id, state:"done", text:"kept"});
+  await until(async () => (await reader.call(path)).messages.length === 2);
+  await send("queued");
+  const reset = "projects/" + p.id + "/reset-host";
+  const body = {...await f.owner.guard(),revision:p.revision};
+  await f.owner.call(reset,{...body,proof:undefined},403);
+  await reader.call(reset,{...body,proof:reader.key},403);
+  await f.owner.call(reset,{...body,revision:p.revision+1},409);
+  const replacement = await f.owner.call(reset,body);
+  assert.equal(await host.closed,4001);
+  await reader.call(path,null,404);
+  const enrolled = await f.anonymous("host/enroll",{code:replacement.code,project:p.id,approval:false,
+    grant:{name:"Owner",bits:127},files:[]});
+  assert.equal(enrolled.project.id,p.id);
+  await reader.call(path,null,404);
+  const project = await f.owner.call("projects/"+p.id);
+  assert.deepEqual(project.files,[]);
+  assert.deepEqual(project.pending,[]);
+  assert.deepEqual((await f.owner.call(path)).messages.map(m=>m.body),["past","kept"]);
+  await f.anonymous("host/check",{key:p.key,project:p.id},401);
+  const newPeer = await f.connect(enrolled.key,true);
+  const next = await send("next");
+  assert.equal((await newPeer.wait("offer")).id,next.id);
+});

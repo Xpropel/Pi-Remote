@@ -1,5 +1,8 @@
 /** Korean UI message catalog keyed by English source string. */
 export const KO: Record<string, string> = {
+  "Replace device": "기기 교체",
+  "Device replaced": "기기 교체됨",
+  "Keep the conversations and issue a new enrollment code. This disconnects the old device, stops pending work and removes shared files and project access. Grant access again after enrollment.": "대화를 유지하고 새 등록 코드를 발급합니다. 기존 기기의 연결이 끊기고 대기 중인 작업이 중지되며 공유 파일과 프로젝트 접근 권한이 삭제됩니다. 등록 후 권한을 다시 부여하세요.",
   "Account enabled": "계정 활성화",
   "Connection lost. Reconnecting to your team…": "연결이 끊어졌습니다. 팀에 다시 연결하는 중…",
   "This includes work the member approved for others. A stop request cannot undo work already performed.": "다른 멤버를 위해 승인한 작업도 포함됩니다. 중지 요청으로 이미 실행된 작업을 취소할 수 없습니다.",

@@ -200,6 +200,9 @@ if (require.main === module) {
       LOCK_BUSY: "Stop the team service before offline recovery.",
       not_initialized: "Run npm run team -- init with your team and administrator names.",
       wrong_team: "Check the team address and project enrollment code.",
+      enrollment_pending: "Keep the private host directory. Run the same enroll command again to confirm the result.",
+      host_dir_in_use: "Use the original enrollment settings to resume, or choose a new empty host directory.",
+      bad_invite: "Check the code. If this device lost its credentials, ask the administrator to replace the host.",
     };
     console.error("Team setup failed · " + code + (help[code] ? "\n" + help[code] : ""));
     process.exitCode = 1;
