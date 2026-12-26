@@ -261,8 +261,8 @@ function Tasks(props: TaskProps) {
         <h3>{t("My active tasks")} · {mine.length}</h3>
         {mine.map(item => <Task key={item.id} item={item} client={client} refresh={channel.refresh} />)}
       </>}
-      <TaskSection {...props} section="reviews" />
-      <TaskSection {...props} section="history" />
+      {data.reviews?.total !== 0 && <TaskSection {...props} section="reviews" />}
+      {data.history?.total !== 0 && <TaskSection {...props} section="history" />}
     </>
   )
 }
@@ -271,7 +271,9 @@ function TaskSection({ client, channel, path, data, section }: TaskProps & { sec
   const [cursors, setCursors] = useState<number[]>([])
   const heading = useRef<HTMLDivElement>(null)
   const before = cursors.at(-1)
-  const page = useTeamData<TaskPage>(client, before ? `${path}/${section}?before=${before}` : "", channel.revision)
+  const page = useTeamData<TaskPage>(client, before ? `${path}/${section}?before=${before}` : "", channel.revision, result => {
+    if (before && !result.items.length) setCursors(prev => prev.at(-1) === before ? prev.slice(0, -1) : prev)
+  })
   const first = data.pending.filter(item => section === "reviews" ? !item.own : item.own && !active(item))
   const total = data[section]?.total ?? first.length
   const rows = before ? page.data?.items : first
@@ -281,11 +283,6 @@ function TaskSection({ client, channel, path, data, section }: TaskProps & { sec
     if (before !== lastBefore.current) heading.current?.scrollIntoView({ block: "start" })
     lastBefore.current = before
   }, [before])
-  useEffect(() => {
-    if (before && (total === 0 || (page.data && !page.data.items.length))) {
-      setCursors(prev => total ? prev.slice(0, -1) : [])
-    }
-  }, [before, page.data, total])
   if (!total) return null
   return (
     <section className="pt-stack" data-task-section={section}>

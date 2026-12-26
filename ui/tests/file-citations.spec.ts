@@ -68,9 +68,9 @@ for (const layout of ["desktop", "Android"] as const) {
       ]
       const reads = await personal(page, phone, [
         ...read("alpha"), ...(ambiguous ? read("gamma") : []),
-        { role: "assistant", content: "First \`index.ts:2-3\`" },
+        { role: "assistant", content: "First `index.ts:2-3`" },
         { role: "user", content: "Second project" },
-        ...read("beta"), { role: "assistant", content: "Second \`index.ts:4\`" },
+        ...read("beta"), { role: "assistant", content: "Second `index.ts:4`" },
       ].map((item, i) => ({ ...item, timestamp: Date.now() + i })))
       await page.locator('[data-pi-citation-pill][title="index.ts:2-3"]').click()
       if (ambiguous) {

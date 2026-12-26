@@ -235,6 +235,13 @@ function Transcript({ client, path, data, channel }: { client: TeamClient; path:
   )
 }
 
+function scheduleError(times: number[], selected: number | undefined, now = Date.now()) {
+  if (!times.length) return t("This time does not exist in your time zone. Choose another time.")
+  if (selected === undefined) return t("This time occurs twice. Choose the UTC offset.")
+  if (selected <= now) return t("Choose a time in the future.")
+  return ""
+}
+
 function Composer({ client, path, project, tasks, refresh, cutoff }: {
   client: TeamClient; path: string; project: Granted; tasks: Pending[]; refresh: () => void; cutoff: boolean
 }) {
@@ -260,9 +267,8 @@ function Composer({ client, path, project, tasks, refresh, cutoff }: {
     // Never reinterpret an uncertain request if the device changed time zones.
     const date = scheduled ? draft.submittedDue ?? instant : undefined
     if (scheduled && !draft.request) {
-      if (!times.length) { setError(t("This time does not exist in your time zone. Choose another time.")); return }
-      if (date === undefined) { setError(t("This time occurs twice. Choose the UTC offset.")); return }
-      if (date <= Date.now()) { setError(t("Choose a time in the future.")); return }
+      const problem = scheduleError(times, date)
+      if (problem) { setError(problem); return }
     }
     const request = draft.request || newCid()
     drafts.put(project.id, path, { ...draft, busy: true, request, submittedDue: date })

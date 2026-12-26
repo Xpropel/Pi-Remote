@@ -246,13 +246,14 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
     lazyTargetPathRef.current = lazyTargetPath
     legacyRef.current = legacy
   }, [relay.busy, lazyTargetPath, legacy])
-  const [choices, setChoices] = useState<string[]>([])
-  useEffect(() => setChoices([]), [roomId, relay.relayUrl])
+  const scope = JSON.stringify([relay.relayUrl, roomId])
+  const [picker, setChoices] = useState<{ scope: string; paths: string[] } | null>(null)
+  if (picker && picker.scope !== scope) setChoices(null)
   const actions = useMemo<PiTranscriptActions>(
     () => ({
       openFile: (path, origin) => {
         const targets = fileRefChoices(path, itemsRef.current, origin)
-        if (targets.length > 1) setChoices(targets)
+        if (targets.length > 1) setChoices({ scope, paths: targets })
         else act.openFile(targets[0])
       },
       retrySend,
@@ -358,7 +359,7 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
         input?.focus()
       },
     }),
-    [act, variant, roomId, lazySessionId, retrySend, notify, loadImage, loadMap, itemsRef, queueSendNow, queueCancel, runCommand, forkSessionFile, selectListedSession, relay],
+    [act, variant, roomId, lazySessionId, scope, setChoices, retrySend, notify, loadImage, loadMap, itemsRef, queueSendNow, queueCancel, runCommand, forkSessionFile, selectListedSession, relay],
   )
 
   // Stream top line: shell notice + local archive / loading snapshot + backfill status
@@ -441,13 +442,13 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
           {missingHistory && <div>{t("Some messages could not be saved on the relay. Check the original session on your computer.")}</div>}
         </div>
       )}
-      {choices.length > 1 && (
-        <PiDialog title={t("Open file")} viewport={piLayoutOf(variant)} open onOpenChange={open => { if (!open) setChoices([]) }}>
+      {picker?.scope === scope && (
+        <PiDialog title={t("Open file")} viewport={piLayoutOf(variant)} open onOpenChange={open => { if (!open) setChoices(null) }}>
           <div className="flex flex-col gap-1">
-            {choices.map(target => (
+            {picker.paths.map(target => (
               <button type="button" key={target} dir="auto"
                 className="min-h-11 rounded-lg px-3 py-2 text-left font-mono text-sm wrap-anywhere hover:bg-(--cw-surface-hover)"
-                onClick={() => { setChoices([]); act.openFile(target) }}>
+                onClick={() => { setChoices(null); act.openFile(target) }}>
                 {target}
               </button>
             ))}
