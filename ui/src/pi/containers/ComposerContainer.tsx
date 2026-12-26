@@ -1143,7 +1143,7 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
     language: settingsPrefs.language,
     disabled: !roomId || ui.blockedBy === "approval" || state === "S7",
     overlayBlocked: !!ui.menu || !!ui.sheet || !!ui.dialog || ui.paletteOpen || ui.search !== null,
-    relayUrl: relay.relayUrl,
+    relayUrl: relay.transportUrl ?? relay.relayUrl,
     relayToken: relay.token,
     relayAuthed: relay.authed,
     onNotify: notify,

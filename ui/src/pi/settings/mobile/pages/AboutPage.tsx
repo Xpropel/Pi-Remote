@@ -87,14 +87,14 @@ export function AboutPage() {
 
   useEffect(() => {
     let active = true
-    const httpBase = relayHttpBaseFromUrl(relay.relayUrl || "")
+    const httpBase = relayHttpBaseFromUrl(relay.transportUrl ?? relay.relayUrl ?? "")
     void fetchRelayHealthVersion(undefined, httpBase || undefined).then((info) => {
       if (active) setRelayHealthVersion(info?.version || null)
     })
     return () => {
       active = false
     }
-  }, [relay.serverProto, relay.authed, relay.relayUrl])
+  }, [relay.serverProto, relay.authed, relay.relayUrl, relay.transportUrl])
   const cacheLabel = formatCacheSize(cacheBytes)
 
   useEffect(() => {

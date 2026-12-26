@@ -6,7 +6,7 @@
  *   Chat Audio / DeepSeek ASR providers;
  * - All colors consume --st-* tokens; no literal color values, no direct localStorage writes.
  */
-import { useCallback, useEffect, useMemo, useState, type CSSProperties, type FormEvent } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from "react"
 import { Plus, RefreshCw } from "lucide-react"
 import { localizeServerMessage } from "@/i18n/serverMessages"
 import {
@@ -85,9 +85,11 @@ function endpointHostOf(url: string): string {
 function useSttSettingsState() {
   const { p, act } = useSettings()
   const { relay } = p
+  const relayUrl = relay.transportUrl ?? relay.relayUrl
+  const requests = useRef<AbortController | null>(null)
   const ready = Boolean(relay.authed && relay.browserOnline && relay.token)
   const [config, setConfig] = useState<SttConfigSnapshot | null>(() =>
-    readCachedSttConfig({ relayUrl: relay.relayUrl, token: relay.token }),
+    readCachedSttConfig({ relayUrl, token: relay.token }),
   )
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -97,7 +99,8 @@ function useSttSettingsState() {
   const [modal, setModal] = useState<{ open: boolean; provider: SttProviderSummary | null }>({ open: false, provider: null })
 
   const reload = useCallback(async () => {
-    if (!relay.token) {
+    const signal = requests.current?.signal
+    if (!relay.token || !signal || signal.aborted) {
       setConfig(null)
       setError(null)
       return
@@ -105,30 +108,40 @@ function useSttSettingsState() {
     setLoading(true)
     setError(null)
     try {
-      const next = await fetchSttConfig({ relayUrl: relay.relayUrl, token: relay.token })
-      setConfig(next)
+      const next = await fetchSttConfig({ relayUrl, token: relay.token, signal })
+      if (!signal.aborted) setConfig(next)
     } catch (err) {
-      setError(errorTextOf(err))
+      if (!signal.aborted) setError(errorTextOf(err))
     } finally {
-      setLoading(false)
+      if (!signal.aborted) setLoading(false)
     }
-  }, [relay.relayUrl, relay.token])
+  }, [relayUrl, relay.token])
 
   useEffect(() => {
+    const scope = { relayUrl, token: relay.token }
+    const controller = new AbortController()
+    requests.current = controller
+    setConfig(ready ? readCachedSttConfig(scope) : null)
+    setTestNotes({})
+    setLoading(false)
+    setError(null)
     if (ready) void reload()
-  }, [ready, reload])
-
-  useEffect(() => subscribeSttConfigChange((next) => setConfig(next)), [])
+    const unsubscribe = subscribeSttConfigChange(setConfig, scope)
+    return () => {
+      controller.abort()
+      unsubscribe()
+    }
+  }, [ready, reload, relayUrl, relay.token])
 
   const selectActive = async (providerId: string) => {
-    if (!relay.token || savingActive) return
+    if (!ready || savingActive) return
     setSavingActive(true)
     try {
-      const next = await saveSttConfig({ relayUrl: relay.relayUrl, token: relay.token, adminToken: relay.adminToken, activeProviderId: providerId })
-      setConfig(next)
+      const next = await saveSttConfig({ relayUrl, token: relay.token, adminToken: relay.adminToken, signal: requests.current?.signal, activeProviderId: providerId })
       const picked = next.providers.find((item) => item.id === next.activeProviderId)
       act.notify(picked ? tpl`Switched speech recognition provider to ${picked.name}` : t("Updated default speech recognition provider"))
     } catch (err) {
+      if (err instanceof Error && err.name === "AbortError") return
       act.notify(tpl`Failed to switch: ${errorTextOf(err)}`, "bad")
     } finally {
       setSavingActive(false)
@@ -136,19 +149,20 @@ function useSttSettingsState() {
   }
 
   const runTest = async (provider: SttProviderSummary) => {
-    if (!relay.token || testingId) return
+    if (!ready || testingId) return
     setTestingId(provider.id)
     try {
       const result = await testSttProvider({
-        relayUrl: relay.relayUrl,
+        relayUrl,
         token: relay.token,
-        adminToken: relay.adminToken,
+        adminToken: relay.adminToken, signal: requests.current?.signal,
         payload: { providerId: provider.id },
       })
       const note = tpl`Endpoint healthy · ${result.latencyMs} ms`
       setTestNotes((prev) => ({ ...prev, [provider.id]: note }))
       act.notify(tpl`${provider.name} (${result.model})${note}`)
     } catch (err) {
+      if (err instanceof Error && err.name === "AbortError") return
       const msg = errorTextOf(err)
       setTestNotes((prev) => ({ ...prev, [provider.id]: tpl`Test failed: ${msg}` }))
       act.notify(tpl`${provider.name} test failed: ${msg}`, "bad")
@@ -158,22 +172,20 @@ function useSttSettingsState() {
   }
 
   const saveProvider = async (payload: SttUpsertProviderInput, setActive: boolean) => {
-    if (!relay.token) throw new Error(t("Not connected to relay server"))
-    const next = await saveSttConfig({
-      relayUrl: relay.relayUrl,
+    if (!ready) throw new Error(t("Not connected to relay server"))
+    await saveSttConfig({
+      relayUrl,
       token: relay.token,
-      adminToken: relay.adminToken,
+      adminToken: relay.adminToken, signal: requests.current?.signal,
       provider: payload,
       setActive,
     })
-    setConfig(next)
     act.notify(tpl`Saved speech recognition provider “${payload.name || payload.id}”`)
   }
 
   const removeProvider = async (id: string) => {
-    if (!relay.token) throw new Error(t("Not connected to relay server"))
-    const next = await deleteSttProvider({ relayUrl: relay.relayUrl, token: relay.token, adminToken: relay.adminToken, id })
-    setConfig(next)
+    if (!ready) throw new Error(t("Not connected to relay server"))
+    await deleteSttProvider({ relayUrl, token: relay.token, adminToken: relay.adminToken, signal: requests.current?.signal, id })
     act.notify(t("Deleted speech recognition provider"))
   }
 
@@ -186,8 +198,8 @@ function useSttSettingsState() {
     prompt?: string
     apiKey?: string
   }) => {
-    if (!relay.token) throw new Error(t("Not connected to relay server"))
-    return testSttProvider({ relayUrl: relay.relayUrl, token: relay.token, adminToken: relay.adminToken, payload })
+    if (!ready) throw new Error(t("Not connected to relay server"))
+    return testSttProvider({ relayUrl, token: relay.token, adminToken: relay.adminToken, signal: requests.current?.signal, payload })
   }
 
   const selectOptions = useMemo(() => {

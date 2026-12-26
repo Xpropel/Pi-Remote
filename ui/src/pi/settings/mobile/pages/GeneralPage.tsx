@@ -143,7 +143,7 @@ export function GeneralPage() {
         act.notify(text)
         return
       }
-      const httpBase = relayHttpBaseFromUrl(relay.relayUrl || "")
+      const httpBase = relayHttpBaseFromUrl(relay.transportUrl ?? relay.relayUrl ?? "")
       const probeUrl = httpBase ? `${httpBase}/healthz` : "/"
       const res = await fetch(probeUrl, { method: httpBase ? "GET" : "HEAD", cache: "no-store" })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)

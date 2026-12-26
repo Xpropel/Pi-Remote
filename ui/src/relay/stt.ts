@@ -109,11 +109,13 @@ export function readCachedSttConfig(params: { relayUrl?: string | null; token?: 
   return lastSttCache.snapshot
 }
 
-export function subscribeSttConfigChange(listener: SttConfigListener): () => void {
-  sttListeners.add(listener)
-  return () => {
-    sttListeners.delete(listener)
-  }
+export function subscribeSttConfigChange(listener: SttConfigListener, scope?: Pick<SttAuthParams, "relayUrl" | "token">): () => void {
+  // A previous server's in-flight request can settle after a switch.
+  const scoped = scope ? (next: SttConfigSnapshot) => {
+    if (readCachedSttConfig(scope) === next) listener(next)
+  } : listener
+  sttListeners.add(scoped)
+  return () => { sttListeners.delete(scoped) }
 }
 
 export function notifySttConfigChanged(config: SttConfigSnapshot, cacheParams?: { relayUrl?: string | null; token?: string | null }): void {

@@ -102,7 +102,7 @@ export function useVoiceDictation({
       return
     }
     const cached = readCachedSttConfig({ relayUrl, token: relayToken })
-    if (cached) setSttConfig(cached)
+    setSttConfig(cached)
     const ctrl = new AbortController()
     void fetchSttConfig({ relayUrl, token: relayToken, signal: ctrl.signal })
       .then((next) => {
@@ -111,7 +111,7 @@ export function useVoiceDictation({
       .catch(() => {
         /* Silently fall back to browser speech when legacy relay lacks /api/stt/config */
       })
-    const unsubscribe = subscribeSttConfigChange((next) => setSttConfig(next))
+    const unsubscribe = subscribeSttConfigChange(setSttConfig, { relayUrl, token: relayToken })
     return () => {
       ctrl.abort()
       unsubscribe()
@@ -330,7 +330,7 @@ export function useVoiceDictation({
     if (!enabled || disabled) abortSession()
   }, [enabled, disabled, abortSession])
 
-  useEffect(() => abortSession, [abortSession])
+  useEffect(() => abortSession, [abortSession, relayUrl, relayToken])
 
   useEffect(() => {
     if (!enabled || !supported || disabled || overlayBlocked || !shortcut) return

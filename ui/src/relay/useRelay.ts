@@ -622,6 +622,11 @@ export function useRelay(landing?: RelayLanding) {
   const receivedRef = useRef(0)
   const stopRef = useRef(false)
   const genRef = useRef(0)
+  // A socket can close before the HTTP probes finish. Keep their result for
+  // the next retry, but never accept a result from another dial or login.
+  const endpointProbeRef = useRef(0)
+  const failedAlternateRef = useRef("")
+  const [transport, setTransport] = useState<{ login: string; url: string } | null>(null)
   const preferredEndpointRef = useRef<{ primaryUrl: string; url: string } | null>(null)
   const relayInstanceIdRef = useRef<{ primaryUrl: string; id: string } | null>(null)
   const profileStore = useMemo(() => adaptStorage(safeStore), [])
@@ -1618,6 +1623,8 @@ export function useRelay(landing?: RelayLanding) {
   }, [traffic, clearRetryFallback, draftHydratedRef, setDraftOwner, persistDraftNow, resetModelState, resetSendState, resetTerminals, resetTurn, retractNoticeStack, resetRoomSwitch, noteFileCapped])
 
   const connect = useCallback(() => {
+    const attempt = ++endpointProbeRef.current
+    const login = loginSession.id
     // Key auth was rejected for the identity's current key: do not dial at
     // all (no retry loop, no silent downgrade to token auth). The failure is
     // already surfaced in authError / viewerIdentity.lastError; the user
@@ -1653,12 +1660,13 @@ export function useRelay(landing?: RelayLanding) {
       setTrying(false)
       return
     }
+    let signedIn = false
     let checkingEntry = false
     const connectingToken = tokenRef.current
     let check = localViewerCheck(targetUrl, safeStore)
     let verifying = false
     let ws: WebSocket
-    const activeWsUrl = (preferredEndpointRef.current && preferredEndpointRef.current.primaryUrl === targetUrl)
+    const activeWsUrl = (!check && preferredEndpointRef.current?.primaryUrl === targetUrl)
       ? preferredEndpointRef.current.url
       : targetUrl
     try {
@@ -1676,11 +1684,17 @@ export function useRelay(landing?: RelayLanding) {
     wsRef.current = ws
     if (safeStore && targetUrl && !check) {
       const currentSocket = ws
+      // A proxy may serve /healthz yet reject a WebSocket upgrade. Give
+      // other candidates a chance on the following dial.
+      const skipUrl = failedAlternateRef.current
+      failedAlternateRef.current = ""
       scheduleEndpointProbe({
+        skipUrl,
         primaryUrl: targetUrl,
         activeWsUrl,
         storage: profileStore,
-        isActive: () => genRef.current === gen && !stopRef.current,
+        isActive: () => endpointProbeRef.current === attempt && !stopRef.current &&
+          loginSession.id === login && !!connectingToken && tokenRef.current === connectingToken,
         onBetterUrl: (url) => {
           preferredEndpointRef.current = { primaryUrl: targetUrl, url }
           if (!authedRef.current && wsRef.current === currentSocket && currentSocket.readyState === WebSocket.CONNECTING) {
@@ -2046,6 +2060,8 @@ export function useRelay(landing?: RelayLanding) {
           }
           bindNewSessionDraft(relayId, typeof msg.accountId === "string" ? msg.accountId : "admin")
           authedRef.current = true
+          signedIn = true
+          setTransport({ login, url: activeWsUrl })
           setAuthed(true)
           setEverConnected(true)
           setAuthError("")
@@ -2433,6 +2449,7 @@ export function useRelay(landing?: RelayLanding) {
           recordDiscoveredRelayEndpoints({
             primaryUrl: targetUrl,
             access: normalized.access,
+            isActive: () => !stopRef.current && endpointProbeRef.current === attempt && loginSession.id === login,
             cachedRelayId: relayInstanceIdRef.current?.primaryUrl === targetUrl ? relayInstanceIdRef.current.id : "",
             storage: profileStore,
             onRelayId: (id) => { relayInstanceIdRef.current = { primaryUrl: targetUrl, id } },
@@ -2838,7 +2855,10 @@ export function useRelay(landing?: RelayLanding) {
       ws.close()
     }
     bindDisconnect(ws, gen, () => {
-      if (!authedRef.current && activeWsUrl !== targetUrl && preferredEndpointRef.current?.url === activeWsUrl) preferredEndpointRef.current = null
+      if (!signedIn && activeWsUrl !== targetUrl) {
+        failedAlternateRef.current = activeWsUrl
+        if (preferredEndpointRef.current?.url === activeWsUrl) preferredEndpointRef.current = null
+      }
       traffic.reset()
       navSync.disconnect()
       setRemoteControllers(EMPTY_CONTROLLERS_STATE)
@@ -3164,6 +3184,11 @@ export function useRelay(landing?: RelayLanding) {
     clearConnectionHandlers()
     ++genRef.current
     stopRef.current = true
+    ++endpointProbeRef.current
+    failedAlternateRef.current = ""
+    preferredEndpointRef.current = null
+    relayInstanceIdRef.current = null
+    setTransport(null)
     resetLoginCrypto()
     adminTokenRef.current = ""
     pairLookupStashRef.current = null
@@ -4865,6 +4890,9 @@ export function useRelay(landing?: RelayLanding) {
     /** Multi-server relay switching (optional on Relay type for Android App & custom Web endpoints). */
     ...({
       relayUrl: targetUrl,
+      // Keep preferences, identity and outbox scoped to targetUrl. Only live
+      // HTTP operations should follow the authenticated transport.
+      transportUrl: authed && transport?.login === loginSession.id ? transport.url : targetUrl,
       customRelayUrl: relayUrl,
       relayDisplayHost: relayDisplayHostFromUrl(targetUrl),
       savedServers,
@@ -4876,6 +4904,7 @@ export function useRelay(landing?: RelayLanding) {
       refreshRemoteControllers: () => sendControllersGetFrame(wsRef.current),
     } as {
       relayUrl?: string
+      transportUrl?: string
       customRelayUrl?: string
       relayDisplayHost?: string
       savedServers?: readonly RelayServerProfile[]

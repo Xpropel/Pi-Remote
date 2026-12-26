@@ -80,3 +80,49 @@ for (const action of ["wait", "reload", "offline", "choose another"] as const) {
     await expect.poll(() => commands).toEqual([{ room: target, text }])
   })
 }
+
+test("a quick socket failure keeps a pending route probe and STT follows the authenticated relay", async ({page}) => {
+  const primary = "ws://127.0.0.1:7191/"
+  const alternate = "ws://127.0.0.1:7192/"
+  const other = "ws://127.0.0.1:7193/"
+  const relayId = "abc12345".repeat(4)
+  const attempts: string[] = []
+  const speech: string[] = []
+  await page.setViewportSize({width: 390, height: 844})
+  await page.addInitScript(({primary, alternate, other, relayId}) => {
+    localStorage.setItem("pi_remote_relay_active_url_v1", primary)
+    localStorage.setItem("pi_remote_login_v2", JSON.stringify({id:"local", url:primary, viewer:"local-test"}))
+    localStorage.setItem("pi_remote_relay_servers_v1", JSON.stringify([
+      {id:"home", name:"Home", url:primary, relayId, fallbackUrls:[other, alternate], lastUsedAt:Date.now()},
+    ]))
+  }, {primary,alternate,other,relayId})
+  const headers = {"Access-Control-Allow-Origin":"*", "Access-Control-Allow-Headers":"*"}
+  await page.route(/^http:\/\/127\.0\.0\.1:719[123]\//, async route => {
+    const url = new URL(route.request().url())
+    if (route.request().method() === "OPTIONS") return route.fulfill({headers,status:204})
+    if (url.pathname === "/api/stt/config") {
+      speech.push(url.port)
+      return route.fulfill({headers,json:{configured:false,providers:[]}})
+    }
+    if (url.port === "7191") return route.abort()
+    if (url.port === "7192") await new Promise(resolve=>setTimeout(resolve,150))
+    return route.fulfill({headers,json:{ok:true,relayId:url.port==="7192"?relayId:"f".repeat(32)}})
+  })
+  await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:719[123]\//, ws => {
+    attempts.push(ws.url())
+    if (ws.url() !== alternate) { void ws.close(); return }
+    ws.onMessage(raw => {
+      const frame = JSON.parse(String(raw))
+      if (frame.type === "auth") ws.send(JSON.stringify({
+        type:"auth_result",ok:true,proto:4,boot:"home",accountId:"admin",caps:[],devices:[],rooms:[],
+      }))
+    })
+  })
+  await page.goto("/")
+  await page.getByRole("button", { name: "Settings", exact: true }).click({ timeout: 10000 })
+  await page.getByRole("button", { name: "General", exact: true }).click()
+  await expect.poll(()=>speech.length).toBeGreaterThan(0)
+  expect(speech.every(port=>port==="7192")).toBe(true)
+  expect(attempts).toEqual([primary,alternate])
+  expect(await page.evaluate(()=>JSON.parse(localStorage.getItem("pi_remote_login_v2")!).url)).toBe(primary)
+})

@@ -555,6 +555,7 @@ export function recordDiscoveredRelayEndpoints(params: {
   cachedRelayId: string
   storage: StorageLike
   onRelayId: (id: string) => void
+  isActive?: () => boolean
 }): void {
   const { primaryUrl, access, cachedRelayId, storage, onRelayId } = params
   if (!primaryUrl || typeof fetch !== "function") return
@@ -576,7 +577,7 @@ export function recordDiscoveredRelayEndpoints(params: {
     .then((r) => (r.ok ? r.json() : null))
     .then((d: Record<string, unknown> | null) => {
       const id = d && typeof d.relayId === "string" && /^[a-f0-9]{32}$/.test(d.relayId) ? d.relayId : ""
-      if (id) {
+      if (id && params.isActive?.() !== false) {
         onRelayId(id)
         updateServerProfileCandidates(primaryUrl, { relayId: id, fallbackUrls: urls }, storage)
       }
@@ -591,6 +592,7 @@ export function scheduleEndpointProbe(params: {
   storage: StorageLike
   isActive: () => boolean
   onBetterUrl: (url: string) => void
+  skipUrl?: string
 }): void {
   const { primaryUrl, activeWsUrl, storage, isActive, onBetterUrl } = params
   if (!primaryUrl || typeof fetch !== "function") return
@@ -598,10 +600,10 @@ export function scheduleEndpointProbe(params: {
   if (!saved?.relayId || !saved.fallbackUrls?.length) return
   void probeFastestRelayEndpoint({
     primaryUrl,
-    candidates: saved.fallbackUrls,
+    candidates: saved.fallbackUrls.filter(url => url !== params.skipUrl),
     expectedRelayId: saved.relayId,
   }).then((best) => {
-    if (!isActive() || !best.url || best.url === activeWsUrl) return
+    if (!isActive() || best.latencyMs === null || !best.url || best.url === activeWsUrl) return
     onBetterUrl(best.url)
   }).catch(() => {})
 }
