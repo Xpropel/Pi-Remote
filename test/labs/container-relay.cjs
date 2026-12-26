@@ -104,14 +104,14 @@ async function smoke() {
   const snap = await app({ type: "subscribe", id: "read-private", room, expectedDeviceId: deviceId,
     expectedAccessRevision: accessRevision, expectedAccountId: app.auth.accountId, expectedClearedAt: 0 }, "snapshot");
   assert.deepEqual(snap.messages, [message]);
+  const target = { roomId: room, deviceId, ifAccountId: app.auth.accountId, accessRevision, clearedAt: 0 };
   if (mode === "first") {
-    const created = await app({ type: "schedule_create", id: "make-timer", roomId: room, expectedDeviceId: deviceId,
-      expectedAccessRevision: accessRevision, expectedAccountId: app.auth.accountId, expectedClearedAt: 0,
-      kind: "every", segment: "follow_up", text: "Review offline recovery", intervalMs: 3600000,
-      creationKey: "container-schedule" }, "ack");
+    const created = await app({ type: "mutation", op: "schedules.create", id: "make-timer",
+      idempotencyKey: "container-schedule", params: { ...target, kind: "every", segment: "follow_up",
+        text: "Review offline recovery", intervalMs: 3600000 } }, "result");
     assert.ok(created.ok);
   }
-  const list = await app({ type: "schedule_list", id: "read-timers", roomId: room }, "ack");
+  const list = await app({ type: "query", op: "schedules.list", id: "read-timers", params: target }, "result");
   assert.ok(list.ok);
   assert.equal(list.data.schedules.length, 1);
   assert.equal(list.data.schedules[0].state, mode === "recovered" ? "held" : "armed");

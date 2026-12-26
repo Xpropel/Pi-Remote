@@ -38,6 +38,7 @@ test.beforeEach(async ({ page }) => {
     return route.fulfill({ body, contentType })
   })
   await page.goto("http://127.0.0.1/")
+  await page.locator(".pt-transcript article").first().waitFor()
 })
 async function find(page: Page) {
   await button(page, "Search messages").click()
@@ -278,4 +279,158 @@ test("a long live reply leaves the open report and task page at the reader’s p
   await stream("second batch")
   expect(Math.abs((await task.boundingBox())!.y - top)).toBeLessThan(3)
   expect(await taskReads(page)).toEqual(["summary", "usage", "active", "history"])
+})
+
+const header = "| Item | Team | Forecast | Status |\n| --- | --- | --- | --- |\n"
+const table = (count: number, name: string) => header + Array.from({ length: count }, (_, i) =>
+  "| " + name + " | 第 " + i + " 组 | " + (1200 + i) + " | Ready |\n").join("")
+const append = (page: Page, text: string) => page.evaluate(chunk => Reflect.get(window, "appendReply")(chunk), text)
+const frames = (page: Page) => page.evaluate(async () => {
+  for (let i = 0; i < 6; i++) await new Promise(requestAnimationFrame)
+})
+
+test.describe("streaming and reopening team reports", () => {
+  test.use({ viewport: { width: 360, height: 740 }, isMobile: true, hasTouch: true })
+  test("typing through long paragraph reflow keeps the tail pinned until the reader moves away", async ({ page }) => {
+    const list = page.locator(".pt-transcript")
+    const draft = page.getByRole("textbox", { name: "Message", exact: true })
+    const step = (i: number) => "### 第 " + i + " 步\n\n**Release " + i +
+      "** Confirm the dates and check with operations. 今天更新后请确认。\n\n"
+    await append(page, Array.from({ length: 860 }, (_, i) => step(i)).join(""))
+    await expect(list.getByRole("heading", { name: "第 859 步" })).toBeInViewport()
+    await draft.focus()
+    const progress = page.evaluate(async chunks => {
+      for (const chunk of chunks) {
+        await new Promise(requestAnimationFrame)
+        Reflect.get(window, "appendReply")(chunk)
+        await new Promise(requestAnimationFrame)
+      }
+    }, Array.from({ length: 30 }, (_, i) => step(860 + i)))
+    await draft.pressSequentially("Confirm plans", { delay: 20 })
+    await progress
+    await frames(page)
+    await expect(draft).toHaveValue("Confirm plans")
+    expect(await list.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)).toBeLessThan(3)
+    const earlier = list.getByText("Question 43", { exact: true })
+    await earlier.evaluate(node => node.scrollIntoView({ block: "center" }))
+    await frames(page)
+    await expect(button(page, "Jump to latest")).toBeInViewport()
+    const y = (await earlier.boundingBox())!.y
+    await append(page, step(890))
+    await frames(page)
+    expect(Math.abs((await earlier.boundingBox())!.y - y)).toBeLessThan(3)
+    await button(page, "Jump to latest").tap()
+    await expect(list.getByRole("heading", { name: "第 890 步" })).toBeInViewport()
+  })
+
+  test("a split table row preserves the selected cells, horizontal position and draft until the canonical reply arrives", async ({ page }) => {
+    const prefix = "### Delivery\n\n" + table(120, "Project")
+    const draft = page.getByRole("textbox", { name: "Message", exact: true })
+    await draft.fill("Keep this draft")
+    await append(page, prefix)
+    const panel = page.locator('.pt-transcript [data-pi-part="table"]')
+    const rows = panel.locator("tbody tr")
+    await expect(rows).toHaveCount(120)
+    await panel.evaluate(node => {
+      node.scrollLeft = 68
+      const range = document.createRange()
+      range.selectNodeContents(node.querySelector("tbody tr:last-child td")!)
+      getSelection()!.removeAllRanges()
+      getSelection()!.addRange(range)
+    })
+    await append(page, "|")
+    await frames(page)
+    await expect(rows).toHaveCount(120)
+    await append(page, " 新项目 | B")
+    await expect(rows.last().locator("td")).toHaveText(["新项目", "B", "", ""])
+    await append(page, "eta | 1024 | Done |\n")
+    await expect(rows.last().locator("td")).toHaveText(["新项目", "Beta", "1024", "Done"])
+    expect(await panel.evaluate(node => [node.scrollLeft, getSelection()?.toString()])).toEqual([68, "Project"])
+    await expect(draft).toHaveValue("Keep this draft")
+    await page.evaluate(body => Reflect.get(window, "finishReply")(body), prefix + "| Confirmed | Beta | 1024 | **Verified** |\n")
+    await expect(rows.last().locator("strong")).toHaveText("Verified")
+    await expect(rows).toHaveCount(121)
+    await expect(draft).toHaveValue("Keep this draft")
+  })
+
+  test("table-shaped text inside a code fence remains exact even when the last row is incomplete", async ({ page }) => {
+    const body = table(100, "Project") + "| Incomplete | 处理"
+    await append(page, "~~~text\n" + body)
+    await button(page, "Expand code").click()
+    const code = page.locator('.pt-transcript [data-pi-part="code-block"] code')
+    expect(await code.textContent()).toBe(body)
+    await expect(page.locator(".pt-transcript table")).toHaveCount(0)
+  })
+
+  test("offscreen reports stay searchable, preserve selection and keep page boundaries while scrolling", async ({ page }) => {
+    await button(page, "List").tap()
+    const bodies = Array.from({ length: 100 }, (_, i) => table(34, "Report " + (2 * i + 2)))
+    bodies[84] = "~~~text\n" + table(34, "Codes") + "~~~"
+    await page.evaluate(replies => Reflect.get(window, "installReplies")(replies), bodies)
+    await button(page, "发布计划").tap()
+    const list = page.locator(".pt-transcript")
+    await expect(list.locator("article")).toHaveCount(40)
+    await expect(button(page, "Copy code")).toHaveCount(1)
+    const selected = list.locator('article[data-team-message="164"]')
+    const source = selected.locator(".pi-reply-source")
+    await expect(source).toContainText("Report 164")
+    expect(await list.locator("table").count()).toBeLessThan(8)
+    expect(await page.evaluate(() => {
+      if (!Reflect.get(window, "find").call(window, "Report 164", true, false, true)) return false
+      getSelection()?.anchorNode?.parentElement?.scrollIntoView({ block: "center" })
+      return true
+    })).toBe(true)
+    await frames(page)
+    expect(await page.evaluate(() => getSelection()?.toString())).toBe("Report 164")
+    await page.evaluate(() => getSelection()?.removeAllRanges())
+    await expect(selected.locator("tbody tr")).toHaveCount(34)
+    const scroller = selected.locator('[data-pi-part="table"]')
+    await scroller.evaluate(node => { node.scrollLeft = 68 })
+    await button(page, "Jump to latest").click()
+    await frames(page)
+    await scroller.scrollIntoViewIfNeeded()
+    await frames(page)
+    expect(await scroller.evaluate(node => node.scrollLeft)).toBe(68)
+    for (let n = 0; n < 4; n++) {
+      await list.evaluate(node => { node.scrollTop = 0 })
+      await frames(page)
+      const first = list.locator("article").first()
+      const id = await first.getAttribute("data-team-message")
+      const y = (await first.boundingBox())!.y
+      await button(page, "Earlier messages").tap()
+      await expect(first).not.toHaveAttribute("data-team-message", id!)
+      await frames(page)
+      const stayed = list.locator('article[data-team-message="' + id + '"]')
+      expect(Math.abs((await stayed.boundingBox())!.y - y)).toBeLessThan(3)
+    }
+    expect(await list.locator("table").count()).toBeLessThan(30)
+    expect(await page.evaluate(() => Reflect.get(window, "historyReads"))).toEqual(["plans", "plans", ...Array(4).fill("earlier")])
+    await button(page, "Search messages").tap()
+    const input = page.getByRole("searchbox", { name: "Search messages" })
+    await input.fill("Report 164")
+    await input.press("Enter")
+    await page.locator(".pt-search-hit").tap()
+    await expect(selected.locator("mark")).toBeInViewport()
+    await button(page, "Show formatted message").tap()
+    await expect(selected.locator("tbody tr").first()).toBeInViewport()
+  })
+})
+
+for (const width of [360, 1366]) test("Tab finds the first horizontally scrollable report at width " + width, async ({ page }) => {
+  await page.setViewportSize({ width, height: 740 })
+  await button(page, "List").click()
+  await page.evaluate(body => Reflect.get(window, "installReplies")(Array(20).fill(body)), table(34, "Report"))
+  await button(page, "发布计划").click()
+  const list = page.locator(".pt-transcript")
+  await expect(list.locator("article")).toHaveCount(40)
+  await list.focus()
+  await page.keyboard.press("Tab")
+  if (width === 360) {
+    const first = list.locator('article[data-team-message="2"] [data-pi-part="table"]')
+    await expect(first).toBeFocused()
+    await page.keyboard.press("ArrowRight")
+    await expect.poll(() => first.evaluate(node => node.scrollLeft)).toBeGreaterThan(0)
+  } else {
+    await expect(page.getByRole("textbox", { name: "Message", exact: true })).toBeFocused()
+  }
 })

@@ -24,6 +24,7 @@ async function scanRows(record, options, visit) {
   const direct = !isMainThread && options.workerRead === true;
   const input = direct ? fs.openSync(file, flags) : await fs.promises.open(file, flags);
   try {
+    signal?.throwIfAborted();
     const inspect = st => {
       if (st.nlink !== 1n || version(st) !== expected) throw new Error("Session changed");
       return Number(st.size);
@@ -32,21 +33,28 @@ async function scanRows(record, options, visit) {
     const size = inspect(await stat());
     const end = Math.min(size, maxBytes);
     const parts = [];
-    let bytes = 0, length = 0, invalid = 0, discarded = 0;
+    let bytes = 0, length = 0, invalid = 0, discarded = 0, span = 0;
     let tooLong = false, image = false, stop = false;
     let slice = performance.now() + 5;
     function feed(part, final) {
-      // Usage never consumes image data. Drop only interior ASCII base64
+      // Search still treats the original on-disk length as the line
+      // budget. Ignoring unneeded image data cannot expand that limit.
+      if (options.fullLineLimit) {
+        span += part.length;
+        if (span > maxLineBytes) { tooLong = true; parts.length = 0; }
+        if (final) span = 0;
+      }
+      // Neither reader consumes image data. Drop only interior ASCII base64
       // chunks of a data field, keeping its delimiters, escapes and tail.
-      if (skipImageData && !final && image && /^[a-zA-Z0-9+/]+$/.test(part.toString("latin1"))) return;
-      if (skipImageData && !final) {
+      if (!tooLong && skipImageData && !final && image && /^[a-zA-Z0-9+/]+$/.test(part.toString("latin1"))) return;
+      if (!tooLong && skipImageData && !final) {
         image = /"data"\s*:\s*"[a-zA-Z0-9+/]*$/.test(part.toString("latin1"));
       }
       length += part.length;
       if (length > maxLineBytes) {
         tooLong = true;
         parts.length = 0;
-      } else if (part.length) parts.push(part);
+      } else if (!tooLong && part.length) parts.push(part);
       if (!final) return;
       if (tooLong) discarded++;
       else if (length) {
@@ -54,7 +62,7 @@ async function scanRows(record, options, visit) {
         if (raw.trim()) {
           let row;
           try { row = JSON.parse(raw); } catch { invalid++; }
-          if (row !== undefined && visit(row) === false) stop = true;
+          if (row !== undefined && visit(row, bytes) === false) stop = true;
         }
       }
       length = 0;

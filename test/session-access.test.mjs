@@ -200,8 +200,12 @@ test("a hidden live room loses its subscription, durable schedule and inbox cont
     client.send({ type: "subscribe", room: roomId, id: "old" })
     const refusal = await client.next(m => m.id === "old" || (m.type === "subscribed" && m.room === roomId))
     assert.equal(refusal.code, "no_room")
-    client.send({ type: "schedule_text", id: "old-timer", scheduleId: timer.id })
-    assert.equal((await client.next(m => m.id === "old-timer")).code, "not_found")
+    const old = await client.request("schedules.text", {
+      roomId, deviceId, ifAccountId: accountId, clearedAt: 0,
+      accessRevision: client.grants.get(deviceId) ?? null, scheduleId: timer.id,
+    }, "old-timer")
+    assert.ok(["access_changed", "session_switched", "not_found"].includes(old.error.code))
+    assert.equal(Object.hasOwn(old, "data"), false)
   }
   await deny(peer)
   await app.close()

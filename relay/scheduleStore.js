@@ -19,7 +19,7 @@ class ScheduleStore {
     this._now = typeof opts.now === "function" ? opts.now : Date.now;
     /** accountId -> Map<id, entry>, lazy-loaded */
     this._accounts = new Map();
-    /** Dirty room keys `${accountId}|${roomId}` changed since last drain (used by rooms to broadcast schedule_update). */
+    /** Dirty room keys `${accountId}|${roomId}` changed since last drain (used by rooms to broadcast schedules update). */
     this._dirtyRooms = new Set();
     this._pendingReads = new Set();
     this._pendingWrites = new Set();
@@ -268,7 +268,7 @@ class ScheduleStore {
   /** Create an armed schedule (caller has already validated input and enforced limits). */
   create(accountId, fields, now = this._now()) {
     const bucket = this._load(accountId);
-    if (this.unavailable(accountId)) return null;
+    if (this.unavailable(accountId) || (fields.creationKey && this.findCreation(accountId, fields.creationKey, now))) return null;
     const entry = {
       id: newScheduleId(),
       accountId,
@@ -325,9 +325,13 @@ class ScheduleStore {
     return entry;
   }
 
+  // A withdrawn intent still reserves its key until retention expires.
+  // Losing the reservation can create two records with one key, making
+  // the entire table ambiguous and unreadable on the next restart.
   findCreation(accountId, key, now) {
     for (const entry of this._load(accountId).values()) {
-      if (entry.retireReason !== "access_changed" && entry.creationKey === key && !pastRetention(entry, now)) return entry;
+      if (entry.creationKey !== key || pastRetention(entry, now)) continue;
+      return entry.retireReason === "access_changed" ? { withdrawn: true } : entry;
     }
     return null;
   }
@@ -410,10 +414,11 @@ class ScheduleStore {
   }
 
   /** Outbound room schedule list: all armed plus retained retired/failed entries (section 3.7), sorted by createdAt. */
-  listRoom(accountId, roomId, now = this._now()) {
+  listRoom(accountId, roomId, now = this._now(), deviceId) {
     const bucket = this._load(accountId);
     const out = [];
     for (const entry of bucket.values()) {
+      if (deviceId && entry.deviceId && entry.deviceId !== deviceId) continue;
       if (entry.roomId !== roomId || entry.retireReason === "access_changed" || entry.retireReason === "replaced") continue;
       if (pastRetention(entry, now)) continue;
       out.push(wireOf(entry));

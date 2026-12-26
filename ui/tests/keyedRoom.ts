@@ -125,7 +125,7 @@ export async function openKeyedRoom(page: Page, requireAdminForCommands = false)
     const rckWrap = await sealRoomKey(key, roomKey)
     host.send({ type: "room_register", room: {
       id: room, accountId: "admin", deviceId, cwd: "/laptop", platform: "linux", epoch: 1,
-      instance: "laptop-1", name: "Notebook", enc: 1, ackFp, rckWrap,
+      instance: "laptop-1", sessionName: "Notebook", enc: 1, ackFp, rckWrap,
     } })
     await host.type("room_registered")
     const show = async () => {
@@ -135,7 +135,7 @@ export async function openKeyedRoom(page: Page, requireAdminForCommands = false)
       if (!await row.isVisible()) await page.locator('.sb-wsrow-main[aria-expanded="false"]').first().click()
       await row.click()
     }
-    return { relay, host, room, roomKey, deviceId, viewer, show, sealAckText, keyBarrier, close }
+    return { control: admin, relay, host, room, roomKey, deviceId, viewer, show, sealAckText, keyBarrier, close }
   } catch (error) {
     await close()
     throw error

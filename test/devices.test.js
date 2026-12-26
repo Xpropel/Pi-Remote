@@ -1376,7 +1376,6 @@ test("room commands and schedules reject a stale device or account before dispat
       {type: "command", command: "abort", room: ROOM},
       {type: "command", room: ROOM, command: "steer", args: { cid: "prior", message: "for prior device" }},
       {type: "command", room: ROOM, command: "prompt", args: { message: "for prior device", cid: "pending" }},
-      {type: "schedule_create", roomId: ROOM, text: "for prior device", kind: "once", at: Date.now() + 60000, segment: "steer"},
     ]) {
       const id = "target-" + ++n;
       viewer.send({ ...frame, ...target, id });
@@ -1384,6 +1383,13 @@ test("room commands and schedules reject a stale device or account before dispat
       assert.equal(result.ok, false);
       assert.equal(result.code, "session_switched");
     }
+    const id = "target-" + ++n;
+    viewer.send({ type: "mutation", op: "schedules.create", id, idempotencyKey: require("node:crypto").randomUUID(),
+      params: { roomId: ROOM, deviceId: target.expectedDeviceId, ifAccountId: target.expectedAccountId,
+        accessRevision: null, clearedAt: 0, text: "for prior device", kind: "once", at: Date.now() + 60000, segment: "steer" } });
+    const rejected = await viewer.type("result", f => f.id === id, 450);
+    assert.equal(rejected.ok, false);
+    assert.equal(rejected.error.code, "session_switched");
   }
   assert.equal(host.frames.filter(f => ["command", "message", "abort"].includes(f.type)).length, 0);
   assert.equal(relay.schedule.store.armedCount("admin"), 0);
@@ -1620,13 +1626,13 @@ test("multi-account isolation: key/token auth, rooms, receipts, schedules (prime
     relay.rooms.viewers.delete(missingMock);
   });
 
-  // schedule_update for bob does not leak to admin.
+  // schedules update for bob does not leak to admin.
   relay.rooms.schedule.store._dirtyRooms.add("bob|room-bob");
   relay.rooms._flushSchedule();
   await new Promise(r => setImmediate(r));
   await new Promise(r => setImmediate(r));
-  assert.ok(bobFrames.some(f => f.type === "schedule_update" && f.room === "room-bob"));
-  assert.equal(adminMockFrames.some(f => f.type === "schedule_update" && f.room === "room-bob"), false);
+  assert.ok(bobFrames.some(f => f.type === "update" && f.op === "schedules" && f.data.roomId === "room-bob"));
+  assert.equal(adminMockFrames.some(f => f.type === "update" && f.op === "schedules" && f.data.roomId === "room-bob"), false);
 
   const purged = purgeSessions({ accountId: "bob", deviceId: "dev-bob-tok", ids: ["bob-old"], rooms: relay.rooms, store: relay.store, devices: relay.devices, index: relay.index, config: relay.cfg });
   assert.deepEqual(purged, ["bob-old"]);

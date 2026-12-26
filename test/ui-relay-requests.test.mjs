@@ -7,6 +7,7 @@ import { CommandChannel } from "../ui/src/relay/commands.ts"
 import { indexSessions, sessionForTarget } from "../ui/src/pi/model/sidebarSource.ts"
 import { RelayError } from "../ui/src/relay/devices.ts"
 import { RelayActions } from "../ui/src/relay/relayActions.ts"
+import { ScheduleClient } from "../ui/src/relay/data/schedules.ts"
 import { QueryClient } from "../ui/src/relay/data/queryClient.ts"
 import { SessionLibrary } from "../ui/src/relay/data/sessionLibrary.ts"
 import { SessionChecks } from "../ui/src/relay/data/sessionChecks.ts"
@@ -175,8 +176,8 @@ test("actions cannot accidentally share, repeat or complete from a read result",
   actions.settle(a.id, { type: "ack", id: a.id, ok: true }, null)
   await rejected(first, "dialog_gone")
   assert.equal((await second).ok, true)
-  const write = send({ type: "schedule_cancel", scheduleId: "one" })
-  const read = send({ type: "schedule_text", scheduleId: "one" })
+  const write = send(input)
+  const read = send({ type: "pair_lookup", code: "123456" })
   actions.reject(new RelayError("closed", "closed"))
   await Promise.all([rejected(write, "result_unknown"), rejected(read, "closed")])
   const timeout = send(input)
@@ -1204,4 +1205,96 @@ test("windowed session lists preserve every visible, selected, focused and bound
     }
   }
   assert.deepEqual(sessionWindow(100, 4, 600, 0, 2), { start: 0, end: 100, pitch: 0, gap: 0 })
+})
+
+function scheduleTransport() {
+  const link = transport()
+  const item = { id: "sch_abc12345678", deviceId: device.id, accountId: owner.accountId, roomId: "chat",
+    segment: "steer", kind: "once", at: 3000, createdAt: 1000, nextAt: 3000, expireAt: 6000, stateAt: 1000,
+    firedCount: 0, textPreview: "Review", hasText: true, state: "armed" }
+  const input = { segment: "steer", kind: "once", at: 3000, text: "Review private results" }
+  const state = { room: "chat", login: owner.loginId, socket: link.ws, entries: { chat: [item] },
+    target: { deviceId: device.id, accountId: owner.accountId, relayId: owner.relayId, accessRevision } }
+  const schedules = new ScheduleClient(link.client, {
+    room: () => state.room, login: () => state.login, target: room => room === item.roomId ? state.target : null,
+    socket: () => state.socket, entries: () => state.entries,
+  })
+  const params = { deviceId: device.id, ifAccountId: owner.accountId, roomId: "chat", clearedAt: 0, accessRevision }
+  return { ...link, state, item, input, schedules, params }
+}
+
+test("explicit schedule retries keep the original key only for one login, access grant and session copy", async () => {
+  const { client, ws, channel, reply, schedules, state, input, item, params } = scheduleTransport()
+  const first = schedules.create(input, "chat")
+  const wire = ws.sent[0]
+  assert.equal(wire.op, "schedules.create")
+  assert.deepEqual(wire.params, { ...params, ...input })
+  client.disconnect()
+  await rejected(first, "result_unknown")
+  client.connect(ws, channel)
+  assert.equal(ws.sent.length, 1, "no automatic resend")
+  const original = state.target
+  for (const patch of [{ deviceId: "wrong" }, { accessRevision: null }, { accountId: "another" }, { clearedAt: 99 }, { enc: true }]) {
+    state.target = { ...original, ...patch }
+    await rejected(schedules.create(input, "chat"), "session_switched")
+  }
+  state.target = original
+  state.login = "second"
+  await rejected(schedules.create(input), "session_switched")
+  state.login = owner.loginId
+  assert.equal(ws.sent.length, 1)
+  const retry = schedules.create(input)
+  assert.equal(ws.sent[1].idempotencyKey, wire.idempotencyKey)
+  assert.notEqual(ws.sent[1].id, wire.id)
+  reply(ws.sent[1], item)
+  assert.deepEqual(await retry, item)
+  const separate = schedules.create({ ...input })
+  assert.notEqual(ws.sent[2].idempotencyKey, wire.idempotencyKey)
+  reply(ws.sent[2], { ...item, deviceId: "wrong" })
+  await rejected(separate, "result_unknown")
+})
+
+test("schedule signing cannot outlive the foreground selection or a replaced room", async () => {
+  const { client, ws, channel, schedules, state, input, item } = scheduleTransport()
+  client.connect(ws, channel, async intent => { await flush(); return intent })
+  const create = schedules.create(input)
+  state.room = "other"
+  await rejected(create, "session_switched")
+  const cancel = schedules.cancel(item.id)
+  state.target = { ...state.target, clearedAt: 444 }
+  await rejected(cancel, "session_switched")
+  assert.deepEqual(ws.sent, [])
+})
+
+test("background schedule reads only reveal the requested body while its target remains visible", async () => {
+  const { client, ws, reply, schedules, state, item, params, query } = scheduleTransport()
+  state.room = "elsewhere"
+  const body = { id: item.id, deviceId: item.deviceId, roomId: item.roomId, text: "Private detail" }
+  for (const patch of [{ deviceId: "other" }, { roomId: "other" }, { id: "sch_123456789" }]) {
+    const read = schedules.text(item.id)
+    assert.deepEqual(ws.sent.at(-1).params, { ...params, scheduleId: item.id })
+    reply(ws.sent.at(-1), { ...body, ...patch })
+    assert.equal(await read, null)
+  }
+  const list = { deviceId: item.deviceId, roomId: item.roomId, accountId: item.accountId, accessRevision, clearedAt: 0, schedules: [item] }
+  for (const patch of [{ accountId: "other" }, { accessRevision: null }, { clearedAt: 100 }, { schedules: [{ ...item, roomId: "other" }] }]) {
+    const pending = query("schedules.list", params)
+    reply(ws.sent.at(-1), { ...list, ...patch })
+    await rejected(pending, "invalid_response")
+  }
+  const [read, duplicate] = [schedules.text(item.id), schedules.text(item.id)]
+  assert.equal(client.size, 1)
+  reply(ws.sent.at(-1), body)
+  assert.deepEqual(await Promise.all([read, duplicate]), [body.text, body.text])
+  const revoked = schedules.text(item.id)
+  client.retireHistory(item.deviceId)
+  reply(ws.sent.at(-1), body)
+  assert.equal(await revoked, null)
+  const removed = schedules.text(item.id)
+  state.entries = {}
+  reply(ws.sent.at(-1), body)
+  assert.equal(await removed, null)
+  await rejected(schedules.cancel(item.id), "session_switched")
+  assert.equal(await schedules.text(item.id), null)
+  assert.equal(client.size, 0)
 })

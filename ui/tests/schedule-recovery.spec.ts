@@ -99,7 +99,7 @@ for (const phone of [false, true]) test((phone ? "phone" : "desktop") + " holds 
         const server = client.connectToServer()
         client.onMessage(raw => {
           const frame = JSON.parse(String(raw))
-          if (frame.type !== "schedule_create") return server.send(raw)
+          if (frame.op !== "schedules.create") return server.send(raw)
           submissions++
           pending.push(() => server.send(raw))
           if (pending.length === 2) for (const send of pending.splice(0)) send()

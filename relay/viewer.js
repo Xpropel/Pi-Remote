@@ -990,11 +990,6 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
           }
           return;
         }
-        if (["schedule_create", "schedule_list", "schedule_text", "schedule_cancel"].includes(frame.type) &&
-            hasCap(socket, "room.schedule") && rooms.schedule?.store.unavailable(viewerAccount())) {
-          send(socket, ackFrame(frame.id, false, { code: "server_error", error: "Saved schedules could not be read. Try again later." }), config);
-          return;
-        }
         switch (frame.type) {
           case "mutation":
           case "query":
@@ -1039,82 +1034,6 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
               break;
             }
             rooms.dismissInbox(typeof frame.key === "string" ? frame.key : "");
-            break;
-          }
-          case "schedule_create": {
-            // Schedules (design D section 3): handled locally by the relay; changes broadcast via schedule_update.
-            const origId = frame.id ? String(frame.id) : null;
-            if (!hasCap(socket, "room.schedule")) {
-              send(socket, errorFrame("unsupported", "This client did not declare the room.schedule capability", { id: origId }), config);
-              return;
-            }
-            const roomId = typeof frame.roomId === "string" ? frame.roomId : "";
-            const room = rooms.peek(roomId);
-            if (!room) {
-              const prior = rooms.previousSchedule(viewerAccount(), frame);
-              if (prior?.entry) {
-                const target = { id: roomId, deviceId: prior.entry.deviceId, accountId: prior.entry.accountId };
-                if (rejectChangedTarget(socket, frame, target, origId)) return;
-                send(socket, ackFrame(origId, true, { room: roomId, data: prior.entry, dedup: true }), config);
-                return;
-              }
-              send(socket, ackFrame(origId, false, prior || { room: roomId || undefined, error: "Session not found", code: "no_room" }), config);
-              return;
-            }
-            if (rejectChangedTarget(socket, frame, room, origId)) return;
-            const scheduleResult = rooms.createSchedule(viewerAccount(), { ...frame, roomId: room.id });
-            if (!scheduleResult.entry) {
-              send(socket, ackFrame(origId, false, { room: room.id, error: scheduleResult.error, code: scheduleResult.code }), config);
-              return;
-            }
-            send(socket, ackFrame(origId, true, { room: room.id, data: scheduleResult.entry }), config);
-            break;
-          }
-          case "schedule_cancel": {
-            // Cancel an armed schedule via scheduleId (leaving frame.id for ack correlation).
-            const origId = frame.id ? String(frame.id) : null;
-            if (!hasCap(socket, "room.schedule")) {
-              send(socket, errorFrame("unsupported", "This client did not declare the room.schedule capability", { id: origId }), config);
-              return;
-            }
-            const entry = rooms.cancelSchedule(viewerAccount(), typeof frame.scheduleId === "string" ? frame.scheduleId : "", hasCap(socket, "schedule.stop"));
-            if (entry?.error) {
-              send(socket, ackFrame(origId, false, entry), config);
-              return;
-            }
-            if (!entry) {
-              send(socket, ackFrame(origId, false, { error: "Scheduled message not found or already finished", code: "not_found" }), config);
-              return;
-            }
-            send(socket, ackFrame(origId, true, { room: entry.roomId, data: entry }), config);
-            break;
-          }
-          case "schedule_list": {
-            // Query schedules for one room (same source as room_list / schedule_update).
-            const origId = frame.id ? String(frame.id) : null;
-            if (!hasCap(socket, "room.schedule")) {
-              send(socket, errorFrame("unsupported", "This client did not declare the room.schedule capability", { id: origId }), config);
-              return;
-            }
-            const roomId = typeof frame.roomId === "string" ? frame.roomId : "";
-            send(socket, ackFrame(origId, true, { room: roomId || undefined, data: { schedules: rooms.scheduleList(viewerAccount(), roomId) } }), config);
-            break;
-          }
-          case "schedule_text": {
-            // One schedule's full text on demand: room lists carry only a
-            // preview, so a viewer that needs the text asks for it by id and
-            // is the only one that receives it. Same cap gate as schedule_list.
-            const origId = frame.id ? String(frame.id) : null;
-            if (!hasCap(socket, "room.schedule")) {
-              send(socket, errorFrame("unsupported", "This client did not declare the room.schedule capability", { id: origId }), config);
-              return;
-            }
-            const found = rooms.scheduleText(viewerAccount(), typeof frame.scheduleId === "string" ? frame.scheduleId : "");
-            if (!found) {
-              send(socket, ackFrame(origId, false, { error: "Scheduled message not found", code: "not_found" }), config);
-              return;
-            }
-            send(socket, ackFrame(origId, true, { room: found.roomId, data: { id: found.id, text: found.text } }), config);
             break;
           }
           case "subscribe": {

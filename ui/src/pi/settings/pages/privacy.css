@@ -1,16 +1,108 @@
-/**
- * Settings > Data & privacy page-specific styles.
- * Danger action mixes status token with text token -- no hardcoded colors.
- */
-
-.settings-privacy-danger .settings-row-title {
-  color: color-mix(in srgb, var(--st-error) 62%, var(--st-text-1));
-}
-
-.settings-root .settings-privacy-danger:disabled .settings-row-title {
-  color: var(--st-text-3);
-}
-
 .settings-privacy-file {
   display: none;
+}
+
+.privacy-storage,
+.privacy-transfer {
+  min-width: 0;
+  margin: 0;
+  padding: 4px 16px;
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  color: var(--st-text-2);
+}
+
+.privacy-storage > div {
+  display: grid;
+  grid-template-columns: minmax(118px, 26%) minmax(0, 1fr);
+  gap: 3px 15px;
+  padding: 10px 0;
+}
+
+.privacy-storage > div + div { border-top: 1px solid var(--st-divider); }
+.privacy-storage dt,
+.privacy-choice b,
+.privacy-transfer strong { color: var(--st-text-1); font-weight: 550; }
+.privacy-storage dd { margin: 0; }
+.privacy-storage [data-message-protection="plaintext"] { color: color-mix(in srgb, var(--st-error) 62%, var(--st-text-1)); }
+
+.privacy-transfer {
+  padding-top: 14px;
+  padding-bottom: 14px;
+  border-top: 1px solid var(--st-divider);
+  border-bottom: 1px solid var(--st-divider);
+  scroll-margin-block: 12px;
+}
+
+.privacy-transfer p { margin: 6px 0; }
+.privacy-transfer [role="alert"] { color: var(--st-error); }
+.privacy-transfer .privacy-warning {
+  padding: 9px 12px;
+  border-radius: var(--st-radius-row, 9px);
+  background: color-mix(in srgb, var(--st-error) 8%, var(--st-card-bg));
+  color: color-mix(in srgb, var(--st-error) 56%, var(--st-text-1));
+  font-weight: 550;
+}
+
+.privacy-choice {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 8px 0;
+  min-height: 44px;
+}
+
+.privacy-choice:has(input:not(:disabled)) { cursor: pointer; }
+.privacy-choice:has(input:disabled) { opacity: .7; }
+.privacy-choice input {
+  flex: none;
+  appearance: auto;
+  margin: 1px 0 0;
+  width: 18px;
+  height: 18px;
+  accent-color: var(--st-accent);
+}
+.privacy-choice small { display: block; font-size: 12px; }
+.privacy-subject { display: flex; gap: 3px 10px; flex-wrap: wrap; }
+.privacy-subject span { font-weight: 550; }
+
+.privacy-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.privacy-changes {
+  min-width: 0;
+  margin: 10px 0;
+  padding: 0;
+  list-style: none;
+  max-height: min(34vh, 280px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.privacy-changes li {
+  display: flex;
+  gap: 3px 12px;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  padding: 8px 0;
+}
+
+.privacy-changes li + li { border-top: 1px solid var(--st-divider); }
+.privacy-changes li > :first-child { color: var(--st-text-1); }
+.privacy-changes b { font-weight: 550; }
+
+[data-pi-settings-mobile] .privacy-storage > div { grid-template-columns: minmax(0, 1fr); }
+[data-pi-settings-mobile] .privacy-buttons button {
+  flex: 1 1 auto;
+  min-height: 44px;
+  white-space: normal;
+  height: auto;
+  max-width: 100%;
 }

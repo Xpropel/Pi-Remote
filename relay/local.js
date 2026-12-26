@@ -1308,7 +1308,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     if (terminal && !replay) {
       try {
         const disposition = type.slice("remote_message_".length);
-        rooms.rememberFinal(room, event.cid, disposition, Date.now());
+        rooms.rememberFinal(room, event.cid, disposition, event.at);
       } catch (finalRecordError) { log("final frame record failed:", finalRecordError.message); }
     }
     // Serialize once and broadcast: persisted events carry seq/rev; streaming events omit them.
@@ -1885,13 +1885,13 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               const { cid, h } = frame.event;
               const code = Object.hasOwn(PROTOCOL.errors, frame.event.code) ? frame.event.code : "internal";
               frame.event = {
-                type, cid, at: Date.now(),
+                type, cid,
                 ...(typeof h === "string" && /^[a-f0-9]{64}$/.test(h) && { enc: 1, h }),
                 ...(type === "remote_message_failed" && { code, error: PROTOCOL.errors[code].message }),
               };
             }
             if (type === "remote_message_canceled" || type === "remote_message_unknown") {
-              frame.event = { type, cid: frame.event.cid, at: Date.now() };
+              frame.event = { type, cid: frame.event.cid };
             }
             // Retried finals contain metadata only. A lost acknowledgement must
             // never cause an extra failure alert, delivery event or TTL extension.
@@ -1900,6 +1900,9 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               queueReplay(socket, room, frame.event);
               break;
             }
+            // One server timestamp for both the live notice and the
+            // durable verdict. Replays keep the original expiration.
+            if (terminal) frame.event.at = Date.now();
             if (terminal && !acceptsReceipt(room, frame.event.cid, type.slice("remote_message_".length))) {
               acknowledgeReceipt(socket, room, frame.event);
               return;

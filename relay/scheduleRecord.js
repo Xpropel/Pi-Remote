@@ -225,11 +225,11 @@ function persistOf(entry) {
 }
 
 /**
- * List/broadcast shape (rooms list, schedule_update, schedule_list, and the
- * schedule_create / schedule_cancel acks): metadata-level only. The full
+ * List/broadcast shape (rooms list, schedules update, schedules.list, and the
+ * schedules.create / schedules.cancel results): metadata-level only. The full
  * body is deliberately not fanned out to every viewer of the account; it is
  * replaced by a leading preview plus a hasText flag. A viewer that needs
- * the full body fetches it on demand for one schedule id (the schedule_text
+ * the full body fetches it on demand for one schedule id (the schedules.text
  * request surface, ScheduleEngine.textOf), which the relay answers to the
  * requesting viewer only. The store record itself keeps the full text —
  * see persistOf. Classification background: README "Security model" lists
@@ -313,7 +313,9 @@ function validateScheduleInput(raw, now) {
     fields.expireAt = now + SCHEDULE_DEFAULT_EXPIRE_MS;
   }
   // Expiration wins at equality in tick(). Never acknowledge a timer that cannot fire.
-  if (fields.nextAt >= fields.expireAt) return bad("Set the expiration after the first scheduled run.");
+  if (fields.nextAt >= fields.expireAt) return {
+    ...bad("Set the expiration after the first scheduled run."), reason: "schedule_expiration",
+  };
   return { fields };
 }
 

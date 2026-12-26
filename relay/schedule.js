@@ -44,6 +44,7 @@ const INBOX_TITLES = {
  * deliver(room, entry, fireNo, done): done({ok:true}) / done({ok:false, error}); a token guard ensures
  * single settlement and ignores late callbacks.
  */
+const WITHDRAWN_INTENT = Object.freeze({ code: "session_switched", error: "Target session changed; operation was not executed" });
 const CREATION_UNKNOWN = "Creation unconfirmed. Check the schedule list before creating another task.";
 
 class ScheduleEngine {
@@ -68,7 +69,7 @@ class ScheduleEngine {
     this.host = host || null;
   }
 
-  /** Notify the wiring layer when schedules change (rooms drains dirty rooms and broadcasts schedule_update). */
+  /** Notify the wiring layer when schedules change (rooms drains dirty rooms and broadcasts schedules update). */
   _changed() {
     if (this.host && typeof this.host.onDirty === "function") {
       try { this.host.onDirty(); } catch {}
@@ -109,6 +110,7 @@ class ScheduleEngine {
     const key = cleanCid(raw?.creationKey);
     if (!key) return null;
     const prior = this.store.findCreation(accountId, key, now);
+    if (prior?.withdrawn) return WITHDRAWN_INTENT;
     if (!prior || prior.roomId !== raw.roomId || !prior.deviceId) return null;
     const validated = validateScheduleInput(raw, prior.createdAt);
     return validated.fields ? this._resolveCreation(prior, { ...validated.fields, deviceId: prior.deviceId }) : validated;
@@ -118,6 +120,7 @@ class ScheduleEngine {
   create(accountId, raw, now = this._now()) {
     const key = cleanCid(raw?.creationKey);
     const previous = key ? this.store.findCreation(accountId, key, now) : null;
+    if (previous?.withdrawn) return WITHDRAWN_INTENT;
     if (key && this.store.unavailable(accountId)) return { code: "server_error", error: SAVE_ERROR };
     // Relative times and default expiry belong to the first accepted request.
     // A retry can arrive after the original target fired, expired or was canceled.
@@ -154,7 +157,7 @@ class ScheduleEngine {
   }
 
   /**
-   * On-demand full-text fetch (the schedule_text command surface): the list
+   * On-demand full-text fetch (the schedules.text command surface): the list
    * wire shape never carries the body, so this is the one path that hands
    * it out — as a payload for the requesting viewer only, never broadcast.
    * Returns { id, roomId, text } or null when the id is unknown.

@@ -1,3 +1,4 @@
+import { matchingSchedules } from "./scheduleScope.ts"
 import type { WithdrawHistory } from "./sessionAccess.ts"
 import { t } from "../../i18n/index.ts"
 import { localizeServerMessage } from "../../i18n/serverMessages.ts"
@@ -11,7 +12,7 @@ import { PreviewStream, type WatchPreview } from "./previewStream.ts"
 import { isQueryFrame, isResultFrame, type QueryMap, type QueryOp } from "./contract.generated.ts"
 
 const READS = ["sessions.get", "sessions.export", "sessions.list", "sessions.search", "sessions.searchContent", "sessions.check", "usage.get", "roster.get", "profile.read",
-  "mcp.servers", "models.providers", "models.list", "models.discover"] as const satisfies readonly QueryOp[]
+  "mcp.servers", "models.providers", "models.list", "models.discover", "schedules.list", "schedules.text"] as const satisfies readonly QueryOp[]
 export type ReadOp = typeof READS[number]
 export type Params<O extends ReadOp> = QueryMap[O]["params"]
 export type Data<O extends ReadOp> = QueryMap[O]["data"]
@@ -162,7 +163,7 @@ export class QueryClient {
       const { code, message, retryable, retryAfterMs } = frame.error
       const error = new RelayError(code, localizeServerMessage(message), retryAfterMs)
       if (code === "access_changed" && "accessRevision" in job.params) {
-        this.connection.withdraw?.(job.params.deviceId, job.params.accessRevision)
+        this.connection.withdraw?.(job.params.deviceId, job.params.accessRevision ?? undefined)
         if (this.active.get(frame.id) === job) job.readers.reject(Object.assign(error, { retryable: false }))
         return true
       }
@@ -176,6 +177,9 @@ export class QueryClient {
     }
     const data = frame.data
     if (("deviceId" in job.params && (!("deviceId" in data) || job.params.deviceId !== data.deviceId)) ||
+        (frame.op === "schedules.list" && (!("ifAccountId" in job.params) || !matchingSchedules(job.params, frame.data))) ||
+        (frame.op === "schedules.text" && (!("scheduleId" in job.params) || frame.data.id !== job.params.scheduleId ||
+          frame.data.roomId !== job.params.roomId)) ||
         ("snapshot" in data && data.snapshot.deviceId !== data.deviceId) ||
         ("unchanged" in data && (!("ifSnapshotId" in job.params) || job.params.force ||
           data.snapshotId !== job.params.ifSnapshotId))) {

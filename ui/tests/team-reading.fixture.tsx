@@ -23,7 +23,8 @@ const { ProjectView } = await import("../src/pi/team/ProjectView")
 const sessions = [{ id: "plans", title: "发布计划" }, { id: "notes", title: "Project notes" }]
 const archive = { id: "retrospective", title: "回顾 · Retrospective" }
 const reads: string[] = []
-Object.assign(window, { reads, taskReads })
+const historyReads: string[] = []
+Object.assign(window, { reads, taskReads, historyReads })
 const paragraph = "交付时间 · Review the dates and confirm the estimates. **最新进展** 🧑🏽‍💻\n\n"
 const long = "项目".repeat(9500) + "a".repeat(110000)
 const messages: History["messages"] = Array.from({ length: 60 }, (_, index) => {
@@ -36,7 +37,8 @@ const messages: History["messages"] = Array.from({ length: 60 }, (_, index) => {
   }
 })
 const history = (id: string, projectId: string, end: number): History => ({
-  thread: { id, projectId, title: "Team" }, running: channel.preview.get()?.id ?? null, more: end > 40,
+  thread: { id, projectId, title: "Team" },
+  running: messages.at(-1)?.taskId === "live" ? null : channel.preview.get()?.id ?? null, more: end > 40,
   messages: id === "plans" ? messages.slice(Math.max(0, end - 40), end) : [],
 })
 const client = {
@@ -49,7 +51,14 @@ const client = {
       return taskData(key, taskId, query)
     },
   }),
-  transcript: (id: string, project: string) => ({ key: id, read: async () => history(id, project, messages.length) }),
+  transcript: (id: string, project: string) => ({ key: id, read: async () => {
+    historyReads.push(id)
+    return history(id, project, messages.length)
+  } }),
+  earlier: async (id: string, before: number, _signal: AbortSignal, project: string) => {
+    historyReads.push("earlier")
+    return history(id, project, before - 1)
+  },
   matchedPage: async (id: string, project: string, hit: { seq: number }) => {
     reads.push("open " + hit.seq)
     return history(id, project, hit.seq)
@@ -74,10 +83,21 @@ const channel = { connected: true, connection: 1, threadReady: true, messages: 1
 export function Reader() {
   const device = usePiDevice()
   const [generation, update] = useState(1)
-  const [messages, publish] = useState(1)
+  const [messageGeneration, publish] = useState(1)
   useLayoutEffect(() => {
     Object.assign(window, {
       addTasks: (count: number) => { addHistory(count); update(n => n + 1) },
+      installReplies: (replies: string[]) => {
+        const [user, assistant] = messages.splice(0)
+        for (const body of replies) {
+          const seq = messages.length + 1, taskId = "job" + seq
+          messages.push({ ...user, seq, taskId, body: "Question " + seq }, { ...assistant, seq: seq + 1, taskId, body })
+        }
+      },
+      finishReply: (body: string) => {
+        messages.push({ ...messages[1], seq: messages.length + 1, taskId: "live", body })
+        publish(n => n + 1)
+      },
       appendReply: (text: string) => {
         const preview = channel.preview
         const offset = preview.get()?.bytes ?? 0
@@ -97,7 +117,7 @@ export function Reader() {
             <button className="pt-link" onClick={() => select(undefined)}>List</button>
             <button className="pt-link" onClick={() => { change("Archive"); select(archive) }}>Switch project</button>
           </header>
-          <ProjectView key={project.id} client={client} project={project} channel={{ ...channel, tasks: generation, messages }} phone={!device.desktop}
+          <ProjectView key={project.id} client={client} project={project} channel={{ ...channel, tasks: generation, messages: messageGeneration }} phone={!device.desktop}
             thread={thread} select={select} inbox={false} clearInbox={() => {}} />
         </div></div>
       </PiLayerProvider>

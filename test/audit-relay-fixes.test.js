@@ -590,11 +590,12 @@ test("H-8: enc room command/schedule/dialog/empty-snapshot/archive gates + plain
   assert.equal(cmdNoAck.ok, false);
   assert.equal(cmdNoAck.code, "crypto_required");
 
-  // 2) schedule_create on enc room -> rejected with crypto_required
-  capV.send({ type: "schedule_create", id: "sch-enc", roomId: "enc-h8", text: "plain", segment: "steer", kind: "once", at: Date.now() + 60000 });
-  const schAck = await capV.type("ack", (f) => f.id === "sch-enc");
+  // 2) schedules.create on enc room -> rejected with crypto_required
+  capV.send({ type: "mutation", op: "schedules.create", idempotencyKey: require("node:crypto").randomUUID(), id: "sch-enc",
+    params: { ifAccountId: "admin", deviceId: "d-h8", accessRevision: null, clearedAt: 0, roomId: "enc-h8", text: "plain", segment: "steer", kind: "once", at: Date.now() + 60000 } });
+  const schAck = await capV.type("result", (f) => f.id === "sch-enc");
   assert.equal(schAck.ok, false);
-  assert.equal(schAck.code, "crypto_required");
+  assert.equal(schAck.error.code, "crypto_required");
 
   // 3) Empty snapshot on enc room goes to crypto.content viewer WITH enc/keyInfo and never to incapable viewer
   capV.send({ type: "subscribe", room: "enc-h8" });
@@ -672,8 +673,9 @@ test("H-8: enc room command/schedule/dialog/empty-snapshot/archive gates + plain
   assert.equal((await dV.type("ack", (f) => f.id === "dm1")).code, "unsupported");
   dV.send({ type: "command", id: "dc1", room: "plain-deny", command: "get_state", args: {} });
   assert.equal((await dV.type("ack", (f) => f.id === "dc1")).code, "unsupported");
-  dV.send({ type: "schedule_create", id: "ds1", roomId: "plain-deny", text: "hi", segment: "steer", kind: "once", at: Date.now() + 60000 });
-  assert.equal((await dV.type("ack", (f) => f.id === "ds1")).code, "unsupported");
+  dV.send({ type: "mutation", op: "schedules.create", idempotencyKey: require("node:crypto").randomUUID(), id: "ds1",
+    params: { ifAccountId: "admin", deviceId: "dd", accessRevision: null, clearedAt: 0, roomId: "plain-deny", text: "hi", segment: "steer", kind: "once", at: Date.now() + 60000 } });
+  assert.equal((await dV.type("result", (f) => f.id === "ds1")).error.code, "unsupported");
   dV.send({ type: "dialog_answer", id: "dda1", room: "plain-deny", dialogId: "d1", action: "allow" });
   assert.equal((await dV.type("error", (f) => f.id === "dda1")).code, "unsupported");
 
@@ -691,8 +693,9 @@ test("H-8: enc room command/schedule/dialog/empty-snapshot/archive gates + plain
   assert.equal((await rV.type("ack", (f) => f.id === "rm1")).code, "unsupported");
   rV.send({ type: "command", id: "rc-mut", room: "plain-ro", command: "prompt", args: { message: "x", cid: "denied" } });
   assert.equal((await rV.type("ack", (f) => f.id === "rc-mut")).code, "unsupported");
-  rV.send({ type: "schedule_create", id: "rs1", roomId: "plain-ro", text: "hi", segment: "steer", kind: "once", at: Date.now() + 60000 });
-  assert.equal((await rV.type("ack", (f) => f.id === "rs1")).code, "unsupported");
+  rV.send({ type: "mutation", op: "schedules.create", idempotencyKey: require("node:crypto").randomUUID(), id: "rs1",
+    params: { ifAccountId: "admin", deviceId: "rd", accessRevision: null, clearedAt: 0, roomId: "plain-ro", text: "hi", segment: "steer", kind: "once", at: Date.now() + 60000 } });
+  assert.equal((await rV.type("result", (f) => f.id === "rs1")).error.code, "unsupported");
   rV.send({ type: "dialog_answer", id: "rda1", room: "plain-ro", dialogId: "d1", action: "allow" });
   assert.equal((await rV.type("error", (f) => f.id === "rda1")).code, "unsupported");
   // Read-only command still forwarded in readonly mode
@@ -973,8 +976,9 @@ test("M-5: delta snapshot includes finalFrames; schedule done() calls _changed()
   const snap1 = await v.type("snapshot", (f) => f.room === "r-m5");
 
   // Create a schedule, fire it (or simulate firedCount=1), then send top-level remote_message_failed
-  v.send({ type: "schedule_create", id: "sc-m5", roomId: "r-m5", text: "hi", segment: "steer", kind: "every", intervalMs: 60000 });
-  const scAck = await v.type("ack", (f) => f.id === "sc-m5");
+  v.send({ type: "mutation", op: "schedules.create", idempotencyKey: require("node:crypto").randomUUID(), id: "sc-m5",
+    params: { ifAccountId: "admin", deviceId: "d-m5", accessRevision: null, clearedAt: 0, roomId: "r-m5", text: "hi", segment: "steer", kind: "every", intervalMs: 60000 } });
+  const scAck = await v.type("result", (f) => f.id === "sc-m5");
   assert.equal(scAck.ok, true);
   const schEntry = relay.schedule.store.findById(scAck.data.id);
   schEntry.firedCount = 1;

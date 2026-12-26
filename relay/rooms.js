@@ -1,5 +1,7 @@
 "use strict";
 /** Rooms: in-memory room registry, list broadcasts, resend fallback, image downsizing, and local socket ownership */
+const { changedSchedules } = require("./api/schedules");
+const { scheduleUpdate } = require("./api/contract.mjs");
 const crypto = require("node:crypto");
 const livePreview = require("./livePreview");
 const { SessionChanges } = require("./sessionChanges");
@@ -1329,7 +1331,7 @@ class Rooms {
 
   /* ---------------- Schedules (design D section 3) ----------------
    * relay/schedule.js owns timers and persistence; rooms wires host callbacks, attaches _scheduleRef,
-   * includes schedules in room_list, broadcasts schedule_update, and dispatches due prompts via commandWaiters. */
+   * includes schedules in room_list, broadcasts schedules update, and dispatches due prompts via commandWaiters. */
 
   /** Wire the ScheduleEngine host callbacks and stamp existing rooms. */
   bindSchedule(engine) {
@@ -1376,7 +1378,7 @@ class Rooms {
   /** Outbound schedule list for a room (armed + retained terminal entries), or [] when disabled. */
   schedulesOf(room) {
     if (!this.schedule || !room) return [];
-    return this.schedule.store.listRoom(room.accountId || DEFAULT_ACCOUNT, room.id);
+    return this.schedule.store.listRoom(room.accountId || DEFAULT_ACCOUNT, room.id, undefined, room.deviceId || UNREGISTERED_DEVICE);
   }
   // Schedules contain plaintext. A previously allowed room can be migrated
   // or become read-only between creation and dispatch, including on restart.
@@ -1390,7 +1392,7 @@ class Rooms {
     }
     return null;
   }
-  /** schedule_create command surface. */
+  /** schedules.create command surface. */
   createSchedule(accountId, rawRequest) {
     if (!this.schedule) return { code: "unsupported", error: "Scheduled messages are not enabled on this relay" };
     const blocked = this.scheduleBlockReason(rawRequest.roomId);
@@ -1406,7 +1408,7 @@ class Rooms {
     if (this.sessionLookup?.(accountId, deviceId, roomId)?.deleted) return null;
     return { entry: scheduleWireOf(result.entry) };
   }
-  /** schedule_cancel command surface. */
+  /** schedules.cancel command surface. */
   cancelSchedule(accountId, id, stopTimer = false) {
     if (!this.schedule) return null;
     const entry = this.schedule.cancel(accountId, id, undefined, stopTimer);
@@ -1417,18 +1419,18 @@ class Rooms {
     }
     return entry && !entry.error ? scheduleWireOf(entry) : entry;
   }
-  /** schedule_list command surface. */
+  /** schedules.list command surface. */
   scheduleList(accountId, roomId) {
     if (!this.schedule) return [];
     return this.schedule.store.listRoom(accountId, roomId);
   }
-  /** schedule_text command surface: one entry's full text on demand, answered
+  /** schedules.text command surface: one entry's full text on demand, answered
    *  to the requesting viewer only (room lists carry just a preview). */
   scheduleText(accountId, id) {
     if (!this.schedule) return null;
     return this.schedule.textOf(accountId, id);
   }
-  /** Drain dirty rooms and broadcast schedule_update only to connections declaring room.schedule. */
+  /** Drain dirty rooms and broadcast schedules update only to connections declaring room.schedule. */
   _flushSchedule() {
     if (!this.schedule || this._scheduleFlushScheduled) return;
     this._scheduleFlushScheduled = true;
@@ -1441,11 +1443,22 @@ class Rooms {
         const sep = key.indexOf("|");
         const accountId = key.slice(0, sep);
         const roomId = key.slice(sep + 1);
-        const schedules = this.schedule.store.listRoom(accountId, roomId);
+        let frame;
         for (const viewerConnection of this.viewers) {
           if (!hasCap(viewerConnection, "room.schedule")) continue;
           if (viewerConnection._state?.accountId !== accountId) continue;
-          send(viewerConnection, { type: "schedule_update", room: roomId, schedules }, this.config);
+          if (!frame) {
+            try {
+              const data = changedSchedules(this, accountId, roomId);
+              if (!scheduleUpdate.is(data)) break;
+              frame = JSON.stringify({ type: "update", op: "schedules", data });
+            } catch {
+              // A storage or ownership error must never broadcast an
+              // older target's schedules to a newly selected computer.
+              break;
+            }
+          }
+          send(viewerConnection, frame, this.config);
         }
       }
     });

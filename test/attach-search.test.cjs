@@ -295,3 +295,165 @@ test("cancellation during a real file read closes the descriptor and sends no re
   assert.equal(ctl.contentReads.size, 0);
   assert.equal(frames.some(x => x.type === "content_result"), false);
 });
+
+test("small file searches preserve the offered order and stop at the requested prefix", async t => {
+  const { ctl, write, search, candidates } = fixture(t);
+  for (let i = 0; i < 9; i++) write("row-" + i, [message("q", i ? "needle " + i : "unrelated")]);
+  await ctl.publishLibrary();
+  const files = candidates().sort((a, b) => a.id.localeCompare(b.id));
+  const calls = [];
+  let released = false;
+  const open = fs.promises.open;
+  t.mock.method(fs.promises, "open", async (file, ...args) => {
+    calls.push(path.basename(file));
+    if (calls.length === 1) {
+      await new Promise(resolve => setImmediate(resolve));
+      released = true;
+    }
+    return open(file, ...args);
+  });
+  const first = search("needle", { files, limit: 2 });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(released, false);
+  assert.deepEqual(calls, ["row-0.jsonl", "row-1.jsonl"]);
+  const { data } = await first;
+  assert.equal(data.scannedFiles, 3);
+  assert.deepEqual(data.results.map(hit => hit.id), ["row-1", "row-2"]);
+  assert.deepEqual(calls, ["row-0.jsonl", "row-1.jsonl", "row-2.jsonl"]);
+  const next = await search("needle", { files: files.slice(3), limit: 1 });
+  assert.deepEqual(next.data.results.map(hit => hit.id), ["row-3"]);
+  assert.equal(calls.length, 4);
+});
+
+test("attachment-heavy rows use the original byte limit and preserve visible Unicode beside images", async t => {
+  const { ctl, write, search } = fixture(t);
+  const row = bytes => message("picture", [
+    { type: "image", data: "A".repeat(bytes), mimeType: "image/png" },
+    { type: "text", text: "蓝莓笔记 🍑" },
+  ]);
+  write("inside", [row(1024 * 1024)]);
+  write("large", [row(4 * 1024 * 1024), message("later", "蓝莓笔记 on the next line")]);
+  await ctl.publishLibrary();
+  const { data } = await search("蓝莓");
+  assert.equal(data.scannedFiles, 1);
+  assert.equal(data.partialFiles, 1);
+  const results = new Map(data.results.map(r => [r.id, r.snippets]));
+  assert.deepEqual(results.get("inside"), [{ entryId: "picture", text: "蓝莓笔记 🍑" }]);
+  assert.deepEqual(results.get("large"), [{ entryId: "later", text: "蓝莓笔记 on the next line" }]);
+});
+
+test("overlapping sealed searches share the attachment read and keep their own stop positions and bindings", async t => {
+  const { ctl, write, search, frames } = fixture(t);
+  const key = crypto.randomBytes(32);
+  ctl.authMode = "key";
+  ctl.archiveAckKey = () => key;
+  const file = write("group", [
+    ...Array.from({ length: 60 }, (_, i) => message("item-" + i, "early " + i)),
+    message("image", [{ type: "image", data: "A".repeat(200000) }]),
+    message("end", "late reply"),
+  ]);
+  await ctl.publishLibrary();
+  let opens = 0;
+  const openFile = fs.promises.open;
+  t.mock.method(fs.promises, "open", async (name, ...args) => {
+    if (name === file) { opens++; await new Promise(resolve => setImmediate(resolve)); }
+    return openFile(name, ...args);
+  });
+  const queries = ["early", "late"].map((text, i) => ({
+    type: "search.query", deviceId: ctl.deviceId, text, binding: String(i + 1).repeat(32),
+  }));
+  const replies = await Promise.all(queries.map(body => search(seal(key, body))));
+  assert.equal(opens, 1);
+  assert.equal(ctl.contentReads.size, 0);
+  assert.equal(replies[0].data.partialFiles, 1);
+  assert.equal(replies[1].data.scannedFiles, 1);
+  for (let i = 0; i < replies.length; i++) {
+    const body = open(key, replies[i].data.results);
+    assert.equal(body.binding, queries[i].binding);
+    assert.equal(body.results[0].matchCount, i ? 1 : 50);
+    assert.equal(body.results[0].snippets[0].entryId, i ? "end" : "item-0");
+  }
+  assert.equal(JSON.stringify(frames.filter(f => f.type === "content_result")).includes("late reply"), false);
+});
+
+test("closing one or both searches during the same attachment read releases the descriptor", async t => {
+  const { ctl, write, request, frames } = fixture(t);
+  const file = write("overlap", [
+    message("image", [{ type: "image", data: "A".repeat(260000) }]),
+    message("last", "visible note"),
+  ]);
+  await ctl.publishLibrary();
+  let opens = 0, closed = 0, leave;
+  const open = fs.promises.open;
+  t.mock.method(fs.promises, "open", async (name, ...args) => {
+    if (name === file) await new Promise(resolve => setImmediate(resolve));
+    const fd = await open(name, ...args);
+    if (name === file) {
+      opens++;
+      fd.once("close", () => { closed++; });
+      const read = fd.read.bind(fd);
+      fd.read = async (...input) => {
+        const data = await read(...input);
+        if (leave) { const fn = leave; leave = undefined; fn(); }
+        return data;
+      };
+    }
+    return fd;
+  });
+  for (const count of [1, 2]) {
+    const pair = [request("photo"), request("visible")];
+    leave = () => {
+      for (const { deviceId, requestId } of pair.slice(0, count)) {
+        ctl.handleMessage({ type: "content_cancel", deviceId, requestId });
+      }
+    };
+    const before = frames.length;
+    await Promise.all(pair.map(input => ctl.handleMessage(input)));
+    assert.equal(ctl.contentReads.size, 0);
+    assert.equal(opens, count);
+    assert.equal(closed, opens);
+    const results = frames.slice(before).filter(row => row.type === "content_result");
+    assert.equal(results.length, 2 - count);
+    if (results.length) {
+      assert.equal(results[0].requestId, pair[1].requestId);
+      assert.equal(results[0].data.results[0].snippets[0].entryId, "last");
+    }
+  }
+});
+
+test("leaving a page of small histories closes every in-flight search without starting the next batch", async t => {
+  const { ctl, write, request, frames } = fixture(t);
+  for (let i = 0; i < 16; i++) write("short-" + i, [message("user", "ordinary text")]);
+  await ctl.publishLibrary();
+  const frame = request("no matching text");
+  const open = fs.promises.open;
+  let started = 0, closed = 0;
+  t.mock.method(fs.promises, "open", async (...args) => {
+    started++;
+    const fd = await open(...args);
+    fd.once("close", () => { closed++; });
+    ctl.handleMessage({ type: "content_cancel", deviceId: ctl.deviceId, requestId: frame.requestId });
+    return fd;
+  });
+  await ctl.handleMessage(frame);
+  assert.equal(started, 4);
+  assert.equal(closed, started);
+  assert.equal(ctl.contentReads.size, 0);
+  assert.equal(frames.some(m => m.requestId === frame.requestId), false);
+});
+
+test("a normal project history move during search is checked before returning excerpts", async t => {
+  const { ctl, cwd, custom, write, search } = fixture(t);
+  const file = write("moving", [message("q", "search term")]);
+  await ctl.publishLibrary();
+  fs.mkdirSync(path.join(cwd, "recent"));
+  const open = fs.promises.open;
+  t.mock.method(fs.promises, "open", async (name, ...args) => {
+    const fd = await open(name, ...args);
+    if (name === file) fs.writeFileSync(custom, JSON.stringify({ sessionDir: "recent" }));
+    return fd;
+  });
+  const result = await search("term");
+  assert.deepEqual(result.data, { results: [], scannedFiles: 0, partialFiles: 0, skippedFiles: 1 });
+  assert.equal(ctl.contentReads.size, 0);
+});

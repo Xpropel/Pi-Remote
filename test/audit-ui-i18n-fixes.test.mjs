@@ -443,10 +443,17 @@ describe("M-20, M-21, M-22: 6-language runtime behavior, bundle splitting, and i
 
     const settingsCtx = read("ui/src/pi/settings/SettingsContext.tsx")
     const commitIdx = settingsCtx.indexOf("const commit = useCallback")
-    const commitBlock = settingsCtx.slice(commitIdx, commitIdx + 700)
+    const end = settingsCtx.indexOf("const applyPatch = useCallback", commitIdx)
+    assert.ok(commitIdx >= 0 && end > commitIdx)
+    const commitBlock = settingsCtx.slice(commitIdx, end)
+    const reviewed = commitBlock.indexOf("editSettingsLocal(target(), change, Date.now(), reviewed)")
     const save = commitBlock.indexOf("editSettingsLocal(target(), change)")
     const reject = commitBlock.indexOf("if (!result.ok)")
-    assert.ok(save >= 0 && save < reject && reject < commitBlock.indexOf("setPrefs(next)"))
+    const rejected = commitBlock.indexOf("return false", reject)
+    const accepted = commitBlock.indexOf("const next = result.prefs")
+    assert.ok(save >= 0 && save < reject && reject < rejected && rejected < accepted &&
+      accepted < commitBlock.indexOf("setPrefs(next)"))
+    assert.ok(reviewed >= 0 && reviewed < reject)
 
     assert.equal(fs.existsSync(path.join(UI_ROOT, "src/i18n/en.ts")), false, "en is source language and has no catalog file")
     const i18nIndex = read("ui/src/i18n/index.ts")

@@ -9,7 +9,6 @@ import { cn } from "@/lib/utils"
 import { agoText, DELIVERY_LABEL, hostMessageText } from "./options"
 import type { CHostMessage } from "./types"
 import type { PiRemoteQueueItem, PiRemoteQueueState } from "@/components/pi/shared/types"
-import { newCid } from "@/relay/protocol"
 import { ScheduleBody, type FetchScheduleText } from "./ScheduleBody"
 import { localScheduleTimes, toLocalInputValue, utcOffset, scheduleCancelAction, scheduleSourceLabel, scheduleStatusLine, type ScheduleCreateInput, type ScheduleEntry } from "@/relay/schedule"
 import { C_ERROR, C_SECONDARY, rowText, TOUCH_44, type CVariant } from "./styles"
@@ -237,7 +236,7 @@ export function ScheduleCreateForm({
         setError(__piT("Expiration hours must be greater than 0"))
         return
       }
-      input.expireAt = now + h * 60 * 60 * 1000
+      input.expireAt = Math.round(now + h * 60 * 60 * 1000)
       if (!Number.isFinite(new Date(input.expireAt).getTime())) {
         setError(__piT("Expiration time is outside the supported range."))
         return
@@ -248,7 +247,6 @@ export function ScheduleCreateForm({
       setError(__piT("Set the expiration after the first scheduled run."))
       return
     }
-    input.creationKey = newCid(now)
     attempted.current = { signature, input }
     void save(input)
   }

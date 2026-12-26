@@ -93,11 +93,20 @@ export function useSettingsLocalState(options: UseSettingsLocalStateOptions = {}
 
   /** Update memory and notify same-tab readers only after a successful save. */
   const commit = useCallback(
-    (change: (latest: SettingsPrefs) => SettingsPrefs): boolean => {
+    (change: (latest: SettingsPrefs) => SettingsPrefs, reviewed?: SettingsPrefs): boolean => {
       const result = storage === null
         ? { ok: true as const, prefs: change(latestPrefs.current) }
-        : editSettingsLocal(target(), change)
+        : reviewed ? editSettingsLocal(target(), change, Date.now(), reviewed) : editSettingsLocal(target(), change)
       if (!result.ok) {
+        if (reviewed && result.reason === "busy") {
+          let latest: SettingsPrefs | null = null
+          try { latest = liveSettingsPrefs(target()?.getItem(SETTINGS_STORAGE_KEY)) } catch { /* keep the last valid values */ }
+          if (latest) {
+            latestPrefs.current = latest
+            setPrefs(latest)
+            window.dispatchEvent(new Event(SETTINGS_PREFS_EVENT))
+          }
+        }
         onPersistErrorRef.current?.(change(latestPrefs.current), latestPrefs.current, result.reason)
         return false
       }
@@ -139,7 +148,9 @@ export function useSettingsLocalState(options: UseSettingsLocalStateOptions = {}
     [applyPatch],
   )
 
-  const mergePrefs = useCallback((patch: Partial<SettingsPrefs>) => applyPatch(patch), [applyPatch])
+  const mergePrefs = useCallback((patch: Partial<SettingsPrefs>, reviewed?: SettingsPrefs) =>
+    reviewed ? commit(latest => mergeSettingsPrefs(latest, patch), reviewed) : applyPatch(patch),
+  [applyPatch, commit])
   const resetPrefs = useCallback(() => commit(resetSettingsPrefs), [commit])
 
   // Storage event from another tab: sync local state. Read-only, never write back (avoids cross-tab echo loop).

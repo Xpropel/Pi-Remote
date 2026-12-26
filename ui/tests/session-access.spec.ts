@@ -198,6 +198,11 @@ async function fake(page: Page, active = true) {
       } else if (frame.type === "dialog_answer" || frame.type.endsWith("_switch")) {
         frames.push(frame)
         send({ type: "ack", id, room: roomId, ok: true })
+      } else if (frame.type === "command" && frame.command === "export_session") {
+        frames.push(frame)
+        const text = "From the previous selection"
+        reply = () => send({ type: "ack", id, room: roomId, ok: true,
+          data: { text, format: "text", truncated: false, chars: text.length } })
       } else if (frame.type === "command") {
         if (frame.args?.cid) sends.push({ device: frame.expectedDeviceId, access: frame.expectedAccessRevision, text: frame.args.message })
         send({ type: "ack", id, room: roomId, ok: true, data: { disposition: "queued", settings: {}, available: [] } })
@@ -319,6 +324,58 @@ test("a missing grant does not fetch history or purge drafts and can only addres
   await expect(page.getByText("Live only", { exact: true })).toHaveCount(0)
   expect(await storedDrafts(page)).toContain(draft)
   expect(host.sends).toEqual([])
+})
+
+test("data export verifies the live computer grant through completion and will not download a stale reply", async ({ page }) => {
+  const host = await fake(page)
+  let downloads = 0
+  page.on("download", () => { downloads++ })
+  await expect(editor(page)).toBeVisible()
+  await page.getByRole("button", { name: "Settings", exact: true }).click()
+  await page.getByRole("button", { name: "Data & privacy", exact: true }).click()
+  const screen = page.locator('[data-settings-page="privacy"]')
+  await expect(screen.locator("[data-message-storage]")).toHaveAttribute("data-message-storage", "unknown")
+  await expect(screen.locator("[data-message-protection]")).toHaveAttribute("data-message-protection", "plaintext")
+  const open = screen.getByRole("button", { name: "Export my data", exact: true })
+  const review = screen.locator("[data-privacy-transfer=export]")
+  const calls = () => host.frames.filter(frame => frame.command === "export_session")
+  const save = review.getByRole("button", { name: "Download selected data", exact: true })
+  await open.click()
+  await review.getByLabel("Current session text", { exact: true }).check()
+  await save.click()
+  await expect.poll(() => calls().length).toBe(1)
+  expect(calls()[0]).toMatchObject({
+    room: roomId, expectedDeviceId: deviceId, expectedAccessRevision: historyGrant.accessRevision,
+    args: { maxChars: 500_000 },
+  })
+  host.update(deviceId, C, true, "Current")
+  await expect(screen.locator("[data-message-protection]")).toHaveAttribute("data-message-protection", "unknown")
+  await expect(review).toHaveCount(0)
+  host.release()
+  await page.getByRole("button", { name: "Return to session", exact: true }).click()
+  await clickRunning(page, "Current")
+  await expect(editor(page)).toBeVisible()
+  await page.getByRole("button", { name: "Settings", exact: true }).click()
+  await page.getByRole("button", { name: "Data & privacy", exact: true }).click()
+  await expect(screen.locator("[data-message-protection]")).toHaveAttribute("data-message-protection", "plaintext")
+  expect(downloads).toBe(0)
+
+  // Starting a new transfer after the change uses its new grant. User
+  // cancellation remains final even if the trusted host subsequently replies.
+  await open.click()
+  await review.getByLabel("Current session text", { exact: true }).check()
+  await save.click()
+  await expect.poll(() => calls().length).toBe(2)
+  expect(calls()[1].expectedAccessRevision).toBe(C.accessRevision)
+  await review.getByRole("button", { name: "Cancel", exact: true }).click()
+  host.release()
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  expect(downloads).toBe(0)
+
+  host.update(deviceId, undefined, true, "Live only")
+  await expect(screen.locator("[data-message-protection]")).toHaveAttribute("data-message-protection", "unknown")
+  await open.click()
+  await expect(review.getByLabel("Session list", { exact: true })).toBeDisabled()
 })
 
 test("usage withdraws its chart immediately and never reuses an older scope's report ID", async ({ page }) => {

@@ -12,6 +12,7 @@ api/operations.js
 api/profile.js
 api/queries.js
 api/replies.js
+api/schedules.js
 api/sessionFiles.js
 api/settings.js
 canonicalJson.js

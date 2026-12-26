@@ -15,6 +15,8 @@ Pi Remote uses WebSocket protocol 5 for the personal relay, attach process, Pi e
 | Load or change settings for a computer or registered project | `profile.read`, `profile.update` |
 | Inspect configured providers and models, discover models, update a provider | `models.providers`, `models.list`, `models.discover`, `models.update` |
 | Inspect or change saved MCP configuration | `mcp.servers`, `mcp.update` |
+| List scheduled messages or read one full message | `schedules.list`, `schedules.text` |
+| Create, replace or stop a scheduled message | `schedules.create`, `schedules.cancel` |
 | Read daily counts for one computer | `usage.get` |
 | Interact with a running Pi process | A [room command](../protocol/relay-sync.md) such as `prompt` or `get_entries` |
 
@@ -86,6 +88,39 @@ A mutation requires a unique `idempotencyKey` of 16–64 ASCII letters, digits, 
 Retry only an unchanged intent with its original key. Reusing the key for a changed edit returns `idempotency_conflict`. The relay reserves the identity before dispatch. It may replay a recent successful result. A retained `already_applied` or `result_unknown` receipt calls for reading the current state before taking another action. After a revision conflict, show the newer state and let the user review the edit. Never silently overwrite another person's changes.
 
 Profile, model and MCP writes include the relevant `ifRevision`. Treat project overrides separately from global defaults. Mask credentials and private transport details. A saved MCP row describes configuration. The live room's `get_mcp_runtime` reports observed tool registration separately.
+
+## Scheduled messages
+
+Negotiate `room.schedule` when signing in. Use the same target for every schedule operation. Copy
+`ifAccountId` from the authenticated account and `roomId`, `deviceId` and `clearedAt` from the selected
+room in the roster. An uncleared room uses `0`. Use the device’s current `accessRevision`, or `null`
+when there is no confirmed grant for a live room. A null revision cannot bypass project restrictions.
+
+```json
+{"type":"query","id":"timers1","op":"schedules.list","params":{"ifAccountId":"admin","roomId":"work","deviceId":"desk","clearedAt":0,"accessRevision":"0123456789abcdef0123456789abcdef"}}
+```
+
+`schedules.list` returns the target and an ordered `schedules` array. The response calls the verified
+owner `accountId`. A frame with `type:"update"` and `op:"schedules"` carries the same data for one room.
+Discard the entire update if any target field changed. Each entry contains `textPreview` and `hasText`.
+To view the full message, query `schedules.text` with the same target and the selected `scheduleId`.
+Only the requester receives the body. Discard it when the row closes or its grant changes.
+
+```json
+{"type":"mutation","id":"timer2","op":"schedules.create","idempotencyKey":"4cdb4b869d984370815323b0f3aec287","params":{"ifAccountId":"admin","roomId":"work","deviceId":"desk","clearedAt":0,"accessRevision":"0123456789abcdef0123456789abcdef","kind":"every","intervalMs":3600000,"maxFires":3,"segment":"follow_up","text":"Summarize the latest test run."}}
+```
+
+For a single delivery, use `kind:"once"` with an absolute `at` timestamp in milliseconds. Recurring
+messages require `intervalMs` of at least 60,000. The optional `expireAt` must fall after the first
+delivery. Use `segment:"follow_up"` to queue the message after the current turn or `"steer"` to send
+it during the turn. The same administrative policy applies to schedule mutations and host commands.
+
+Use a fresh idempotency key for each new intent. If the connection drops, first check the list. An
+explicit retry with a fresh request ID and the original key, target and settings resolves the retained
+creation without another timer. A restored backup holds active schedules for manual review.
+To replace one, include its ID as `replaces` in a new creation. Two viewers cannot replace it twice.
+To dismiss it or stop future runs, mutate `schedules.cancel` with the target and `scheduleId`.
+A run already queued at the host can still require cancellation in Pi.
 
 ## Usage reports
 

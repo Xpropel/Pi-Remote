@@ -345,10 +345,10 @@ test("settings Pi update and system ops wiring guards (including compact horizon
 
   const privacySrc = read("ui/src/pi/settings/pages/PrivacyPage.tsx")
   const mobilePrivacySrc = read("ui/src/pi/settings/mobile/pages/PrivacyPage.tsx")
-  assert.match(privacySrc, /SettingsActionBar/)
-  assert.match(privacySrc, /SettingsActionButton/)
-  assert.match(mobilePrivacySrc, /MobileActionBar/)
-  assert.match(mobilePrivacySrc, /MobileActionButton/)
+  for (const page of [privacySrc, mobilePrivacySrc]) assert.match(page, /<PrivacyActions /)
+  const actions = read("ui/src/pi/settings/pages/PrivacyTools.tsx")
+  assert.match(actions, /phone \? MobileActionBar : SettingsActionBar/)
+  assert.match(actions, /phone \? MobileActionButton : SettingsActionButton/)
 
   const devicesSrc = read("ui/src/pi/settings/pages/DevicesPage.tsx")
   assert.match(devicesSrc, /initialAutoExpandedRef/)

@@ -3,12 +3,12 @@
 // and status line copy (once / interval / terminal states).
 import test from "node:test"
 import assert from "node:assert/strict"
-import { formatDayTime, formatInterval, parseScheduleCid, parseScheduleEntries, parseScheduleTextData, scheduleCancelAction, scheduleDisplayText, scheduleMapOfRooms, scheduleSourceLabel, scheduleStatusLine } from "../ui/src/relay/schedule.ts"
+import { formatDayTime, formatInterval, parseScheduleCid, parseScheduleEntries, scheduleCancelAction, scheduleDisplayText, scheduleMapOfRooms, scheduleSourceLabel, scheduleStatusLine } from "../ui/src/relay/schedule.ts"
 
 const NOW = new Date(2026, 9, 29, 14, 0, 0).getTime() // local 2026-10-29 14:00
 
 function entry(extra = {}) {
-  return {
+  const value = {
     id: "sch_0123456789abcdef",
     accountId: "admin",
     roomId: "room-a",
@@ -26,6 +26,8 @@ function entry(extra = {}) {
     stateAt: NOW,
     ...extra,
   }
+  if (extra.kind === "every" && !extra.at) delete value.at
+  return value
 }
 
 test("sanitize: accepts valid entries, drops malformed shapes and missing once/every fields", () => {
@@ -45,27 +47,18 @@ test("sanitize: accepts valid entries, drops malformed shapes and missing once/e
   assert.deepEqual(parseScheduleEntries(null), [])
 })
 
-test("sanitize (legacy relay compat): accepts full text and derives preview; drops entries with neither", () => {
-  const legacy = parseScheduleEntries([entry({ text: "Legacy full text", textPreview: undefined, hasText: undefined })])
-  assert.equal(legacy.length, 1)
-  assert.equal(legacy[0].text, "Legacy full text")
-  assert.equal(legacy[0].textPreview, "Legacy full text", "preview derived from full text so display stays uniform")
-  assert.equal(legacy[0].hasText, true)
-  assert.equal(scheduleDisplayText(legacy[0]), "Legacy full text")
-  assert.deepEqual(parseScheduleEntries([entry({ textPreview: undefined, hasText: undefined })]), [], "missing both text and textPreview -> drop invalid entry")
-})
-
-test("on-demand full text response: schedule_text data yields {id, text}, malformed returns null", () => {
-  assert.deepEqual(parseScheduleTextData({ id: "sch_0123456789abcdef", text: "Full body text" }), { id: "sch_0123456789abcdef", text: "Full body text" })
-  assert.equal(parseScheduleTextData({ id: "bad-id", text: "x" }), null)
-  assert.equal(parseScheduleTextData({ id: "sch_0123456789abcdef" }), null)
-  assert.equal(parseScheduleTextData(null), null)
-  assert.equal(parseScheduleTextData("nope"), null)
+test("roster metadata forbids full bodies, unrecognized fields and mixed timing", () => {
+  assert.deepEqual(parseScheduleEntries([entry({ text: "Full message" })]), [])
+  assert.deepEqual(parseScheduleEntries([entry({ creationKey: "never public" })]), [])
+  assert.deepEqual(parseScheduleEntries([entry({ textPreview: undefined, hasText: undefined })]), [])
+  assert.deepEqual(parseScheduleEntries([entry({ kind: "every", intervalMs: 60000, at: NOW })]), [])
 })
 
 test("roster snapshot: rooms with schedules enter map; batch without schedules reports seen=false", () => {
   const rooms = [
-    { id: "room-a", schedules: [entry()] },
+    { id: "room-a", accountId: "admin", deviceId: "dev-1", schedules: [
+      entry(), entry({ accountId: "other" }), entry({ deviceId: "other" }), entry({ roomId: "other" }),
+    ] },
     { id: "room-b", schedules: [] },
     { id: "room-c" },
   ]

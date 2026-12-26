@@ -4,6 +4,7 @@ const { isQueryFrame, isCancelFrame, isQueryOp, isMutationFrame, isMutationOp } 
 const { send } = require("../wire");
 const { validReference, refuse, respond, failure, ReadFailure } = require("./replies");
 const { sessionList, lookupSession } = require("../sessionPages");
+const { scheduleRequest } = require("./schedules");
 const { modelRequest } = require("./models");
 const { mcpRequest } = require("./mcp");
 const { profileRequest, updateProfile } = require("./profile");
@@ -87,7 +88,7 @@ class ViewerQueries {
       return refuse(socket, prior, config, "duplicate_request");
     }
     if (!(write ? isMutationFrame(frame) : isQueryFrame(frame))) return refuse(socket, frame, config, "bad_args");
-    const publishing = frame.op.startsWith("sessions.") && rooms.catalogImports?.committing.get(frame.params.deviceId);
+    const publishing = (frame.op.startsWith("sessions.") || frame.op.startsWith("schedules.")) && rooms.catalogImports?.committing.get(frame.params.deviceId);
     if (publishing) {
       if (this.pending.size >= 32) return refuse(socket, frame, config, "busy", 50);
       // The writer only fences reads during the final durable COMMIT.
@@ -115,6 +116,11 @@ class ViewerQueries {
         if (device?.accessFailed || policy.revision !== accessRevision) throw new ReadFailure("access_changed");
       }
       switch (frame.op) {
+        case "schedules.create":
+        case "schedules.cancel":
+        case "schedules.list":
+        case "schedules.text":
+          return respond(socket, frame, config, scheduleRequest(scope, socket, frame));
         case "sessions.export":
           return exportSession(scope, socket, frame, this._reader(frame));
         case "sessions.rename":

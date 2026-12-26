@@ -11,6 +11,8 @@ import { sharedInput } from "./sharedInput"
 import { draftLimitMessage, taskNames } from "./labels"
 import { MessageSearchDialog } from "./MessageSearchDialog"
 import { sourceWindow } from "./messageSearch"
+import { canDeferReply, liveTableText } from "./replyDisplay"
+import { HistoryReply } from "./HistoryReply"
 import { addEarlierPage, fillInterval, holdPage, visibleRows, type ReadingWindow } from "./reading"
 import { useTeamData, useViewAction, type Channel } from "./useTeam"
 
@@ -124,21 +126,29 @@ const empty = () => undefined
 
 // Keep the same task's React subtree when a preview becomes a committed
 // answer. Only the live article subscribes, and at most once per paint.
-const Reply = memo(function Reply({ taskId, item, preview, disconnected, stick }: {
+const Reply = memo(function Reply({ taskId, item, preview, disconnected, stick, earlier, beforeAppend }: {
   taskId: string; item?: Msg; preview: Channel["preview"]; disconnected?: boolean; stick: () => void
+  earlier?: boolean; beforeAppend?: () => void
 }) {
+  // Decide only on mount. A visible preview must not turn back into
+  // unformatted source as it commits or moves up the conversation.
+  const [defer] = useState(() => !!earlier && !!item && canDeferReply(item.body))
   const subscribe = useCallback((notify: () => void) => {
     if (item) return empty
     let frame: number | undefined
     const unsubscribe = preview.subscribe(() => {
       if ((preview.get()?.text.length ?? 0) < 512) return notify()
-      frame ??= requestAnimationFrame(() => { frame = undefined; notify() })
+      frame ??= requestAnimationFrame(() => {
+        frame = undefined
+        beforeAppend?.()
+        notify()
+      })
     })
     return () => {
       unsubscribe()
       if (frame !== undefined) cancelAnimationFrame(frame)
     }
-  }, [item, preview])
+  }, [item, preview, beforeAppend])
   const stream = useSyncExternalStore(subscribe, item ? empty : preview.get)
   const text = item?.body ?? (stream?.id === taskId ? stream.text : "")
   useLayoutEffect(() => { if (!item) stick() }, [item, stick, text])
@@ -146,7 +156,8 @@ const Reply = memo(function Reply({ taskId, item, preview, disconnected, stick }
     <article data-sender="assistant" data-team-message={item?.seq} data-reconnecting={disconnected || undefined}>
       {item ? <small><bdi>{item.author}</bdi> · {new Date(item.created).toLocaleString()}</small>
         : <small>Pi · {disconnected ? t("Reconnecting…") : t("Running")}</small>}
-      <PiReply text={text} streaming={!item} scrollRoot=".pt-transcript" />
+      {defer ? <HistoryReply text={text} />
+        : <PiReply text={item ? text : liveTableText(text)} streaming={!item} scrollRoot=".pt-transcript" />}
       {item?.stopReason === "length" && <small role="status">{t("Length limit reached; reply was truncated")}</small>}
     </article>
   )
@@ -164,6 +175,7 @@ function Transcript({ client, path, data, channel, readError, header, projectRev
   const matchId = useId()
   const [focus, highlight] = useState<{ seq: number; start: number; end: number; expanded?: boolean }>()
   const mark = useRef<HTMLElement>(null)
+  const [formattedSeq, showFormatted] = useState<number>()
   const formatted = useRef<{ seq: number; literal: string }>(null)
   const [away, setAway] = useState(false)
   const [loading, setLoading] = useState(false)
@@ -235,6 +247,13 @@ function Transcript({ client, path, data, channel, readError, header, projectRev
     }
     followedAt.current = el.scrollTop
   }, [pause])
+  // Formatting an earlier section can shorten the transcript and clamp
+  // scrollTop before the next scroll event. Record that new bottom before
+  // appending text, while a deliberate move away is still distinguishable.
+  const beforeAppend = useCallback(() => {
+    const el = list.current
+    if (follow.current && el && el.scrollTop < followedAt.current - 2 && nearEnd(el)) followedAt.current = el.scrollTop
+  }, [])
   useLayoutEffect(stick, [held, data, stick])
   useLayoutEffect(() => {
     const prior = last.current
@@ -395,6 +414,9 @@ function Transcript({ client, path, data, channel, readError, header, projectRev
       if (!controller.signal.aborted) setLoading(false)
     }
   }
+  // Always render the newest turns and an explicitly requested result.
+  const eagerFrom = rows.first.length + rows.recent.length >= 8
+    ? data.messages.at(-3)?.seq ?? data.messages[0]?.seq ?? 0 : 0
   const renderRow = (item: Msg) => {
     if (item.seq === focus?.seq) {
       const { left, right, expandable } = sourceWindow(item.body, focus.start, focus.end, focus.expanded)
@@ -413,6 +435,7 @@ function Transcript({ client, path, data, channel, readError, header, projectRev
             )}
             <button type="button" className="pt-link" onClick={() => {
               formatted.current = { seq: item.seq, literal }
+              showFormatted(item.seq)
               list.current?.focus({ preventScroll: true })
               highlight(undefined)
             }}>{t("Show formatted message")}</button>
@@ -430,7 +453,8 @@ function Transcript({ client, path, data, channel, readError, header, projectRev
       )
     }
     return item.role === "user" ? <UserMessage key={item.seq} item={item} />
-      : <Reply key={item.taskId} taskId={item.taskId} item={item} preview={preview} stick={stick} />
+      : <Reply key={item.taskId} taskId={item.taskId} item={item} preview={preview} stick={stick}
+          earlier={item.seq !== formattedSeq && item.seq < eagerFrom} />
   }
   // A single keyed list keeps mounted Markdown, code folding and native
   // selection intact when a gap opens or closes between the two regions.
@@ -445,7 +469,7 @@ function Transcript({ client, path, data, channel, readError, header, projectRev
   )
   timeline.push(...rows.recent.map(renderRow))
   if (data.running) timeline.push(
-    <Reply key={data.running} taskId={data.running} preview={preview} disconnected={channel.disconnected} stick={stick} />,
+    <Reply key={data.running} taskId={data.running} preview={preview} disconnected={channel.disconnected} beforeAppend={beforeAppend} stick={stick} />,
   )
   return (
     <>

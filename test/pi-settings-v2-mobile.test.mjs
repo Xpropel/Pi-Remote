@@ -291,11 +291,13 @@ test("local items persist immediately; no dead bridge/reserved markings; real re
   assert.ok(readMobile("pages/AboutPage.tsx").includes("serverDisplayName"))
   assert.match(mobileAboutPage, /OPEN_SOURCE_LICENSES/)
   assert.doesNotMatch(mobileAboutPage, /personal project|for personal use only/i)
-  assert.ok(readMobile("pages/PrivacyPage.tsx").includes("buildDataExport"))
-  assert.match(privacyPage, /runCommand\("export_session"\)/)
-  assert.ok(readMobile("pages/PrivacyPage.tsx").includes("parseSettingsImport"))
-  assert.ok(readMobile("pages/PrivacyPage.tsx").includes("downloadTextFile"))
-  assert.ok(readMobile("pages/PrivacyPage.tsx").includes("clearCacheStorage"))
+  const transfer = read("ui/src/pi/settings/pages/PrivacyTools.tsx")
+  assert.match(privacyPage, /<PrivacyStorage \/>/)
+  assert.match(privacyPage, /<PrivacyActions \/>/)
+  assert.match(transfer, /runCommand\("export_session", \{ maxChars: EXPORT_CHARS \}\)/)
+  for (const operation of ["buildDataExport", "parseSettingsImport", "downloadTextFile", "clearCacheStorage"]) {
+    assert.ok(transfer.includes(operation))
+  }
 })
 
 test("mobile data authenticity: model / extensions / approval drop fake fallbacks and refresh via real RPC", () => {

@@ -373,17 +373,27 @@ export function editSettingsLocal(
   storage: SettingsStorage | null | undefined,
   change: (latest: SettingsPrefs) => SettingsPrefs,
   now = Date.now(),
+  reviewed?: SettingsPrefs,
 ) {
   let prefs = createDefaultSettingsPrefs()
+  let changed = false
   const result = writePreferenceRecord(storage, SETTINGS_STORAGE_KEY, SETTINGS_LOCAL_VERSION, current => {
     const raw = obj(current?.prefs)
-    const envelope = settingsLocalEnvelopeOf(change(normalizeSettingsPrefs(raw)), now)
+    const before = normalizeSettingsPrefs(raw)
+    // Imports are reviewed as a diff. Repeat the comparison inside every
+    // read-before-write attempt, including a concurrent tab's retry.
+    if (reviewed && !settingsPrefsEqual(before, reviewed)) {
+      prefs = before
+      changed = true
+      return null
+    }
+    const envelope = settingsLocalEnvelopeOf(change(before), now)
     prefs = envelope.prefs
     const merged: Obj = { ...raw, ...prefs, shortcuts: { ...obj(raw?.shortcuts), ...prefs.shortcuts } }
     delete merged.appearanceStyle
     return { ...current, ...envelope, prefs: merged }
   }, { envelope: true })
-  return { ...result, prefs }
+  return changed ? { ok: false as const, reason: "busy" as const, prefs } : { ...result, prefs }
 }
 
 /** Explicit replacement. Private mode, quota errors, read failures and

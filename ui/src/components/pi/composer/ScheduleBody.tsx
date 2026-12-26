@@ -28,7 +28,7 @@ export function ScheduleBody({ entry, fetchText, className, phone, children, rev
     }
     if (status === "loading") return
     setStatus("loading")
-    const text = entry.text ?? await fetchText(entry.id).catch(() => null)
+    const text = await fetchText(entry.id).catch(() => null)
     setBody(text)
     setStatus(text == null ? "error" : "idle")
   }

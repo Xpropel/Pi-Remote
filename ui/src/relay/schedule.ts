@@ -1,59 +1,16 @@
-/**
- * UI-side shapes and pure functions for scheduled/heartbeat runs (design D §3.7): relay owns the schedule table; this file handles
- * inbound sanitization (schedules inside room_list entries / schedule_update frames), status-line copy,
- * and source-label parsing for queued entry cids. Create/cancel commands call sendAction in useRelay.
- */
-
+/** Validated schedule previews, status copy and queued delivery labels. */
+import { scheduleItem, type ScheduleUpdate } from "./data/contract.generated.ts"
 import { localizeServerMessage } from "../i18n/serverMessages.ts"
 import { translate as __piT, tpl } from "../i18n/index.ts"
 
-export type ScheduleSegment = "steer" | "follow_up"
-export type ScheduleKind = "once" | "every"
-export type ScheduleState = "armed" | "held" | "retired" | "failed"
-export type ScheduleRetireReason = "canceled" | "session_ended" | "expired" | "max_fires" | "missed" | "delivery_failed" | "confirmed_late"
+export type ScheduleEntry = ScheduleUpdate["schedules"][number]
+export type ScheduleSegment = ScheduleEntry["segment"]
+export type ScheduleKind = ScheduleEntry["kind"]
+export type ScheduleState = ScheduleEntry["state"]
+export type ScheduleRetireReason = NonNullable<ScheduleEntry["retireReason"]>
 
-export type ScheduleEntry = {
-  id: string
-  roomId: string
-  deviceId: string | null
-  /**
-   * Full body text. Present only on entries from an older relay; the list
-   * wire shape of a current relay carries textPreview/hasText instead and
-   * the full body is fetched on demand (schedule_text) when needed.
-   */
-  text?: string
-  /** Leading preview of the body as carried by the list wire shape. */
-  textPreview?: string
-  /** Whether the relay holds body text for this entry. */
-  hasText?: boolean
-  segment: ScheduleSegment
-  kind: ScheduleKind
-  /** Target timestamp for once */
-  at?: number
-  /** Interval for every (>=60s) */
-  intervalMs?: number
-  /** Next fire timestamp (maintained by relay) */
-  nextAt: number
-  firedCount: number
-  maxFires?: number
-  expireAt: number
-  state: ScheduleState
-  retireReason?: ScheduleRetireReason
-  createdAt: number
-  stateAt: number
-  lastFiredAt?: number
-  /** An unconfirmed delivery has timed out or was interrupted. */
-  deliveryUnknown?: boolean
-  /** The timer may be armed but paused until this run is settled. */
-  dispatching?: boolean
-  lastDelivery?: "delivered" | "canceled"
-  deliveryPending?: boolean
-  lastError?: string
-}
-
-/** Params for schedule_create (roomId filled with current room by useRelay). */
+/** The form supplies timing and message fields, never routing or authorization. */
 export type ScheduleCreateInput = {
-  creationKey?: string
   replaces?: string
   text: string
   segment: ScheduleSegment
@@ -64,77 +21,10 @@ export type ScheduleCreateInput = {
   expireAt?: number
 }
 
-const SEGMENTS: ReadonlySet<string> = new Set(["steer", "follow_up"])
-const KINDS: ReadonlySet<string> = new Set(["once", "every"])
-const STATES: ReadonlySet<string> = new Set(["armed", "held", "retired", "failed"])
-const REASONS: ReadonlySet<string> = new Set(["canceled", "session_ended", "expired", "max_fires", "missed", "delivery_failed", "confirmed_late"])
-const ID_RE = /^sch_[a-z0-9]{8,32}$/
 const CID_RE = /^(sch_[a-z0-9]{8,32})_(\d{1,9})$/
 
-function num(v: unknown): number | null {
-  return typeof v === "number" && Number.isFinite(v) ? v : null
-}
-
-function cleanEntry(raw: unknown): ScheduleEntry | null {
-  if (!raw || typeof raw !== "object") return null
-  const r = raw as Record<string, unknown>
-  if (typeof r.id !== "string" || !ID_RE.test(r.id)) return null
-  if (typeof r.roomId !== "string" || !r.roomId) return null
-  // Body: a current relay sends only textPreview/hasText in lists; an older
-  // relay sends the full text. An entry with neither form is malformed.
-  const fullText = typeof r.text === "string" && r.text ? r.text : undefined
-  const preview = typeof r.textPreview === "string" ? r.textPreview : undefined
-  if (!fullText && preview === undefined) return null
-  if (typeof r.segment !== "string" || !SEGMENTS.has(r.segment)) return null
-  if (typeof r.kind !== "string" || !KINDS.has(r.kind)) return null
-  if (typeof r.state !== "string" || !STATES.has(r.state)) return null
-  const nextAt = num(r.nextAt)
-  const expireAt = num(r.expireAt)
-  const createdAt = num(r.createdAt)
-  if (nextAt == null || expireAt == null || createdAt == null) return null
-  const entry: ScheduleEntry = {
-    id: r.id,
-    roomId: r.roomId,
-    deviceId: typeof r.deviceId === "string" ? r.deviceId : null,
-    // Normalize both wire generations onto one shape: keep the full text
-    // when it rode along, and always derive preview/hasText so display code
-    // never has to care which generation produced the entry.
-    ...(fullText ? { text: fullText } : {}),
-    textPreview: preview ?? (fullText ? Array.from(fullText.slice(0, 120)).slice(0, 60).join("") : undefined),
-    hasText: typeof r.hasText === "boolean" ? r.hasText : !!fullText,
-    segment: r.segment as ScheduleSegment,
-    kind: r.kind as ScheduleKind,
-    nextAt,
-    firedCount: typeof r.firedCount === "number" && Number.isSafeInteger(r.firedCount) && r.firedCount >= 0 ? r.firedCount : 0,
-    expireAt,
-    state: r.state as ScheduleState,
-    createdAt,
-    stateAt: num(r.stateAt) ?? createdAt,
-  }
-  if (entry.kind === "once") {
-    const at = num(r.at)
-    if (at == null) return null
-    entry.at = at
-  } else {
-    const intervalMs = num(r.intervalMs)
-    if (intervalMs == null) return null
-    entry.intervalMs = intervalMs
-  }
-  if (typeof r.maxFires === "number" && Number.isSafeInteger(r.maxFires) && r.maxFires >= 1) entry.maxFires = r.maxFires
-  if (typeof r.retireReason === "string" && REASONS.has(r.retireReason)) entry.retireReason = r.retireReason as ScheduleRetireReason
-  if (entry.state === "failed" && r.deliveryUnknown === true) entry.deliveryUnknown = true
-  if (r.dispatching === true && entry.state === "armed") entry.dispatching = true
-  if (r.lastDelivery === "delivered" || r.lastDelivery === "canceled") entry.lastDelivery = r.lastDelivery
-  if (r.deliveryPending === true && (entry.state === "retired" || (entry.kind === "every" && entry.state === "armed"))) entry.deliveryPending = true
-  const lastFiredAt = num(r.lastFiredAt)
-  if (lastFiredAt != null) entry.lastFiredAt = lastFiredAt
-  if (typeof r.lastError === "string" && r.lastError) entry.lastError = r.lastError
-  return entry
-}
-
-/** Row display text: the full body when it rode along (older relay), else the list preview. */
 export function scheduleDisplayText(entry: ScheduleEntry): string {
-  return entry.text ?? entry.textPreview ?? ""
+  return entry.textPreview
 }
 
 /** Once a run is at the host, stopping the timer only prevents future runs. */
@@ -149,32 +39,14 @@ export function scheduleCancelAction(entry: ScheduleEntry) {
   return { text: __piT("Cancel"), label: tpl`Cancel schedule: ${preview}`, title: __piT("Cancel schedule") }
 }
 
-/** schedule_text ack payload: the on-demand full body for one schedule ({ id, text }). */
-export function parseScheduleTextData(raw: unknown): { id: string; text: string } | null {
-  if (!raw || typeof raw !== "object") return null
-  const r = raw as Record<string, unknown>
-  if (typeof r.id !== "string" || !ID_RE.test(r.id)) return null
-  if (typeof r.text !== "string") return null
-  return { id: r.id, text: r.text }
-}
-
-/** Sanitize one schedule list (shared by schedule_update frame / room_list entry / ack reply). */
+/** Roster extensions must obey the same schema as a direct read or update.
+ * A roster never owns a full message body. */
 export function parseScheduleEntries(raw: unknown): ScheduleEntry[] {
-  if (!Array.isArray(raw)) return []
-  const out: ScheduleEntry[] = []
-  for (const item of raw) {
-    const entry = cleanEntry(item)
-    if (entry) out.push(entry)
-  }
-  return out
+  return Array.isArray(raw) ? raw.filter(scheduleItem.is) : []
 }
 
-/**
- * Build "room -> schedule list" snapshot from raw room_list entries. seen=false means none of the entries
- * carried a schedules field (older relay): caller should leave local copy untouched.
- */
 export function scheduleMapOfRooms(rawRooms: unknown): { map: Record<string, ScheduleEntry[]>; seen: boolean } {
-  const map: Record<string, ScheduleEntry[]> = {}
+  const map: Record<string, ScheduleEntry[]> = Object.create(null)
   let seen = false
   if (!Array.isArray(rawRooms)) return { map, seen }
   for (const raw of rawRooms) {
@@ -182,7 +54,8 @@ export function scheduleMapOfRooms(rawRooms: unknown): { map: Record<string, Sch
     const r = raw as Record<string, unknown>
     if (typeof r.id !== "string" || !Array.isArray(r.schedules)) continue
     seen = true
-    map[r.id] = parseScheduleEntries(r.schedules)
+    map[r.id] = parseScheduleEntries(r.schedules).filter(item =>
+      item.roomId === r.id && item.deviceId === r.deviceId && item.accountId === r.accountId)
   }
   return { map, seen }
 }
@@ -278,6 +151,7 @@ const SEGMENT_TEXT: Record<ScheduleSegment, string> = {
 }
 
 const RETIRE_TEXT: Record<ScheduleRetireReason, string> = {
+  replaced: __piT("Ended"),
   canceled: __piT("Canceled"),
   session_ended: __piT("Ended · session ended"),
   expired: __piT("Expired"),

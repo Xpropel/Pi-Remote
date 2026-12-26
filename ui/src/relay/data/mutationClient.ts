@@ -8,7 +8,7 @@ import {
   isMutationFrame, isMutationResult, type MutationFrame, type MutationMap, type MutationOp,
 } from "./contract.generated.ts"
 
-export type Mutate = <O extends MutationOp>(op: O, params: MutationMap[O]["params"], current?: () => boolean) => Promise<MutationMap[O]["data"]>
+export type Mutate = <O extends MutationOp>(op: O, params: MutationMap[O]["params"], current?: () => boolean, key?: O extends "schedules.create" ? string : never) => Promise<MutationMap[O]["data"]>
 export type AuthorizeMutation = (frame: MutationFrame) => Promise<MutationFrame>
 type Connection = {
   socket: SocketLike
@@ -18,7 +18,7 @@ type Connection = {
 }
 type Pending = {
   op: MutationOp
-  scope?: { deviceId: string; accessRevision: string }
+  scope?: { deviceId: string; accessRevision: string | null }
   sent: boolean
   timer: ReturnType<typeof setTimeout>
   resolve: (data: MutationMap[MutationOp]["data"]) => void
@@ -37,7 +37,8 @@ function badRequest() { return new RelayError("bad_args", t("Request failed")) }
 
 /** One intent, one idempotency key, one send. Never let a signer resolving
  * after logout transmit to a new account. A lost response after dispatch
- * requires a read of the affected resource, never a second mutation. */
+ * is never retried automatically. Only a schedule form may reconcile an
+ * explicit retry with its original key and coordinates. */
 export class MutationClient {
   private serial = 0
   private pending = new Map<string, Pending>()
@@ -55,12 +56,12 @@ export class MutationClient {
     }
   }
 
-  readonly mutate: Mutate = <O extends MutationOp>(op: O, params: MutationMap[O]["params"], current?: () => boolean) => {
+  readonly mutate: Mutate = <O extends MutationOp>(op: O, params: MutationMap[O]["params"], current?: () => boolean, key?: O extends "schedules.create" ? string : never) => {
     const link = this.connection
     if (!link || link.socket.readyState !== 1) return Promise.reject(disconnected())
     if (this.pending.size >= MAX_WRITES) return Promise.reject(new RelayError("busy", t("Too many requests")))
     const id = "write-" + ++this.serial
-    const frame = { type: "mutation", id, op, params, idempotencyKey: randomBinding() }
+    const frame = { type: "mutation", id, op, params, idempotencyKey: op === "schedules.create" && key ? key : randomBinding() }
     if (!isMutationFrame(frame)) return Promise.reject(badRequest())
     // Capture the validated document before awaiting the admin signature.
     const intent = structuredClone(frame)
@@ -106,7 +107,7 @@ export class MutationClient {
     else if (frame.ok) write.resolve(frame.data)
     else {
       const { code, message, retryable, retryAfterMs } = frame.error
-      if (code === "access_changed" && write.scope) this.connection.withdraw?.(write.scope.deviceId, write.scope.accessRevision)
+      if (code === "access_changed" && write.scope) this.connection.withdraw?.(write.scope.deviceId, write.scope.accessRevision ?? undefined)
       write.reject(Object.assign(new RelayError(code, localizeServerMessage(message), retryAfterMs), { retryable }))
     }
     return true

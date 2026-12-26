@@ -6,19 +6,22 @@ import { useCallback, useRef, type Dispatch, type MutableRefObject, type SetStat
 import type { DialogAnswer, DialogAnswerResult, DialogCard, DialogReceipt } from "@/chat/composer/promptModel"
 import { expectedSession, sameTarget, type SessionTarget } from "./sessionTarget.ts"
 import type { SendRelayAction } from "./relayActions.ts"
-import { RelayError, errorCode } from "./devices.ts"
+import { errorCode } from "./devices.ts"
 import { hasCap, type ServerInfo } from "./protocol.ts"
+import type { LoginSession } from "./loginSession.ts"
+import type { QueryClient } from "./data/queryClient.ts"
+import { ScheduleClient } from "./data/schedules.ts"
 import { dialogAnswerFrame } from "./dialogCrypto.ts"
 import {
-  parseScheduleEntries,
-  parseScheduleTextData,
   scheduleMapOfRooms,
-  type ScheduleCreateInput,
   type ScheduleEntry,
+  type ScheduleCreateInput,
 } from "./schedule.ts"
 import { t } from "../i18n/index.ts"
 
 export interface UseRelayDialogsAndSchedulesArgs {
+  dataClient: QueryClient
+  loginSession: LoginSession
   roomRef: MutableRefObject<string>
   targetOf: (room: string) => SessionTarget | null
   serverRef: MutableRefObject<ServerInfo>
@@ -34,6 +37,8 @@ export interface UseRelayDialogsAndSchedulesArgs {
 
 export function useRelayDialogsAndSchedules(args: UseRelayDialogsAndSchedulesArgs) {
   const {
+    dataClient,
+    loginSession,
     roomRef,
     targetOf,
     serverRef,
@@ -131,54 +136,22 @@ export function useRelayDialogsAndSchedules(args: UseRelayDialogsAndSchedulesArg
     [sendAction, serverRef, wsRef, pushNotice, roomRef],
   )
 
-  // Keep an ambiguous result with its form. Never replay a creation against
-  // a server that did not guarantee deduplication on both attempts.
-  const uncertain = useRef(new WeakMap<ScheduleCreateInput, boolean>())
-  const createSchedule = useCallback(
-    async (input: ScheduleCreateInput, expectedRoom?: string): Promise<ScheduleEntry | null> => {
-      const room = roomRef.current
-      if (!room) throw new RelayError("no_room", t("No session is open"))
-      if (expectedRoom !== undefined && room !== expectedRoom) {
-        throw new RelayError("no_room", t("Target session changed; operation was not executed"))
-      }
-      const supported = !!input.creationKey && hasCap(serverRef.current, "schedule.createKey")
-      const prior = uncertain.current.get(input)
-      const unknown = () => new RelayError("result_unknown", t("Creation unconfirmed. Check the schedule list before creating another task."))
-      if (prior === false || (prior && !supported)) throw unknown()
-      try {
-        const target = targetOf(room)
-        if (!target) throw new RelayError("no_room", t("Target session changed; operation was not executed"))
-        const msg = await sendAction({ ...input, type: "schedule_create", roomId: room, ...expectedSession(target) })
-        const [entry] = parseScheduleEntries([msg.data])
-        if (!entry || entry.roomId !== room) throw unknown()
-        uncertain.current.delete(input)
-        return entry
-      } catch (error) {
-        if (!["offline", "timeout", "closed", "result_unknown"].includes(errorCode(error))) throw error
-        uncertain.current.set(input, supported)
-        if (!supported) throw unknown()
-        throw new RelayError("result_unknown", t("Creation unconfirmed. Retry with the same settings to check this schedule."))
-      }
-    },
-    [roomRef, sendAction, serverRef, targetOf],
-  )
-
-  const cancelSchedule = useCallback(
-    (scheduleId: string): Promise<void> => sendAction({ type: "schedule_cancel", scheduleId }).then(() => undefined),
-    [sendAction],
-  )
-
-  const fetchScheduleText = useCallback(
-    (scheduleId: string): Promise<string | null> =>
-      sendAction({ type: "schedule_text", scheduleId }).then(
-        (msg) => {
-          const body = parseScheduleTextData(msg.data)
-          return body?.id === scheduleId ? body.text : null
-        },
-        () => null,
-      ),
-    [sendAction],
-  )
+  // Construct the client on first use so every state read happens inside
+  // an action, including a later authorization or response callback.
+  const scheduleClientRef = useRef<ScheduleClient | null>(null)
+  const schedules = useCallback(() => {
+    return scheduleClientRef.current ??= new ScheduleClient(dataClient, {
+      room: () => roomRef.current,
+      target: targetOf,
+      login: () => loginSession.id,
+      socket: () => wsRef.current,
+      entries: () => schedulesRef.current,
+    })
+  }, [dataClient, loginSession, roomRef, schedulesRef, targetOf, wsRef])
+  const createSchedule = useCallback((input: ScheduleCreateInput, room?: string) =>
+    schedules().create(input, room), [schedules])
+  const cancelSchedule = useCallback((id: string) => schedules().cancel(id), [schedules])
+  const fetchScheduleText = useCallback((id: string) => schedules().text(id), [schedules])
 
   const dismissDialogReceipt = useCallback(
     (dialogId: string) => {

@@ -1148,3 +1148,42 @@ test("a recovered timer holds its slot and its body until a reviewed replacement
   now += 1000;
   assert.deepEqual(inspectSchedules(file), { armed: 2, held: 8 });
 });
+
+test("a withdrawn intent stays reserved through a new grant and cannot make the table unreadable", t => {
+  const root = tmpDir();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let visible = true;
+  let revision = "a".repeat(32);
+  const scope = { access: () => ({ shared: visible, revision, fenced: true }), now: () => T0 };
+  const open = () => {
+    const store = new ScheduleStore(root, scope);
+    const engine = new ScheduleEngine({ store, now: scope.now });
+    engine.bindHost({ peekRoom: id => ({ id, deviceId: "pc", accountId: ACCT }) });
+    store.prime(ACCT);
+    return { engine, store };
+  };
+  const { engine, store } = open();
+  const input = { roomId: "s1", text: "prior draft", segment: "steer", kind: "once",
+    at: T0 + 60000, creationKey: "previous-intent-01" };
+  const first = engine.create(ACCT, input);
+  assert.ok(first.entry);
+  visible = false;
+  store.restrict(ACCT, "pc");
+  assert.equal(engine.textOf(ACCT, first.entry.id), null);
+  visible = true;
+  revision = "b".repeat(32);
+  store.restrict(ACCT, "pc");
+  const duplicate = engine.create(ACCT, input);
+  const changed = engine.create(ACCT, { ...input, text: "second copy" });
+  assert.equal(engine.priorCreation(ACCT, input).code, "session_switched");
+  assert.deepEqual(store.findCreation(ACCT, input.creationKey, T0), { withdrawn: true });
+  const fresh = engine.create(ACCT, { ...input, creationKey: "next-creation-0001" });
+  assert.ok(fresh.entry);
+  const restarted = open();
+  assert.equal(restarted.store.unavailable(ACCT), false, "a retry must never persist duplicate creation keys");
+  assert.equal(duplicate.code, "session_switched");
+  assert.equal(changed.code, "session_switched");
+  assert.equal(restarted.engine.create(ACCT, input).code, "session_switched");
+  assert.deepEqual(restarted.store.listRoom(ACCT, input.roomId).map(row => row.id), [fresh.entry.id]);
+  assert.equal(restarted.engine.textOf(ACCT, first.entry.id), null);
+});

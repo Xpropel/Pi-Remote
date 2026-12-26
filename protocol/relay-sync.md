@@ -179,7 +179,7 @@ The following table describes an ordinary request without the lookup flag.
   room. The relay restores up to 200 recent receipts per room for ten minutes. A message using
   a settled `cid` without a matching cached command result receives `result_unknown` without a
   second dispatch. Use a fresh `cid` for an intentionally new message.
-- A room-addressed command or `schedule_create` may include `expectedDeviceId` and `expectedAccountId`
+- A room-addressed command includes `expectedDeviceId` and `expectedAccountId`
   from the roster. The relay checks these before forwarding or saving and fails with `session_switched`
   if a different target now owns the room. The web outbox stores the relay endpoint (without credentials
   or URL parameters), account and device alongside the room ID. Review any incomplete local draft before resending it.
@@ -199,15 +199,15 @@ The following table describes an ordinary request without the lookup flag.
   `deliveryUnknown`. Late confirmation can correct its outcome without restarting the timer.
 - A verified personal backup restore changes each active schedule to `state:"held"` in the recovered
   copy. These records occupy their original slots but cannot fire, even after a later restart. Use
-  `schedule_text` for explicit review, `schedule_cancel` to dismiss, or `schedule_create` with
-  `replaces` set to the held ID, a fresh `creationKey` and a new complete schedule. Account, computer,
+  `schedules.text` for explicit review, `schedules.cancel` to dismiss, or `schedules.create` with
+  `replaces` set to the held ID, a fresh `idempotencyKey` and a new complete schedule. Account, computer,
   room and current access must match. Replacement and retirement commit together. Only the new ID
   can dispatch. A retry of the same request returns the original decision. A competing replacement
   cannot create another timer.
-- The schedule form uses an independent `creationKey` for each new request. When `schedule.createKey`
-  is advertised, reusing the key and all settings (including the original absolute expiry) returns
-  the original schedule for as long as it is retained, including after cancellation. A changed target
-  or changed settings cannot reuse a key. A new form starts a separate request.
+- Each new form uses its own `idempotencyKey`. Reusing that key and all settings (including
+  the original absolute expiry) returns the retained schedule, even after cancellation.
+  The [personal data API](../DOC/personal-data-api.md#scheduled-messages) specifies the
+  required target, query and mutation frames, and the scoped `schedules` update.
 - If Pi finishes its queue but the computer cannot identify a particular injection, it sends `remote_message_unknown` with its `cid` and timestamp. The relay keeps the existing echo, records `disposition:"unknown"`, and halts any affected timer with `deliveryUnknown`. A viewer asks the user to check the session and never retries on that signal alone. A later definitive receipt can resolve the same ID. A duplicate or contradictory report cannot reverse a definitive verdict, trigger another alert or refresh its expiration time.
 - When the computer hands a command to an extension handler that has no completion callback, `expanded:true` and `disposition:"dispatched"` indicate handoff only. The viewer should not create a waiting chat bubble for that command.
 - A successful host queue cancellation sends a content-free `remote_message_canceled` event with the original

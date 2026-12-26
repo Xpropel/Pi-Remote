@@ -1,5 +1,5 @@
 // Scheduled / heartbeat prompts relay integration (design D §3): boots a real relay and validates both channels —
-// capability gating, schedule_create/cancel/list command surface, prompt dispatch (cid + lane mapping),
+// capability gating, schedules.create/cancel/list command surface, prompt dispatch (cid + lane mapping),
 // delivery success/failure transitions and inbox ledger updates, offline deferral, restart recovery,
 // and remote_message_failed delivery failure handling.
 "use strict";
@@ -10,6 +10,9 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const WebSocket = require("ws");
+const { randomUUID } = require("node:crypto");
+const { UNREGISTERED_DEVICE } = require("../relay/devices");
+const { isMutationResult, isResultFrame, isUpdateFrame } = require("../relay/api/contract.mjs");
 const { startRelay } = require("../relay/server.js");
 
 const LOCAL_TOKEN = ["sched", "local", "token"].join("-");
@@ -45,6 +48,7 @@ function client(port) {
   const observe = observeRoster()
   ws.on("message", (data) => {
     const msg = observe(JSON.parse(data.toString()));
+    if (Array.isArray(msg.rooms) && Array.isArray(msg.devices)) api.directory = msg;
     frames.push(msg);
     for (const w of [...waiters]) {
       if (!w.pred(msg)) continue;
@@ -80,6 +84,12 @@ function client(port) {
     type(type, extra = () => true, ms) {
       return api.wait((f) => f.type === type && extra(f), ms, type);
     },
+    async schedules(predicate) {
+      const update = await api.wait(f => f.type === "update" && f.op === "schedules" && predicate(f.data), 4000, "schedules");
+      const { __taken, ...wire } = update;
+      assert.ok(isUpdateFrame(wire));
+      return wire.data;
+    },
     close() { ws.terminate(); },
   };
   return api;
@@ -103,18 +113,31 @@ async function viewer(relay, caps) {
   v.send(hello);
   const auth = await v.type("auth_result");
   assert.equal(auth.ok, true);
+  v.accountId = auth.accountId;
   return { v, auth };
 }
 
 let qseq = 0;
-async function query(v, frame) {
+function target(v, roomId = R1) {
+  const row = v.directory?.rooms?.find(room => room.id === roomId);
+  const deviceId = row?.deviceId || UNREGISTERED_DEVICE;
+  const device = v.directory?.devices?.find(item => item.id === deviceId);
+  return { ifAccountId: v.accountId, roomId, deviceId,
+    accessRevision: device?.accessRevision ?? null, clearedAt: row?.clearedAt ?? 0 };
+}
+
+async function query(v, { op, idempotencyKey = randomUUID(), ...fields }) {
   const id = "q" + (++qseq);
-  v.send({ ...frame, id });
-  return v.wait((f) => f.type === "ack" && f.id === id, 4000, "ack " + frame.type);
+  const write = op === "schedules.create" || op === "schedules.cancel";
+  const params = { ...target(v, fields.roomId), ...fields };
+  v.send({ ...(write ? { type: "mutation", idempotencyKey } : { type: "query" }), op, params, id });
+  const { __taken, ...result } = await v.wait(f => f.type === "result" && f.id === id, 4000, op);
+  assert.ok(write ? isMutationResult(result) : isResultFrame(result), op + " has a valid result");
+  assert.equal(result.op, op);
+  return result;
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const schedUpdateWith = (pred) => (f) => f.type === "schedule_update" && pred(f);
 
 test("cap gating: clients without room.schedule get no schedules in room_list and unsupported on commands", async (t) => {
   const relay = await boot();
@@ -126,9 +149,8 @@ test("cap gating: clients without room.schedule get no schedules in room_list an
   const roomOld = old.auth.rooms.find((r) => r.id === R1);
   assert.ok(roomOld);
   assert.equal("schedules" in roomOld, false);
-  old.v.send({ type: "schedule_create", id: "qx", roomId: R1, text: "hi", segment: "steer", kind: "once", at: Date.now() + 60000 });
-  const err = await old.v.wait((f) => f.type === "error" && f.id === "qx");
-  assert.equal(err.code, "unsupported");
+  const err = await query(old.v, { op: "schedules.create", roomId: R1, text: "hi", segment: "steer", kind: "once", at: Date.now() + 60000 });
+  assert.equal(err.error.code, "unsupported");
 
   const fresh = await viewer(relay, CAPS);
   t.after(() => fresh.v.close());
@@ -136,7 +158,7 @@ test("cap gating: clients without room.schedule get no schedules in room_list an
   assert.deepEqual(roomNew.schedules, []);
 });
 
-test("on-time delivery: create ack -> prompt command (cid/lane match) -> retire + schedule_update", async (t) => {
+test("on-time delivery: create ack -> prompt command (cid/lane match) -> retire + schedules update", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const ext = await extensionRoom(relay, R1);
@@ -144,7 +166,7 @@ test("on-time delivery: create ack -> prompt command (cid/lane match) -> retire 
   const { v } = await viewer(relay, CAPS);
   t.after(() => v.close());
 
-  const ack = await query(v, { type: "schedule_create", roomId: R1, text: "Submit weekly report", segment: "follow_up", kind: "once", at: Date.now() + 300 });
+  const ack = await query(v, { op: "schedules.create", roomId: R1, text: "Submit weekly report", segment: "follow_up", kind: "once", at: Date.now() + 300 });
   assert.equal(ack.ok, true, JSON.stringify(ack));
   const entry = ack.data;
   assert.match(entry.id, /^sch_[a-z0-9]+$/);
@@ -156,12 +178,12 @@ test("on-time delivery: create ack -> prompt command (cid/lane match) -> retire 
   assert.equal(cmd.args.cid, `${entry.id}_1`);
   ext.send({ type: "command_result", room: R1, id: cmd.id, ok: true, data: { disposition: "queued" } });
 
-  const upd = await v.type("schedule_update", schedUpdateWith((f) => f.room === R1 && f.schedules.some((s) => s.id === entry.id && s.state === "retired")));
+  const upd = await v.schedules((f) => f.roomId === R1 && f.schedules.some((s) => s.id === entry.id && s.state === "retired"));
   const done = upd.schedules.find((s) => s.id === entry.id);
   assert.equal(done.retireReason, "max_fires");
   assert.equal(done.firedCount, 1);
 
-  const list = await query(v, { type: "schedule_list", roomId: R1 });
+  const list = await query(v, { op: "schedules.list", roomId: R1 });
   assert.equal(list.ok, true);
   assert.ok(list.data.schedules.some((s) => s.id === entry.id && s.state === "retired"));
 });
@@ -175,7 +197,7 @@ test("list shape trimming: ack/update/list carry textPreview+hasText without ful
   t.after(() => v.close());
 
   const longText = "S".repeat(100);
-  const ack = await query(v, { type: "schedule_create", roomId: R1, text: longText, segment: "steer", kind: "once", at: Date.now() + 400 });
+  const ack = await query(v, { op: "schedules.create", roomId: R1, text: longText, segment: "steer", kind: "once", at: Date.now() + 400 });
   assert.equal(ack.ok, true, JSON.stringify(ack));
   assert.equal("text" in ack.data, false, "create ack omits full text");
   assert.equal(ack.data.textPreview, "S".repeat(60));
@@ -187,14 +209,14 @@ test("list shape trimming: ack/update/list carry textPreview+hasText without ful
   assert.equal(cmd.args.message, longText);
   ext.send({ type: "command_result", room: R1, id: cmd.id, ok: true, data: { disposition: "queued" } });
 
-  const upd = await v.type("schedule_update", schedUpdateWith((f) => f.room === R1 && f.schedules.some((s) => s.id === entry.id && s.state === "retired")));
+  const upd = await v.schedules((f) => f.roomId === R1 && f.schedules.some((s) => s.id === entry.id && s.state === "retired"));
   const done = upd.schedules.find((s) => s.id === entry.id);
-  assert.equal("text" in done, false, "schedule_update omits full text");
+  assert.equal("text" in done, false, "schedules update omits full text");
   assert.equal(done.hasText, true);
 
-  const list = await query(v, { type: "schedule_list", roomId: R1 });
+  const list = await query(v, { op: "schedules.list", roomId: R1 });
   const listed = list.data.schedules.find((s) => s.id === entry.id);
-  assert.equal("text" in listed, false, "schedule_list omits full text");
+  assert.equal("text" in listed, false, "schedules.list omits full text");
   assert.equal(listed.textPreview, "S".repeat(60));
   assert.equal(listed.hasText, true);
 });
@@ -207,7 +229,7 @@ test("delivery failure: failed command ack marks entry failed and writes inbox e
   const { v } = await viewer(relay, CAPS);
   t.after(() => v.close());
 
-  const ack = await query(v, { type: "schedule_create", roomId: R1, text: "Failing job", segment: "steer", kind: "every", intervalMs: 60000, expireAt: Date.now() + 3600000 });
+  const ack = await query(v, { op: "schedules.create", roomId: R1, text: "Failing job", segment: "steer", kind: "every", intervalMs: 60000, expireAt: Date.now() + 3600000 });
   assert.equal(ack.ok, true);
   const entry = ack.data;
   // Advance first tick to now so the test does not wait 60s.
@@ -218,7 +240,7 @@ test("delivery failure: failed command ack marks entry failed and writes inbox e
   assert.equal(cmd.args.streamingBehavior, "steer");
   ext.send({ type: "command_result", room: R1, id: cmd.id, ok: false, error: "Queue is full", code: "busy" });
 
-  const upd = await v.type("schedule_update", schedUpdateWith((f) => f.schedules.some((s) => s.id === entry.id && s.state === "failed")));
+  const upd = await v.schedules((f) => f.schedules.some((s) => s.id === entry.id && s.state === "failed"));
   assert.equal(upd.schedules.find((s) => s.id === entry.id).retireReason, "delivery_failed");
   const inboxUpd = await v.type("roster", (f) => Array.isArray(f.upserts) && f.upserts.some((e) => e.key === `sched:${entry.id}`));
   const errEntry = inboxUpd.upserts.find((e) => e.key === `sched:${entry.id}`);
@@ -234,15 +256,15 @@ test("delivery confirmation failure: remote_message_failed stops recurring sched
   const { v } = await viewer(relay, CAPS);
   t.after(() => v.close());
 
-  const ack = await query(v, { type: "schedule_create", roomId: R1, text: "Heartbeat", segment: "steer", kind: "every", intervalMs: 60000 });
+  const ack = await query(v, { op: "schedules.create", roomId: R1, text: "Heartbeat", segment: "steer", kind: "every", intervalMs: 60000 });
   const entry = ack.data;
   relay.schedule.store.get(entry.accountId, entry.id).nextAt = Date.now();
   const cmd = await ext.type("command", (f) => f.command === "prompt" && f.args && f.args.cid === `${entry.id}_1`);
   ext.send({ type: "command_result", room: R1, id: cmd.id, ok: true, data: { disposition: "queued" } });
-  await v.type("schedule_update", schedUpdateWith((f) => f.schedules.some((s) => s.id === entry.id && s.firedCount === 1 && s.state === "armed")));
+  await v.schedules((f) => f.schedules.some((s) => s.id === entry.id && s.firedCount === 1 && s.state === "armed"));
   // Injection fails when draining queue (session rotated): event carries same cid.
   ext.send({ type: "event", room: R1, event: { type: "remote_message_failed", cid: `${entry.id}_1`, error: "Session ended" } });
-  const upd = await v.type("schedule_update", schedUpdateWith((f) => f.schedules.some((s) => s.id === entry.id && s.state === "failed")));
+  const upd = await v.schedules((f) => f.schedules.some((s) => s.id === entry.id && s.state === "failed"));
   assert.ok(upd);
 });
 
@@ -254,25 +276,25 @@ test("validation and cancel: bad args -> bad_args, missing room -> no_room, doub
   const { v } = await viewer(relay, CAPS);
   t.after(() => v.close());
 
-  const badInterval = await query(v, { type: "schedule_create", roomId: R1, text: "x", segment: "steer", kind: "every", intervalMs: 30000 });
+  const badInterval = await query(v, { op: "schedules.create", roomId: R1, text: "x", segment: "steer", kind: "every", intervalMs: 30000 });
   assert.equal(badInterval.ok, false);
-  assert.equal(badInterval.code, "bad_args");
-  const past = await query(v, { type: "schedule_create", roomId: R1, text: "x", segment: "steer", kind: "once", at: Date.now() - 60000 });
-  assert.equal(past.code, "bad_args");
-  const withImage = await query(v, { type: "schedule_create", roomId: R1, text: "x", segment: "steer", kind: "once", at: Date.now() + 60000, images: [{ type: "image", data: "AA==" }] });
-  assert.equal(withImage.code, "bad_args", "plain text only in phase 1");
-  const noRoom = await query(v, { type: "schedule_create", roomId: "room-nope", text: "x", segment: "steer", kind: "once", at: Date.now() + 60000 });
-  assert.equal(noRoom.code, "no_room");
+  assert.equal(badInterval.error.code, "bad_args");
+  const past = await query(v, { op: "schedules.create", roomId: R1, text: "x", segment: "steer", kind: "once", at: Date.now() - 60000 });
+  assert.equal(past.error.code, "bad_args");
+  const withImage = await query(v, { op: "schedules.create", roomId: R1, text: "x", segment: "steer", kind: "once", at: Date.now() + 60000, images: [{ type: "image", data: "AA==" }] });
+  assert.equal(withImage.error.code, "bad_args", "plain text only in phase 1");
+  const noRoom = await query(v, { op: "schedules.create", roomId: "room-nope", text: "x", segment: "steer", kind: "once", at: Date.now() + 60000 });
+  assert.equal(noRoom.error.code, "no_room");
 
-  const ack = await query(v, { type: "schedule_create", roomId: R1, text: "To cancel", segment: "steer", kind: "every", intervalMs: 60000 });
+  const ack = await query(v, { op: "schedules.create", roomId: R1, text: "To cancel", segment: "steer", kind: "every", intervalMs: 60000 });
   assert.equal(ack.ok, true);
-  const cancel = await query(v, { type: "schedule_cancel", scheduleId: ack.data.id });
+  const cancel = await query(v, { op: "schedules.cancel", scheduleId: ack.data.id });
   assert.equal(cancel.ok, true);
   assert.equal(cancel.data.state, "retired");
   assert.equal(cancel.data.retireReason, "canceled");
-  const again = await query(v, { type: "schedule_cancel", scheduleId: ack.data.id });
-  assert.equal(again.ok, false);
-  assert.equal(again.code, "not_found");
+  const again = await query(v, { op: "schedules.cancel", scheduleId: ack.data.id });
+  assert.ok(again.ok);
+  assert.equal(again.data.retireReason, "canceled");
 });
 
 test("offline deferral: stays armed while room is offline and dispatches after reconnect", async (t) => {
@@ -285,10 +307,10 @@ test("offline deferral: stays armed while room is offline and dispatches after r
   ext = null;
   await sleep(300); // wait for relay to mark room offline
 
-  const ack = await query(v, { type: "schedule_create", roomId: R1, text: "Deferred", segment: "steer", kind: "once", at: Date.now() + 200 });
+  const ack = await query(v, { op: "schedules.create", roomId: R1, text: "Deferred", segment: "steer", kind: "once", at: Date.now() + 200 });
   assert.equal(ack.ok, true, JSON.stringify(ack));
   await sleep(600); // past target time, inside grace window
-  const mid = await query(v, { type: "schedule_list", roomId: R1 });
+  const mid = await query(v, { op: "schedules.list", roomId: R1 });
   const midEntry = mid.data.schedules.find((s) => s.id === ack.data.id);
   assert.equal(midEntry.state, "armed", "stays armed inside grace window");
   assert.equal(midEntry.firedCount, 0);
@@ -297,7 +319,7 @@ test("offline deferral: stays armed while room is offline and dispatches after r
   t.after(() => ext2.close());
   const cmd = await ext2.type("command", (f) => f.command === "prompt" && f.args && f.args.cid === `${ack.data.id}_1`);
   ext2.send({ type: "command_result", room: R1, id: cmd.id, ok: true, data: { disposition: "started" } });
-  await v.type("schedule_update", schedUpdateWith((f) => f.schedules.some((s) => s.id === ack.data.id && s.state === "retired")));
+  await v.schedules((f) => f.schedules.some((s) => s.id === ack.data.id && s.state === "retired"));
 });
 
 test("restart recovery: armed schedules persist across relay restart", async (t) => {
@@ -305,7 +327,7 @@ test("restart recovery: armed schedules persist across relay restart", async (t)
   const relay1 = await boot({ dataDir });
   const ext1 = await extensionRoom(relay1, R1);
   const v1 = await viewer(relay1, CAPS);
-  const ack = await query(v1.v, { type: "schedule_create", roomId: R1, text: "Across restart", segment: "follow_up", kind: "every", intervalMs: 60000 });
+  const ack = await query(v1.v, { op: "schedules.create", roomId: R1, text: "Across restart", segment: "follow_up", kind: "every", intervalMs: 60000 });
   assert.equal(ack.ok, true);
   const id = ack.data.id;
   ext1.close();
@@ -316,14 +338,14 @@ test("restart recovery: armed schedules persist across relay restart", async (t)
   t.after(() => relay2.close());
   const v2 = await viewer(relay2, CAPS);
   t.after(() => v2.v.close());
-  const list = await query(v2.v, { type: "schedule_list", roomId: R1 });
+  const list = await query(v2.v, { op: "schedules.list", roomId: R1 });
   const restored = list.data.schedules.find((s) => s.id === id);
   assert.ok(restored, "schedule remains in table after restart");
   assert.equal(restored.state, "armed");
   assert.equal(restored.kind, "every");
 });
 
-test("schedule_text fetches full text on demand and returns not_found for unknown id", async (t) => {
+test("schedules.text fetches full text on demand and returns not_found for unknown id", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const ext = await extensionRoom(relay, R1);
@@ -332,18 +354,18 @@ test("schedule_text fetches full text on demand and returns not_found for unknow
   t.after(() => v.close());
 
   const longText = "S".repeat(100);
-  const ack = await query(v, { type: "schedule_create", roomId: R1, text: longText, segment: "steer", kind: "once", at: Date.now() + 60000 });
+  const ack = await query(v, { op: "schedules.create", roomId: R1, text: longText, segment: "steer", kind: "once", at: Date.now() + 60000 });
   assert.equal(ack.ok, true, JSON.stringify(ack));
   const entry = ack.data;
 
-  const got = await query(v, { type: "schedule_text", scheduleId: entry.id });
+  const got = await query(v, { op: "schedules.text", scheduleId: entry.id });
   assert.equal(got.ok, true, JSON.stringify(got));
   assert.equal(got.data.id, entry.id);
   assert.equal(got.data.text, longText, "on-demand frame returns full text");
 
-  const missing = await query(v, { type: "schedule_text", scheduleId: "sch_0000000000000000" });
+  const missing = await query(v, { op: "schedules.text", scheduleId: "sch_0000000000000000" });
   assert.equal(missing.ok, false);
-  assert.equal(missing.code, "not_found");
+  assert.equal(missing.error.code, "not_found");
 });
 
 test("failed schedule writes reject create/cancel, pause canceled jobs and retry safely before restart", async (t) => {
@@ -353,7 +375,7 @@ test("failed schedule writes reject create/cancel, pause canceled jobs and retry
   t.after(() => { if (!closed) return relay.close(); });
   const ext = await extensionRoom(relay, R1);
   const { v } = await viewer(relay, CAPS);
-  const request = { type: "schedule_create", roomId: R1, text: "test", segment: "steer", kind: "once", at: Date.now() + 60000 };
+  const request = { op: "schedules.create", roomId: R1, text: "test", segment: "steer", kind: "once", at: Date.now() + 60000 };
   const first = (await query(v, request)).data;
   const second = (await query(v, request)).data;
   // Block just the schedule commit. This also works as root and on Windows.
@@ -364,16 +386,16 @@ test("failed schedule writes reject create/cancel, pause canceled jobs and retry
   });
   const create = await query(v, request);
   assert.equal(create.ok, false);
-  assert.equal(create.code, "server_error");
-  const cancel = (entry) => query(v, { type: "schedule_cancel", scheduleId: entry.id });
+  assert.equal(create.error.code, "server_error");
+  const cancel = (entry) => query(v, { op: "schedules.cancel", scheduleId: entry.id });
   for (const entry of [first, second]) {
     const ack = await cancel(entry);
     assert.equal(ack.ok, false);
-    assert.equal(ack.code, "server_error");
-    assert.equal(ack.retryable, true);
-    assert.match(ack.error, /Retry before restarting/);
+    assert.equal(ack.error.code, "schedule_cancel_failed");
+    assert.equal(ack.error.retryable, true);
+    assert.match(ack.error.message, /Retry before restarting/);
   }
-  const list = (await query(v, { type: "schedule_list", roomId: R1 })).data.schedules;
+  const list = (await query(v, { op: "schedules.list", roomId: R1 })).data.schedules;
   assert.equal(list.length, 2, "failed creation must not leave a ghost timer");
   assert.ok(list.every((e) => e.state === "armed" && !e.retireReason && e.lastError), "no false cancellation on the wire");
   relay.schedule.tick(request.at);
@@ -382,8 +404,8 @@ test("failed schedule writes reject create/cancel, pause canceled jobs and retry
   assert.equal((await cancel(first)).data.retireReason, "canceled", "manual retry commits the account");
   relay.schedule.tick(request.at);
   const retry = await cancel(second);
-  assert.equal(retry.code, "not_found");
-  assert.match(retry.error, /has been canceled/);
+  assert.equal(retry.ok, true);
+  assert.equal(retry.data.retireReason, "canceled");
   assert.equal(ext.frames.some((f) => f.type === "command"), false);
   ext.close();
   v.close();
@@ -406,11 +428,11 @@ test("final queued prompt stays unconfirmed until the matching injection result"
   const ext = await extensionRoom(relay, R1);
   const { v } = await viewer(relay, CAPS);
   for (const outcome of ["failed", "delivered", "delivered-before-ack"]) {
-    const { data: e } = await query(v, { type: "schedule_create", roomId: R1, text: "last", segment: "follow_up", kind: "once", at: Date.now() + 10000 });
+    const { data: e } = await query(v, { op: "schedules.create", roomId: R1, text: "last", segment: "follow_up", kind: "once", at: Date.now() + 10000 });
     relay.schedule.tick(e.at);
     const cmd = await ext.type("command", (f) => f.args?.cid === e.id + "_1");
     const report = (type) => ext.send({ type: "event", room: R1, event: { type, cid: cmd.args.cid, error: "Stopped", code: "aborted" } });
-    const state = (pred) => v.type("schedule_update", (f) => f.schedules.some((s) => s.id === e.id && pred(s)));
+    const state = (pred) => v.schedules((f) => f.schedules.some((s) => s.id === e.id && pred(s)));
     if (outcome === "delivered-before-ack") report("remote_message_delivered");
     ext.send({ type: "command_result", room: R1, id: cmd.id, ok: true, data: { disposition: "queued" } });
     if (outcome !== "delivered-before-ack") {
@@ -434,7 +456,7 @@ test("the first run must precede expiration, including the default 24-hour windo
   t.after(() => ext.close());
   const { v } = await viewer(relay, CAPS);
   t.after(() => v.close());
-  const create = (times) => query(v, { type: "schedule_create", roomId: R1, text: "later", segment: "steer", ...times });
+  const create = (times) => query(v, { op: "schedules.create", roomId: R1, text: "later", segment: "steer", ...times });
   const now = Date.now();
   const day = 86400000;
   for (const times of [
@@ -445,10 +467,10 @@ test("the first run must precede expiration, including the default 24-hour windo
   ]) {
     const ack = await create(times);
     assert.equal(ack.ok, false, JSON.stringify(ack));
-    assert.equal(ack.code, "bad_args");
-    assert.match(ack.error, /expir/i);
+    assert.equal(ack.error.code, "schedule_expiration");
+    assert.match(ack.error.message, /expir/i);
   }
-  assert.deepEqual((await query(v, { type: "schedule_list", roomId: R1 })).data.schedules, []);
+  assert.deepEqual((await query(v, { op: "schedules.list", roomId: R1 })).data.schedules, []);
   assert.equal((await create({ kind: "once", at: now + 2 * day, expireAt: now + 3 * day })).ok, true);
 });
 
@@ -470,7 +492,7 @@ test("restored timers stay bound to the original device when another host opens 
   try {
     const original = await register(first, "laptop", R1);
     const { v } = await viewer(first, CAPS);
-    job = (await query(v, { type: "schedule_create", roomId: R1, kind: "once", at, text: "original only", segment: "steer" })).data;
+    job = (await query(v, { op: "schedules.create", roomId: R1, kind: "once", at, text: "original only", segment: "steer" })).data;
     assert.equal(job.deviceId, "laptop");
     original.close();
     v.close();
@@ -483,7 +505,9 @@ test("restored timers stay bound to the original device when another host opens 
     copy.send({ type: "sync", room: R1 });
     await copy.type("room_registered");
     assert.equal(copy.frames.filter(f => f.type === "command" && f.command === "prompt").length, 0);
-    const status = (await query(v, { type: "schedule_list", roomId: R1 })).data.schedules.find(x => x.id === job.id);
+    const visible = (await query(v, { op: "schedules.list", roomId: R1 })).data.schedules;
+    assert.equal(visible.some(x => x.id === job.id), false, "another computer never inherits this timer");
+    const status = relay.schedule.store.get("admin", job.id);
     assert.equal(status.state, "failed");
     assert.match(status.lastError, /device/i);
     assert.equal(status.firedCount, 0);
@@ -498,14 +522,14 @@ test("legacy queue cancellation replies settle a scheduled message without an ex
   t.after(() => relay.close());
   const ext = await extensionRoom(relay, R1);
   const { v } = await viewer(relay, CAPS);
-  const { data: job } = await query(v, { type: "schedule_create", roomId: R1, text: "queued", segment: "follow_up", kind: "once", at: Date.now() + 10000 });
+  const { data: job } = await query(v, { op: "schedules.create", roomId: R1, text: "queued", segment: "follow_up", kind: "once", at: Date.now() + 10000 });
   relay.schedule.tick(job.at);
   const cid = job.id + "_1";
   const item = { id: "queue-1", segment: "follow_up", text: "queued", status: "pending", cid, at: Date.now() };
   const cmd = await ext.type("command", f => f.args?.cid === cid);
   ext.send({ type: "event", room: R1, event: { type: "remote_queue_state", rev: 1, items: [item] } });
   ext.send({ type: "command_result", room: R1, id: cmd.id, ok: true, data: { disposition: "queued" } });
-  await v.type("schedule_update", f => f.schedules.some(s => s.id === job.id && s.deliveryPending));
+  await v.schedules(f => f.schedules.some(s => s.id === job.id && s.deliveryPending));
   v.send({ type:"command", id:"cancel-1", room:R1, command:"queue_cancel", args:{ id:item.id } });
   const cancel = await ext.type("command", f=>f.command==="queue_cancel");
   ext.send({type:"event",room:R1,event:{type:"remote_queue_state",rev:2,items:[]}});
@@ -523,11 +547,11 @@ test("host disconnect before command ack becomes unconfirmed and a later deliver
   t.after(() => relay.close());
   const ext = await extensionRoom(relay, R1);
   const { v } = await viewer(relay, CAPS);
-  const {data:e}=await query(v,{type:"schedule_create",roomId:R1,text:"do not repeat",segment:"steer",kind:"once",at:Date.now()+10000});
+  const {data:e}=await query(v,{op: "schedules.create",roomId:R1,text:"do not repeat",segment:"steer",kind:"once",at:Date.now()+10000});
   relay.schedule.tick(e.at);
   const cmd=await ext.type("command",f=>f.args?.cid===e.id+"_1");
   ext.close();
-  const status=pred=>v.type("schedule_update",f=>f.schedules.some(s=>s.id===e.id&&pred(s)));
+  const status=pred=>v.schedules(f=>f.schedules.some(s=>s.id===e.id&&pred(s)));
   await status(s=>s.deliveryUnknown&&s.state==="failed");
   const next=await extensionRoom(relay,R1);
   next.send({type:"event",room:R1,event:{type:"remote_message_delivered",cid:cmd.args.cid,at:Date.now()}});
@@ -543,7 +567,7 @@ test("host disconnect before command ack becomes unconfirmed and a later deliver
 test("creation key survives relay restart and is omitted from all viewer responses", async (t) => {
   const dataDir = tmpDir();
   t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
-  const request = { type: "schedule_create", creationKey: "private-create-key", roomId: R1, text: "Only once", segment: "steer", kind: "every", intervalMs: 60000 };
+  const request = { op: "schedules.create", idempotencyKey: "private-create-key", roomId: R1, text: "Only once", segment: "steer", kind: "every", intervalMs: 60000 };
   let original;
   for (const restart of [false, true]) {
     const relay = await boot({ dataDir });
@@ -555,10 +579,10 @@ test("creation key survives relay restart and is omitted from all viewer respons
       assert.equal("creationKey" in ack.data, false);
       if (!restart) original = ack.data.id;
       assert.equal(ack.data.id, original);
-      const list = await query(v, { type: "schedule_list", roomId: R1 });
+      const list = await query(v, { op: "schedules.list", roomId: R1 });
       assert.equal(list.data.schedules.length, 1);
-      assert.equal(JSON.stringify(list).includes(request.creationKey), false);
-      assert.equal((await query(v, { ...request, text: "Other" })).code, "bad_args");
+      assert.equal(JSON.stringify(list).includes(request.idempotencyKey), false);
+      assert.equal((await query(v, { ...request, text: "Other" })).error.code, "bad_args");
       ext.close();
       v.close();
     } finally {
@@ -605,7 +629,7 @@ for (const transition of ["anonymous-copy", "encrypted", "readonly", "deny"]) {
     const old = await extensionRoom(relay, R1);
     const { v } = await viewer(relay, CAPS);
     const at = Date.now() + 30000;
-    const created = await query(v, { type: "schedule_create", roomId: R1, kind: "once", at, text: "local fixture", segment: "steer" });
+    const created = await query(v, { op: "schedules.create", roomId: R1, kind: "once", at, text: "local fixture", segment: "steer" });
     assert.equal(created.ok, true);
     const id = created.data.id;
     let active;
@@ -669,7 +693,7 @@ for (const stage of ["idle", "reboot", "crash"]) {
     const original = await reconnectScheduleHost(relay, "pi-original");
     const first = await viewer(relay, CAPS);
     const at = Date.now() + 8 * 3600000;
-    const ack = await query(first.v, { type: "schedule_create", roomId: R1, text: "After breakfast", kind: "once", at, segment: "steer" });
+    const ack = await query(first.v, { op: "schedules.create", roomId: R1, text: "After breakfast", kind: "once", at, segment: "steer" });
     assert.equal(ack.ok, true);
     const id = ack.data.id;
     const oldRoom = relay.rooms.peek(R1);
@@ -696,11 +720,11 @@ for (const stage of ["idle", "reboot", "crash"]) {
     relay.schedule.tick(at + 600);
     const command = await host.type("command", f => f.args?.cid === id + "_1", 1400);
     host.send({ type: "command_result", room: R1, id: command.id, ok: true, data: { disposition: "delivered" } });
-    await back.v.type("schedule_update", f => f.schedules.some(e => e.id === id && e.state === "retired" && e.firedCount === 1));
+    await back.v.schedules(f => f.schedules.some(e => e.id === id && e.state === "retired" && e.firedCount === 1));
     assert.equal(host.frames.filter(f => f.type === "command" && f.args?.cid?.startsWith(id)).length, 1);
-    const next = await query(back.v, { type: "schedule_create", roomId: R1, text: "End this", kind: "once", at: at + 10000, segment: "steer" });
+    const next = await query(back.v, { op: "schedules.create", roomId: R1, text: "End this", kind: "once", at: at + 10000, segment: "steer" });
     host.send({ type: "room_closed", room: R1 });
-    await back.v.type("schedule_update", f => f.schedules.some(e => e.id === next.data.id && e.retireReason === "session_ended"));
+    await back.v.schedules(f => f.schedules.some(e => e.id === next.data.id && e.retireReason === "session_ended"));
     assert.ok(relay.inbox.snapshot().some(entry => entry.key === "sched:" + next.data.id));
     back.v.close();
     host.close();
@@ -925,6 +949,8 @@ for (const interrupted of [false, true]) {
 
 test("an unconfirmed injection remains visible until a durable verdict, never reversed by conflicting traffic", async t => {
   const { room, receipts, file, host, v, events, replay } = await replayRoom(t);
+  let clock = Date.now();
+  t.mock.method(Date, "now", () => ++clock);
   const cid = "uncertain";
   const alert = type => host.send({ type: "event", room: R1,
     event: { type, cid, text: "private detail", error: "not a verdict", at: 1 } });
@@ -987,10 +1013,10 @@ test("restoring an earlier personal backup never dispatches an old schedule, eve
   const raw = path.join(service, "data");
   const initial = await begin(raw);
   const at = Date.now() + 90000;
-  const once = { type: "schedule_create", roomId: R1, text: "saved once", segment: "steer", kind: "once", at,
-    creationKey: "private-creation-once" };
-  const repeating = { type: "schedule_create", roomId: R1, text: "saved repeat", segment: "follow_up", kind: "every",
-    intervalMs: 60000, creationKey: "private-creation-every" };
+  const once = { op: "schedules.create", roomId: R1, text: "saved once", segment: "steer", kind: "once", at,
+    idempotencyKey: "private-creation-once" };
+  const repeating = { op: "schedules.create", roomId: R1, text: "saved repeat", segment: "follow_up", kind: "every",
+    intervalMs: 60000, idempotencyKey: "private-creation-every" };
   let single, again;
   try {
     await extensionRoom(initial, R1);
@@ -1009,7 +1035,7 @@ test("restoring an earlier personal backup never dispatches an old schedule, eve
       host.send({ type: "command_result", id: cmd.id, room: R1, ok: true, data: { disposition: "started" } });
     }
     const view = await viewer(original, CAPS);
-    await query(view.v, { type: "schedule_list", roomId: R1 });
+    await query(view.v, { op: "schedules.list", roomId: R1 });
   } finally { await original.close(); }
 
   const ready = run("--restore-backup", backup, "--expect", created.sha256, "--out", recovered);
@@ -1029,29 +1055,29 @@ test("restoring an earlier personal backup never dispatches an old schedule, eve
     assert.notEqual(ready.sha256, created.sha256);
     assert.equal(run("--verify-backup", backup, "--expect", created.sha256).armedSchedules, 2);
     const { v } = await viewer(restored, CAPS);
-    const list = await query(v, { type: "schedule_list", roomId: R1 });
+    const list = await query(v, { op: "schedules.list", roomId: R1 });
     assert.deepEqual(list.data.schedules.map(s => s.state), ["held", "held"]);
     const retry = await query(v, once);
     assert.equal(retry.data.state, "held", "retrying an earlier creation cannot resume it");
     assert.equal(retry.data.id, single.id);
-    assert.equal((await query(v, { type: "schedule_text", scheduleId: single.id })).data.text, once.text);
+    assert.equal((await query(v, { op: "schedules.text", scheduleId: single.id })).data.text, once.text);
   } finally { await restored.close(); }
 
   const reopened = await begin(recovered);
   try {
     const host = await extensionRoom(reopened, R1);
     const { v } = await viewer(reopened, CAPS);
-    const presented = await query(v, { type: "schedule_list", roomId: R1 });
+    const presented = await query(v, { op: "schedules.list", roomId: R1 });
     assert.deepEqual(presented.data.schedules.map(s => s.state), ["held", "held"]);
-    const replacement = { ...once, replaces: single.id, creationKey: "after-review-0001", text: "reviewed", at: at + 5000 };
+    const replacement = { ...once, replaces: single.id, idempotencyKey: "after-review-0001", text: "reviewed", at: at + 5000 };
     const approved = await query(v, replacement);
     assert.ok(approved.ok, approved.error);
     assert.notEqual(approved.data.id, single.id);
     assert.equal(approved.data.state, "armed");
     assert.equal((await query(v, replacement)).data.id, approved.data.id);
-    const conflict = await query(v, { ...replacement, creationKey: "other-review-0002" });
+    const conflict = await query(v, { ...replacement, idempotencyKey: "other-review-0002" });
     assert.equal(conflict.ok, false);
-    assert.equal((await query(v, { type: "schedule_cancel", scheduleId: again.id })).data.state, "retired");
+    assert.equal((await query(v, { op: "schedules.cancel", scheduleId: again.id })).data.state, "retired");
     reopened.schedule.tick(at + 5001);
     const delivered = await host.type("command", f => f.args?.cid === approved.data.id + "_1");
     assert.equal(delivered.args.message, "reviewed");

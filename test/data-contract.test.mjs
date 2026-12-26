@@ -23,7 +23,15 @@ const row = {
   firstMessage: null, parentSession: null, updatedAt: 100, messageCount: 5, sizeBytes: 700, active: false, online: false,
 }
 const catalog = { deviceId, revision: "a".repeat(32), total: 0, nextCursor: null, catalog: "installed" }
+const scheduleScope = { deviceId, accessRevision, ifAccountId: "admin", roomId: row.id, clearedAt: 0 }
+const scheduled = { id: "sch_abcdef0123456789", deviceId, accountId: "admin", roomId: row.id,
+  state: "armed", createdAt: 500, stateAt: 500, firedCount: 0, expireAt: 100000, segment: "steer",
+  kind: "once", at: 1100, nextAt: 1100, textPreview: "Ready", hasText: true }
 const roundTrips = [
+  ["schedules.list", scheduleScope, { deviceId, accountId: "admin", accessRevision, roomId: row.id,
+    clearedAt: 0, schedules: [scheduled] }],
+  ["schedules.text", { ...scheduleScope, scheduleId: scheduled.id }, { deviceId, roomId: row.id,
+    id: scheduled.id, text: "Ready" }],
   ["mcp.servers", { deviceId, accessRevision }, { deviceId, workspace: null, revision: catalog.revision,
     total: 0, invalidCount: 0, nextCursor: null, servers: [] }],
   ["models.providers", { deviceId }, { ...catalog, availableCount: 0, providers: [] }],
@@ -100,6 +108,30 @@ test("query operations round trip through independent browser and relay imports"
       }
       assert.equal(c.isResultFrame({ ...wire, error: { code: "busy" } }), false)
       assert.equal(c.isQueryFrame({ ...req, params: { ...params, accountId: "wrong" } }), false)
+    }
+  }
+})
+
+test("schedule writes require a complete target, a stable key and one timing mode", () => {
+  for (const c of implementations) {
+    const create = { ...scheduleScope, text: "Ready", segment: "steer", kind: "once", at: 1100 }
+    for (const [op, params] of [
+      ["schedules.create", create], ["schedules.cancel", { ...scheduleScope, scheduleId: scheduled.id }],
+    ]) {
+      const request = { type: "mutation", op, params, id: "submit", idempotencyKey: "original-attempt" }
+      assert.ok(c.isMutationFrame(request))
+      assert.ok(c.isMutationFrame({ ...request, params: { ...params, accessRevision: null } }))
+      for (const key of [...Object.keys(scheduleScope), "idempotencyKey"]) {
+        const partial = structuredClone(request)
+        delete (key === "idempotencyKey" ? partial : partial.params)[key]
+        assert.equal(c.isMutationFrame(partial), false)
+      }
+      for (const extra of [{ intervalMs: 60000 }, { creationKey: "another" }, { accountId: "other" }]) {
+        assert.equal(c.isMutationFrame({ ...request, params: { ...params, ...extra } }), false)
+      }
+      const result = { type: "result", op, id: request.id, ok: true, data: scheduled }
+      assert.ok(c.isMutationResult(result))
+      assert.equal(c.isMutationResult({ ...result, data: { ...scheduled, text: "full text" } }), false)
     }
   }
 })

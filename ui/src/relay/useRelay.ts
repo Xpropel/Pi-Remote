@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { accessUpdate, adminAccess, authorizeWrites, managementAccess, viewerManagementFrame } from "./adminAccess.ts"
 import { ComputerProfiles, profileOwner } from "./data/computerProfiles.ts"
-import type { RosterData, SessionCheck } from "./data/contract.generated.ts"
+import { matchingSchedules, scheduleTarget } from "./data/scheduleScope.ts"
+import { scheduleUpdate, type RosterData, type SessionCheck } from "./data/contract.generated.ts"
 import { useRelayFilePreview } from "./useRelayFilePreview.ts"
 import { QueryClient } from "./data/queryClient.ts"
 import { historyRevision, replacedRoomIds, retiredHistory } from "./data/sessionAccess.ts"
@@ -89,7 +90,7 @@ import {
   type RoomTurnTracker,
 } from "@/relay/attention"
 import { inboxTurnSeedsOf, parseInboxEntries, type InboxEntry } from "@/relay/inbox"
-import { parseScheduleEntries, type ScheduleEntry } from "@/relay/schedule"
+import type { ScheduleEntry } from "@/relay/schedule"
 import type { PiSettingsPrefs } from "@/pi/model/settingsView"
 import { switchSyncAfterPush, switchSyncEntryInit, switchSyncShouldPush } from "@/pi/model/switchSync"
 import {
@@ -424,7 +425,7 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
   const inboxRef = useRef<InboxEntry[]>([])
   const [remoteControllers, setRemoteControllers] = useState<RemoteControllersState>(EMPTY_CONTROLLERS_STATE)
   /** Local copy of schedules (design D §3): bucketed by room -- room_list entries replace snapshots,
-   *  schedule_update replaces a single room; always empty on legacy relay without this surface. */
+   *  A scoped schedules update replaces the previews for one room. */
   const [schedulesByRoom, setSchedulesByRoom] = useState<Record<string, ScheduleEntry[]>>({})
   const schedulesRef = useRef<Record<string, ScheduleEntry[]>>({})
   const roomTurnTrackerRef = useRef<RoomTurnTracker>(emptyRoomTurnTracker())
@@ -893,6 +894,8 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
     fetchScheduleText,
     dismissDialogReceipt,
   } = useRelayDialogsAndSchedules({
+    dataClient,
+    loginSession,
     targetOf: commandTarget,
     serverRef,
     roomRef,
@@ -2869,13 +2872,14 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
         setRooms(next)
         return
       }
-      if (type === "schedule_update") {
-        const roomId = typeof msg.room === "string" ? msg.room : ""
-        if (roomId && roomsRef.current.some(room => room.id === roomId)) {
-          const next = { ...schedulesRef.current, [roomId]: parseScheduleEntries(msg.schedules) }
-          schedulesRef.current = next
-          setSchedulesByRoom(next)
-        }
+      if (type === "update" && msg.op === "schedules") {
+        if (!scheduleUpdate.is(msg.data)) return
+        const { roomId, schedules } = msg.data
+        const target = commandTarget(roomId)
+        if (!target || !matchingSchedules(scheduleTarget(roomId, target), msg.data)) return
+        const next = { ...schedulesRef.current, [roomId]: schedules }
+        schedulesRef.current = next
+        setSchedulesByRoom(next)
         return
       }
       if (type === "room_offline") {
@@ -4952,6 +4956,22 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
     mcp,
     availableModels,
     settingsSession: { id: loginId, current: () => loginSession.id === loginId && !stopRef.current },
+    /** A file dialog or export may outlive a selected computer, a room
+     * registration or its grant. Check current transport refs too, before
+     * React commits a pending roster update. Never carry file bytes here. */
+    captureTransfer() {
+      const socket = wsRef.current
+      const grant = grantRef.current
+      const selection = captureDraft()
+      const revision = historyRevision(selectedDevice ?? undefined)
+      const host = rooms.find(item => item.id === roomId)?.hostRevision
+      return () => !stopRef.current && loginSession.id === loginId && selection.active() &&
+        socket === wsRef.current && authed === authedRef.current && serverRef.current === server &&
+        loginSession.admin === adminToken && adminTokenRef.current === adminToken &&
+        grant === grantRef.current && selectedDeviceRef.current === selectedDeviceId && roomRef.current === roomId &&
+        (!selectedDeviceId || revision === library.accessRevision(selectedDeviceId)) &&
+        host === roomsRef.current.find(item => item.id === roomId)?.hostRevision
+    },
     sidebarOwner: server.accountId && relayId ? { accountId: server.accountId, relayId } : undefined,
     serverName: server?.serverName ?? null,
     syncedMobileNav,

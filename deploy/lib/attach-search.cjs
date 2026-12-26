@@ -12,6 +12,9 @@ const { scanRows } = require("./attach-rows.cjs");
 const history = require("./session-folders.cjs");
 const limits = PROTOCOL.limits;
 const MAX_ACTIVE = 2;
+const READ_AHEAD = 4;
+const SMALL = 64 * 1024;
+const JOIN_WINDOW_MS = 100;
 const BUDGET_MS = 8000;
 
 class SearchError extends Error {
@@ -83,11 +86,60 @@ function resolve(ctl, file, scope, mode) {
   return record;
 }
 
-async function scanOne(record, file, needle, options) {
+// Two viewers may be searching the same attachment-heavy histories.
+// Only join a pending read before its first row. Each matcher keeps
+// its own stop position, snippets, cancellation and response binding.
+const opening = new WeakMap();
+
+async function readRows(ctl, record, options, visit) {
+  const size = record.row.sizeBytes;
+  if (ctl.contentReads.size < 2 || size <= SMALL || size > limits.bodySearchLineMaxBytes ||
+      size > options.maxBytes) return scanRows(record, options, visit);
+  const selection = history.selection(ctl);
+  let shared = opening.get(record);
+  if (!shared || shared.socket !== ctl.ws || shared.batch !== ctl.manifestBatch || shared.selection !== selection ||
+      shared.abort.signal.aborted || shared.deadline > options.deadline || options.deadline - shared.deadline > JOIN_WINDOW_MS) {
+    shared = { socket: ctl.ws, batch: ctl.manifestBatch, selection, abort: new AbortController(),
+      deadline: options.deadline, readers: new Set() };
+    opening.set(record, shared);
+    const leave = () => { if (opening.get(record) === shared) opening.delete(record); };
+    let first = true;
+    shared.pending = scanRows(record, { ...options, signal: shared.abort.signal }, (row, bytes) => {
+      if (first) { first = false; leave(); }
+      let more = false;
+      for (const reader of shared.readers) {
+        if (reader.stop) continue;
+        if (reader.visit(row) === false) reader.stop = bytes;
+        else more = true;
+      }
+      return more;
+    }).finally(leave);
+  }
+  const reader = { visit, stop: 0 };
+  shared.readers.add(reader);
+  const cancel = () => {
+    shared.readers.delete(reader);
+    if (!shared.readers.size) {
+      if (opening.get(record) === shared) opening.delete(record);
+      shared.abort.abort();
+    }
+  };
+  if (options.signal.aborted) cancel();
+  else options.signal.addEventListener("abort", cancel, { once: true });
+  try {
+    const report = await shared.pending;
+    return reader.stop ? { bytes: reader.stop, partial: true } : report;
+  } finally {
+    options.signal.removeEventListener("abort", cancel);
+    shared.readers.delete(reader);
+  }
+}
+
+async function scanOne(ctl, record, file, needle, options) {
   const { row } = record;
   const snippets = [];
   let matchCount = 0, header = false, invalid = false, partial = false;
-  const report = await scanRows(record, options, entry => {
+  const report = await readRows(ctl, record, options, entry => {
     if (!header) {
       if (entry?.type !== "session" || entry.id !== row.id || entry.cwd !== row.cwd) return false;
       header = true;
@@ -134,44 +186,58 @@ async function run(ctl, frame, signal) {
   let payload = Math.min(524288, ctl.manifestBatch?.pageBytes || 524288);
   if (mode.key) payload = Math.floor(payload * 0.75);
   payload -= 512;
-  const scope = history.folders(ctl);
-  let hits = 0;
-  for (const file of frame.files) {
+  const scopeFor = files => files.length ? history.forRecords(ctl,
+    files.map(file => ctl.publishedSessions.get(file.id))) : null;
+  const scope = scopeFor(frame.files);
+  let hits = 0, index = 0;
+  // Position and pagination follow the offered order even if reads
+  // finish out of order. Do not start more jobs than remaining hits.
+  page: while (index < frame.files.length && hits < frame.limit) {
     signal.throwIfAborted();
-    if (hits >= frame.limit || (checked.length && (remaining <= 0 || performance.now() >= deadline))) break;
-    const record = resolve(ctl, file, scope, mode);
-    if (!record) {
-      checked.push({ file, skipped: true });
-      continue;
-    }
-    // An oversized first file can still give a useful partial result.
-    // Otherwise leave it intact for the next page.
-    if (checked.length && record.row.sizeBytes > remaining) break;
-    let part;
-    try {
-      part = await scanOne(record, file, needle, {
-        signal, deadline, maxBytes: remaining, maxLineBytes: limits.bodySearchLineMaxBytes,
-      });
-    } catch {
-      signal.throwIfAborted();
-      checked.push({ file, skipped: true });
-      remaining -= record.row.sizeBytes;
-      continue;
-    }
-    remaining -= part.bytes;
-    if (part.hit) {
-      payload -= Buffer.byteLength(JSON.stringify(part.hit)) + 1;
-      if (payload < 0) {
-        if (!checked.length) throw new SearchError("payload_too_large");
-        break;
+    if (checked.length && (remaining <= 0 || performance.now() >= deadline)) break;
+    const batch = [];
+    let budget = remaining;
+    do {
+      const file = frame.files[index];
+      const record = resolve(ctl, file, scope, mode);
+      if (!record) {
+        batch.push({ file, skipped: true, bytes: 0 });
+        index++;
+        continue;
       }
-      hits++;
+      const bytes = record.row.sizeBytes;
+      // A first oversized file can supply a partial result. Keep large
+      // rows isolated and reserve each small file's full size up front.
+      if ((batch.length && bytes > SMALL) || (index && bytes > budget)) break;
+      const data = scanOne(ctl, record, file, needle, {
+        signal, deadline, maxBytes: budget, maxLineBytes: limits.bodySearchLineMaxBytes,
+        skipImageData: true, fullLineLimit: true,
+      });
+      batch.push(data.then(part => ({ file, ...part }), () => ({ file, skipped: true, bytes })));
+      index++;
+      budget -= bytes;
+      if (bytes > SMALL) break;
+    } while (index < frame.files.length && batch.length < READ_AHEAD && hits + batch.length < frame.limit &&
+      budget > 0 && performance.now() < deadline);
+    if (!batch.length) break;
+    const parts = await Promise.all(batch);
+    signal.throwIfAborted();
+    for (const part of parts) {
+      remaining -= part.bytes;
+      if (part.hit) {
+        payload -= Buffer.byteLength(JSON.stringify(part.hit)) + 1;
+        if (payload < 0) {
+          if (!checked.length) throw new SearchError("payload_too_large");
+          break page;
+        }
+        hits++;
+      }
+      checked.push(part);
     }
-    checked.push({ file, ...part });
   }
   signal.throwIfAborted();
   if (contentMode(ctl).tag !== mode.tag) throw new SearchError("key_mismatch");
-  const freshScope = history.folders(ctl);
+  const freshScope = scopeFor(checked.map(part => part.file));
   let scannedFiles = 0, skippedFiles = 0, partialFiles = 0;
   const hitsOut = [];
   for (const part of checked) {

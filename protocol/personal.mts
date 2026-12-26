@@ -270,6 +270,52 @@ const usage = {
 export type UsageSnapshot = Value<typeof usageSnapshot>
 export type UsageData = Value<typeof usage.data>
 
+// Timers belong to a specific copy of a session. A viewer supplies an
+// account precondition, never an authority to select another account.
+// Only a live computer without a confirmed grant can use a null revision.
+const scheduleId = named("ScheduleId", text(12, 36, /^sch_[a-z0-9]{8,32}$/))
+const scheduleLane = choices("steer", "follow_up")
+const scheduleTarget = { deviceId: id, roomId: sessionId, ifAccountId: id, clearedAt: count, accessRevision: nullable(accessRevision) }
+const scheduleTimes = {
+  text: text(1, 1024 * 1024), segment: scheduleLane, expireAt: optional(version),
+  maxFires: optional(integer(1, 10000)), replaces: optional(scheduleId),
+}
+const onceTiming = { kind: literal("once"), at: version }
+const repeatTiming = { kind: literal("every"), intervalMs: integer(60000) }
+const scheduleBase = {
+  id: scheduleId, roomId: sessionId, deviceId: nullable(id), accountId: id,
+  segment: scheduleLane, nextAt: version, firedCount: count, maxFires: optional(integer(1, 10000)),
+  expireAt: version, createdAt: version, stateAt: version,
+  state: choices("armed", "held", "retired", "failed"),
+  retireReason: optional(choices("canceled", "session_ended", "expired", "max_fires", "missed",
+    "delivery_failed", "confirmed_late", "replaced")),
+  textPreview: text(0, 128), hasText: bool, deliveryPending: optional(literal(true)),
+  dispatching: optional(literal(true)), lastDelivery: optional(choices("delivered", "canceled")),
+  deliveryUnknown: optional(literal(true)), lastFiredAt: optional(version), lastError: optional(text(0, 2048)),
+}
+export const scheduleItem = named("Schedule", oneOf(
+  object({ ...scheduleBase, ...onceTiming }), object({ ...scheduleBase, ...repeatTiming }),
+))
+export const scheduleUpdate = named("ScheduleUpdate", object({
+  accountId: id, deviceId: id, roomId: sessionId, clearedAt: count, accessRevision: nullable(accessRevision),
+  schedules: list(scheduleItem),
+}))
+const scheduleRequest = named("ScheduleRequest", object({ ...scheduleTarget, scheduleId }))
+const scheduleQueries = {
+  "schedules.list": { params: named("ScheduleTarget", object(scheduleTarget)), data: scheduleUpdate },
+  "schedules.text": { params: scheduleRequest,
+    data: named("ScheduleText", object({ deviceId: id, roomId: sessionId, id: scheduleId, text: text(1, 1024 * 1024) })) },
+}
+const scheduleWrites = {
+  "schedules.create": { params: named("NewSchedule", oneOf(
+    object({ ...scheduleTarget, ...scheduleTimes, ...onceTiming }),
+    object({ ...scheduleTarget, ...scheduleTimes, ...repeatTiming }),
+  )), data: scheduleItem },
+  "schedules.cancel": { params: scheduleRequest, data: scheduleItem },
+}
+export type ScheduleTarget = Shape<typeof scheduleTarget>
+export type ScheduleUpdate = Value<typeof scheduleUpdate>
+
 // The room and device projections also carry capability-specific fields
 // (e.g. dialogs and model details). Only these rows permit extensions.
 const room = named("Room", object({
@@ -690,6 +736,7 @@ export function isMcpData(op: unknown, data: unknown): data is McpData {
 }
 
 const operations = {
+  ...scheduleQueries,
   "mcp.servers": mcpServers,
   ...modelsQueries,
   "sessions.export": sessionExport,
@@ -719,6 +766,7 @@ export type CancelFrame<O extends QueryOp = QueryOp> = { type: "cancel"; id: str
 const viewerAccess = named("ViewerAccess", object({ accountId: id, viewerId: sessionId, viewerAdmin: bool }))
 export type ViewerAccess = Value<typeof viewerAccess>
 export type UpdateFrame =
+  | { type: "update"; op: "schedules"; data: ScheduleUpdate }
   | { type: "update"; op: "viewer.access"; data: ViewerAccess }
   | { type: "update"; op: "sessions.check"; data: SessionCheck }
   | { type: "update"; op: "mcp"; data: McpChanged }
@@ -748,6 +796,7 @@ function frames(op: QueryOp) {
 }
 const envelopes = Object.fromEntries(names.map(op => [op, frames(op)]))
 const update = oneOf(
+  object({ type: literal("update"), op: literal("schedules"), data: scheduleUpdate }),
   object({ type: literal("update"), op: literal("viewer.access"), data: viewerAccess }),
   object({ type: literal("update"), op: literal("mcp"), data: mcpChanged }),
   object({ type: literal("update"), op: literal("models"), data: modelsChanged }),
@@ -774,6 +823,7 @@ export function isUpdateFrame(input: unknown): input is UpdateFrame {
 // operations, idempotency keys and optional per-operation authorization.
 // A read retry or a cancelled subscription can never execute a mutation.
 const mutations = {
+  ...scheduleWrites,
   "mcp.update": mcpUpdate,
   "models.update": modelsUpdate,
   "profile.update": profileUpdate, "sessions.rename": sessionRename, "sessions.fork": sessionFork,

@@ -325,7 +325,7 @@ export interface SettingsPrefs {
   /* Shortcuts (local only; unrelated to pi keybindings.json) */
   shortcuts: SettingsShortcutMap
 
-  /* Approval policy (supplemental real-time gate prefs, stored locally and synced to active room) */
+  /* Existing local drafts only. A live policy requires an explicit, versioned room edit. */
   approvalUseAllowlist: boolean
   approvalScope: SettingsApprovalScope
   approvalUnlockHighRisk: boolean
@@ -371,7 +371,7 @@ export type SettingsSetPref = <K extends keyof SettingsPrefs>(key: K, value: Set
 /** Local pref writers; supplied by useSettingsLocalState(). */
 export interface SettingsPrefsActions {
   setPref: SettingsSetPref
-  mergePrefs: (patch: Partial<SettingsPrefs>) => void
+  mergePrefs: (patch: Partial<SettingsPrefs>, reviewed?: SettingsPrefs) => boolean
   resetPrefs: () => void
 }
 

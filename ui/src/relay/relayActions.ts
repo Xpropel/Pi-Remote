@@ -6,7 +6,6 @@ import { RequestReaders } from "./requestReaders.ts"
 import { payloadLimitMessage, type CommandChannel, type SocketLike } from "./commands.ts"
 import { COPY, RelayError } from "./devices.ts"
 import type { ExpectedSession } from "./sessionTarget.ts"
-import type { ScheduleCreateInput } from "./schedule.ts"
 import { t } from "../i18n/index.ts"
 
 export type SwitchAction =
@@ -18,8 +17,6 @@ type RelayAction =
   | (ExpectedSession & { type: "dialog_answer"; room: string; dialogId: string; action: string })
   | (ExpectedSession & SwitchAction & { room: string })
   | { type: "inbox_dismiss"; key: string; expectedAt: number; seenIn?: string }
-  | (ScheduleCreateInput & ExpectedSession & { type: "schedule_create"; roomId: string })
-  | { type: "schedule_cancel" | "schedule_text"; scheduleId: string }
 
 type Reply<F extends RelayAction> = F extends { type: "pair_lookup" }
   ? { type: "pair_lookup_result" }
@@ -34,7 +31,7 @@ type Pending = {
 }
 
 function readOnly(p: Pending): boolean {
-  return p.type === "pair_lookup" || p.type === "schedule_text"
+  return p.type === "pair_lookup"
 }
 
 function invalidReply(p: Pending): RelayError {
@@ -77,7 +74,7 @@ export class RelayActions {
       }, 10_000)
       const pending: Pending = {
         type: frame.type,
-        room: "room" in frame ? frame.room : frame.type === "schedule_create" ? frame.roomId : undefined,
+        room: "room" in frame ? frame.room : undefined,
         readers: new RequestReaders(() => {
           clearTimeout(timer)
           this.pending.delete(id)

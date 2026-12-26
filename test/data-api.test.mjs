@@ -8,7 +8,7 @@ import { join } from "node:path"
 import WebSocket from "ws"
 import { AttachController } from "../deploy/attach.cjs"
 import { authenticate } from "../deploy/lib/attach-library.cjs"
-import { openDataRelay } from "./helpers/data-relay.mjs"
+import { openDataRelay, sessionRows } from "./helpers/data-relay.mjs"
 import { observation, publisher } from "./helpers/catalog.cjs"
 import { isResultFrame, isUpdateFrame } from "../protocol/personal.mts"
 
@@ -147,4 +147,54 @@ test("only a registered file publisher can commit, a room only signals a change 
   const blocked = await current.submit(current.make([], { removed: ["live"] }))
   assert.equal(blocked.code, "session_in_use")
   assert.equal(server.relay.index.getSession("admin", deviceId, "live").deleted, false)
+})
+
+test("scheduled messages bind every read, write and receipt to one copy of a session", async t => {
+  const adminToken = randomUUID()
+  const app = await fixture(t, { requireAdminForCommands: true, adminToken, scheduleTickMs: 600000 })
+  const [chosen, other] = sessionRows(2)
+  app.populate([chosen, other], 2)
+  const browser = await app.connect(["room.schedule"])
+  const phone = await app.connect(["room.schedule"])
+  const target = { deviceId, roomId: chosen.id, ifAccountId: browser.auth.accountId, clearedAt: 0,
+    accessRevision: browser.grants.get(deviceId) }
+  assert.ok(target.accessRevision)
+  const secret = "Private detail at the very end."
+  const body = { ...target, text: "Plan for next week. ".repeat(20) + secret, segment: "steer", kind: "every", intervalMs: 60000 }
+  const options = { adminToken, idempotencyKey: randomUUID() }
+  assert.equal((await browser.mutate("schedules.create", body)).error.code, "admin_required")
+  const [first, second] = await Promise.all([browser.mutate("schedules.create", body, options), phone.mutate("schedules.create", body, options)])
+  assert.equal(first.ok, true, first.error?.code)
+  assert.deepEqual(first.data, second.data)
+  assert.ok(!JSON.stringify(first.data).includes(secret))
+  const update = await phone.next(msg => msg.type === "update" && msg.op === "schedules")
+  assert.ok(isUpdateFrame(update))
+  assert.deepEqual(update.data.schedules, [first.data])
+  const ref = { ...target, scheduleId: first.data.id }
+  assert.equal((await browser.mutate("schedules.cancel", ref)).error.code, "admin_required")
+  assert.equal((await browser.mutate("schedules.create", { ...body, text: "changed" }, options)).error.code, "bad_args")
+  for (const [wrong, code] of [
+    [{ ifAccountId: "other" }, "session_switched"], [{ deviceId: "another", accessRevision: null }, "session_switched"],
+    [{ roomId: other.id }, "not_found"], [{ accessRevision: null }, "access_changed"],
+    [{ accessRevision: "0".repeat(32) }, "access_changed"], [{ clearedAt: 123 }, "session_switched"],
+  ]) {
+    const invalid = { ...ref, ...wrong }
+    const read = await phone.request("schedules.text", invalid)
+    assert.equal(read.error?.code, code, JSON.stringify(wrong))
+    assert.equal("data" in read, false)
+    const write = await phone.mutate("schedules.cancel", invalid, { adminToken })
+    assert.equal(write.error?.code, code, JSON.stringify(wrong))
+  }
+  assert.deepEqual((await browser.call("schedules.list", target)).schedules, [first.data])
+  assert.equal((await browser.call("schedules.text", ref)).text, body.text)
+  for (const type of ["schedule_cancel", "schedule_text", "schedule_list", "schedule_create"]) {
+    browser.send({ type, id: type, ...body, scheduleId: ref.scheduleId })
+    const rejected = await browser.next(message => message.id === type)
+    assert.equal(rejected.code, "unknown_type")
+  }
+  const stop = await phone.mutate("schedules.cancel", ref, { adminToken })
+  assert.equal(stop.data.retireReason, "canceled")
+  assert.deepEqual((await phone.mutate("schedules.cancel", ref, { adminToken })).data, stop.data)
+  assert.equal((await phone.mutate("schedules.create", body, options)).data.state, "retired")
+  assert.equal(app.relay.schedule.store.armedCount(target.ifAccountId), 0)
 })
