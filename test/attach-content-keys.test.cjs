@@ -1,4 +1,5 @@
 "use strict";
+const { issuePairing, revokeRegistration } = require("./helpers/device-admin.cjs");
 
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
@@ -85,7 +86,7 @@ async function setup(t) {
       TMPDIR: directory(home, "tmp"), LANG: "C.UTF-8",
     };
     const envFile = path.join(home, ".env");
-    const code = (await manage({ type: "pair_create", name })).code;
+    const code = (await manage(issuePairing(relay, undefined, adminToken, { name }))).code;
     const result = await attach.pairMain({ relay: url, pair: code }, envFile, {
       env, WebSocketImpl: WS, timeoutMs: 4000, writeOut() {}, writeErr() {},
     });
@@ -232,12 +233,12 @@ test("a live rotation authenticates the predecessor, keeps the prior slot and ma
 });
 
 test("missing or replaced identity stops authorization, and revocation never turns an offline requester into a holder", async t => {
-  const { pair, manage } = await setup(t);
+  const { pair, manage, relay } = await setup(t);
   const owner = await pair("source");
   const target = await pair("revoked");
   const controller = await target.connect();
   await until(() => controller.received.includes("offline"), "first request");
-  await manage({ type: "device_revoke", deviceId: target.deviceId });
+  await manage(revokeRegistration(relay, undefined, undefined, target.deviceId));
   await until(() => !target.socket() || !target.socket()._state?.ackFp, "revocation");
   const holder = await owner.connect();
   await holder.sync();

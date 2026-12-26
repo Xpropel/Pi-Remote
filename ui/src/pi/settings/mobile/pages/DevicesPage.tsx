@@ -15,7 +15,7 @@
  *     the desktop devices page); it shares the desktop identity bridge.
  */
 import { useEffect, useMemo, useState } from "react"
-import { adminTokenErrorText, adminTokenReady, canRevoke, deviceErrorText, ENC_FALLBACK_LABEL, ENC_REASON_LABELS, errorCode, type Device } from "@/relay/devices"
+import { adminTokenErrorText, registrationTarget, canRevoke, deviceErrorText, ENC_FALLBACK_LABEL, ENC_REASON_LABELS, errorCode, type Device } from "@/relay/devices"
 import { useReducedMotion } from "@/pi/hooks/useReducedMotion"
 import { hapticSelection, hapticSuccess, hapticWarning } from "@/platform/haptics"
 import { useSettings } from "../../SettingsContext.tsx"
@@ -130,20 +130,20 @@ export function DevicesPage() {
     return () => window.clearTimeout(timer)
   }, [armed])
 
-  /** First tap arms revoke, second actually calls device_revoke; opens pairing dialog if token is missing. */
+  /** First tap arms revoke, second revokes that registration; opens pairing dialog if token is missing. */
   const revoke = (device: Device) => {
     if (revoking) return
-    if (armed !== device.id) {
+    if (armed !== registrationTarget(relay.viewerGrant.owner, device)) {
       hapticWarning()
-      setArmed(device.id)
+      setArmed(registrationTarget(relay.viewerGrant.owner, device))
       return
     }
     if (!relay.canManageDevices) {
       setArmed(null)
-      act.notify(t("The current server does not support device revocation (requires protocol v4)"), "warn")
+      act.notify(t("The current server does not support device revocation"), "warn")
       return
     }
-    if (!adminTokenReady(relay.adminToken)) {
+    if (relay.viewerGrant.mode !== "token" && relay.viewerGrant.mode !== "signature") {
       setArmed(null)
       act.notify(t("An administrator token is required to revoke devices. Please enter it under Pairing first."), "warn")
       act.openPairing()
@@ -151,7 +151,7 @@ export function DevicesPage() {
     }
     hapticWarning()
     setRevoking(device.id)
-    void relay.revokeDevice(device.id, relay.adminToken).then(
+    void relay.revokeDevice(device.id, device.pairRef).then(
       () => {
         setArmed(null)
         setRevoking(null)
@@ -268,7 +268,7 @@ export function DevicesPage() {
               const selected = device.id === relay.selectedDeviceId
               const isDefault = prefs.defaultDeviceId === device.id
               const probe = probes[device.id]
-              const removeLabel = revoking === device.id ? t("Revoking…") : armed === device.id ? t("Click again to remove") : t("Remove")
+              const removeLabel = revoking === device.id ? t("Revoking…") : armed === registrationTarget(relay.viewerGrant.owner, device) ? t("Click again to remove") : t("Remove")
               return (
                 <div key={device.id} className="sm-device" data-settings-device={device.id}>
                   <div className="sm-device-head">

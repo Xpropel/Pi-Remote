@@ -8,7 +8,7 @@ const path = require("node:path");
 const { setImmediate: yieldTurn } = require("node:timers/promises");
 const { MIGRATION_PAGE_FILE, CKPT_TMP_RE, CKPT_TMP_MAX_AGE_MS, safeRoomId } = require("./codec");
 const { reserved } = require("./migration");
-const { sameDirectory, remember } = require("./roomDirectory");
+const { sameDirectory, remember, readNames } = require("./roomDirectory");
 
 const statOptions = { bigint: true };
 
@@ -36,7 +36,8 @@ async function list(store, dir, level, dirs) {
   if (level === 2) {
     // Most installations have many small transcripts in a single
     // workspace. Only the two parent levels need Dirent objects.
-    names = await fs.promises.readdir(dir);
+    names = await readNames(store, dir, before);
+    return store._closing ? undefined : { names, before };
   } else {
     const entries = await fs.promises.readdir(dir, { withFileTypes: true });
     names = [];

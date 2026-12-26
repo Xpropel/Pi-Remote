@@ -267,7 +267,7 @@ const p = {
     getUsage: async (deviceId: string) => ({ deviceId, available: true, receivedAt: snapshot.generatedAt, stale: false, snapshot: { ...snapshot, deviceId } }),
     notify: () => undefined,
     reconnectNow: () => undefined,
-    createPairCode: async () => ({ code: "123456", expiresAt: Date.now() + 60_000 }),
+    createPairCode: async () => ({ code: "ABCD-2345", pairRef: "demo", expiresAt: Date.now() + 60_000 }),
     revokeDevice: async () => undefined,
   },
 } as unknown as PiContainerProps

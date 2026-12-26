@@ -250,7 +250,16 @@ export function useTeamChannel(
               if (!frame.available || !frame.threadId || !frame.projectId) throw new Error("Unexpected preview")
               preview.append(frame.projectId, frame.threadId, frame.preview, true)
             } else if (preview.get()?.threadId === active.thread) preview.clear()
-            setConfirmed(active)
+            if (!frame.available && active.project) {
+              // An offline viewer can miss a removal. Hide the previous view
+              // before slow HTTP reads finish. A missing thread alone does
+              // not invalidate its siblings, so check the project next.
+              setConfirmed(undefined)
+              if (active.thread) {
+                changed(active.project, "removed", active.thread)
+                removed(active.thread)
+              } else revoke(active.project)
+            } else setConfirmed(active)
             if (first) {
               first = false
               retry = 400

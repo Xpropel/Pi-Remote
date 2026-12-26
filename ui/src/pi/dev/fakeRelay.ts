@@ -194,7 +194,10 @@ function defaults(): Relay {
     refreshSessions: noop,
     cancelSessionStart: noop,
     createSession: async () => ({ ok: true as const }),
-    createPairCode: async () => ({ code: "", expiresAt: 0 }),
+    createPairCode: async () => ({ code: "", expiresAt: 0, pairRef: "demo" }),
+    pairingTicket: null,
+    pairingBusy: false,
+    cancelPairCode: async () => true,
     // QR device link: fake relay has no pending link entries; return an empty shape so the gallery can render the landing skeleton
     lookupPairLink: async () => ({ name: "", platform: "", expiresAt: 0, checkDigits: "" }),
     approvePairLink: resolved,

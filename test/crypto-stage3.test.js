@@ -1,4 +1,5 @@
 "use strict";
+const { issuePairing } = require("./helpers/device-admin.cjs");
 /**
  * Crypto Phase 3 - body encryption, tier (b) (design A sections 4.1 / 5 / 7 / 8
  * phase 3 / 10), cross-end acceptance harness.
@@ -518,9 +519,9 @@ async function authedViewer(relay, caps) {
   return { conn: v, authResult: res };
 }
 
-async function adminPairCode(v, id) {
-  v.send({ type: "pair_create", id, adminToken: ADMIN_TOKEN });
-  const ack = await v.type("ack", (f) => f.id === id);
+async function adminPairCode(relay, v, id) {
+  v.send(issuePairing(relay, id, ADMIN_TOKEN));
+  const ack = await v.type("result", (f) => f.id === id);
   assert.equal(ack.ok, true, JSON.stringify(ack));
   return ack.data.code;
 }
@@ -528,7 +529,7 @@ async function adminPairCode(v, id) {
 /** Pair a keyed device (Phase 1 flow) so it exists in the roster as a key
  *  holder; returns its key material. */
 async function pairKeyDevice(relay, adminViewer, deviceId) {
-  const code = await adminPairCode(adminViewer, `pc3-${deviceId}`);
+  const code = await adminPairCode(relay, adminViewer, `pc3-${deviceId}`);
   const keys = genDeviceKeys();
   const c = client(relay.localPort);
   await c.opened;

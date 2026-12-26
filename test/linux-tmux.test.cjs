@@ -1,3 +1,4 @@
+const { issuePairing } = require("./helpers/device-admin.cjs");
 // Real tmux integration tests for Linux devices (server mode, deploy/README.md): each test spawns
 // its own isolated tmux server (TMUX_TMPDIR in a temp dir so the developer's tmux is untouched)
 // and an in-process relay on ephemeral ports. Skipped entirely when tmux is unavailable.
@@ -228,8 +229,8 @@ test("device.sh full flow (real tmux + in-process relay): init -> pair -> up -> 
 
   const init = await box.device(["init", "--projects", `${app};${weird}`, "--relay", relayUrl, "--name", "Cloud Host"]);
   assert.equal(init.code, 0, init.stderr);
-  send({ type: "pair_create", id: "pc1", name: "Cloud Host", adminToken: ADMIN_TOKEN });
-  const code = (await take((f) => f.type === "ack" && f.id === "pc1", "pairing code")).data.code;
+  send(issuePairing(relay, "pc1", ADMIN_TOKEN, { name: "Cloud Host" }));
+  const code = (await take((f) => f.type === "result" && f.id === "pc1", "pairing code")).data.code;
   const pair = await box.device(["pair", code]);
   assert.equal(pair.code, 0, pair.stdout + pair.stderr);
   const env = attach.parseEnv(fs.readFileSync(path.join(box.kit, ".env"), "utf8"));

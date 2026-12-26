@@ -1,4 +1,5 @@
 "use strict";
+const { issuePairing, revokeRegistration } = require("./helpers/device-admin.cjs");
 const { observeRoster, rosterQuery } = require("./helpers/observe-roster.cjs");
 const { inboxMutation } = require("./helpers/inbox.cjs");
 const test = require("node:test");
@@ -1354,7 +1355,7 @@ test("unauthenticated viewer sending business frames: rejected and closed with n
   await preauthFrame(relay, { type: "command", id: "pre-cmd", room: ROOM, command: "get_state", args: {} });
   await preauthFrame(relay, { type: "message", id: "pre-msg", room: ROOM, text: "hi" });
   await preauthFrame(relay, { type: "abort", id: "pre-abort", room: ROOM });
-  await preauthFrame(relay, { type: "pair_create", id: "pre-pair" });
+  await preauthFrame(relay, issuePairing(relay, "pre-pair"));
 
   assert.equal(room.viewers.size, 0, "unauthenticated subscribe must not join viewers");
   assert.equal(room.resendWaiters ? room.resendWaiters.length : 0, 0);
@@ -1566,7 +1567,7 @@ test("loadConfig: config.json numeric fields are validated (fallback, warn, keep
   }
 });
 
-test("admin token: pair_create/device_revoke require valid token; failure has no side effects and normal viewer traffic works", async (t) => {
+test("admin token: pairings.create and devices.revoke require valid token; failure has no side effects and normal viewer traffic works", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -1574,9 +1575,9 @@ test("admin token: pair_create/device_revoke require valid token; failure has no
   const { v } = await viewer(relay);
   t.after(() => v.close());
 
-  const ackFor = async (frame) => {
+  const resultFor = async (frame) => {
     v.send(frame);
-    return v.type("ack", (f) => f.id === frame.id);
+    return v.type("result", (f) => f.id === frame.id);
   };
   const stripId = (ack) => {
     const { id, ...rest } = ack;
@@ -1584,15 +1585,15 @@ test("admin token: pair_create/device_revoke require valid token; failure has no
   };
   const expectAdminRequired = (ack) => {
     assert.equal(ack.ok, false, JSON.stringify(ack));
-    assert.equal(ack.code, "admin_required", JSON.stringify(ack));
-    assert.equal(ack.error, "Admin token required");
+    assert.equal(ack.error.code, "admin_required", JSON.stringify(ack));
+    assert.equal(ack.error.message, "Administrator access is required for this operation.");
     assert.equal("data" in ack, false, "failure response must not include pairing code or revoke counts");
-    assert.equal("retryable" in ack, false);
+    assert.equal(ack.error.retryable, false);
   };
 
   // Missing and wrong adminToken return identical payloads so relay config state is not leaked.
-  const noToken = await ackFor({ type: "pair_create", id: "pc-no-token" });
-  const wrongToken = await ackFor({ type: "pair_create", id: "pc-wrong-token", adminToken: "x".repeat(ADMIN_TOKEN.length) });
+  const noToken = await resultFor(issuePairing(relay, "pc-no-token"));
+  const wrongToken = await resultFor(issuePairing(relay, "pc-wrong-token", "x".repeat(ADMIN_TOKEN.length)));
   expectAdminRequired(noToken);
   expectAdminRequired(wrongToken);
   assert.deepEqual(stripId(noToken), stripId(wrongToken));
@@ -1600,11 +1601,11 @@ test("admin token: pair_create/device_revoke require valid token; failure has no
   // After 21 failed calls (above unused-code cap), a valid token still succeeds (no leaked codes).
   for (let i = 0; i <= PAIR_CODES_MAX; i++) {
     const frame = i % 2
-      ? { type: "pair_create", id: "pc-denied-" + i, adminToken: "wrong-admin-token" + i }
-      : { type: "pair_create", id: "pc-denied-" + i };
-    expectAdminRequired(await ackFor(frame));
+      ? issuePairing(relay, "pc-denied-" + i, "wrong-admin-token" + i)
+      : issuePairing(relay, "pc-denied-" + i);
+    expectAdminRequired(await resultFor(frame));
   }
-  const created = await ackFor({ type: "pair_create", id: "pc-admin-ok", adminToken: ADMIN_TOKEN });
+  const created = await resultFor(issuePairing(relay, "pc-admin-ok", ADMIN_TOKEN));
   assert.equal(created.ok, true, JSON.stringify(created));
   assert.match(created.data.code, /^[A-Z2-9]{4}-[A-Z2-9]{4}$/);
   assert.ok(created.data.expiresAt > Date.now());
@@ -1625,17 +1626,17 @@ test("admin token: pair_create/device_revoke require valid token; failure has no
   await v.type("roster", (f) => (f.devices || []).some((d) => d.id === "admin-dev" && d.online));
   assert.equal(relay.devices.has("admin-dev"), true);
 
-  const revokedAck = await ackFor({ type: "device_revoke", id: "rv-no-token", deviceId: "admin-dev" });
+  const revokedAck = await resultFor(revokeRegistration(relay, "rv-no-token", undefined, "admin-dev"));
   expectAdminRequired(revokedAck);
-  const revokedWrong = await ackFor({ type: "device_revoke", id: "rv-wrong-token", deviceId: "admin-dev", adminToken: ADMIN_TOKEN + "x" });
+  const revokedWrong = await resultFor(revokeRegistration(relay, "rv-wrong-token", ADMIN_TOKEN + "x", "admin-dev"));
   expectAdminRequired(revokedWrong);
   assert.equal(win.ws.readyState, WebSocket.OPEN, "unauthorized revoke must not disconnect device");
   assert.equal(relay.devices.has("admin-dev"), true, "unauthorized revoke must not remove roster entry");
 
   const closed = new Promise((resolve) => win.ws.once("close", (code) => resolve(code)));
-  const revoked = await ackFor({ type: "device_revoke", id: "rv-admin-ok", deviceId: "admin-dev", adminToken: ADMIN_TOKEN });
+  const revoked = await resultFor(revokeRegistration(relay, "rv-admin-ok", ADMIN_TOKEN, "admin-dev"));
   assert.equal(revoked.ok, true, JSON.stringify(revoked));
-  assert.deepEqual(revoked.data, { revoked: 0, closed: 1 });
+  assert.deepEqual(revoked.data, { accountId: "admin", boot: relay.rooms.boot, deviceId: "admin-dev", pairRef: null, revoked: 0, closed: 1 });
   assert.equal(await closed, 4003);
   // Wait for dropDevice to mark offline on next tick after ws close.
   for (let i = 0; i < 50 && relay.devices.get("admin-dev")?.online; i++) {
@@ -1648,12 +1649,12 @@ test("admin token: pair_create/device_revoke require valid token; failure has no
   t.after(() => unconfigured.close());
   const { v: offViewer } = await viewer(unconfigured);
   t.after(() => offViewer.close());
-  offViewer.send({ type: "pair_create", id: "pc-unconfigured", adminToken: ADMIN_TOKEN });
-  const offAck = await offViewer.type("ack", (f) => f.id === "pc-unconfigured");
+  offViewer.send(issuePairing(unconfigured, "pc-unconfigured", ADMIN_TOKEN));
+  const offAck = await offViewer.type("result", (f) => f.id === "pc-unconfigured");
   expectAdminRequired(offAck);
   assert.deepEqual(stripId(offAck), stripId(noToken), "error must not leak whether adminToken is configured");
-  offViewer.send({ type: "device_revoke", id: "rv-unconfigured", deviceId: "admin-dev", adminToken: ADMIN_TOKEN });
-  expectAdminRequired(await offViewer.type("ack", (f) => f.id === "rv-unconfigured"));
+  offViewer.send(revokeRegistration(unconfigured, "rv-unconfigured", ADMIN_TOKEN, "admin-dev"));
+  expectAdminRequired(await offViewer.type("result", (f) => f.id === "rv-unconfigured"));
 });
 
 test("err.v5: viewer-channel failures carry table codes and matching retryable flags", async (t) => {

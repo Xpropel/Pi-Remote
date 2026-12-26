@@ -10,6 +10,7 @@ export interface PiStickToBottom {
   atBottom: boolean
   scrollToBottom: (instant?: boolean) => void
   release: () => void
+  beforeAppend: () => void
 }
 
 interface Preferences {
@@ -34,6 +35,7 @@ function followTranscript(el: HTMLElement, content: HTMLElement, initial: Prefer
   let following = autoScroll && limit - top <= NEAR_END
   let keyboardPin = keyboardOpen && limit - top <= PI_KEYBOARD_STICK_PX
   let active = true
+  let paused = false
   let last: boolean | null = null
   const publish = () => {
     const near = limit - top <= NEAR_END
@@ -41,13 +43,33 @@ function followTranscript(el: HTMLElement, content: HTMLElement, initial: Prefer
     last = near
     report(near)
   }
+  const clearPause = () => {
+    if (!paused) return
+    paused = false
+    el.ownerDocument.removeEventListener("selectionchange", resume)
+    el.ownerDocument.defaultView?.removeEventListener("blur", release)
+  }
   const release = () => {
+    clearPause()
     following = false
     keyboardPin = false
   }
   const pin = () => {
     if (Math.abs(top - limit) > 1) el.scrollTop = limit
     top = el.scrollTop
+  }
+  // Briefly selecting the last line should not silently disable follow.
+  // Scrolling away, switching windows or falling behind the tail releases
+  // the pin, even if the browser later clears that selection.
+  const resume = () => {
+    if (!active || !paused || hasSelection()) return
+    const next = el.scrollTop
+    limit = bottom()
+    if (el.ownerDocument.hidden || next < top - 1 || limit - next > NEAR_END) release()
+    else clearPause()
+    top = next
+    if (following || keyboardPin) pin()
+    publish()
   }
   const onScroll = () => {
     const next = el.scrollTop
@@ -60,6 +82,9 @@ function followTranscript(el: HTMLElement, content: HTMLElement, initial: Prefer
     }
     top = next
     limit = end
+    // A scroll event queued by the last pin can run after another
+    // append but before its ResizeObserver. Don't publish a false detach.
+    if ((following || keyboardPin) && !paused && gap > 1 && !hasSelection()) pin()
     publish()
   }
   const onWheel = (event: WheelEvent) => {
@@ -72,10 +97,19 @@ function followTranscript(el: HTMLElement, content: HTMLElement, initial: Prefer
   }
   const resize = new ResizeObserver(() => {
     if (!active) return
-    if (hasSelection()) release()
+    const selected = hasSelection()
     limit = bottom()
-    top = el.scrollTop
-    if (following || keyboardPin) pin()
+    const next = el.scrollTop
+    if ((following || keyboardPin) && selected) {
+      if (limit - next > NEAR_END || next < top - 1 || el.ownerDocument.hidden) release()
+      else if (!paused) {
+        paused = true
+        el.ownerDocument.addEventListener("selectionchange", resume)
+        el.ownerDocument.defaultView?.addEventListener("blur", release)
+      }
+    }
+    top = next
+    if (!paused && (following || keyboardPin)) pin()
     publish()
   })
   resize.observe(el)
@@ -85,8 +119,26 @@ function followTranscript(el: HTMLElement, content: HTMLElement, initial: Prefer
   publish()
   return {
     release,
+    beforeAppend() {
+      if ((!following && !keyboardPin) || paused) return
+      const next = el.scrollTop
+      if (next >= top - 1) return
+      // An earlier section can shrink, clamping the browser's scrollTop,
+      // and grow again on the next stream commit before either observer
+      // runs. Only accept the clamp if we are still at the exact bottom.
+      const end = bottom()
+      if (end - next <= 1) {
+        limit = end
+        top = next
+      } else if (Math.abs(end - limit) <= 1) {
+        // A person moved up while the height was still unchanged. The
+        // following append must not consume that movement as a reflow.
+        release()
+      }
+    },
     update(next: Preferences) {
       if (autoScroll !== next.autoScroll) {
+        clearPause()
         autoScroll = next.autoScroll
         following = autoScroll && limit - top <= NEAR_END
       }
@@ -100,6 +152,7 @@ function followTranscript(el: HTMLElement, content: HTMLElement, initial: Prefer
       }
     },
     jump(instant: boolean) {
+      clearPause()
       following = autoScroll
       keyboardPin = keyboardOpen
       limit = bottom()
@@ -112,6 +165,7 @@ function followTranscript(el: HTMLElement, content: HTMLElement, initial: Prefer
     },
     dispose() {
       active = false
+      clearPause()
       resize.disconnect()
       el.removeEventListener("scroll", onScroll)
       el.removeEventListener("wheel", onWheel)
@@ -135,8 +189,9 @@ export function usePiStickToBottom(autoScroll: boolean): PiStickToBottom {
     handle.current = scroller && content ? followTranscript(scroller, content, settings.current, setAtBottom) : null
   }, [])
   const release = useCallback(() => handle.current?.release(), [])
+  const beforeAppend = useCallback(() => handle.current?.beforeAppend(), [])
   const scrollToBottom = useCallback((instant?: boolean) => {
     handle.current?.jump(Boolean(instant) || scrollBehavior === "auto")
   }, [scrollBehavior])
-  return { attach, atBottom, scrollToBottom, release }
+  return { attach, atBottom, scrollToBottom, release, beforeAppend }
 }

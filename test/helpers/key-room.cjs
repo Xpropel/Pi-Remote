@@ -1,4 +1,5 @@
 "use strict";
+const { issuePairing } = require("./device-admin.cjs");
 // Real disposable key identities and sockets for the personal API tests.
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
@@ -188,8 +189,8 @@ async function viewerKeyAuth(relay, viewerId, keys, { signWith = null, keyFp = n
 
 /** Device pairing with keys via a manual pair code (Phase 1 flow, condensed). */
 async function pairDeviceWithKeys(relay, adminConn, deviceId, keys) {
-  adminConn.send({ type: "pair_create", id: `pc-${deviceId}`, adminToken: ADMIN_TOKEN });
-  const ack = await adminConn.type("ack", (f) => f.id === `pc-${deviceId}`);
+  adminConn.send(issuePairing(relay, `pc-${deviceId}`, ADMIN_TOKEN));
+  const ack = await adminConn.type("result", (f) => f.id === `pc-${deviceId}`);
   assert.equal(ack.ok, true, JSON.stringify(ack));
   const code = normalizePairCode(ack.data.code);
   const pop = crypto.sign(null, Buffer.from(code, "utf8"), keys.signPriv).toString("base64");

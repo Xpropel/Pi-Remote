@@ -3,6 +3,7 @@ accessChange.js
 acktrack.js
 api/content.js
 api/contract.mjs
+api/deviceAdmin.js
 api/filePrivacy.js
 api/host.js
 api/lifecycle.js

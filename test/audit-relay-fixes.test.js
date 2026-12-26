@@ -1,4 +1,5 @@
 "use strict";
+const { issuePairing } = require("./helpers/device-admin.cjs");
 /**
  * Comprehensive regression tests for verified relay security & reliability fixes:
  * C-1, H-1, H-2, H-3, H-5, H-6, H-8, M-1, M-2, M-3, M-4, M-5, M-6, M-7, M-8, L-1..L-4.
@@ -192,8 +193,8 @@ async function keyAuthViewer(relay, viewerId, keys, caps = ["crypto.auth", "cryp
 
 async function pairTokenDevice(relay, adminV, deviceId, name = "dev") {
   const reqId = "pc-" + deviceId + "-" + Math.random().toString(16).slice(2, 6);
-  adminV.send({ type: "pair_create", id: reqId, adminToken: ADMIN_TOKEN, name });
-  const ack = await adminV.type("ack", (f) => f.id === reqId);
+  adminV.send(issuePairing(relay, reqId, ADMIN_TOKEN, { name }));
+  const ack = await adminV.type("result", (f) => f.id === reqId);
   assert.equal(ack.ok, true, JSON.stringify(ack));
   const c = client(relay.localPort);
   await c.opened;
@@ -206,8 +207,8 @@ async function pairTokenDevice(relay, adminV, deviceId, name = "dev") {
 
 async function pairKeyDevice(relay, adminV, deviceId, keys) {
   const reqId = "pck-" + deviceId;
-  adminV.send({ type: "pair_create", id: reqId, adminToken: ADMIN_TOKEN });
-  const ack = await adminV.type("ack", (f) => f.id === reqId);
+  adminV.send(issuePairing(relay, reqId, ADMIN_TOKEN));
+  const ack = await adminV.type("result", (f) => f.id === reqId);
   assert.equal(ack.ok, true);
   const c = client(relay.localPort);
   await c.opened;
@@ -522,48 +523,48 @@ test("H-6: adminSig rejected on viewerToken-only socket; adminTs/adminNonce repl
   assert.equal((await tokV.type("ack", (f) => f.id === "reg-h6")).ok, true);
 
   // Token-only viewer trying to replay a valid adminSig with adminBy -> MUST fail!
-  const replayOnToken = { type: "pair_create", name: "wrong connection", adminBy: "v-admin-h6",
+  const replayOnToken = { ...issuePairing(relay, undefined, undefined, { name: "wrong connection" }), adminBy: "v-admin-h6",
     adminTs: Date.now(), adminNonce: "request-on-wrong-connection" };
   tokV.send({ ...replayOnToken, id: "tok-sig-1", adminSig: adminSign(replayOnToken, adminKeys) });
-  const tokAck = await tokV.type("ack", (f) => f.id === "tok-sig-1");
+  const tokAck = await tokV.type("result", (f) => f.id === "tok-sig-1");
   assert.equal(tokAck.ok, false);
-  assert.equal(tokAck.code, "admin_required");
+  assert.equal(tokAck.error.code, "admin_required");
 
   // Key-authenticated admin viewer
   const { v: keyV } = await keyAuthViewer(relay, "v-admin-h6", adminKeys);
   t.after(() => keyV.close());
 
   // A signature without freshness fields and a mixed proof are both invalid.
-  const legacy = { type: "pair_create", name: "unversioned", adminBy: "v-admin-h6" };
+  const legacy = { ...issuePairing(relay, undefined, undefined, { name: "unversioned" }), adminBy: "v-admin-h6" };
   keyV.send({ ...legacy, id: "leg-1", adminSig: adminSign(legacy, adminKeys) });
-  assert.equal((await keyV.type("ack", (f) => f.id === "leg-1")).code, "admin_required");
+  assert.equal((await keyV.type("result", (f) => f.id === "leg-1")).error.code, "bad_args");
   keyV.send({ ...replayOnToken, id: "mixed", adminSig: adminSign(replayOnToken, adminKeys), adminToken: ADMIN_TOKEN });
-  assert.equal((await keyV.type("ack", f => f.id === "mixed")).code, "admin_required");
+  assert.equal((await keyV.type("result", f => f.id === "mixed")).error.code, "bad_args");
 
   // 2) Signed frame with fresh adminTs + adminNonce succeeds once, replay rejected
-  const fresh = { type: "pair_create", name: "fresh-ok", adminBy: "v-admin-h6", adminTs: Date.now(), adminNonce: "nonce-12345678" };
+  const fresh = { ...issuePairing(relay, undefined, undefined, { name: "fresh-ok" }), adminBy: "v-admin-h6", adminTs: Date.now(), adminNonce: "nonce-12345678" };
   const freshSig = adminSign(fresh, adminKeys);
   keyV.send({ ...fresh, id: "fr-1", adminSig: freshSig });
-  assert.equal((await keyV.type("ack", (f) => f.id === "fr-1")).ok, true);
+  assert.equal((await keyV.type("result", (f) => f.id === "fr-1")).ok, true);
 
   keyV.send({ ...fresh, id: "fr-replay", adminSig: freshSig });
-  const replayAck = await keyV.type("ack", (f) => f.id === "fr-replay");
+  const replayAck = await keyV.type("result", (f) => f.id === "fr-replay");
   assert.equal(replayAck.ok, false);
-  assert.equal(replayAck.code, "admin_required");
+  assert.equal(replayAck.error.code, "admin_required");
 
   // 3) Stale adminTs (> 5 min old) rejected
-  const stale = { type: "pair_create", name: "stale", adminBy: "v-admin-h6", adminTs: Date.now() - 10 * 60 * 1000, adminNonce: "nonce-stale-9999" };
+  const stale = { ...issuePairing(relay, undefined, undefined, { name: "stale" }), adminBy: "v-admin-h6", adminTs: Date.now() - 10 * 60 * 1000, adminNonce: "nonce-stale-9999" };
   keyV.send({ ...stale, id: "st-1", adminSig: adminSign(stale, adminKeys) });
-  const staleAck = await keyV.type("ack", (f) => f.id === "st-1");
+  const staleAck = await keyV.type("result", (f) => f.id === "st-1");
   assert.equal(staleAck.ok, false);
-  assert.equal(staleAck.code, "admin_required");
+  assert.equal(staleAck.error.code, "admin_required");
 
   // 4) Too-short adminNonce rejected
-  const shortN = { type: "pair_create", name: "short", adminBy: "v-admin-h6", adminTs: Date.now(), adminNonce: "short" };
+  const shortN = { ...issuePairing(relay, undefined, undefined, { name: "short" }), adminBy: "v-admin-h6", adminTs: Date.now(), adminNonce: "short" };
   keyV.send({ ...shortN, id: "sn-1", adminSig: adminSign(shortN, adminKeys) });
-  const shortAck = await keyV.type("ack", (f) => f.id === "sn-1");
+  const shortAck = await keyV.type("result", (f) => f.id === "sn-1");
   assert.equal(shortAck.ok, false);
-  assert.equal(shortAck.code, "admin_required");
+  assert.equal(shortAck.error.code, "bad_args");
 });
 
 /* =========================================================================

@@ -888,8 +888,7 @@ const ROOM_LIST_CAPS = ["room.attention", "room.dialogs", "dialog.respond", "roo
 // must never make two viewers share an inbox or capability-specific view.
 const AUTH_MASK = 1 << ROOM_LIST_CAPS.length;
 const CONTENT_MASK = AUTH_MASK << 1;
-const PAIR_MASK = AUTH_MASK << 2;
-const DIALOG_MASK = AUTH_MASK << 3;
+const DIALOG_MASK = AUTH_MASK << 2;
 
 function roomListCapKey(socket) {
   let capMask = 0;
@@ -897,19 +896,13 @@ function roomListCapKey(socket) {
   return capMask;
 }
 
-/** Each optional roster field has an independent capability. */
+/** Every viewer needs the registration reference to confirm the exact
+ * device they reviewed. Key metadata remains capability-scoped. */
 function devicesViewFor(socket, devices) {
-  const keys = hasCap(socket, "crypto.auth");
-  const pairing = hasCap(socket, "device.pair-status");
-  if (keys && pairing) return devices;
-  return (devices || []).map((device) => {
-    if (!device || ((keys || !("keyFp" in device || "keyAddedAt" in device)) && (pairing || !("pairRef" in device)))) return device;
-    const out = { ...device };
-    if (!keys) {
-      delete out.keyFp;
-      delete out.keyAddedAt;
-    }
-    if (!pairing) delete out.pairRef;
+  if (hasCap(socket, "crypto.auth")) return devices;
+  return (devices || []).map(device => {
+    if (!device || !("keyFp" in device || "keyAddedAt" in device)) return device;
+    const { keyFp, keyAddedAt, ...out } = device;
     return out;
   });
 }
@@ -1803,7 +1796,6 @@ class Rooms {
         const accountId = viewerConnection._state?.accountId;
         if (!accountId) continue;
         const capBits = roomListCapKey(viewerConnection)
-          | (hasCap(viewerConnection, "device.pair-status") ? PAIR_MASK : 0)
           | (hasCap(viewerConnection, "crypto.auth") ? AUTH_MASK : 0)
           | (hasCap(viewerConnection, "crypto.content") ? CONTENT_MASK : 0)
           | (hasCap(viewerConnection, "crypto.dialog") ? DIALOG_MASK : 0);

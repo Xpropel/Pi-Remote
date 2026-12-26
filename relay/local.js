@@ -800,7 +800,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
 
   /* ---------------- Device identity keys (crypto foundation phase 1, design section 3) ----------------
    * Single reader for roster keys: keys.sign.pub is Ed25519 spki der base64; once sign.revokedAt is
-   * set (by device_revoke), the key is treated as revoked across pairing, auth, and rotation. */
+   * set (by devices.revoke), the key is treated as revoked across pairing, auth, and rotation. */
 
   /** Safely read a device row (treat lookup errors as absent so key paths never crash connection handling). */
   const deviceRowSafe = (accountId, deviceId) => {
@@ -823,7 +823,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     };
   };
 
-  /** True if the device has a registered key marked revoked (sign.revokedAt set by device_revoke). */
+  /** True if the device has a registered key marked revoked (sign.revokedAt set by devices.revoke). */
   const revokedKeysOf = (row) => {
     const sign = row && row.keys && row.keys.sign;
     return !!(sign && typeof sign.pub === "string" && sign.pub && sign.revokedAt);
@@ -900,7 +900,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
         };
         index.touchAccount(accountId);
         index.revokeDeviceTokens(accountId, deviceId, now, () => index.upsertDevice(accountId, {
-          pairRef: entry.pairRef || null,
+          pairRef: entry.pairRef || crypto.randomUUID(),
           id: deviceId,
           name: cleaned.name,
           platform: cleaned.platform,
@@ -922,7 +922,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     try {
       index.touchAccount(accountId);
       index.issueDeviceToken(accountId, deviceId, sha256hex(deviceToken), now, () => index.upsertDevice(accountId, {
-        id: deviceId, name: cleaned.name, platform: cleaned.platform, pairedAt: now, pairRef: entry.pairRef || null,
+        id: deviceId, name: cleaned.name, platform: cleaned.platform, pairedAt: now, pairRef: entry.pairRef || crypto.randomUUID(),
       }));
     } catch (tokenWriteError) {
       log("failed to persist device token (pairing code retained for retry):", tokenWriteError.message);
@@ -1012,7 +1012,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
 
   /**
    * QR-link request: pre-auth frame on an unauthenticated socket (alongside pair). Generates a code
-   * in the same table/TTL as pair_create bound to this connection (deleted on close) and waits for
+   * in the same table/TTL as pairings.create bound to this connection (deleted on close) and waits for
    * mobile pair_approve. Failed requests keep the socket open so the device can retry (up to 5x).
    */
   const handlePairRequest = (socket, frame, source) => {

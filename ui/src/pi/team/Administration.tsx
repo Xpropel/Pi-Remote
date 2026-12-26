@@ -2,13 +2,13 @@ import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type F
 import { ArrowUpToLine, ChevronRight, Monitor, Plus, UserRound, UsersRound } from "lucide-react"
 import { t, tpl } from "@/i18n/index"
 import {
-  adjust, describe, has, problemOf, rights, TeamError, type Device, type Entry, type Granted, type Right,
+  adjust, describe, has, problemOf, rejectedWrite, rights, TeamError, type Device, type Entry, type Granted, type Right,
   type Self, type TeamClient, type TeamProblem, type Ticket,
 } from "./api"
 import { Dialog, KeyField, Problem } from "./controls"
 import { sharedInput } from "./sharedInput"
 import { memberStatus, permissionLabels, permissionList, roleLabel } from "./labels"
-import { ProjectAccess } from "./ProjectAccess"
+import { AdminSubmit, ProjectAccess } from "./ProjectAccess"
 import { Invitation } from "./Invitation"
 import { DeviceEnrollment } from "./DeviceEnrollment"
 import { PermissionTemplate } from "./PermissionTemplate"
@@ -20,6 +20,7 @@ import type { Body, Result } from "./generated/contract"
 type Action = { type: "edit" | "reset"; member: Entry } | { type: "revoke" | "renew" | "replace"; project: Device } | { type: "register" }
 type Draft = { action: Action; version: number; administrators: number }
 type GrantEdit = Granted & { before: number }
+type DirectoryRead = { verified: boolean; pending: boolean; error?: string }
 
 const titles = {
   edit: t("Edit member"), reset: t("Reset login key"), revoke: t("Revoke project"), renew: t("New enrollment code"),
@@ -30,8 +31,8 @@ function projectStatus(project: Device) {
   return project.online ? t("Online") : t("Offline")
 }
 
-export function Administration({ client, self, channel, setup, openProject }: {
-  client: TeamClient; self: Self; channel: Channel; setup: boolean; openProject: (project: Device) => void
+export function Administration({ client, self, channel, setup, openProject, verified }: {
+  client: TeamClient; self: Self; channel: Channel; setup: boolean; verified: boolean; openProject: (project: Device) => void
 }) {
   const [tab, setTab] = useState(setup ? 1 : 0)
   const firstVisit = useRef(setup)
@@ -42,9 +43,10 @@ export function Administration({ client, self, channel, setup, openProject }: {
   const enrollment = ticket && "device" in ticket ? ticket : undefined
   const [access, viewAccess] = useState<{ project: Device; version: number; memberId?: string }>()
   const people = usePager(), projects = usePager()
-  const members = useTeamData(client, tab === 0 && channel.projectReady && !ticket ?
+  const ready = verified && channel.projectReady
+  const members = useTeamData(client, tab === 0 && ready && !ticket ?
     client.resource("members", {}, people.query) : undefined, channel.workload, { onData: people.received, paused: !!inviting })
-  const devices = useTeamData(client, tab === 1 && channel.projectReady && !ticket ?
+  const devices = useTeamData(client, tab === 1 && ready && !ticket ?
     client.resource("devices", {}, projects.query) : undefined, channel.directory, {
       paused: !!inviting,
       onData: value => {
@@ -58,8 +60,11 @@ export function Administration({ client, self, channel, setup, openProject }: {
     })
   const version = members.data?.version ?? devices.data?.version
   const error = members.error || devices.error
+  const pending = tab === 0 ? members.generation !== channel.workload : devices.generation !== channel.directory
+  const read = { verified: ready, pending, error }
+  const checking = pending || !!error
   const open = (action: Action) => {
-    if (version) setDraft({ action, version, administrators: members.data?.administrators ?? 0 })
+    if (!checking && version) setDraft({ action, version, administrators: members.data?.administrators ?? 0 })
   }
   const completed = (issued?: Ticket) => {
     setDraft(undefined)
@@ -71,11 +76,16 @@ export function Administration({ client, self, channel, setup, openProject }: {
   }
   return (
     <main className="pt-scroll" ref={frame}>
-      <div className="pt-body pt-admin">
+      {!ready && (
+        <div className="pt-empty" role="status">{ticket?.code
+          ? t("Keep this page open. The code is hidden until your access and the code are verified.")
+          : t("Refreshing…")}</div>
+      )}
+      {ready && <div className="pt-body pt-admin">
         <div className="pt-row">
           <h1>{t("Manage members")}</h1>
           {version && tab < 2 && (
-            <button className="pt-action primary" onClick={() => tab === 0 ? invite({ opened: channel.directory }) : open({ type: "register" })}>
+            <button className="pt-action primary" disabled={checking} onClick={() => tab === 0 ? invite({ opened: channel.directory }) : open({ type: "register" })}>
               <Plus size={16} />{tab === 0 ? titles.invite : titles.register}
             </button>
           )}
@@ -94,14 +104,14 @@ export function Administration({ client, self, channel, setup, openProject }: {
             <div className="pt-card">
               {members.data?.items.map(m => (
                 <div className="pt-admin-item" key={m.id}>
-                  <button className="pt-item" onClick={() => open({ type: "edit", member: m })}>
+                  <button className="pt-item" disabled={checking} onClick={() => open({ type: "edit", member: m })}>
                     <span className="pt-symbol">{m.role === "admin" ? <UsersRound size={19} /> : <UserRound size={19} />}</span>
                     <span><strong><bdi>{m.name}</bdi>{self.member.id === m.id && <> · {t("You")}</>}</strong>
                       <small>{memberStatus(m)} · {tpl`Projects · ${m.grantCount}`}</small></span>
                     <ChevronRight size={16} />
                   </button>
                   {m.active && m.id !== self.member.id && (
-                    <button className="pt-link" onClick={() => open({ type: "reset", member: m })}>
+                    <button className="pt-link" disabled={checking} onClick={() => open({ type: "reset", member: m })}>
                       {m.activated ? titles.reset : t("New invitation")}
                     </button>
                   )}
@@ -119,7 +129,7 @@ export function Administration({ client, self, channel, setup, openProject }: {
               {devices.data?.items.length === 0 && <p className="pt-empty">{projects.filter ? t("No matching results") : t("No registered projects")}</p>}
               {devices.data?.items.map(project => (
                 <div className="pt-admin-item pt-project-entry" key={project.id}>
-                  <button type="button" className="pt-item" disabled={!project.enrolled}
+                  <button type="button" className="pt-item" disabled={checking || !project.enrolled}
                     aria-label={t("Project access") + " · " + project.device + " · " + project.name}
                     onClick={() => viewAccess({ project, version: devices.data!.version })}>
                     <span className="pt-symbol"><Monitor size={19} /></span>
@@ -131,9 +141,9 @@ export function Administration({ client, self, channel, setup, openProject }: {
                     </span>
                     {project.enrolled && <ChevronRight size={17} />}
                   </button>
-                  {project.enrolled && <button className="pt-link" onClick={() => open({ type: "replace", project })}>{titles.replace}</button>}
-                  {!project.enrolled && <button className="pt-link" onClick={() => open({ type: "renew", project })}>{titles.renew}</button>}
-                  <button className="pt-link danger" onClick={() => open({ type: "revoke", project })}>{t("Revoke")}</button>
+                  {project.enrolled && <button className="pt-link" disabled={checking} onClick={() => open({ type: "replace", project })}>{titles.replace}</button>}
+                  {!project.enrolled && <button className="pt-link" disabled={checking} onClick={() => open({ type: "renew", project })}>{titles.renew}</button>}
+                  <button className="pt-link danger" disabled={checking} onClick={() => open({ type: "revoke", project })}>{t("Revoke")}</button>
                 </div>
               ))}
             </div>
@@ -141,29 +151,30 @@ export function Administration({ client, self, channel, setup, openProject }: {
         )}
         {tab < 2 && !version && !error && <p>{t("Loading…")}</p>}
         {tab === 2 && <Activity client={client} channel={channel} frame={frame} />}
-      </div>
-      {draft && <Editor client={client} draft={draft} self={self} version={version} entries={members.data?.items}
+      </div>}
+      {draft && <Editor read={read} client={client} draft={draft} self={self} version={version} entries={members.data?.items}
         channel={channel} completed={completed} close={() => { setDraft(undefined); channel.changed("", "directory") }} />}
-      {inviting && <Invitation client={client} channel={channel} {...inviting} completed={completed}
+      {inviting && <Invitation client={client} channel={channel} verified={ready} {...inviting} completed={completed}
         close={() => { channel.flushChanges(); invite(undefined) }} />}
       {access && (access.memberId ? (
-        <ProjectGrant client={client} self={self} channel={channel} memberId={access.memberId}
+        <ProjectGrant verified={ready} client={client} self={self} channel={channel} memberId={access.memberId}
           project={access.project}
           completed={() => { viewAccess(undefined); completed() }}
           close={() => viewAccess({ ...access, memberId: undefined })} />
       ) : (
-        <ProjectAccess client={client} channel={channel} project={access.project} version={access.version}
+        <ProjectAccess client={client} channel={channel} verified={ready} checking={pending} directoryError={error}
+          project={access.project} version={access.version}
           edit={memberId => viewAccess({ ...access, memberId })} latest={version}
           invite={() => { viewAccess(undefined); invite({ opened: devices.generation ?? -1, scope: access.project }) }}
           close={() => { viewAccess(undefined); channel.changed("", "directory") }} />
       ))}
-      {enrollment && (
+      {ready && enrollment && (
         <DeviceEnrollment key={enrollment.version} client={client} channel={channel} ticket={enrollment}
           forget={() => setTicket(item => item === enrollment && item.code ? { ...item, code: "" } : item)}
           close={() => { channel.flushChanges(); setTicket(undefined) }} open={openProject} />
       )}
       {ticket && "grantCount" in ticket && (
-        <MemberInvitation key={ticket.version} client={client} self={self} channel={channel} ticket={ticket} completed={completed}
+        <MemberInvitation verified={ready} key={ticket.version} client={client} self={self} channel={channel} ticket={ticket} completed={completed}
           forget={() => setTicket(item => item === ticket && item.code ? { ...item, code: "" } : item)}
           close={() => { channel.flushChanges(); setTicket(undefined) }} />
       )}
@@ -179,14 +190,14 @@ function invitationStatus({ member, version }: Result<"member">, ticket: Result<
   return ticket.code === null || member.expires === ticket.expires ? "pending" : "changed"
 }
 
-function MemberInvitation({ client, channel, self, ticket, close, completed, forget }: {
-  client: TeamClient; channel: Channel; self: Self; ticket: Result<"invite">
+function MemberInvitation({ client, channel, self, ticket, close, completed, forget, verified }: {
+  client: TeamClient; channel: Channel; self: Self; ticket: Result<"invite">; verified: boolean
   close: () => void; completed: (ticket?: Ticket) => void; forget: () => void
 }) {
   const [renewal, renew] = useState<Draft>()
   const [ended, end] = useState(false)
   const [expired, expire] = useState(false)
-  const status = useTeamData(client, channel.connected && !ended ? client.resource("member", { memberId: ticket.id }) : undefined,
+  const status = useTeamData(client, verified && !ended ? client.resource("member", { memberId: ticket.id }) : undefined,
     channel.directory, {
       connection: channel.connection,
       onMissing: () => { forget(); end(true) },
@@ -194,7 +205,7 @@ function MemberInvitation({ client, channel, self, ticket, close, completed, for
         if (invitationStatus(value, ticket) !== "pending") forget()
       },
     })
-  const current = channel.connected && !status.error && status.generation === channel.directory ? status.data : undefined
+  const current = verified && !status.error && status.generation === channel.directory ? status.data : undefined
   const state = current && invitationStatus(current, ticket)
   // The absolute expiry is server time. Expire the display on that
   // countdown even on a quiet directory or a phone with a skewed clock.
@@ -208,7 +219,9 @@ function MemberInvitation({ client, channel, self, ticket, close, completed, for
   const error = status.error || (channel.disconnected && t("Connection lost. Reconnecting to your team…"))
   const replay = ticket.code === null
   if (renewal) return <Editor client={client} draft={renewal} self={self} version={current?.version}
+    read={{ verified, pending: !current, error: status.error }}
     entries={current && [current.member]} channel={channel} completed={completed} close={() => renew(undefined)} />
+  if (!verified) return null
   return (
     <Dialog title={t("Member invitation")} close={close}>
       <div className="pt-stack">
@@ -250,16 +263,17 @@ function MemberInvitation({ client, channel, self, ticket, close, completed, for
 
 // A project-centric edit starts with the same member and impact snapshot
 // as a directory edit. Keep this snapshot when another administrator writes.
-function ProjectGrant({ client, self, channel, project, memberId, completed, close }: {
-  client: TeamClient; self: Self; channel: Channel; project: Device; memberId: string
+function ProjectGrant({ client, self, channel, project, memberId, completed, close, verified }: {
+  client: TeamClient; self: Self; channel: Channel; project: Device; memberId: string; verified: boolean
   completed: () => void; close: () => void
 }) {
   const [first, capture] = useState<Result<"grant">>()
-  const { data, error } = useTeamData(client, client.resource("grant", { memberId, projectId: project.id }),
+  const { data, error, generation } = useTeamData(client, verified ? client.resource("grant", { memberId, projectId: project.id }) : undefined,
     channel.workload, { onData: value => capture(old => old ?? value) })
   const stale = first && (first.project.revision !== project.revision || first.project.owner?.id !== project.owner?.id ||
     !first.member.active || first.member.id === self.member.id)
   if (!first || stale) {
+    if (!verified) return null
     return (
       <Dialog title={t("Edit access")} close={close}>
         <div className="pt-stack">
@@ -275,6 +289,7 @@ function ProjectGrant({ client, self, channel, project, memberId, completed, clo
     data.project.owner?.id === first.project.owner?.id && data.project.bits === first.project.bits
   return (
     <Editor client={client} self={self} channel={channel} scope={first.project} completed={completed} close={close}
+      read={{ verified, pending: generation !== channel.workload, error }}
       draft={{ action: { type: "edit", member: first.member }, version: first.version, administrators: 0 }}
       version={fresh ? data.version : undefined} entries={data ? [data.member] : undefined} />
   )
@@ -302,8 +317,8 @@ const Grant = memo(function Grant({ project, bits, disabled, change }: {
   )
 })
 
-function Editor({ client, draft, self, version, entries, channel, scope, close, completed }: {
-  client: TeamClient; draft: Draft; self: Self; version?: number; entries?: Entry[]; channel: Channel
+function Editor({ client, draft, self, version, entries, channel, scope, close, completed, read }: {
+  client: TeamClient; draft: Draft; self: Self; version?: number; entries?: Entry[]; channel: Channel; read: DirectoryRead
   scope?: Granted; close: () => void; completed: (ticket?: Ticket) => void
 }) {
   const write = useViewAction(client)
@@ -320,6 +335,7 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<TeamProblem>()
   const [stale, block] = useState(false)
+  const [missingCode, noteMissing] = useState<"invitation" | "enrollment">()
   const [reviewed, setReviewed] = useState<Entry["impact"]>()
   const review = !!reviewed
   const edit = action.type === "edit"
@@ -327,7 +343,8 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
   const pager = usePager()
   const [assigned, onlyAssigned] = useState(false)
   const query = { ...pager.query, ...(assigned || resetting ? { access: "granted" as const } : {}) }
-  const grants = useTeamData(client, (edit || resetting) && member && !scope ?
+  const needsGrants = (edit || resetting) && member && !scope
+  const grants = useTeamData(client, read.verified && needsGrants ?
     client.resource("grants", { memberId: member.id }, query) : undefined, channel.workload, { onData: pager.received })
   const current = member && entries?.find(item => item.id === member.id)
   // Permission-only writes use the member and selected projects, not the
@@ -354,7 +371,8 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
   const accessChanged = stale || !version || memberChanged || !!projectChanged || ((!edit || accountChange) && directoryChanged)
   const conflict = accessChanged || workChanged
   const lastAdmin = member?.role === "admin" && member.activated && member.active && draft.administrators === 1
-  const unavailable = resetting && (!grants.data || !!grants.error)
+  const unavailable = !read.verified || read.pending || !!read.error ||
+    (needsGrants && (grants.generation !== channel.workload || !!grants.error))
   const changed = Object.values(changes)
   const edited = accountChange || !!changed.length
   const registration = action.type === "register"
@@ -412,9 +430,41 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
           break
       }
     } catch (err) {
-      if (edit && err instanceof TeamError && (err.message === "conflict" || err.message === "missing")) block(true)
+      // Resets and registrations have no replayable receipt. A lost reply
+      // can mean that a key was already revoked or a device replaced.
+      const invite = action.type === "reset" || (edit && active && !member?.active)
+      const enroll = registration || action.type === "renew" || action.type === "replace"
+      if ((invite || enroll) && !rejectedWrite(err)) {
+        noteMissing(invite ? "invitation" : "enrollment")
+        block(true)
+        channel.refresh()
+      } else if (edit && err instanceof TeamError && (err.message === "conflict" || err.message === "missing")) block(true)
       setError(problemOf(err)); setProof(""); setBusy(false)
     }
+  }
+  // Keep edits and any in-flight receipt in this component. An old proof
+  // or confirmation cannot authorize work after a lost connection.
+  if (proof && (!read.verified || conflict || read.error || grants.error)) setProof("")
+  if (!read.verified) {
+    if (reviewed) setReviewed(undefined)
+    return null
+  }
+  const refreshError = read.error || (review ? grants.error : undefined)
+  const conflictMessage = missingCode === "invitation"
+    ? t("No invitation code was received. Check the member. If an invitation is pending, choose New invitation to replace it.")
+    : missingCode === "enrollment"
+      ? t("No enrollment code was received. Check Projects. If enrollment is pending, choose New enrollment code to replace it.")
+      : t("The server changed. Review the latest details and try again.")
+  if (!version && (read.pending || read.error)) {
+    return (
+      <Dialog title={title} close={close} busy={busy}>
+        <div className="pt-stack">
+          {read.error ? <button type="button" className="pt-link" onClick={channel.refresh}>{read.error} · {t("Retry")}</button>
+            : <small role="status">{t("Refreshing…")}</small>}
+          <button type="button" className="pt-action" disabled={busy} onClick={close}>{t("Cancel")}</button>
+        </div>
+      </Dialog>
+    )
   }
   return (
     <Dialog title={review ? t("Review changes") : title} close={close} busy={busy}
@@ -424,11 +474,11 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
         {project && <strong><bdi>{project.device}</bdi> · <bdi>{project.name}</bdi></strong>}
         {project && <small className="pt-request-id">{t("Project ID")} <code>{project.id}</code></small>}
         {registration && <label className="pt-field">{t("Device name")}
-          <input value={device} {...sharedInput(setDevice, setError)} maxLength={64} required />
+          <input value={device} disabled={!!missingCode} {...sharedInput(setDevice, setError)} maxLength={64} required />
         </label>}
         {registration && (
           <label className="pt-field">{t("Project name")}
-            <input value={name} {...sharedInput(setName, setError)} maxLength={64} required />
+            <input value={name} disabled={!!missingCode} {...sharedInput(setName, setError)} maxLength={64} required />
           </label>
         )}
         {scope && !review && (
@@ -524,11 +574,12 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
           <p>{tpl`Running ${impact.running} · Pending ${impact.queued}`}</p>
           <small>{t("This includes work the member approved for others. A stop request cannot undo work already performed.")}</small>
         </div>}
-        {proofRequired && !conflict && (!edit || review) && <KeyField label={t("Your member key")} value={proof} onChange={setProof} />}
-        {conflict ? <Problem problem={{ message: t("The server changed. Review the latest details and try again."), requestId: error?.requestId }} />
+        {refreshError && <button type="button" className="pt-link" onClick={channel.refresh}>{refreshError} · {t("Retry")}</button>}
+        {proofRequired && !conflict && !refreshError && !grants.error && (!edit || review) && <KeyField label={t("Your member key")} value={proof} onChange={setProof} />}
+        {conflict ? <Problem problem={{ message: conflictMessage, requestId: error?.requestId }} />
           : error && <Problem problem={error} />}
         {review && workChanged && !accessChanged && (
-          <button type="button" className="pt-link" disabled={busy} onClick={() => {
+          <button type="button" className="pt-link" disabled={busy || unavailable} onClick={() => {
             setProof(""); setError(undefined); setReviewed(latestImpact)
           }}>{t("Review changes")}</button>
         )}
@@ -536,9 +587,10 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
           <button type="button" className="pt-action" disabled={busy} onClick={() => {
             if (review && !conflict) { setReviewed(undefined); setProof(""); setError(undefined) } else close()
           }}>{review && !conflict ? t("Back") : t("Cancel")}</button>
-          <button type="submit" className="pt-action primary" disabled={busy || conflict || unavailable || error?.privateText || (edit && !edited) || (proofRequired && (!edit || review) && !proof.trim())}>
-            {busy ? t("Saving…") : edit ? review ? t("Apply changes") : t("Review changes") : title}
-          </button>
+          <AdminSubmit label={busy ? t("Saving…") : edit ? review ? t("Apply changes") : t("Review changes") : title}
+            refreshing={!!unavailable && !busy && !refreshError && !grants.error && !conflict}
+            disabled={busy || conflict || unavailable || error?.privateText || (edit && !edited) ||
+              (proofRequired && (!edit || review) && !proof.trim())} />
         </div>
       </form>
     </Dialog>

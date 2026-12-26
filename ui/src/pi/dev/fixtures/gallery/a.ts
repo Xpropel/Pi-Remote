@@ -2,7 +2,7 @@
  * Section A gallery mock (moved from components/pi/shell/mock.ts in P3.3; reuses ids and MOCK_NOW from ./shared).
  * Shapes match real types in ui/src:
  * - Body search: BodySearchPage / BodySearchHit from shell/searchModel.ts
- * - Pairing: pair_create response (display helpers formatPairCode / pairCommands / attachCommand live in components/pi/shell/pairing.ts)
+ * - Pairing: pairings.create response (display helpers formatPairCode / pairCommands / attachCommand live in components/pi/shell/pairing.ts)
  * - Notice: chat/noticeCore (level / title / body / actions)
  */
 import { MOCK_NOW, MOCK_SESSIONS, type PiMockSession } from "./shared"
@@ -68,7 +68,7 @@ export const A_BODY_SEARCH: ABodySearchPage = {
 
 /* ---------------- Pairing (device-pairing) ---------------- */
 
-/** pair_create response: 8-char code (formatPairCode displays XXXX-XXXX), valid 10 minutes, 9:12 remaining */
+/** pairings.create response: 8-char code (formatPairCode displays XXXX-XXXX), valid 10 minutes, 9:12 remaining */
 export const A_PAIR = { code: "K7Q4MX2P", expiresAt: MOCK_NOW + 9 * m + 12 * s }
 
 /* ---------------- Disconnect & outbox (reconnecting) ---------------- */

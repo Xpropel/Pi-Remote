@@ -575,3 +575,132 @@ test("enrollment recovery refuses a second credential, unsafe private files and 
   assert(prior.equals(fs.readFileSync(stage)));
   assert.equal((await run(dir)).project, ticket.id);
 });
+
+for (const state of ["idle", "offered", "running"]) {
+  test("a replacement starts before the " + state + " old device acknowledges closure", { timeout: 12000 }, async t => {
+    const f = await service(t);
+    const project = await f.project("Office");
+    const thread = await f.owner.start(project.id, { title: "Handover" });
+    const member = await f.member("Reader");
+    await f.owner.edit(member.member.id, { [project.id]: 1 });
+    const reader = await f.login(member.key);
+    const viewer = await f.connect(reader.session);
+    await viewer.watch(project.id, thread.id);
+    const old = await f.connect(project.key, true);
+    const prior = await f.owner.submit(thread.id, { message: "Prior request" });
+    assert.equal((await old.wait("offer")).taskId, prior.id);
+    old.send({ type: "claim", taskId: prior.id });
+    await old.wait("run");
+    old.send({ type: "result", taskId: prior.id, state: "done", text: "Committed" });
+    assert.equal((await old.wait("settled")).disposition, "committed");
+
+    const payload = { message: "Old instruction", operationId: randomUUID() };
+    let active;
+    if (state !== "idle") {
+      active = await f.owner.submit(thread.id, payload);
+      assert.equal((await old.wait("offer")).taskId, active.id);
+      if (state === "running") {
+        old.send({ type: "claim", taskId: active.id });
+        await old.wait("run");
+        old.send({ type: "progress", taskId: active.id, text: "Preview", offset: 0 });
+        await viewer.wait("progress");
+      }
+      await f.owner.submit(thread.id, { message: "Waiting" });
+    }
+    const scheduled = { message: "Later", operationId: randomUUID(), due: Date.now() + 600000 };
+    await f.owner.submit(thread.id, scheduled);
+
+    // The old machine can keep computing even though it cannot receive the
+    // server's close frame. No fresh authority is tied to that handshake.
+    old.ws.pause();
+    const reset = await f.owner.call("admin/projects/" + project.id + "/replacements", {
+      ...await f.owner.guard(), projectRevision: 1,
+    });
+    await viewer.wait("access", frame => frame.projectId === project.id && frame.revoked);
+    const dir = path.join(f.root, "new-device");
+    await enrollHost({ dir, server: f.base, root: f.root, code: reset.code, grantOwner: true,
+      confirm: info => info.project.id === project.id });
+    await reader.history(thread.id, 404);
+    assert.equal((await viewer.watch(project.id, thread.id)).available, false);
+    assert.equal((await f.owner.summary(project.id)).total, 0);
+    for (const body of active ? [payload, scheduled] : [scheduled]) {
+      await f.owner.submit(thread.id, body, 409);
+      await f.owner.submit(thread.id, { ...body, projectRevision: 2 }, 409);
+    }
+    const fresh = { message: "New request", projectRevision: 2, operationId: randomUUID() };
+    const job = await f.owner.submit(thread.id, fresh);
+    const turns = [];
+    const ready = Promise.withResolvers(), finish = Promise.withResolvers();
+    const host = startHost({
+      dir, onStop: ready.resolve, log: value => { if (value === "online") ready.resolve(value); },
+      execute: turn => { turns.push(turn); return finish.promise; },
+    });
+    cleanup(t, () => { finish.resolve({ state: "interrupted" }); return host.close(); });
+    assert.equal(await ready.promise, "online");
+    await until(() => turns.length);
+    assert.equal(turns[0].taskId, job.id);
+    assert.deepEqual(turns[0].history, [
+      { role: "user", body: "Prior request" }, { role: "assistant", body: "Committed" },
+    ]);
+    const replay = await f.owner.submit(thread.id, fresh);
+    assert.equal(replay.id, job.id);
+    assert.equal(replay.state, "running");
+    if (state === "running") {
+      const duplicate = Promise.withResolvers();
+      const second = startHost({ dir, onStop: duplicate.resolve, execute: async () => ({ state: "failed" }) });
+      cleanup(t, () => second.close());
+      assert.equal(await duplicate.promise, "host_in_use");
+    }
+    for (let n = 0; n < 2; n++) {
+      if (state === "offered") old.send({ type: "claim", taskId: active.id });
+      if (state === "running") {
+        old.send({ type: "progress", taskId: active.id, text: " late", offset: 7 });
+        old.send({ type: "result", taskId: active.id, state: "done", text: "Late result" });
+      }
+    }
+    old.ws.resume();
+    assert.equal(await old.closed, 4001);
+    assert((await f.owner.call("projects/" + project.id)).project.online);
+    assert.equal((await f.owner.history(thread.id)).running, job.id);
+    assert(!viewer.frames.some(frame => frame.type === "progress"));
+    finish.resolve({ state: "done", text: "New result" });
+    await until(async () => (await f.owner.call("tasks/" + job.id)).state === "done");
+    assert.equal((await f.owner.submit(thread.id, fresh)).id, job.id);
+    assert.deepEqual(turns.map(turn => turn.message), [fresh.message]);
+    const history = (await f.owner.history(thread.id)).items;
+    assert.deepEqual(history.map(row => row.body), [
+      "Prior request", "Committed", ...(state === "running" ? [payload.message] : []), fresh.message, "New result",
+    ]);
+    await f.owner.edit(member.member.id, { [project.id]: 1 });
+    await reader.history(thread.id, 401);
+    assert.deepEqual((await (await f.login(member.key)).history(thread.id)).items, history);
+  });
+}
+
+test("a failed replacement leaves the original worker and its queue attached", async t => {
+  const { openTeam } = require("../team/database");
+  const setup = fixture(t);
+  const db = openTeam(setup.dir);
+  try {
+    db.db.exec("CREATE TRIGGER reject_reset BEFORE INSERT ON audit WHEN new.action='reset_host' " +
+      "BEGIN SELECT RAISE(ABORT,'simulated write fault'); END");
+  } finally { db.close(); }
+  const f = await service(t, setup);
+  const p = await f.project("Rollback");
+  const thread = await f.owner.start(p.id, { title: "No change" });
+  const host = await f.connect(p.key, true);
+  const running = await f.owner.submit(thread.id, { message: "Under way" });
+  await host.wait("offer");
+  host.send({ type: "claim", taskId: running.id });
+  await host.wait("run");
+  const queued = await f.owner.submit(thread.id, { message: "Next" });
+  await f.owner.call("admin/projects/" + p.id + "/replacements", {
+    ...await f.owner.guard(), projectRevision: 1,
+  }, 503);
+  assert((await f.owner.call("projects/" + p.id)).project.online);
+  assert.equal((await f.owner.history(thread.id)).running, running.id);
+  host.send({ type: "result", taskId: running.id, state: "done", text: "Confirmed" });
+  assert.equal((await host.wait("settled")).disposition, "committed");
+  assert.equal((await host.wait("offer")).taskId, queued.id);
+  assert.deepEqual((await f.owner.history(thread.id)).items.map(row => row.body), ["Under way", "Confirmed"]);
+});

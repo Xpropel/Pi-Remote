@@ -1,4 +1,5 @@
 "use strict";
+const { revokeRegistration } = require("./helpers/device-admin.cjs");
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -651,9 +652,8 @@ for (const cause of ["cancel", "new registration", "different pointer", "source 
       const transport = relay.rooms.peek(room).local;
       const closed = require("node:events").once(transport, "close");
       if (cause === "revocation") {
-        admin.send({ type: "device_revoke", id: "remove-device", deviceId,
-          adminToken: require("./helpers/key-room.cjs").ADMIN_TOKEN });
-        assert.equal((await admin.type("ack", f => f.id === "remove-device")).ok, true);
+        admin.send(revokeRegistration(relay, "remove-device", require("./helpers/key-room.cjs").ADMIN_TOKEN, deviceId));
+        assert.equal((await admin.type("result", f => f.id === "remove-device")).ok, true);
       } else host.close();
       await closed;
     } else {

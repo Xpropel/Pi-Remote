@@ -13,7 +13,7 @@ const ADMIN_REQUIRED = "admin_required";
 const ADMIN_REQUIRED_TEXT = "Admin token required";
 
 /**
- * Verify standalone admin token for management commands (pair_create / device_revoke).
+ * Verify standalone admin token for management commands (pairings.create / devices.revoke).
  * Rejects unconditionally when adminToken is unset; uses constant-time comparison otherwise.
  */
 function adminAuthorized(config, frame) {

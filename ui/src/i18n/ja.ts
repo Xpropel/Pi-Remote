@@ -4185,5 +4185,18 @@ export const JA: Record<string, string> = {
   "There is no default team password. On a new device, use your saved member key.": "チームに初期パスワードはありません。新しい端末では保存済みのメンバーキーを使ってください。",
   "After signing in, open Signed-in devices to sign out an old device.": "ログイン後に「ログイン中のデバイス」を開くと、以前の端末からログアウトできます。",
   "If you lost your key, ask an administrator to reset it and send a new invitation. This signs you out on every device.": "キーを紛失した場合は、管理者にキーのリセットと再招待を依頼してください。リセットすると、すべての端末でログアウトされます。",
-  "If no administrator can sign in, use administrator recovery on the team server.": "管理者が誰もログインできない場合は、チームサーバーで管理者アカウントを復旧してください。"
+  "If no administrator can sign in, use administrator recovery on the team server.": "管理者が誰もログインできない場合は、チームサーバーで管理者アカウントを復旧してください。",
+  "Keep this page open. The code is hidden until your access and the code are verified.": "このページは閉じないでください。アクセス権とコードの有効性が確認されるまで、コードは表示されません。",
+  "No invitation code was received. Check the member. If an invitation is pending, choose New invitation to replace it.": "招待コードを受信できませんでした。メンバーの状態を確認し、招待中なら「再招待」でコードを再発行してください。",
+  "No enrollment code was received. Check Projects. If enrollment is pending, choose New enrollment code to replace it.": "登録コードを受信できませんでした。「プロジェクト」を確認し、登録待ちなら「新しい登録コード」で再発行してください。",
+  "Using this viewer’s administrator access.": "このビューアの管理者権限を使用しています。",
+  "Pairing code cancelled.": "ペアリングコードを無効にしました。",
+  "This code is no longer active. Check the device list.": "このコードは無効です。デバイス一覧を確認してください。",
+  "No confirmation received. Retry the same request to check its status.": "確認が届きませんでした。同じリクエストを再試行して状態を確認してください。",
+  "Cancellation is unconfirmed. Check again before sharing a code.": "無効化を確認できませんでした。コードの共有前にもう一度確認してください。",
+  "Check the previous request to see whether the code is still active.": "前回のリクエストを確認し、コードがまだ有効か確かめてください。",
+  "Check previous request": "前回のリクエストを確認",
+  "Retry cancellation": "無効化を再試行",
+  "Cancel pairing code": "ペアリングコードを無効化",
+  "Use this code once. Closing the dialog hides the code. Cancel it to prevent pairing before it expires.": "コードは一度だけ使用できます。画面を閉じてもコードは有効です。期限前に使用を止めるにはコードを無効にしてください。"
 }

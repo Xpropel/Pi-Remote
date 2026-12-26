@@ -18,6 +18,8 @@ Subscriptions preserve unread results. A client that displays a settled turn sen
 Explicit dismissals use `inbox.dismiss`. Both operations match the displayed receipt and account before
 publishing a roster change. See [inbox receipts](../DOC/personal-data-api.md#inbox-receipts).
 
+Computer pairing, cancellation and revocation use the [registration mutations](../DOC/personal-data-api.md#computer-registration). A roster's `pairRef` identifies one registration, independently of the computer ID. Invalidate a pending confirmation if either changes or the administrator loses access.
+
 ## 2. Reconnect Sync (`sync.v3`)
 
 Sync operates per **room**, anchored by `{rev, seq}`:

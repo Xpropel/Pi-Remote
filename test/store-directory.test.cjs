@@ -373,3 +373,37 @@ test("a background expiry pass never synchronously lists workspaces or loses lat
   assert.equal(fs.existsSync(dir), false);
   assert.equal(syncReads, 0);
 });
+
+for (const prewarm of [true, false]) {
+  test("a foreground privacy check shares the startup walk with prewarming " + (prewarm ? "on" : "off"), async t => {
+    const { store, dir, file, check } = open(t, undefined, { prewarm });
+    fs.writeFileSync(file("visible"), header);
+    fs.writeFileSync(file("private"), meta("private"));
+    const started = Promise.withResolvers(), release = Promise.withResolvers(), joined = Promise.withResolvers();
+    const read = fs.promises.readdir, stat = fs.promises.lstat;
+    let calls = 0;
+    t.mock.method(fs.promises, "readdir", async function(folder, ...args) {
+      if (folder === dir) {
+        calls++;
+        started.resolve();
+        await release.promise;
+      }
+      return read.call(this, folder, ...args);
+    });
+    t.mock.method(fs.promises, "lstat", async function (path, ...args) {
+      const result = await stat.call(this, path, ...args);
+      // Let the foreground reader inspect the same directory version and
+      // start its lookup before the constructor receives the directory.
+      if (path === dir && calls) setImmediate(joined.resolve);
+      return result;
+    });
+    await started.promise;
+    const inspecting = check("visible", "private");
+    try { await joined.promise; } finally { release.resolve(); }
+    const maySee = await inspecting;
+    await store.prewarmReady();
+    assert.equal(calls, 1, "one physical directory read");
+    assert.equal(maySee("visible"), true);
+    assert.equal(maySee("private"), false);
+  });
+}

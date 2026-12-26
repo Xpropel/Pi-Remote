@@ -1,8 +1,8 @@
-/** a/device-pairing: admin token saved, pair_create returned an 8-char code (9:12 remaining), waiting for a new device; 3 devices already registered. */
+/** a/device-pairing: admin token saved, pairings.create returned an 8-char code (9:12 remaining), waiting for a new device; 3 devices already registered. */
 import { BASE, commandTable, PI_REMOTE } from "../shared.ts"
 import { MOCK_NOW, type PiLiveFixture } from "../types.ts"
 
-/** pair_create response (replica a/mock.ts A_PAIR) */
+/** pairings.create response (replica a/mock.ts A_PAIR) */
 export const PAIR = { code: "K7Q4MX2P", expiresAt: MOCK_NOW + 9 * 60_000 + 12_000 }
 
 const fixture: PiLiveFixture = {
@@ -12,7 +12,7 @@ const fixture: PiLiveFixture = {
   relay: {
     ...BASE,
     adminToken: "fixture-admin-token",
-    createPairCode: async () => PAIR,
+    createPairCode: async () => ({ ...PAIR, pairRef: "demo" }),
     revokeDevice: async () => {},
     runCommand: commandTable({ get_git_branch: { branch: "main", repoRoot: PI_REMOTE, detached: false } }),
   },

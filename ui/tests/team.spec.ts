@@ -311,9 +311,11 @@ test("Android-sized Chinese login works at narrow widths in both color schemes",
     await expect(page.locator(".pt-login")).toBeVisible()
     await expect(page.locator("html")).toHaveAttribute("data-pi-theme", colorScheme)
     expect(await page.locator(".pt-login").evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true)
-    await page.locator(".pt-login .pt-link").click()
+    await expect(page.getByRole("button", { name: "换了设备或丢失密钥？" })).toBeVisible()
+    await page.getByRole("button", { name: "凭邀请领取密钥", exact: true }).click()
     await expect(page.locator(".pt-login fieldset input")).toHaveCount(3)
-    await page.locator(".pt-login .pt-link").click()
+    await page.getByRole("button", { name: "返回登录", exact: true }).click()
+    await expect(page.getByRole("button", { name: "凭邀请领取密钥", exact: true })).toBeVisible()
   }
 })
 
@@ -4401,7 +4403,15 @@ test("an old grant from a filtered page cannot be written to a replacement devic
   const changed = await f.owner.call("admin/projects/" + first.id + "/replacements", {
     ...await f.owner.guard(), projectRevision: first.revision,
   })
+  // The live update briefly disables submission while re-reading the
+  // filtered page. Only the server can validate the other edited grant.
+  const current = page.waitForResponse(async response => {
+    if (!response.url().startsWith(f.api + "admin/members/" + writer.member.id + "/grants") || !response.ok()) return false
+    return (await response.json()).data.version === changed.version + 1
+  })
   await f.enroll({ projectId: first.id, code: changed.code, grantOwner: true, approval: false })
+  await current
+  await expect(button(page, "Apply changes")).toBeEnabled()
   await confirm(page, "Apply changes")
   await expect(dialog(page).getByRole("alert")).toContainText("The server changed")
   await expect(dialog(page).getByRole("alert")).toContainText("Request ID")
@@ -5064,3 +5074,448 @@ test("a new member keeps an unsaved key and can recover from an interrupted firs
   await expect(page.locator(".pt-credential input")).toHaveValue("")
   await noCredentials(page)
 })
+
+async function holdTeamRead(page: Page, path: string) {
+  const started = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>()
+  await page.route(path, async route => {
+    if (route.request().method() !== "GET") return route.continue()
+    started.resolve()
+    await resume.promise
+    await route.continue()
+  })
+  return { started: started.promise, resume: resume.resolve }
+}
+
+test("a reconnecting administrator must confirm both the account and the invitation before seeing its code again", async ({ page, context }) => {
+  const f = await setup()
+  const helper = await f.member("Second administrator")
+  await f.owner.edit(helper.member.id, {}, { role: "admin" })
+  await page.setViewportSize({ width: 320, height: 568 })
+  await page.goto(f.base)
+  await login(page, helper.key)
+  await button(page, "Manage members").click()
+  await button(page, "Invite member").click()
+  await field(page, "Invited name").fill("Private recipient")
+  await field(page, "Your member key").fill(helper.key)
+  await confirm(page, "Invite member")
+  const code = field(page, "Invitation code")
+  const first = await code.inputValue()
+  const person = (await f.owner.call("admin/members?q=recipient")).items[0]
+  await button(page, "Show key").click()
+  await context.setOffline(true)
+  await expect(page.getByText(/Connection lost/)).toBeVisible()
+  await expect(page.getByText(/Keep this page open/)).toBeVisible()
+  await expect(code).toHaveCount(0)
+  await expect(page.locator("body")).not.toContainText("Private recipient")
+  const account = await holdTeamRead(page, f.api + "me")
+  const ticket = await holdTeamRead(page, f.api + "admin/members/" + person.id)
+  try {
+    await context.setOffline(false)
+    await account.started
+    await expect(code).toHaveCount(0)
+    await expect(page.getByText(/Keep this page open/)).toBeVisible()
+    account.resume()
+    await ticket.started
+    await expect(code).toHaveCount(0)
+  } finally { account.resume(); ticket.resume() }
+  expect(await code.inputValue() === first).toBe(true)
+  await expect(code).toHaveAttribute("type", "password")
+  await context.setOffline(true)
+  await expect(code).toHaveCount(0)
+  await f.owner.edit(helper.member.id, {}, { role: "member" })
+  await context.setOffline(false)
+  await expect(field(page, "Member login key")).toBeVisible({ timeout: 12000 })
+  await login(page, helper.key)
+  await expect(button(page, "Manage members")).toHaveCount(0)
+  await expect(code).toHaveCount(0)
+  await expect(page.locator("body")).not.toContainText("Private recipient")
+  await noCredentials(page)
+})
+
+test("losing the connection hides admin data and clears proof while preserving a pending grant edit", async ({ page, context }) => {
+  const f = await setup()
+  await f.project("Grant preview")
+  const helper = await f.member("Delegate")
+  const target = await f.member("Grant target")
+  await f.owner.edit(helper.member.id, {}, { role: "admin" })
+  await page.goto(f.base)
+  await login(page, helper.key)
+  await button(page, "Manage members").click()
+  await page.getByRole("button", { name: /Grant target/ }).first().click()
+  const launch = dialog(page).getByRole("checkbox", { name: "Start sessions", exact: true })
+  await launch.check()
+  await confirm(page, "Review changes")
+  const proof = field(page, "Your member key")
+  await proof.fill(helper.key)
+  await expect(button(page, "Apply changes")).toBeEnabled()
+  await context.setOffline(true)
+  await expect(page.getByText(/Connection lost/)).toBeVisible()
+  await expect(dialog(page)).toHaveCount(0)
+  await expect(proof).toHaveCount(0)
+  await expect(page.locator("body")).not.toContainText(/Grant target|Grant preview/)
+  await expect(button(page, "Invite member")).toHaveCount(0)
+  await context.setOffline(false)
+  await expect(launch).toBeChecked({ timeout: 12000 })
+  await confirm(page, "Review changes")
+  await expect(proof).toHaveValue("")
+  await proof.fill(helper.key)
+  await expect(button(page, "Apply changes")).toBeEnabled()
+  const submit = button(page, "Apply changes")
+  const location = await submit.boundingBox()
+  const updates = await holdTeamRead(page, f.api + "admin/members**")
+  const writes: string[] = []
+  page.on("request", req => { if (req.method() === "PATCH") writes.push(req.url()) })
+  try {
+    await f.owner.edit(target.member.id, {}, { active: false })
+    await updates.started
+    await expect(submit).toBeDisabled()
+    await expect(submit).toHaveAttribute("aria-busy", "true")
+    expect(await submit.boundingBox()).toEqual(location)
+    await proof.press("Enter")
+    expect(writes).toEqual([])
+  } finally { updates.resume() }
+  await expect(dialog(page).getByRole("alert")).toContainText("The server changed")
+  await expect(proof).toHaveCount(0)
+  await expect(button(page, "Apply changes")).toBeDisabled()
+  await context.setOffline(true)
+  await expect(page.locator("body")).not.toContainText(/Grant target|Grant preview/)
+  await f.owner.edit(helper.member.id, {}, { role: "member" })
+  await context.setOffline(false)
+  await expect(field(page, "Member login key")).toBeVisible({ timeout: 12000 })
+  await noCredentials(page)
+})
+
+test("an unconfirmed invitation keeps its operation and recipient across disconnection without retaining administrator proof", async ({ page, context }) => {
+  const f = await setup()
+  const requests: string[] = []
+  await page.route(f.api + "admin/invitations", async route => {
+    requests.push(route.request().postDataJSON().operationId)
+    const response = await route.fetch()
+    if (requests.length === 1) return route.abort("failed")
+    await route.fulfill({ response })
+  })
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await button(page, "Manage members").click()
+  await button(page, "Invite member").click()
+  const proof = field(page, "Your member key")
+  await field(page, "Invited name").fill("Unconfirmed recipient")
+  await proof.fill(f.owner.key)
+  await confirm(page, "Invite member")
+  await expect(dialog(page)).toContainText("Retry will submit this request only")
+  await proof.fill(f.owner.key)
+  await context.setOffline(true)
+  await expect(page.getByText(/Connection lost/)).toBeVisible()
+  await expect(dialog(page)).toHaveCount(0)
+  await expect(proof).toHaveCount(0)
+  await context.setOffline(false)
+  await expect(field(page, "Invited name")).toHaveValue("Unconfirmed recipient", { timeout: 12000 })
+  await expect(field(page, "Invited name")).toBeDisabled()
+  await expect(proof).toHaveValue("")
+  await expect(dialog(page).getByRole("button", { name: "Retry" })).toBeDisabled()
+  expect(requests).toHaveLength(1)
+  await proof.fill(f.owner.key)
+  await confirm(page, "Retry")
+  await expect(dialog(page)).toContainText("The original invitation code is only shown once")
+  await expect(field(page, "Invitation code")).toHaveCount(0)
+  expect(requests).toHaveLength(2)
+  expect(new Set(requests).size).toBe(1)
+  expect((await f.owner.call("admin/members?q=Unconfirmed")).items).toHaveLength(1)
+  await noCredentials(page)
+})
+
+test("the device confirmation cannot act on a login that signed out during a slow refresh", async ({ page }) => {
+  const f = await setup()
+  const member = await f.member("Device reader")
+  await page.goto(f.base)
+  await login(page, member.key)
+  await button(page, "Signed-in devices").click()
+  await confirm(page, "Sign out")
+  const proof = field(page, "Your member key")
+  await proof.fill(member.key)
+  await expect(button(page, "Sign out device")).toBeEnabled()
+  const update = await holdTeamRead(page, f.api + "me/sessions")
+  try {
+    await member.call("auth/session", {}, 200, "DELETE")
+    await update.started
+    await expect(button(page, "Sign out device")).toBeDisabled()
+    await expect(proof).toHaveCount(0)
+    await expect(dialog(page).locator(".pt-login-item")).toHaveCount(0)
+  } finally { update.resume() }
+  await expect(dialog(page).locator(".pt-login-item")).toHaveCount(1)
+  await expect(dialog(page)).toContainText("This device")
+  await expect(dialog(page).getByRole("alert")).toHaveCount(0)
+  await noCredentials(page)
+})
+
+test("a device code stays hidden after a failed account check and retires when replaced during disconnection", async ({ page, context }) => {
+  const f = await setup()
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await button(page, "Set up projects").click()
+  await field(page, "Device name").fill("Office")
+  await field(page, "Project name").fill("Milestone")
+  await field(page, "Your member key").fill(f.owner.key)
+  await confirm(page, "Register project")
+  const code = field(page, "Enrollment code")
+  const initial = await code.inputValue()
+  const project = (await f.owner.call("admin/projects")).items[0]
+  const path = "admin/projects/" + project.id
+  await button(page, "Device setup command").click()
+  await expect(dialog(page).locator(".pt-enroll-command")).toBeVisible()
+  await context.setOffline(true)
+  await expect(page.getByText(/Keep this page open/)).toBeVisible()
+  await expect(page.locator(".pt-enroll-command")).toHaveCount(0)
+  await expect(page.locator("body")).not.toContainText("Milestone")
+  await page.route(f.api + "me", route => route.abort("failed"), { times: 2 })
+  await context.setOffline(false)
+  const banner = page.locator(".pt-banner")
+  await expect(banner).toContainText("Cannot reach the team service", { timeout: 12000 })
+  await expect(code).toHaveCount(0)
+  const status = await holdTeamRead(page, f.api + path)
+  try {
+    await banner.getByRole("button", { name: "Retry" }).click()
+    await status.started
+    await expect(code).toHaveCount(0)
+    await expect(button(page, "Device setup command")).toHaveCount(0)
+  } finally { status.resume() }
+  expect(await code.inputValue() === initial).toBe(true)
+  await context.setOffline(true)
+  await expect(code).toHaveCount(0)
+  await f.owner.call(path + "/enrollments", { ...await f.owner.guard(), projectRevision: 1 })
+  await context.setOffline(false)
+  await expect(dialog(page)).toContainText("This enrollment code is no longer valid", { timeout: 12000 })
+  await expect(code).toHaveCount(0)
+  await expect(button(page, "Device setup command")).toHaveCount(0)
+  await noCredentials(page)
+})
+
+test("a project owner change waits for the latest access list and cannot use proof after the choice becomes stale", async ({ page }) => {
+  const f = await setup()
+  const project = await f.project("Owner review")
+  const target = await f.member("Candidate")
+  await f.owner.edit(target.member.id, { [project.id]: 1 })
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await button(page, "Manage members").click()
+  await button(page, "Projects").click()
+  await page.getByRole("button", { name: /Project access.*Owner review/ }).click()
+  await dialog(page).getByRole("radio", { name: /Candidate/ }).check()
+  await field(page, "Your member key").fill(f.owner.key)
+  await expect(button(page, "Save")).toBeEnabled()
+  const updates = await holdTeamRead(page, f.api + "admin/projects**")
+  try {
+    await f.owner.edit(target.member.id, { [project.id]: 0 })
+    await updates.started
+    await expect(button(page, "Save")).toBeDisabled()
+    await expect(dialog(page).getByRole("radio", { name: /Candidate/ })).toBeDisabled()
+  } finally { updates.resume() }
+  await expect(dialog(page).getByRole("alert")).toContainText("The server changed")
+  await expect(field(page, "Your member key")).toHaveCount(0)
+  await expect(button(page, "Save")).toBeDisabled()
+  expect((await f.owner.call("projects/" + project.id)).project.owner.id).toBe(f.owner.member.id)
+  await noCredentials(page)
+})
+
+test("a missing reset or registration response requires checking the affected record before issuing another code", async ({ page }) => {
+  const f = await setup()
+  const member = await f.member("Remove old key")
+  const committed: string[] = []
+  const lose = async (path: string) => {
+    await page.route(f.api + path, async route => {
+      if (route.request().method() !== "POST" || committed.includes(path)) return route.continue()
+      const response = await route.fetch()
+      expect(response.status()).toBe(200)
+      committed.push(path)
+      await route.abort("failed")
+    })
+  }
+  await lose("admin/members/" + member.member.id + "/invitations")
+  await lose("admin/projects")
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await button(page, "Manage members").click()
+  await button(page, "Reset login key").click()
+  await field(page, "Your member key").fill(f.owner.key)
+  await confirm(page, "Reset login key")
+  await expect(dialog(page).getByRole("alert")).toContainText("No invitation code was received")
+  await expect(dialog(page).getByRole("button", { name: "Reset login key" })).toBeDisabled()
+  await expect(field(page, "Your member key")).toHaveCount(0)
+  await expect(field(page, "Invitation code")).toHaveCount(0)
+  await confirm(page, "Cancel")
+  expect((await f.owner.call("admin/members/" + member.member.id)).member.activated).toBe(false)
+  await member.call("me", undefined, 401)
+  await button(page, "New invitation").click()
+  await field(page, "Your member key").fill(f.owner.key)
+  await confirm(page, "New invitation")
+  await expect(field(page, "Invitation code")).toBeVisible()
+  await confirm(page, "Done")
+  await button(page, "Projects").click()
+  await button(page, "Register project").click()
+  await field(page, "Device name").fill("Studio")
+  await field(page, "Project name").fill("Milestones")
+  await field(page, "Your member key").fill(f.owner.key)
+  await confirm(page, "Register project")
+  await expect(dialog(page).getByRole("alert")).toContainText("No enrollment code was received")
+  await expect(field(page, "Enrollment code")).toHaveCount(0)
+  await expect(dialog(page).getByRole("button", { name: "Register project" })).toBeDisabled()
+  await confirm(page, "Cancel")
+  expect((await f.owner.call("admin/projects")).items).toHaveLength(1)
+  await button(page, "New enrollment code").click()
+  await field(page, "Your member key").fill(f.owner.key)
+  await confirm(page, "New enrollment code")
+  await expect(field(page, "Enrollment code")).toBeVisible()
+  expect(committed).toHaveLength(2)
+  await noCredentials(page)
+})
+
+for (const removal of ["session", "project"] as const) {
+  test(`a phone hides an unavailable ${removal} on reconnection before directory reads finish`, async ({ page, context }) => {
+    const f = await setup()
+    const p = await f.project("Original")
+    const keep = removal === "session" ? p : await f.project("Other device")
+    const member = await f.member("Writer")
+    await f.owner.edit(member.member.id, { [p.id]: 3, [keep.id]: 3 })
+    await f.owner.start(keep.id, { title: "Remaining" })
+    const thread = await f.owner.start(p.id, { title: "Removed" })
+    const host = await f.connect(p.key, true)
+    const task = await f.owner.submit(thread.id, { message: "A shared question" })
+    await host.wait("offer")
+    host.send({ type: "claim", taskId: task.id })
+    await host.wait("run")
+    host.send({ type: "result", taskId: task.id, state: "done", text: "Previously shared answer" })
+    await host.wait("settled")
+
+    await page.setViewportSize({ width: 360, height: 640 })
+    await page.goto(f.base)
+    await login(page, member.key)
+    const open = (label: string) => page.getByRole("button", { name: new RegExp(label) }).click()
+    await open(keep.device)
+    await button(page, "Remaining").click()
+    const message = field(page, "Message")
+    await message.fill("Independent draft")
+    await button(page, "Back").click()
+    if (removal === "project") {
+      await button(page, "Back").click()
+      await open(p.device)
+    }
+    await button(page, "Removed").click()
+    const answer = page.getByText("Previously shared answer", { exact: true })
+    await expect(answer).toBeVisible()
+    await message.fill("Obsolete draft")
+    await context.setOffline(true)
+    const offline = page.getByText(/Connection lost/)
+    await expect(offline).toBeVisible()
+    if (removal === "session") await f.owner.remove(thread.id)
+    else await f.owner.call("admin/projects/" + p.id, {
+      ...await f.owner.guard(), projectRevision: p.revision,
+    }, 200, "DELETE")
+
+    // Only the live subscription can establish availability while HTTP is stalled.
+    const gate = await holdTeamRead(page, f.api + "**")
+    try {
+      await context.setOffline(false)
+      await gate.started
+      await expect(offline).toHaveCount(0)
+      await expect(answer).toHaveCount(0)
+      await expect(message).toHaveCount(0)
+      await expect(page.getByText("Removed", { exact: true })).toHaveCount(0)
+      if (removal === "project") await expect(page.getByRole("heading", { name: "Shared projects" })).toBeVisible()
+      await button(page, "Sign out").click()
+      await expect(dialog(page).locator(".pt-count")).toHaveText("1")
+      await confirm(page, "Cancel")
+    } finally { gate.resume() }
+    if (removal === "project") await open(keep.device)
+    await button(page, "Remaining").click()
+    await expect(message).toHaveValue("Independent draft")
+  })
+}
+
+for (const newer of ["session", "grant"] as const) {
+  test(`a delayed negative subscription cannot clear a newer ${newer}`, async ({ page, context }) => {
+    const f = await setup()
+    const p = await f.project("Studio")
+    const old = await f.owner.start(p.id, { title: "Original session" })
+    await f.owner.start(p.id, { title: "Other session" })
+    // Delay the real server replies in order. The browser can send a newer
+    // subscription before receiving the answer to its automatic resume.
+    let connections = 0, resumed = 0, held = false
+    const replies: (() => void)[] = []
+    await page.routeWebSocket("**/team/v2/events", client => {
+      connections++
+      const server = client.connectToServer()
+      server.onMessage(raw => {
+        const frame = JSON.parse(String(raw))
+        if (frame.type === "subscribed" && !frame.available && frame.threadId === old.id) {
+          resumed = connections
+          held = true
+        }
+        if (!held) return client.send(raw)
+        replies.push(() => client.send(raw))
+        if (frame.type === "subscribed" && frame.available) {
+          held = false
+          for (const send of replies.splice(0)) send()
+        }
+      })
+    })
+    await page.goto(f.base)
+    await login(page, f.owner.key)
+    const open = () => page.getByRole("button", { name: /Studio/ }).click()
+    await open()
+    const message = field(page, "Message")
+    await button(page, "Other session").click()
+    await message.fill("Keep this draft")
+    await button(page, "Original session").click()
+    await message.fill("Obsolete draft")
+    await context.setOffline(true)
+    await expect(page.getByText(/Connection lost/)).toBeVisible()
+    const project = f.api + "projects/" + p.id
+    if (newer === "session") {
+      await f.owner.remove(old.id)
+      let failures = 0
+      await page.route(project, async route => {
+        await route.abort("failed")
+        failures++
+      }, { times: 2 })
+      await context.setOffline(false)
+      await expect.poll(() => held).toBe(true)
+      await button(page, "Other session").click()
+      // The other draft must survive a temporary failure fetching the
+      // still-authorized project, including the subsequent manual retry.
+      const retry = page.locator(".pt-banner").getByRole("button", { name: "Retry" })
+      await expect.poll(() => failures).toBe(2)
+      await expect(page.getByText(/Connection lost/)).toHaveCount(0)
+      await expect(retry).toBeVisible()
+      await expect(message).toHaveValue("Keep this draft")
+      await retry.click()
+      await expect(retry).toHaveCount(0)
+      await expect(message).toHaveValue("Keep this draft")
+    } else {
+      const ticket = await f.owner.call("admin/projects/" + p.id + "/replacements", {
+        ...await f.owner.guard(), projectRevision: p.revision,
+      })
+      await context.setOffline(false)
+      await expect.poll(() => held).toBe(true)
+      await f.enroll({ projectId: p.id, code: ticket.code, approval: false, grantOwner: true })
+      const gate = await holdTeamRead(page, project)
+      try {
+        // Opening Devices changes the watch ID but keeps both resource IDs.
+        await button(page, "Signed-in devices").click()
+        await expect(dialog(page)).toContainText("This device")
+        await expect(page.locator(".pt-conversation")).toHaveCount(1)
+      } finally { gate.resume() }
+      await confirm(page, "Close")
+      // The current project revision then invalidates the prior host's drafts.
+      await open()
+      await button(page, "Original session").click()
+      await expect(message).toHaveValue("")
+      await message.fill("New host draft")
+      await button(page, "Other session").click()
+      await expect(message).toHaveValue("")
+      await button(page, "Original session").click()
+      await expect(message).toHaveValue("New host draft")
+    }
+    expect(held).toBe(false)
+    expect(connections).toBe(resumed)
+  })
+}

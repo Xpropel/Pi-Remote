@@ -4654,7 +4654,8 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
     return beginHarness("cwd", cwd, { cwd })
   }, [beginHarness, setLazySelection])
 
-  const { createPairCode, revokeDevice, approvePairLink } = useRelayDeviceAdmin({
+  const { createPairCode, cancelPairCode, pairingTicket, pairingBusy, revokeDevice, approvePairLink } = useRelayDeviceAdmin({
+    grant: viewerGrant, grantRef, devicesRef, mutate: dataClient.mutate,
     loginId, loginSession, channel, setAdminToken, authedRef, serverRef, adminTokenRef,
     pairLookupStashRef, identityCoreRef,
   })
@@ -4987,7 +4988,7 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
     enableSession,
     refreshSessions,
     createSession, cancelSessionStart,
-    createPairCode,
+    createPairCode, cancelPairCode, pairingTicket, pairingBusy,
     revokeDevice,
     lookupPairLink,
     approvePairLink,

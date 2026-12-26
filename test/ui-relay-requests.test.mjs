@@ -620,7 +620,7 @@ test("interrupted writes stay uncertain unless the relay proves the message was 
   const device = channel.deviceCommand("d", "harness_start", {}, 1_000, "lost")
   channel.accepted(initial.sent.at(-1).id, 300)
   const read = channel.deviceCommand("d", "get_host_diag", {}, 1_000, "lost")
-  const raw = channel.raw({ type: "device_revoke", deviceId: "d" })
+  const raw = channel.raw({ type: "viewer_revoke", viewerId: "d" })
   const prompt = channel.command("chat", "prompt", { message: "sample", cid: "once" })
   const id = initial.sent.at(-1).id
   const update = channel.command("chat", "set_session_name", {})

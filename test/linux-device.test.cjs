@@ -1,3 +1,4 @@
+const { issuePairing, revokeRegistration } = require("./helpers/device-admin.cjs");
 // Linux device (server-style, deploy/README.md): command behavior of deploy/linux/device.cjs --
 // .env generation, root blocking, tmux arg shapes, window start/stop and failure capture, pi session listing;
 // pairing and doctor run against a real in-process relay; push.sh arg validation and running the
@@ -568,8 +569,8 @@ test("pair and doctor (real in-process relay): device.sh pair registers identity
   };
   viewer.send(JSON.stringify({ type: "auth", role: "viewer", token: "vt", proto: 5, caps: ["err.v5", "device.token"] }));
   await take((f) => f.type === "auth_result" && f.ok);
-  viewer.send(JSON.stringify({ type: "pair_create", id: "pc1", name: "Cloud Server", adminToken: ADMIN_TOKEN }));
-  const code = (await take((f) => f.type === "ack" && f.id === "pc1")).data.code;
+  viewer.send(JSON.stringify(issuePairing(relay, "pc1", ADMIN_TOKEN, { name: "Cloud Server" })));
+  const code = (await take((f) => f.type === "result" && f.id === "pc1")).data.code;
 
   fakePi(path.join(box.home, ".local", "bin", "pi"));
   const relayUrl = `ws://127.0.0.1:${relay.localPort}`;
@@ -626,8 +627,8 @@ test("pair and doctor (real in-process relay): device.sh pair registers identity
     assert.equal(attach.loadDeviceKeys(keyFile).deviceId, saved.PI_REMOTE_DEVICE_ID);
   }
 
-  viewer.send(JSON.stringify({ type: "device_revoke", id: "rv1", deviceId: saved.PI_REMOTE_DEVICE_ID, adminToken: ADMIN_TOKEN }));
-  await take((f) => f.type === "ack" && f.id === "rv1");
+  viewer.send(JSON.stringify(revokeRegistration(relay, "rv1", ADMIN_TOKEN, saved.PI_REMOTE_DEVICE_ID)));
+  await take((f) => f.type === "result" && f.id === "rv1");
   const revoked = ctxFor(box, { env });
   assert.equal(await device.main(["doctor"], revoked.ctx), 1);
   assert.match(revoked.text(), /^\[fail\] This device was revoked in the web UI/m);

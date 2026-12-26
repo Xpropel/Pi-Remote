@@ -1,4 +1,5 @@
 "use strict";
+const { issuePairing } = require("./helpers/device-admin.cjs");
 /**
  * Crypto Phase 2 - viewer identity (design A sections 3.2-3.5 / 7), relay side, e2e:
  *   viewer key registration + tokenless challenge-response login, forged signature and
@@ -190,9 +191,9 @@ test("adminSig dual track: admin viewer signs management frames; bad sig and non
   t.after(() => va.close());
 
   const proof = (adminBy = "viewer-admin") => ({ adminBy, adminTs: Date.now(), adminNonce: crypto.randomUUID() });
-  const frame = { type: "pair_create", id: "pc-sig-1", name: "via sig", ...proof() };
+  const frame = { ...issuePairing(relay, "pc-sig-1", undefined, { name: "via sig" }), ...proof() };
   va.send({ ...frame, adminSig: adminSign(frame, adminKeys) });
-  const ack = await va.type("ack", (f) => f.id === "pc-sig-1");
+  const ack = await va.type("result", (f) => f.id === "pc-sig-1");
   assert.equal(ack.ok, true, JSON.stringify(ack));
   assert.ok(ack.data.code, "a pair code must be issued");
 
@@ -200,9 +201,9 @@ test("adminSig dual track: admin viewer signs management frames; bad sig and non
   // any id exists; the transports (channel.raw / requestViewerList) stamp the
   // request id on afterwards. The relay must still verify the signature --
   // the id is a transport correlation handle, not signed intent.
-  const preId = { type: "pair_create", name: "signed before transport id", ...proof() };
+  const preId = { ...issuePairing(relay, undefined, undefined, { name: "signed before transport id" }), ...proof() };
   va.send({ ...preId, id: "pc-sig-1b", adminSig: adminSign(preId, adminKeys) });
-  const ackT = await va.type("ack", (f) => f.id === "pc-sig-1b");
+  const ackT = await va.type("result", (f) => f.id === "pc-sig-1b");
   assert.equal(ackT.ok, true, JSON.stringify(ackT));
   assert.ok(ackT.data.code, "a pair code must be issued");
 
@@ -215,21 +216,21 @@ test("adminSig dual track: admin viewer signs management frames; bad sig and non
 
   // Only the id sits outside the signature: a signature made over different
   // signed content (another name) is still rejected.
-  const tampered = { type: "pair_create", id: "pc-sig-2", name: "real", ...proof() };
-  const sigForOther = adminSign({ ...tampered, name: "other" }, adminKeys);
+  const tampered = { ...issuePairing(relay, "pc-sig-2", undefined, { name: "real" }), ...proof() };
+  const sigForOther = adminSign({ ...tampered, params: { ...tampered.params, name: "other" } }, adminKeys);
   va.send({ ...tampered, adminSig: sigForOther });
-  const bad = await va.type("ack", (f) => f.id === "pc-sig-2");
+  const bad = await va.type("result", (f) => f.id === "pc-sig-2");
   assert.equal(bad.ok, false);
-  assert.equal(bad.code, "admin_required");
+  assert.equal(bad.error.code, "admin_required");
 
   // A non-admin viewer's perfectly valid signature is still not an admin proof.
   const { conn: vp } = await viewerKeyAuth(relay, "viewer-plain", plainKeys);
   t.after(() => vp.close());
-  const frame2 = { type: "pair_create", id: "pc-sig-3", ...proof("viewer-plain") };
+  const frame2 = { ...issuePairing(relay, "pc-sig-3", undefined), ...proof("viewer-plain") };
   vp.send({ ...frame2, adminSig: adminSign(frame2, plainKeys) });
-  const denied = await vp.type("ack", (f) => f.id === "pc-sig-3");
+  const denied = await vp.type("result", (f) => f.id === "pc-sig-3");
   assert.equal(denied.ok, false);
-  assert.equal(denied.code, "admin_required");
+  assert.equal(denied.error.code, "admin_required");
 
   // viewer_revoke via adminSig also works (revoking the plain viewer). The signer is
   // named by adminBy: on this frame viewerId is the revocation target, not the signer.
@@ -754,8 +755,8 @@ test("a paired AttachController commits a sealed MCP field, checks concurrent ed
   });
   const { conn: admin } = await authedViewer(relay);
   t.after(() => admin.close());
-  admin.send({ type: "pair_create", id: "pair-workstation", adminToken: ADMIN_TOKEN });
-  const code = (await admin.type("ack", f => f.id === "pair-workstation")).data.code;
+  admin.send(issuePairing(relay, "pair-workstation", ADMIN_TOKEN));
+  const code = (await admin.type("result", f => f.id === "pair-workstation")).data.code;
   const env = { HOME: dir, PI_CODING_AGENT_DIR: profile, PI_OFFLINE: "1" };
   const relayUrl = "ws://127.0.0.1:" + relay.localPort;
   const status = await attach.pairMain({ pair: code, relay: relayUrl }, envPath, {
@@ -1157,3 +1158,38 @@ test("a temporarily unreadable viewer roster requests retry, preserves identity 
   t.after(() => resumed.conn.close());
   assert.equal(resumed.result.ok, true, "storage faults cannot lock out the correct viewer");
 });
+
+for (const action of ["demote", "revoke"]) {
+  test("pending device codes follow an administrator's saved role on " + action, async t => {
+    const relay = await boot();
+    t.after(() => relay.close());
+    const { conn: admin } = await authedViewer(relay);
+    t.after(() => admin.close());
+    const viewerId = "delegated-device-admin", keys = genViewerKeys();
+    assert.ok((await registerViewer(admin, { viewerId, keys, admin: true, id: "enroll" })).ok);
+    const { conn } = await viewerKeyAuth(relay, viewerId, keys);
+    t.after(() => conn.close());
+    const frame = { ...issuePairing(relay, "new"), adminBy: viewerId, adminTs: Date.now(), adminNonce: crypto.randomUUID() };
+    conn.send({ ...frame, adminSig: adminSign(frame, keys) });
+    const own = await conn.type("result", f => f.id === "new");
+    assert.ok(own.ok);
+    admin.send(issuePairing(relay, "independent", ADMIN_TOKEN));
+    const other = await admin.type("result", f => f.id === "independent");
+    if (action === "demote") {
+      assert.ok((await registerViewer(admin, { viewerId, keys, admin: false, id: action })).ok);
+      await conn.type("update", f => f.op === "viewer.access" && !f.data.viewerAdmin);
+    } else {
+      admin.send({ type: "viewer_revoke", id: action, adminToken: ADMIN_TOKEN, viewerId });
+      assert.ok((await admin.type("ack", f => f.id === action)).ok);
+    }
+    const use = async offer => {
+      const pc = client(relay.localPort);
+      t.after(() => pc.close());
+      await pc.opened;
+      pc.send({ type: "pair", proto: 5, code: offer.data.code, device: { name: "Test", platform: "linux" } });
+      return pc.type("pair_result");
+    };
+    assert.equal((await use(own)).code, "pair_invalid");
+    assert.equal((await use(other)).ok, true);
+  });
+}

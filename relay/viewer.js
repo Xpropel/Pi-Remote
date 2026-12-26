@@ -16,13 +16,14 @@ const { RELAY_CAPS, hasCap, parseHello, rejectIncompatible, singleCredential, he
 const { PrefsStore, cleanPrefsSubset, PREFS_EDIT_RE } = require("./prefs");
 const { createViewerBudget, installViewerFlow } = require("./viewerFlow");
 const { attachCommon, keepalive } = require("./conn");
-const { PAIR_CODES_MAX, newPairCode, formatPairCode, normalizePairCode, pairCheckDigits, pairCheckDigitsV2, pairSourceBlocked, notePairFailure, requestSource, b64buf, authPayload, p256PubKey, verifyP256, cleanViewerPubKeys } = require("./pairing");
+const { normalizePairCode, pairCheckDigits, pairCheckDigitsV2, pairSourceBlocked, notePairFailure, requestSource, b64buf, authPayload, p256PubKey, verifyP256, cleanViewerPubKeys } = require("./pairing");
 const { createAdminGate, createAuthThrottle } = require("./viewerAuth");
 const { ackTrackerOf } = require("./acktrack");
 const { validPromptArgs } = require("./promptArgs");
 const { commandTimeoutMs, MESSAGE_COMMANDS, DEVICE_COMMANDS, ROOM_COMMANDS, MUTATING_ROOM_COMMANDS, ADMIN_ONLY_COMMANDS, DEVICE_ERRORS, HARNESS_BUSY, HARNESS_ARGS, COMMAND_RECONCILE_GRACE_MS, finishWaiter, settleEntry, armWaiter, pruneDedupe, dedupeKeyOf } = require("./commands");
 const { MAX_DEVICE_NAME, UNREGISTERED_DEVICE, normPath, cwdAllowed, underRoots, boundAccount } = require("./devices");
 const { ViewerQueries } = require("./api/queries");
+const { DeviceAdmin } = require("./api/deviceAdmin");
 const { roomSwitch } = require("./api/sessionFiles");
 const { coldTarget } = require("./transcriptTarget");
 const { checkRoom, deviceFileTarget } = require("./fileTarget");
@@ -183,6 +184,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     }
   };
 
+  const deviceAdmin = new DeviceAdmin(relayContext, expirePendingPair);
   const { rejectAdminAny, adminProblem } = createAdminGate(config, viewerRowSafe);
   /** Server-side remote execution policy gate (frontends cannot override). */
   const SHELL_GATED_COMMANDS = new Set(["shell_open", "shell_input", "shell_resize"]);
@@ -999,7 +1001,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
           case "query":
           case "cancel": {
             queries ??= new ViewerQueries(socket, {
-              rooms, devices, config, index, store, controllers, adminProblem, usage: relayContext.usage,
+              rooms, devices, config, index, store, controllers, adminProblem, deviceAdmin, usage: relayContext.usage,
               host: relayContext.host, operations: relayContext.operations,
             });
             socket._dataQueries = queries;
@@ -1512,41 +1514,6 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             }
             break;
           }
-          case "pair_create": {
-            // Admin-gated pairing code creation (never logs the code itself)
-            if (rejectAdminAny(socket, frame)) break;
-            const origId = frame.id ? String(frame.id) : null;
-            const now = Date.now();
-            for (const [code, pairEntry] of relayContext.pairCodes) {
-              if (pairEntry.expiresAt <= now) {
-                relayContext.pairCodes.delete(code);
-                expirePendingPair(pairEntry);
-              }
-            }
-            const track = hasCap(socket, "device.pair-status");
-            if (track && typeof frame.replacePairRef === "string" && frame.replacePairRef) {
-              for (const [old, item] of relayContext.pairCodes) {
-                if (!item.pending && item.pairRef === frame.replacePairRef && item.accountId === viewerAccount()) {
-                  relayContext.pairCodes.delete(old);
-                  break;
-                }
-              }
-            }
-            if (relayContext.pairCodes.size >= PAIR_CODES_MAX) {
-              send(socket, ackFrame(origId, false, { error: "Too many unused pairing codes. Wait for older codes to expire before generating a new one.", code: "rate_limited" }), config);
-              return;
-            }
-            const code = newPairCode(relayContext.pairCodes);
-            const name = typeof frame.name === "string" ? frame.name.trim().slice(0, MAX_DEVICE_NAME) : "";
-            const expiresAt = now + (config.pairCodeTtlMs || PROTOCOL.limits.pairCodeTtlMs);
-            // An independent, non-secret correlation ID. Neither the pairing code
-            // nor any derivative of it belongs in a roster or broadcast.
-            const receipt = track ? { pairRef: crypto.randomUUID() } : {};
-            relayContext.pairCodes.set(code, { accountId: normalizeAccount(config.accountId), name, expiresAt, ...receipt });
-            log("generated pairing code:", name || "-", "expiresAt", new Date(expiresAt).toISOString());
-            send(socket, ackFrame(origId, true, { data: { code: formatPairCode(code), expiresAt, ...receipt } }), config);
-            break;
-          }
           case "pair_lookup": {
             // QR link confirmation lookup: returns non-secret metadata only for live pending pair_request codes.
             const origId = frame.id ? String(frame.id) : null;
@@ -1654,50 +1621,6 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             send(socket, ackFrame(origId, true, { deviceId: issuedPair.deviceId, data: { deviceId: issuedPair.deviceId, name: entry.pending.device.name } }), config);
             break;
           }
-          case "device_revoke": {
-            // Admin-gated device revocation: rejects before checking device existence or revoking anything.
-            if (rejectAdminAny(socket, frame)) break;
-            const origId = frame.id ? String(frame.id) : null;
-            const deviceId = typeof frame.deviceId === "string" ? frame.deviceId.trim() : "";
-            if (!deviceId) {
-              send(socket, ackFrame(origId, false, { error: "Missing deviceId", code: "bad_args" }), config);
-              return;
-            }
-            const accountId = boundAccount(index, devices, deviceId, config.accountId);
-            if (accountId !== viewerAccount()) {
-              send(socket, ackFrame(origId, false, { error: DEVICE_ERRORS.no_device, code: "no_device", deviceId }), config);
-              return;
-            }
-            let revoked = 0;
-            try {
-              const known = devices.has(deviceId) || !!index.getDeviceRow(accountId, deviceId) || index.hasDeviceToken(accountId, deviceId);
-              if (!known) {
-                send(socket, ackFrame(origId, false, { error: DEVICE_ERRORS.no_device, code: "no_device", deviceId }), config);
-                return;
-              }
-              const row = index.getDeviceRow(accountId, deviceId);
-              const now = Date.now();
-              revoked = index.revokeDeviceTokens(accountId, deviceId, now, () => {
-                if (row?.keys?.sign?.pub && !row.keys.sign.revokedAt) {
-                  index.upsertDevice(accountId, {
-                    id: deviceId,
-                    keys: { ...row.keys, sign: { ...row.keys.sign, revokedAt: now } },
-                    pairRef: null,
-                  });
-                }
-              });
-            } catch (revokeError) {
-              log("failed to revoke device token:", deviceId, revokeError.message);
-              send(socket, ackFrame(origId, false, { error: "Revocation failed: unable to write token file", code: "server_error", deviceId }), config);
-              return;
-            }
-            relayContext.contentKeys.revoke("device", accountId, deviceId);
-            const closed = relayContext.dropDevice(deviceId);
-            log("revoked device:", accountId, deviceId, "tokensRevoked", revoked, "connectionsClosed", closed);
-            send(socket, ackFrame(origId, true, { deviceId, data: { revoked, closed } }), config);
-            rooms.broadcastRoomList();
-            break;
-          }
           case "viewer_register": {
             // Viewer identity registration (crypto Phase 2, design §3.2 / §7): first
             // registration is an admin operation on the dual-track gate. Keys may ride
@@ -1757,6 +1680,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             // save. Each privileged operation still checks the live roster.
             if (existingViewer && !existingViewer.revokedAt && (existingViewer.admin === true) !== viewerAdmin) {
               const accountId = viewerAccount();
+              if (!viewerAdmin) deviceAdmin.withdraw(accountId, viewerId);
               const change = { type: "update", op: "viewer.access", data: { accountId, viewerId, viewerAdmin } };
               for (const peer of rooms.viewers) {
                 const identity = peer._state;
@@ -1824,6 +1748,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
               send(socket, ackFrame(origId, false, { error: "Revocation failed: unable to write roster file", code: "server_error", viewerId }), config);
               return;
             }
+            deviceAdmin.withdraw(viewerAccount(), viewerId);
             relayContext.contentKeys.revoke("viewer", viewerAccount(), viewerId);
             let closed = 0;
             for (const viewerConnection of [...rooms.viewers]) {

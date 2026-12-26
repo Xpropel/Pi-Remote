@@ -162,6 +162,7 @@ function startRelay(overrides = {}, onFatalChannel) {
       cacheMaxBytes: config.cacheMaxBytes,
       flushIntervalMs: config.flushIntervalMs,
       persist: !!config.persistTranscripts,
+      prewarm: config.prewarm,
       maxRoomFileBytes: config.persistMaxRoomBytes,
     });
     rooms.cleanup = new MultiAccountCleanup(config.accountsDir, normalizeAccount(config.accountId));

@@ -26,6 +26,7 @@ import { isOwnSendAppended, lastKeyOf, newItemsAfter, PI_TRANSCRIPT_WINDOW, show
 import { FileRefOriginContext, PiTranscriptActionsContext, usePiTranscriptActions, type PiTranscriptActions } from "./actions"
 import { PiDiffCard } from "./PiDiffCard"
 import { PiProse } from "./PiProse"
+import { LiveReplyBody } from "./LiveReplyBody"
 import { PiReply } from "./PiReply"
 import { REPLY_SECTION_THRESHOLD } from "./replySections"
 import { PiSelectionToolbar } from "./PiSelectionToolbar"
@@ -369,6 +370,7 @@ function PiTranscriptLive(props: PiTranscriptProps) {
       earlierStatus={earlier ?? undefined}
       onShowNewer={showNewer}
       onRequestEarlier={requestEarlier}
+      beforeAppend={stick.beforeAppend}
       onOpenImage={props.onOpenImage}
     />
   )
@@ -382,7 +384,7 @@ function PiTranscriptLive(props: PiTranscriptProps) {
   return (
     <ChatColumn data-pi-part="transcript" data-variant="desktop" {...stickData} {...desktopColumn(layout)} className={className}>
       {content}
-      <PiSelectionToolbar containerRef={scrollerRef} onQuote={props.actions?.quoteSelection} />
+      <PiSelectionToolbar key={sessionKey} containerRef={scrollerRef} onQuote={props.actions?.quoteSelection} />
       <div ref={anchorRef} aria-hidden data-pi-part="stream-end" />
     </ChatColumn>
   )
@@ -405,6 +407,7 @@ interface TranscriptContentProps {
   newerStatus?: PiStreamTopLineItem
   onShowNewer?: () => void
   onRequestEarlier?: () => void
+  beforeAppend?: () => void
   /** Interactive: click handler for images (omitted in static mode). */
   onOpenImage?: PiOpenImage
 }
@@ -420,7 +423,7 @@ const TurnTextContext = createContext<boolean | null>(null)
 const Question = memo(PiUserTurn)
 
 /** Stream content (shared by static and interactive): top line -> "Show earlier N" -> turns -> running row. */
-function TranscriptContent({ src, items, hidden, nextPage, newer = 0, newerLabel, earlierStatus, newerStatus, onShowNewer, onShowEarlier, onRequestEarlier, onOpenImage: openImage }: TranscriptContentProps) {
+function TranscriptContent({ src, items, hidden, nextPage, newer = 0, newerLabel, earlierStatus, newerStatus, onShowNewer, onShowEarlier, onRequestEarlier, beforeAppend, onOpenImage: openImage }: TranscriptContentProps) {
   const {
     variant,
     density = "balanced",
@@ -500,6 +503,8 @@ function TranscriptContent({ src, items, hidden, nextPage, newer = 0, newerLabel
                   <ItemView
                     key={item.key}
                     item={item}
+                    scope={src.sessionKey}
+                    beforeAppend={beforeAppend}
                     variant={variant}
                     density={density}
                     open={open}
@@ -568,6 +573,8 @@ function SubagentRows({ subagents, now }: { subagents: readonly PiSubagent[]; no
 
 interface ItemViewProps {
   item: PiItem
+  scope?: string
+  beforeAppend?: () => void
   variant: "desktop" | "phone"
   density: PiDensity
   open: Set<string>
@@ -595,7 +602,7 @@ function Excerpt({ text }: { text: string }) {
  * - subagentSlot: non-null only on the first assistant message of an active turn (already updates every second for elapsed time);
  * - replyMeta: computed only for the last assistant reply, updating only on minute boundaries.
  */
-const ItemView = memo(function ItemView({ item, variant, density, open, fold, foldLong, subagentSlot, replyMeta, thinkingSince, showRetry, onOpenImage }: ItemViewProps) {
+const ItemView = memo(function ItemView({ item, scope, beforeAppend, variant, density, open, fold, foldLong, subagentSlot, replyMeta, thinkingSince, showRetry, onOpenImage }: ItemViewProps) {
   if ((item.kind === "custom" || item.kind === "summary" || item.kind === "bash") && item.truncated) {
     return (
       <div>
@@ -655,6 +662,8 @@ const ItemView = memo(function ItemView({ item, variant, density, open, fold, fo
       return (
         <AssistantView
           item={item}
+          scope={scope}
+          beforeAppend={beforeAppend}
           variant={variant}
           density={density}
           open={open}
@@ -703,6 +712,8 @@ function ReplyOrigin({ itemKey, blockIndex, children }: { itemKey: string; block
 
 function AssistantView({
   item,
+  scope,
+  beforeAppend,
   variant,
   density,
   open,
@@ -716,6 +727,7 @@ function AssistantView({
 }: Omit<ItemViewProps, "item"> & { item: PiAssistantItem }) {
   const phone = variant === "phone"
   const actions = usePiTranscriptActions()
+  const [keepOpening, onRead] = useState(false)
   const turnTextCtx = useContext(TurnTextContext)
   const turnHasText = !item.truncated && (turnTextCtx ?? item.blocks.some((b) => b.kind === "text" && b.text.trim().length > 0))
   const out: ReactNode[] = []
@@ -779,7 +791,7 @@ function AssistantView({
           {b.prose ? (
             <PiProse nodes={b.prose} fold={fold.has(key) ? { maxHeight } : undefined} />
           ) : i !== cutAt && !fold.has(key) && !foldLong && b.text.length > REPLY_SECTION_THRESHOLD ? (
-            <PiReply text={b.text} streaming={isLiveTail(blocks, i, item.live)} />
+            <PiReply text={b.text} streaming={isLiveTail(blocks, i, item.live)} keepOpening={keepOpening} />
           ) : (
             <PiProse
               markdown={b.text}
@@ -1001,7 +1013,7 @@ function AssistantView({
       ),
     )
   }
-  return <div data-pi-part="assistant">{out}</div>
+  return <LiveReplyBody item={item} scope={scope} beforeAppend={beforeAppend} onRead={onRead}>{out}</LiveReplyBody>
 }
 
 function mergeReads(summary: string, reads: number): string {

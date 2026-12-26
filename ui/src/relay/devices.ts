@@ -19,7 +19,6 @@ export const HARNESS_START_TIMEOUT_MS = 15_000
 export const DEVICE_COMMAND_TIMEOUT_MS = 35_000
 export const GET_SESSIONS_TIMEOUT_MS = 10_000
 /** Pairing code TTL (protocol/v5.json limits.pairCodeTtlMs): fallback countdown when relay omits expiresAt */
-export const PAIR_CODE_TTL_MS = 600_000
 
 export const COPY = {
   deviceOffline: t("Device not connected: open the attach window on your computer first"),
@@ -39,7 +38,7 @@ export const COPY = {
   snapshotPending: t("Loading sessions from local device…"),
   roomDown: t("This session has ended: local pi isn't running. You can still view history, but can't send messages."),
   pairExpired: t("Pairing code expired. Please generate a new one"),
-  pairHint: t("Pairing codes are valid for 10 minutes and can only be used once. After pairing, restart pi as prompted."),
+  pairHint: t("Use this code once. Closing the dialog hides the code. Cancel it to prevent pairing before it expires."),
   revokeExplain: t("Revoking this device disconnects it and disables its key and tokens. Pair it again to reconnect."),
   pairDone: t("Restart pi on that computer, then run deploy/attach.sh in the Pi-Remote directory (Windows: deploy\\attach.cmd) to open the connection window and bring the device online."),
 } as const
@@ -509,15 +508,9 @@ export function pairCommands(code: string): { platform: "windows" | "unix"; labe
   ]
 }
 
-/** Snapshot of each device's paired flag when generating a pairing code, to identify the newly paired device */
-export function pairBaseline(devices: Pick<Device, "id" | "paired">[]): Record<string, boolean> {
-  return Object.fromEntries(devices.map((device) => [device.id, device.paired]))
-}
-
-/** Newly paired device after generating a code: a newly appearing paired device or one transitioning from unpaired to paired.
- *  Re-pairing an already paired device keeps paired=true so cannot be detected here */
-export function newlyPaired<T extends Pick<Device, "id" | "paired">>(baseline: Record<string, boolean>, devices: T[]): T | null {
-  return devices.find((device) => device.paired && baseline[device.id] !== true) ?? null
+/** Scope both presses of a revoke control to one registration and login. */
+export function registrationTarget(owner: string, device: Pick<Device, "id" | "pairRef">): string {
+  return JSON.stringify([owner, device.id, device.pairRef ?? null])
 }
 
 /** Pairing code remaining time m:ss */

@@ -19,7 +19,7 @@ export const piScreen: PiScreenMeta = {
     "Relay lacks device.token capability (shows unsupported notice only)",
   ],
   notes:
-    "C05 G19. Token saved, valid pairing code (pair_create: 8-char code formatted as K7Q4-MX2P by formatPairCode, 9:12 remaining), waiting for new device; commands match pairCommands in relay/devices.ts (macOS / Linux: deploy/attach.sh --pair …; Windows: node deploy\\attach.cjs --pair …). Registered devices = MOCK_DEVICES. Desktop PiDialog 560 dimmed, phone full-height sheet. Inferred: full layout (Cursor has no pairing UI).",
+    "C05 G19. Token saved, valid pairing code (pairings.create: 8-char code formatted as K7Q4-MX2P by formatPairCode, 9:12 remaining), waiting for new device; commands match pairCommands in relay/devices.ts (macOS / Linux: deploy/attach.sh --pair …; Windows: node deploy\\attach.cjs --pair …). Registered devices = MOCK_DEVICES. Desktop PiDialog 560 dimmed, phone full-height sheet. Inferred: full layout (Cursor has no pairing UI).",
 }
 
 export default function Screen({ viewport, theme }: PiScreenProps) {

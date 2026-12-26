@@ -500,14 +500,14 @@ describe("Item 10: adminSig client-side replay protection", () => {
       sendAdminCommand: async (frame) => ({ viewerId: frame.viewerId, keyFp: "fp", admin: true }),
       requestViewerList: async () => [],
     })
-    const f1 = await core.signAdminFrame({ type: "pair_create" })
-    const f2 = await core.signAdminFrame({ type: "pair_create" })
+    const f1 = await core.signAdminFrame({ type: "mutation", op: "pairings.create" })
+    const f2 = await core.signAdminFrame({ type: "mutation", op: "pairings.create" })
     assert.equal(typeof f1.adminTs, "number")
     assert.match(f1.adminNonce, /^[0-9a-f]{32}$/)
     assert.notEqual(f1.adminNonce, f2.adminNonce)
     assert.notEqual(f1.adminSig, f2.adminSig)
 
-    const custom = await core.signAdminFrame({ type: "pair_create", adminTs: 1700000000000, adminNonce: "explicit-nonce-1234" })
+    const custom = await core.signAdminFrame({ type: "mutation", op: "pairings.create", adminTs: 1700000000000, adminNonce: "explicit-nonce-1234" })
     assert.equal(custom.adminTs, 1700000000000)
     assert.equal(custom.adminNonce, "explicit-nonce-1234")
   })

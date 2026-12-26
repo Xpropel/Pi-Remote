@@ -35,6 +35,10 @@ async function fixture(t, rows = range(4)) {
   const app = await openDataRelay({ persistTranscripts: true, prewarm: false })
   t.after(app.close)
   const { connect, relay } = app
+  assert.equal(relay.store.prewarm, false)
+  // Only count foreground reads below. The startup walk has a separate
+  // overlap test with both settings in store-directory.test.cjs.
+  await relay.store.prewarmReady()
   const pc = await connect([], "local")
   const device = { id: deviceId, name: "Studio", sessionAccess: "all", platform: "linux", requiresSealedContent: false }
   pc.send({ type: "device_register", device })

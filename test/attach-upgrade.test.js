@@ -1,4 +1,5 @@
 "use strict";
+const { issuePairing } = require("./helpers/device-admin.cjs");
 /**
  * Phase 4 K-1/K-2 (design ch. 3): the doctor authentication-posture section
  * and the one-command token-to-key upgrade (`attach --upgrade-to-key`).
@@ -108,8 +109,8 @@ async function createPairCode(relay, name) {
     await c.opened;
     c.send({ type: "auth", role: "viewer", proto: 5, token: VIEWER_TOKEN });
     assert.equal((await c.type("auth_result")).ok, true);
-    c.send({ type: "pair_create", id: "pc-upg", adminToken: ADMIN_TOKEN, name });
-    const ack = await c.type("ack", (f) => f.id === "pc-upg");
+    c.send(issuePairing(relay, "pc-upg", ADMIN_TOKEN, { name }));
+    const ack = await c.type("result", (f) => f.id === "pc-upg");
     assert.equal(ack.ok, true, JSON.stringify(ack));
     return ack.data.code;
   } finally {

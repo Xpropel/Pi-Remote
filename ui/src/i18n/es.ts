@@ -4185,5 +4185,18 @@ export const ES: Record<string, string> = {
   "There is no default team password. On a new device, use your saved member key.": "El equipo no tiene contraseña predeterminada. En un dispositivo nuevo, usa la clave de miembro que guardaste.",
   "After signing in, open Signed-in devices to sign out an old device.": "Tras iniciar sesión, abre «Dispositivos con sesión iniciada» para cerrar la sesión de un dispositivo anterior.",
   "If you lost your key, ask an administrator to reset it and send a new invitation. This signs you out on every device.": "Si has perdido la clave, pide a un administrador que la restablezca y te envíe otra invitación. Se cerrarán tus sesiones en todos los dispositivos.",
-  "If no administrator can sign in, use administrator recovery on the team server.": "Si ningún administrador puede iniciar sesión, usa la recuperación de administrador en el servidor del equipo."
+  "If no administrator can sign in, use administrator recovery on the team server.": "Si ningún administrador puede iniciar sesión, usa la recuperación de administrador en el servidor del equipo.",
+  "Keep this page open. The code is hidden until your access and the code are verified.": "Mantén esta página abierta. El código permanecerá oculto hasta que se verifiquen tus permisos y su validez.",
+  "No invitation code was received. Check the member. If an invitation is pending, choose New invitation to replace it.": "No se recibió el código de invitación. Comprueba el estado del miembro. Si hay una invitación pendiente, elige «Nueva invitación» para reemplazarla.",
+  "No enrollment code was received. Check Projects. If enrollment is pending, choose New enrollment code to replace it.": "No se recibió el código de registro. Revisa «Proyectos». Si el registro está pendiente, elige «Nuevo código de registro» para reemplazarlo.",
+  "Using this viewer’s administrator access.": "Se están usando los permisos de administrador de este visor.",
+  "Pairing code cancelled.": "Código de vinculación cancelado.",
+  "This code is no longer active. Check the device list.": "Este código ya no está activo. Revisa la lista de dispositivos.",
+  "No confirmation received. Retry the same request to check its status.": "No se recibió confirmación. Reintenta la misma solicitud para comprobar su estado.",
+  "Cancellation is unconfirmed. Check again before sharing a code.": "La cancelación no se ha confirmado. Compruébala antes de compartir el código.",
+  "Check the previous request to see whether the code is still active.": "Revisa la solicitud anterior para saber si el código sigue activo.",
+  "Check previous request": "Revisar solicitud anterior",
+  "Retry cancellation": "Reintentar la cancelación",
+  "Cancel pairing code": "Cancelar código de vinculación",
+  "Use this code once. Closing the dialog hides the code. Cancel it to prevent pairing before it expires.": "Este código es de un solo uso. Cerrar esta ventana lo oculta. Cancélalo para evitar que se use antes de caducar."
 }

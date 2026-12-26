@@ -1,3 +1,4 @@
+import { issuePairing } from "../helpers/device-admin.cjs";
 // node test/labs/attach-catalog.mjs [rows=30000] [projects=16] [older v5 checkout]
 // Rows 256–100000 and projects 1–min(rows, 500). Creates a temporary home
 // with synthetic Pi logs, real pairing, a loopback relay and two viewers.
@@ -178,7 +179,7 @@ async function run(root, target, label, rows, projects) {
     viewers.push(await viewer(relay))
     viewers.push(await viewer(relay))
     const [admin, other] = viewers
-    const { code } = await admin.request({ type: "pair_create", id: randomUUID(), name: "Catalog test", adminToken: relay.cfg.adminToken })
+    const { code } = await admin.request(issuePairing(relay, randomUUID(), relay.cfg.adminToken, { name: "Catalog test" }))
     const envFile = join(home, ".env")
     const env = {
       HOME: home, USERPROFILE: home, PATH: process.env.PATH, LANG: "C.UTF-8", TMPDIR: home, TEMP: home, TMP: home,

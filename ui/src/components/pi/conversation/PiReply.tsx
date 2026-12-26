@@ -1,7 +1,7 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { AgentProse } from "@/components/kit/stream/AgentProse"
 import { PiProse, PlainReplyTable } from "@/components/pi/conversation/PiProse"
-import { plainParagraph, plainTableRows, replySections } from "./replySections"
+import { plainParagraph, plainTableRows, replySections, REPLY_SECTION_THRESHOLD } from "./replySections"
 
 type Watcher = (visible: boolean) => void
 type Group = { observer: IntersectionObserver; watchers: Map<Element, Watcher> }
@@ -32,19 +32,37 @@ function observe(root: HTMLElement, target: HTMLElement, watch: Watcher) {
   }
 }
 
-type Anchor = { root: HTMLElement; height: number; above: boolean; end: boolean; scroll: number }
+type Anchor = {
+  root: HTMLElement
+  height: number
+  above: boolean
+  end: boolean
+  scroll: number
+  hit?: { range: Range; y: number }
+}
 interface SectionProps {
   text: string
   eager: boolean
+  growing: boolean
   live: boolean
   scrollRoot: string
 }
 
-const Section = memo(function Section({ text, eager, live, scrollRoot }: SectionProps) {
+const Section = memo(function Section({ text, eager, growing, live, scrollRoot }: SectionProps) {
   const node = useRef<HTMLDivElement>(null)
   const [ready, setReady] = useState(typeof IntersectionObserver === "undefined")
   const anchor = useRef<Anchor | undefined>(undefined)
   const rich = ready || eager
+  useEffect(() => {
+    const target = node.current
+    if (!target || !eager || ready || !growing) return
+    const retain = () => {
+      const selection = target.ownerDocument.getSelection()
+      if (selection && !selection.isCollapsed && target.parentElement?.contains(selection.anchorNode)) setReady(true)
+    }
+    target.ownerDocument.addEventListener("selectionchange", retain)
+    return () => target.ownerDocument.removeEventListener("selectionchange", retain)
+  }, [eager, ready, growing])
   useEffect(() => {
     const target = node.current
     if (rich || !target) return
@@ -64,11 +82,14 @@ const Section = memo(function Section({ text, eager, live, scrollRoot }: Section
       }
       // A pinned transcript already follows appends and reflow. Repositioning
       // it twice can look like a deliberate scroll away from the newest text.
-      if (target.closest('[data-pi-stick="bottom"]')) {
+      const range = selection && !selection.isCollapsed && selection.rangeCount &&
+        root.contains(selection.anchorNode) && root.contains(selection.focusNode) ? selection.getRangeAt(0) : null
+      if (!range && target.closest('[data-pi-stick="bottom"]')) {
         setReady(true)
         return
       }
       anchor.current = {
+        hit: range ? { range, y: range.getBoundingClientRect().top } : undefined,
         root, height: target.offsetHeight, scroll: root.scrollTop, above: bounds.bottom <= viewport.top,
         end: root.scrollHeight - root.scrollTop - root.clientHeight < 56,
       }
@@ -90,7 +111,9 @@ const Section = memo(function Section({ text, eager, live, scrollRoot }: Section
     anchor.current = undefined
     const { root } = old
     if (Math.abs(old.scroll - root.scrollTop) > 2) return
-    if (old.end) root.scrollTop = root.scrollHeight
+    if (old.hit?.range.startContainer.isConnected && !old.hit.range.collapsed) {
+      root.scrollTop += old.hit.range.getBoundingClientRect().top - old.hit.y
+    } else if (old.end) root.scrollTop = root.scrollHeight
     else if (old.above) root.scrollTop += node.current.offsetHeight - old.height
   }, [rich])
   const table = rich && plainTableRows(text, live)
@@ -114,6 +137,8 @@ const Section = memo(function Section({ text, eager, live, scrollRoot }: Section
 interface PiReplyProps {
   text: string
   streaming: boolean
+  /** A selection was already made in the short, fully rendered answer. */
+  keepOpening?: boolean
   /** The nearest containing transcript scroller. Personal layouts share this default. */
   scrollRoot?: string
 }
@@ -124,18 +149,27 @@ interface PiReplyProps {
  * Parse the last visible section immediately and upgrade earlier sections
  * as they approach the viewport, without dropping text from the document.
  */
-export const PiReply = memo(function PiReply({ text, streaming, scrollRoot = "[data-pi-scroller], [data-cw-scroller]" }: PiReplyProps) {
+export const PiReply = memo(function PiReply({ text, streaming, keepOpening, scrollRoot = "[data-pi-scroller], [data-cw-scroller]" }: PiReplyProps) {
   const sections = replySections(text)
   // A short introduction can sit just above a long table or code block.
   // Its placeholder otherwise changes height while the reader selects a row.
   const eager = sections.at(-1)!.length < 720 || (sections.at(-2)?.length ?? Infinity) < 128 ? 2 : 1
-  return sections.map((part, index) => (
-    <Section
-      key={index}
-      text={part}
-      scrollRoot={scrollRoot}
-      eager={index >= sections.length - eager}
-      live={streaming && index === sections.length - 1}
-    />
-  ))
+  // Short messages already had a rich opening before switching to the
+  // long-reply renderer. Leave those blocks ready for native text selection.
+  const [richThrough] = useState(keepOpening ? REPLY_SECTION_THRESHOLD : 0)
+  let rendered = 0
+  return sections.map((part, index) => {
+    const existing = rendered < richThrough
+    rendered += part.length
+    return (
+      <Section
+        key={index}
+        text={part}
+        scrollRoot={scrollRoot}
+        eager={existing || index >= sections.length - eager}
+        growing={streaming && index >= sections.length - eager}
+        live={streaming && index === sections.length - 1}
+      />
+    )
+  })
 })

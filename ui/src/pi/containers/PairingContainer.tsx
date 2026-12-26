@@ -9,25 +9,24 @@ import {
   adminTokenReady,
   canRevoke,
   COPY,
-  newlyPaired,
-  pairBaseline,
+  errorCode,
+  registrationTarget,
 } from "@/relay/devices"
 import { closePiDialog, PI_UI_IDS, piDialogOf, piLayoutOf, type PiContainerProps } from "./types"
 import { t, tpl } from "../../i18n/index.ts"
 
-type Pair = { code: string; expiresAt: number; pairRef?: string; baseline: Record<string, boolean> }
+type Pair = { code: string; expiresAt: number; pairRef: string }
 
-/**
- * Dialog content (mounted only while open: pairing code and revoke arm state belong to this open session and reset on close).
- * Mirrors legacy chat/dialogs.tsx DevicesDialog: admin token is stored locally only (relay.adminToken / setAdminToken, never logged);
- * generate pairing code (pair_create) -> countdown -> switches to "Paired" once the new device appears in roster (pairBaseline / newlyPaired); revoke requires two clicks.
- */
+// Only the mounted dialog can display a secret. A new grant, account or
+// relay boot also starts a new dialog with no visible code or revoke arm.
 function PairingBody(props: PiContainerProps) {
   const { relay, variant } = props
   const isStatic = usePiStatic()
   const [pair, setPair] = useState<Pair | null>(null)
-  const now = useNow(pair ? 1000 : 30_000)
+  const ticket = relay.pairingTicket
+  const now = useNow(pair || ticket?.expiresAt ? 1000 : 0)
   const [creating, setCreating] = useState(false)
+  const [message, setMessage] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState("")
@@ -42,50 +41,57 @@ function PairingBody(props: PiContainerProps) {
       alive.current = false
     }
   }, [])
-  const saved = adminTokenReady(relay.adminToken)
-  const ready = saved && !editing
-  const { adminToken, createPairCode, devices } = relay
-  const generate = async () => {
-    if (creating || !ready) return
+  const signed = relay.viewerGrant.mode === "signature"
+  const saved = signed || adminTokenReady(relay.adminToken)
+  const ready = saved && !editing && (isStatic || relay.viewerGrant.mode !== "offline")
+  const { adminToken, createPairCode } = relay
+  const pairRef = pair?.pairRef ?? ticket?.pairRef
+  const paired = pairRef ? relay.devices.find(d => d.paired && d.pairRef === pairRef) : undefined
+  const live = !!ticket && !paired && (!ticket.expiresAt || ticket.expiresAt > now)
+  const visible = ready && pair && pair.expiresAt > now && !paired ? pair : null
+  const run = async (cancel: boolean) => {
+    if (creating || !ready || relay.pairingBusy) return
     setCreating(true)
+    setMessage(null)
     setError(null)
-    const baseline = pairBaseline(devices)
+    setPair(null)
     try {
-      const next = await createPairCode(adminToken, pair?.pairRef)
-      if (alive.current) setPair({ ...next, baseline })
+      if (cancel && pairRef) {
+        const removed = await relay.cancelPairCode(pairRef)
+        if (alive.current) setMessage(removed ? t("Pairing code cancelled.") : t("This code is no longer active. Check the device list."))
+      } else {
+        const next = await createPairCode(visible?.pairRef)
+        if (alive.current) setPair(next)
+      }
     } catch (e) {
-      if (alive.current) setError(adminTokenErrorText(e))
+      const code = errorCode(e)
+      if (alive.current) setError(code === "result_unknown" ? t("No confirmation received. Retry the same request to check its status.")
+        : ["already_applied", "pair_invalid"].includes(code) ? t("This code is no longer active. Check the device list.")
+        : code === "pair_expired" ? COPY.pairExpired : adminTokenErrorText(e))
     } finally {
       if (alive.current) setCreating(false)
     }
   }
-  // Static mode (#/live visual compare) matches gallery layout: generates one code on mount when admin token is already saved
   useEffect(() => {
     if (!isStatic || !adminTokenReady(adminToken)) return
-    let live = true
-    const baseline = pairBaseline(devices)
-    createPairCode(adminToken).then(
-      (next) => {
-        if (live) setPair({ ...next, baseline })
-      },
-      (e) => {
-        if (live) setError(adminTokenErrorText(e))
-      },
+    let mounted = true
+    createPairCode().then(
+      next => { if (mounted) setPair(next) },
+      e => { if (mounted) setError(adminTokenErrorText(e)) },
     )
-    return () => {
-      live = false
-    }
-  }, [isStatic, adminToken, createPairCode, devices])
+    return () => { mounted = false }
+  }, [isStatic, adminToken, createPairCode])
   const revoke = async (device: PiDevice) => {
     if (revoking || !ready) return
-    if (armed !== device.id) {
-      setArmed(device.id)
+    if (armed !== registrationTarget(relay.viewerGrant.owner, device)) {
+      setArmed(registrationTarget(relay.viewerGrant.owner, device))
       return
     }
     setRevoking(device.id)
     setError(null)
     try {
-      await relay.revokeDevice(device.id, relay.adminToken)
+      await relay.revokeDevice(device.id, device.pairRef)
+      if (!alive.current) return
       relay.pushNotice({ level: "success", title: tpl`Revoked “${device.name}”. It must be paired again before it can reconnect` })
       if (alive.current) {
         setArmed(null)
@@ -97,23 +103,22 @@ function PairingBody(props: PiContainerProps) {
       if (alive.current) setRevoking(null)
     }
   }
-  const paired = !pair ? null : pair.pairRef
-    ? relay.devices.find(d => d.paired && d.pairRef === pair.pairRef)
-    : newlyPaired(pair.baseline, relay.devices) // legacy relay without receipts
   return (
     <PiDevicePairing
       variant={variant}
       devices={sortShellDevices(relay.devices)}
-      pair={pair}
+      pair={visible}
       now={now}
       commandPlatform={platform}
       onCommandPlatformChange={setPlatform}
       admin={{
-        saved,
+        saved, signed,
         editing: editing || !saved,
         value: editing || !saved ? draft : "",
         onChange: setDraft,
         onEdit: () => {
+          setPair(null)
+          setArmed(null)
           setDraft("")
           setEditing(true)
         },
@@ -131,15 +136,19 @@ function PairingBody(props: PiContainerProps) {
         required: ADMIN_TOKEN_COPY.required,
       }}
       flow={{
-        creating,
+        creating: creating || relay.pairingBusy,
+        resume: live && !visible,
+        retryCancel: live && !!ticket?.cancelKey,
+        status: message || (!visible && !paired && (ticket?.expiresAt ?? Infinity) <= now ? COPY.pairExpired : null),
+        onCancelCode: live && pairRef ? () => void run(true) : undefined,
         pairedName: paired?.name ?? null,
         pairedHint: COPY.pairDone,
         expiredText: COPY.pairExpired,
-        onGenerate: () => void generate(),
+        onGenerate: () => void run(false),
         error,
       }}
       revoke={{
-        armedId: armed,
+        armedId: armed ? relay.devices.find(d => registrationTarget(relay.viewerGrant.owner, d) === armed)?.id ?? null : null,
         busyId: revoking,
         canRevoke,
         disabled: !ready,
@@ -176,7 +185,7 @@ export function PairingContainer(props: PiContainerProps) {
       }
     >
       {relay.canManageDevices ? (
-        <PairingBody {...props} />
+        <PairingBody key={JSON.stringify([relay.viewerGrant.owner, relay.viewerGrant.mode])} {...props} />
       ) : (
         <p className="m-0 text-(length:--cw-text-md) leading-[20px] text-(--cw-text-2)">{t("This server version does not support device pairing and revocation yet (requires protocol v4). Run deploy/attach.sh on the computer you want to connect (Windows: deploy\\attach.cmd) to open the connection window.")}</p>
       )}

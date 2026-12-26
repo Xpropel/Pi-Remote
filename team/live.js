@@ -295,7 +295,19 @@ class TeamLive {
   }
 
   projectChanged(projectId, { revoked, granted }) {
-    this.pump(projectId);
+    if (revoked) {
+      // Unbinding committed first, including interruption of any dispatch.
+      // Release the old slot now. A sleeping worker may acknowledge close
+      // only after the replacement is already serving this same project.
+      this.interruptions.delete(projectId);
+      const previous = this.hosts.get(projectId);
+      if (previous) {
+        this.hosts.delete(projectId);
+        retire(previous.turn);
+        previous.turn = previous.offer = null;
+        previous.socket.close(4001);
+      }
+    } else this.pump(projectId);
     this.deliver(projectId, peer => revoked?.has(peer.member) || granted === peer.member, (peer, actor) => {
       const lost = !!revoked?.has(actor.id);
       if (!lost && !permits(actor.bits, "view")) return;

@@ -1,18 +1,34 @@
-/** Device pairing and revocation requests that need the admin token. */
-import { useCallback, type MutableRefObject } from "react"
+/** Pairing and revocation always require current administrator authority. */
+import { useCallback, useRef, useState, type MutableRefObject } from "react"
 import type { CommandChannel } from "./commands"
-import { ADMIN_TOKEN_COPY, RelayError, adminTokenReady, errorCode } from "./devices"
+import { ADMIN_TOKEN_COPY, RelayError, adminTokenReady, canRevoke, errorCode, type Device } from "./devices"
 import type { LoginSession } from "./loginSession"
 import type { PairLookupInfo } from "./pairLink"
-import { deviceRevokeFrame, hasCap, pairApproveFrame, pairCreateFrame, type ServerInfo } from "./protocol"
-import { parsePairCreateReply } from "./relayFrameParsers"
+import { hasCap, pairApproveFrame, type ServerInfo } from "./protocol"
+import { resultUnknown, type Mutate } from "./data/mutationClient"
+import { randomBinding } from "./data/binding"
 import type { ViewerIdentityCore } from "./viewerIdentity"
 import { t } from "../i18n/index.ts"
 
+type Grant = { mode: "required" | "signature" | "token" | "offline"; owner: string }
+type PairingTicket = {
+  owner: string
+  key: string
+  replacePairRef?: string
+  pairRef?: string
+  expiresAt?: number
+  cancelKey?: string
+}
+
 export function useRelayDeviceAdmin({
+  grant, grantRef, devicesRef, mutate,
   loginId, loginSession, channel, setAdminToken, authedRef, serverRef, adminTokenRef,
   pairLookupStashRef, identityCoreRef,
 }: {
+  grant: Grant
+  grantRef: MutableRefObject<Grant>
+  devicesRef: MutableRefObject<Device[]>
+  mutate: Mutate
   loginId: LoginSession["id"]
   loginSession: LoginSession
   channel: CommandChannel
@@ -34,30 +50,101 @@ export function useRelayDeviceAdmin({
     }
   }, [loginId, loginSession, channel, setAdminToken, authedRef, adminTokenRef])
 
-  /** Create one-time pairing code (DOC/71 §4.1): requires admin token; relay replies ack{data:{code, expiresAt}}, stored in relay memory only */
-  const createPairCode = useCallback(async (adminToken: string, replacePairRef?: string): Promise<{ code: string; expiresAt: number; pairRef?: string }> => {
-    if (!hasCap(serverRef.current, "device.token")) throw new RelayError("unsupported", t("The current server does not support device pairing"))
-    const secret = adminToken.trim()
-    if (!adminTokenReady(secret)) throw new RelayError("admin_required", ADMIN_TOKEN_COPY.required)
-    const frame = pairCreateFrame(secret)
-    const request = replacePairRef && hasCap(serverRef.current, "device.pair-status") ? { ...frame, replacePairRef } : frame
-    const data = await adminRequest(request, t("No pairing code received. Please try again."))
-    const parsed = parsePairCreateReply(data)
-    if (!parsed) throw new RelayError("server_error", t("The server did not provide a pairing code"))
-    return parsed
-  }, [adminRequest, serverRef])
+  // Keep only the intent and public receipt across dialog closes. The
+  // actual code belongs to the visible dialog and is never stored on disk.
+  const [savedTicket, setTicket] = useState<PairingTicket | null>(null)
+  const [pairingBusy, setBusy] = useState(false)
+  const pending = useRef(false)
+  const ticket = savedTicket?.owner === grant.owner ? savedTicket : null
+  const current = useCallback(() => authedRef.current && loginSession.id === loginId &&
+    grantRef.current === grant && (grant.mode === "token" || grant.mode === "signature"),
+  [authedRef, loginId, loginSession, grant, grantRef])
 
-  /** Revoke device: requires admin token; invalidates all its tokens, relay drops its sockets, roster updates via room_list */
-  const revokeDevice = useCallback(async (deviceId: string, adminToken: string) => {
-    if (!hasCap(serverRef.current, "device.token")) throw new RelayError("unsupported", t("The current server does not support device revocation"))
-    const secret = adminToken.trim()
-    if (!adminTokenReady(secret)) throw new RelayError("admin_required", ADMIN_TOKEN_COPY.required)
-    await adminRequest(deviceRevokeFrame(deviceId, secret), t("No response received. Revocation status is unknown; check the device list to confirm."))
-  }, [adminRequest, serverRef])
+  const target = useCallback(() => {
+    if (!current()) throw new RelayError("admin_required", t("Admin token required"))
+    const server = serverRef.current
+    if (!hasCap(server, "device.token")) throw new RelayError("unsupported", t("The current server does not support device pairing"))
+    return { ifBoot: server.boot, ifAccountId: server.accountId }
+  }, [current, serverRef])
+
+  const managementError = useCallback((error: unknown) => {
+    if (errorCode(error) === "admin_required" && current() && grant.mode === "token") setAdminToken("")
+    return error
+  }, [current, grant, setAdminToken])
+
+  const createPairCode = useCallback(async (replacePairRef?: string) => {
+    const scope = target()
+    if (pending.current) throw new RelayError("busy", t("Too many requests"))
+    const consumed = !!ticket?.pairRef && devicesRef.current.some(d => d.paired && d.pairRef === ticket.pairRef)
+    const active = ticket && !consumed && (!ticket.expiresAt || ticket.expiresAt > Date.now()) ? ticket : null
+    if (active?.cancelKey || (replacePairRef && active?.pairRef !== replacePairRef)) throw resultUnknown()
+    const intent: PairingTicket = active && !replacePairRef ? active :
+      { owner: grant.owner, key: randomBinding(), replacePairRef }
+    pending.current = true
+    setBusy(true)
+    const started = Date.now()
+    try {
+      const result = await mutate("pairings.create", {
+        ...scope, ...(intent.replacePairRef && { replacePairRef: intent.replacePairRef }),
+      }, current, intent.key)
+      if (!current() || result.accountId !== scope.ifAccountId || result.boot !== scope.ifBoot ||
+          (intent.pairRef && result.pairRef !== intent.pairRef)) throw resultUnknown()
+      // Measure the TTL against the relay's clock, conservatively including
+      // time spent waiting for a response. Do not extend a retried code.
+      const expiresAt = Math.min(intent.expiresAt ?? Infinity, started + result.expiresAt - result.serverTime)
+      if (expiresAt <= Date.now()) throw new RelayError("pair_expired", t("Pairing code expired. Please generate a new one"))
+      setTicket({ ...intent, pairRef: result.pairRef, expiresAt })
+      return { code: result.code, expiresAt, pairRef: result.pairRef }
+    } catch (error) {
+      if (loginSession.id === loginId) {
+        const code = errorCode(error)
+        if (code === "result_unknown") setTicket(intent)
+        else if (["already_applied", "pair_expired", "pair_invalid", "stale_generation"].includes(code)) setTicket(null)
+      }
+      throw managementError(error)
+    } finally {
+      pending.current = false
+      setBusy(false)
+    }
+  }, [target, current, ticket, devicesRef, grant, mutate, loginSession, loginId, managementError])
+
+  const cancelPairCode = useCallback(async (pairRef: string) => {
+    const scope = target()
+    if (pending.current || !ticket || ticket.pairRef !== pairRef) throw resultUnknown()
+    const cancelKey = ticket.cancelKey ?? randomBinding()
+    pending.current = true
+    setBusy(true)
+    try {
+      const result = await mutate("pairings.cancel", { ...scope, pairRef }, current, cancelKey)
+      if (!current() || result.accountId !== scope.ifAccountId || result.boot !== scope.ifBoot || result.pairRef !== pairRef) {
+        throw resultUnknown()
+      }
+      setTicket(null)
+      return result.cancelled
+    } catch (error) {
+      if (loginSession.id === loginId && errorCode(error) === "result_unknown") setTicket({ ...ticket, cancelKey })
+      throw managementError(error)
+    } finally {
+      pending.current = false
+      setBusy(false)
+    }
+  }, [target, current, ticket, mutate, loginSession, loginId, managementError])
+
+  const revokeDevice = useCallback(async (deviceId: string, pairRef?: string) => {
+    const scope = target()
+    const reviewed = () => current() && devicesRef.current.some(d => d.id === deviceId && canRevoke(d) && d.pairRef === pairRef)
+    if (!reviewed()) throw new RelayError("access_changed", t("The selected computer changed. Review the target before continuing."))
+    try {
+      const result = await mutate("devices.revoke", { ...scope, deviceId, ifPairRef: pairRef ?? null }, reviewed)
+      if (!current() || result.accountId !== scope.ifAccountId || result.boot !== scope.ifBoot ||
+          result.deviceId !== deviceId || result.pairRef !== (pairRef ?? null)) throw resultUnknown()
+      if (pairRef && ticket?.pairRef === pairRef) setTicket(null)
+    } catch (error) { throw managementError(error) }
+  }, [current, target, devicesRef, mutate, ticket, managementError])
 
   /**
    * Step 2 of QR device link: only after admin confirms does relay consume the code, issue a device token, and push it down to the pending pi runtime.
-   * Same gate as pair_create: requires admin token (returns admin_required locally without sending if missing/short).
+   * Same gate as pairings.create: requires admin token (returns admin_required locally without sending if missing/short).
    * Crypto Phase 2: when the lookup was a keyed pairing and this viewer holds
    * the ACK, a locally computed contentKeyGrant (the ACK wrapped to the new
    * device's box key) rides along for the relay to pass through untouched.
@@ -83,5 +170,5 @@ export function useRelayDeviceAdmin({
     pairLookupStashRef.current = null
   }, [adminRequest, identityCoreRef, pairLookupStashRef, serverRef])
 
-  return { createPairCode, revokeDevice, approvePairLink }
+  return { createPairCode, cancelPairCode, pairingBusy, pairingTicket: ticket, revokeDevice, approvePairLink }
 }

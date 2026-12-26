@@ -24,4 +24,4 @@ export function aAttachCommand(platform?: string | null): string {
 }
 
 /** relay/devices.ts COPY.pairHint */
-export const A_PAIR_HINT = t("Pairing codes are valid for 10 minutes and can only be used once. After pairing, restart pi as prompted.")
+export const A_PAIR_HINT = t("Use this code once. Closing the dialog hides the code. Cancel it to prevent pairing before it expires.")

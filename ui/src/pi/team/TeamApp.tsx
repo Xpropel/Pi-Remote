@@ -86,8 +86,16 @@ function Workspace({ client, signOut, phone }: { client: TeamClient; signOut: ()
   const channel = useTeamChannel(client, projectId, thread?.id ?? "", !!admin, devices, drop, id => {
     if (thread?.id === id) setThread(undefined)
   })
+  const [selfAttempt, retrySelf] = useState(0)
   const selfState = useTeamData(client, channel.connected ? client.resource("me", {}) : undefined,
-    channel.connection, { onData: setLastSelf, connection: channel.connection })
+    channel.connection, { onData: setLastSelf, connection: channel.connection, restart: selfAttempt })
+  const retry = () => {
+    if (selfState.error) retrySelf(n => n + 1)
+    channel.retry()
+  }
+  // The previous identity can label a reconnecting workspace. Administrative
+  // controls require the current connection's own account response.
+  const verified = channel.connected && !selfState.error && selfState.data?.member.role === "admin"
   const data = selfState.data ?? lastSelf
   const managing = data?.member.role === "admin" && admin
   const projectQuery = { ...pager.query, ...(reviewsOnly ? { reviews: "pending" as const } : {}) }
@@ -170,7 +178,7 @@ function Workspace({ client, signOut, phone }: { client: TeamClient; signOut: ()
       {data && (channel.disconnected || error) && (
         <div className="pt-banner" role="alert">
           <span>{error || t("Connection lost. Reconnecting to your team…")}</span>
-          <button type="button" className="pt-link" onClick={channel.retry}>{t("Retry")}</button>
+          <button type="button" className="pt-link" onClick={retry}>{t("Retry")}</button>
         </div>
       )}
       {!data ? (
@@ -178,11 +186,11 @@ function Workspace({ client, signOut, phone }: { client: TeamClient; signOut: ()
           {error || channel.disconnected ? (
             <>
               <p role="alert">{error || t("Connection lost. Reconnecting to your team…")}</p>
-              <button className="pt-action" onClick={channel.retry}>{t("Retry")}</button>
+              <button className="pt-action" onClick={retry}>{t("Retry")}</button>
             </>
           ) : t("Connecting…")}
         </div>
-      ) : managing ? <Administration client={client} self={data} channel={channel} setup={admin === "projects"}
+      ) : managing ? <Administration client={client} self={data} channel={channel} verified={verified} setup={admin === "projects"}
             openProject={({ id, revision }) => {
               manage(undefined)
               setProject({ id, revision, inbox: false })
@@ -195,7 +203,7 @@ function Workspace({ client, signOut, phone }: { client: TeamClient; signOut: ()
               <div className="pt-body pt-home">
                 <div className="pt-row pt-projects-head">
                   <h1>{t("Shared projects")} <span aria-hidden className="pt-count">{home.data?.total ?? "…"}</span></h1>
-                  {data.member.role === "admin" && (
+                  {verified && (
                     <button className="pt-link" title={t("Invitations, permissions, devices and activity")} onClick={() => manage("members")}>
                       <UsersRound size={17} />{t("Manage members")}
                     </button>
@@ -236,7 +244,7 @@ function Workspace({ client, signOut, phone }: { client: TeamClient; signOut: ()
                     <span className="pt-symbol"><LockKeyhole size={20} /></span>
                     <strong>{t("No shared projects yet")}</strong>
                     <p>{t("An administrator can grant project access. A device owner can grant initial access during enrollment.")}</p>
-                    {data.member.role === "admin" && (
+                    {verified && (
                       <button type="button" className="pt-action primary pt-setup-projects" onClick={() => manage("projects")}>
                         {t("Set up projects")}
                       </button>

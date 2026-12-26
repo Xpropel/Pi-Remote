@@ -146,6 +146,7 @@ function forRoom(store, dir, id) {
 }
 
 function wanted(job) {
+  if (job.startup) return true;
   for (const signal of job.readers) if (!signal.aborted) return true;
   return false;
 }
@@ -159,7 +160,26 @@ async function scan(store, dir, job) {
   // A fully abandoned read cannot populate a cache or block the
   // next reader. Its original callers still settle the actual I/O.
   if (!wanted(job)) return [];
-  return remember(store, dir, version, names);
+  if (store.prewarm || job.readers.size) return remember(store, dir, version, names);
+  return names;
+}
+
+// Startup cleanup and archive privacy checks both need a fresh filename
+// array. Share only concurrent reads of the same directory version. A
+// startup walk never inherits the cancellation of a viewer request.
+async function readNames(store, dir, version, signal) {
+  const index = cacheFor(store);
+  const pending = index.pending.get(dir);
+  if (pending && sameDirectory(pending.version, version) && wanted(pending)) {
+    if (signal) pending.readers.add(signal);
+    else pending.startup = true;
+    return pending.promise;
+  }
+  const job = { version, readers: new Set(signal ? [signal] : []), startup: !signal };
+  job.promise = scan(store, dir, job);
+  index.pending.set(dir, job);
+  try { return await job.promise; }
+  finally { if (index.pending.get(dir) === job) index.pending.delete(dir); }
 }
 
 async function forArchive(store, dir, signal) {
@@ -174,22 +194,11 @@ async function forArchive(store, dir, signal) {
   const index = cacheFor(store);
   const names = cached(index, dir, version);
   if (names) return { version, names };
-  // Different readers may share the in-flight directory listing. Each
-  // performs its own policy check and retains its own cancellation.
-  const pending = index.pending.get(dir);
-  if (pending && sameDirectory(pending.version, version) && wanted(pending)) {
-    pending.readers.add(signal);
-    return { version, names: await pending.promise };
-  }
-  const job = { version, readers: new Set([signal]) };
-  job.promise = scan(store, dir, job);
-  index.pending.set(dir, job);
-  try { return { version, names: await job.promise }; }
-  finally { if (index.pending.get(dir) === job) index.pending.delete(dir); }
+  return { version, names: await readNames(store, dir, version, signal) };
 }
 
 function release(store) {
   stores.delete(store);
 }
 
-module.exports = { sameDirectory, forRoom, forArchive, selected, remember, release };
+module.exports = { sameDirectory, forRoom, forArchive, readNames, selected, remember, release };

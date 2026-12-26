@@ -22,7 +22,7 @@ type Phase = "entry" | "lookup" | "confirm" | "success" | "expired" | "invalid"
  * Flow: pair_lookup fetches pending device -> verify name / platform / check-words (sent by relay, displayed verbatim) ->
  * confirm pair_approve with admin token so relay consumes code, issues device token, and pushes it to pi runtime.
  * Manual fallback lives here too: typing an 8-char pairing code follows the same lookup / approve path (§6).
- * Legacy flow (pair_create in web + attach --pair) remains in the pairing dialog.
+ * The pairing dialog also lets an administrator generate a code for attach --pair.
  */
 export function PairLinkLanding({
   relay,

@@ -1,4 +1,5 @@
 "use strict";
+const { issuePairing, revokeRegistration } = require("./helpers/device-admin.cjs");
 /**
  * Crypto foundation phase 1 · device identity (design A §3/§8 phase 1) end-to-end:
  *   key pairing (manual code pop + registration + token disabled / QR self-supplied code + SAS v2 + grant passthrough),
@@ -131,9 +132,9 @@ async function authedViewer(relay, caps) {
 }
 
 /** Admin creates a manual pairing code on viewer channel and returns the raw code. */
-async function adminPairCode(v, id) {
-  v.send({ type: "pair_create", id, adminToken: ADMIN_TOKEN });
-  const ack = await v.type("ack", (f) => f.id === id);
+async function adminPairCode(relay, v, id) {
+  v.send(issuePairing(relay, id, ADMIN_TOKEN));
+  const ack = await v.type("result", (f) => f.id === id);
   assert.equal(ack.ok, true, JSON.stringify(ack));
   return ack.data.code;
 }
@@ -188,7 +189,7 @@ test("key pairing (manual code): verifies pop -> keyRegistered, no token issued,
   t.after(() => relay.close());
   const { conn: v } = await authedViewer(relay);
   t.after(() => v.close());
-  const code = await adminPairCode(v, "pc-key-1");
+  const code = await adminPairCode(relay, v, "pc-key-1");
   const keys = genKeys();
   const device = { id: "dev-key-1", name: "Keyed Device", platform: "linux" };
   const res = await pairWithCode(relay, { code, device, keys, pop: popFor(keys, code) });
@@ -223,7 +224,7 @@ test("forged pop (other public key + own signature) is rejected and not register
   t.after(() => relay.close());
   const { conn: v } = await authedViewer(relay);
   t.after(() => v.close());
-  const code = await adminPairCode(v, "pc-key-2");
+  const code = await adminPairCode(relay, v, "pc-key-2");
   const victim = genKeys();
   const attacker = genKeys();
   // Register victim's pubkey with attacker's signature: rejected
@@ -247,7 +248,7 @@ test("challenge auth failure codes: wrong sig -> auth_failed; id/key mismatch ->
   t.after(() => relay.close());
   const { conn: v } = await authedViewer(relay);
   t.after(() => v.close());
-  const code = await adminPairCode(v, "pc-key-3");
+  const code = await adminPairCode(relay, v, "pc-key-3");
   const keys = genKeys();
   const other = genKeys();
   await pairWithCode(relay, { code, device: { id: "dev-key-3", name: "Verifier Device", platform: "linux" }, keys, pop: popFor(keys, code) });
@@ -281,7 +282,7 @@ test("token migration and downgrade rejection: re-pairing with key revokes old t
   t.after(() => v.close());
   const device = { id: "dev-mig-1", name: "Migrating Device", platform: "darwin" };
 
-  const code1 = await adminPairCode(v, "pc-mig-1");
+  const code1 = await adminPairCode(relay, v, "pc-mig-1");
   const r1 = await pairWithCode(relay, { code: code1, device });
   assert.equal(r1.ok, true);
   assert.ok(typeof r1.deviceToken === "string" && r1.deviceToken.length > 0, "legacy path still issues token");
@@ -289,7 +290,7 @@ test("token migration and downgrade rejection: re-pairing with key revokes old t
 
   // Upgrade: re-pair with keys (must present old deviceToken)
   const keys = genKeys();
-  const code2 = await adminPairCode(v, "pc-mig-2");
+  const code2 = await adminPairCode(relay, v, "pc-mig-2");
   const r2 = await pairWithCode(relay, { code: code2, device, keys, pop: popFor(keys, code2), deviceToken: r1.deviceToken });
   assert.equal(r2.ok, true, JSON.stringify(r2));
   assert.equal(r2.keyRegistered, true);
@@ -317,13 +318,13 @@ test("hasKeyHolder: second keyed device in same account gets true (prevents ACK 
   const { conn: v } = await authedViewer(relay);
   t.after(() => v.close());
 
-  const code1 = await adminPairCode(v, "pc-hkh-1");
+  const code1 = await adminPairCode(relay, v, "pc-hkh-1");
   const keysA = genKeys();
   const r1 = await pairWithCode(relay, { code: code1, device: { id: "dev-hkh-a", name: "First Keyed Device", platform: "linux" }, keys: keysA, pop: popFor(keysA, code1) });
   assert.equal(r1.ok, true, JSON.stringify(r1));
   assert.equal(r1.hasKeyHolder, false, "first device: no prior key holder");
 
-  const code2 = await adminPairCode(v, "pc-hkh-2");
+  const code2 = await adminPairCode(relay, v, "pc-hkh-2");
   const keysB = genKeys();
   const r2 = await pairWithCode(relay, { code: code2, device: { id: "dev-hkh-b", name: "Second Keyed Device", platform: "darwin" }, keys: keysB, pop: popFor(keysB, code2) });
   assert.equal(r2.ok, true, JSON.stringify(r2));
@@ -386,7 +387,7 @@ test("key_update rotation: old key signs new key; old key invalidated, new key l
   t.after(() => relay.close());
   const { conn: v } = await authedViewer(relay);
   t.after(() => v.close());
-  const code = await adminPairCode(v, "pc-rot-1");
+  const code = await adminPairCode(relay, v, "pc-rot-1");
   const k1 = genKeys();
   await pairWithCode(relay, { code, device: { id: "dev-rot-1", name: "Rotating Device", platform: "linux" }, keys: k1, pop: popFor(k1, code) });
 
@@ -440,14 +441,14 @@ test("device_revoke: invalidates both token and key; challenge auth returns devi
   const { conn: v } = await authedViewer(relay);
   t.after(() => v.close());
   assert.equal(relay.rooms.deviceSnapshot().some(d => d.id === "dev-rvk-1"), false);
-  const code = await adminPairCode(v, "pc-rvk-1");
+  const code = await adminPairCode(relay, v, "pc-rvk-1");
   const keys = genKeys();
   await pairWithCode(relay, { code, device: { id: "dev-rvk-1", name: "Revoke Target", platform: "linux" }, keys, pop: popFor(keys, code) });
 
   assert.equal(relay.index.hasDeviceToken("admin", "dev-rvk-1"), false);
   assert.equal(relay.rooms.deviceSnapshot().find(d => d.id === "dev-rvk-1").paired, true);
-  v.send({ type: "device_revoke", id: "rv-1", deviceId: "dev-rvk-1", adminToken: ADMIN_TOKEN });
-  const ack = await v.type("ack", (f) => f.id === "rv-1");
+  v.send(revokeRegistration(relay, "rv-1", ADMIN_TOKEN, "dev-rvk-1"));
+  const ack = await v.type("result", (f) => f.id === "rv-1");
   assert.equal(ack.ok, true, JSON.stringify(ack));
 
   const off = relay.rooms.deviceSnapshot().find(d => d.id === "dev-rvk-1");
@@ -467,9 +468,9 @@ test("content_key passthrough: request stamps from+fromBoxPub, grant routes by f
 
   const keysA = genKeys();
   const keysB = genKeys();
-  const codeA = await adminPairCode(v, "pc-g-a");
+  const codeA = await adminPairCode(relay, v, "pc-g-a");
   await pairWithCode(relay, { code: codeA, device: { id: "dev-g-a", name: "Device A", platform: "linux" }, keys: keysA, pop: popFor(keysA, codeA) });
-  const codeB = await adminPairCode(v, "pc-g-b");
+  const codeB = await adminPairCode(relay, v, "pc-g-b");
   await pairWithCode(relay, { code: codeB, device: { id: "dev-g-b", name: "Device B", platform: "linux" }, keys: keysB, pop: popFor(keysB, codeB) });
 
   const a = await keyAuth(relay, "dev-g-a", keysA);
@@ -508,7 +509,7 @@ test("content_key_request with no other online key holder returns offline", asyn
   const { conn: v } = await authedViewer(relay);
   t.after(() => v.close());
   const keys = genKeys();
-  const code = await adminPairCode(v, "pc-g-solo");
+  const code = await adminPairCode(relay, v, "pc-g-solo");
   await pairWithCode(relay, { code, device: { id: "dev-g-solo", name: "Solo Device", platform: "linux" }, keys, pop: popFor(keys, code) });
   const solo = await keyAuth(relay, "dev-g-solo", keys);
   t.after(() => solo.conn.close());

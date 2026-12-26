@@ -9,7 +9,7 @@ export const PROTO = DATA_PROTOCOL
 export const CLIENT_VERSION = "5.0.0"
 
 export const VIEWER_CAPS = [
-  "err.v5", "device.token", "device.pair-status", "dialog.respond", "dialog.multiselect",
+  "err.v5", "device.token", "dialog.respond", "dialog.multiselect",
   "room.attention", "room.dialogs", "room.activity", "prefs.sync", "prefs.confirm", "room.inbox",
   "room.schedule", "room.storage", "viewer.controllers", "viewer.endpoints",
   "viewer.live-replay", "shell.input",
@@ -60,16 +60,6 @@ export function frameWithAdminToken<T extends Record<string, unknown>>(frame: T,
   return typeof frame.adminSig === "string" && frame.adminSig ? frame : { ...frame, adminToken }
 }
 
-/** Create pairing code: adminToken travels only on this frame (never in viewer handshake or URL). */
-export function pairCreateFrame(adminToken: string) {
-  return { type: "pair_create", adminToken }
-}
-
-/** Revoke device: adminToken travels only on this frame (never in viewer handshake or URL). */
-export function deviceRevokeFrame(deviceId: string, adminToken: string) {
-  return { type: "device_revoke", deviceId, adminToken }
-}
-
 /**
  * QR device-linking step 1 (qr-pairing §3.2): look up non-secret metadata for a pending device
  * (name / platform / expiresAt / checkDigits; checkDigits is computed by relay and displayed verbatim).
@@ -81,7 +71,7 @@ export function pairLookupFrame(code: string) {
 
 /**
  * QR device-linking step 2: consume the pairing code and issue a device token only after admin confirmation.
- * adminToken shares the same gate as pair_create and travels only on this frame.
+ * The administrator credential travels only on this confirmation frame.
  * contentKeyGrant (crypto Phase 2, design section 7): the ACK wrap {to, nonce, ct}
  * computed locally by the approving viewer; attached only when the approver
  * holds the ACK and the lookup reply carried the new device's boxPub/keyFp.

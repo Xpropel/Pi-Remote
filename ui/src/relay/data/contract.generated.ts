@@ -325,7 +325,9 @@ const room = named("Room", object({
 }, true))
 // An unregistered room or a device awaiting its first confirmed policy
 // has no history authority. Both fields must appear together.
+const pairRef = named("PairRef", text(36, 36, /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/))
 const deviceRow = object({
+  pairRef: optional(pairRef),
   id, name: optional(text()), online: bool, requiresSealedContent: optional(bool), sessionAccess: optional(sessionAccess), accessRevision: optional(accessRevision),
 }, true)
 const device = named("Device", codec<Value<typeof deviceRow>>({
@@ -870,7 +872,31 @@ export function isUpdateFrame(input: unknown): input is UpdateFrame {
 // Mutations share the result error shape, but have a separate set of
 // operations, idempotency keys and optional per-operation authorization.
 // A read retry or a cancelled subscription can never execute a mutation.
+// A pairing code is a single-use secret. Only issue returns it. The
+// independent reference identifies an offer and later its registration.
+const pairingScope = { ifAccountId: id, ifBoot: requestId }
+const pairingReceipt = { accountId: id, boot: requestId, pairRef }
+const deviceWrites = {
+  "pairings.create": {
+    params: object({ ...pairingScope, name: optional(text(1, 64)), replacePairRef: optional(pairRef) }),
+    data: named("PairingOffer", object({ ...pairingReceipt, expiresAt: version, serverTime: version,
+      code: text(9, 9, /^[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}$/) })),
+  },
+  "pairings.cancel": {
+    params: object({ ...pairingScope, pairRef }),
+    data: named("PairingCancellation", object({ ...pairingReceipt, cancelled: bool })),
+  },
+  "devices.revoke": {
+    params: object({ ...pairingScope, deviceId: id, ifPairRef: nullable(pairRef) }),
+    data: named("DeviceRevocation", object({ accountId: id, boot: requestId, deviceId: id, pairRef: nullable(pairRef),
+      revoked: count, closed: count })),
+  },
+}
+export function isDeviceAdminMutation(op: unknown): op is keyof typeof deviceWrites {
+  return typeof op === "string" && Object.hasOwn(deviceWrites, op)
+}
 const mutations = {
+  ...deviceWrites,
   ...scheduleWrites,
   "inbox.read": inboxChange, "inbox.dismiss": inboxChange,
   "mcp.update": mcpUpdate,

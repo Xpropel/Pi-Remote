@@ -40,7 +40,6 @@ import {
   parseContentKeyGrantMsg,
   parseContentKeyRequestMsg,
   parseKeyMismatchFps,
-  parsePairCreateReply,
   parseRemovedTurnKeys,
   parseSwitchCommandReply,
   patchRoomOffline,
@@ -293,7 +292,6 @@ describe("relayFrameParsers pure frame normalizers", () => {
       nextRoomId: "r2",
     })
     assert.equal(parseSwitchCommandReply({ cancelled: true })?.cancelled, true)
-    assert.equal(parsePairCreateReply({ code: "123456", expiresAt: 5000 })?.code, "123456")
     assert.equal(extractStreamErrorDetail({ errorMessage: "rate limited" }), "rate limited")
     assert.equal(normalizeExtNotifyLevel("error"), "error")
     assert.equal(normalizeExtNotifyLevel("unknown"), "info")

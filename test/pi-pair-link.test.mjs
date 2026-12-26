@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs"
 import test from "node:test"
 import assert from "node:assert/strict"
 
-const { pairApproveFrame, pairCreateFrame, pairLookupFrame } = await import("../ui/src/relay/protocol.ts")
+const { pairApproveFrame, pairLookupFrame } = await import("../ui/src/relay/protocol.ts")
 const {
   isPairCodeShape,
   normalizePairCodeInput,
@@ -20,10 +20,9 @@ const {
 } = await import("../ui/src/relay/pairLink.ts")
 const { ADMIN_TOKEN_COPY, RelayError } = await import("../ui/src/relay/devices.ts")
 
-test("frame builders: pair_lookup carries only code, pair_approve carries code and admin token, pair_create unchanged", () => {
+test("frame builders: pair_lookup carries only code, pair_approve carries code and admin token", () => {
   assert.deepEqual(pairLookupFrame("K7Q4MX2P"), { type: "pair_lookup", code: "K7Q4MX2P" })
   assert.deepEqual(pairApproveFrame("K7Q4MX2P", "adm"), { type: "pair_approve", code: "K7Q4MX2P", adminToken: "adm" })
-  assert.deepEqual(pairCreateFrame("adm"), { type: "pair_create", adminToken: "adm" })
 })
 
 test("code normalization: case-insensitive, ignores hyphens and spaces; rejects wrong length or alphabet", () => {

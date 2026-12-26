@@ -1,3 +1,4 @@
+import { issuePairing, revokeRegistration } from "./helpers/device-admin.cjs";
 // In-process three-way integration: real relay + real extension Bridge (over WebSocket) + simulated viewer.
 // Verifies v5 contract wiring across components: handshake caps, error codes, and message cid round-trip.
 import test from "node:test";
@@ -223,8 +224,8 @@ test("pairing flow: a real computer enrolls once, verifies its device binding an
   const auth = await v.take((f) => f.type === "auth_result" && f.ok, "auth");
   assert.ok(auth.caps.includes("device.token"));
 
-  v.send({ type: "pair_create", id: "pc1", name: "Study Mac", adminToken: ADMIN_TOKEN });
-  const created = await v.take((f) => f.type === "ack" && f.id === "pc1", "pair code");
+  v.send(issuePairing(relay, "pc1", ADMIN_TOKEN, { name: "Study Mac" }));
+  const created = await v.take((f) => f.type === "result" && f.id === "pc1", "pair code");
   assert.equal(created.ok, true, JSON.stringify(created));
   assert.match(created.data.code, /^[A-Z2-9]{4}-[A-Z2-9]{4}$/);
 
@@ -271,8 +272,8 @@ test("pairing flow: a real computer enrolls once, verifies its device binding an
   assert.deepEqual([impAuth.ok, impAuth.code], [false, "device_mismatch"]);
   imp.terminate();
 
-  v.send({ type: "device_revoke", id: "rv1", deviceId: paired.deviceId, adminToken: ADMIN_TOKEN });
-  const revoked = await v.take((f) => f.type === "ack" && f.id === "rv1", "revoke ack");
+  v.send(revokeRegistration(relay, "rv1", ADMIN_TOKEN, paired.deviceId));
+  const revoked = await v.take((f) => f.type === "result" && f.id === "rv1", "revoke ack");
   assert.equal(revoked.ok, true, JSON.stringify(revoked));
   await until(() => !ctl.authed, 3000, "disconnect after revoke");
   await until(() => exits.length > 0, 5000, "attach exits after reconnect rejection");

@@ -1,4 +1,5 @@
 "use strict";
+const { issuePairing } = require("./helpers/device-admin.cjs");
 // A room key pointer is immutable under normal registration and
 // snapshots. Exercise the store and real key-authenticated sockets.
 const test = require("node:test");
@@ -192,8 +193,8 @@ async function authedViewer(relay, caps) {
 }
 
 async function pairKeyDevice(relay, adminViewer, deviceId) {
-  adminViewer.send({ type: "pair_create", id: `pc4-${deviceId}`, adminToken: ADMIN_TOKEN });
-  const ack = await adminViewer.type("ack", (f) => f.id === `pc4-${deviceId}`);
+  adminViewer.send(issuePairing(relay, `pc4-${deviceId}`, ADMIN_TOKEN));
+  const ack = await adminViewer.type("result", (f) => f.id === `pc4-${deviceId}`);
   assert.equal(ack.ok, true, JSON.stringify(ack));
   const keys = genDeviceKeys();
   const c = client(relay.localPort);

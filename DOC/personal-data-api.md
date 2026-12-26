@@ -8,6 +8,7 @@ Pi Remote uses WebSocket protocol 5 for the personal relay, attach process, Pi e
 | --- | --- |
 | Read the current roster, including devices and access revisions | `roster.get` |
 | Observe connected browsers, phones and tablets | `controllers.watch` |
+| Add a computer, cancel an unused code or revoke a registration | `pairings.create`, `pairings.cancel`, `devices.revoke` |
 | Acknowledge a visible turn or dismiss a settled reminder | `inbox.read`, `inbox.dismiss` |
 | Read an ordered page or one session | `sessions.list`, `sessions.get` |
 | Search metadata or ask a computer for text matches | `sessions.search`, `sessions.searchContent` |
@@ -90,6 +91,32 @@ A mutation requires a unique `idempotencyKey` of 16–64 ASCII letters, digits, 
 Retry only an unchanged intent with its original key. Reusing the key for a changed edit returns `idempotency_conflict`. The relay reserves the identity before dispatch. It may replay a recent successful result. A retained `already_applied` or `result_unknown` receipt calls for reading the current state before taking another action. After a revision conflict, show the newer state and let the user review the edit. Never silently overwrite another person's changes.
 
 Profile, model and MCP writes include the relevant `ifRevision`. Treat project overrides separately from global defaults. Mask credentials and private transport details. A saved MCP row describes configuration. The live room's `get_mcp_runtime` reports observed tool registration separately.
+
+## Computer registration
+
+The three registration mutations always require an administrator, even when `requireAdminForCommands` is off. Include exactly one proof as described in [viewer permissions](#viewer-permissions). Copy `ifAccountId` and `ifBoot` from the authenticated connection. The server rejects a different account or an earlier relay process. The examples use a placeholder proof. Supply a fresh request ID and a random `idempotencyKey` for each new operation. Replace the placeholder locally or use a signed request.
+
+```json
+{"type":"mutation","id":"registration_1","op":"pairings.create","idempotencyKey":"request_1_c71b7867f1f44510","adminToken":"EXAMPLE_ONLY","params":{"ifAccountId":"admin","ifBoot":"0b6ad14d05e2","name":"Office"}}
+```
+
+The result includes `accountId`, `boot`, `pairRef`, `serverTime`, `expiresAt` and the one-time `code`. The timestamps are milliseconds. The reference is independent of the code. Only the requesting administrator receives the code. The code is kept in memory and the relay accepts up to 20 outstanding codes, including computer-initiated requests. Never save it in logs or browser storage.
+
+- For a lost reply, repeat the same operation and parameters with the original idempotency key, current authorization and a fresh request ID. A live code keeps its original reference and expiration. A spent or cancelled code cannot be returned again. The relay remembers up to 4,096 recent registration results for 24 hours or the life of that relay process, whichever ends first. It refuses new requests when full.
+- To replace an unused code, include `replacePairRef` in a **new** `pairings.create` intent. Only one concurrent replacement can succeed. If the computer has already claimed it, check the roster first. The relay issues no second code.
+- To withdraw an unused code, send `pairings.cancel` with its reference. A result with `cancelled:false` means the offer was already inactive. Check for an existing registration before assuming that a computer never connected. Removing a viewer or taking away its administrator role also retires outstanding codes issued by that identity.
+
+```json
+{"type":"mutation","id":"registration_2","op":"pairings.cancel","idempotencyKey":"request_2_c71b7867f1f44510","adminToken":"EXAMPLE_ONLY","params":{"ifAccountId":"admin","ifBoot":"0b6ad14d05e2","pairRef":"6ea61882-6d80-4664-9079-52a72132e2af"}}
+```
+
+A successful claim adds `pairRef` to the paired device in the roster. Match this exact value even if another computer appears at the same time. To revoke a computer, send its ID and the reference the user reviewed. Send `null` only for an existing registration without a reference. A different current registration returns `access_changed` without disconnecting it.
+
+```json
+{"type":"mutation","id":"registration_3","op":"devices.revoke","idempotencyKey":"request_3_c71b7867f1f44510","adminToken":"EXAMPLE_ONLY","params":{"ifAccountId":"admin","ifBoot":"0b6ad14d05e2","deviceId":"desk","ifPairRef":"6ea61882-6d80-4664-9079-52a72132e2af"}}
+```
+
+The result identifies the registration, the number of device tokens revoked and the number of connections closed. Key-based registrations can have zero device tokens. Check the refreshed roster before taking any further action.
 
 ## Online devices and connection addresses
 

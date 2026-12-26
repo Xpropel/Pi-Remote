@@ -4185,5 +4185,18 @@ export const ZH_CN: Record<string, string> = {
   "There is no default team password. On a new device, use your saved member key.": "团队没有默认口令。换设备时，请使用已保存的成员密钥。",
   "After signing in, open Signed-in devices to sign out an old device.": "登录后，打开「已登录设备」可让旧设备退出登录。",
   "If you lost your key, ask an administrator to reset it and send a new invitation. This signs you out on every device.": "如果密钥丢失，请管理员重置并发送新邀请。重置会让所有设备退出登录。",
-  "If no administrator can sign in, use administrator recovery on the team server.": "如果管理员都无法登录，请在团队服务器上执行管理员恢复。"
+  "If no administrator can sign in, use administrator recovery on the team server.": "如果管理员都无法登录，请在团队服务器上执行管理员恢复。",
+  "Keep this page open. The code is hidden until your access and the code are verified.": "请保持此页打开。核实你的权限并确认邀请码或登记码仍然有效后，页面才会重新显示它。",
+  "No invitation code was received. Check the member. If an invitation is pending, choose New invitation to replace it.": "未收到邀请码。请先查看成员状态。如果对方还在等待加入，可点「重新邀请」替换原邀请码。",
+  "No enrollment code was received. Check Projects. If enrollment is pending, choose New enrollment code to replace it.": "未收到登记码。请先查看「项目」。如果设备仍待登记，可点「重新生成登记码」替换原登记码。",
+  "Using this viewer’s administrator access.": "正在使用此查看端的管理员权限。",
+  "Pairing code cancelled.": "配对码已作废。",
+  "This code is no longer active. Check the device list.": "此配对码已失效。请核对设备列表。",
+  "No confirmation received. Retry the same request to check its status.": "未收到确认。请重试同一请求，核对处理结果。",
+  "Cancellation is unconfirmed. Check again before sharing a code.": "还没确认配对码是否已作废。分享前请重新核实。",
+  "Check the previous request to see whether the code is still active.": "请查看上一次申请，确认配对码是否仍然有效。",
+  "Check previous request": "查看上一次申请",
+  "Retry cancellation": "重试作废",
+  "Cancel pairing code": "作废配对码",
+  "Use this code once. Closing the dialog hides the code. Cancel it to prevent pairing before it expires.": "配对码只能使用一次。关闭窗口后配对码仍然有效。如需提前失效，请点“作废配对码”。"
 }

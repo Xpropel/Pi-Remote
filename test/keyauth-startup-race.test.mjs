@@ -1,3 +1,4 @@
+import { issuePairing } from "./helpers/device-admin.cjs";
 // Regression: key-auth startup race (found by frame capture in Wave 3
 // verification). A real pi session binds its session BEFORE the relay
 // socket opens, so Bridge.connect()'s onopen used to emit room_register /
@@ -150,8 +151,8 @@ async function authedViewer() {
 }
 
 async function adminPairCode(v, id) {
-  v.send({ type: "pair_create", id, adminToken: ADMIN_TOKEN });
-  const ack = await v.type("ack", (f) => f.id === id);
+  v.send(issuePairing(relay, id, ADMIN_TOKEN));
+  const ack = await v.type("result", (f) => f.id === id);
   assert.equal(ack.ok, true, JSON.stringify(ack));
   return ack.data.code;
 }

@@ -41,6 +41,7 @@ function Section({ title, children, phone, className }: { title: ReactNode; chil
 
 /** P5: admin token section (interactive). Defaults to gallery copy "Available in this tab · Change" */
 export interface PiPairingAdmin {
+  signed?: boolean
   /** Saved (adminTokenReady): shows "Available in this tab · Change" */
   saved: boolean
   /** Currently editing (not saved yet, or user clicked "Change") */
@@ -59,7 +60,11 @@ export interface PiPairingAdmin {
 /** P5: pairing code section (interactive). Defaults to gallery copy (active code, waiting for device) */
 export interface PiPairingFlow {
   creating: boolean
-  /** Name of device newly paired after generating this code (newlyPaired): switches to "✓ <name> paired" and restart hint */
+  resume?: boolean
+  retryCancel?: boolean
+  onCancelCode?: () => void
+  status?: string | null
+  /** Only a device with the matching registration reference can complete the dialog. */
   pairedName?: string | null
   /** Post-pairing message (relay/devices.ts COPY.pairDone) */
   pairedHint: string
@@ -90,7 +95,7 @@ export interface PiPairingRevoke {
 export interface PiDevicePairingProps {
   variant: "desktop" | "phone"
   devices: PiDevice[]
-  /** pair_create reply: 8-char code + expiry timestamp; null = not generated yet (P5: show "Generate pairing code") */
+  /** Secret delivered by pairings.create, visible only in the current dialog. */
   pair: { code: string; expiresAt: number } | null
   now: number
   /** Currently selected command tab */
@@ -127,7 +132,7 @@ export function PiDevicePairing({
   const adminReady = admin ? admin.saved && !admin.editing : true
   const expired = !!pair && pair.expiresAt - now <= 0
   const activeStep = flow?.pairedName ? 3 : pair && !expired ? 2 : adminReady ? 1 : 0
-  const stepItems = [t("Verify token"), t("Generate pairing code"), t("Pair host")]
+  const stepItems = [admin?.signed ? t("Administrator") : t("Verify token"), t("Generate pairing code"), t("Pair host")]
   return (
     <div data-pi-device-pairing="" className={cn("flex flex-col", className)}>
       {/* 3-step visual Step Indicator for device pairing flow */}
@@ -166,8 +171,12 @@ export function PiDevicePairing({
           )
         })}
       </ol>
-      <Section title={t("Admin token")} phone={phone} className="pt-0">
-        {admin && (admin.editing || !admin.saved) ? (
+      <Section title={admin?.signed ? t("Administrator") : t("Admin token")} phone={phone} className="pt-0">
+        {admin?.signed ? (
+          <div className="flex items-center gap-2 text-(length:--cw-text-md) text-(--cw-text-2)">
+            <Check size={16} aria-hidden />{t("Using this viewer’s administrator access.")}
+          </div>
+        ) : admin && (admin.editing || !admin.saved) ? (
           <div data-pi-admin-token="" className="flex flex-col gap-1.5">
             <div className="flex min-w-0 items-center gap-2">
               <ATokenInput
@@ -214,10 +223,16 @@ export function PiDevicePairing({
           </div>
         ) : !pair ? (
           <div data-pi-pair-idle="" className="flex flex-col items-start gap-2">
-            <p className="m-0 text-(length:--cw-text-md) leading-[19px] text-(--cw-text-2)">{t("Generate a one-time pairing code here, then run the pairing command on the computer you want to add.")}</p>
-            <PiButton variant={variant} disabled={!adminReady || !!flow?.creating} onClick={flow?.onGenerate}>
-              {flow?.creating ? t("Generating…") : t("Generate pairing code")}
-            </PiButton>
+            <p className="m-0 text-(length:--cw-text-md) leading-[19px] text-(--cw-text-2)">
+              {flow?.retryCancel ? t("Cancellation is unconfirmed. Check again before sharing a code.")
+                : flow?.resume ? t("Check the previous request to see whether the code is still active.")
+                : t("Generate a one-time pairing code here, then run the pairing command on the computer you want to add.")}
+            </p>
+            {!flow?.retryCancel && (
+              <PiButton variant={variant} disabled={!adminReady || !!flow?.creating} onClick={flow?.onGenerate}>
+                {flow?.creating ? t("Generating…") : flow?.resume ? t("Check previous request") : t("Generate pairing code")}
+              </PiButton>
+            )}
           </div>
         ) : (
           <>
@@ -227,7 +242,7 @@ export function PiDevicePairing({
                 data-pi-pair-code=""
                 aria-label={aFormatPairCode(pair.code)}
                 className={cn(
-                  "inline-flex items-center gap-1 font-mono font-semibold tabular-nums",
+                  "inline-flex max-w-full items-center gap-1 font-mono font-semibold tabular-nums",
                   expired ? "text-(--cw-text-4) line-through opacity-70" : "text-(--cw-text)",
                 )}
               >
@@ -243,7 +258,7 @@ export function PiDevicePairing({
                         key={idx}
                         className={cn(
                           "inline-flex items-center justify-center rounded-[10px] border border-(--cw-pi-hairline-strong) bg-(--cw-surface) shadow-(--cw-shadow-card)",
-                          phone ? "h-11 w-9 text-[22px]" : "h-10 w-8 text-[20px]",
+                          phone ? "h-11 w-9 min-w-0 text-[22px]" : "h-10 w-8 text-[20px]",
                         )}
                       >
                         {ch}
@@ -251,7 +266,7 @@ export function PiDevicePairing({
                     ),
                   )}
               </code>
-              <div className={phone ? "-mt-0.5 flex items-center gap-2" : "contents"}>
+              <div className={phone ? "-mt-0.5 flex flex-wrap items-center gap-x-2" : "contents"}>
                 {/* Keep countdown outside live region (ticks every second; design §4.7 forbids announcing countdowns) */}
                 <span className={cn("text-(length:--cw-text-md) tabular-nums", expired ? "text-(--cw-pi-error)" : "text-(--cw-pi-text-secondary)")}>
                   {expired && flow ? flow.expiredText : tpl`Expires in ${piClock(pair.expiresAt - now)}`}
@@ -272,6 +287,12 @@ export function PiDevicePairing({
             )}
           </>
         )}
+        {flow?.onCancelCode && !flow.pairedName && (
+          <ATextButton tone="danger" touch={phone} className="mt-1 -ml-1.5 self-start" disabled={!adminReady || flow.creating} onClick={flow.onCancelCode}>
+            {flow.retryCancel ? t("Retry cancellation") : t("Cancel pairing code")}
+          </ATextButton>
+        )}
+        {flow?.status ? <p role="status" className="mt-2 mb-0 text-(length:--cw-text-md) text-(--cw-text-2)">{flow.status}</p> : null}
         {flow?.error ? (
           <p role="alert" className="mt-2 mb-0 text-(length:--cw-text-md) leading-[18px] text-(--cw-pi-error)">
             {flow.error}

@@ -13,7 +13,7 @@ type Choice = { project: Device; bits: number }
 type Change = (project: Device, bits: number) => void
 type Selection = Record<string, Choice>
 type Props = {
-  client: TeamClient; channel: Channel; scope?: Device; opened: number
+  client: TeamClient; channel: Channel; scope?: Device; opened: number; verified: boolean
   completed: (ticket: Ticket) => void; close: () => void
 }
 
@@ -55,7 +55,7 @@ const Summary = memo(function Summary({ rows, invalid, change, locked }: {
 // Keep the selected project revisions alongside their names and masks,
 // independent of the currently visible page. Nothing is written until the
 // grant summary and the recipient have been confirmed in the same form.
-export function Invitation({ client, channel, scope, opened, completed, close }: Props) {
+export function Invitation({ client, channel, scope, opened, completed, close, verified }: Props) {
   const write = useViewAction(client)
   const [name, setName] = useState("")
   const [proof, setProof] = useState("")
@@ -72,7 +72,7 @@ export function Invitation({ client, channel, scope, opened, completed, close }:
   // A directory change may concern any number of unrelated accounts.
   // Verify only this selection, never the name or proof. A newer event
   // cannot release an older result while the follow-up read is in flight.
-  const check = !picking && !locked && !!rows.length && (opened !== channel.directory || attempt > 0)
+  const check = verified && !picking && !locked && !!rows.length && (opened !== channel.directory || attempt > 0)
   const resource = useMemo(() => check ? {
     key: "check/" + attempt + "/" + JSON.stringify(initialGrants),
     read: (signal: AbortSignal) => client.checkInvitation({ initialGrants }, signal),
@@ -80,7 +80,7 @@ export function Invitation({ client, channel, scope, opened, completed, close }:
   const status = useTeamData(client, resource, channel.directory, { connection: channel.connection })
   const checked = status.generation === channel.directory && !status.error ? status.data : undefined
   const stale = !!checked?.invalid.length
-  const valid = !problem?.privateText && !!name.trim() && (!scope || !!rows.length) &&
+  const valid = verified && !problem?.privateText && !!name.trim() && (!scope || !!rows.length) &&
     (!client.requireAdminProof || !!proof.trim()) && (!check || (!!checked && !stale))
   const change = useCallback<Change>((project, bits) => {
     setProof("")
@@ -115,6 +115,12 @@ export function Invitation({ client, channel, scope, opened, completed, close }:
       setBusy(false)
     }
   }
+  // Keep the invitation draft and its operation ID across an interruption,
+  // including a lost receipt. Never retain the administrator's typed key.
+  if (!verified || stale) {
+    if (proof) setProof("")
+    if (!verified) return null
+  }
   if (picking) return <ProjectPicker client={client} channel={channel}
     selection={selection} change={change} done={() => pick(false)} />
   return (
@@ -138,7 +144,7 @@ export function Invitation({ client, channel, scope, opened, completed, close }:
         <small>{rows.length ? t("These permissions take effect when the member first signs in.")
           : scope ? t("Choose a permission template for this project.")
             : t("No project access selected. You can grant access later.")}</small>
-        {client.requireAdminProof && <KeyField label={t("Your member key")} value={proof} onChange={setProof} />}
+        {client.requireAdminProof && !stale && <KeyField label={t("Your member key")} value={proof} onChange={setProof} />}
         {check && !checked && (status.error ?
           <button type="button" className="pt-link" onClick={() => recheck(n => n + 1)}>{status.error} · {t("Retry")}</button> :
           <small role="status">{t("Loading…")}</small>)}
@@ -160,7 +166,7 @@ function ProjectPicker({ client, channel, selection, change, done }: Pick<Props,
   selection: Selection; change: Change; done: () => void
 }) {
   const pager = usePager()
-  const { data, error } = useTeamData(client, client.resource("devices", {}, { ...pager.query, enrolled: "true" }),
+  const { data, error, generation } = useTeamData(client, client.resource("devices", {}, { ...pager.query, enrolled: "true" }),
     channel.directory, { onData: pager.received })
   const count = Object.keys(selection).length
   return (
@@ -178,7 +184,7 @@ function ProjectPicker({ client, channel, selection, change, done }: Pick<Props,
               const saved = selection[project.id]
               const current = saved && saved.project.revision === project.revision && saved.project.owner?.id === project.owner?.id
               return <ChoiceRow key={project.id} project={project} bits={current ? saved.bits : 0} change={change}
-                disabled={!!error || (count >= limits.grantChanges && !saved)} />
+                disabled={!!error || generation !== channel.directory || (count >= limits.grantChanges && !saved)} />
             })}
           </div>
         )}

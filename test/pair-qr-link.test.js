@@ -1,4 +1,5 @@
 "use strict";
+const { issuePairing } = require("./helpers/device-admin.cjs");
 /**
  * QR device linking (device.qr-link) + regression tests for three reviewed bugs:
  *   pair_request (local pre-auth) -> pair_lookup (viewer) -> pair_approve (admin gate + shared issuance)
@@ -261,8 +262,8 @@ test("QR link re-pair: rejected with device_mismatch without old token, rotates 
   t.after(() => v.close());
 
   // Pair dev-qr-repair via classic manual code first to obtain old token T1
-  v.send({ type: "pair_create", id: "pc-1", adminToken: ADMIN_TOKEN, name: "To Repair" });
-  const created = await v.type("ack", (f) => f.id === "pc-1");
+  v.send(issuePairing(relay, "pc-1", ADMIN_TOKEN, { name: "To Repair" }));
+  const created = await v.type("result", (f) => f.id === "pc-1");
   assert.equal(created.ok, true, JSON.stringify(created));
   const classic = client(relay.localPort);
   await classic.opened;

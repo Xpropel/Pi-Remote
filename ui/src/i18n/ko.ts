@@ -4185,5 +4185,18 @@ export const KO: Record<string, string> = {
   "There is no default team password. On a new device, use your saved member key.": "팀에는 기본 비밀번호가 없습니다. 새 기기에서는 저장한 멤버 키를 사용하세요.",
   "After signing in, open Signed-in devices to sign out an old device.": "로그인한 뒤 ‘로그인한 기기’를 열어 이전 기기에서 로그아웃하세요.",
   "If you lost your key, ask an administrator to reset it and send a new invitation. This signs you out on every device.": "키를 잃어버렸다면 관리자에게 키 재설정과 새 초대를 요청하세요. 재설정하면 모든 기기에서 로그아웃됩니다.",
-  "If no administrator can sign in, use administrator recovery on the team server.": "관리자가 아무도 로그인할 수 없다면 팀 서버에서 관리자 계정을 복구하세요."
+  "If no administrator can sign in, use administrator recovery on the team server.": "관리자가 아무도 로그인할 수 없다면 팀 서버에서 관리자 계정을 복구하세요.",
+  "Keep this page open. The code is hidden until your access and the code are verified.": "이 페이지를 닫지 마세요. 접근 권한과 코드의 유효성을 확인할 때까지 코드를 숨깁니다.",
+  "No invitation code was received. Check the member. If an invitation is pending, choose New invitation to replace it.": "초대 코드를 받지 못했습니다. 멤버 상태를 확인하세요. 초대가 대기 중이면 ‘다시 초대’를 선택해 기존 코드를 교체하세요.",
+  "No enrollment code was received. Check Projects. If enrollment is pending, choose New enrollment code to replace it.": "등록 코드를 받지 못했습니다. ‘프로젝트’를 확인하세요. 등록이 대기 중이면 ‘새 등록 코드’를 선택해 기존 코드를 교체하세요.",
+  "Using this viewer’s administrator access.": "이 뷰어의 관리자 권한을 사용합니다.",
+  "Pairing code cancelled.": "페어링 코드를 취소했습니다.",
+  "This code is no longer active. Check the device list.": "이 코드는 더 이상 유효하지 않습니다. 기기 목록을 확인하세요.",
+  "No confirmation received. Retry the same request to check its status.": "확인을 받지 못했습니다. 같은 요청을 다시 시도해 상태를 확인하세요.",
+  "Cancellation is unconfirmed. Check again before sharing a code.": "취소 여부가 확인되지 않았습니다. 코드를 공유하기 전에 다시 확인하세요.",
+  "Check the previous request to see whether the code is still active.": "이전 요청을 확인해 코드가 아직 유효한지 확인하세요.",
+  "Check previous request": "이전 요청 확인",
+  "Retry cancellation": "취소 다시 시도",
+  "Cancel pairing code": "페어링 코드 취소",
+  "Use this code once. Closing the dialog hides the code. Cancel it to prevent pairing before it expires.": "코드는 한 번만 쓸 수 있습니다. 창을 닫으면 코드가 숨겨집니다. 만료 전에 페어링을 차단하려면 코드를 취소하세요."
 }

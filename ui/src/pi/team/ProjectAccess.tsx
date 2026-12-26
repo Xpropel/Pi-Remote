@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react"
-import { ChevronRight, PencilLine, UserPlus } from "lucide-react"
+import { ChevronRight, LoaderCircle, PencilLine, UserPlus } from "lucide-react"
 import { t } from "@/i18n/index"
 import { problemOf, type TeamProblem, type Device, type ProjectOwner, type TeamClient } from "./api"
 import { Dialog, KeyField, Problem } from "./controls"
@@ -9,12 +9,32 @@ import { useTeamData, useViewAction, type Channel } from "./useTeam"
 
 type Props = {
   client: TeamClient; channel: Channel; project: Device; version: number; latest?: number; close: () => void
+  verified: boolean; checking: boolean; directoryError?: string
   edit: (memberId: string) => void; invite: () => void
+}
+
+// A directory refresh may be shorter than a tap. Keep the action in its
+// original place while checking that the confirmation is still current.
+export function AdminSubmit({ label, disabled, refreshing }: {
+  label: string; disabled?: boolean; refreshing: boolean
+}) {
+  return (
+    <button type="submit" className="pt-action primary relative" disabled={disabled || refreshing}
+      aria-label={refreshing ? label : undefined} aria-busy={refreshing || undefined}
+      title={refreshing ? t("Refreshing…") : undefined}>
+      {refreshing ? <>
+        <span className="invisible">{label}</span>
+        <LoaderCircle className="absolute motion-safe:animate-spin" size={17} aria-hidden />
+      </> : label}
+    </button>
+  )
 }
 
 // A contact is selected from effective grants. No changes to permissions,
 // credentials, host registration or active jobs are coupled to this choice.
-export function ProjectAccess({ client, channel, project, version, latest, close, edit, invite }: Props) {
+export function ProjectAccess({
+  client, channel, project, version, latest, close, edit, invite, verified, checking, directoryError,
+}: Props) {
   const write = useViewAction(client)
   const pager = usePager()
   const [owner, choose] = useState<ProjectOwner>(project.owner)
@@ -22,13 +42,15 @@ export function ProjectAccess({ client, channel, project, version, latest, close
   const [busy, setBusy] = useState(false)
   const [picking, pick] = useState(false)
   const [failure, setFailure] = useState<TeamProblem>()
-  const { data, error } = useTeamData(client,
-    client.resource("projectMembers", { projectId: project.id }, pager.query), channel.directory,
+  const { data, error: readError, generation } = useTeamData(client,
+    verified ? client.resource("projectMembers", { projectId: project.id }, pager.query) : undefined, channel.directory,
     { onData: pager.received, paused: picking })
+  const error = directoryError || readError
   const stale = version !== latest || (data && (data.version !== version || data.projectRevision !== project.revision))
   const modified = owner?.id !== project.owner?.id
-  const disabled = busy || stale || !data || !!error || !modified || (client.requireAdminProof && !proof.trim())
-  const locked = busy || stale || modified || !!proof
+  const pending = !verified || checking || generation !== channel.directory || !!error
+  const disabled = busy || stale || pending || !data || !modified || (client.requireAdminProof && !proof.trim())
+  const locked = busy || stale || pending || modified || !!proof
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (disabled) return
@@ -45,8 +67,10 @@ export function ProjectAccess({ client, channel, project, version, latest, close
       setBusy(false)
     }
   }
+  if (proof && (!verified || stale || error)) setProof("")
+  if (!verified) return null
   if (picking) return <MemberPicker client={client} channel={channel} project={project} version={version}
-    latest={latest} close={() => pick(false)} edit={edit} invite={invite} />
+    checking={checking} directoryError={directoryError} latest={latest} close={() => pick(false)} edit={edit} invite={invite} />
   return (
     <Dialog title={t("Project access")} busy={busy} close={close} className="pt-choice-dialog">
       <form className="pt-stack" onSubmit={event => void submit(event)} autoComplete="off">
@@ -68,13 +92,13 @@ export function ProjectAccess({ client, channel, project, version, latest, close
           {data && !data.items.length && <p>{pager.filter ? t("No matching results") : t("No active members have access to this project.")}</p>}
           <div className="pt-owner-list" key={JSON.stringify(pager.query)}>
             <label>
-              <input type="radio" name="owner" checked={!owner} onChange={() => choose(null)} />
+              <input type="radio" name="owner" disabled={busy || stale || pending} checked={!owner} onChange={() => choose(null)} />
               <span>{t("No owner assigned")}</span>
             </label>
             {data?.items.map(person => (
               <div className="pt-owner-entry" key={person.id}>
                 <label>
-                  <input type="radio" name="owner" checked={person.id === owner?.id}
+                  <input type="radio" name="owner" disabled={busy || stale || pending} checked={person.id === owner?.id}
                     onChange={() => choose({ id: person.id, name: person.name })} />
                   <span>
                     <strong><bdi>{person.name}</bdi> · {roleLabel(person.role)}</strong>
@@ -90,23 +114,28 @@ export function ProjectAccess({ client, channel, project, version, latest, close
           </div>
         </div>
         <p>{t("Project owner")} · <strong><bdi>{owner?.name ?? t("No owner assigned")}</bdi></strong></p>
-        {client.requireAdminProof && <KeyField label={t("Your member key")} value={proof} onChange={setProof} />}
+        {client.requireAdminProof && !stale && !error && <KeyField label={t("Your member key")} value={proof} onChange={setProof} />}
         {stale ? <Problem problem={{ message: t("The server changed. Review the latest details and try again.") }} />
           : failure && <Problem problem={failure} />}
         <div className="pt-row">
           <button type="button" className="pt-action" disabled={busy} onClick={close}>{t("Cancel")}</button>
-          <button type="submit" className="pt-action primary" disabled={disabled}>{busy ? t("Saving…") : t("Save")}</button>
+          <AdminSubmit label={busy ? t("Saving…") : t("Save")} disabled={disabled}
+            refreshing={pending && !busy && !error && !stale} />
         </div>
       </form>
     </Dialog>
   )
 }
 
-function MemberPicker({ client, channel, project, version, latest, close, edit, invite }: Props) {
+function MemberPicker({
+  client, channel, project, version, latest, close, edit, invite, checking, directoryError,
+}: Omit<Props, "verified">) {
   const pager = usePager()
-  const { data, error } = useTeamData(client, client.resource("members", {}, pager.query),
+  const { data, error: readError, generation } = useTeamData(client, client.resource("members", {}, pager.query),
     channel.directory, { onData: pager.received })
+  const error = directoryError || readError
   const stale = latest !== version || (!!data && data.version !== version)
+  const pending = checking || !!error || generation !== channel.directory
   return (
     <Dialog title={t("Choose a member")} close={close} className="pt-choice-dialog">
       <div className="pt-stack pt-picker">
@@ -123,7 +152,7 @@ function MemberPicker({ client, channel, project, version, latest, close, edit, 
               const own = person.id === client.account.id
               return (
                 <button type="button" className="pt-item" key={person.id} onClick={() => edit(person.id)}
-                  disabled={own || !person.active || stale || !!error}>
+                  disabled={own || !person.active || stale || pending}>
                   <span>
                     <strong><bdi>{person.name}</bdi>{own && <> · {t("You")}</>}</strong>
                     <small>{memberStatus(person)}</small>
@@ -136,7 +165,7 @@ function MemberPicker({ client, channel, project, version, latest, close, edit, 
         )}
         <div className="pt-row">
           <button type="button" className="pt-action" onClick={close}>{t("Back")}</button>
-          <button type="button" className="pt-action primary" disabled={stale} onClick={invite}>{t("Invite member")}</button>
+          <button type="button" className="pt-action primary" disabled={stale || pending} onClick={invite}>{t("Invite member")}</button>
         </div>
       </div>
     </Dialog>

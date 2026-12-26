@@ -9,7 +9,6 @@ import {
   isContentEnvelope,
 } from "./contentDecrypt.ts"
 import {
-  PAIR_CODE_TTL_MS,
   devicePlatformOf,
   firstMessageEncOf,
   parseRooms,
@@ -310,17 +309,6 @@ export function parseSwitchCommandReply(data: unknown): {
   const nextFile = typeof data.sessionFile === "string" && data.sessionFile ? data.sessionFile.replace(/\\/g, "/") : ""
   const nextRoomId = typeof data.sessionId === "string" && data.sessionId ? data.sessionId.trim() : ""
   return { cancelled: false, nextFile, nextRoomId }
-}
-
-/** Extract normalized metadata from `pair_create` replies. */
-export function parsePairCreateReply(data: unknown, now = Date.now()): { code: string; expiresAt: number; pairRef?: string } | null {
-  const rec = isRecord(data) ? data : {}
-  if (typeof rec.code !== "string" || !rec.code) return null
-  return {
-    ...(typeof rec.pairRef === "string" && /^[0-9a-f-]{36}$/.test(rec.pairRef) ? { pairRef: rec.pairRef } : {}),
-    code: rec.code,
-    expiresAt: typeof rec.expiresAt === "number" ? rec.expiresAt : now + PAIR_CODE_TTL_MS,
-  }
 }
 
 /** Extract readable error detail from an assistant `message_update` error payload. */

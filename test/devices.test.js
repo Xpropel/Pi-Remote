@@ -1,4 +1,5 @@
 "use strict";
+const { issuePairing, revokeRegistration } = require("./helpers/device-admin.cjs");
 const { publisher } = require("./helpers/catalog.cjs");
 const { observeRoster, rosterQuery } = require("./helpers/observe-roster.cjs");
 const test = require("node:test");
@@ -155,8 +156,8 @@ function registerDevice(c, extra = {}) {
 let pairSeq = 0;
 async function pairDevice(relay, v, device = {}, deviceToken = "") {
   const id = "pc-" + ++pairSeq;
-  v.send({ type: "pair_create", id, adminToken: ADMIN_TOKEN });
-  const ack = await v.type("ack", (f) => f.id === id);
+  v.send(issuePairing(relay, id, ADMIN_TOKEN));
+  const ack = await v.type("result", (f) => f.id === id);
   assert.equal(ack.ok, true);
   const p = client(relay.localPort);
   await p.opened;
@@ -297,8 +298,8 @@ test("re-pairing an existing device requires the previous device token: code alo
 
   async function newCode() {
     const id = "pc-" + ++pairSeq;
-    v.send({ type: "pair_create", id, adminToken: ADMIN_TOKEN });
-    const ack = await v.type("ack", (f) => f.id === id);
+    v.send(issuePairing(relay, id, ADMIN_TOKEN));
+    const ack = await v.type("result", (f) => f.id === id);
     assert.equal(ack.ok, true);
     return ack.data.code;
   }
@@ -348,7 +349,7 @@ test("token checks: wrong token auth_failed; A token for B is device_mismatch; r
   assert.equal(fresh.auth.ok, true);
 });
 
-test("device_revoke: revokes tokens, disconnects window and extension, and returns device_revoked on reuse", async (t) => {
+test("devices.revoke: revokes tokens, disconnects window and extension, and returns device_revoked on reuse", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const v = await authedViewer(relay);
@@ -363,20 +364,23 @@ test("device_revoke: revokes tokens, disconnects window and extension, and retur
   const winClosed = new Promise((resolve) => win.ws.once("close", (code) => resolve(code)));
   const extClosed = new Promise((resolve) => ext.ws.once("close", (code) => resolve(code)));
 
-  v.send({ type: "device_revoke", id: "r1", deviceId: DEV, adminToken: ADMIN_TOKEN });
-  const ack = await v.type("ack", (f) => f.id === "r1");
+  v.send(revokeRegistration(relay, "r1", ADMIN_TOKEN, DEV));
+  const ack = await v.type("result", (f) => f.id === "r1");
   assert.equal(ack.ok, true);
-  assert.deepEqual(ack.data, { revoked: 1, closed: 2 });
+  assert.equal(ack.data.revoked, 1);
+  assert.equal(ack.data.closed, 2);
+  assert.equal(ack.data.deviceId, DEV);
+  assert.equal(ack.data.boot, relay.rooms.boot);
   assert.equal(await winClosed, 4003);
   assert.equal(await extClosed, 4003);
   const list = await v.type("roster", (f) => (f.devices || []).some((d) => d.id === DEV && !d.online && d.paired === false));
   assert.equal(list.devices.find((d) => d.id === DEV).auth, null);
   assert.equal((await tokenLocal(relay, DEV, result.deviceToken)).auth.code, "device_revoked");
 
-  v.send({ type: "device_revoke", id: "r2", deviceId: "no-such-device", adminToken: ADMIN_TOKEN });
-  assert.equal((await v.type("ack", (f) => f.id === "r2")).code, "no_device");
-  v.send({ type: "device_revoke", id: "r3", adminToken: ADMIN_TOKEN });
-  assert.equal((await v.type("ack", (f) => f.id === "r3")).code, "bad_args");
+  v.send(revokeRegistration(relay, "r2", ADMIN_TOKEN, "no-such-device"));
+  assert.equal((await v.type("result", (f) => f.id === "r2")).error.code, "no_device");
+  v.send(revokeRegistration(relay, "r3", ADMIN_TOKEN, undefined));
+  assert.equal((await v.type("result", (f) => f.id === "r3")).error.code, "bad_args");
 });
 
 test("bridgeOnline: false with window only, true once bridge registers, false again on disconnect (A3-F1)", async (t) => {
@@ -407,8 +411,8 @@ test("expired pairing code returns pair_expired; 10 wrong guesses within a minut
   t.after(() => relay.close());
   const v = await authedViewer(relay);
   t.after(() => v.close());
-  v.send({ type: "pair_create", id: "p1", adminToken: ADMIN_TOKEN });
-  const { data } = await v.type("ack", (f) => f.id === "p1");
+  v.send(issuePairing(relay, "p1", ADMIN_TOKEN));
+  const { data } = await v.type("result", (f) => f.id === "p1");
   await new Promise((r) => setTimeout(r, 60));
   const attempt = async (code) => {
     const p = client(relay.localPort);
@@ -438,8 +442,8 @@ test("pair rate limit is per source: blocked source cannot burn valid code; othe
   for (let i = 0; i < 10; i++) assert.equal((await attempt("2222-2222", "203.0.113.7")).code, "pair_invalid");
   assert.equal((await attempt("2222-2222", "203.0.113.7")).code, "rate_limited");
 
-  v.send({ type: "pair_create", id: "p1", adminToken: ADMIN_TOKEN });
-  const { data } = await v.type("ack", (f) => f.id === "p1");
+  v.send(issuePairing(relay, "p1", ADMIN_TOKEN));
+  const { data } = await v.type("result", (f) => f.id === "p1");
   assert.equal((await attempt(data.code, "203.0.113.7")).code, "rate_limited");
   assert.equal((await attempt("2222-2222", "198.51.100.1, 203.0.113.7")).code, "rate_limited", "trust only the last hop; earlier entries are client-supplied");
   const paired = await attempt(data.code, "203.0.113.7, 198.51.100.9");
@@ -1441,14 +1445,14 @@ for (const operation of ["list", "start"]) {
   });
 }
 
-test("two pairing dialogs: regeneration retires only the predecessor; the roster receipt is independent and negotiated", async (t) => {
+test("two pairing dialogs: regeneration retires only the predecessor and all viewers see the same independent receipt", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const receiptViewer = async () => {
     const v = client(relay.viewerPort);
     t.after(() => v.close());
     await v.opened;
-    v.send({ type: "auth", role: "viewer", token: "vt", proto: 5, caps: ["device.token", "device.pair-status"] });
+    v.send({ type: "auth", role: "viewer", token: "vt", proto: 5, caps: ["device.token"] });
     assert.equal((await v.type("auth_result")).ok, true);
     return v;
   };
@@ -1457,16 +1461,16 @@ test("two pairing dialogs: regeneration retires only the predecessor; the roster
   const old = await authedViewer(relay);
   t.after(() => old.close());
   const create = async (v, id, replacePairRef) => {
-    v.send({ type: "pair_create", adminToken: ADMIN_TOKEN, id, replacePairRef });
-    const result = await v.type("ack", f => f.id === id);
+    v.send(issuePairing(relay, id, ADMIN_TOKEN, { replacePairRef }));
+    const result = await v.type("result", f => f.id === id);
     assert.ok(result.ok);
     return result.data;
   };
   const first = await create(a, "a");
   const other = await create(b, "b");
   const next = await create(a, "again", first.pairRef);
-  const legacy = await create(old, "old");
-  assert.equal(legacy.pairRef, undefined);
+  const plain = await create(old, "plain");
+  assert.match(plain.pairRef, /^[a-f0-9-]{36}$/);
   assert.match(next.pairRef, /^[a-f0-9-]{36}$/);
   assert.equal(new Set([first.pairRef, next.pairRef, other.pairRef]).size, 3);
   const pair = async (item, name) => {
@@ -1484,7 +1488,7 @@ test("two pairing dialogs: regeneration retires only the predecessor; the roster
   assert.equal(current.paired, true);
   assert.equal(current.pairRef, other.pairRef);
   assert.ok(!JSON.stringify(current).includes(other.code));
-  assert.equal((await report(old)).pairRef, undefined);
+  assert.equal((await report(old)).pairRef, other.pairRef);
   assert.equal((await pair(next, "Laptop")).ok, true);
   assert.equal((await pair(next, "Duplicate")).ok, false);
 });
@@ -1847,6 +1851,8 @@ test("an unavailable device registry pauses token login and rotation without era
   t.after(() => admin.close());
   const { result } = await pairDevice(relay, admin, { id: DEV });
   assert.ok(result.ok);
+  const reviewed = revokeRegistration(relay, "locked", ADMIN_TOKEN, DEV);
+  assert.ok(reviewed.params.ifPairRef);
   const source = relay.index._tokensFile("admin");
   const valid = fs.readFileSync(source);
   fs.appendFileSync(source, '{"private":"unavailable"}\n');
@@ -1857,8 +1863,8 @@ test("an unavailable device registry pauses token login and rotation without era
   assert.equal(pending.auth.retryable, true);
   assert.equal(JSON.stringify(pending.auth).includes("private"), false);
   assert.ok(relay.index.credentials.readPending);
-  admin.send({ type: "device_revoke", id: "locked", deviceId: DEV, adminToken: ADMIN_TOKEN });
-  assert.equal((await admin.type("ack", f => f.id === "locked")).code, "server_error");
+  admin.send(reviewed);
+  assert.equal((await admin.type("result", f => f.id === "locked")).error.code, "server_error");
   assert.deepEqual(fs.readFileSync(source), damaged);
   fs.writeFileSync(source, valid);
   const restored = await tokenLocal(relay, DEV, result.deviceToken);
@@ -1905,3 +1911,110 @@ for (const registry of ["account", "device"]) {
     assert.deepEqual(fs.readFileSync(file), good);
   });
 }
+
+test("a lost code reply, concurrent replacement and explicit cancellation leave no orphan pairing codes", async t => {
+  const relay = await boot({ requireAdminForCommands: false });
+  t.after(() => relay.close());
+  const a = await authedViewer(relay), b = await authedViewer(relay);
+  t.after(() => { a.close(); b.close(); });
+  const request = (viewer, frame) => {
+    viewer.send(frame);
+    return viewer.type("result", message => message.id === frame.id);
+  };
+  const code = issuePairing(relay, "first", ADMIN_TOKEN, { name: "One" });
+  const first = (await request(a, code)).data;
+  assert.ok(first.serverTime < first.expiresAt);
+  assert.equal(first.accountId, "admin");
+  assert.equal(first.boot, relay.rooms.boot);
+  const retry = (await request(b, { ...code, id: "recover" })).data;
+  assert.equal(retry.pairRef, first.pairRef);
+  assert.equal(retry.code, first.code);
+  assert.equal(retry.expiresAt, first.expiresAt);
+  for (const [id, change, expected] of [
+    ["denied", { adminToken: undefined }, "admin_required"],
+    ["different", { params: { ...code.params, name: "Two" } }, "idempotency_conflict"],
+    ["restart", { params: { ...code.params, ifBoot: "other" } }, "stale_generation"],
+    ["other", { params: { ...code.params, ifAccountId: "other" } }, "session_switched"],
+    ["malformed", { params: { ...code.params, code: "unused" } }, "bad_args"],
+  ]) {
+    const rejected = await request(b, { ...code, id, ...change });
+    assert.equal(rejected.error.code, expected);
+    assert.equal(JSON.stringify(rejected).includes(first.code), false);
+  }
+  const replacement = { replacePairRef: first.pairRef };
+  const results = await Promise.all([
+    request(a, issuePairing(relay, "r1", ADMIN_TOKEN, replacement)),
+    request(b, issuePairing(relay, "r2", ADMIN_TOKEN, replacement)),
+  ]);
+  assert.equal(results.filter(r => r.ok).length, 1);
+  assert.equal(results.find(r => !r.ok).error.code, "pair_invalid");
+  const next = results.find(r => r.ok).data;
+  assert.notEqual(next.code, first.code);
+  assert.equal((await request(a, { ...code, id: "no_reissue" })).error.code, "already_applied");
+  const cancel = { ...issuePairing(relay, "cancel", ADMIN_TOKEN, { pairRef: next.pairRef }), op: "pairings.cancel" };
+  assert.equal((await request(b, { ...cancel, adminToken: undefined, id: "no_proof" })).error.code, "admin_required");
+  const ended = await request(a, cancel);
+  assert.deepEqual(ended.data, { accountId: "admin", boot: relay.rooms.boot, pairRef: next.pairRef, cancelled: true });
+  assert.deepEqual((await request(b, { ...cancel, id: "retry_cancel" })).data, ended.data);
+  for (const old of [first, next]) {
+    const clientSocket = client(relay.localPort);
+    t.after(() => clientSocket.close());
+    await clientSocket.opened;
+    clientSocket.send({ type: "pair", proto: 5, code: old.code, device: { name: "Unused", platform: "linux" } });
+    const result = await clientSocket.type("pair_result");
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "pair_invalid");
+  }
+  for (const viewer of [a,b]) {
+    const broadcasts = viewer.frames.filter(f => f.type !== "result");
+    for (const offer of [first, next]) {
+      assert.equal(JSON.stringify(broadcasts).includes(offer.code), false);
+      assert.equal(JSON.stringify(broadcasts).includes(offer.code.replace("-", "")), false);
+    }
+  }
+});
+
+test("a delayed revocation cannot disconnect a newer pairing of the same computer, even with the original request key", async t => {
+  const relay = await boot();
+  const viewer = await authedViewer(relay);
+  t.after(() => viewer.close());
+  t.after(() => relay.close());
+  const register = async token => {
+    const { result } = await pairDevice(relay, viewer, { id: DEV, name: "Office PC" }, token);
+    assert.equal(result.ok, true);
+    return result.deviceToken;
+  };
+  const previous = await register();
+  const stale = revokeRegistration(relay, "earlier", ADMIN_TOKEN, DEV);
+  assert.ok(stale.params.ifPairRef);
+  const fresh = await register(previous);
+  const current = revokeRegistration(relay, "current", ADMIN_TOKEN, DEV);
+  assert.notEqual(current.params.ifPairRef, stale.params.ifPairRef);
+  viewer.send(stale);
+  assert.equal((await viewer.type("result", f => f.id === stale.id)).error.code, "access_changed");
+  const live = await tokenLocal(relay, DEV, fresh);
+  t.after(() => live.c.close());
+  assert.equal(live.auth.ok, true);
+  viewer.send(current);
+  const result = await viewer.type("result", f => f.id === current.id);
+  assert.equal(result.ok, true);
+  assert.equal(result.data.pairRef, current.params.ifPairRef);
+  assert.equal(result.data.revoked, 1);
+  const restored = await register();
+  viewer.send({ ...current, id: "retry" });
+  assert.deepEqual((await viewer.type("result", f => f.id === "retry")).data, result.data);
+  const verified = await tokenLocal(relay, DEV, restored);
+  t.after(() => verified.c.close());
+  assert.equal(verified.auth.ok, true);
+});
+
+test("retired pairing and device commands have no write path", async t => {
+  const relay = await boot();
+  t.after(() => relay.close());
+  const viewer = await authedViewer(relay);
+  t.after(() => viewer.close());
+  for (const type of ["pair_create", "device_revoke"]) {
+    viewer.send({ type, id: type, deviceId: DEV, adminToken: ADMIN_TOKEN });
+    assert.equal((await viewer.type("error", f => f.id === type)).code, "unknown_type");
+  }
+});

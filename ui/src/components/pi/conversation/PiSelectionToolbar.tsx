@@ -1,4 +1,4 @@
-import { useEffect, useState, type RefObject } from "react"
+import { useEffect, useLayoutEffect, useState, type RefObject } from "react"
 import { Check, Copy, Quote } from "@/components/kit/icons"
 import { hapticSelection, hapticSuccess } from "@/platform/haptics"
 import { piCopyText } from "./clipboard"
@@ -11,9 +11,27 @@ export interface PiSelectionToolbarProps {
 }
 
 interface SelectionAnchor {
-  text: string
+  range: Range
+  copied?: boolean
   top: number
   left: number
+}
+
+function currentSelection(root: HTMLElement | null) {
+  const selection = root?.ownerDocument.getSelection()
+  if (!root?.isConnected || !selection || selection.isCollapsed || selection.rangeCount !== 1) return null
+  const range = selection.getRangeAt(0)
+  if (!root.contains(range.commonAncestorContainer)) return null
+  const text = selection.toString().trim()
+  return text.length >= 2 ? { range, text } : null
+}
+
+function position(range: Range): SelectionAnchor | null {
+  const rect = range.getBoundingClientRect()
+  if (!rect.width && !rect.height) return null
+  const top = Math.max(12, rect.top - 42)
+  const left = Math.min(window.innerWidth - 110, Math.max(110, rect.left + rect.width / 2))
+  return { range, top, left }
 }
 
 /**
@@ -22,43 +40,26 @@ interface SelectionAnchor {
  */
 export function PiSelectionToolbar({ containerRef, onQuote, disabled = false }: PiSelectionToolbarProps) {
   const [anchor, setAnchor] = useState<SelectionAnchor | null>(null)
-  const [copied, setCopied] = useState(false)
 
   useEffect(() => {
     if (disabled || typeof window === "undefined") {
       setAnchor(null)
       return
     }
+    let frame = 0
     const update = () => {
-      const root = containerRef.current
-      const sel = window.getSelection?.()
-      if (!root || !sel || sel.isCollapsed || sel.rangeCount === 0) {
-        setAnchor(null)
-        return
-      }
-      const text = sel.toString().trim()
-      if (text.length < 2) {
-        setAnchor(null)
-        return
-      }
-      const range = sel.getRangeAt(0)
-      if (!root.contains(range.commonAncestorContainer)) {
-        setAnchor(null)
-        return
-      }
-      const rect = range.getBoundingClientRect()
-      if (!rect || (rect.width === 0 && rect.height === 0)) {
-        setAnchor(null)
-        return
-      }
-      const top = Math.max(12, rect.top - 42)
-      const left = Math.min(window.innerWidth - 110, Math.max(110, rect.left + rect.width / 2))
-      setAnchor({ text, top, left })
-      setCopied(false)
+      const current = currentSelection(containerRef.current)
+      setAnchor(current ? position(current.range) : null)
     }
-
-    const hide = () => setAnchor(null)
-    const onMouseUp = () => window.requestAnimationFrame(update)
+    const hide = () => {
+      cancelAnimationFrame(frame)
+      setAnchor(null)
+    }
+    const onMouseUp = (event: MouseEvent) => {
+      if (event.target instanceof Element && event.target.closest("[data-pi-selection-toolbar]")) return
+      cancelAnimationFrame(frame)
+      frame = requestAnimationFrame(update)
+    }
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.key === "Escape") hide()
       else if (e.shiftKey) update()
@@ -67,14 +68,46 @@ export function PiSelectionToolbar({ containerRef, onQuote, disabled = false }: 
     document.addEventListener("mouseup", onMouseUp)
     document.addEventListener("keyup", onKeyUp)
     window.addEventListener("scroll", hide, true)
+    window.addEventListener("blur", hide)
     return () => {
+      cancelAnimationFrame(frame)
+      window.removeEventListener("blur", hide)
       document.removeEventListener("mouseup", onMouseUp)
       document.removeEventListener("keyup", onKeyUp)
       window.removeEventListener("scroll", hide, true)
     }
   }, [containerRef, disabled])
 
-  if (!anchor) return null
+  useEffect(() => {
+    if (!anchor) return
+    const changed = () => {
+      const current = currentSelection(containerRef.current)
+      if (current?.range !== anchor.range) setAnchor(current ? position(current.range) : null)
+    }
+    document.addEventListener("selectionchange", changed)
+    const timer = anchor.copied ? window.setTimeout(() => setAnchor(old => old === anchor ? null : old), 550) : undefined
+    return () => {
+      document.removeEventListener("selectionchange", changed)
+      window.clearTimeout(timer)
+    }
+  }, [anchor, containerRef])
+
+  // Removing a selected node can collapse the native Range without
+  // dispatching selectionchange. Recheck while the actions are visible.
+  useLayoutEffect(() => {
+    if (anchor && !currentSelection(containerRef.current)) setAnchor(null)
+  })
+
+  if (!anchor || disabled) return null
+  const copied = anchor.copied
+  // A final answer, new snapshot or another selection can replace this
+  // range before click. Re-read it here instead of keeping the old text.
+  const read = () => {
+    const current = currentSelection(containerRef.current)
+    if (current?.range === anchor.range) return current.text
+    setAnchor(null)
+    return null
+  }
 
   return (
     <div
@@ -90,8 +123,10 @@ export function PiSelectionToolbar({ containerRef, onQuote, disabled = false }: 
           type="button"
           data-pi-press="sm"
           onClick={() => {
+            const text = read()
+            if (!text) return
             hapticSelection()
-            onQuote(anchor.text)
+            onQuote(text)
             window.getSelection?.()?.removeAllRanges()
             setAnchor(null)
           }}
@@ -105,11 +140,12 @@ export function PiSelectionToolbar({ containerRef, onQuote, disabled = false }: 
         type="button"
         data-pi-press="sm"
         onClick={() => {
-          void piCopyText(anchor.text).then((ok) => {
-            if (!ok) return
+          const text = read()
+          if (!text) return
+          void piCopyText(text).then((ok) => {
+            if (!ok || currentSelection(containerRef.current)?.range !== anchor.range) return
             hapticSuccess()
-            setCopied(true)
-            window.setTimeout(() => setAnchor(null), 550)
+            setAnchor(old => old === anchor ? { ...old, copied: true } : old)
           })
         }}
         className="inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-(length:--cw-text-xs) font-medium transition hover:opacity-85"

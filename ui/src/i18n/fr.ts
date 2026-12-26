@@ -4185,5 +4185,18 @@ export const FR: Record<string, string> = {
   "There is no default team password. On a new device, use your saved member key.": "L’équipe n’a pas de mot de passe par défaut. Sur un nouvel appareil, utilisez la clé de membre que vous avez enregistrée.",
   "After signing in, open Signed-in devices to sign out an old device.": "Après la connexion, ouvrez « Appareils connectés » pour déconnecter un ancien appareil.",
   "If you lost your key, ask an administrator to reset it and send a new invitation. This signs you out on every device.": "Si vous avez perdu votre clé, demandez à un administrateur de la réinitialiser et de vous envoyer une nouvelle invitation. Toutes vos sessions seront fermées.",
-  "If no administrator can sign in, use administrator recovery on the team server.": "Si aucun administrateur ne peut se connecter, lancez la récupération du compte administrateur sur le serveur de l’équipe."
+  "If no administrator can sign in, use administrator recovery on the team server.": "Si aucun administrateur ne peut se connecter, lancez la récupération du compte administrateur sur le serveur de l’équipe.",
+  "Keep this page open. The code is hidden until your access and the code are verified.": "Gardez cette page ouverte. Le code reste masqué pendant la vérification de vos droits et de sa validité.",
+  "No invitation code was received. Check the member. If an invitation is pending, choose New invitation to replace it.": "Aucun code d’invitation reçu. Vérifiez le statut du membre. Si une invitation est en attente, choisissez « Nouvelle invitation » pour la remplacer.",
+  "No enrollment code was received. Check Projects. If enrollment is pending, choose New enrollment code to replace it.": "Aucun code d’inscription reçu. Vérifiez « Projets ». Si l’inscription est en attente, choisissez « Nouveau code d’enregistrement » pour remplacer le code.",
+  "Using this viewer’s administrator access.": "Les droits d’administration de cette visionneuse sont utilisés.",
+  "Pairing code cancelled.": "Code de jumelage annulé.",
+  "This code is no longer active. Check the device list.": "Ce code n’est plus actif. Vérifiez la liste des appareils.",
+  "No confirmation received. Retry the same request to check its status.": "Aucune confirmation reçue. Réessayez la même demande pour vérifier son état.",
+  "Cancellation is unconfirmed. Check again before sharing a code.": "L’annulation n’est pas confirmée. Vérifiez avant de partager le code.",
+  "Check the previous request to see whether the code is still active.": "Vérifiez la demande précédente pour savoir si le code est encore actif.",
+  "Check previous request": "Vérifier la demande précédente",
+  "Retry cancellation": "Réessayer l’annulation",
+  "Cancel pairing code": "Annuler le code de jumelage",
+  "Use this code once. Closing the dialog hides the code. Cancel it to prevent pairing before it expires.": "Ce code est à usage unique. Fermer cette fenêtre le masque. Annulez-le pour empêcher son utilisation avant son expiration."
 }

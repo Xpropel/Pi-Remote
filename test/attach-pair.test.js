@@ -1,4 +1,5 @@
 "use strict";
+const { issuePairing } = require("./helpers/device-admin.cjs");
 /**
  * Integration test: attach --pair with a real relay.
  * Viewer generates pairing code -> deploy/attach.cjs pairMain connects to real local port -> pair_result saved to disk
@@ -106,8 +107,8 @@ async function createPairCode(relay, name) {
     await c.opened;
     c.send({ type: "auth", role: "viewer", proto: 5, token: VIEWER_TOKEN });
     assert.equal((await c.type("auth_result")).ok, true);
-    c.send({ type: "pair_create", id: "pc-e2e", adminToken: ADMIN_TOKEN, name });
-    const ack = await c.type("ack", (f) => f.id === "pc-e2e");
+    c.send(issuePairing(relay, "pc-e2e", ADMIN_TOKEN, { name }));
+    const ack = await c.type("result", (f) => f.id === "pc-e2e");
     assert.equal(ack.ok, true, JSON.stringify(ack));
     assert.equal(typeof ack.data.code, "string");
     return ack.data.code;

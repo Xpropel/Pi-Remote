@@ -11,7 +11,7 @@ import path from "node:path"
 import assert from "node:assert/strict"
 import { createJiti } from "jiti"
 import { emptySync, eventStep, snapshotStep } from "../ui/src/relay/sync.ts"
-import { PROTO, SIGNED_OUT_SERVER, VIEWER_CAPS, authFrame, deviceRevokeFrame, hasCap, isCid, newCid, pairCreateFrame, viewerHandshake } from "../ui/src/relay/protocol.ts"
+import { PROTO, SIGNED_OUT_SERVER, VIEWER_CAPS, authFrame, hasCap, isCid, newCid, viewerHandshake } from "../ui/src/relay/protocol.ts"
 import { optionsKey } from "../ui/src/chat/optionsKey.ts"
 import { shouldShowUsage } from "../ui/src/chat/usageLine.ts"
 import { currentThinkingLevel, parseThinkingLevels, thinkingLevelLabel } from "../ui/src/chat/thinkingLevels.ts"
@@ -26,7 +26,7 @@ let getNoticeSnapshot, noticeStore, resetNoticeStoreForTest, NOTICE_MAX_VISIBLE,
 let FORK_APPEND_HINT, FORK_BACKFILL_COPY, matchResourceCommand, mergeForkDraft, parseResourceCommands, parseSlash, parseSlashDetailed, resourceCommandText, resourceExecArgs, withoutSlash
 let DEFAULT_TREE_JUMP_MODE, TREE_JUMP_MODES, flattenTree, treeJumpArgs
 let COMPOSER_MAX_CHARS, MAX_PENDING_IMAGES, MIN_IMAGE_BUDGET_CHARS, SEND_IMAGE_MAX_CHARS, SEND_IMAGE_TOTAL_MAX_CHARS, decodeTextFile, deliveryPlan, imageBudgetFor, imageCharsTotal, insertFileBlock, mergeModelMeta, modelLabel, modelMetaFrom, modelTitle, parseSendMode, planSendImages, remainingImageSlots, sendModeLabel
-let ADMIN_TOKEN_COPY, ADMIN_TOKEN_STORAGE_KEY, DEVICE_COMMAND_TIMEOUT_MS, HARNESS_START_TIMEOUT_MS, RelayError, adminTokenErrorText, adminTokenReady, attachCommand, canRevoke, composerGate, cwdInProjects, deviceAuthState, deviceErrorText, devicesFromRoomList, reportedStartState, findStartedRoom, formatPairCode, mergeDeviceSessions, newlyPaired, pairBaseline, pairCommands, idleDeviceHint, pairRemainText, parseRooms, parseSessionList, pickDefaultDevice, pickEntryRoom, tmuxCommand, pickLoginRoom, platformLabel, preferredDeviceId, relativeTime, rosterActive, sessionEmptyHint
+let ADMIN_TOKEN_COPY, ADMIN_TOKEN_STORAGE_KEY, DEVICE_COMMAND_TIMEOUT_MS, HARNESS_START_TIMEOUT_MS, RelayError, adminTokenErrorText, adminTokenReady, attachCommand, canRevoke, composerGate, cwdInProjects, deviceAuthState, deviceErrorText, devicesFromRoomList, reportedStartState, findStartedRoom, formatPairCode, mergeDeviceSessions, registrationTarget, pairCommands, idleDeviceHint, pairRemainText, parseRooms, parseSessionList, pickDefaultDevice, pickEntryRoom, tmuxCommand, pickLoginRoom, platformLabel, preferredDeviceId, relativeTime, rosterActive, sessionEmptyHint
 let contextReadout, DEVICE_STRIP_LIMIT, deviceActivityAt, deviceGlyph, deviceTooltipData, sessionShowsSpinner, stripDeviceSelection
 let firstConnecting, headerMeta, linkBannerText, linkView, nextUnseen, pageTitle, roomStatusText
 let canMutateRemoteQueueItem, parseRemoteQueueItem, parseRemoteQueueState, queueFullTextCacheStale, remoteQueueImagesLabel, remoteQueuePendingCount, remoteQueueSegmentLabel, remoteQueueStatusLabel, remoteQueueTextSummary
@@ -43,7 +43,7 @@ try {
   ;({ FORK_APPEND_HINT, FORK_BACKFILL_COPY, matchResourceCommand, mergeForkDraft, parseResourceCommands, parseSlash, parseSlashDetailed, resourceCommandText, resourceExecArgs, withoutSlash } = await import("../ui/src/chat/slashParse.ts"))
   ;({ DEFAULT_TREE_JUMP_MODE, TREE_JUMP_MODES, flattenTree, treeJumpArgs } = await import("../ui/src/chat/treeFlatten.ts"))
   ;({ COMPOSER_MAX_CHARS, MAX_PENDING_IMAGES, MIN_IMAGE_BUDGET_CHARS, SEND_IMAGE_MAX_CHARS, SEND_IMAGE_TOTAL_MAX_CHARS, decodeTextFile, deliveryPlan, imageBudgetFor, imageCharsTotal, insertFileBlock, mergeModelMeta, modelLabel, modelMetaFrom, modelTitle, parseSendMode, planSendImages, remainingImageSlots, sendModeLabel } = await import("../ui/src/chat/composerTools.ts"))
-  ;({ ADMIN_TOKEN_COPY, ADMIN_TOKEN_STORAGE_KEY, DEVICE_COMMAND_TIMEOUT_MS, HARNESS_START_TIMEOUT_MS, RelayError, adminTokenErrorText, adminTokenReady, attachCommand, canRevoke, composerGate, cwdInProjects, deviceAuthState, deviceErrorText, devicesFromRoomList, reportedStartState, findStartedRoom, formatPairCode, mergeDeviceSessions, newlyPaired, pairBaseline, pairCommands, idleDeviceHint, pairRemainText, parseRooms, parseSessionList, pickDefaultDevice, pickEntryRoom, tmuxCommand, pickLoginRoom, platformLabel, preferredDeviceId, relativeTime, rosterActive, sessionEmptyHint } = await import("../ui/src/relay/devices.ts"))
+  ;({ ADMIN_TOKEN_COPY, ADMIN_TOKEN_STORAGE_KEY, DEVICE_COMMAND_TIMEOUT_MS, HARNESS_START_TIMEOUT_MS, RelayError, adminTokenErrorText, adminTokenReady, attachCommand, canRevoke, composerGate, cwdInProjects, deviceAuthState, deviceErrorText, devicesFromRoomList, reportedStartState, findStartedRoom, formatPairCode, mergeDeviceSessions, registrationTarget, pairCommands, idleDeviceHint, pairRemainText, parseRooms, parseSessionList, pickDefaultDevice, pickEntryRoom, tmuxCommand, pickLoginRoom, platformLabel, preferredDeviceId, relativeTime, rosterActive, sessionEmptyHint } = await import("../ui/src/relay/devices.ts"))
   ;({ contextReadout } = await import("../ui/src/relay/contextUsage.ts"))
   ;({ DEVICE_STRIP_LIMIT, deviceActivityAt, deviceGlyph, deviceTooltipData, sessionShowsSpinner, stripDeviceSelection } = await import("../ui/src/chat/deviceStripModel.ts"))
   ;({ firstConnecting, headerMeta, linkBannerText, linkView, nextUnseen, pageTitle, roomStatusText } = await import("../ui/src/relay/presence.ts"))
@@ -1224,36 +1224,51 @@ test("device auth state copy and revoke eligibility; unregistered device cannot 
   assert.equal(canRevoke({ id: "Unregistered device", auth: null, paired: true }), false)
 })
 
-test("newlyPaired: detects newly added paired device or unpaired -> paired transition", () => {
-  const before = [{ id: "mac", paired: true }, { id: "pc", paired: false }]
-  const baseline = pairBaseline(before)
-  assert.equal(newlyPaired(baseline, before), null, "unchanged roster")
-  assert.equal(newlyPaired(baseline, [...before, { id: "new", paired: false }]), null, "new device not paired yet")
-  assert.equal(newlyPaired(baseline, [...before, { id: "new", paired: true }])?.id, "new")
-  assert.equal(newlyPaired(baseline, [{ id: "mac", paired: true }, { id: "pc", paired: true }])?.id, "pc")
-  assert.equal(newlyPaired(baseline, [{ id: "mac", paired: false }, { id: "pc", paired: false }]), null, "revocation is not pairing")
+test("revoke confirmation belongs to one login and one computer registration", () => {
+  const reviewed = { id: "mac", pairRef: "first" }
+  const target = registrationTarget("alice", reviewed)
+  assert.equal(registrationTarget("alice", { ...reviewed, name: "Mac" }), target)
+  assert.notEqual(registrationTarget("alice", { ...reviewed, pairRef: "replacement" }), target)
+  assert.notEqual(registrationTarget("bob", reviewed), target)
+  assert.notEqual(registrationTarget("alice", { ...reviewed, id: "server" }), target)
 })
 
-test("admin token: travels in admin frames only, never viewer auth; localStorage key fixed", async () => {
+test("device mutations require admin authority even when room commands are open to viewers", async () => {
+  const { MutationClient } = await import("../ui/src/relay/data/mutationClient.ts")
+  const { authorizeWrites } = await import("../ui/src/relay/adminAccess.ts")
   assert.equal(ADMIN_TOKEN_STORAGE_KEY, "pi_remote_admin_token")
-  assert.deepEqual(pairCreateFrame("admin-secret"), { type: "pair_create", adminToken: "admin-secret" })
-  assert.deepEqual(deviceRevokeFrame("dev-1", "admin-secret"), { type: "device_revoke", deviceId: "dev-1", adminToken: "admin-secret" })
-  assert.equal("adminToken" in authFrame("viewer-token"), false, "viewer auth carries viewer token only")
-
-  const ch = new CommandChannel({ acceptTimeoutMs: 1000 })
+  assert.equal("adminToken" in authFrame("viewer-token"), false)
   const ws = fakeSocket()
-  ch.attach(ws, plainRoom)
-  const pair = ch.raw(pairCreateFrame("secret-pair"))
-  const revoke = ch.raw(deviceRevokeFrame("dev-1", "secret-revoke"))
-  const [pairFrame, revokeFrame] = ws.sent
-  assert.equal(pairFrame.type, "pair_create")
-  assert.equal(pairFrame.adminToken, "secret-pair")
-  assert.equal(revokeFrame.type, "device_revoke")
-  assert.equal(revokeFrame.deviceId, "dev-1")
-  assert.equal(revokeFrame.adminToken, "secret-revoke")
-  ch.ack({ id: pairFrame.id, ok: true, data: { code: "ABCD-2345", expiresAt: Date.now() + 1000 } })
-  ch.ack({ id: revokeFrame.id, ok: true, data: { revoked: 1, closed: 1 } })
-  await Promise.all([pair, revoke])
+  const writes = new MutationClient()
+  const server = { auth: "token", viewerAdmin: false, accountId: "admin", requireAdminForCommands: false }
+  let token = ""
+  const authorize = authorizeWrites(server, () => true, () => null, () => token)
+  writes.connect({ socket: ws, channel: { acceptsFrame: () => true }, authorize })
+  const scope = { ifAccountId: "admin", ifBoot: "current" }
+  const pairRef = "1927cdc4-6841-46a0-9696-1b15ce42ed40"
+  await assert.rejects(writes.mutate("pairings.create", scope), { code: "admin_required" })
+  assert.equal(ws.sent.length, 0)
+  token = "only-for-management"
+  const actions = [
+    ["pairings.create", {}, { code: "ABCD-2345", expiresAt: 2000, serverTime: 1000 }],
+    ["pairings.cancel", { pairRef }, { cancelled: true }],
+    ["devices.revoke", { deviceId: "dev-1", ifPairRef: pairRef }, { deviceId: "dev-1", revoked: 1, closed: 1 }],
+  ]
+  for (const [op, extra, receipt] of actions) {
+    const result = writes.mutate(op, { ...scope, ...extra })
+    await Promise.resolve()
+    const frame = ws.sent.at(-1)
+    assert.equal(frame.type, "mutation")
+    assert.equal(frame.op, op)
+    assert.equal(frame.adminToken, token)
+    assert.equal("adminToken" in frame.params, false)
+    assert.equal("adminSig" in frame, false)
+    assert.deepEqual(frame.params, { ...scope, ...extra })
+    const data = { accountId: "admin", boot: "current", pairRef, ...receipt }
+    writes.receive(ws, { type: "result", id: frame.id, op, ok: true, data })
+    assert.deepEqual(await result, data)
+  }
+  writes.disconnect()
 })
 
 test("admin token: empty disables admin actions; admin_required maps to readable copy", () => {
@@ -1285,9 +1300,10 @@ test("device management uses the current tab only and rejects empty access token
   assert.equal(map.has(ADMIN_TOKEN_STORAGE_KEY), false, "no standalone admin credential is written")
   login.setAdmin("")
   assert.equal(new LoginSession(storage, endpoint).admin, "")
-  assert.match(deviceAdmin, /pairCreateFrame\(secret\)/)
-  assert.match(deviceAdmin, /deviceRevokeFrame\(deviceId, secret\)/)
-  assert.equal((deviceAdmin.match(/if \(!adminTokenReady\(secret\)\) throw new RelayError\("admin_required"/g) || []).length, 3, "all three admin APIs reject empty token without sending")
+  assert.match(deviceAdmin, /mutate\("pairings\.create"/)
+  assert.match(deviceAdmin, /mutate\("pairings\.cancel"/)
+  assert.match(deviceAdmin, /mutate\("devices\.revoke"/)
+  assert.doesNotMatch(deviceAdmin, /localStorage|sessionStorage/)
 })
 
 test("link state: initial connect uses progress bar; disconnect counts down to reconnect or retry", () => {

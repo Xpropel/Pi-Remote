@@ -1,7 +1,7 @@
 import { t } from "../i18n/index.ts"
 import { RelayError, adminTokenReady } from "./devices.ts"
 import type { ServerInfo } from "./protocol.ts"
-import { isUpdateFrame } from "./data/contract.generated.ts"
+import { isDeviceAdminMutation, isUpdateFrame } from "./data/contract.generated.ts"
 import type { ViewerIdentityState } from "./viewerIdentity.ts"
 
 type Identity = Pick<ViewerIdentityState, "registered" | "admin" | "accountId" | "viewerId">
@@ -70,7 +70,8 @@ export function authorizeWrites(
     const signer = getSigner()
     const identity = signer?.snapshot()
     const token = getToken()
-    const mode = adminAccess(server, identity, token)
+    const policyFor = frame.type === "mutation" && isDeviceAdminMutation(frame.op) ? managementAccess : adminAccess
+    const mode = policyFor(server, identity, token)
     if (!current()) throw new RelayError("closed", t("Connection closed"))
     if (!unsigned(frame)) throw new RelayError("admin_required", t("Admin token required"))
     if (mode === "viewer") return frame
@@ -79,7 +80,7 @@ export function authorizeWrites(
       const signed = await signer.signAdminFrame(frame)
       const latest = getSigner()?.snapshot()
       if (!current() || currentPolicy() !== server || getSigner() !== signer || latest?.viewerId !== identity?.viewerId ||
-          adminAccess(server, latest, getToken()) !== mode) throw new RelayError("closed", t("Connection closed"))
+          policyFor(server, latest, getToken()) !== mode) throw new RelayError("closed", t("Connection closed"))
       if (signedFor(signed, server.viewerId)) return signed
     }
     throw new RelayError("admin_required", t("Admin token required"))

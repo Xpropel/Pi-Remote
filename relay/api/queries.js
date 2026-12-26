@@ -1,6 +1,6 @@
 "use strict";
 
-const { isQueryFrame, isCancelFrame, isQueryOp, isMutationFrame, isMutationOp, isInboxMutation } = require("./contract.mjs");
+const { isQueryFrame, isCancelFrame, isQueryOp, isMutationFrame, isMutationOp, isInboxMutation, isDeviceAdminMutation } = require("./contract.mjs");
 const { send, hasCap } = require("../wire");
 const { validReference, refuse, respond, failure, ReadFailure } = require("./replies");
 const { sessionList, lookupSession } = require("../sessionPages");
@@ -122,6 +122,14 @@ class ViewerQueries {
       // administrator credentials and this path never reaches the host.
       if (write && isInboxMutation(frame.op)) {
         return respond(socket, frame, config, markInbox(socket, rooms, accountId, frame));
+      }
+      // Registration always needs an administrator. No token or signed
+      // proof is retained in the receipt or sent to a device.
+      if (write && isDeviceAdminMutation(frame.op)) {
+        const code = scope.adminProblem(socket, frame);
+        if (code) return refuse(socket, frame, config, code);
+        const data = scope.deviceAdmin.apply(scope, socket, frame);
+        return respond(socket, frame, config, data);
       }
       if (write && config.requireAdminForCommands) {
         const code = scope.adminProblem(socket, frame);

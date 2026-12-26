@@ -68,6 +68,10 @@ async function connectToList(
   return {
     sends,
     close: () => { closed = true; return connection.close() },
+    replaceHistory: (content: string) => connection.send(JSON.stringify({
+      type: "snapshot", room: "weekly", rev: "replacement", seq: 0, busy: false,
+      messages: [{ role: "assistant", content, timestamp: Date.now() }],
+    })),
     event: (event: object) => connection.send(JSON.stringify({ type: "room_event", room: "weekly", rev: "initial", seq: ++seq, event })),
   }
 }
@@ -1018,3 +1022,235 @@ test("streaming table fragments preserve a selected earlier cell and finish with
   await expect(page.locator(scroller + " p").filter({ hasText: "The next paragraph." })).toHaveCount(1)
   await expect(draft).toHaveValue("Keep this draft")
 })
+
+function streamReply(host: Awaited<ReturnType<typeof connectToList>>) {
+  const stamp = Date.now()
+  const base = { role: "assistant", timestamp: stamp, provider: "local", model: "test" }
+  const update = (fields: object) => host.event({ type: "message_update", assistantMessageEvent: { contentIndex: 0, ...fields } })
+  host.event({ type: "message_end", message: { role: "user", content: "Read the report", timestamp: stamp - 1 } })
+  host.event({ type: "agent_start" })
+  host.event({ type: "message_start", message: { ...base, content: [] } })
+  update({ type: "text_start" })
+  let text = ""
+  return {
+    append(delta: string) {
+      text += delta
+      update({ type: "text_delta", delta })
+    },
+    finish(final = text) {
+      update({ type: "text_end", content: final })
+      host.event({ type: "message_end", message: { ...base, content: [{ type: "text", text: final }], stopReason: "stop" } })
+      host.event({ type: "agent_end" })
+    },
+  }
+}
+
+test("a selection across bold text stays on the same line through long-reply layout and finalization", async ({ page }) => {
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"])
+  const host = await openConversation(page, "light", true)
+  const reply = streamReply(host)
+  const phrase = "The first decision is ready."
+  reply.append("The **first decision** is ready.\n\n" + "More words and dates. ".repeat(145))
+  const paragraph = page.locator(scroller + " p").filter({ hasText: phrase })
+  await expect(paragraph).toHaveCount(1)
+  const y = await paragraph.evaluate(async element => {
+    await document.fonts.ready
+    element.scrollIntoView({ block: "center" })
+    getSelection()!.selectAllChildren(element)
+    await new Promise(requestAnimationFrame)
+    await new Promise(requestAnimationFrame)
+    return element.getBoundingClientRect().top
+  })
+  const verify = async () => {
+    await expect.poll(() => page.evaluate(() => getSelection()?.toString())).toBe(phrase)
+    await expect(paragraph).toBeInViewport()
+    expect(Math.abs((await paragraph.boundingBox())!.y - y)).toBeLessThan(3)
+  }
+  reply.append("\n\n" + "Closing detail. ".repeat(125) + "\n\nEnd of report.")
+  await expect(page.locator(scroller).getByText("End of report.", { exact: true })).toBeAttached()
+  await verify()
+  reply.finish()
+  await expect(page.locator(scroller + ' [data-pi-part="reply-actions"]').last()).toBeAttached()
+  await verify()
+  await page.keyboard.press("Control+c")
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(phrase)
+})
+
+for (const action of ["type", "scroll", "blur"] as const) {
+  test("a short reading pause at the tail followed by " + action + " preserves the user's scroll choice", async ({ page }) => {
+    const host = await openConversation(page, "light", false)
+    const reply = streamReply(host)
+    const list = page.locator(scroller)
+    const gap = () => list.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)
+    reply.append("Choose these words.\n\nCurrent detail.")
+    const phrase = list.getByText("Choose these words.", { exact: true })
+    await expect(phrase).toBeInViewport()
+    await expect.poll(gap).toBeLessThan(3)
+    await phrase.evaluate(el => getSelection()!.selectAllChildren(el))
+    reply.append("\n\nExtra detail.")
+    await expect.poll(gap).toBeGreaterThan(12)
+    expect(await gap()).toBeLessThan(65)
+    const draft = page.locator('[data-cw-id="pi-composer-input"]:visible').first()
+    if (action === "type") {
+      await draft.focus()
+      await page.keyboard.insertText("Finish later")
+    } else {
+      await list.evaluate((el, action) => {
+        if (action === "scroll") {
+          el.dispatchEvent(new WheelEvent("wheel", { deltaY: -22 }))
+          el.scrollTop -= 22
+        } else window.dispatchEvent(new Event("blur"))
+        getSelection()?.removeAllRanges()
+      }, action)
+    }
+    const before = await list.evaluate(el => el.scrollTop)
+    reply.append("\n\n" + "More details from the current reply. ".repeat(55) + "\n\nReport completed.")
+    await expect(list.getByText("Report completed.", { exact: true })).toBeAttached()
+    if (action === "type") {
+      await expect.poll(gap).toBeLessThan(3)
+      await expect(draft).toHaveValue("Finish later")
+      await expect(draft).toBeFocused()
+    } else {
+      await expect.poll(gap).toBeGreaterThan(500)
+      expect(await list.evaluate(el => el.scrollTop)).toBe(before)
+      await page.getByRole("button", { name: "Scroll to bottom", exact: true }).click()
+      await expect.poll(gap).toBeLessThan(3)
+    }
+  })
+}
+
+test.describe("desktop quote and copy", () => {
+  test.use({ viewport: { width: 1440, height: 900 }, hasTouch: false })
+
+  for (const state of ["final", "revision", "history", "clear", "quote"] as const) {
+    test("a repeated phrase stays bound to its exact selection after " + state, async ({ page }) => {
+      await page.context().grantPermissions(["clipboard-read", "clipboard-write"])
+      const host = await connectToList(page, "light", false)
+      if (!(await page.locator('[data-pi-part="transcript"]').isVisible())) {
+        await page.locator('[data-pi-row-key="weekly"]').first().click()
+      }
+      await expect(page.getByText("Message 29", { exact: true })).toBeAttached()
+      const reply = streamReply(host)
+      const paragraph = "Repeat words, leave the rest."
+      const body = ["### Report", paragraph, paragraph, paragraph].join("\n\n")
+      reply.append(body)
+      const copies = page.locator('[data-pi-part="assistant"] p').filter({ hasText: paragraph })
+      await expect(copies).toHaveCount(3)
+      const target = copies.nth(1)
+      const point = await target.evaluate(async p => {
+        await document.fonts.ready
+        p.scrollIntoView({ block: "center" })
+        await new Promise(requestAnimationFrame)
+        await new Promise(requestAnimationFrame)
+        const r = document.createRange()
+        r.setStart(p.firstChild!, 0)
+        r.setEnd(p.firstChild!, "Repeat words".length)
+        const rect = r.getBoundingClientRect()
+        return { x: rect.left + 1, y: rect.top + rect.height / 2, end: rect.right - 1 }
+      })
+      await page.mouse.move(point.x, point.y)
+      await page.mouse.down()
+      await page.mouse.move(point.end, point.y, { steps: 5 })
+      await page.mouse.up()
+      const toolbar = page.locator("[data-pi-selection-toolbar]")
+      await expect(toolbar).toBeVisible()
+      const editor = page.locator('[data-cw-id="pi-composer-input"]:visible').first()
+      const quote = toolbar.getByRole("button", { name: "Quote in follow-up" })
+      if (state === "clear") {
+        // The click can beat the browser's asynchronous selectionchange.
+        await quote.evaluate(button => {
+          getSelection()?.removeAllRanges()
+          ;(button as HTMLButtonElement).click()
+        })
+      } else if (state === "quote") {
+        reply.append(" A new note.")
+        await expect(page.getByText(/A new note\./)).toBeAttached()
+        await quote.click()
+        await expect(editor).toHaveValue(/Repeat words/)
+        expect(host.sends).toEqual([])
+        return
+      } else if (state === "history") host.replaceHistory(body)
+      else if (state === "revision") reply.finish("Replaced by a corrected answer.")
+      else {
+        reply.append(" A final note.")
+        reply.finish()
+      }
+      if (state === "final") {
+        await expect(page.getByText(/A final note\./)).toBeAttached()
+        expect(await target.evaluate(el => el.contains(getSelection()?.anchorNode ?? null))).toBe(true)
+        await page.keyboard.press("Control+c")
+        await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("Repeat words")
+      } else {
+        await expect(toolbar).toBeHidden()
+        await expect(editor).toHaveValue("")
+      }
+    })
+  }
+})
+
+for (const action of ["reflow", "scroll"] as const) {
+  test("a delayed " + action + " before the next stream commit preserves the reader's intent", async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 })
+    // Hold only the deliveries for this scroller. Chromium can batch both
+    // callbacks while a deferred paragraph shrinks between two stream commits.
+    await page.addInitScript(() => {
+      const viewport = () => document.querySelector<HTMLElement>("[data-pi-clamp]")
+      const Native = window.ResizeObserver
+      window.ResizeObserver = class extends Native {
+        constructor(cb: ResizeObserverCallback) {
+          super((entries, observer) => {
+            const held = viewport()
+            if (!held || !entries.some(entry => held.contains(entry.target))) cb(entries, observer)
+          })
+        }
+      }
+      document.addEventListener("scroll", event => {
+        const held = viewport()
+        if (held && event.target === held) event.stopImmediatePropagation()
+      }, true)
+    })
+    const host = await connectToList(page, "light", false)
+    await page.locator('[data-pi-row-key="weekly"]').first().click()
+    const reply = streamReply(host)
+    const list = page.locator('[data-pi-part="transcript"]:visible').first()
+    const root = list.locator("[data-cw-scroller]")
+    const gap = () => root.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight)
+    reply.append("Review started.\n\nWorking.")
+    await expect(list.getByText("Working.", { exact: true })).toBeInViewport()
+    await expect.poll(gap).toBeLessThan(2)
+    const moved = await root.evaluate(async (el, action) => {
+      await document.fonts.ready
+      await new Promise(requestAnimationFrame)
+      await new Promise(requestAnimationFrame)
+      const start = el.scrollTop
+      el.setAttribute("data-pi-clamp", "")
+      if (action === "scroll") el.scrollTop -= 25
+      else for (const turn of Array.from(el.querySelectorAll<HTMLElement>('[data-pi-part="turn"]')).slice(0, 3)) {
+        turn.style.display = "none"
+      }
+      const observer = new MutationObserver(() => {
+        if (!el.textContent?.includes("Detail appended.")) return
+        observer.disconnect()
+        el.removeAttribute("data-pi-clamp")
+        el.dispatchEvent(new Event("scroll"))
+      })
+      observer.observe(el, { subtree: true, childList: true, characterData: true })
+      return start - el.scrollTop
+    }, action)
+    if (action === "scroll") expect(moved).toBe(25)
+    else expect(moved).toBeGreaterThan(80)
+    reply.append("\n\nDetail appended.")
+    await expect(list.getByText("Detail appended.", { exact: true })).toBeAttached()
+    reply.append("\n\n" + "This reply continues with more text. ".repeat(60) + "\n\nReady now.")
+    const answer = list.getByText("Ready now.", { exact: true })
+    if (action === "scroll") {
+      await expect(answer).toBeAttached()
+      await expect.poll(gap).toBeGreaterThan(300)
+      await expect(list).toHaveAttribute("data-pi-stick", "free")
+    } else {
+      await expect(answer).toBeInViewport()
+      await expect.poll(gap).toBeLessThan(2)
+      await expect(list).toHaveAttribute("data-pi-stick", "bottom")
+    }
+  })
+}
