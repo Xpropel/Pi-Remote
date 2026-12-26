@@ -199,7 +199,8 @@ test("F7: both selects render optgroup headers", () => {
 test("A3-F2: the viewer-list read waits out the identity reconnect instead of failing instantly", () => {
   const relay = read("ui/src/relay/useRelay.ts")
   assert.match(relay, /Key login was rejected by the relay service\. Unable to read the viewer roster/)
-  assert.match(relay, /Browser is offline\. Unable to read the viewer roster/)
+  assert.match(relay, /return requestViewerRoster\(viewerListWaitersRef\.current, id/)
+  assert.match(read("ui/src/relay/relaySocketHelpers.ts"), /Browser is offline\. Unable to read the viewer roster/)
 })
 
 test("A3-F3: waiting-for-ACK copy is honest and the devices section re-reads on identity changes", () => {

@@ -40,6 +40,8 @@ function defaults(): Relay {
     deviceMode: false,
     sessionsByDevice: {},
     sessionsLoading: false,
+    sessionPages: {},
+    loadMoreSessions: noop,
     sessionsTruncated: false,
     pendingStarts: {},
     pendingStart: null,
@@ -50,6 +52,8 @@ function defaults(): Relay {
     listedSessions: [],
     lazySession: null,
     sessionArchive: () => null,
+    previewStatus: null,
+    retrySessionPreview: noop,
     lazySend: null,
     roomId: "",
     // P9 B: one-shot signal when the current session is purged and none can be switched to (fake relay never emits it so the gallery won't jump to new-session)

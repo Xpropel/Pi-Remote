@@ -8,6 +8,7 @@
  * - POST   /api/stt/test        send a standard 16kHz WAV sample to test upstream connectivity and latency
  * - POST   /api/stt/transcribe  upload audio bytes (audio/wav recommended) and return recognized text
  */
+import { RequestReaders } from "./requestReaders.ts"
 import { readActiveRelayUrl, relayHttpBaseFromUrl } from "./relayEndpoint.ts"
 import { localizeServerMessage } from "../i18n/serverMessages.ts"
 import { t, tpl } from "../i18n/index.ts"
@@ -95,7 +96,9 @@ export interface SttAuthParams {
 
 type SttConfigListener = (config: SttConfigSnapshot) => void
 const sttListeners = new Set<SttConfigListener>()
-let lastSttCache: { key: string; snapshot: SttConfigSnapshot } | null = null
+const activeConfigReads = new Map<string, RequestReaders<SttConfigSnapshot>>()
+let writeSequence = 0
+let lastSttCache: { key: string; snapshot: SttConfigSnapshot; write: number } | null = null
 
 function sttCacheKeyOf(relayUrl?: string | null, token?: string | null): string {
   const base = resolveSttHttpBase(relayUrl)
@@ -111,25 +114,43 @@ export function readCachedSttConfig(params: { relayUrl?: string | null; token?: 
 
 export function subscribeSttConfigChange(listener: SttConfigListener, scope?: Pick<SttAuthParams, "relayUrl" | "token">): () => void {
   // A previous server's in-flight request can settle after a switch.
-  const scoped = scope ? (next: SttConfigSnapshot) => {
-    if (readCachedSttConfig(scope) === next) listener(next)
-  } : listener
+  const key = scope ? sttCacheKeyOf(scope.relayUrl, scope.token) : null
+  const scoped = (next: SttConfigSnapshot) => {
+    if (key === null || (lastSttCache?.key === key && lastSttCache.snapshot === next)) listener(next)
+  }
   sttListeners.add(scoped)
-  return () => { sttListeners.delete(scoped) }
+  return () => {
+    sttListeners.delete(scoped)
+    // Do not keep the previous login's bearer credential alive after the
+    // settings view and dictation consumer have both detached.
+    if (!sttListeners.size) lastSttCache = null
+  }
 }
 
-export function notifySttConfigChanged(config: SttConfigSnapshot, cacheParams?: { relayUrl?: string | null; token?: string | null }): void {
-  if (cacheParams) {
-    const key = sttCacheKeyOf(cacheParams.relayUrl, cacheParams.token)
-    if (key) lastSttCache = { key, snapshot: config }
+/** Publish only validated snapshots. A successful write supersedes a slow
+ * config GET and resolves its consumers directly, even on a native fetch
+ * implementation that ignores abort. Do not retain stale reads on error. */
+function publishConfig(config: SttConfigSnapshot, key: string, write = 0): SttConfigSnapshot {
+  if (key) {
+    const previous = lastSttCache?.key === key ? lastSttCache : null
+    if (previous && write && previous.write > write && config.updatedAt <= previous.snapshot.updatedAt) {
+      return previous.snapshot
+    }
+    lastSttCache = { key, snapshot: config, write: Math.max(write, previous?.write ?? 0) }
+    activeConfigReads.get(key)?.resolve(config)
   }
   for (const listener of sttListeners) {
-    try {
-      listener(config)
-    } catch {
-      /* ignore subscriber errors */
-    }
+    try { listener(config) } catch { /* isolate subscribers */ }
   }
+  return config
+}
+
+export function notifySttConfigChanged(config: SttConfigSnapshot, cacheParams?: Pick<SttAuthParams, "relayUrl" | "token">): void {
+  publishConfig(config, sttCacheKeyOf(cacheParams?.relayUrl, cacheParams?.token), ++writeSequence)
+}
+
+function checkActive(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new DOMException("Aborted", "AbortError")
 }
 
 /**
@@ -162,11 +183,14 @@ async function fetchWithAdminFallback(
   const primary = authTokenOf(params)
   const admin = typeof params.adminToken === "string" ? params.adminToken.trim() : ""
   const viewer = typeof params.token === "string" ? params.token.trim() : ""
-  const res = await fn(url, { ...init, headers: authHeadersOf(primary, extraHeaders) })
+  checkActive(params.signal)
+  const res = await fn(url, { ...init, redirect: "error", headers: authHeadersOf(primary, extraHeaders) })
   // If a stale adminToken failed with 401 and a distinct viewer token is present, retry once with the viewer token
   // so personal mode (requireAdminForStt: false) still works seamlessly.
   if (res.status === 401 && admin && viewer && admin !== viewer) {
-    return fn(url, { ...init, headers: authHeadersOf(viewer, extraHeaders) })
+    checkActive(params.signal)
+    void res.body?.cancel().catch(() => {})
+    return fn(url, { ...init, redirect: "error", headers: authHeadersOf(viewer, extraHeaders) })
   }
   return res
 }
@@ -178,52 +202,78 @@ function authHeadersOf(token?: string | null, extra?: Record<string, string>): R
   return headers
 }
 
-async function parseJsonResponse<T>(res: Response): Promise<T> {
+function invalidResponse(): never {
+  throw new Error(t("Incomplete server response. Please try again."))
+}
+
+function record(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value)
+}
+
+async function parseJsonResponse(res: Response, signal?: AbortSignal): Promise<Record<string, unknown>> {
+  checkActive(signal)
   const text = await res.text()
-  let parsed: Record<string, unknown> | null = null
-  try {
-    parsed = text ? (JSON.parse(text) as Record<string, unknown>) : null
-  } catch {
-    parsed = null
+  checkActive(signal)
+  let parsed: unknown
+  try { parsed = JSON.parse(text) } catch { /* a proxy can answer with HTML */ }
+  if (!res.ok || (record(parsed) && parsed.ok === false)) {
+    const message = record(parsed) && typeof parsed.error === "string" && parsed.error.trim()
+    throw new Error(message ? localizeServerMessage(message) : tpl`Request failed (HTTP ${res.status})`)
   }
-  if (!res.ok || (parsed && parsed.ok === false)) {
-    const rawErr =
-      (parsed && typeof parsed.error === "string" && parsed.error.trim()) || ""
-    const errMsg = rawErr ? localizeServerMessage(rawErr) : tpl`Request failed (HTTP ${res.status})`
-    throw new Error(errMsg)
-  }
-  return (parsed ?? {}) as T
+  if (!record(parsed) || (parsed.ok !== undefined && parsed.ok !== true)) invalidResponse()
+  return parsed
+}
+
+function checkedProtocol(value: unknown): SttProtocol {
+  if (value !== "dashscope_chat_audio" && value !== "deepseek_asr" && value !== "openai_whisper") invalidResponse()
+  return value
+}
+
+function positive(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : fallback
 }
 
 function normalizeConfigSnapshot(raw: Record<string, unknown>): SttConfigSnapshot {
-  const providers = Array.isArray(raw.providers)
-    ? (raw.providers as SttProviderSummary[]).map((p) =>
-        p && typeof p === "object"
-          ? {
-              ...p,
-              name: typeof p.name === "string" ? localizeServerMessage(p.name) : p.name,
-              apiKeyHint: typeof p.apiKeyHint === "string" ? localizeServerMessage(p.apiKeyHint) : p.apiKeyHint,
-            }
-          : p,
-      )
-    : []
-  const protocols = Array.isArray(raw.protocols)
-    ? (raw.protocols as SttProtocolInfo[]).map((proto) =>
-        proto && typeof proto === "object"
-          ? {
-              ...proto,
-              label: typeof proto.label === "string" ? localizeServerMessage(proto.label) : proto.label,
-            }
-          : proto,
-      )
-    : []
+  if (!Array.isArray(raw.providers) || (raw.protocols !== undefined && !Array.isArray(raw.protocols)) ||
+      (raw.configured !== undefined && typeof raw.configured !== "boolean")) invalidResponse()
+  const ids = new Set<string>()
+  // Copy only public fields. An old proxy adding an apiKey field must not
+  // accidentally put it in the in-memory settings model or a subscriber.
+  const providers = raw.providers.map((p): SttProviderSummary => {
+    if (!record(p) || typeof p.id !== "string" || !p.id.trim() || ids.has(p.id) ||
+        typeof p.baseUrl !== "string" || typeof p.model !== "string") invalidResponse()
+    ids.add(p.id)
+    return {
+      id: p.id,
+      name: typeof p.name === "string" ? localizeServerMessage(p.name) : p.id,
+      protocol: checkedProtocol(p.protocol),
+      baseUrl: p.baseUrl,
+      model: p.model,
+      models: Array.isArray(p.models) ? p.models.filter((m): m is string => typeof m === "string") : [],
+      prompt: typeof p.prompt === "string" ? p.prompt : "",
+      builtin: p.builtin === true,
+      hasApiKey: p.hasApiKey === true,
+      apiKeyHint: typeof p.apiKeyHint === "string" ? localizeServerMessage(p.apiKeyHint) : null,
+      keySource: p.keySource === "config" || p.keySource === "env" ? p.keySource : null,
+    }
+  })
+  const protocols = (raw.protocols ?? []).map((p): SttProtocolInfo => {
+    if (!record(p) || typeof p.label !== "string") invalidResponse()
+    return {
+      id: checkedProtocol(p.id),
+      label: localizeServerMessage(p.label),
+      endpointHint: typeof p.endpointHint === "string" ? p.endpointHint : "",
+    }
+  })
+  const activeProviderId = typeof raw.activeProviderId === "string" ? raw.activeProviderId : ""
+  if (raw.configured && !ids.has(activeProviderId)) invalidResponse()
   return {
-    configured: Boolean(raw.configured),
-    activeProviderId: typeof raw.activeProviderId === "string" ? raw.activeProviderId : "",
-    maxBytes: typeof raw.maxBytes === "number" && Number.isFinite(raw.maxBytes) ? raw.maxBytes : 8 * 1024 * 1024,
-    maxDurationSec: typeof raw.maxDurationSec === "number" && Number.isFinite(raw.maxDurationSec) ? raw.maxDurationSec : 120,
+    configured: raw.configured === true,
+    activeProviderId,
+    maxBytes: positive(raw.maxBytes, 8 * 1024 * 1024),
+    maxDurationSec: positive(raw.maxDurationSec, 120),
     protocols,
-    updatedAt: typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt) ? raw.updatedAt : 0,
+    updatedAt: positive(raw.updatedAt, 0),
     providers,
   }
 }
@@ -231,17 +281,36 @@ function normalizeConfigSnapshot(raw: Record<string, unknown>): SttConfigSnapsho
 export async function fetchSttConfig(params: SttAuthParams): Promise<SttConfigSnapshot> {
   const base = resolveSttHttpBase(params.relayUrl)
   if (!base) throw new Error(t("Relay server address is not configured"))
-  const fn = params.fetchImpl ?? fetch
-  const res = await fn(`${base}/api/stt/config`, {
-    method: "GET",
-    cache: "no-store",
-    headers: authHeadersOf(params.token),
-    signal: params.signal,
+  checkActive(params.signal)
+  // Bind the exact base at dispatch. A different tab can change the saved
+  // server while this request is in progress.
+  const key = sttCacheKeyOf(base, params.token)
+  const pending = key && activeConfigReads.get(key)
+  if (pending) return pending.join(params.signal)
+  const controller = new AbortController()
+  const readers = new RequestReaders<SttConfigSnapshot>(() => {
+    if (key) activeConfigReads.delete(key)
+    controller.abort()
   })
-  const data = await parseJsonResponse<Record<string, unknown>>(res)
-  const snapshot = normalizeConfigSnapshot(data)
-  notifySttConfigChanged(snapshot, params)
-  return snapshot
+  if (key) activeConfigReads.set(key, readers)
+  const result = readers.join(params.signal)
+  const run = async () => {
+    const fn = params.fetchImpl ?? fetch
+    const res = await fn(`${base}/api/stt/config`, {
+      method: "GET",
+      cache: "no-store",
+      redirect: "error",
+      headers: authHeadersOf(params.token),
+      signal: controller.signal,
+    })
+    const data = await parseJsonResponse(res, controller.signal)
+    checkActive(controller.signal)
+    const snapshot = normalizeConfigSnapshot(data)
+    readers.resolve(snapshot)
+    publishConfig(snapshot, key)
+  }
+  void run().catch(error => readers.reject(error))
+  return result
 }
 
 export async function saveSttConfig(
@@ -254,6 +323,8 @@ export async function saveSttConfig(
   const base = resolveSttHttpBase(params.relayUrl)
   if (!base) throw new Error(t("Relay server address is not configured"))
   const fn = params.fetchImpl ?? fetch
+  const write = ++writeSequence
+  const key = sttCacheKeyOf(base, params.token)
   const payload: Record<string, unknown> = {}
   if (typeof params.activeProviderId === "string") payload.activeProviderId = params.activeProviderId
   if (params.provider) payload.provider = params.provider
@@ -266,26 +337,34 @@ export async function saveSttConfig(
     params,
     { "Content-Type": "application/json" },
   )
-  const data = await parseJsonResponse<Record<string, unknown>>(res)
-  const snapshot = normalizeConfigSnapshot(data)
-  notifySttConfigChanged(snapshot, params)
-  return snapshot
+  const data = await parseJsonResponse(res, params.signal)
+  checkActive(params.signal)
+  return publishConfig(normalizeConfigSnapshot(data), key, write)
 }
 
 export async function deleteSttProvider(params: SttAuthParams & { id: string }): Promise<SttConfigSnapshot> {
   const base = resolveSttHttpBase(params.relayUrl)
   if (!base) throw new Error(t("Relay server address is not configured"))
   const fn = params.fetchImpl ?? fetch
+  const write = ++writeSequence
+  const key = sttCacheKeyOf(base, params.token)
   const res = await fetchWithAdminFallback(
     fn,
     `${base}/api/stt/config/${encodeURIComponent(params.id)}`,
     { method: "DELETE", cache: "no-store", signal: params.signal },
     params,
   )
-  const data = await parseJsonResponse<Record<string, unknown>>(res)
-  const snapshot = normalizeConfigSnapshot(data)
-  notifySttConfigChanged(snapshot, params)
-  return snapshot
+  const data = await parseJsonResponse(res, params.signal)
+  checkActive(params.signal)
+  return publishConfig(normalizeConfigSnapshot(data), key, write)
+}
+
+function recognitionResult(data: Record<string, unknown>): SttTestResult {
+  const { providerId, model, latencyMs } = data
+  if (data.ok !== true || typeof providerId !== "string" || !providerId ||
+      typeof model !== "string" || !model || typeof latencyMs !== "number" ||
+      !Number.isFinite(latencyMs) || latencyMs < 0) invalidResponse()
+  return { ok: true, providerId, model, latencyMs, ...(typeof data.text === "string" && { text: data.text }) }
 }
 
 export async function testSttProvider(params: SttAuthParams & { payload?: SttTestRequest }): Promise<SttTestResult> {
@@ -299,8 +378,7 @@ export async function testSttProvider(params: SttAuthParams & { payload?: SttTes
     params,
     { "Content-Type": "application/json" },
   )
-  const data = await parseJsonResponse<SttTestResult>(res)
-  return data
+  return recognitionResult(await parseJsonResponse(res, params.signal))
 }
 
 export async function transcribeAudioViaRelay(
@@ -335,14 +413,22 @@ export async function transcribeAudioViaRelay(
       ? (params.audio.buffer.slice(params.audio.byteOffset, params.audio.byteOffset + params.audio.byteLength) as ArrayBuffer)
       : params.audio
 
+  checkActive(params.signal)
   const res = await fn(url, {
     method: "POST",
+    redirect: "error",
     cache: "no-store",
     headers: authHeadersOf(params.token, { "Content-Type": mime }),
     body,
     signal: params.signal,
   })
-  return parseJsonResponse<SttTranscribeResult>(res)
+  const data = await parseJsonResponse(res, params.signal)
+  if (typeof data.text !== "string") invalidResponse()
+  const duration = data.durationMs
+  return {
+    ...recognitionResult(data), ok: true, text: data.text,
+    ...(typeof duration === "number" && Number.isFinite(duration) && duration >= 0 && { durationMs: duration }),
+  }
 }
 
 export function sttProtocolLabelOf(protocol: SttProtocol): string {

@@ -491,14 +491,16 @@ export function classifyEndpointTier(wsUrl: string): number {
  * Note: `relayId` is a non-secret routing hint only (never an authentication factor);
  * session security relies on token / identity-key auth and E2EE.
  */
-export async function probeFastestRelayEndpoint(options: {
+type ProbeOptions = {
   primaryUrl: string
   candidates?: string[]
   expectedRelayId?: string
   pageProtocol?: string
   timeoutMs?: number
   fetchImpl?: typeof fetch
-}): Promise<{ url: string; latencyMs: number | null; relayId: string }> {
+}
+
+async function probeRelayEndpoints(options: ProbeOptions) {
   const {
     primaryUrl,
     candidates = [],
@@ -508,7 +510,7 @@ export async function probeFastestRelayEndpoint(options: {
     fetchImpl = typeof fetch === "function" ? fetch : undefined,
   } = options
   if (!fetchImpl || !candidates.length) {
-    return { url: primaryUrl, latencyMs: null, relayId: expectedRelayId }
+    return []
   }
   const unique: string[] = []
   for (const raw of [primaryUrl, ...candidates]) {
@@ -518,7 +520,7 @@ export async function probeFastestRelayEndpoint(options: {
     if (!unique.includes(parsed.wsUrl)) unique.push(parsed.wsUrl)
   }
   if (unique.length <= 1) {
-    return { url: primaryUrl, latencyMs: null, relayId: expectedRelayId }
+    return []
   }
 
   const results = await Promise.all(unique.map(async (wsUrl) => {
@@ -528,7 +530,7 @@ export async function probeFastestRelayEndpoint(options: {
     const timer = setTimeout(() => ctrl.abort(), timeoutMs)
     const started = Date.now()
     try {
-      const res = await fetchImpl(`${base}/healthz`, { method: "GET", cache: "no-store", signal: ctrl.signal })
+      const res = await fetchImpl(`${base}/healthz`, { method: "GET", cache: "no-store", redirect: "error", signal: ctrl.signal })
       if (!res.ok) return null
       const data = await res.json() as Record<string, unknown>
       if (!data || data.ok !== true) return null
@@ -543,9 +545,53 @@ export async function probeFastestRelayEndpoint(options: {
   }))
 
   const valid = results.filter((r): r is NonNullable<typeof r> => r !== null)
-  if (!valid.length) return { url: primaryUrl, latencyMs: null, relayId: expectedRelayId }
-  valid.sort((a, b) => a.tier - b.tier || a.latencyMs - b.latencyMs)
-  return { url: valid[0].url, latencyMs: valid[0].latencyMs, relayId: valid[0].relayId }
+  return valid.sort((a, b) => a.tier - b.tier || a.latencyMs - b.latencyMs)
+}
+
+export async function probeFastestRelayEndpoint(options: ProbeOptions) {
+  const [best] = await probeRelayEndpoints(options)
+  return best
+    ? { url: best.url, latencyMs: best.latencyMs, relayId: best.relayId }
+    : { url: options.primaryUrl, latencyMs: null, relayId: options.expectedRelayId || "" }
+}
+
+/** A healthy HTTP endpoint can reject WebSocket upgrades. Try every
+ * verified address before recycling any failed one, even if probes finish
+ * before the socket closes or the ranking changes between dials. */
+export class RelayEndpointRotation {
+  private primary = ""
+  private ranked: string[] = []
+  private failed = new Set<string>()
+
+  probed(urls: string[]): string | undefined {
+    this.ranked = urls
+    return this.best()
+  }
+
+  private best() {
+    return this.ranked.find(url => !this.failed.has(url))
+  }
+
+  next(primary: string): string {
+    if (this.primary && this.primary !== primary) {
+      this.ranked = []
+      this.failed.clear()
+    }
+    this.primary = primary
+    const next = this.best()
+    if (next) return next
+    this.failed.clear()
+    return primary
+  }
+
+  failedBeforeAuth(url: string) {
+    this.failed.add(url)
+  }
+
+  authenticated(url: string) {
+    this.ranked = [url]
+    this.failed.clear()
+  }
 }
 
 /** Collect candidate URLs from a controllers access snapshot and persist them under the verified /healthz relayId. */
@@ -585,26 +631,23 @@ export function recordDiscoveredRelayEndpoints(params: {
     .catch(() => {})
 }
 
-/** Race saved same-instance alternate endpoints in the background and report a faster/higher-priority URL. */
+/** Report the full ranked list. The fastest candidate may speak only HTTP. */
 export function scheduleEndpointProbe(params: {
   primaryUrl: string
-  activeWsUrl: string
   storage: StorageLike
   isActive: () => boolean
-  onBetterUrl: (url: string) => void
-  skipUrl?: string
+  onCandidates: (urls: string[]) => void
 }): void {
-  const { primaryUrl, activeWsUrl, storage, isActive, onBetterUrl } = params
+  const { primaryUrl, storage, isActive, onCandidates } = params
   if (!primaryUrl || typeof fetch !== "function") return
   const saved = loadSavedServers(storage).find((s) => s.url === primaryUrl)
   if (!saved?.relayId || !saved.fallbackUrls?.length) return
-  void probeFastestRelayEndpoint({
+  void probeRelayEndpoints({
     primaryUrl,
-    candidates: saved.fallbackUrls.filter(url => url !== params.skipUrl),
+    candidates: saved.fallbackUrls,
     expectedRelayId: saved.relayId,
-  }).then((best) => {
-    if (!isActive() || best.latencyMs === null || !best.url || best.url === activeWsUrl) return
-    onBetterUrl(best.url)
+  }).then((ranked) => {
+    if (isActive()) onCandidates(ranked.map(candidate => candidate.url))
   }).catch(() => {})
 }
 

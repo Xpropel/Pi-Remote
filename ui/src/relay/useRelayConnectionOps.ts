@@ -4,10 +4,9 @@
  */
 import { useCallback, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from "react"
 import { watchRelaySocket } from "./heartbeat.ts"
-import { payloadLimitMessage, type CommandChannel } from "./commands.ts"
+import type { RelayQueries, SendRelayQuery } from "./relayQueries.ts"
+import type { CommandChannel } from "./commands.ts"
 import {
-  COPY,
-  GET_SESSIONS_TIMEOUT_MS,
   RelayError,
   devicePlatformOf,
   roomDeviceId,
@@ -17,7 +16,7 @@ import {
 } from "./devices.ts"
 import { parsePairLookup, type PairLookupInfo } from "./pairLink.ts"
 import { pairLookupFrame } from "./protocol.ts"
-import type { Notice, RelayQueryWaiter } from "./relayTypes.ts"
+import type { Notice } from "./relayTypes.ts"
 import { viewerIdentity as viewerIdentityFacade, type ViewerIdentityCore } from "./viewerIdentity.ts"
 import { t } from "../i18n/index.ts"
 
@@ -37,7 +36,7 @@ export interface UseRelayConnectionOpsArgs {
   devicesRef: MutableRefObject<Device[]>
   expectedSessionFileRef: MutableRefObject<string | null>
   switchTicketRef: MutableRefObject<number>
-  queriesRef: MutableRefObject<Map<string, RelayQueryWaiter>>
+  queriesRef: MutableRefObject<RelayQueries>
   identityCoreRef: MutableRefObject<ViewerIdentityCore | null>
   keyAuthBlockedFpRef: MutableRefObject<string | null>
   pairLookupStashRef: MutableRefObject<{ code: string; info: PairLookupInfo } | null>
@@ -74,54 +73,17 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
     setNotice,
   } = args
 
-  const querySeq = useRef(0)
-
   const settleQuery = useCallback(
-    (id: string, msg: Record<string, unknown> | null, error: Error | null) => {
-      const pending = queriesRef.current.get(id)
-      if (!pending) return
-      queriesRef.current.delete(id)
-      window.clearTimeout(pending.timer)
-      if (error) pending.reject(error)
-      else pending.resolve(msg || {})
-    },
+    (id: string, msg: Record<string, unknown> | null, error: Error | null) => queriesRef.current.settle(id, msg, error),
     [queriesRef],
   )
-
   const rejectQueries = useCallback(
-    (error: Error, onlyId = "") => {
-      if (onlyId) {
-        settleQuery(onlyId, null, error)
-        return
-      }
-      for (const id of [...queriesRef.current.keys()]) settleQuery(id, null, error)
-    },
-    [queriesRef, settleQuery],
+    (error: Error, onlyId?: string) => queriesRef.current.reject(error, onlyId),
+    [queriesRef],
   )
-
-  const sendQuery = useCallback(
-    (frame: Record<string, unknown>) => {
-      const ws = wsRef.current
-      if (!ws || ws.readyState !== WebSocket.OPEN) return Promise.reject(new RelayError("offline", t("Connection unavailable")))
-      const id = "q" + (++querySeq.current) + "_" + Math.random().toString(36).slice(2, 8)
-      const data = JSON.stringify({ ...frame, id })
-      if (!channel.acceptsFrame(data)) return Promise.reject(new RelayError("payload_too_large", payloadLimitMessage()))
-      return new Promise<Record<string, unknown>>((resolve, reject) => {
-        const timer = window.setTimeout(() => {
-          queriesRef.current.delete(id)
-          reject(new RelayError("timeout", COPY.requestTimeout))
-        }, GET_SESSIONS_TIMEOUT_MS)
-        queriesRef.current.set(id, { resolve, reject, timer })
-        try {
-          ws.send(data)
-        } catch {
-          window.clearTimeout(timer)
-          queriesRef.current.delete(id)
-          reject(new RelayError("offline", t("Send failed")))
-        }
-      })
-    },
-    [channel, queriesRef, wsRef],
+  const sendQuery: SendRelayQuery = useCallback(
+    (frame, signal) => queriesRef.current.send(authedRef.current ? wsRef.current : null, channel, frame, signal),
+    [authedRef, channel, queriesRef, wsRef],
   )
 
   const socketWatchRef = useRef<ReturnType<typeof watchRelaySocket> | null>(null)
@@ -189,16 +151,13 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
       const state = wsRef.current ? wsRef.current.readyState : WebSocket.CLOSED
       if (state === WebSocket.CONNECTING) return
       if (state === WebSocket.OPEN && !force) return
-      if (state !== WebSocket.CLOSED) {
-        authedRef.current = false
-        setAuthed(false)
-        channel.disconnected()
-        rejectQueries(new RelayError("offline", t("Connection disconnected")))
-      }
+      // A CLOSED socket can still have a queued onclose event. Retire
+      // it through the same path as an interruption before replacing it.
+      if (wsRef.current) suspendConnection()
       backoffRef.current = 1000
       connectRef.current()
     },
-    [authedRef, backoffRef, channel, connectRef, rejectQueries, setAuthed, stopRef, tokenRef, wsRef],
+    [backoffRef, connectRef, stopRef, suspendConnection, tokenRef, wsRef],
   )
 
   const reconnectNow = useCallback(() => reconnect(false), [reconnect])
@@ -225,17 +184,21 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
     [channel, devicesRef, expectedSessionFileRef, roomRef, roomsRef, setNotice, switchTicketRef],
   )
 
+  const pairLookupSeq = useRef(0)
   const lookupPairLink = useCallback(
     async (code: string): Promise<PairLookupInfo> => {
       // The relay returns pair_lookup_result (or an id-bearing error), not
       // a generic ack. Keep the same query cancellation path as sessions.
       pairLookupStashRef.current = null
+      const seq = ++pairLookupSeq.current
+      const generation = genRef.current
       const data = await sendQuery(pairLookupFrame(code))
+      if (seq !== pairLookupSeq.current || generation !== genRef.current) throw new RelayError("closed", t("Connection closed"))
       const info = parsePairLookup(data)
       pairLookupStashRef.current = { code, info }
       return info
     },
-    [sendQuery, pairLookupStashRef],
+    [genRef, sendQuery, pairLookupStashRef],
   )
 
   const enableViewerIdentity = useCallback(async (registrationToken?: string) => {

@@ -89,9 +89,10 @@ export function archiveToItems(messages: ArchiveMessage[]): Item[] {
 }
 
 export function archiveView(session: ArchiveSession | undefined): SessionArchiveView | null {
-  if (!session || !Array.isArray(session.messages) || session.messages.length === 0) return null
+  if (!session || !Array.isArray(session.messages)) return null
   const items = archiveToItems(session.messages)
-  if (!items.length) return null
+  // A confirmed empty file should not fall back to an older first-message preview.
+  if (!items.length && session.messages.length > 0) return null
   return {
     items,
     truncated: session.truncated === true,

@@ -81,48 +81,197 @@ for (const action of ["wait", "reload", "offline", "choose another"] as const) {
   })
 }
 
-test("a quick socket failure keeps a pending route probe and STT follows the authenticated relay", async ({page}) => {
-  const primary = "ws://127.0.0.1:7191/"
-  const alternate = "ws://127.0.0.1:7192/"
-  const other = "ws://127.0.0.1:7193/"
-  const relayId = "abc12345".repeat(4)
-  const attempts: string[] = []
-  const speech: string[] = []
-  await page.setViewportSize({width: 390, height: 844})
-  await page.addInitScript(({primary, alternate, other, relayId}) => {
-    localStorage.setItem("pi_remote_relay_active_url_v1", primary)
-    localStorage.setItem("pi_remote_login_v2", JSON.stringify({id:"local", url:primary, viewer:"local-test"}))
-    localStorage.setItem("pi_remote_relay_servers_v1", JSON.stringify([
-      {id:"home", name:"Home", url:primary, relayId, fallbackUrls:[other, alternate], lastUsedAt:Date.now()},
-    ]))
-  }, {primary,alternate,other,relayId})
-  const headers = {"Access-Control-Allow-Origin":"*", "Access-Control-Allow-Headers":"*"}
-  await page.route(/^http:\/\/127\.0\.0\.1:719[123]\//, async route => {
-    const url = new URL(route.request().url())
-    if (route.request().method() === "OPTIONS") return route.fulfill({headers,status:204})
-    if (url.pathname === "/api/stt/config") {
-      speech.push(url.port)
-      return route.fulfill({headers,json:{configured:false,providers:[]}})
-    }
-    if (url.port === "7191") return route.abort()
-    if (url.port === "7192") await new Promise(resolve=>setTimeout(resolve,150))
-    return route.fulfill({headers,json:{ok:true,relayId:url.port==="7192"?relayId:"f".repeat(32)}})
+const primary = "ws://127.0.0.1:7191/"
+const alternate = "ws://127.0.0.1:7192/"
+const other = "ws://127.0.0.1:7193/"
+const proxies = ["ws://127.0.0.1:7194/", "ws://127.0.0.1:7195/"]
+const relayId = "abc12345".repeat(4)
+
+// A successful HTTP check proves neither WebSocket support nor authentication.
+// Exercise both an unreachable primary and proxies that reject the upgrade.
+for (const scenario of [
+  { label: "a quick socket failure keeps a pending route probe and STT follows the authenticated relay", blocked: [] },
+  { label: "a primary that serves health checks but fails WebSockets yields to the slower working route", blocked: [primary] },
+  { label: "two proxies that fail WebSockets cannot starve a third working route", blocked: proxies },
+]) {
+  test(scenario.label, async ({ page }) => {
+    const attempts: string[] = []
+    const speech: string[] = []
+    const fallbackUrls = [other, ...scenario.blocked.filter(url => url !== primary), alternate]
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.addInitScript(({ primary, fallbackUrls, relayId }) => {
+      localStorage.setItem("pi_remote_relay_active_url_v1", primary)
+      localStorage.setItem("pi_remote_login_v2", JSON.stringify({ id: "local", url: primary, viewer: "local-test" }))
+      localStorage.setItem("pi_remote_relay_servers_v1", JSON.stringify([
+        { id: "home", name: "Home", url: primary, relayId, fallbackUrls, lastUsedAt: Date.now() },
+      ]))
+    }, { primary, fallbackUrls, relayId })
+    const headers = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "*" }
+    await page.route(/^http:\/\/127\.0\.0\.1:719[1-5]\//, async route => {
+      const url = new URL(route.request().url())
+      if (route.request().method() === "OPTIONS") return route.fulfill({ headers, status: 204 })
+      if (url.pathname === "/api/stt/config") {
+        speech.push(url.port)
+        return route.fulfill({ headers, json: { configured: false, providers: [] } })
+      }
+      if (url.port === "7191" && !scenario.blocked.includes(primary)) return route.abort()
+      if (url.port === "7192") await new Promise(resolve => setTimeout(resolve, 150))
+      return route.fulfill({ headers, json: { ok: true, relayId: url.port === "7193" ? "f".repeat(32) : relayId } })
+    })
+    await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:719[1-5]\//, ws => {
+      attempts.push(ws.url())
+      if (ws.url() !== alternate) { void ws.close(); return }
+      ws.onMessage(raw => {
+        const frame = JSON.parse(String(raw))
+        if (frame.type === "auth") ws.send(JSON.stringify({
+          type: "auth_result", ok: true, proto: 4, boot: "home", accountId: "admin", caps: [], devices: [], rooms: [],
+        }))
+      })
+    })
+    await page.goto("/")
+    await page.getByRole("button", { name: "Settings", exact: true }).click({ timeout: 15_000 })
+    await page.getByRole("button", { name: "General", exact: true }).click()
+    await expect.poll(() => speech.length).toBeGreaterThan(0)
+    expect(speech.every(port => port === "7192")).toBe(true)
+    expect(attempts[0]).toBe(primary)
+    expect(attempts.at(-1)).toBe(alternate)
+    expect(attempts.slice(0, -1).sort()).toEqual([...new Set([primary, ...scenario.blocked])].sort())
+    expect(await page.evaluate(() => JSON.parse(localStorage.getItem("pi_remote_login_v2")!).url)).toBe(primary)
   })
-  await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:719[123]\//, ws => {
-    attempts.push(ws.url())
-    if (ws.url() !== alternate) { void ws.close(); return }
+}
+
+const libraryEntry = (id: string) => ({
+  id, name: "Notes on " + id, path: "/sessions/" + id + ".jsonl", cwd: "/same/project", messageCount: 3, updatedAt: Date.now(),
+})
+const savedRow = (page: Page, id: string) => page.locator('[data-pi-row-key="' + id + '"]').first()
+
+// Keep a saved session distinct from the live room. Both servers use the same
+// device and account identifiers, exactly as two private installations can.
+async function openLibrary(page: Page) {
+  const devices = [{ id: deviceId, name: "Home", online: true, platform: "linux" }]
+  const rooms = [room(active, true)]
+  const next: ((reply: object) => void)[] = []
+  let current: WebSocketRoute
+  let first = true
+  await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, ws => {
+    const send = (frame: object) => ws.send(JSON.stringify(frame))
     ws.onMessage(raw => {
       const frame = JSON.parse(String(raw))
-      if (frame.type === "auth") ws.send(JSON.stringify({
-        type:"auth_result",ok:true,proto:4,boot:"home",accountId:"admin",caps:[],devices:[],rooms:[],
-      }))
+      const id = frame.id
+      if (frame.type === "auth") {
+        current = ws
+        send({ type: "auth_result", ok: true, proto: 4, accountId: "admin", boot: ws.url(),
+          caps: ["err.v4", "sync.v3", "device.token", "msg.cid"], devices, rooms })
+      } else if (frame.type === "get_sessions") {
+        const reply = (body: object) => send({ type: "session_list", id, deviceId, truncated: false, ...body })
+        if (first) {
+          first = false
+          reply({ sessions: [libraryEntry("first")] })
+        } else next.push(reply)
+      } else if (frame.type === "subscribe") {
+        send({ type: "subscribed", id, room: frame.room, online: true, busy: false })
+        send({ type: "snapshot", room: frame.room, rev: "current", seq: 0, busy: false, messages: [], truncated: false })
+      } else if (frame.type === "command") {
+        send({ type: "ack", id, room: frame.room, ok: true, data: { settings: {}, available: [] } })
+      } else if (frame.type === "ping") send({ type: "pong" })
     })
   })
   await page.goto("/")
-  await page.getByRole("button", { name: "Settings", exact: true }).click({ timeout: 10000 })
-  await page.getByRole("button", { name: "General", exact: true }).click()
-  await expect.poll(()=>speech.length).toBeGreaterThan(0)
-  expect(speech.every(port=>port==="7192")).toBe(true)
-  expect(attempts).toEqual([primary,alternate])
-  expect(await page.evaluate(()=>JSON.parse(localStorage.getItem("pi_remote_login_v2")!).url)).toBe(primary)
+  await page.getByLabel("Viewer token", { exact: true }).fill("local-example-a")
+  await page.getByRole("button", { name: "Connect", exact: true }).click()
+  await expect(savedRow(page, "first")).toBeVisible()
+  const refresh = (libraryRev: number) => current.send(JSON.stringify({
+    type: "room_list", devices: [{ ...devices[0], libraryRev }], rooms,
+  }))
+  const read = async () => {
+    await expect.poll(() => next.length).toBeGreaterThan(0)
+    return next.shift()!
+  }
+  return { refresh, read }
+}
+
+test("switching relays clears the previous sidebar before the new index arrives", async ({ page }) => {
+  const { read } = await openLibrary(page)
+  const switchServer = page.getByRole("button", { name: "Switch server", exact: true })
+  await page.getByRole("button", { name: "Settings", exact: true }).click()
+  await switchServer.click()
+  const viewer = page.getByLabel("Viewer token", { exact: true })
+  await expect(viewer).toBeVisible()
+  const address = page.getByLabel("Relay server address", { exact: true })
+  if (!await address.isVisible()) await switchServer.click()
+  await address.fill("127.0.0.1:7299")
+  await viewer.fill("local-example-b")
+  await page.getByRole("button", { name: "Connect", exact: true }).click()
+  const reply = await read()
+  await expect(savedRow(page, active)).toBeVisible()
+  await expect(savedRow(page, "first")).toHaveCount(0)
+  reply({ sessions: [libraryEntry("second")] })
+  await expect(savedRow(page, "second")).toBeVisible()
+  await expect(savedRow(page, "first")).toHaveCount(0)
+})
+
+for (const invalid of ["non-array sessions", "wrong device"]) {
+  test("an invalid legacy index keeps the last good list and can recover — " + invalid, async ({ page }) => {
+    const { refresh, read } = await openLibrary(page)
+    refresh(2)
+    const reply = await read()
+    reply(invalid === "wrong device" ? { deviceId: "away", sessions: [libraryEntry("foreign")] } : { sessions: {} })
+    await expect(page.getByText("Incomplete server response. Please try again.").first()).toBeVisible()
+    await expect(savedRow(page, "first")).toBeVisible()
+    await expect(savedRow(page, "foreign")).toHaveCount(0)
+    refresh(3)
+    const recover = await read()
+    recover({ sessions: [libraryEntry("new")] })
+    await expect(savedRow(page, "new")).toBeVisible()
+    await expect(savedRow(page, "first")).toHaveCount(0)
+  })
+}
+
+test("a delayed speech settings refresh cannot undo a successful provider edit", async ({ page }) => {
+  const config = (name: string, updatedAt: number) => ({
+    configured: false, activeProviderId: "local", updatedAt,
+    providers: [{
+      id: "local", name, protocol: "openai_whisper", baseUrl: "http://127.0.0.1:7123", model: "local-model",
+      models: [], prompt: "", builtin: false, hasApiKey: false, apiKeyHint: null, keySource: null,
+    }],
+  })
+  const gate = Promise.withResolvers<void>()
+  let hold = false
+  let pending = false
+  let saved = ""
+  await page.route("**/api/stt/config", async route => {
+    const request = route.request()
+    if (request.method() === "PUT") {
+      saved = request.postDataJSON().provider.name
+      return route.fulfill({ json: config(saved, 200) })
+    }
+    const snapshot = saved ? config(saved, 200) : config("Original provider", 100)
+    if (hold) {
+      hold = false
+      pending = true
+      await gate.promise
+    }
+    return route.fulfill({ json: snapshot })
+  })
+  await openLibrary(page)
+  await page.getByRole("button", { name: "Settings", exact: true }).click()
+  const refresh = page.getByTitle("Refresh speech providers", { exact: true })
+  const initial = page.getByTitle("Configure Original provider", { exact: true })
+  const updated = page.getByTitle("Configure Updated provider", { exact: true })
+  await expect(initial).toBeVisible()
+  hold = true
+  try {
+    await refresh.click()
+    await expect.poll(() => pending).toBe(true)
+    await initial.click()
+    await page.getByLabel("Display name", { exact: true }).fill("Updated provider")
+    await page.getByRole("button", { name: "Save", exact: true }).click()
+    await expect(updated).toBeVisible()
+    expect(saved).toBe("Updated provider")
+  } finally {
+    gate.resolve()
+  }
+  await expect(refresh).toBeEnabled()
+  await expect(updated).toBeVisible()
+  await expect(initial).toHaveCount(0)
 })

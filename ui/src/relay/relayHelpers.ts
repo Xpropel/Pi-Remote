@@ -321,23 +321,35 @@ export function applySessionRenameToList(
   )
 }
 
-/** Enrich a lazy selection with path/cwd/lastModel from the cached device session list once loaded. */
+/** A preview starts with the clicked row, which can outlive several host
+ * rescans. Apply only the same device's current metadata. An incomplete
+ * or older manifest cannot erase a user rename or a known file path. */
 export function resolveLazySessionWithCache(
   lazySession: LazySelection | null,
   sessionsByDevice: Record<string, SessionEntry[]>,
 ): LazySelection | null {
   if (!lazySession) return null
   const hit = (sessionsByDevice[lazySession.deviceId] ?? []).find((s) => s.id === lazySession.id)
-  if (!hit) return lazySession
-  const needPath = !lazySession.path && !!hit.path
-  const needModel = !lazySession.lastModel && !!hit.lastModel
-  const needThinking = !lazySession.lastThinkingLevel && !!hit.lastThinkingLevel
-  if (!needPath && !needModel && !needThinking) return lazySession
+  if (!hit || hit.deleted || (hit.clearedAt || 0) !== (lazySession.clearedAt || 0)) return lazySession
+  const updatedAt = Number.isFinite(hit.updatedAt) ? hit.updatedAt : 0
+  const fresh = updatedAt >= (lazySession.updatedAt || 0)
+  const prefer = (incoming: string | undefined, prior: string | undefined) =>
+    incoming?.trim() && (fresh || !prior?.trim()) ? incoming : prior
+  const cwd = prefer(hit.cwd, lazySession.cwd) || ""
+  const path = prefer(hit.path, lazySession.path)
+  const firstMessage = prefer(hit.firstMessage, lazySession.firstMessage)
+  const previousName = lazySession.title !== sessionTitleOf(lazySession) ? lazySession.title : undefined
+  const name = prefer(hit.name, previousName)
+  const title = sessionTitleOf({ name, firstMessage, cwd })
+  const lastModel = (fresh && hit.lastModel) || lazySession.lastModel || hit.lastModel
+  const lastThinkingLevel = prefer(hit.lastThinkingLevel, lazySession.lastThinkingLevel)
+  const messageCount = fresh && hit.messageCount > 0 ? hit.messageCount : lazySession.messageCount
+  if (path === lazySession.path && cwd === lazySession.cwd && firstMessage === lazySession.firstMessage &&
+      title === lazySession.title && lastModel === lazySession.lastModel && lastThinkingLevel === lazySession.lastThinkingLevel &&
+      messageCount === lazySession.messageCount && updatedAt <= lazySession.updatedAt) return lazySession
   return {
-    ...lazySession,
-    ...(needPath ? { path: hit.path, cwd: lazySession.cwd || hit.cwd } : {}),
-    ...(needModel ? { lastModel: hit.lastModel } : {}),
-    ...(needThinking ? { lastThinkingLevel: hit.lastThinkingLevel } : {}),
+    ...lazySession, title, cwd, path, firstMessage, lastModel, lastThinkingLevel, messageCount,
+    updatedAt: Math.max(updatedAt, lazySession.updatedAt || 0),
   }
 }
 

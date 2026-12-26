@@ -96,7 +96,7 @@ export function useVoiceDictation({
     onNotifyRef.current = onNotify
   })
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!relayAuthed || !relayToken) {
       setSttConfig(null)
       return
@@ -104,14 +104,10 @@ export function useVoiceDictation({
     const cached = readCachedSttConfig({ relayUrl, token: relayToken })
     setSttConfig(cached)
     const ctrl = new AbortController()
-    void fetchSttConfig({ relayUrl, token: relayToken, signal: ctrl.signal })
-      .then((next) => {
-        if (!ctrl.signal.aborted) setSttConfig(next)
-      })
-      .catch(() => {
-        /* Silently fall back to browser speech when legacy relay lacks /api/stt/config */
-      })
     const unsubscribe = subscribeSttConfigChange(setSttConfig, { relayUrl, token: relayToken })
+    void fetchSttConfig({ relayUrl, token: relayToken, signal: ctrl.signal }).catch(() => {
+      /* Silently fall back to browser speech when legacy relay lacks /api/stt/config */
+    })
     return () => {
       ctrl.abort()
       unsubscribe()
@@ -134,10 +130,11 @@ export function useVoiceDictation({
         onNotifyRef.current?.(t("Recording too short; hold to speak and then release"), "warn")
         return
       }
-      if (!relayToken) return
+      if (!relayAuthed || !relayToken) return
       const ctrl = new AbortController()
       transcribeAbortRef.current?.abort()
       transcribeAbortRef.current = ctrl
+      transcribingRef.current = true
       setTranscribing(true)
       try {
         const res = await transcribeAudioViaRelay({
@@ -165,11 +162,12 @@ export function useVoiceDictation({
       } finally {
         if (transcribeAbortRef.current === ctrl) {
           transcribeAbortRef.current = null
+          transcribingRef.current = false
           setTranscribing(false)
         }
       }
     },
-    [relayUrl, relayToken, language],
+    [relayAuthed, relayUrl, relayToken, language],
   )
 
   const abortSession = useCallback(() => {
@@ -193,6 +191,8 @@ export function useVoiceDictation({
         // ignore abort errors after teardown
       }
     }
+    listeningRef.current = false
+    transcribingRef.current = false
     setListening(false)
     setTranscribing(false)
     setRecordingMs(0)
@@ -206,11 +206,22 @@ export function useVoiceDictation({
       setListening(false)
       setRecordingMs(0)
       setVoiceLevel(null)
-      void wav.stop().then((output) => submitWavForTranscription(output))
+      // Native stop may finish after logout, a server switch or a new
+      // recording. Never upload audio from a retired recording.
+      const seq = ++recordingStartSeqRef.current
+      void wav.stop().then((output) => {
+        if (recordingStartSeqRef.current === seq) return submitWavForTranscription(output)
+      }).catch(() => {
+        if (recordingStartSeqRef.current === seq) onNotifyRef.current?.(t("Voice dictation unavailable"), "warn")
+      })
       return
     }
     const rec = recognitionRef.current
     if (!rec) {
+      // The permission dialog might still be open. A pending start should
+      // cancel its session as soon as it resolves.
+      recordingStartSeqRef.current += 1
+      setVoiceLevel(null)
       setListening(false)
       return
     }
@@ -239,6 +250,7 @@ export function useVoiceDictation({
         },
         onAutoStop: (output) => {
           if (recordingStartSeqRef.current !== seq) return
+          recordingStartSeqRef.current += 1
           wavSessionRef.current = null
           setListening(false)
           setRecordingMs(0)
@@ -247,6 +259,7 @@ export function useVoiceDictation({
         },
         onError: (code) => {
           if (recordingStartSeqRef.current !== seq) return
+          recordingStartSeqRef.current += 1
           wavSessionRef.current = null
           setListening(false)
           setRecordingMs(0)
@@ -330,7 +343,7 @@ export function useVoiceDictation({
     if (!enabled || disabled) abortSession()
   }, [enabled, disabled, abortSession])
 
-  useEffect(() => abortSession, [abortSession, relayUrl, relayToken])
+  useLayoutEffect(() => abortSession, [abortSession, relayAuthed, relayUrl, relayToken])
 
   useEffect(() => {
     if (!enabled || !supported || disabled || overlayBlocked || !shortcut) return

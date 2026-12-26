@@ -144,6 +144,10 @@ export async function resolveDialogEvent(
   return { event, failures: 0 }
 }
 
+type DialogAnswerFrame = Record<string, unknown> & {
+  type: "dialog_answer"; room: string; dialogId: string; action: string
+}
+
 /**
  * Build one dialog_answer frame. Unsealed dialogs reproduce today's
  * plaintext frame field-for-field. Sealed dialogs seal each text field
@@ -161,9 +165,9 @@ export async function dialogAnswerFrame(input: {
   sealed: boolean
   sealKey: CryptoKey | null
   subtle?: SubtleCrypto
-}): Promise<Record<string, unknown> | null> {
+}): Promise<DialogAnswerFrame | null> {
   const { room, dialogId, answer } = input
-  const frame: Record<string, unknown> = { type: "dialog_answer", room, dialogId, action: answer.action }
+  const frame: DialogAnswerFrame = { type: "dialog_answer", room, dialogId, action: answer.action }
   if (!input.sealed) {
     if (typeof answer.value === "string") frame.value = answer.value
     if (Array.isArray(answer.values)) frame.values = answer.values

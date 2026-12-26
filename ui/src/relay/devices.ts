@@ -83,10 +83,13 @@ const CODE_COPY: Record<string, string> = {
 
 export class RelayError extends Error {
   code: string
-  constructor(code: string, message: string) {
+  readonly retryAfterMs?: number
+  constructor(code: string, message: string, retryAfterMs?: unknown) {
     super(message)
     this.name = "RelayError"
     this.code = code
+    if (code === "rate_limited" && typeof retryAfterMs === "number" && Number.isSafeInteger(retryAfterMs) &&
+        retryAfterMs > 0 && retryAfterMs < 2 ** 31 - 100) this.retryAfterMs = retryAfterMs
   }
 }
 
@@ -959,25 +962,17 @@ export function attributeSessionsAcrossDevices<T extends ListedSession & { devic
   const keyOf = (row: T): string =>
     (/\.jsonl$/i.test(row.id) && embeddedSessionIdOf(row.id)) || row.id || embeddedSessionIdOf(row.path || "")
   const keys = rows.map(keyOf)
-  const claimants = new Map<string, string[]>()
+  // A large shared library can repeat every id on several devices. Keep
+  // the first claimant until a live room appears, then keep that first
+  // live claimant. All rows belonging to the winning device survive.
+  const owner = new Map<string, T>()
   rows.forEach((row, index) => {
     const key = keys[index]
     if (!key) return
-    const list = claimants.get(key) ?? []
-    if (!list.includes(row.deviceId)) list.push(row.deviceId)
-    claimants.set(key, list)
+    const previous = owner.get(key)
+    if (!previous || (!(previous.online && previous.openable) && row.online && row.openable)) owner.set(key, row)
   })
-  const owner = new Map<string, string>()
-  for (const [key, devices] of claimants) {
-    if (devices.length < 2) continue
-    const live = rows.find((row, index) => keys[index] === key && row.online && row.openable)
-    owner.set(key, live ? live.deviceId : devices[0])
-  }
-  if (!owner.size) return [...rows]
-  return rows.filter((row, index) => {
-    const winner = owner.get(keys[index])
-    return winner === undefined || row.deviceId === winner
-  })
+  return rows.filter((row, index) => !keys[index] || row.deviceId === owner.get(keys[index])?.deviceId)
 }
 
 export function groupListedSessions(rows: ListedSession[], platform?: string | null): { cwd: string; items: ListedSession[] }[] {

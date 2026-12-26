@@ -37,7 +37,7 @@ export interface UsageActivityRelayLike {
   devices?: readonly { id: string; online?: boolean }[]
   rooms?: readonly { deviceId?: string | null; online?: boolean }[]
   /** Added on useRelay: request device snapshot from relay; absent = standalone gallery/old runner */
-  getUsage?: (deviceId: string, opts?: { force?: boolean }) => Promise<unknown>
+  getUsage?: (deviceId: string, opts?: { force?: boolean; signal?: AbortSignal }) => Promise<unknown>
   /** Relay handshake info (caps used to detect legacy relay) */
   server?: { caps?: readonly string[] } | null
   /** Socket authenticated; wait while false to avoid pointless requests */
@@ -193,6 +193,7 @@ export function useUsageActivity(relay: UsageActivityRelayLike | null | undefine
     setLoading(true)
     setReason(null)
     setError(null)
+    const controller = new AbortController()
     let cancelled = false
     let settled = false
     let loadTimer: ReturnType<typeof setTimeout> | null = null
@@ -207,6 +208,7 @@ export function useUsageActivity(relay: UsageActivityRelayLike | null | undefine
     loadTimer = setTimeout(() => {
       if (cancelled || settled || gen !== requestGenRef.current) return
       settled = true
+      controller.abort()
       setSnapshot(null)
       setLoading(false)
       setStale(false)
@@ -214,7 +216,7 @@ export function useUsageActivity(relay: UsageActivityRelayLike | null | undefine
       setError(tpl`Read timed out (${Math.round(USAGE_VIEWER_TIMEOUT_MS / 1000)} seconds)`)
     }, USAGE_VIEWER_TIMEOUT_MS)
     Promise.resolve()
-      .then(() => getUsage(target, { force }))
+      .then(() => getUsage(target, { force, signal: controller.signal }))
       .then((raw) => {
         if (cancelled || settled || gen !== requestGenRef.current) return
         settled = true
@@ -270,11 +272,12 @@ export function useUsageActivity(relay: UsageActivityRelayLike | null | undefine
         setSnapshot(null)
         setLoading(false)
         setStale(false)
-        setReason("timeout")
+        setReason(e && typeof e === "object" && "code" in e && e.code === "invalid_response" ? "invalid" : "timeout")
         setError(e instanceof Error ? e.message : String(e))
       })
     return () => {
       cancelled = true
+      controller.abort()
       clearLoadTimer()
     }
   }, [owner, target, enabled, tick, getUsage, capsKnown, capsHasUsage, authed, online, room])

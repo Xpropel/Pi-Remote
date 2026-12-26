@@ -11,6 +11,11 @@ export const PROTO = 4
  *  - dialog.multiselect: G3 multiselect dialog extension (returns values array);
  *  - room.attention: R3-1 attention recovery (lastTurnEnd summary and room_attention frames);
  *  - room.dialogs: P9 A room waiting summaries (waiting/waitingPrompt and room_waiting frames);
+ *  - room.delta: apply versioned roster changes or explicitly request a new baseline.
+ *  - session.preview-status: correlate unloaded-session reads and expose failures without launching Pi.
+ *  - usage.cancel: withdraw the final outstanding read when leaving usage settings.
+ *  - session.changes: refresh a previously loaded window from a small change set.
+ *  - session.pages: read stable pages and validate cached device session lists.
  *  - room.activity: design D §2.3 room lastEvent summary for busy status phrases (falls back to "Running");
  *  - session.purge: P9 B server-copy purge after delete (broadcasts session_removed);
  *  - prefs.confirm: correlate receipts and guard replay of offline navigation edits.
@@ -20,7 +25,7 @@ export const PROTO = 4
  *  - room.schedule: design D §3 scheduled/heartbeat messages (schedules, schedule_update, schedule_create/cancel/list).
  *  Declarations must ship with implementation so relay capability gating never strips active features.
  *  room.label / sync.v3 / session.files / fs.browse are local / device-channel capabilities not declared by web. */
-export const VIEWER_CAPS = ["err.v4", "msg.cid", "device.token", "device.pair-status", "dialog.respond", "dialog.multiselect", "room.attention", "room.dialogs", "room.activity", "session.cleanup", "session.preview", "session.purge", "prefs.sync", "prefs.confirm", "room.inbox", "inbox.dismiss", "inbox.read", "room.schedule", "schedule.stop", "room.storage", "viewer.controllers", "viewer.live-replay"] as const
+export const VIEWER_CAPS = ["err.v4", "msg.cid", "device.token", "device.pair-status", "dialog.respond", "dialog.multiselect", "room.attention", "room.delta", "room.dialogs", "room.activity", "session.cleanup", "session.pages", "session.changes", "session.preview", "session.preview-status", "session.purge", "prefs.sync", "prefs.confirm", "room.inbox", "inbox.dismiss", "inbox.read", "room.schedule", "schedule.stop", "room.storage", "viewer.controllers", "viewer.live-replay", "usage.cancel"] as const
 
 export const CLIENT_VERSION = "4.0.0"
 
@@ -33,10 +38,14 @@ export type Cap =
   | "dialog.respond"
   | "dialog.multiselect"
   | "room.attention"
+  | "room.delta"
   | "room.dialogs"
   | "room.activity"
   | "session.preview"
+  | "session.preview-status"
   | "session.cleanup"
+  | "session.pages"
+  | "session.changes"
   | "session.purge"
   | "prefs.confirm"
   | "prefs.sync"
@@ -49,6 +58,7 @@ export type Cap =
   | "schedule.createKey"
   | "viewer.live-replay"
   | "viewer.controllers"
+  | "usage.cancel"
   | "crypto.auth"
   | "crypto.content"
   | "crypto.dialog"
@@ -103,7 +113,7 @@ export function deviceRevokeFrame(deviceId: string, adminToken: string) {
  * Read-only: missing / expired / non-pending codes return pair_invalid / pair_expired.
  */
 export function pairLookupFrame(code: string) {
-  return { type: "pair_lookup", code }
+  return { type: "pair_lookup", code } as const
 }
 
 /**

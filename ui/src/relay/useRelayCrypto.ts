@@ -16,7 +16,7 @@ import {
   deferSnapshotInEntry,
 } from "./relayFrameParsers.ts"
 import { ROOM_KEY_WAIT_MS, type RoomCryptoEntry, type RoomCryptoStatus } from "./relayTypes.ts"
-import { rememberSessionArchive, type ArchiveSession } from "./sessionArchive.ts"
+import type { ArchiveSession } from "./sessionArchive.ts"
 import type { ViewerIdentityCore, ViewerIdentityState } from "./viewerIdentity.ts"
 import { waitForHeader, releaseHeaderWaiters, retainKeys, retainRoomFacts, pruneRoomEntries, schedulePruning } from "./roomLifetime.ts"
 
@@ -27,8 +27,6 @@ export interface UseRelayCryptoArgs {
   syncIdentityState: () => void
   wsRef: MutableRefObject<WebSocket | null>
   authedRef: MutableRefObject<boolean>
-  archivesRef: MutableRefObject<Map<string, ArchiveSession>>
-  onArchiveStored: () => void
   currentRoom: string
   rooms: RoomInfo[]
   sessionsByDevice: Record<string, SessionEntry[]>
@@ -44,8 +42,6 @@ export function useRelayCrypto(args: UseRelayCryptoArgs) {
     syncIdentityState,
     wsRef,
     authedRef,
-    archivesRef,
-    onArchiveStored,
     currentRoom,
     rooms,
     sessionsByDevice,
@@ -284,17 +280,18 @@ export function useRelayCrypto(args: UseRelayCryptoArgs) {
     return schedulePruning(() => setDecryptedPreviews(prev => retainKeys(prev, visible)))
   }, [rooms, sessionsByDevice, inbox, viewerIdentity.hasAck, viewerIdentity.ackFp, kickPreviewDecryption, kickTitleDecryption])
 
-  const decryptAndStoreArchive = useCallback(
-    async (deviceId: string, session: ArchiveSession, current: () => boolean) => {
+  // The preview subscription checks ownership again after asynchronous
+  // decryption. Only that consumer may publish into the archive cache.
+  const decryptArchive = useCallback(
+    async (session: ArchiveSession) => {
       const started = epoch.current
       const core = identityCoreRef.current ?? (await ensureIdentityReady())
+      if (started !== epoch.current) return null
       const ackKey = core?.ackCryptoKey(core.accountId()) ?? null
       const decrypted = await decryptArchiveSessionPayload(session, ackKey)
-      if (started !== epoch.current || !current()) return
-      rememberSessionArchive(archivesRef.current, `${deviceId}\n${decrypted.id}`, decrypted)
-      onArchiveStored()
+      return started === epoch.current ? decrypted : null
     },
-    [archivesRef, ensureIdentityReady, identityCoreRef, onArchiveStored],
+    [ensureIdentityReady, identityCoreRef],
   )
 
   const deferEncSnapshot = useCallback(
@@ -334,7 +331,7 @@ export function useRelayCrypto(args: UseRelayCryptoArgs) {
     noteRoomsCrypto,
     enqueueRoomCryptoTask,
     awaitRoomKey,
-    decryptAndStoreArchive,
+    decryptArchive,
     deferEncSnapshot,
     deferEncRoomEvent,
     previewRooms,

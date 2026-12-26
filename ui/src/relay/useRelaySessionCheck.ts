@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useRef, type MutableRefObject } from "react"
+import { useState, useCallback, useEffect, useLayoutEffect, useRef, type MutableRefObject } from "react"
 import type { NoticeStore } from "../chat/composer/noticeStore.ts"
 import { t } from "../i18n/index.ts"
 import type { OutboxState } from "../pi/model/outbox.ts"
@@ -9,6 +9,7 @@ import { sidebarBindings } from "../pi/sidebar/storage.ts"
 import { readDeletedSessions } from "./deletedSessions.ts"
 import { deletedStorage } from "./relayHelpers.ts"
 import { sessionChecks, type SessionRemoved } from "./sessionRemoved.ts"
+import { SessionPreview, type PreviewSnapshot } from "./sessionPreview.ts"
 
 // Reconcile only identities this browser actually holds. No draft text,
 // attachments, viewer credentials or queue payloads leave the browser.
@@ -94,17 +95,21 @@ export function useRelayCleanupNotice(
 export function useSessionPreview(
   socket: MutableRefObject<WebSocket | null>, authed: boolean, server: ServerInfo,
   selection: { id: string; deviceId: string } | null,
+  selected: MutableRefObject<{ id: string; deviceId: string } | null>,
 ) {
-  const id = selection?.id
+  const sessionId = selection?.id
   const deviceId = selection?.deviceId
-  useEffect(() => {
+  const [snapshot, setSnapshot] = useState<PreviewSnapshot | null>(null)
+  const [preview] = useState(() => new SessionPreview(setSnapshot))
+  useLayoutEffect(() => {
     const ws = socket.current
-    if (!authed || !hasCap(server, "session.preview") || !id || !deviceId || ws?.readyState !== WebSocket.OPEN) return
-    try { ws.send(JSON.stringify({ type: "session_preview", sessionId: id, deviceId })) } catch { return }
-    return () => {
-      if (ws.readyState === WebSocket.OPEN) {
-        try { ws.send(JSON.stringify({ type: "session_preview" })) } catch { /* Already disconnected. */ }
-      }
-    }
-  }, [socket, authed, server, id, deviceId])
+    if (!authed || !sessionId || !deviceId || !ws) return
+    return preview.watch(ws, server, { deviceId, sessionId }, () =>
+      socket.current === ws && ws.readyState === WebSocket.OPEN &&
+      selected.current?.id === sessionId && selected.current.deviceId === deviceId)
+  }, [preview, socket, authed, server, selected, sessionId, deviceId])
+  const previewStatus = authed && snapshot?.server === server && snapshot.sessionId === sessionId &&
+    snapshot.deviceId === deviceId ? snapshot.status : null
+  const retrySessionPreview = useCallback(() => preview.retry(deviceId, sessionId), [preview, deviceId, sessionId])
+  return { preview, previewStatus, retrySessionPreview }
 }

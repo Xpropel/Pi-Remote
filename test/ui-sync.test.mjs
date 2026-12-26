@@ -1139,7 +1139,9 @@ test("CommandChannel: assigns codes for local failures (result_unknown/offline/c
   const device = ch.deviceCommand("d1", "harness_start", {}, 1000, "LOST")
   const parked = ch.command("r", "compact", {})
   ch.disconnected()
-  await assert.rejects(device, (e) => e.code === "offline")
+  await assert.rejects(device, (e) => e.code === "result_unknown", "the transmitted startup could already be running")
+  await assert.rejects(ch.deviceCommand("d1", "harness_start", {}, 1000, "LOST"), (e) => e.code === "offline",
+    "a new request after disconnect has definitely not gone out")
   ch.attach(fakeSocket())
   ch.connected("boot2")
   await assert.rejects(parked, (e) => e.code === "result_unknown" && /Relay restarted/.test(e.message))

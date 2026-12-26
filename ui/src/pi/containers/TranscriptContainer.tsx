@@ -16,6 +16,7 @@ import { useVisibleTurn } from "@/pi/hooks/useVisibleTurn"
 import { piTranscriptStick } from "@/pi/hooks/useTranscriptStick"
 import {
   archiveTopLinesOf,
+  previewTopLineOf,
   cryptoRequiredTopLineOf,
   EMPTY_THINKING_CLOCK,
   forkEntryIdForTurn,
@@ -366,7 +367,8 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
   const loadEarlier = relay.loadEarlierHistory
   const deviceName = lazy ? (relay.devices.find((d) => d.id === lazy.deviceId)?.name ?? relay.selectedDevice?.name ?? null) : null
   const own: PiTopLine[] = []
-  if (lazy) {
+  if (lazy && relay.previewStatus) own.push(previewTopLineOf(relay.previewStatus, !!archive))
+  else if (lazy) {
     const archLines = archiveTopLinesOf(archive, deviceName)
     if (archLines.length > 0) own.push(archLines[archLines.length - 1])
   }
@@ -396,8 +398,8 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
     spinner: l.spinner,
     action: l.actionText,
     onAction:
-      l.action === "load-earlier"
-        ? () => void loadEarlier()
+      l.action === "retry-preview" ? relay.retrySessionPreview
+        : l.action === "load-earlier" ? () => void loadEarlier()
         : l.action === "enable-identity"
           ? () => {
               // The viewer identity is enabled on the settings devices

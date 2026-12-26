@@ -99,13 +99,8 @@ export interface PendingBackfill {
 }
 
 export interface ViewerListWaiter {
+  sent: boolean
   resolve: (value: unknown) => void
-  reject: (error: Error) => void
-  timer: number
-}
-
-export interface RelayQueryWaiter {
-  resolve: (msg: Record<string, unknown>) => void
   reject: (error: Error) => void
   timer: number
 }

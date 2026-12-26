@@ -110,6 +110,56 @@ export function handleContentKeyRequestFrame(args: {
   })
 }
 
+/** Enabling viewer identity reconnects with key authentication. A roster
+ * read may wait through that handshake. Register it before the first poll
+ * so logout can remove both pre-auth timers and already-sent requests. */
+export function requestViewerRoster(
+  waiters: Map<string, ViewerListWaiter>,
+  id: string,
+  trySend: () => boolean,
+): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const deadline = Date.now() + 10_000
+    const waiter: ViewerListWaiter = { resolve, reject, timer: 0, sent: false }
+    waiters.set(id, waiter)
+    const fail = (error: unknown) => {
+      if (!waiters.delete(id)) return
+      window.clearTimeout(waiter.timer)
+      reject(error)
+    }
+    const attempt = () => {
+      if (waiters.get(id) !== waiter) return
+      const left = deadline - Date.now()
+      if (left <= 0) {
+        fail(new RelayError("offline", typeof navigator !== "undefined" && navigator.onLine === false
+          ? t("Browser is offline. Unable to read the viewer roster")
+          : t("Not connected to the relay service. Unable to read the viewer roster")))
+        return
+      }
+      try {
+        waiter.sent = trySend()
+      } catch (error) {
+        fail(error instanceof RelayError ? error : new RelayError("offline", t("Connection lost; unable to read viewer roster")))
+        return
+      }
+      if (waiters.get(id) !== waiter) return
+      waiter.timer = waiter.sent
+        ? window.setTimeout(() => fail(new RelayError("timeout", t("Timed out reading viewer roster. Please try again"))), left)
+        : window.setTimeout(attempt, Math.min(250, left))
+    }
+    attempt()
+  })
+}
+
+export function closeViewerRequests(waiters: Map<string, ViewerListWaiter>, sentOnly = false) {
+  for (const [id, waiter] of waiters) {
+    if (sentOnly && !waiter.sent) continue
+    waiters.delete(id)
+    window.clearTimeout(waiter.timer)
+    waiter.reject(new RelayError("closed", t("Connection closed")))
+  }
+}
+
 /** Resolve a pending `list_viewers` waiter upon receiving a `viewer_list` frame. */
 export function handleViewerListFrame(
   msg: Record<string, unknown>,
@@ -119,7 +169,8 @@ export function handleViewerListFrame(
   if (!waiter) return
   waiters.delete(msg.id as string)
   window.clearTimeout(waiter.timer)
-  waiter.resolve(Array.isArray(msg.viewers) ? msg.viewers : [])
+  if (Array.isArray(msg.viewers)) waiter.resolve(msg.viewers)
+  else waiter.reject(new RelayError("invalid_response", t("Incomplete server response. Please try again.")))
 }
 
 /** Fetch one `get_entries` window, halving `limit` up to 3 times on `payload_too_large`. */

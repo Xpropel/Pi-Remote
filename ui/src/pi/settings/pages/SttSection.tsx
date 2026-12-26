@@ -6,7 +6,7 @@
  *   Chat Audio / DeepSeek ASR providers;
  * - All colors consume --st-* tokens; no literal color values, no direct localStorage writes.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from "react"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from "react"
 import { Plus, RefreshCw } from "lucide-react"
 import { localizeServerMessage } from "@/i18n/serverMessages"
 import {
@@ -108,8 +108,8 @@ function useSttSettingsState() {
     setLoading(true)
     setError(null)
     try {
-      const next = await fetchSttConfig({ relayUrl, token: relay.token, signal })
-      if (!signal.aborted) setConfig(next)
+      // The scoped subscription is the sole writer, including on GET.
+      await fetchSttConfig({ relayUrl, token: relay.token, signal })
     } catch (err) {
       if (!signal.aborted) setError(errorTextOf(err))
     } finally {
@@ -117,75 +117,92 @@ function useSttSettingsState() {
     }
   }, [relayUrl, relay.token])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const scope = { relayUrl, token: relay.token }
     const controller = new AbortController()
     requests.current = controller
     setConfig(ready ? readCachedSttConfig(scope) : null)
     setTestNotes({})
+    setTestingId(null)
+    setSavingActive(false)
     setLoading(false)
     setError(null)
+    setModal({ open: false, provider: null })
+    const unsubscribe = ready ? subscribeSttConfigChange(next => {
+      setError(null)
+      setConfig(next)
+    }, scope) : undefined
     if (ready) void reload()
-    const unsubscribe = subscribeSttConfigChange(setConfig, scope)
     return () => {
+      requests.current = null
       controller.abort()
-      unsubscribe()
+      unsubscribe?.()
     }
   }, [ready, reload, relayUrl, relay.token])
 
   const selectActive = async (providerId: string) => {
-    if (!ready || savingActive) return
+    const signal = requests.current?.signal
+    if (!ready || savingActive || !signal || signal.aborted) return
     setSavingActive(true)
     try {
-      const next = await saveSttConfig({ relayUrl, token: relay.token, adminToken: relay.adminToken, signal: requests.current?.signal, activeProviderId: providerId })
+      const next = await saveSttConfig({ relayUrl, token: relay.token, adminToken: relay.adminToken, signal, activeProviderId: providerId })
+      if (signal.aborted) return
       const picked = next.providers.find((item) => item.id === next.activeProviderId)
       act.notify(picked ? tpl`Switched speech recognition provider to ${picked.name}` : t("Updated default speech recognition provider"))
     } catch (err) {
-      if (err instanceof Error && err.name === "AbortError") return
+      if (signal.aborted) return
       act.notify(tpl`Failed to switch: ${errorTextOf(err)}`, "bad")
     } finally {
-      setSavingActive(false)
+      if (!signal.aborted) setSavingActive(false)
     }
   }
 
   const runTest = async (provider: SttProviderSummary) => {
-    if (!ready || testingId) return
+    const signal = requests.current?.signal
+    if (!ready || testingId || !signal || signal.aborted) return
     setTestingId(provider.id)
     try {
       const result = await testSttProvider({
         relayUrl,
         token: relay.token,
-        adminToken: relay.adminToken, signal: requests.current?.signal,
+        adminToken: relay.adminToken, signal,
         payload: { providerId: provider.id },
       })
+      if (signal.aborted) return
       const note = tpl`Endpoint healthy · ${result.latencyMs} ms`
       setTestNotes((prev) => ({ ...prev, [provider.id]: note }))
       act.notify(tpl`${provider.name} (${result.model})${note}`)
     } catch (err) {
-      if (err instanceof Error && err.name === "AbortError") return
+      if (signal.aborted) return
       const msg = errorTextOf(err)
       setTestNotes((prev) => ({ ...prev, [provider.id]: tpl`Test failed: ${msg}` }))
       act.notify(tpl`${provider.name} test failed: ${msg}`, "bad")
     } finally {
-      setTestingId(null)
+      if (!signal.aborted) setTestingId(null)
     }
   }
 
   const saveProvider = async (payload: SttUpsertProviderInput, setActive: boolean) => {
-    if (!ready) throw new Error(t("Not connected to relay server"))
+    const signal = requests.current?.signal
+    if (!ready || !signal || signal.aborted) throw new Error(t("Not connected to relay server"))
     await saveSttConfig({
       relayUrl,
       token: relay.token,
-      adminToken: relay.adminToken, signal: requests.current?.signal,
+      adminToken: relay.adminToken, signal,
       provider: payload,
       setActive,
     })
+    if (signal.aborted) throw new DOMException("Aborted", "AbortError")
+    setTestNotes({})
     act.notify(tpl`Saved speech recognition provider “${payload.name || payload.id}”`)
   }
 
   const removeProvider = async (id: string) => {
-    if (!ready) throw new Error(t("Not connected to relay server"))
-    await deleteSttProvider({ relayUrl, token: relay.token, adminToken: relay.adminToken, signal: requests.current?.signal, id })
+    const signal = requests.current?.signal
+    if (!ready || !signal || signal.aborted) throw new Error(t("Not connected to relay server"))
+    await deleteSttProvider({ relayUrl, token: relay.token, adminToken: relay.adminToken, signal, id })
+    if (signal.aborted) throw new DOMException("Aborted", "AbortError")
+    setTestNotes({})
     act.notify(t("Deleted speech recognition provider"))
   }
 
@@ -198,8 +215,9 @@ function useSttSettingsState() {
     prompt?: string
     apiKey?: string
   }) => {
-    if (!ready) throw new Error(t("Not connected to relay server"))
-    return testSttProvider({ relayUrl, token: relay.token, adminToken: relay.adminToken, signal: requests.current?.signal, payload })
+    const signal = requests.current?.signal
+    if (!ready || !signal || signal.aborted) throw new Error(t("Not connected to relay server"))
+    return testSttProvider({ relayUrl, token: relay.token, adminToken: relay.adminToken, signal, payload })
   }
 
   const selectOptions = useMemo(() => {
@@ -716,15 +734,15 @@ export function DesktopSttSettingsRows() {
         />
       </SettingsActionBar>
 
-      <SttProviderModal
-        open={stt.modal.open}
+      {stt.ready && stt.modal.open && <SttProviderModal
+        open
         provider={stt.modal.provider}
         isCurrentActive={Boolean(stt.modal.provider && stt.config?.activeProviderId === stt.modal.provider.id)}
         onClose={() => stt.setModal({ open: false, provider: null })}
         onSave={stt.saveProvider}
         onDelete={stt.removeProvider}
         onTest={stt.testDraft}
-      />
+      />}
     </>
   )
 }
@@ -789,15 +807,15 @@ export function MobileSttSettingsRows() {
         />
       </MobileActionBar>
 
-      <SttProviderModal
-        open={stt.modal.open}
+      {stt.ready && stt.modal.open && <SttProviderModal
+        open
         provider={stt.modal.provider}
         isCurrentActive={Boolean(stt.modal.provider && stt.config?.activeProviderId === stt.modal.provider.id)}
         onClose={() => stt.setModal({ open: false, provider: null })}
         onSave={stt.saveProvider}
         onDelete={stt.removeProvider}
         onTest={stt.testDraft}
-      />
+      />}
     </>
   )
 }

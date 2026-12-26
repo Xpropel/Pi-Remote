@@ -4,6 +4,7 @@
  */
 import { useCallback, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from "react"
 import type { DialogAnswer, DialogAnswerResult, DialogCard, DialogReceipt } from "@/chat/composer/promptModel"
+import type { SendRelayQuery } from "./relayQueries.ts"
 import { RelayError, errorCode } from "./devices.ts"
 import { hasCap, type ServerInfo } from "./protocol.ts"
 import { dialogAnswerFrame } from "./dialogCrypto.ts"
@@ -26,7 +27,7 @@ export interface UseRelayDialogsAndSchedulesArgs {
   setSchedulesByRoom: Dispatch<SetStateAction<Record<string, ScheduleEntry[]>>>
   setDialogReceipts: Dispatch<SetStateAction<DialogReceipt[]>>
   awaitRoomKey: (roomId: string, park: boolean) => Promise<CryptoKey | null>
-  sendQuery: (frame: Record<string, unknown>) => Promise<Record<string, unknown>>
+  sendQuery: SendRelayQuery
   pushNotice: (input: { level: "error" | "warning" | "info"; title: string }) => unknown
 }
 
@@ -64,6 +65,7 @@ export function useRelayDialogsAndSchedules(args: UseRelayDialogsAndSchedulesArg
         return "error"
       }
       const run = async (): Promise<DialogAnswerResult> => {
+        const socket = wsRef.current
         const card = room === roomRef.current ? dialogsRef.current.find((item) => item.dialogId === dialogId) : undefined
         const sealed = card?.sealed === true
         let sealKey: CryptoKey | null = null
@@ -72,10 +74,14 @@ export function useRelayDialogsAndSchedules(args: UseRelayDialogsAndSchedulesArg
           if (!sealKey) return fail()
         }
         const frame = await dialogAnswerFrame({ room, dialogId, answer, sealed, sealKey })
-        if (!frame) return fail()
+        if (!frame || wsRef.current !== socket) return fail()
         return sendQuery(frame).then(
           () => "ok" as const,
           (error: unknown) => {
+            if (errorCode(error) === "result_unknown") {
+              pushNotice({ level: "warning", title: t("No response received; result unknown. Please check again later") })
+              return "error" as const
+            }
             if (errorCode(error) === "dialog_gone") {
               pushNotice({ level: "info", title: t("This dialog has already been handled") })
               return "gone" as const
@@ -86,7 +92,7 @@ export function useRelayDialogsAndSchedules(args: UseRelayDialogsAndSchedulesArg
       }
       return run()
     },
-    [awaitRoomKey, dialogsRef, pushNotice, roomRef, sendQuery],
+    [awaitRoomKey, dialogsRef, pushNotice, roomRef, sendQuery, wsRef],
   )
 
   const sendDialogAnswer = useCallback(

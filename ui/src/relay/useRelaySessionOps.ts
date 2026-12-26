@@ -46,6 +46,7 @@ export interface UseRelaySessionOpsArgs {
   setRooms: Dispatch<SetStateAction<RoomInfo[]>>
   setSessionsByDevice: Dispatch<SetStateAction<Record<string, SessionEntry[]>>>
   loadSessionsRef: MutableRefObject<(deviceId: string) => void>
+  scheduleSessionRefresh: (deviceId: string, delay: number) => void
   pendingStarts: Record<string, PendingStart>
   setPendingStarts: Dispatch<SetStateAction<Record<string, PendingStart>>>
   pendingWatchRef: MutableRefObject<Record<string, PendingStart & { seen: Set<string> }>>
@@ -65,7 +66,7 @@ export function useRelaySessionOps(args: UseRelaySessionOpsArgs) {
     devicesRef,
     setRooms,
     setSessionsByDevice,
-    loadSessionsRef,
+    loadSessionsRef, scheduleSessionRefresh,
     pendingStarts,
     setPendingStarts,
     pendingWatchRef,
@@ -97,10 +98,10 @@ export function useRelaySessionOps(args: UseRelaySessionOpsArgs) {
         roomsRef.current = rest
         setRooms(rest)
       }
-      window.setTimeout(() => loadSessionsRef.current(deviceId), 800)
+      scheduleSessionRefresh(deviceId, 800)
       return data
     },
-    [authedRef, channel, devicesRef, loadSessionsRef, roomRef, roomsRef, setRooms, setSessionsByDevice, accountId, relayId],
+    [authedRef, channel, devicesRef, scheduleSessionRefresh, roomRef, roomsRef, setRooms, setSessionsByDevice, accountId, relayId],
   )
 
   const hideSession = useCallback(

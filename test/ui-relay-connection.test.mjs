@@ -434,3 +434,84 @@ test("viewer heartbeat follows one socket through wakeups, stale callbacks, same
   assert.equal(retired, 2)
   assert.equal(reconnects.length, 4)
 })
+test("WebSocket failover rotates past a healthy HTTP-only primary even if probes finish in either order", async () => {
+  const { RelayEndpointRotation } = await import("../ui/src/relay/relayEndpoint.ts")
+  for (const early of [true, false]) {
+    const routes = new RelayEndpointRotation()
+    assert.equal(routes.next("home"), "home")
+    if (early) routes.probed(["home", "lan", "tailnet"])
+    routes.failedBeforeAuth("home")
+    if (!early) routes.probed(["home", "lan", "tailnet"])
+    assert.equal(routes.next("home"), "lan")
+    routes.failedBeforeAuth("lan")
+    assert.equal(routes.probed(["lan", "home", "tailnet"]), "tailnet")
+    assert.equal(routes.next("home"), "tailnet")
+    routes.authenticated("tailnet")
+    assert.equal(routes.next("home"), "tailnet", "stay on the authenticated endpoint")
+    routes.failedBeforeAuth("tailnet")
+    routes.probed(["home", "tailnet"])
+    assert.equal(routes.next("home"), "home", "success reset the prior sweep")
+  }
+})
+
+test("failed endpoints are exhausted before starting a fresh sweep", async () => {
+  const { RelayEndpointRotation } = await import("../ui/src/relay/relayEndpoint.ts")
+  const routes = new RelayEndpointRotation()
+  const ranked = ["lan", "lan2", "tailnet"]
+  for (const url of ["home", ...ranked]) {
+    assert.equal(routes.next("home"), url)
+    routes.probed(ranked)
+    routes.failedBeforeAuth(url)
+  }
+  assert.equal(routes.next("home"), "home")
+  routes.failedBeforeAuth("home")
+  assert.equal(routes.next("home"), "lan")
+})
+
+test("a different login target cannot inherit previously verified fallback addresses", async () => {
+  const { RelayEndpointRotation } = await import("../ui/src/relay/relayEndpoint.ts")
+  const routes = new RelayEndpointRotation()
+  routes.next("home")
+  routes.authenticated("home-lan")
+  assert.equal(routes.next("work"), "work")
+  assert.equal(routes.next("home"), "home")
+  const source = relaySource()
+  assert.match(source, /localViewerCheck\(activeWsUrl, safeStore\)/)
+  assert.match(source, /rememberLocalRelay\(activeWsUrl, safeStore\)/)
+})
+
+test("identity roster timers are tracked before auth, released on logout and reject malformed server lists", async t => {
+  const { closeViewerRequests, handleViewerListFrame, requestViewerRoster } = await import("../ui/src/relay/relaySocketHelpers.ts")
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] })
+  const previous = globalThis.window
+  globalThis.window = { setTimeout, clearTimeout }
+  t.after(() => {
+    if (previous === undefined) delete globalThis.window
+    else globalThis.window = previous
+  })
+  const waiters = new Map()
+  let ready = false, attempts = 0
+  const trySend = () => { attempts++; return ready }
+  const waiting = requestViewerRoster(waiters, "waiting", trySend)
+  const sent = requestViewerRoster(waiters, "sent", () => true)
+  closeViewerRequests(waiters, true)
+  await assert.rejects(sent, { code: "closed" })
+  assert.equal(waiters.size, 1, "the auth wait survives the identity reconnect")
+  ready = true
+  t.mock.timers.tick(250)
+  handleViewerListFrame({ id: "waiting", viewers: [{ id: "one" }] }, waiters)
+  assert.deepEqual(await waiting, [{ id: "one" }])
+  ready = false
+  const stale = requestViewerRoster(waiters, "cancel", trySend)
+  closeViewerRequests(waiters)
+  await assert.rejects(stale, { code: "closed" })
+  t.mock.timers.tick(20_000)
+  assert.equal(attempts, 3, "logout cleared the queued auth poll")
+  const invalid = requestViewerRoster(waiters, "invalid", () => true)
+  handleViewerListFrame({ id: "invalid", viewers: "bad" }, waiters)
+  await assert.rejects(invalid, { code: "invalid_response" })
+  const expired = requestViewerRoster(waiters, "expired", () => true)
+  t.mock.timers.tick(10_000)
+  await assert.rejects(expired, { code: "timeout" })
+  assert.equal(waiters.size, 0)
+})

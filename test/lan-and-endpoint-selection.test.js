@@ -289,7 +289,7 @@ test("PR #6 follow-up optimizations: tailscale+private-subnet warning, local ver
 
   const useRelaySrc = fs.readFileSync(path.join(__dirname, "..", "ui", "src", "relay", "useRelay.ts"), "utf8");
   assert.match(useRelaySrc, /currentSocket\.readyState === WebSocket\.CONNECTING/);
-  assert.match(useRelaySrc, /if \(!signedIn && activeWsUrl !== targetUrl\) \{\s*failedAlternateRef\.current = activeWsUrl/);
-  assert.match(useRelaySrc, /if \(preferredEndpointRef\.current\?\.url === activeWsUrl\) preferredEndpointRef\.current = null/);
+  assert.match(useRelaySrc, /if \(!signedIn && \(!check \|\| !verifying\)\) endpointRotation\.current\.failedBeforeAuth\(activeWsUrl\)/);
+  assert.match(useRelaySrc, /endpointRotation\.current\.authenticated\(activeWsUrl\)/);
   assert.ok(useRelaySrc.split(/\r?\n/).length <= 5100, "useRelay.ts stays within modularization line guard");
 });
