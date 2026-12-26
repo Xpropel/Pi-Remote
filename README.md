@@ -90,13 +90,15 @@ npm install
 npm --prefix ui install
 
 # Build Android APK (requires JDK 17/21 + Android SDK)
-# Output: dist/Pi-Remote-v<version>-android-debug.apk (pass --release for release APK)
+# Local debug output is dist/Pi-Remote-v<version>-android-debug.apk
 npm run build:android
 
 # Build unsigned iOS IPA on macOS (requires Xcode; pass --simulator for iOS Simulator)
 # Output: dist/Pi-Remote-v<version>-ios-unsigned.ipa
 npm run build:ios
 ```
+
+**Upgrading Android.** Keep the old app installed until you have verified the new build. The v2.5.3 debug APK used a different signer from v2.4.0–v2.5.2. Back up your viewer identity and save pending drafts first. Release builds require a pinned certificate. If the original key is unavailable, a separate Parallel app can coexist with the old one. See [Android signing and upgrades](DOC/android-signing.md).
 
 ---
 
@@ -343,9 +345,10 @@ docker compose -f docker-compose.yml -f docker-compose.tailscale.yml up -d
 tailscale serve --bg https / http://127.0.0.1:7002
 ```
 
+- **Pair this computer.** After `--local --tailscale`, run `node deploy/attach.cjs --link` and approve the device in the viewer. Keep `allowLegacyLocal` disabled. The local `--check`, `--status` and `--diagnose` commands report an unpaired profile separately from service availability.
 - For cross-machine `pi` hosts over Tailscale, set `"localHost": "tailscale"` (or `PI_REMOTE_LOCAL_HOST=tailscale`) in `relay/config.json` to bind port `7001` only to the detected `100.64.0.0/10` address. `viewerHost: "tailscale"` works the same way.
 - `npm run qr` and `npm run personal -- --diagnose` detect `tailscale serve` and warn if public Funnel is enabled (read-only; never prints hostnames/IPs in diagnostics). Tailscale addresses stay separate from plain LAN QR candidates.
-- Private team mode (`8443`) supports the same pattern via `"deploymentMode": "tailscale"` in `<team-data-dir>/config.json` (see [team/config.example.json](team/config.example.json)) and `tailscale serve --bg https / http://127.0.0.1:8443`.
+- Private team mode (`8443`) supports the same pattern via `"deploymentMode": "tailscale"` and `"publicOrigin": "https://<node>.<tailnet>.ts.net"` in `<team-data-dir>/config.json` (see [team/config.example.json](team/config.example.json)) and `tailscale serve --bg https / http://127.0.0.1:8443`.
 
 ---
 

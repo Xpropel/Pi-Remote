@@ -90,13 +90,15 @@ npm install
 npm --prefix ui install
 
 # 构建 Android APK（需本机安装 JDK 17/21 与 Android SDK）
-# 产物：dist/Pi-Remote-v<version>-android-debug.apk（加 --release 打发布包）
+# 本地调试包位于 dist/Pi-Remote-v<version>-android-debug.apk
 npm run build:android
 
 # 在 macOS 上构建 iOS 未签名 IPA（需安装 Xcode；加 --simulator 构建模拟器版）
 # 产物：dist/Pi-Remote-v<version>-ios-unsigned.ipa
 npm run build:ios
 ```
+
+**Android 升级注意事项。** v2.5.3 的调试包与 v2.4.0 至 v2.5.2 签名不同。请先备份查看端身份、保存草稿并检查待发消息，保留旧应用直到确认新版本可以正常使用。正式发布需校验证书指纹。原签名丢失时，可用独立包名的 Parallel 版并行安装。详见 [Android 签名与升级指南](DOC/android-signing.md)。
 
 ---
 
@@ -343,9 +345,10 @@ docker compose -f docker-compose.yml -f docker-compose.tailscale.yml up -d
 tailscale serve --bg https / http://127.0.0.1:7002
 ```
 
+- **本机配对。** 使用 `--local --tailscale` 后，执行 `node deploy/attach.cjs --link` 并在查看端批准该设备。保持 `allowLegacyLocal` 关闭。尚未配对时，`--check`、`--status` 和 `--diagnose` 会将设备凭据问题与服务状态分开报告。
 - **跨机接入 `7001`**：在 `relay/config.json` 设置 `"localHost": "tailscale"`（或环境变量 `PI_REMOTE_LOCAL_HOST=tailscale`），可让 `7001` 仅绑定本机探测到的 `100.64.0.0/10` 地址；`viewerHost: "tailscale"` 同理。
 - **二维码与诊断**：`npm run qr` 与 `npm run personal -- --diagnose` 支持只读探测 `tailscale serve` 和公网 Funnel 告警（诊断报告不输出主机名/IP），且 Tailscale 地址会与普通局域网二维码候选分离。
-- **团队模式（`8443`）**：在 `<team-data-dir>/config.json` 设置 `"deploymentMode": "tailscale"`（详见 [team/config.example.json](team/config.example.json)），再运行 `tailscale serve --bg https / http://127.0.0.1:8443`。
+- **团队模式（`8443`）**：在 `<team-data-dir>/config.json` 设置 `"deploymentMode": "tailscale"` 和 `"publicOrigin": "https://<node>.<tailnet>.ts.net"`（详见 [team/config.example.json](team/config.example.json)），再运行 `tailscale serve --bg https / http://127.0.0.1:8443`。
 
 ---
 

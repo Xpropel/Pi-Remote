@@ -4,6 +4,11 @@ All notable changes to this project are documented here in reverse chronological
 
 ## Unreleased
 
+- **Personal connections** — Endpoint probes survive fast disconnects. Speech settings and diagnostics follow the authenticated address. QR and setup checks share the relay’s effective network settings and report missing device pairing.
+- **Mobile navigation and citations** — The phone honors the drawer preference. A file reference uses the paths available when its reply was written and offers a choice for ambiguous names.
+- **Private teams** — Resume split connections and interrupted enrollment, replace a lost device while preserving history, paginate approvals, refresh permission changes, and retry session creation safely. The service upgrades SQLite from v1 to v2. Back up before upgrading. Truncated replies and local clock changes now have explicit UI feedback.
+- **Android packaging** — Release signing checks the certificate, application ID and version. Parallel builds support side-by-side migration. See [Android upgrades](DOC/android-signing.md).
+
 - **Encryption state is visible** — The session title shows a lock when the conversation is encrypted and an open lock when it is not. Session info names the reason. README and settings copy now state that end-to-end encryption depends on device keys, relay support and content-key delivery.
 - **Safer defaults for new setups** — `node deploy/setup.cjs --local` now listens on this computer only. `--lan` opens the viewer port, with remote bash and shell disabled unless `--allow-remote-exec` is also given. `relay/config.example.json` uses a loopback `viewerHost`. Existing `relay/config.json` files and relay runtime defaults are unchanged.
 - **LAN warning** — `npm run personal -- --lan` keeps the current remote bash and shell settings and now warns when either is enabled.

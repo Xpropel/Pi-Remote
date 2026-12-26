@@ -63,6 +63,12 @@ npm run team -- enroll --server https://group.example.net \
 - Add `--require-approval` to require a different authorized reviewer for every message, including scheduled ones. Have at least two members with the right grants before enabling it.
 - If a code is lost or expires, choose **New enrollment code**. In a noninteractive setup `--confirm PROJECT_ID` must match the verified registration. Delete the spent code file after enrollment.
 
+### Recover an interrupted enrollment
+
+On matching new versions the worker saves a private `host.pending.json` before asking the server to consume the enrollment code. If confirmation fails, keep that directory and repeat the same enroll command with the same server and code file. A successful check activates the original key. Do not share the pending file. The worker and server should be upgraded together.
+
+If the host directory has been lost, an administrator can use **Projects → Replace device**, verify their own member key, and give the replacement enrollment code to the device owner privately. This preserves shared conversations, disconnects the old worker, stops unfinished work and clears grants and file snapshots. Verify the new host, then regrant access deliberately. **Revoke project** retires the project instead.
+
 ### Configure Pi on that device
 
 Use only the dedicated Pi profile created inside the host directory. From a trusted folder, choose a provider you use. The following POSIX shell example uses a provider's interactive API key prompt. Replace `PROVIDER` and `MODEL_ID` with the provider name and exact model ID. For custom endpoints use Pi's `models.json` in the same dedicated profile. Do not store credentials in the command line or an application screen.
@@ -100,7 +106,16 @@ The editor includes prerequisites and removes dependent actions automatically. T
 - **Revoke project** disconnects the worker, removes grants and snapshots and blocks outstanding work. Reusing its old labels creates a separate project. Previously viewed content and work that reached Pi cannot be taken back.
 - **Tasks** shows pending messages, approval requests and failed or interrupted work. The server checks access at dispatch and before delivering output. A scheduled message over 15 minutes late is marked missed. If a dispatched turn loses its worker, review the outcome before retrying. It will not be automatically dispatched again.
 
+### During a conversation
+
+- After a connection error, retry creation in the same dialog with the original title. The server returns the original session. Opening a fresh dialog can still create a separate session with the same title.
+- Your active jobs stay visible in **Tasks**. Review requests and history have separate totals and **Older** and **Newer** controls. Changing an approver's permissions refreshes affected team members' open task lists.
+- Skipped local clock times are rejected. When a time occurs twice, select a UTC offset. Replies that reach the model output limit keep their partial text. **Continue** prepares an editable follow-up and waits for you to send it.
+- A reconnecting worker can replace its own half-open connection. A separate process using the same host directory is refused. Interrupted jobs are never automatically replayed.
+
 ## Storage and recovery
+
+**Before upgrading**, save a private backup with the old version. Opening a v1 database in the new service migrates it transactionally to v2 to retain session creation receipts and reply cutoff markers. Backing up a database does not upgrade it. The new restore command accepts v1 and v2 backups. To return to old software, keep the pre-upgrade backup separately. Old software cannot open v2.
 
 Server state lives in a private SQLite database with a write-ahead log. Keep the whole directory and backups on protected storage. Client session credentials and drafts remain in memory only. Temporary reconnection rechecks access. Explicit sign-out, reload and key revocation clear that login. A server restart requires a new sign-in. Old logins are limited to the 32 most recent per member. Team mode does not import personal history or queue files.
 
