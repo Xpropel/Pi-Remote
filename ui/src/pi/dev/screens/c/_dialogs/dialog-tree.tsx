@@ -1,16 +1,7 @@
-import type { PiScreenMeta, PiScreenProps } from "@/pi/dev/registry"
+import type { PiScreenProps } from "@/pi/dev/registry"
 import { PiTreeDialog } from "@/components/pi/composer"
 import { TREE_FILTER_OPTIONS } from "@/pi/model/dialogsData"
 import { DIALOG_SESSION_TITLE, DialogStage } from "./_frame"
-
-export const piScreen: PiScreenMeta = {
-  id: "dialog-tree",
-  area: "c",
-  title: "Session tree (G10, dev)",
-  themes: ["light", "dark"],
-  states: ["Jump & summarize (extra note line)", "No matching nodes", "Empty tree", "Jumping (trailing \"Jumping…\")"],
-  notes: "Added in P5 track c; layout inferred (design §2 H: jump mode, filter, search, indented nodes, bold active leaf, 560). Mocked nodes matching flattenTree output shape. Excluded from 80 screenshot diffs.",
-}
 
 const NODES = [
   { id: "u-01", label: "user: Fix composer jump when mobile keyboard dismisses", depth: 0, current: false },

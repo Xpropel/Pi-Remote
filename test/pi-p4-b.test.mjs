@@ -213,7 +213,10 @@ describe("P4 lane b source contracts", () => {
     assert.match(read("ui/src/relay/transcript.ts"), /export const TRANSCRIPT_MAX_ITEMS = 10_000\b/)
     assert.match(read("ui/src/pi/dev/screens/_stress/stressData.ts"), /export const STRESS_ITEMS = 10_000\b/)
     for (const id of ["long-transcript", "code-langs", "approval-countdown"]) {
-      const src = read(`ui/src/pi/dev/screens/_stress/${id}.tsx`)
+      const src = read("ui/src/pi/dev/screens/_stress/_catalog.ts")
+      const component = read(`ui/src/pi/dev/screens/_stress/${id}.tsx`)
+      assert.match(component, /export default function Screen\(/)
+      assert.doesNotMatch(component, /export const piScreen/)
       assert.match(src, new RegExp(`id: "${id}",\\s*area: "b"`), id)
     }
   })

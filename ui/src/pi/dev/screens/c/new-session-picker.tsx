@@ -1,4 +1,4 @@
-import type { PiScreenMeta, PiScreenProps } from "@/pi/dev/registry"
+import type { PiScreenProps } from "@/pi/dev/registry"
 import { SuggestionPills } from "@/components/kit/composer/SuggestionPills"
 import { PiFolderPicker } from "@/components/pi/composer/PiFolderPicker"
 import { PiEmptyComposer } from "@/components/pi/composer/PiEmptyComposer"
@@ -6,21 +6,6 @@ import { PiPhonePage, PiRoot, PiSheet, PiTopBar } from "@/components/pi/shared"
 import { CDesktop } from "@/pi/dev/frames/CFrames"
 import { C_MODEL_LABEL, NEW_SESSION_SUGGESTIONS, RECENT_FOLDERS } from "@/pi/dev/fixtures/gallery/c"
 import { mockDevice } from "@/pi/dev/fixtures/gallery/shared"
-
-export const piScreen: PiScreenMeta = {
-  id: "new-session-picker",
-  area: "c",
-  title: "Select folder",
-  states: [
-    "Folder menu open (search \"Search folders…\" -> Recent -> divider -> workspace \"On this Mac ›\")",
-    "Submenu open (search \"Search this Mac…\" -> allowlist + recent folders -> divider -> \"Open folder…\")",
-    "No browse root on this device (older attach / browsing disabled): \"Open folder…\" dimmed with reason; recent and allowlisted folders remain selectable",
-    "Device offline: folder menu shows only recent / allowlisted dirs for that device; \"Open folder…\" dimmed",
-    "No search matches (\"No matching folders\")",
-  ],
-  notes:
-    "C06 C02 + P9 C (spec §5.1-2 / §5.1-3). Pick device first, then list only that device's folders (never mixed); top-level Recent paths start with ~/, current item checked. Desktop expands both menu levels side by side (mirroring replica kit RepoPicker frame 18); phone uses a 2-step PiSheet with back arrow and 52px rows. Static frame mocks a newer attach (browse root = home /Users/dev).",
-}
 
 const DEVICE = mockDevice("d-mbp")
 const PROJECTS = DEVICE?.projects ?? []
@@ -48,10 +33,10 @@ const picker = (variant: "desktop" | "phone") => (
   />
 )
 
-export default function Screen({ viewport, theme }: PiScreenProps) {
+export default function Screen({ viewport, theme, keyboard }: PiScreenProps) {
   const phone = viewport === "phone"
   return (
-    <PiRoot viewport={viewport} theme={theme} keyboard={piScreen.keyboard}>
+    <PiRoot viewport={viewport} theme={theme} keyboard={keyboard}>
       {phone ? (
         <PiPhonePage
           topBar={<PiTopBar variant="phone-page" title="New session" />}

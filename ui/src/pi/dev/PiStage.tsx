@@ -202,7 +202,7 @@ function PiStageRoute({ id, vp, theme }: { id: string; vp: string | null; theme:
     >
       <ErrorBoundary where={`pi:${id}`}>
         <PiStaticProvider>
-          <Screen viewport={layout} theme={th} />
+          <Screen viewport={layout} theme={th} keyboard={keyboard} />
         </PiStaticProvider>
       </ErrorBoundary>
       {keyboard ? <KeyboardPlaceholder viewport={viewport} theme={th} /> : null}

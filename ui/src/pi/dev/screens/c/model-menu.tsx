@@ -1,4 +1,4 @@
-import type { PiScreenMeta, PiScreenProps } from "@/pi/dev/registry"
+import type { PiScreenProps } from "@/pi/dev/registry"
 import { ModelExplainerCard } from "@/components/kit/menu/ModelExplainerCard"
 import { TRAY_CHANGES } from "@/pi/dev/fixtures/gallery/b"
 import { PiComposerDock } from "@/components/pi/composer"
@@ -6,20 +6,6 @@ import { CDesktop, CPhoneChat, CTranscript } from "@/pi/dev/frames/CFrames"
 import { C_MODEL_LABEL, C_MODELS, THINKING_CURRENT, THINKING_LEVELS } from "@/pi/dev/fixtures/gallery/c"
 import { PiModelMenu } from "@/components/pi/composer/PiModelMenu"
 import { PiRoot, PiSheet } from "@/components/pi/shared"
-
-export const piScreen: PiScreenMeta = {
-  id: "model-menu",
-  area: "c",
-  title: "Model picker",
-  states: [
-    "Switching (trailing Spinner)",
-    "Switch failed (reverts picker + warning notice)",
-    "Unconfigured providers omitted (configure in Settings)",
-    "Keyboard open (popover above composer instead of sheet)",
-  ],
-  notes:
-    "E10 E11 G02; 2026-11-09 redesign (Cursor-style structure): search -> model list (configured only; name + trailing column, checkmark on active; Qwen3 Coder unconfigured and excluded). Desktop hover shows trailing Edit and side explainer card (fact rows + cost note, reusing ch4/ModelExplainerCard; amber cost line is the only amber in the app); clicking Edit opens parameter panel (context variant + thinking level). Phone uses a two-level PiSheet: Edit stays visible at row end, tapping Edit / active row drills into level-2 params without an explainer card. Mock model list.",
-}
 
 const HOVER = "google/gemini-2.5-pro"
 /** Explainer card when hovering Gemini: facts (window + image support) and cost note only, no invented blurb (redesign §2.4) */
@@ -31,7 +17,7 @@ const GEMINI_FACTS_EXPLAINER = {
   version: ["google/gemini-2.5-pro"],
 }
 
-export default function Screen({ viewport, theme }: PiScreenProps) {
+export default function Screen({ viewport, theme, keyboard }: PiScreenProps) {
   const phone = viewport === "phone"
   const variant = phone ? "phone" : "desktop"
   // Desktop: right edge aligns with model trigger (composer padding 10 + round button 26 + gap 10 = 46); explainer sits 8px right of menu, vertically centered on hovered row
@@ -66,7 +52,7 @@ export default function Screen({ viewport, theme }: PiScreenProps) {
     />
   )
   return (
-    <PiRoot viewport={viewport} theme={theme} keyboard={piScreen.keyboard}>
+    <PiRoot viewport={viewport} theme={theme} keyboard={keyboard}>
       {phone ? (
         <CPhoneChat
           roomId="r-s1"

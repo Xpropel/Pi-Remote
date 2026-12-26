@@ -7,7 +7,7 @@ import { C_MODEL_LABEL, NEW_SESSION_SUGGESTIONS } from "@/pi/dev/fixtures/galler
 import type { PiLayout, PiTheme } from "@/pi/dev/registry"
 
 /*
- * Shared stage for P9 C folder browser dev screens (underscore file without piScreen: ignored as helper by registry).
+ * Shared stage for P9 C folder browser dev screens (underscore-prefixed helper, excluded from the gallery catalog).
  * Background = new session page (same as c/new-session); desktop mounts browser in CDesktop overlay slot, phone in PiPhonePage sheet slot.
  * Excluded from the 80 screenshot diffs; used to inspect all four states (loading / error / empty / truncated).
  */

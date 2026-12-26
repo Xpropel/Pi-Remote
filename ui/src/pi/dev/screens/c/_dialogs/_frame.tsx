@@ -7,7 +7,7 @@ import { PiRoot } from "@/components/pi/shared"
 import type { PiTheme, PiLayout } from "@/pi/dev/registry"
 
 /*
- * Shared stage for P5 lane-c dialog family dev screens (underscore file without piScreen: ignored as helper by registry).
+ * Shared stage for P5 lane-c dialog family dev screens (underscore-prefixed helper, excluded from the gallery catalog).
  * Desktop: area-c session shell with dialog in overlay slot (same as c/dialog-usage); phone: chat page with dialog in sheet slot (PiDialog 390 = full-height sheet).
  * Excluded from the 80 screenshot diffs (R2/dialogs-review.md tracks manual light/dark inspection).
  */

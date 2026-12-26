@@ -1,15 +1,6 @@
-import type { PiScreenMeta, PiScreenProps } from "@/pi/dev/registry"
+import type { PiScreenProps } from "@/pi/dev/registry"
 import { PiSystemPromptDialog } from "@/components/pi/composer"
 import { DIALOG_SESSION_TITLE, DialogStage } from "./_frame"
-
-export const piScreen: PiScreenMeta = {
-  id: "dialog-system-prompt",
-  area: "c",
-  title: "System prompt (G15, dev)",
-  themes: ["light", "dark"],
-  states: ["Unsupported (shows reason only)", "Loading", "Load failed · Retry"],
-  notes: "Added in P5 track c; layout inferred (design §2 H: full text + char count + truncation badge, 560). Mocked prompt showing the truncated state. Excluded from 80 screenshot diffs.",
-}
 
 const PROMPT = [
   "You are an expert coding assistant operating inside pi, a coding agent harness.",

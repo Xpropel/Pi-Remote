@@ -1,4 +1,4 @@
-import type { PiScreenMeta, PiScreenProps } from "@/pi/dev/registry"
+import type { PiScreenProps } from "@/pi/dev/registry"
 import { ADesktop, APhoneChat, aHead } from "@/pi/dev/frames/AFrames"
 import { ADock, ATranscript } from "@/pi/dev/frames/AConversation"
 import { aAttachCommand } from "@/components/pi/shell"
@@ -6,21 +6,9 @@ import { CONVO_OFFLINE } from "@/pi/dev/fixtures/gallery/b"
 import { PiStreamTopLine } from "@/components/pi/conversation/PiStreamLines"
 import { PiCopyField, PiRoot } from "@/components/pi/shared"
 
-export const piScreen: PiScreenMeta = {
-  id: "device-offline",
-  area: "a",
-  title: "Device offline",
-  states: [
-    "Local pi not running (A08: stream top 'This session has ended: pi is not running on the computer' + 'Re-enable'; keeps current session and body)",
-    "Offline with no snapshot ('No history available')",
-  ],
-  notes:
-    "C04 A08. Opens r-s8 on offline ThinkPad: reads last snapshot stored by relay (CONVO_OFFLINE from area b), composer still accepts text and queues into outbox (S5); v1.2 (D-02): placeholder 'Draft to queue', status row 'ThinkPad disconnected · will send when online' (tone=warn) + attach command copy field (Windows: deploy\\attach.cmd, matching relay/devices.ts attachCommand). ThinkPad group dimmed in sidebar with '· Disconnected'. Inferred: status row + copy field layout (phone puts copy field on its own 44px row).",
-}
-
 const ROOM = "r-s8"
 
-export default function Screen({ viewport, theme }: PiScreenProps) {
+export default function Screen({ viewport, theme, keyboard }: PiScreenProps) {
   const phone = viewport === "phone"
   const head = aHead(ROOM)
   const name = head.device?.name ?? "Device"
@@ -31,7 +19,7 @@ export default function Screen({ viewport, theme }: PiScreenProps) {
   const status = { note: `${name} disconnected · will send when online`, tone: "warn" as const }
   const placeholder = "Draft to queue"
   return (
-    <PiRoot viewport={viewport} theme={theme} keyboard={piScreen.keyboard}>
+    <PiRoot viewport={viewport} theme={theme} keyboard={keyboard}>
       {phone ? (
         <APhoneChat
           roomId={ROOM}

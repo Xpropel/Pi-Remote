@@ -1,4 +1,4 @@
-import type { PiScreenMeta, PiScreenProps } from "@/pi/dev/registry"
+import type { PiScreenProps } from "@/pi/dev/registry"
 import { BDesktop, BPhoneChat } from "@/pi/dev/frames/BFrames"
 import { piBaseName } from "@/components/pi/shared/format"
 import { PiCodeBlock } from "@/components/pi/conversation/PiCodeBlock"
@@ -12,15 +12,6 @@ import type { PiFileResult } from "@/components/pi/shared/types"
  * python / bash / go fenced code blocks + desktop right pane .py file view ("size · Python", line numbers, highlighting). Shown in both light and dark themes.
  * shiki loads on demand: blocks render as plain text first and upgrade to colored tokens ([data-highlight="shiki"]) once loaded.
  */
-export const piScreen: PiScreenMeta = {
-  id: "code-langs",
-  area: "b",
-  title: "Syntax highlighting: shiki languages (dev)",
-  themes: ["light", "dark"],
-  states: ["shiki loading (plain text)", "Unknown language (plain text)"],
-  notes: "PLAN 4.4. All colors use --cw-syntax-* variables (PI_SYNTAX_THEME in highlight.ts), so theme switching never re-highlights. kit's ts / tsx / js / jsx / json / html still use kit's tokenizer (gallery L1 unchanged).",
-}
-
 const PY = [
   "import asyncio",
   "from dataclasses import dataclass",
@@ -108,10 +99,10 @@ function BlockList() {
   )
 }
 
-export default function Screen({ viewport, theme }: PiScreenProps) {
+export default function Screen({ viewport, theme, keyboard }: PiScreenProps) {
   const phone = viewport === "phone"
   return (
-    <PiRoot viewport={viewport} theme={theme} keyboard={piScreen.keyboard}>
+    <PiRoot viewport={viewport} theme={theme} keyboard={keyboard}>
       {phone ? (
         <BPhoneChat roomId="r-s1">
           <div className="px-4 pb-4">

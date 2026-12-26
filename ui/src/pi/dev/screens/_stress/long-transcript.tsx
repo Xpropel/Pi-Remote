@@ -1,12 +1,12 @@
 import { useLayoutEffect, useMemo, useState } from "react"
-import type { PiScreenMeta, PiScreenProps } from "@/pi/dev/registry"
+import type { PiScreenProps } from "@/pi/dev/registry"
 import { BDesktop, BPhoneChat } from "@/pi/dev/frames/BFrames"
 import { CONVO_DONE, NOW, TRAY_CHANGES } from "@/pi/dev/fixtures/gallery/b"
 import { C_MODEL_LABEL } from "@/pi/dev/fixtures/gallery/c"
 import { PiTranscript } from "@/components/pi/conversation/PiTranscript"
 import { PiComposerDock } from "@/components/pi/composer"
 import { PiRoot, PiStaticProvider } from "@/components/pi/shared"
-import { STRESS_ITEMS, stressItems } from "./stressData"
+import { stressItems } from "./stressData"
 
 /**
  * Underscore dev screen (excluded from 32-screen count and visual diffs): long transcript stress screen (PLAN 4.3 verification).
@@ -15,20 +15,7 @@ import { STRESS_ITEMS, stressItems } from "./stressData"
  * Records two performance markers for R2 probes: pi-long-transcript:render (render start to commit, including building 10k items),
  * and pi-long-transcript:frame (first frame after commit).
  */
-export const piScreen: PiScreenMeta = {
-  id: "long-transcript",
-  area: "b",
-  title: "Long transcript stress test (dev)",
-  states: [
-    "10,000 items (= TRANSCRIPT_MAX_ITEMS), 300-item render window",
-    "Click \"Show 300 earlier items\" to mount another page without scroll jump",
-    "Scroll up to detach, scroll to bottom to re-stick",
-    "Top-right \"Switch session (dev)\": resets render window to 300, scrolls to bottom, fades in (skipped under reduced motion)",
-  ],
-  notes: `PLAN 4.3. ${STRESS_ITEMS} items, 10 items per turn (user card, explore row, read, prose, terminal card, ts code block, diff card, test output). First-frame target < 500 ms (estimated); probe-long under R2/logs/p4/lane-b records Chrome timings.`,
-}
-
-export default function Screen({ viewport, theme }: PiScreenProps) {
+export default function Screen({ viewport, theme, keyboard }: PiScreenProps) {
   const phone = viewport === "phone"
   const variant = phone ? "phone" : "desktop"
   const [t0] = useState(() => performance.now())
@@ -59,7 +46,7 @@ export default function Screen({ viewport, theme }: PiScreenProps) {
     </button>
   )
   return (
-    <PiRoot viewport={viewport} theme={theme} keyboard={piScreen.keyboard}>
+    <PiRoot viewport={viewport} theme={theme} keyboard={keyboard}>
       {phone ? (
         <BPhoneChat roomId="r-s1" dock={dock}>
           {transcript}

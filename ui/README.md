@@ -115,7 +115,8 @@ During development: run `npm run dev`, then open `http://localhost:<port>/galler
 | `#/live/<id>?vp=...&theme=...[&interactive]` | Real container tree + fake relay (`fixtures/live/<id>.ts`), taking the same branch as `PiApp`, used for L2 screenshots. Interactive when `interactive` is set |
 | `vp=device` (`#/play`, `#/live`) | Device mode: no fixed stage is drawn; `PiRoot` runs in product mode filling the window, for Chrome device emulation |
 
-- Adding a screen: in `src/pi/dev/screens/<a|b|c>/<id>.tsx`, write `export const piScreen: PiScreenMeta = { id, area, title, themes?, keyboard?, states?, notes? }`, and default-export a component taking `{ viewport, theme }` (`viewport` is layout `"desktop" | "phone"`). `id` must match the filename. The registry auto-registers screens via `import.meta.glob("./screens/**/*.tsx")`.
+- To add a screen, create `src/pi/dev/screens/<a|b|c>/<id>.tsx` with a default component that accepts `PiScreenProps`. Use `viewport` for the layout (`"desktop"` or `"phone"`), `theme` for colors and `keyboard` for the phone keyboard overlay.
+- Add `{ id, area, title, themes?, keyboard?, states?, notes? }` to the same directory’s `_catalog.ts`. The registry matches each entry to its filename and reports missing components, missing entries and duplicate IDs. Prefix shared helper filenames with `_`.
 - Screenshot scripts read the screen manifest from `window.__PI_GALLERY__`. Stage readiness is signaled by `[data-pi-stage="<id>"][data-pi-ready]`.
 - Build as a single file openable directly via `file://` (JS inlined into `gallery.html`):
   ```bash
