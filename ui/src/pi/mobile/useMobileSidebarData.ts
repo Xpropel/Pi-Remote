@@ -1,6 +1,6 @@
 import { useCallback, useMemo } from "react"
 import { sessionStatusLineOf, sidebarDataOf } from "@/pi/model/sidebarSource"
-import { sidebarGroups } from "@/pi/model/sidebarGroups"
+import { sidebarGroups, sidebarLimits } from "@/pi/model/sidebarGroups"
 import { sidebarSearchSessionsOf } from "@/pi/model/sidebarSearch"
 import type { VariantAppProps } from "@/pi/variants/types"
 import { clampSidebarWidth } from "../sidebar/storage.ts"
@@ -39,6 +39,7 @@ export interface MobileSidebarDataInput {
   deviceMenuOpen?: boolean
   /** Archive view: list only locally archived rows with all groups expanded (matches desktop sidebar) */
   archiveView?: boolean
+  listHome?: boolean
 }
 
 type GroupBuild = {
@@ -109,11 +110,12 @@ export function useMobileSidebarData(p: VariantAppProps, input: MobileSidebarDat
       relay.selectedDeviceId ?? null,
     )
     // Search page filters from this data: uncap row limits while open so sessions hidden behind "More N" stay searchable (list/drawer are covered)
-    const uncapped = input.search?.open ? { maxRows: Number.POSITIVE_INFINITY } : {}
+    const sessionPage = relay.sessionPages[deviceId]
+    const limits = sidebarLimits(sessionPage, !!input.search?.open || !!input.listHome || archiveView)
     // Same scoping as the desktop sidebar: the list belongs to the
     // selected device — only its folders, headers without the device
     // prefix. No selection yet -> no filter.
-    const legacy = sidebarGroups(sessions, base.devices, base.attention, { grouping: p.ui.prefs.grouping, filter: relay.selectedDeviceId ?? null, expanded: p.ui.expanded, ...uncapped })
+    const legacy = sidebarGroups(sessions, base.devices, base.attention, { grouping: p.ui.prefs.grouping, filter: relay.selectedDeviceId ?? null, expanded: p.ui.expanded, ...limits })
     const sessionOf = new Map(sessions.map((session) => [session.id, session]))
     // Design D §2.2: inputs for one-line live status (roomStatusLine) -- rooms indexed by id, unread turn ends by roomId
     const roomById = new Map(relay.rooms.map((r) => [r.id, r]))
@@ -189,6 +191,7 @@ export function useMobileSidebarData(p: VariantAppProps, input: MobileSidebarDat
       online: relay.status === __piT("Connected"),
       devices: sortedDevices.map((device: PiSidebarDevice) => ({ ...device, current: device.id === relay.selectedDeviceId })),
       selectedDeviceId: relay.selectedDeviceId ?? null,
+      sessionPage,
       deviceMenuOpen: input.deviceMenuOpen,
       groups: shownGroups,
       // Count exactly the rows the user can see on the Pending page,

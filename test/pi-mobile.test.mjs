@@ -264,8 +264,13 @@ test("S6 r4: search page enters history stack below overlays and waits for senti
   assert.equal(phone.includes("closeSearch: () => act.setSearch(null),"), true)
   // Search disables row capping so rows folded under More N remain searchable
   const data = await read("ui/src/pi/mobile/useMobileSidebarData.ts")
-  assert.equal(data.includes("const uncapped = input.search?.open ? { maxRows: Number.POSITIVE_INFINITY } : {}"), true)
-  assert.equal(data.includes("expanded: p.ui.expanded, ...uncapped })"), true)
+  assert.match(data, /sidebarLimits\(sessionPage, !!input\.search\?\.open \|\|/)
+  assert.ok(data.includes("expanded: p.ui.expanded, ...limits })"))
+  const { sidebarLimits } = await import("../ui/src/pi/model/sidebarGroups.ts")
+  assert.deepEqual(sidebarLimits(undefined, true), { maxRows: Infinity, limit: Infinity })
+  assert.deepEqual(sidebarLimits(undefined, false), {})
+  assert.deepEqual(sidebarLimits({}, false), { limit: Infinity })
+  assert.deepEqual(sidebarLimits({ expanded: true }, false), { maxRows: Infinity, limit: Infinity })
 })
 
 test("S6 r4: deep-link opening/unavailable sets page title stand-in instead of previous session", async () => {

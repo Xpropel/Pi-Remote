@@ -237,6 +237,7 @@ function CursorMobileShell({
   const mobileSide = useMobileSidebarData(p as unknown as Parameters<typeof useMobileSidebarData>[0], {
     style: "cursor",
     theme: shellTheme,
+    listHome: page !== "chat",
     search: { open: ui.search != null, query: ui.search ?? "", body: bodyBlock },
     archiveView,
   })
@@ -269,6 +270,7 @@ function CursorMobileShell({
   }
   const mobileActions: PiSidebarActions = {
     selectSession,
+    loadMoreSessions: relay.loadMoreSessions,
     selectBodyHit,
     newSession: () => {
       resetNewSessionSelection()

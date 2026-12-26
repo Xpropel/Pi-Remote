@@ -69,6 +69,16 @@ export const PI_FLAT_GROUP_KEY = "flat"
 export const PI_GROUP_ROWS = 5
 export const PI_FLAT_LIMIT = 200
 
+/** The server bounds a paged window. A second flat cap would silently
+ * hide rows the user just requested. Keep normal folder folding until
+ * the user expands the library, searches, or opens a complete list. */
+export function sidebarLimits(page: { expanded?: boolean } | undefined, showAll: boolean): PiSidebarOptions {
+  return {
+    ...(showAll || page?.expanded ? { maxRows: Infinity } : {}),
+    ...(showAll || page ? { limit: Infinity } : {}),
+  }
+}
+
 /**
  * Group header text in device mode (v1.3 R2-M-09: removed grouping param): "Device/Dir"; Dir only when single device or filtered to one.
  * Reused directly as row subtitle in flat mode. When dir name is missing: short form returns null, long form returns device name only.

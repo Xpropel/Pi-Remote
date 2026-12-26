@@ -1,0 +1,38 @@
+/* Shared between desktop navigation, the mobile drawer and search. */
+.sb-root .pi-older-sessions,
+.pi-mobile .pi-older-sessions {
+  display: flex;
+  flex: none;
+  width: 100%;
+  align-items: center;
+  gap: 9px;
+  min-height: 36px;
+  padding: 6px 10px;
+  margin-block: 4px 12px;
+  border: 0;
+  border-radius: var(--sb-radius-row, 10px);
+  background: transparent;
+  color: var(--sb-t2, currentColor);
+  font: inherit;
+  font-size: var(--sb-font-size, 13px);
+  line-height: 1.35;
+  text-align: start;
+  cursor: pointer;
+}
+.pi-mobile .pi-older-sessions {
+  min-height: 46px;
+  padding-inline: 20px;
+  font-size: calc(14px + var(--pm-fs, 0px));
+  color: var(--pm-text-2);
+}
+.pi-older-sessions > svg { flex: none; }
+.pi-older-sessions .pi-older-count {
+  margin-inline-start: auto;
+  color: var(--sb-t3, currentColor);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  font-size: 0.9em;
+}
+.pi-older-sessions:not(:disabled):hover { background: var(--sb-hover-bg, transparent); }
+.pi-older-sessions:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
+.pi-older-sessions:disabled { opacity: 0.65; cursor: default; }

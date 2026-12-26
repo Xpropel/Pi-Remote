@@ -1,3 +1,4 @@
+import { OlderSessions } from "./OlderSessions"
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { FolderClosedIcon, SearchIcon } from "./icons"
 import type { PiSessionTone, PiSidebarActions, PiSidebarData, PiSidebarSearchResult } from "../types"
@@ -208,6 +209,7 @@ export function SidebarSearchOverlay({ data, actions }: { data: PiSidebarData; a
             ) : null}
           </>
         )}
+        <OlderSessions data={data} actions={actions} />
       </div>
     </div>
   )

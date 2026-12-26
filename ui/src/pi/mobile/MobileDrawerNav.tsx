@@ -1,3 +1,4 @@
+import { OlderSessions } from "../sidebar/components/OlderSessions"
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { PI_SIDEBAR_COPY, type PiSidebarSession } from "../sidebar/types.ts"
 import { usePiMotion } from "../hooks/useReducedMotion.ts"
@@ -282,6 +283,7 @@ export function MobileDrawerNav({
               )
             })}
           </section>
+          <OlderSessions data={data} actions={actions} />
           <div className="pm-drawer-gap" aria-hidden />
         </div>
         <div className="pm-drawer-identity">

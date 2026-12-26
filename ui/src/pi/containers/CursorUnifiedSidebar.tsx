@@ -37,7 +37,7 @@ import type { SidebarDrawerControl } from "@/pi/hooks/useSidebarDrawer"
 import { paletteBodyHitsOf } from "@/pi/model/palette"
 import { effectiveSidebarArchivesOf, filterSessionsByRetention } from "@/pi/model/settingsHost"
 import { sessionStatusLineOf, sidebarDataOf, sidebarRowForKey, openSessionRow } from "@/pi/model/sidebarSource"
-import { sidebarGroups } from "@/pi/model/sidebarGroups"
+import { sidebarGroups, sidebarLimits } from "@/pi/model/sidebarGroups"
 import { PI_SHORTCUT_KEYS, piPlatformOf } from "@/pi/model/shortcuts"
 import { searchSessions } from "@/shell/searchModel"
 import { DisplayOptionsContainer } from "./DisplayOptionsContainer"
@@ -161,12 +161,13 @@ export function CursorUnifiedSidebar({ p, theme, drawer }: { p: PiContainerProps
     const roomById = new Map(relay.rooms.map((r) => [r.id, r]))
     const turnEndByRoom = new Map(relay.roomTurnEnds.map((t) => [t.roomId, t]))
     // Don't cap rows while searching so sessions folded behind "More N" stay searchable
-    const uncapped = ui.search != null ? { maxRows: Number.POSITIVE_INFINITY } : {}
+    const sessionPage = relay.sessionPages[deviceId]
+    const limits = sidebarLimits(sessionPage, ui.search != null || archiveView)
     // The sidebar belongs to the selected device: only its folders are
     // listed, and group headers drop the device-name prefix (the device
     // is already named at the top of the sidebar). No selection yet ->
     // no filter, so every device shows until one is picked.
-    const legacy = sidebarGroups(sessions, base.devices, base.attention, { grouping: ui.prefs.grouping, expanded: ui.expanded, filter: relay.selectedDeviceId ?? null, ...uncapped })
+    const legacy = sidebarGroups(sessions, base.devices, base.attention, { grouping: ui.prefs.grouping, expanded: ui.expanded, filter: relay.selectedDeviceId ?? null, ...limits })
     const groups: PiSidebarGroup[] = legacy.groups.map((group) => {
       const cwd = group.cwd ?? ""
       const isFlat = group.flat === true
@@ -242,6 +243,7 @@ export function CursorUnifiedSidebar({ p, theme, drawer }: { p: PiContainerProps
       online: relay.status === __piT("Connected"),
       devices,
       selectedDeviceId: relay.selectedDeviceId ?? null,
+      sessionPage,
       deviceMenuOpen,
       groups: overlaid.filter((g) => g.sessions.length > 0 || g.kind === "pinned" || (!archiveView && g.kind === "workspace" && Boolean(g.cwd))),
       newSessionLabel: __piT("New session"),
@@ -300,6 +302,7 @@ export function CursorUnifiedSidebar({ p, theme, drawer }: { p: PiContainerProps
   })
   const actions: PiSidebarActions = {
     selectSession: leave(openRowByKey),
+    loadMoreSessions: relay.loadMoreSessions,
     selectBodyHit: leave(openBodyHitById),
     newSession: leave(() => {
       resetNewSessionSelection()

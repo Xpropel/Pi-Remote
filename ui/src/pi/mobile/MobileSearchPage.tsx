@@ -1,3 +1,4 @@
+import { OlderSessions } from "../sidebar/components/OlderSessions"
 import { useEffect, useMemo, useRef, useState } from "react"
 import { searchSessions } from "@/shell/searchModel"
 import type { PiSidebarSession } from "../sidebar/types.ts"
@@ -127,6 +128,7 @@ export function MobileSearchPage({ data, actions, onOpenSession }: PiMobileNavPr
             ) : null}
           </>
         )}
+        <OlderSessions data={data} actions={actions} />
       </div>
     </div>
   )

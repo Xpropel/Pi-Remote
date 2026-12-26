@@ -232,6 +232,7 @@ export interface PiSidebarData {
   online: boolean
   devices: PiSidebarDevice[]
   selectedDeviceId: string | null
+  sessionPage?: { loaded: number; total: number; loading: boolean; hasMore: boolean }
   /** Device menu open state (controlled, host/component state) */
   deviceMenuOpen?: boolean
   groups: PiSidebarGroup[]
@@ -255,6 +256,7 @@ export interface PiSidebarActions {
   selectSession: (sessionKey: string) => void
   newSession: () => void
   selectDevice: (deviceId: string) => void
+  loadMoreSessions?: (deviceId: string) => void
   toggleDeviceMenu?: (open?: boolean) => void
   addDevice?: () => void
   openDeviceHub?: () => void

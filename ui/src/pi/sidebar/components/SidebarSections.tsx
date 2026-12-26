@@ -1,3 +1,4 @@
+import { OlderSessions } from "./OlderSessions"
 import type { ReactNode } from "react"
 import { ArchiveIcon, FolderClosedIcon, FolderOpenIcon, InboxIcon, PinIcon, PlusIcon } from "./icons"
 import { PI_SIDEBAR_COPY, type PiSessionTone, type PiSidebarActions, type PiSidebarData, type PiSidebarGroup, type PiSidebarSession } from "../types"
@@ -204,6 +205,7 @@ export function SidebarSections({
           </div>
         )
       })}
+      <OlderSessions data={data} actions={actions} />
     </div>
   )
 }

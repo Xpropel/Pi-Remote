@@ -86,9 +86,17 @@ export function recentFoldersOf(sessions: readonly Pick<SessionEntry, "cwd" | "u
 }
 
 /** Session count per device (gray count on device menu rows; also used in display options device rows) */
-export function sessionCountsOf(sessionsByDevice: Readonly<Record<string, readonly unknown[]>>, devices: readonly Pick<Device, "id">[]): Record<string, number> {
+export function sessionCountsOf(
+  sessionsByDevice: Readonly<Record<string, readonly unknown[]>>,
+  devices: readonly Pick<Device, "id">[],
+  pages: Readonly<Record<string, { loaded: number; total: number }>> = {},
+): Record<string, number> {
   const out: Record<string, number> = {}
-  for (const d of devices) out[d.id] = sessionsByDevice[d.id]?.length ?? 0
+  for (const d of devices) {
+    const page = pages[d.id]
+    const remaining = page ? Math.max(0, page.total - page.loaded) : 0
+    out[d.id] = (sessionsByDevice[d.id]?.length ?? 0) + remaining
+  }
   return out
 }
 

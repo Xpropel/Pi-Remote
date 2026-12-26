@@ -376,7 +376,7 @@ function NewComposer(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick)
     }
   }, [isStatic])
   const starting = state.starting
-  const counts = sessionCountsOf(relay.sessionsByDevice, relay.devices)
+  const counts = sessionCountsOf(relay.sessionsByDevice, relay.devices, relay.sessionPages)
   const openId = phone ? ui.sheet?.id : ui.menu?.id
   const open: PiEmptyMenu | null =
     openId === C_IDS.newDevice
@@ -605,7 +605,7 @@ function NewSheets(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick) =
       <PiSheet title={t("Running in")} bodyClassName="px-2" onOpenChange={onOpenChange} returnFocus={byCwId("pi-new-device")}>
         <PiDeviceMenu
           devices={relay.devices}
-          counts={sessionCountsOf(relay.sessionsByDevice, relay.devices)}
+          counts={sessionCountsOf(relay.sessionsByDevice, relay.devices, relay.sessionPages)}
           value={device?.id}
           asSheet
           now={now}

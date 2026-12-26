@@ -1,3 +1,4 @@
+import { OlderSessions } from "../sidebar/components/OlderSessions"
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { hapticImpact, hapticSelection } from "@/platform/haptics"
 import { PI_SIDEBAR_COPY, type PiSidebarActions, type PiSidebarData, type PiSidebarGroup, type PiSidebarSession } from "../sidebar/types.ts"
@@ -305,6 +306,7 @@ export function MobileListHome({
               )}
             </section>
           )}
+          <OlderSessions data={data} actions={actions} />
           <div className="pm-home-dock-spacer" aria-hidden />
         </div>
 
