@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type PointerEvent } from "react"
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from "react"
 import type { ITheme, Terminal as XTerm } from "@xterm/xterm"
 import "./pi-xterm.css"
 import { GhostIconButton } from "@/components/kit"
@@ -137,16 +137,12 @@ export function PiShellPane({
   const inputRef = useRef<ShellInputQueue | null>(null)
   const resetNextRef = useRef(false)
   const copyTimerRef = useRef<number | undefined>(undefined)
-  const phoneRef = useRef(phone)
-  phoneRef.current = phone
-  const roomIdRef = useRef(roomId)
-  roomIdRef.current = roomId
-  const onNotifyRef = useRef(onNotify)
-  onNotifyRef.current = onNotify
-  const encryptShellInputRef = useRef(encryptShellInput)
-  encryptShellInputRef.current = encryptShellInput
-  const decryptShellTextRef = useRef(decryptShellText)
-  decryptShellTextRef.current = decryptShellText
+  // The terminal and its async input queue outlive individual renders. Switch
+  // the room, viewport and codecs together only after React commits them.
+  const live = useRef({ phone, roomId, onNotify, encryptShellInput, decryptShellText })
+  useLayoutEffect(() => {
+    live.current = { phone, roomId, onNotify, encryptShellInput, decryptShellText }
+  }, [phone, roomId, onNotify, encryptShellInput, decryptShellText])
   const ctrlArmedRef = useRef(false)
 
   const [restartNonce, setRestartNonce] = useState(0)
@@ -171,7 +167,7 @@ export function PiShellPane({
     inputRef.current?.push(data)
   }, [])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!roomId || !online || unloaded) return
     const host = hostRef.current
     if (!host) return
@@ -237,7 +233,7 @@ export function PiShellPane({
         if (disposed || !hostRef.current) return
 
         const hostEl = hostRef.current
-        const initialFont = termFont(hostEl, phoneRef.current)
+        const initialFont = termFont(hostEl, live.current.phone)
         term = new XTermCtor({
           cursorBlink: true,
           fontSize: initialFont.fontSize,
@@ -286,7 +282,7 @@ export function PiShellPane({
           if (!term || disposed || !hostRef.current) return
           const el = hostRef.current
           term.options.theme = termTheme(el)
-          const nextFont = termFont(el, phoneRef.current)
+          const nextFont = termFont(el, live.current.phone)
           if (term.options.fontFamily !== nextFont.fontFamily || term.options.fontSize !== nextFont.fontSize) {
             term.options.fontFamily = nextFont.fontFamily
             term.options.fontSize = nextFont.fontSize
@@ -354,7 +350,7 @@ export function PiShellPane({
 
         let initialBuffer = res.buffer || ""
         if (isEncShell) {
-          const decryptor = decryptShellTextRef.current
+          const decryptor = live.current.decryptShellText
           if (!decryptor) throw new Error(t("Missing room content key; unable to decrypt encrypted shell scrollback"))
           const decoded = await decryptor(roomId, res)
           if (disposed) return
@@ -365,10 +361,10 @@ export function PiShellPane({
         openedShellId = res.shellId
         shellIdRef.current = res.shellId
         const queue: ShellInputQueue = new ShellInputQueue(res, async (part, data) => {
-          const active = () => !disposed && roomIdRef.current === roomId && inputRef.current === queue && openedShellId === part.shellId
+          const active = () => !disposed && live.current.roomId === roomId && inputRef.current === queue && openedShellId === part.shellId
           if (!active()) return
           const args = isEncShell
-            ? await encryptShellInputRef.current?.(roomId, part, data)
+            ? await live.current.encryptShellInput?.(roomId, part, data)
             : { ...part, data }
           if (!active() || !args) return
           return runCommand("shell_input", args, roomId)
@@ -381,7 +377,7 @@ export function PiShellPane({
             : t("Input paused. Reconnect and check the terminal before typing again.")
           setStatus("error")
           setErrorMsg(message)
-          onNotifyRef.current?.(message, "bad")
+          live.current.onNotify?.(message, "bad")
         })
         inputRef.current = queue
         setShellEncrypted(isEncShell)
@@ -415,7 +411,7 @@ export function PiShellPane({
 
         rafId = window.requestAnimationFrame(() => {
           fitAndResize()
-          if (!phoneRef.current && term && !disposed) term.focus()
+          if (!live.current.phone && term && !disposed) term.focus()
         })
       } catch (err: unknown) {
         if (disposed) return
@@ -524,7 +520,7 @@ export function PiShellPane({
       }
       const readText = typeof navigator !== "undefined" ? navigator.clipboard?.readText : undefined
       if (typeof readText !== "function") {
-        onNotifyRef.current?.(t("Unable to read clipboard; long-press the terminal to paste manually"), "warn")
+        live.current.onNotify?.(t("Unable to read clipboard; long-press the terminal to paste manually"), "warn")
         termRef.current?.focus()
         return
       }
@@ -532,7 +528,7 @@ export function PiShellPane({
         (text) => deliver(text),
         () => {
           if (!current()) return
-          onNotifyRef.current?.(t("Unable to read clipboard; long-press the terminal to paste manually"), "warn")
+          live.current.onNotify?.(t("Unable to read clipboard; long-press the terminal to paste manually"), "warn")
           termRef.current?.focus()
         },
       )

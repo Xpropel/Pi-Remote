@@ -1,0 +1,81 @@
+import { test, expect } from "@playwright/test"
+import { browserFixture } from "./browserFixture"
+
+browserFixture("input.fixture.tsx")
+
+for (const observer of [true, false]) {
+  test("composition keeps the same textarea, focus and caret with " + (observer ? "ResizeObserver" : "manual sizing"), async ({ page }) => {
+    await page.addInitScript(available => {
+      if (!available) {
+        Reflect.deleteProperty(window, "ResizeObserver")
+        return
+      }
+      const probes = { attaches: 0 }
+      Object.assign(window, { probes })
+      window.ResizeObserver = class extends ResizeObserver {
+        observe(target: Element, options?: ResizeObserverOptions) {
+          if (target.matches("[data-slot=pi-composer-measure]")) probes.attaches++
+          super.observe(target, options)
+        }
+      }
+    }, observer)
+    await page.goto("http://127.0.0.1/?composer")
+    const box = page.locator("[data-slot=pi-follow-up-composer]")
+    const input = box.locator("textarea")
+    await input.fill("Short")
+    await expect(box).toHaveAttribute("data-layered", "false")
+    const attached = await page.evaluate(() => Reflect.get(window, "probes")?.attaches)
+    const node = await input.elementHandle()
+    await input.fill("长文本".repeat(50))
+    await expect(box).toHaveAttribute("data-layered", "true")
+    await input.dispatchEvent("compositionstart")
+    await input.fill("你好")
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    await expect(box).toHaveAttribute("data-layered", "true")
+    await input.dispatchEvent("compositionend")
+    await expect(box).toHaveAttribute("data-layered", "false")
+    await expect(input).toBeFocused()
+    expect(await node!.evaluate(el => (el as HTMLTextAreaElement).selectionStart)).toBe(2)
+    expect(await input.evaluate((el, original) => el === original, node)).toBe(true)
+    if (observer) {
+      expect(attached).toBeGreaterThan(0)
+      expect(await page.evaluate(() => Reflect.get(window, "probes").attaches)).toBe(attached)
+    }
+  })
+}
+
+test("the desktop model popup clears its search only after closing", async ({ page }) => {
+  await page.goto("http://127.0.0.1/?composer")
+  const menu = page.locator('[data-cw-id="pi-composer-model"]')
+  await menu.click()
+  const search = page.getByLabel("Search models", { exact: true })
+  await search.fill("Alternate")
+  await expect(search).toHaveValue("Alternate")
+  await page.keyboard.press("Escape")
+  await expect(search).toHaveCount(0)
+  await menu.click()
+  await expect(search).toHaveValue("")
+})
+
+test("schedule checks use click time and retry the exact submitted expiry", async ({ page }) => {
+  const initial = Date.parse("2026-11-03T15:00:00Z")
+  await page.clock.setFixedTime(initial)
+  await page.goto("http://127.0.0.1/?schedule")
+  await page.getByLabel("Scheduled message content").fill("Check build")
+  const submit = page.getByRole("button", { name: "Create schedule" })
+  await page.clock.setFixedTime(initial + 11 * 60_000)
+  await submit.click()
+  await expect(page.getByText("Select a time in the future")).toBeVisible()
+  expect(await page.evaluate(() => Reflect.get(window, "attempts").length)).toBe(0)
+  await page.getByText("At intervals", { exact: true }).click()
+  await page.getByLabel("Expiration hours").fill("2")
+  await submit.click()
+  await expect(page.getByText("Reply lost")).toBeVisible()
+  await page.clock.setFixedTime(initial + 14 * 60_000)
+  await submit.click()
+  await expect(page.getByText("Saved", { exact: true })).toBeVisible()
+  const attempts = await page.evaluate(() => Reflect.get(window, "attempts"))
+  expect(attempts).toHaveLength(2)
+  expect(attempts[0].expireAt).toBe(initial + 131 * 60_000)
+  expect(attempts[1]).toEqual(attempts[0])
+})

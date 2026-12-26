@@ -1,5 +1,6 @@
 import {
   Fragment,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -25,7 +26,7 @@ import { cn } from "@/lib/utils"
 import { composerBlockOf, composerButtonLabel } from "@/pi/model/composerButton"
 import { useComposerEnter } from "@/pi/headless/useComposerEnter"
 import { PiMenuCloseContext } from "./menuClose"
-import { nextComposerTextOverflow } from "./options"
+import { BLOCKED_PLACEHOLDER, FOLLOW_UP_PLACEHOLDER, nextComposerTextOverflow } from "./options"
 import { PiCMenu } from "./PiCMenu"
 import { PiComposerAssistMenu } from "./PiComposerMenu"
 import { ProviderIcon } from "./ProviderIcon"
@@ -60,11 +61,6 @@ const CHIP_TOUCH_44 =
 
 /** Composer state machine S0-S7 (design section 1.6; composerMachine.ts in product) */
 export type PiComposerState = "S0" | "S1" | "S2" | "S3" | "S4" | "S5" | "S6" | "S7"
-
-/** Default placeholder; non-defaults only use the three short strings from section 1.6 ("Queue while busy", "Input disabled", "Load on send"), with details in the status row below */
-export const FOLLOW_UP_PLACEHOLDER = t("Continue asking…")
-/** S7 and approval-blocked placeholder */
-export const BLOCKED_PLACEHOLDER = t("Input disabled")
 
 /** Max input height (ComposerCard.tsx INPUT_MAX_HEIGHT_PHONE / INPUT_MAX_HEIGHT); scrolls inside beyond this */
 const INPUT_MAX_PHONE = 132
@@ -417,19 +413,23 @@ export function PiFollowUpComposer({
   const measureRef = useRef<HTMLSpanElement>(null)
   const composingRef = useRef(false)
   const singleControlsReserveRef = useRef(260)
-  const valueRef = useRef(value)
-  valueRef.current = value
   const [textOverflow, setTextOverflow] = useState(false)
   const contentTwoLayer = value.includes("\n") || images.length > 0 || mentionList.length > 0
   // Mobile stays two-layer (same as Cursor mobile): on 390px, a single-line pill with "model · thinking" leaves room for only two chars of placeholder;
   // only S7 / approval block (model selector hidden, empty bottom row) stays single-line.
   // Desktop expands to two layers only when text overflows single-line width, contains newlines, or has attachments/mentions -- focusing alone never expands.
   const twoLayer = (phone && !hideModel) || layered || contentTwoLayer || (!isStatic && textOverflow)
+  const valueRef = useRef(value)
   const twoLayerRef = useRef(twoLayer)
-  twoLayerRef.current = twoLayer
+  useLayoutEffect(() => {
+    valueRef.current = value
+    twoLayerRef.current = twoLayer
+  }, [value, twoLayer])
   useLayoutEffect(syncPills, [inlineMentions.length, twoLayer, value])
 
-  const syncOverflow = () => {
+  // Observe a stable set of nodes across keystrokes. Snapshot both the DOM
+  // and the committed draft before queuing the state updater.
+  const syncOverflow = useCallback(() => {
     if (isStatic || phone) return
     const root = rootRef.current
     const el = inputRef.current
@@ -438,29 +438,26 @@ export function PiFollowUpComposer({
       setTextOverflow(false)
       return
     }
+    const single = !twoLayerRef.current
     const rootWidth = root.clientWidth
-    if (!twoLayerRef.current && rootWidth > 0 && el.clientWidth > 0) {
+    if (single && rootWidth > 0 && el.clientWidth > 0) {
       singleControlsReserveRef.current = rootWidth - el.clientWidth
     }
     const singleSlotWidth =
-      !twoLayerRef.current && el.clientWidth > 0
+      single && el.clientWidth > 0
         ? el.clientWidth
         : Math.max(80, rootWidth - singleControlsReserveRef.current)
     const textWidth = probe.scrollWidth
+    const composing = composingRef.current
+    const text = valueRef.current
     setTextOverflow((prev) =>
-      nextComposerTextOverflow({
-        prev,
-        value: valueRef.current,
-        textWidth,
-        singleSlotWidth,
-        composing: composingRef.current,
-      }),
+      nextComposerTextOverflow({ prev, value: text, textWidth, singleSlotWidth, composing }),
     )
-  }
+  }, [isStatic, phone])
 
   useLayoutEffect(() => {
     if (typeof ResizeObserver === "undefined") syncOverflow()
-  }, [isStatic, phone, value, model.name, model.thinking, btn.ghostStop])
+  }, [syncOverflow, value, twoLayer, model.name, model.thinking, btn.ghostStop])
 
   useLayoutEffect(() => {
     const root = rootRef.current
@@ -479,7 +476,7 @@ export function PiFollowUpComposer({
     if (measureRef.current) ro.observe(measureRef.current)
     if (inputRef.current) ro.observe(inputRef.current)
     return () => ro.disconnect()
-  }, [isStatic, phone])
+  }, [isStatic, phone, syncOverflow])
 
   // Desktop + / model anchored menus float MENU_GAP above the box top like slash / @ menus instead of overlapping border or input:
   // Radix measures sideOffset from the trigger, so add the trigger-top to box-top distance (in two-layer mode the trigger is in the lower row).

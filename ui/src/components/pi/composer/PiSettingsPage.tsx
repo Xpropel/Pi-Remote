@@ -8,7 +8,7 @@ import { MobileNavSetting, type PiMobileNavMode } from "@/pi/mobile"
 import { usePiStatic } from "@/components/pi/shared/layers"
 import { cn } from "@/lib/utils"
 import { PI_UI_VARIANT_LIST } from "@/pi/variants/types"
-import { DELIVERY_LABEL, DENSITY_OPTIONS, FONT_OPTIONS, THEME_OPTIONS } from "./options"
+import { DELIVERY_LABEL, DENSITY_OPTIONS, FONT_OPTIONS, SETTINGS_SECTIONS, THEME_OPTIONS } from "./options"
 import type { CPrefs } from "./types"
 import { PiCMenu } from "./PiCMenu"
 import { PiDeliveryOptions } from "./PiComposerStatusRow"
@@ -29,18 +29,6 @@ function usePiUsageTheme(): "light" | "dark" {
   }, [])
   return theme
 }
-
-/** Settings categories (H01): Appearance / Conversation / Notifications & sounds / Device / Connection & help / About */
-export const SETTINGS_SECTIONS = [
-  { id: "appearance", label: t("Appearance") },
-  { id: "conversation", label: t("Conversation") },
-  { id: "notify", label: t("Notifications & sounds") },
-  { id: "devices", label: t("Device") },
-  { id: "mobile", label: t("Mobile") },
-  { id: "usage", label: t("Usage activity") },
-  { id: "connection", label: t("Connection & help") },
-  { id: "about", label: t("About") },
-] as const
 
 /** Explicit nav group IDs (spec §7.2: personal group ends with Usage activity; avoids fragile array slicing when sections are added) */
 const PERSONAL_NAV_IDS = ["appearance", "conversation", "notify", "devices", "mobile", "usage", "connection"] as const

@@ -75,13 +75,17 @@ describe("new-session model selection: stage locally, apply after room creation,
     assert.match(shared, /newModel:\s*"c:new-model"/)
   })
 
-  test("PiEmptyComposer: interactive model selector works (desktop menu / phone sheet); static state remains read-only with no boilerplate", () => {
+  test("PiEmptyComposer: interactive model selector works (desktop menu / phone sheet); static state remains read-only with no boilerplate", async () => {
     const src = code(read("components/pi/composer/PiEmptyComposer.tsx"))
     assert.match(src, /withMenu\(\s*"model"/)
     assert.match(src, /sheetClick\("model"/)
     assert.match(src, /<TextSelector[\s\S]*?data-cw-id="pi-new-model"/)
     assert.match(src, /<div data-cw-id="pi-new-model"/)
-    assert.match(src, /export const EMPTY_MODEL_FALLBACK = t\("Device default model"\)/)
+    const options = await import("../ui/src/components/pi/composer/options.ts")
+    assert.equal(options.EMPTY_MODEL_FALLBACK, "Device default model")
+    assert.equal(options.EMPTY_PLACEHOLDER, "What should pi do?")
+    assert.equal(options.BLOCKED_PLACEHOLDER, "Input disabled")
+    assert.equal(options.FOLLOW_UP_PLACEHOLDER, "Continue asking…")
     assert.match(src, /export const EMPTY_MODEL_NOTE = ""/)
     assert.doesNotMatch(src, /You can switch in the composer after starting/)
   })

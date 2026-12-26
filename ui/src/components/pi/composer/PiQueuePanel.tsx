@@ -172,7 +172,9 @@ export function ScheduleCreateForm({
       setError(e instanceof Error && e.message ? e.message : __piT("Creation failed. Please try again"))
     }
   }
-  const submit = () => {
+  // An open form can outlive the selected instant. Validate at the click,
+  // while retries of an identical request keep their original expiry.
+  const submit = (now: number) => {
     if (inFlight.current) return
     const body = text.trim()
     if (!body) {
@@ -185,7 +187,6 @@ export function ScheduleCreateForm({
       void save(previous.input)
       return
     }
-    const now = Date.now()
     const input: ScheduleCreateInput = { text: body, segment, kind, ...(review && { replaces: review.id }) }
     if (kind === "once") {
       if (when && !times.length) {
@@ -373,7 +374,7 @@ export function ScheduleCreateForm({
       )}
       <div className={cn("flex justify-end gap-2", phone ? "pt-1" : "pt-0.5")}>
         <PiButton kind="outline" variant={variant} className={phone ? "flex-1" : FORM_BUTTON} disabled={saving} onClick={onClose}>{__piT("Collapse")}</PiButton>
-        <PiButton variant={variant} className={phone ? "flex-1" : FORM_BUTTON} disabled={saving} onClick={submit}>
+        <PiButton variant={variant} className={phone ? "flex-1" : FORM_BUTTON} disabled={saving} onClick={() => submit(Date.now())}>
           {saving ? __piT("Creating…") : __piT("Create schedule")}
         </PiButton>
       </div>

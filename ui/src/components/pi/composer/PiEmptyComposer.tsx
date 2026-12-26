@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState, type ComponentProps, type ReactEleme
 import { RoundIconButton, TextSelector } from "@/components/kit"
 import { Folder, Laptop, Monitor, Server, Sparkles } from "@/components/kit/icons"
 import { usePiStatic } from "@/components/pi/shared/layers"
+import { EMPTY_PLACEHOLDER } from "./options"
 import { PiSpinner } from "@/components/pi/shared/PiSpinner"
 import { hapticSelection } from "@/platform/haptics"
 import { useComposerEnter } from "@/pi/headless/useComposerEnter"
@@ -59,9 +60,6 @@ function platformIcon(platform: string) {
   return <Laptop />
 }
 
-/** First message of a new session can only be plain text: no slash / @ menu here (available after session starts in follow-up composer) */
-export const EMPTY_PLACEHOLDER = t("What should pi do?")
-
 /** Quick suggested prompts on the blank new-session page */
 const SUGGESTED_PROMPTS = [
   t("Review current workspace changes"),
@@ -70,8 +68,6 @@ const SUGGESTED_PROMPTS = [
   t("Map out the project structure"),
 ] as const
 
-/** Fallback when device default model name is unavailable */
-export const EMPTY_MODEL_FALLBACK = t("Device default model")
 export const EMPTY_MODEL_NOTE = ""
 
 /** Gap between box bottom edge and downward-opening menu (same 8px as follow-up composer upward popover) */

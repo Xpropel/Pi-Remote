@@ -6,7 +6,7 @@ import { PiContextRing, PiCopyField } from "@/components/pi/shared"
 import { usePiMenuSurface, usePiStatic, type PiOverlayControl } from "@/components/pi/shared/layers"
 import { cn } from "@/lib/utils"
 import { turnEndAnnouncement } from "@/pi/model/composerInput"
-import { DELIVERY_LABEL } from "./options"
+import { DELIVERY_LABEL, statusExtraOf } from "./options"
 import { PiCMenu } from "./PiCMenu"
 import { C_ERROR, C_SECONDARY, menuRowH, ROW_FOCUS, rowText, TOUCH_44_DOWN, type CVariant } from "./styles"
 import { translate as __piT, tpl } from "../../../i18n/index.ts"
@@ -41,20 +41,6 @@ export interface PiStatusRowData {
 
 /** Context warning ring threshold (E13: contextUsage.ts rule, always visible at >= 70%) */
 export const CONTEXT_WARN_PERCENT = 70
-
-/** K08 extension statuses cap: max 2 segments, 24 chars each (truncate with "..." beyond) */
-export const STATUS_EXTRA_MAX = 2
-export const STATUS_EXTRA_CHARS = 24
-export function statusExtraOf(extra: string[] | undefined): string[] {
-  return (extra ?? [])
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0)
-    .slice(0, STATUS_EXTRA_MAX)
-    .map((s) => {
-      const chars = Array.from(s)
-      return chars.length > STATUS_EXTRA_CHARS ? `${chars.slice(0, STATUS_EXTRA_CHARS - 1).join("")}…` : s
-    })
-}
 
 export interface PiComposerStatusRowProps extends Omit<ComponentProps<"div">, "children"> {
   variant: CVariant

@@ -4,6 +4,7 @@
 import test, { describe } from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
+import { statusExtraOf, SETTINGS_SECTIONS } from "../ui/src/components/pi/composer/options.ts"
 import { inlineMentionRanges, insertMentionAt, mentionFitsInline, mentionPathsIn } from "../ui/src/components/pi/composer/mentionInline.ts"
 
 const read = (p) => fs.readFileSync(new URL(`../ui/src/${p}`, import.meta.url), "utf8")
@@ -149,4 +150,19 @@ describe("open queue panel and edit item N directly", () => {
     assert.match(src, /el\.focus\(\)\s*el\.setSelectionRange\(el\.value\.length, el\.value\.length\)\s*\}, \[editReadyId\]\)/)
     assert.match(src, /<textarea\s+ref=\{editRef\}\s+data-cw-id="pi-queue-edit"/)
   })
+})
+
+test("status labels stop after two nonempty entries and preserve supplementary characters", () => {
+  const values = [" ", "  ok  ", "🧭".repeat(25)]
+  Object.defineProperty(values, 3, { get() { throw new Error("read past visible labels") } })
+  assert.deepEqual(statusExtraOf(values), ["ok", "🧭".repeat(23) + "…"])
+  assert.deepEqual(statusExtraOf(["🧭".repeat(24)]), ["🧭".repeat(24)])
+  assert.deepEqual(statusExtraOf(undefined), [])
+})
+
+test("settings navigation retains the full ordered set of localizable sections", () => {
+  assert.deepEqual(SETTINGS_SECTIONS.map(row => row.id), [
+    "appearance", "conversation", "notify", "devices", "mobile", "usage", "connection", "about",
+  ])
+  assert.ok(SETTINGS_SECTIONS.every(row => row.label.trim()))
 })
