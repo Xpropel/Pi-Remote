@@ -1154,6 +1154,10 @@ class AttachController {
       this.shutdown("Replaced by another attach window");
       return;
     }
+    if (frame.type === "session_manifest_applied" && this.authed && this.manifestBatch) {
+      library.confirmed(this, frame);
+      return;
+    }
     if (frame.type === "session_resync" && this.authed && this.resyncEnabled) {
       if (frame.deviceId === this.deviceId && typeof frame.resyncId === "string" && /^[a-f0-9]{32}$/.test(frame.resyncId) &&
           !this.libraryScan) void library.runScan(this, true, frame.resyncId);

@@ -254,7 +254,7 @@ function isMinimalTombstone(row) {
 
 /** Check whether candidatePath is under root (for P9 B deviceScope reconciliation), normalized by device platform.
  *  Lazy-requires devices.js to break the circular dependency (devices imports index). */
-function pathUnderRoot(root, candidatePath, platform) {
+function pathUnderRoot(root, candidatePath, platform, coverage) {
   if (typeof root !== "string" || typeof candidatePath !== "string" || !root || !candidatePath) return false;
   let normPath;
   try {
@@ -265,9 +265,14 @@ function pathUnderRoot(root, candidatePath, platform) {
   const normalizedRoot = normPath(root, platform);
   const normalizedCandidate = normPath(candidatePath, platform);
   if (!normalizedRoot || !normalizedCandidate) return false;
-  if (normalizedCandidate === normalizedRoot) return true;
+  if (normalizedCandidate === normalizedRoot) return coverage === undefined;
   const prefix = normalizedRoot.endsWith("/") ? normalizedRoot : normalizedRoot + "/";
-  return normalizedCandidate.startsWith(prefix);
+  if (!normalizedCandidate.startsWith(prefix)) return false;
+  if (coverage === undefined) return true; // original single-root protocol
+  const pieces = normalizedCandidate.slice(prefix.length).split("/");
+  if (!normalizedCandidate.endsWith(".jsonl") || pieces.some(piece => !piece || piece === "." || piece === "..")) return false;
+  return (pieces.length === 1 && (coverage === "flat" || coverage === "both")) ||
+    (pieces.length === 2 && (coverage === "tree" || coverage === "both"));
 }
 
 /** Legacy disk key (before safeKey added the hash suffix): sanitize and truncate to 64 chars. Used for migration. */
@@ -1033,7 +1038,7 @@ class AccountIndex {
         for (const [id, prev] of map) {
           if (seen.has(id) || !prev || prev.deleted) continue;
           if (manifest.canRemove && !manifest.canRemove(id)) continue;
-          if (!pathUnderRoot(scopeRoot, prev.path, scopePlatform)) continue;
+          if (!pathUnderRoot(scopeRoot, prev.path, scopePlatform, scope?.coverage)) continue;
           if (frameAt < num(prev.updatedAt, 0)) {
             skipped += 1;
             continue;

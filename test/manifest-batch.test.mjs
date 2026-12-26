@@ -163,3 +163,42 @@ test("a malformed or ambiguous legacy scan never implies deletion and model chan
   const countOnly = index.applyManifest("admin", "pc", { sessions: [{ ...row("exists"), messageCount: 12 }], updatedAt: 54 })
   assert.ok(!countOnly.libraryChanged)
 })
+
+test("a missing final page releases the budget and requests one fresh observation", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const policy = batchPolicy({ _state: { caps: new Set(caps) } }, { localMaxPayloadBytes: 4096 })
+  const budget = { bytes: 0 }, retries = []
+  const collector = manifestBatch(budget, { failed: id => retries.push(id) })
+  const marker = Symbol()
+  const accept = i => collector.accept(part(i), size(part(i)), policy, () => marker)
+  accept(0)
+  t.mock.timers.tick(4200)
+  accept(1)
+  t.mock.timers.tick(4200)
+  assert.deepEqual(retries, [])
+  assert.ok(budget.bytes > 0)
+  t.mock.timers.tick(1100)
+  assert.equal(budget.bytes, 0)
+  assert.deepEqual(retries, ["pc"])
+  accept(0)
+  accept(1)
+  assert.equal(accept(2).sessions.length, 3)
+  t.mock.timers.tick(6000)
+  assert.equal(retries.length, 1)
+  assert.equal(budget.bytes, 0)
+})
+
+test("implicit removals are limited to the exact file depths the host observed", async t => {
+  for (const [coverage, remaining] of [
+    ["flat", ["deep", "keep", "project"]], ["tree", ["deep", "direct", "keep"]],
+    ["both", ["deep", "keep"]], ["listed", ["deep", "direct", "keep", "project"]],
+  ]) {
+    const { seed, read, source } = await setup(t)
+    seed([row("direct"), { ...row("project"), path: "/sessions/proj/chat.jsonl" },
+      { ...row("deep"), path: "/sessions/else/deep/data.jsonl" }])
+    const frame = { ...part(0), batch: undefined, truncated: false, sessions: [row("keep")], coverage }
+    source.send(frame)
+    await barrier(source)
+    assert.deepEqual(read(), remaining, coverage)
+  }
+})

@@ -136,6 +136,25 @@ function files(scope, incomplete) {
   return [...found];
 }
 
+// A folder removed from settings was not scanned. Absence from the
+// *new* scope says nothing about files in that earlier folder.
+function covers(scope, record) {
+  if (!record?.file || !record.file.endsWith(".jsonl")) return false;
+  const directory = path.dirname(record.file);
+  const owners = scope.flat.get(directory);
+  if (owners === null || owners?.has(record.project)) return true;
+  if (!scope.tree || !samePinnedDir(path.dirname(directory), scope.tree, scope.platform)) return false;
+  return !scope.excluded.has(path.basename(directory));
+}
+
+// The relay can infer removals only at the exact depths scanned. With
+// excluded projects, prefer individually verified explicit removals.
+function coverage(scope) {
+  const flat = scope.flat.get(scope.root) === null;
+  const tree = scope.tree === scope.root && !scope.excluded.size;
+  return tree ? (flat ? "both" : "tree") : flat ? "flat" : "listed";
+}
+
 function locate(scope, id, hint, empty = false) {
   const failed = { ok: false, code: "session_switched", error: "Could not verify this session. Check the Pi history folder on the computer." };
   if (!/^[A-Za-z0-9_-]{1,200}$/.test(id) || scope.incomplete) return failed;
@@ -198,4 +217,4 @@ function find(ctl, id) {
   return { id: String(id), path: result.file, cwd: String(header.cwd), deleted: false };
 }
 
-module.exports = { environment, folders, files, locate, flatFile, find, projectOf };
+module.exports = { environment, folders, files, covers, coverage, locate, flatFile, find, projectOf };

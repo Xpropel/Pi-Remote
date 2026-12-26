@@ -211,3 +211,54 @@ test("the launcher's explicit temporary Pi profile wins over the caller's defaul
   assert.equal(await ctl.sessionLookup("wrong"), null);
   assert.equal((await ctl.sessionLookup("mine")).path, mine);
 });
+
+test("changing the history root never sends an explicit deletion for the old scope", async t => {
+  const { ctl, profile, cwd, custom, save, configure, frames } = setup(t);
+  const original = save(path.join(profile, "sessions", "--project--"), "original", cwd);
+  save(custom, "custom", cwd);
+  ctl.manifestBatch = { pageBytes: 4096, maxRows: 500, maxParts: 32, maxBytes: 1024 * 1024 };
+  await ctl.publishLibrary();
+  assert.ok(ctl.publishedPaths.has("original"));
+  configure(profile, custom);
+  frames.length = 0;
+  await ctl.publishLibrary();
+  await ctl.rescanOnce();
+  assert.equal(frames[0].coverage, "flat");
+  assert.ok(frames.every(frame => !frame.removed?.length));
+  assert.ok(fs.existsSync(original));
+  assert.ok(!ctl.publishedPaths.has("original"), "old location is no longer available for preview");
+  assert.ok(ctl.publishedPaths.has("custom"));
+  frames.length = 0;
+  fs.unlinkSync(path.join(profile, "settings.json"));
+  await ctl.publishLibrary();
+  assert.ok(frames.every(frame => !frame.removed?.length));
+  assert.equal(frames[0].coverage, "tree");
+  assert.ok(ctl.publishedPaths.has("original"));
+});
+
+test("a full multi-page scan cannot publish an independent removal until the matching commit is confirmed", async t => {
+  const { ctl, profile, save, frames } = setup(t);
+  const folder = path.join(profile, "sessions", "--project--");
+  const original = save(folder, "original");
+  for (let i = 0; i < 32; i++) save(folder, "doc-" + i);
+  ctl.manifestBatch = { pageBytes: 2200, maxRows: 500, maxParts: 32, maxBytes: 1024 * 1024 };
+  await ctl.publishLibrary();
+  assert.ok(frames.length > 1 && frames.every(frame => frame.batch));
+  const old = frames[0].batch.id;
+  fs.unlinkSync(original);
+  frames.length = 0;
+  await ctl.publishLibrary();
+  assert.ok(frames.every(frame => frame.batch && !frame.removed));
+  const current = frames[0].batch.id;
+  ctl.handleMessage({ type: "session_manifest_applied", deviceId: ctl.deviceId, batchId: old });
+  assert.equal(ctl.pendingLibraryAck.id, current);
+  assert.ok(ctl.publishedIds.has("original"));
+  // The same file returned before confirmation. An old delete list
+  // would now erase live data from the index.
+  save(folder, "original");
+  ctl.handleMessage({ type: "session_manifest_applied", deviceId: ctl.deviceId, batchId: current });
+  await ctl.libraryScan?.promise;
+  assert.equal(ctl.pendingLibraryAck, null);
+  assert.ok(frames.every(frame => !frame.removed?.length));
+  assert.ok(ctl.publishedPaths.has("original"));
+});

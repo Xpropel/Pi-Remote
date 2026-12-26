@@ -1661,12 +1661,14 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               return;
             }
             try {
+              const batchId = frame.batch?.id;
               frame = batch.accept(frame, frameBytes, fromWindow && batchPolicy(socket, config),
                 () => index.sessionRevision(accountId, deviceId));
               if (!frame) return;
               // P9 B: full manifests from attach include scope:"device" + root so relay reconciles missing rows under root.
               const deviceScope = fromWindow && frame.scope === "device" && typeof frame.root === "string" && frame.root
-                ? { root: frame.root, platform: dev ? dev.platform : "" }
+                ? { root: frame.root, platform: dev ? dev.platform : "",
+                    coverage: hasCap(socket, "session.batch") ? frame.coverage : undefined }
                 : null;
               // Normalize cwd to device platform form (older extensions emit forward slashes on Windows).
               const platform = dev ? dev.platform : "";
@@ -1697,8 +1699,10 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
                 removed: frame.removed,
                 truncated: frame.truncated === true,
               }, Date.now(), deviceScope);
-              if (result?.ok) catalog.published(frame);
-              else if (result?.reason === "write_failed" || result?.reason === "cleanup_unavailable" ||
+              if (result?.ok) {
+                catalog.published(frame);
+                if (batchId) send(socket, { type: "session_manifest_applied", deviceId, batchId }, config);
+              } else if (batchId || result?.reason === "write_failed" || result?.reason === "cleanup_unavailable" ||
                   (result?.stale && (frame.resyncId || (frame.full && frame.truncated && hasCap(socket, "session.batch"))))) {
                 catalog.failed(deviceId);
               }

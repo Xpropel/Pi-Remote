@@ -20,6 +20,7 @@ const active = (ctl, op) => ctl.authed && ctl.libraryScan === op && ctl.ws === o
 function cancelLibrary(ctl) {
   ctl.archiveRun = null;
   ctl.libraryScan = null;
+  ctl.pendingLibraryAck = null;
   clearTimeout(ctl.archiveTimer);
   ctl.archiveTimer = null;
 }
@@ -95,7 +96,7 @@ function sendFull(ctl, op, records, incomplete) {
   const policy = ctl.manifestBatch;
   const base = {
     type: "session_manifest", deviceId: ctl.deviceId, scope: "device", root: op.root,
-    full: true, updatedAt: Date.now(),
+    full: true, updatedAt: Date.now(), ...(policy ? { coverage: op.coverage } : {}),
   };
   const id = policy && randomBytes(16).toString("hex");
   // Reserve the entire envelope, including the optional repair receipt.
@@ -116,7 +117,8 @@ function sendFull(ctl, op, records, incomplete) {
     bytes += size;
     totalBytes += size;
   }
-  const truncated = incomplete || pages.length > 1;
+  const truncated = incomplete || pages.length > 1 ||
+    (!policy && (op.coverage === "listed" || op.coverage === "flat"));
   // An incomplete observation, an unusually large scan or an older
   // server stays on the non-destructive, upsert-only path.
   const batch = !incomplete && op.root && policy && pages.length > 1 &&
@@ -133,7 +135,11 @@ function sendFull(ctl, op, records, incomplete) {
     if (!batch) for (const record of page) remember(ctl, record);
   }
   // Interrupted uploads have no published rows at the relay.
-  if (batch) for (const record of records) remember(ctl, record);
+  if (batch) {
+    for (const record of records) remember(ctl, record);
+    op.batched = true;
+    ctl.pendingLibraryAck = { id, socket: op.socket, checkMissing: op.checkMissing };
+  }
   op.partial = incomplete;
   return true;
 }
@@ -142,6 +148,7 @@ async function scan(ctl, op, full) {
   let incomplete = false;
   const scope = history.folders(ctl);
   op.root = scope.root;
+  op.coverage = history.coverage(scope);
   const files = history.files(scope, () => { incomplete = true; });
   const online = new Set((ctl.onlineRooms || []).map(room => String(room.id)));
   const seen = new Map();
@@ -205,7 +212,28 @@ async function scan(ctl, op, full) {
   if (!active(ctl, op)) return;
   const updates = [...seen.values()].filter(r => r && !r.live && !op.changed.has(r.id));
   incomplete ||= op.changed.size > 0;
-  const missing = incomplete ? [] : [...ctl.publishedIds].filter(id => !seen.has(id) && !online.has(id));
+  const missing = [];
+  if (!incomplete) for (const id of ctl.publishedIds) {
+    if (seen.has(id) || online.has(id)) continue;
+    const file = ctl.publishedPaths.get(id);
+    const record = ctl.publishedFiles.get(file);
+    if (!history.covers(scope, record)) {
+      // Stop serving an old path as soon as it leaves the allowed set.
+      // The existing relay copy is not evidence of a local file deletion.
+      ctl.publishedFiles.delete(file);
+      ctl.publishedPaths.delete(id);
+      ctl.publishedIds.delete(id);
+      ctl.publishedMtimes.delete(id);
+      ctl.archiveSentAt.delete(id);
+      continue;
+    }
+    // A file recreated during the scan must be read on the next pass.
+    try {
+      if (fs.lstatSync(file, { throwIfNoEntry: false })) { incomplete = true; break; }
+    } catch { incomplete = true; break; }
+    missing.push(id);
+  }
+  op.checkMissing = missing.length > 0;
   if (full) {
     if (!sendFull(ctl, op, updates, incomplete)) return;
     incomplete ||= op.partial;
@@ -231,7 +259,7 @@ async function scan(ctl, op, full) {
       if ((!ctl.previewOnDemand || ctl.legacyPreviews) && (!known || Date.now() - last >= ARCHIVE_RESEND_MS)) await sendArchive(ctl, record);
     }
   }
-  if (!incomplete && missing.length && !op.changed.size) sendRemoved(ctl, missing, op);
+  if (!op.batched && !incomplete && missing.length && !op.changed.size) sendRemoved(ctl, missing, op);
   if (incomplete && !ctl.libraryIncomplete) ctl.writeOut("Some session files could not be verified. Keeping earlier entries until a complete scan succeeds.");
   ctl.libraryIncomplete = incomplete;
 }
@@ -239,6 +267,9 @@ async function scan(ctl, op, full) {
 function runScan(ctl, full, resyncId) {
   if (!ctl.authed || !ctl.deviceId) return;
   if (!full && ctl.libraryScan) return ctl.libraryScan.promise;
+  // A lost commit receipt must not let the next ordinary rescan bypass
+  // the batch. Repeat observation instead of replaying a delete list.
+  if (ctl.pendingLibraryAck) full = true;
   if (full) cancelLibrary(ctl);
   const op = { socket: ctl.ws, root: null, changed: new Set(), resyncId };
   ctl.libraryScan = op;
@@ -249,6 +280,15 @@ function runScan(ctl, full, resyncId) {
     if (ctl.libraryScan === op) ctl.libraryScan = null;
   });
   return op.promise;
+}
+
+function confirmed(ctl, frame) {
+  const pending = ctl.pendingLibraryAck;
+  if (!pending || pending.socket !== ctl.ws || frame.deviceId !== ctl.deviceId || frame.batchId !== pending.id) return;
+  ctl.pendingLibraryAck = null;
+  // A custom folder can be outside the primary root. Re-check both
+  // scope and absence after the relay has accepted every page.
+  if (pending.checkMissing) void runScan(ctl, false);
 }
 
 // Use only paths selected by our scan. A viewer never supplies a file
@@ -267,4 +307,4 @@ function preview(ctl, frame) {
   if (record && record.id === id) sendArchive(ctl, record, frame.previewId);
 }
 
-module.exports = { runScan, sendRemoved, cancelLibrary, preview };
+module.exports = { runScan, sendRemoved, cancelLibrary, confirmed, preview };

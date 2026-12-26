@@ -25,6 +25,7 @@ function manifestBatch(budget, catalog) {
 
   function discard() {
     if (!pending) return;
+    clearTimeout(pending.idle);
     budget.bytes -= pending.bytes;
     pending = null;
   }
@@ -46,8 +47,9 @@ function manifestBatch(budget, catalog) {
       }
       return frame;
     }
-    const { root, deviceId, updatedAt, sessions } = frame;
+    const { root, deviceId, updatedAt, sessions, coverage } = frame;
     if (!policy || frame.scope !== "device" || !root || typeof root !== "string" ||
+        (coverage !== undefined && !["tree", "flat", "both", "listed"].includes(coverage)) ||
         frame.full !== true || frame.truncated !== true || !Number.isSafeInteger(updatedAt) || updatedAt <= 0 ||
         !Array.isArray(sessions) || !sessions.length || frame.removed !== undefined ||
         !batch || typeof batch.id !== "string" || !/^[\da-f]{32}$/.test(batch.id) ||
@@ -60,12 +62,12 @@ function manifestBatch(budget, catalog) {
     if (batch.index === 0) {
       discard();
       pending = {
-        id: batch.id, total: batch.total, count: batch.count, deviceId, updatedAt, root,
+        id: batch.id, total: batch.total, count: batch.count, deviceId, updatedAt, root, coverage,
         version: version(), seen: new Set(), parts: [], bytes: 0,
       };
     }
     const scan = pending;
-    if (!scan || scan.id !== batch.id || scan.deviceId !== deviceId || scan.root !== root ||
+    if (!scan || scan.id !== batch.id || scan.deviceId !== deviceId || scan.root !== root || scan.coverage !== coverage ||
         scan.updatedAt !== updatedAt || scan.total !== batch.total || scan.count !== batch.count ||
         scan.parts.length !== batch.index || scan.seen.size + sessions.length > scan.total ||
         scan.bytes + bytes > policy.maxBytes || budget.bytes + bytes > SHARED_BYTES) return fail(deviceId);
@@ -76,7 +78,14 @@ function manifestBatch(budget, catalog) {
     scan.parts.push(Buffer.from(JSON.stringify(sessions)));
     budget.bytes += bytes;
     scan.bytes += bytes;
-    if (scan.parts.length < scan.count) return null;
+    if (scan.parts.length < scan.count) {
+      // No later frame can expose a missing tail. Reclaim the staging
+      // budget and use the existing rescan backoff after an idle upload.
+      clearTimeout(scan.idle);
+      scan.idle = setTimeout(() => fail(deviceId), 5000);
+      scan.idle.unref?.();
+      return null;
+    }
 
     discard();
     if (scan.seen.size !== scan.total || scan.version !== version()) return fail(deviceId);
