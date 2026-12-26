@@ -149,7 +149,17 @@ the recovery check stops and preserves both copies for inspection.
 
 ### 4.1 Linux device kit
 
-`deploy/linux/push.sh` never edits the live directory in place: it unpacks into `<dir>.new.<pid>/`, runs `npm ci --omit=dev`, and only swaps atomically after everything succeeds (previous becomes `.prev/`, prior becomes `.prev.1/`). Failures leave the old directory and `.env` untouched; if extension sync fails, it rolls back and re-syncs the old extension. It does not modify the relay or `/etc/pi-remote.env`.
+Use the SSH alias for the regular Linux user who runs Pi. Set up `deploy/known_hosts` as described above. The remote computer needs Bash, GNU coreutils, tar, `flock`, Node 22.18 or later and npm. Use a separate installation directory for the kit. Keep project files, server data and full source checkouts elsewhere.
+
+1. Finish active work and stop the device launcher. Keep Pi closed while its extension changes.
+2. From your checkout, run `bash deploy/linux/push.sh --server private-device`. The default destination is `~/pi-remote` on the device. Select a different absolute directory with `--dir`. When connecting through a privileged account, pass `--user` with the regular device user’s name.
+3. Follow the instructions printed on success. Pair only a new device. On an upgraded device, run `deploy/linux/device.sh doctor` before reconnecting. The command checks the existing registration with the relay.
+
+The installer streams a checked archive and installation script in one SSH connection. It takes a device lock, unpacks a private candidate and uses the device’s configured npm registry. Dependencies install with lifecycle scripts disabled before the local configuration is copied. The device keeps its `.env`, paired identity and pause setting. External identity files stay in place. Check any unexpected links or overlapping paths on the device before retrying.
+
+The private `<dir>.releases/previous` directory holds the prior kit, which can contain credentials. Clean older copies with redundant configuration can be removed automatically. Review retained `saved-*` and `failed-*` directories privately. An existing `.prev`, `.prev.1` or `.failed` from a different installer is left untouched.
+
+If SSH exits mid-update, keep `<dir>.releases/pending` and the Pi profile intact. Run `bash deploy/linux/push.sh --server private-device --recover` with the same user, directory and profile. Recovery transfers the current installer over SSH and needs no npm registry. It finishes a confirmed change or restores the previous kit. If another operator has replaced the installation, resolve the conflicting copies first.
 
 `deploy/setup.cjs` generates a template only when `.env` is missing; **it refuses to overwrite an existing `.env`** (which holds device ID, device token, allowlist, and launcher settings). Edit `.env` directly to change only the relay URL, or pass `--force` to recreate from template.
 

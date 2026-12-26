@@ -3,9 +3,9 @@
 # Usage:
 #   deploy/linux/push.sh --server root@<your-server-ip> --user <device-user> [--dir <dir>]
 #   deploy/linux/push.sh --server <ssh-alias-for-device-user> [--dir <dir>]
-# What it does: pack local runtime files (attach, start-pi, extension, protocol, deploy/linux, package*.json) -> upload to login user's home ->
-#   extract as the device user into <dir>.new.<pid> staging and run npm ci -> atomic swap (old dir kept as <dir>.prev/) -> sync extension -> doctor.
-# Any failure in staging leaves the live dir untouched; an extension sync failure rolls back to the previous dir. Copies .env and chmods 600; never touches relay or /etc/pi-remote.env.
+#   Add --recover to resolve an interrupted switch without installing another release.
+# The kit and installer travel together over SSH. The device user checks the candidate
+# before activation. Its private rollback directory is <dir>.releases/.
 # --user defaults to the SSH login user. Stops if the device user is root (the web UI can execute commands via pi); pass --allow-root to override.
 # Placeholder --server values never initiate a connection. Uses deploy/known_hosts (same as deploy-relay.sh).
 set -euo pipefail
@@ -16,7 +16,7 @@ root=$(cd "$deploy_dir/.." && pwd)
 # OpenSSH splits the option value at spaces even inside a single argv
 # entry. Run both tools in deploy/ with a fixed trust file name.
 ssh_opts=(-o StrictHostKeyChecking=yes -o UserKnownHostsFile=./known_hosts)
-remote_tar=pi-remote-device-kit.tar
+action=install
 kit_files=(
   package.json
   package-lock.json
@@ -68,6 +68,7 @@ kit_files=(
   deploy/start-pi.sh
   deploy/sync-extension.sh
   deploy/linux/device.cjs
+  deploy/linux/publish-kit.cjs
   deploy/linux/device.sh
   deploy/linux/supervise-attach.sh
 )
@@ -94,6 +95,7 @@ while [ $# -gt 0 ]; do
       ;;
     --dir=*) dir=${1#--dir=}; shift ;;
     --allow-root) allow_root=1; shift ;;
+    --recover) action=recover; shift ;;
     -h | --help)
       sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
@@ -150,79 +152,75 @@ tar_flags=()
 if tar --version 2>/dev/null | grep -q bsdtar; then tar_flags=(--no-mac-metadata --no-xattrs); fi
 (cd "$root" && COPYFILE_DISABLE=1 tar ${tar_flags[@]+"${tar_flags[@]}"} -cf "$tar_file" "${kit_files[@]}") || die "Packing failed"
 
-step "==> 2/3 Uploading to ${server} (login user's home directory, bypassing /tmp)"
-(cd "$deploy_dir" && scp -q "${ssh_opts[@]}" "$tar_file" "$server:$remote_tar") || die "Upload failed"
-
-# Runs on the server: extract, install deps, sync extension, and run doctor as the device user. Args: device user (empty=login user), dir (empty=~user/pi-remote), allow_root.
-# Stage under <dir>.new.<pid> first: swap only after extraction and npm ci both succeed so any failure leaves the old directory untouched.
+# Stream both payloads over the same authenticated channel. The SSH login
+# account verifies the upload, then drops privileges before accessing any
+# installation paths. Only the device account writes to its profile.
 IFS= read -r -d '' PUSH_BODY <<'PUSH_BODY' || true
 set -eu
+umask 077
 want=${1:-}
 dir=${2:-}
 allow_root=${3:-0}
-tar_in=$HOME/pi-remote-device-kit.tar
+action=${4:-install}
 me=$(id -un)
 [ -n "$want" ] || want=$me
 if [ "$want" = root ] && [ "$allow_root" != 1 ]; then echo "FAIL root_user"; exit 1; fi
 if ! id "$want" >/dev/null 2>&1; then echo "FAIL no_user $want"; exit 1; fi
-if [ "$me" != "$want" ] && [ "$(id -u)" != 0 ]; then echo "FAIL need_root $me"; exit 1; fi
-home=$(getent passwd "$want" 2>/dev/null | cut -d: -f6 || true)
-# Username was already validated locally to match [a-z0-9_-], so eval-expanding ~user is safe (only used when getent is absent).
-if [ -z "$home" ]; then home=$(eval "printf '%s' ~$want"); fi
-[ -n "$dir" ] || dir=$home/pi-remote
-dir=${dir%/}
-[ -n "$dir" ] || { echo "FAIL bad_dir"; exit 1; }
-# Leave directories like /root (0700) that the device user cannot enter so find/npm under runuser can restore CWD.
-if [ "$me" != "$want" ]; then cd "$home" 2>/dev/null || cd /; fi
-as_user() {
-  if [ "$me" = "$want" ]; then
-    "$@"
-  else
-    runuser -u "$want" -- env HOME="$home" USER="$want" LOGNAME="$want" PATH="$home/.local/bin:/usr/local/bin:/usr/bin:/bin" "$@"
-  fi
-}
+if [ "$me" != "$want" ]; then
+  if [ "$(id -u)" != 0 ]; then echo "FAIL need_root $me"; exit 1; fi
+  home=$(getent passwd "$want" | cut -d: -f6)
+  [ -d "$home" ] || { echo "FAIL no_user $want"; exit 1; }
+  # Keep the tar stream on stdin, including when runuser changes uid.
+  script=$(cat "$0")
+  cd "$home"
+  exec runuser -u "$want" -- env -i HOME="$home" USER="$want" LOGNAME="$want" \
+    PATH="$home/.local/bin:/usr/local/bin:/usr/bin:/bin" \
+    /bin/bash -c "$script" -- "$want" "$dir" "$allow_root" "$action"
+fi
+[ -n "$dir" ] || dir=$HOME/pi-remote
 if [ -L "$dir" ]; then echo "FAIL dir_symlink $dir"; exit 1; fi
-staging="${dir}.new.$$"
-# Staging shares the same parent directory and filesystem as the live dir so the final mv is atomic.
-trap 'rm -f "$tar_in"; rm -rf "$staging"' EXIT
-as_user mkdir -p "$(dirname "$dir")" || { echo "FAIL staging_parent $dir"; exit 1; }
-as_user rm -rf "$staging"
-as_user mkdir -p "$staging" || { echo "FAIL staging $staging"; exit 1; }
-if ! as_user tar -xf - -C "$staging" <"$tar_in"; then
-  echo "FAIL extract $dir"
+parent=$(dirname "$dir")
+mkdir -p "$parent" || { echo "FAIL staging_parent $dir"; exit 1; }
+parent=$(cd "$parent" && pwd -P)
+dir=$parent/$(basename "$dir")
+command -v flock >/dev/null || { echo "FAIL no_flock"; exit 1; }
+# The profile and the install path can be shared independently.
+exec 8<"$HOME"
+flock -n 8 || { echo "FAIL busy"; exit 1; }
+if ! [ "$parent" -ef "$HOME" ]; then
+  exec 9<"$parent"
+  flock -n 9 || { echo "FAIL busy"; exit 1; }
+fi
+staging=$(mktemp -d "$dir.new.XXXXXXXXXX") || { echo "FAIL staging $dir"; exit 1; }
+trap 'rm -rf -- "$staging"' EXIT
+tar -xf - --no-same-owner --no-same-permissions -C "$staging" || { echo "FAIL extract $dir"; exit 1; }
+if [ -n "$(find "$staging" ! -type d ! -type f -print -quit)" ] || [ -e "$staging/.env" ]; then
+  echo "FAIL invalid_device_kit"
   exit 1
 fi
-# The kit tar preserves the sender's working-copy modes: files packed from a
-# macOS tree can land as 600 and dirs as 700, which leaves the shell entry
-# points (attach.sh, start-pi.sh, device.sh) without an exec bit. Normalize
-# the staged tree before anything runs from it: dirs 755, shell scripts and
-# already-executable files 755, plain files 644. node_modules is not touched:
-# it does not exist yet (npm ci runs below) and keeps the modes npm gives it.
-as_user find "$staging" -type d -exec chmod 755 {} + || { echo "FAIL perms $staging"; exit 1; }
-as_user find "$staging" -type f -name '*.sh' -exec chmod 755 {} + || { echo "FAIL perms $staging"; exit 1; }
-as_user find "$staging" -type f ! -name '*.sh' \( -perm -100 -o -perm -010 -o -perm -001 \) -exec chmod 755 {} + || { echo "FAIL perms $staging"; exit 1; }
-as_user find "$staging" -type f ! -name '*.sh' ! \( -perm -100 -o -perm -010 -o -perm -001 \) -exec chmod 644 {} + || { echo "FAIL perms $staging"; exit 1; }
-echo "OK perms_normalized"
+# The checked-in launch scripts need execute permission even when the
+# source tree was checked out with a restrictive mask.
+find "$staging" -mindepth 1 -type d -exec chmod 755 {} +
+find "$staging" -type f -name '*.sh' -exec chmod 755 {} +
+find "$staging" -type f ! -name '*.sh' -exec chmod 644 {} +
 echo "OK staged $staging"
-# .env is excluded from the archive: copy it from the old directory into staging so the path stays the same after swap; failures leave old dir and .env intact.
-if [ -f "$dir/.env" ]; then
-  as_user cp -p "$dir/.env" "$staging/.env" || { echo "FAIL env_copy $dir/.env"; exit 1; }
-  as_user chmod 600 "$staging/.env" || { echo "FAIL env_chmod $staging/.env"; exit 1; }
-  echo "OK env_kept"
-else
-  echo "OK env_absent"
-fi
-if ! command -v npm >/dev/null 2>&1; then echo "FAIL no_npm"; exit 1; fi
-if ! (cd "$staging" && as_user npm ci --omit=dev --no-audit --no-fund --loglevel=error --registry=https://registry.npmmirror.com >/dev/null); then
+if ! node -e '
+  const [major, minor] = process.versions.node.split(".").map(Number);
+  if (major < 22 || (major === 22 && minor < 18)) process.exit(1);
+' >/dev/null 2>&1; then echo "FAIL invalid_device_kit"; exit 1; fi
+
+# Recovery uses the just-verified installer and only Node built-ins.
+# It can run even if the npm registry is unavailable.
+publisher=$staging/deploy/linux/publish-kit.cjs
+node "$publisher" recover "$staging" "$dir"
+if [ "$action" = recover ]; then echo "OK done $want $dir"; exit 0; fi
+if ! command -v npm >/dev/null; then echo "FAIL no_npm"; exit 1; fi
+if ! (cd "$staging" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund --loglevel=error >/dev/null); then
   echo "FAIL npm_ci $dir"
   exit 1
 fi
 echo "OK deps"
-# Load the staged distribution as the target user. An incompatible Node,
-# missing nested module or mixed protocol must fail before the swap.
-if ! (cd "$staging" && as_user node -e '
-  const [major, minor] = process.versions.node.split(".").map(Number);
-  if (major < 22 || (major === 22 && minor < 18)) process.exit(1);
+if ! (cd "$staging" && node -e '
   require("./deploy/lib/component-update.cjs").validateRuntime(process.cwd());
   if (require("./protocol/v5.json").proto !== 5 ||
       require("./deploy/lib/contract.generated.mjs").DATA_PROTOCOL !== 5 ||
@@ -233,77 +231,41 @@ if ! (cd "$staging" && as_user node -e '
   exit 1
 fi
 echo "OK device_checked"
-# Have the new helper check the selected profile before rotating any
-# directories. Standalone bundles have no profile transaction to inspect.
-kit_extension() {
-  as_user node -e '
-    const installer = require(process.argv[1]);
-    try {
-      if (!installer.syncDeviceKit(process.argv[2], process.argv[3])) process.exitCode = 3;
-    } catch (error) {
-      console.error(installer.installError(error));
-      process.exitCode = 1;
-    }
-  ' "$1/deploy/lib/sync-profile.cjs" "$2" "$dir"
-}
-if [ -f "$staging/deploy/lib/sync-profile.cjs" ] && ! kit_extension "$staging" preflight; then
-  echo "FAIL extension_preflight"
-  exit 1
-fi
-# Atomic swap: keep the previous dir as <dir>.prev (and the one before as .prev.1), then move staging into place.
-rm -rf "$dir.prev.1"
-if [ -d "$dir.prev" ]; then mv "$dir.prev" "$dir.prev.1" || { echo "FAIL rotate_prev $dir.prev"; exit 1; }; fi
-if [ -d "$dir" ]; then
-  mv "$dir" "$dir.prev" || { echo "FAIL swap_old $dir"; exit 1; }
-fi
-if ! mv "$staging" "$dir"; then
-  echo "FAIL swap_new $dir"
-  # Swap failed: put the previous directory back.
-  if [ -d "$dir.prev" ] && [ ! -e "$dir" ]; then
-    mv "$dir.prev" "$dir" && echo "OK swap_restored"
-  fi
-  exit 1
-fi
-echo "OK swapped $dir"
-# Extension sync uses its own transaction. Restore only the kit here.
-# Running an older installer could overwrite the very local edits that
-# caused this version to stop.
-sync_exit=0
-if [ -f "$dir/deploy/lib/sync-profile.cjs" ]; then
-  if ! kit_extension "$dir" install; then
-    kit_extension "$dir" recover || sync_exit=$?
-    if [ "$sync_exit" != 0 ] && [ "$sync_exit" != 3 ]; then
-      echo "FAIL extension_recovery"
-      exit 1
-    fi
-  fi
-else
-  as_user bash "$dir/deploy/sync-extension.sh" >/dev/null || sync_exit=$?
-fi
-if [ "$sync_exit" != 0 ]; then
-  echo "FAIL extension_sync"
-  if [ -d "$dir.prev" ]; then
-    rm -rf "$dir.failed"
-    mv "$dir" "$dir.failed" || { echo "FAIL rollback_new $dir"; exit 1; }
-    mv "$dir.prev" "$dir" || { echo "FAIL rollback_old $dir"; exit 1; }
-    if [ -d "$dir.prev.1" ]; then mv "$dir.prev.1" "$dir.prev"; fi
-    echo "OK restored $dir"
-  else
-    echo "WARN no_prev_to_restore"
-  fi
-  exit 1
-fi
-echo "OK extension_synced"
+node "$publisher" install "$staging" "$dir"
 echo "DOCTOR_BEGIN"
-(cd "$dir" && as_user node "$dir/deploy/linux/device.cjs" doctor) || true
+(cd "$dir" && node "$dir/deploy/linux/device.cjs" doctor) || true
 echo "DOCTOR_END"
 echo "OK done $want $dir"
 PUSH_BODY
 printf '%s\n' "$PUSH_BODY" | tr -d '\r' >"$sh_file"
 
-step "==> 3/3 Extracting in staging, installing deps, swapping atomically, syncing extension, and running doctor as device user"
+checksum() {
+  if command -v sha256sum >/dev/null; then sha256sum <"$1" | cut -d' ' -f1
+  else shasum -a 256 <"$1" | cut -d' ' -f1; fi
+}
+runner_hash=$(checksum "$sh_file")
+archive_hash=$(checksum "$tar_file")
+[[ "$runner_hash" =~ ^[0-9a-f]{64}$ && "$archive_hash" =~ ^[0-9a-f]{64}$ ]] || die "Could not identify the upload."
+runner_length=$(wc -c <"$sh_file" | tr -d ' ')
+archive_length=$(wc -c <"$tar_file" | tr -d ' ')
+# Only validated operation arguments, lengths and computed checksums enter
+# this command. The private temporary directory belongs to this SSH session.
+command_text=$(cat <<BOOTSTRAP
+set -eu
+umask 077
+upload=\$(mktemp -d "\$HOME/.pi-remote-upload.XXXXXXXXXX")
+trap 'rm -rf -- "\$upload"' EXIT
+head -c $runner_length >"\$upload/install"
+head -c $archive_length >"\$upload/kit"
+(cd "\$upload" && printf '%s  %s\\n' $runner_hash install $archive_hash kit | sha256sum --status -c -) ||
+  { echo 'FAIL checksum'; exit 1; }
+bash "\$upload/install" '$user' '$dir' '$allow_root' '$action' <"\$upload/kit"
+BOOTSTRAP
+)
+step "==> 2/3 Sending the checked device kit to $server"
+step "==> 3/3 Checking the remote installation as the device user"
 set +e
-remote_out=$(cd "$deploy_dir" && ssh "${ssh_opts[@]}" "$server" "bash -s -- '$user' '$dir' '$allow_root'" <"$sh_file")
+remote_out=$(cat "$sh_file" "$tar_file" | (cd "$deploy_dir" && ssh -T "${ssh_opts[@]}" "$server" "$command_text"))
 remote_exit=$?
 set -e
 
@@ -319,16 +281,16 @@ while IFS= read -r line; do
     "") ;;
     DOCTOR_BEGIN) echo "  Doctor check (device.sh doctor):" && in_doctor=1 ;;
     "OK staged "*) green "  Staged and extracted: ${line#OK staged } (previous version untouched)" ;;
-    "OK perms_normalized") green "  Permissions normalized: dirs 755, scripts and executables 755, regular files 644" ;;
     "OK env_kept") green "  .env preserved with mode tightened to 600" ;;
     "OK env_absent") yellow "  No .env yet (the next steps below will generate it)" ;;
     "OK deps") green "  Dependencies installed (npm ci --omit=dev in staging)" ;;
     "OK device_checked") green "  Verified the launcher, protocol and dependencies in staging" ;;
     "FAIL invalid_device_kit") red "  The staged device kit did not load. Check Node 22.18+ and reinstall all files from one release. The previous installation is intact." ;;
-    "OK swapped "*) green "  Atomically swapped: ${line#OK swapped }; previous version kept as <dir>.prev/" ;;
-    "OK restored "*) yellow "  Extension sync failed; restored previous version: ${line#OK restored } (new version kept in <dir>.failed/)" ;;
-    "OK swap_restored") yellow "  Swap failed; previous version restored to original directory" ;;
-    "OK extension_synced") green "  Extension synced to device user's ~/.pi/agent/extensions" ;;
+    "OK swapped "*) green "  Activated ${line#OK swapped }" ;;
+    "OK restored "*) yellow "  Restored the prior installation. Kept the failed package at ${line#OK restored }" ;;
+    "OK recovered") green "  Confirmed the previously interrupted installation." ;;
+    "OK extension_synced") green "  Extension synced with the selected Pi profile." ;;
+    "WARN kept "*) yellow "  Kept a private directory for review at ${line#WARN kept }" ;;
     "OK done "*)
       rest=${line#OK done }
       done_user=${rest%% *}
@@ -340,25 +302,27 @@ while IFS= read -r line; do
     "FAIL dir_symlink "*) red "  Target directory is a symlink; refusing to write through it: ${line#FAIL dir_symlink }" ;;
     "FAIL staging "* | "FAIL staging_parent "*) red "  Failed to create staging directory: ${line#FAIL } (previous version untouched)" ;;
     "FAIL extract "*) red "  Extraction failed: ${line#FAIL extract } (previous version untouched; staging cleaned up)" ;;
-    "FAIL perms "*) red "  Permission normalization failed: ${line#FAIL perms } (previous version untouched)" ;;
-    "FAIL env_copy "* | "FAIL env_chmod "*) red "  Failed to copy/chmod .env: ${line} (previous version untouched)" ;;
-    "FAIL no_npm") red "  npm not found on server (see deploy/README.md section 3 for installing node)" ;;
-    "FAIL npm_ci "*) red "  npm ci failed: run cd ${line#FAIL npm_ci } && npm ci --omit=dev on the server for details (previous version untouched)" ;;
-    "FAIL swap_old "* | "FAIL swap_new "* | "FAIL rotate_prev "*) red "  Swap failed: ${line} (previous version remains in <dir>.prev/ or original directory)" ;;
-    "FAIL extension_preflight") red "  Pi extension check failed. Review local edits and the selected profile on the device. The previous kit was kept." ;;
-    "FAIL extension_recovery") red "  Pi extension recovery needs attention. Stop Pi, check disk space and permissions, keep the private recovery record and the .prev directory, then run deploy/sync-extension.sh in the new kit." ;;
-    "FAIL extension_sync") red "  Extension sync failed; see OK restored / WARN lines above for whether the previous version was restored" ;;
-    "WARN no_prev_to_restore") yellow "  Warning: first install has no previous version to roll back to; new version is active but extension sync failed" ;;
+    "FAIL checksum") red "  Transfer incomplete or damaged. No installer was run." ;;
+    "FAIL busy") red "  Another device deployment is running. Let it finish before retrying." ;;
+    "FAIL no_flock") red "  Install flock from util-linux on the Linux device." ;;
+    "FAIL no_npm") red "  Install npm on the device with Node 22.18 or later." ;;
+    "FAIL npm_ci "*) red "  Dependency installation failed. Check registry access and free space on the device." ;;
     FAIL*) red "  $line" ;;
     *) echo "  $line" ;;
   esac
 done <<<"$remote_out"
-[ "$remote_exit" -eq 0 ] || die "Remote step failed (see red messages above). Previous directory and .env were not overwritten with partial output."
+if [ "$remote_exit" -ne 0 ] || [ -z "$done_dir" ] || [ -z "$done_user" ]; then
+  die "Deployment was not confirmed. Check the diagnostics and use --recover if the switch was interrupted."
+fi
+if [ "$action" = recover ]; then
+  green "DONE. Checked for an unfinished device update at $done_dir."
+  exit 0
+fi
 
 d=$done_dir
 green "DONE. Kit installed on ${server} at ${d} (user ${done_user})."
 echo "Next steps (on the server as $done_user; the first two are only needed once):"
-echo "  Install pi:      npm i -g --prefix ~/.local @earendil-works/pi-coding-agent --registry=https://registry.npmmirror.com"
+echo "  Install pi:      npm i -g --prefix ~/.local @earendil-works/pi-coding-agent"
 echo "  Configure model: run ~/.local/bin/pi inside tmux, sign in or configure a model, then exit"
 echo "  Create .env:     $d/deploy/linux/device.sh init --projects <dir-allowed-for-web-sessions>"
 echo "  Pair:            web UI Devices -> Add device, then $d/deploy/linux/device.sh pair XXXX-XXXX"

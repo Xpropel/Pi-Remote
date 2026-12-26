@@ -20,12 +20,6 @@ function relayBody(name) {
   return text.slice(firstLine, end);
 }
 
-function shBodies(name) {
-  const out = {};
-  for (const m of read(name).matchAll(/^IFS= read -r -d '' (\w+)_BODY <<'\1_BODY' \|\| true\n([\s\S]*?)\n\1_BODY$/gm)) out[m[1]] = m[2];
-  return out;
-}
-
 function assertPs1Structure(name) {
   const src = read(name);
   assert.equal(src.includes("\r"), false, name + " must not contain CR");
@@ -349,90 +343,6 @@ test("deploy-relay RESTART (same body in .sh and .ps1): no || true in permission
   assert.doesNotMatch(r.stdout, /OK service_user/);
 });
 
-test("linux/push.sh: stages build then swaps atomically; keeps old version on failure", { skip: process.platform === "win32" }, (t) => {
-  const body = shBodies("linux/push.sh").PUSH;
-  assert.ok(body);
-  assert.match(body, /staging="\$\{dir\}\.new\.\$\$"/, "must unpack to separate staging dir");
-  assert.match(body, /as_user tar -xf - -C "\$staging"/, "must not unpack directly into live dir");
-  assert.doesNotMatch(body, /as_user tar -xf - -C "\$dir"/, "must not unpack in place");
-  assert.match(body, /npm ci/, "install dependencies in staging dir");
-  assert.match(body, /mv "\$dir" "\$dir\.prev"/, "keep old version before swap");
-  assert.match(body, /mv "\$staging" "\$dir"/, "rename staging dir into place atomically");
-  assert.match(body, /trap 'rm -f "\$tar_in"; rm -rf "\$staging"' EXIT/, "clean up staging dir on failure");
-
-  const dir = makeTemp(t, "pi-push-body-");
-  const home = path.join(dir, "home");
-  fs.mkdirSync(home);
-  const target = path.join(home, "pi-remote");
-  fs.mkdirSync(path.join(target, "deploy"), { recursive: true });
-  fs.writeFileSync(path.join(target, "version.txt"), "old\n");
-  fs.writeFileSync(path.join(target, ".env"), "PI_REMOTE_RELAY=ws://old\n");
-  fs.chmodSync(path.join(target, ".env"), 0o644);
-  writeExec(path.join(target, "deploy", "sync-extension.sh"), "#!/bin/sh\nexit 0\n");
-
-  const kit = path.join(dir, "kit");
-  fs.mkdirSync(path.join(kit, "deploy", "linux"), { recursive: true });
-  fs.writeFileSync(path.join(kit, "version.txt"), "new\n");
-  fs.writeFileSync(path.join(kit, "package.json"), "{}\n");
-  fs.writeFileSync(path.join(kit, "package-lock.json"), "{}\n");
-  writeExec(path.join(kit, "deploy", "sync-extension.sh"), "#!/bin/sh\nexit 0\n");
-  fs.writeFileSync(path.join(kit, "deploy", "linux", "device.cjs"), "// stub\n");
-  const tarPath = path.join(home, "pi-remote-device-kit.tar");
-  const tar = spawnSync("tar", ["-cf", tarPath, "-C", kit, "."], { encoding: "utf8" });
-  assert.equal(tar.status, 0, tar.stderr);
-
-  const bin = makeBin(dir, {
-    npm: '#!/bin/sh\nif [ "${FAIL_NPM:-0}" = 1 ]; then exit 1; fi\nexit 0\n',
-    node: "#!/bin/sh\nexit 0\n",
-  });
-  const user = os.userInfo().username;
-  // Also verifies rejecting root by default when non-root; pass --allow-root equivalent when CI runs as root
-  const allowRoot = user === "root" ? "1" : "0";
-  const env = {
-    ...process.env,
-    HOME: home,
-    PATH: bin + path.delimiter + process.env.PATH,
-    FAIL_NPM: "0",
-  };
-
-  // Success: live dir swapped wholesale, previous kept in .prev/, .env preserved and tightened to 600
-  let r = runBody(body, env, [user, target, allowRoot]);
-  assert.equal(r.status, 0, r.stderr + r.stdout);
-  assert.equal(fs.readFileSync(path.join(target, "version.txt"), "utf8"), "new\n");
-  assert.equal(fs.readFileSync(path.join(target, ".env"), "utf8"), "PI_REMOTE_RELAY=ws://old\n");
-  assert.equal((fs.statSync(path.join(target, ".env")).mode & 0o777).toString(8), "600");
-  assert.equal(fs.readFileSync(path.join(home, "pi-remote.prev", "version.txt"), "utf8"), "old\n");
-  assert.match(r.stdout, /OK swapped /);
-  assert.match(r.stdout, /OK done /);
-
-  // npm failure: old dir untouched, never mixed
-  fs.rmSync(path.join(home, "pi-remote.prev"), { recursive: true, force: true });
-  fs.rmSync(path.join(target, "version.txt"));
-  fs.writeFileSync(path.join(target, "version.txt"), "old\n");
-  fs.chmodSync(path.join(target, ".env"), 0o644);
-  // Previous PUSH_BODY EXIT trap deleted the tar in $HOME, so repack before rerunning
-  const tar2 = spawnSync("tar", ["-cf", tarPath, "-C", kit, "."], { encoding: "utf8" });
-  assert.equal(tar2.status, 0, tar2.stderr);
-  r = runBody(body, { ...env, FAIL_NPM: "1" }, [user, target, allowRoot]);
-  assert.notEqual(r.status, 0);
-  assert.equal(fs.readFileSync(path.join(target, "version.txt"), "utf8"), "old\n", "old version must remain on failure");
-  assert.equal(fs.existsSync(path.join(home, "pi-remote.prev")), false, "must not swap on failure");
-  assert.equal((fs.statSync(path.join(target, ".env")).mode & 0o777).toString(8), "644", "must not modify old .env on failure");
-  assert.match(r.stdout, /FAIL npm_ci /);
-  assert.deepEqual(fs.readdirSync(home).filter((n) => n.startsWith("pi-remote.new.")), [], "staging dir must be cleaned up");
-
-  // Extension sync runs last after swap: failure must restore previous kit rather than leaving new one live
-  writeExec(path.join(kit, "deploy", "sync-extension.sh"), "#!/bin/sh\nexit 1\n");
-  const tar3 = spawnSync("tar", ["-cf", tarPath, "-C", kit, "."], { encoding: "utf8" });
-  assert.equal(tar3.status, 0, tar3.stderr);
-  r = runBody(body, { ...env, FAIL_NPM: "0" }, [user, target, allowRoot]);
-  assert.notEqual(r.status, 0);
-  assert.match(r.stdout, /FAIL extension_sync/);
-  assert.match(r.stdout, /OK restored /);
-  assert.equal(fs.readFileSync(path.join(target, "version.txt"), "utf8"), "old\n", "extension failure must restore old version");
-  assert.equal(fs.readFileSync(path.join(home, "pi-remote.failed", "version.txt"), "utf8"), "new\n", "new version kept in .failed/");
-});
-
 test("deploy-relay normalizes only staged code and leaves dependencies and other files untouched", { skip: process.platform === "win32" }, (t) => {
   const prepare = relayBody("prepare_code");
   const body = relayBody("restart_release");
@@ -512,71 +422,4 @@ test("deploy-relay normalizes only staged code and leaves dependencies and other
   assert.equal(mode(dataFile) & 0o077, 0, "data/ stays locked down (no group/other access)");
   assert.equal(mode(cfg), 0o640, "config.json is still re-tightened to 640 by its dedicated step");
   assert.equal(mode(envFile), 0o600, "env file still ends at 600");
-});
-
-test("linux/push.sh PUSH: a kit packed with 600/700 modes is normalized on install", { skip: process.platform === "win32" }, (t) => {
-  const body = shBodies("linux/push.sh").PUSH;
-  assert.ok(body);
-  assert.match(body, /OK perms_normalized/, "PUSH must normalize modes after extraction");
-  assert.match(body, /FAIL perms /, "normalization failure must abort before the swap");
-
-  const mode = (p) => fs.statSync(p).mode & 0o777;
-  const dir = makeTemp(t, "pi-push-norm-");
-  const home = path.join(dir, "home");
-  fs.mkdirSync(home);
-  const target = path.join(home, "pi-remote");
-  fs.mkdirSync(target, { recursive: true });
-  fs.writeFileSync(path.join(target, "version.txt"), "old\n");
-  fs.writeFileSync(path.join(target, ".env"), "PI_REMOTE_RELAY=ws://old\n");
-
-  // Build the kit, then squeeze every file to 600 and every dir to 700,
-  // like a tar packed from a macOS working copy.
-  const kit = path.join(dir, "kit");
-  const kitFile = (rel, text) => {
-    const p = path.join(kit, rel);
-    fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.writeFileSync(p, text);
-    return p;
-  };
-  kitFile("version.txt", "new\n");
-  kitFile("package.json", "{}\n");
-  kitFile("package-lock.json", "{}\n");
-  kitFile(".env.example", "PI_REMOTE_RELAY=\n");
-  kitFile(path.join("protocol", "v4.json"), "{}\n");
-  kitFile(path.join("extension", "pi-remote-sync.ts"), "// ext\n");
-  kitFile(path.join("deploy", "attach.cjs"), "// attach\n");
-  kitFile(path.join("deploy", "session-library.cjs"), "// lib\n");
-  kitFile(path.join("deploy", "attach.sh"), "#!/bin/sh\nexit 0\n");
-  kitFile(path.join("deploy", "start-pi.sh"), "#!/bin/sh\nexit 0\n");
-  kitFile(path.join("deploy", "sync-extension.sh"), "#!/bin/sh\nexit 0\n");
-  kitFile(path.join("deploy", "linux", "device.cjs"), "// stub\n");
-  kitFile(path.join("deploy", "linux", "device.sh"), "#!/bin/sh\nexit 0\n");
-  for (const rel of fs.readdirSync(kit, { recursive: true })) {
-    const p = path.join(kit, rel);
-    if (fs.statSync(p).isDirectory()) fs.chmodSync(p, 0o700);
-    else fs.chmodSync(p, 0o600);
-  }
-  const tarPath = path.join(home, "pi-remote-device-kit.tar");
-  const tar = spawnSync("tar", ["-cf", tarPath, "-C", kit, "."], { encoding: "utf8" });
-  assert.equal(tar.status, 0, tar.stderr);
-
-  const bin = makeBin(dir, {
-    npm: "#!/bin/sh\nexit 0\n",
-    node: "#!/bin/sh\nexit 0\n",
-  });
-  const user = os.userInfo().username;
-  const allowRoot = user === "root" ? "1" : "0";
-  const env = { ...process.env, HOME: home, PATH: bin + path.delimiter + process.env.PATH };
-  const r = runBody(body, env, [user, target, allowRoot]);
-  assert.equal(r.status, 0, r.stderr + r.stdout);
-  assert.match(r.stdout, /OK perms_normalized/);
-  assert.equal(fs.readFileSync(path.join(target, "version.txt"), "utf8"), "new\n");
-  assert.equal(mode(path.join(target, "package.json")), 0o644, "plain files land 644");
-  assert.equal(mode(path.join(target, "deploy", "attach.cjs")), 0o644);
-  assert.equal(mode(path.join(target, "deploy")), 0o755, "dirs land 755");
-  assert.equal(mode(path.join(target, "deploy", "linux")), 0o755);
-  assert.equal(mode(path.join(target, "deploy", "attach.sh")), 0o755, "shell entry points land executable");
-  assert.equal(mode(path.join(target, "deploy", "start-pi.sh")), 0o755);
-  assert.equal(mode(path.join(target, "deploy", "linux", "device.sh")), 0o755);
-  assert.equal(mode(path.join(target, ".env")), 0o600, ".env is copied in after normalization and stays 600");
 });

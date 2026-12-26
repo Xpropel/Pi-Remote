@@ -123,7 +123,9 @@ function syncProfile({ root = path.resolve(__dirname, "../.."), env = process.en
   const plan = planAutoProfile(config);
   let state = extensionStatus(source, dest);
   if (checkPreviousKit && state.problem && !state.record) {
-    const previous = path.join(root + ".prev", "extension", "pi-remote-sync.ts");
+    // The registering launcher and the active profile can still be from
+    // the previous kit until both publications have been confirmed.
+    const previous = path.join(root + ".releases", "pending", "before", "extension", "pi-remote-sync.ts");
     if (fs.lstatSync(previous, { throwIfNoEntry: false })?.isFile()) {
       const installed = extensionStatus(previous, dest);
       if (installed.current && !installed.linked) state = { ...installed, source: state.source };
