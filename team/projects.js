@@ -146,12 +146,26 @@ class Projects extends Membership {
   }
 
   start(actor, project, body) {
-    exact(body, ["title"]);
-    const id = opaqueId(), title = text(body.title, 120);
+    exact(body, ["title", "request"]);
+    const request = body.request;
+    check(request === undefined || (typeof request === "string" && /^[A-Za-z0-9_-]{16,90}$/.test(request)));
+    const title = text(body.title, 120);
     return this.db.write(() => {
-      this.project(actor, project, "launch");
+      const current = this.project(actor, project, "launch");
+      if (request) {
+        const prior = this.db.one(`SELECT r.member_rev,r.project_rev,t.id,t.project,t.title,t.deleted
+          FROM thread_requests r JOIN threads t ON t.id=r.thread WHERE r.member=? AND r.request=?`, actor.id, request);
+        if (prior) {
+          check(prior.deleted == null && prior.project === project && prior.title === title &&
+            prior.member_rev === actor.revision && prior.project_rev === current.revision, "conflict", 409);
+          return { id: prior.id, title };
+        }
+      }
+      const id = opaqueId();
       const now = Date.now();
       this.db.run("INSERT INTO threads(id,project,title,created,updated) VALUES(?,?,?,?,?)", id, project, title, now, now);
+      if (request) this.db.run("INSERT INTO thread_requests(member,request,member_rev,project_rev,thread) VALUES(?,?,?,?,?)",
+        actor.id, request, actor.revision, current.revision, id);
       this.db.audit(actor.id, "create_session", id);
       return { id, title };
     });

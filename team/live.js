@@ -76,7 +76,7 @@ class TeamLive {
               }
               peer = { socket: ws, host, instance, offer: null, job: null };
               this.hosts.set(host.id, peer);
-              send(ws, { type: "ready", project: host.id, revision: host.revision });
+              send(ws, { type: "ready", project: host.id, revision: host.revision, stopReason: true });
               this.policy();
               this.refresh(host.id);
             } else {
@@ -197,11 +197,11 @@ class TeamLive {
         if (job) this.delta(job, frame.text);
         return;
       }
-      exact(frame, ["type","id","state","text"]);
+      exact(frame, ["type","id","state","text","stopReason"]);
       check(frame.type === "result");
       if (!peer.failedTurn) {
         try {
-          this.store.finish(host, peer.job, frame.state, frame.text);
+          this.store.finish(host, peer.job, frame.state, frame.text, frame.stopReason);
         } catch (err) {
           if (!(err instanceof TeamError)) throw err;
           try { this.store.finish(host, peer.job, "failed"); } catch { /* already closed out */ }

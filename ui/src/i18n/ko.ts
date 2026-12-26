@@ -6,6 +6,7 @@ export const KO: Record<string, string> = {
   "My active tasks": "내 진행 중인 작업",
   "Review requests": "검토 요청",
   "Task history": "작업 기록",
+  "Continue the previous answer from where it stopped.": "이전 답변이 끊긴 부분부터 계속해 주세요.",
   "Account enabled": "계정 활성화",
   "Connection lost. Reconnecting to your team…": "연결이 끊어졌습니다. 팀에 다시 연결하는 중…",
   "This includes work the member approved for others. A stop request cannot undo work already performed.": "다른 멤버를 위해 승인한 작업도 포함됩니다. 중지 요청으로 이미 실행된 작업을 취소할 수 없습니다.",

@@ -66,6 +66,21 @@ const schema = `
   PRAGMA user_version=1;
 `;
 
+// Kept separate so new teams and a v1 upgrade use the very same DDL.
+// DDL, the supporting indexes and user_version commit as a unit.
+const version2 = `
+  CREATE TABLE thread_requests(
+    member TEXT NOT NULL REFERENCES members(id), request TEXT NOT NULL, member_rev INTEGER NOT NULL,
+    project_rev INTEGER NOT NULL, thread TEXT NOT NULL UNIQUE REFERENCES threads(id),
+    PRIMARY KEY(member, request)
+  ) STRICT;
+  ALTER TABLE messages ADD COLUMN stop_reason TEXT CHECK(stop_reason='length');
+  CREATE INDEX approval_page ON jobs(project,project_rev,seq) WHERE state='approval';
+  CREATE INDEX history_page ON jobs(project,member,member_rev,project_rev,seq)
+    WHERE state IN ('interrupted','failed','rejected','missed');
+  PRAGMA user_version=2;
+`;
+
 function privateDir(folder) {
   const absolute = path.resolve(folder);
   fs.mkdirSync(absolute, { recursive: true, mode: 0o700 });
@@ -129,7 +144,7 @@ function createTeam(dir, name, adminName) {
   const db = new TeamDatabase(file);
   try {
     db.write(() => {
-      db.db.exec(schema);
+      db.db.exec(schema + version2);
       db.run("INSERT INTO team VALUES(1,?,?,1)", teamId, title);
       db.run("INSERT INTO members VALUES(?,?,?,'admin',1,1,?,?)", member, owner, identity(owner), digest(key), Date.now());
       db.audit(null, "initialize", member);
@@ -138,14 +153,19 @@ function createTeam(dir, name, adminName) {
   } finally { db.close(); }
 }
 
-function openTeam(dir) {
+function openTeam(dir, { migrate = true } = {}) {
   const file = databaseFile(dir);
   check(fs.existsSync(file), "not_initialized");
   const stat = fs.lstatSync(file);
   check(stat.isFile() && stat.nlink === 1 && (process.platform === "win32" || (stat.uid === process.getuid() && !(stat.mode & 0o077))), "unsafe_database");
   const db = new TeamDatabase(file);
   try {
-    check(db.one("PRAGMA user_version").user_version === 1 && db.team(), "unsupported_database");
+    const version = () => db.one("PRAGMA user_version").user_version;
+    check([1, 2].includes(version()) && db.team(), "unsupported_database");
+    if (migrate && version() === 1) db.write(() => {
+      if (version() === 1) db.db.exec(version2);
+      check(version() === 2, "unsupported_database");
+    });
     return db;
   } catch (error) {
     db.close();
@@ -155,7 +175,7 @@ function openTeam(dir) {
 
 async function backupTeam(dir, dest) {
   outsideWeb(fs.realpathSync(path.dirname(dest)));
-  const db = openTeam(dir);
+  const db = openTeam(dir, { migrate: false });
   try {
     check(!fs.existsSync(dest), "output_exists");
     fs.closeSync(fs.openSync(dest, "wx", 0o600));
@@ -189,6 +209,7 @@ async function restoreTeam(dir, src, adminName) {
         const owner = db.one("SELECT id FROM members WHERE login=? AND role='admin' AND active=1 AND key_hash IS NOT NULL", identity(adminName));
         check(owner, "missing", 404);
         db.run("UPDATE team SET id=?, version=version+1", id);
+        db.run("DELETE FROM thread_requests");
         db.run("DELETE FROM logins");
         db.run("DELETE FROM invitations");
         db.run("DELETE FROM grants");

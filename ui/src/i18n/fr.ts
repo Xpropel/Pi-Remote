@@ -6,6 +6,7 @@ export const FR: Record<string, string> = {
   "My active tasks": "Mes tâches actives",
   "Review requests": "Demandes à examiner",
   "Task history": "Historique des tâches",
+  "Continue the previous answer from where it stopped.": "Reprends la réponse précédente là où elle s’est interrompue.",
   "Account enabled": "Compte actif",
   "Connection lost. Reconnecting to your team…": "Connexion perdue. Reconnexion à l’équipe…",
   "This includes work the member approved for others. A stop request cannot undo work already performed.": "Le décompte inclut les tâches approuvées pour d’autres. L’arrêt ne peut pas annuler les actions déjà effectuées.",

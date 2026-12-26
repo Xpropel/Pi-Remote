@@ -1,7 +1,7 @@
 // One instance per authenticated TeamClient. No browser storage, cross-tab
 // replication or offline sender. A retry of the same input keeps its request ID.
 export type TeamDraft = {
-  message: string; due: string; scheduled: boolean; request?: string; busy?: boolean
+  message: string; due: string; scheduled: boolean; occurrence?: string; submittedDue?: number; request?: string; busy?: boolean
 }
 const empty: TeamDraft = { message: "", due: "", scheduled: false }
 

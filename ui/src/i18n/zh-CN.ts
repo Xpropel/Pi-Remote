@@ -6,6 +6,7 @@ export const ZH_CN: Record<string, string> = {
   "My active tasks": "我的进行中任务",
   "Review requests": "待我审批",
   "Task history": "任务历史",
+  "Continue the previous answer from where it stopped.": "请从上次回答中断的地方继续。",
   "Account enabled": "启用账号",
   "Connection lost. Reconnecting to your team…": "连接已断开，正在重新连接团队…",
   "This includes work the member approved for others. A stop request cannot undo work already performed.": "包含这位成员为他人审批的任务。请求停止无法撤销已执行的操作。",

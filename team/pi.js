@@ -216,11 +216,11 @@ function preparePi(dir, selected) {
 function runPi({ args, dir, provider, model }, job, onText, signal) {
   return new Promise(resolve => {
     const proc = spawn(process.execPath, args, piOptions(dir));
-    let answer, result, stopTimer, size = 0;
+    let answer, result, stopTimer, cutoff = false, size = 0;
     const rpc = body => proc.stdin.write(JSON.stringify(body) + "\n");
     const finish = (state, text) => {
       if (result) return;
-      result = { state, text };
+      result = { state, text, ...(state === "done" && cutoff ? { stopReason: "length" } : {}) };
       if (state !== "done") {
         if (proc.stdin.writable) rpc({ type: "abort" });
         proc.kill("SIGTERM");
@@ -266,6 +266,7 @@ function runPi({ args, dir, provider, model }, job, onText, signal) {
       if (event.type === "message_end" && event.message?.role === "assistant") {
         const { stopReason, content } = event.message;
         if (!["stop","length"].includes(stopReason) || !Array.isArray(content)) return finish("failed");
+        cutoff = stopReason === "length";
         answer = content.filter(c => c.type === "text").map(c => c.text).join("");
       }
       if (event.type === "agent_settled") {

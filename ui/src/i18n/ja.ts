@@ -6,6 +6,7 @@ export const JA: Record<string, string> = {
   "My active tasks": "自分の進行中のタスク",
   "Review requests": "承認待ちの依頼",
   "Task history": "タスク履歴",
+  "Continue the previous answer from where it stopped.": "前の回答が途切れたところから続けてください。",
   "Account enabled": "アカウントを有効にする",
   "Connection lost. Reconnecting to your team…": "接続が切れました。チームに再接続しています…",
   "This includes work the member approved for others. A stop request cannot undo work already performed.": "他の人のために承認した作業も含みます。停止を要求しても実行済みの操作は取り消せません。",

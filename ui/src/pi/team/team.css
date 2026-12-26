@@ -74,7 +74,7 @@
 .pt-stack.compact, .pt-field { gap: 7px; }
 .pt-field { font-size: 13px; font-weight: 560; }
 .pt-field small { font-weight: 400; }
-.pt-field > input, .pt-credential {
+.pt-field > input, .pt-field > select, .pt-credential {
   display: flex;
   align-items: center;
   background: var(--cw-bg);
@@ -91,7 +91,7 @@
 }
 .pt-credential { padding-right: 4px; }
 .pt-credential input { background: transparent; border: 0; padding: 0; min-width: 0; width: 100%; height: 42px; outline: none; }
-.pt-field > input:focus, .pt-credential:focus-within, .pt-compose-box:focus-within {
+.pt-field > input:focus, .pt-field > select:focus, .pt-credential:focus-within, .pt-compose-box:focus-within {
   border-color: var(--pt-brand);
   box-shadow: 0 0 0 3px var(--pt-tint);
 }
@@ -322,7 +322,7 @@
   box-shadow: var(--cw-pi-shadow-dock);
   padding: 8px 9px;
 }
-.pt-compose-box .pt-field { padding: 5px 9px; }
+.pt-compose-box > .pt-field { padding: 5px 9px; }
 .pt-compose-row { display: flex; align-items: flex-end; gap: 4px; min-width: 0; }
 .pt-compose-row textarea {
   margin: 0;

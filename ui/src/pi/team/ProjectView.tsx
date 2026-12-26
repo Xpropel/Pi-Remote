@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react"
 import { Check, Clock3, MessageSquare, Plus, X } from "lucide-react"
 import { t } from "@/i18n/index"
+import { newCid } from "@/relay/protocol"
 import { FileTypeIcon } from "@/components/kit"
 import { fileKindOf } from "@/components/kit/diff/shared"
 import { PiTranscriptActionsContext, type PiTranscriptActions } from "@/components/pi/conversation/actions"
@@ -106,7 +107,10 @@ export function ProjectView({ client, project, channel, phone, thread, select }:
   }, [data?.files])
   const selected = data?.threads.find(item => item.id === thread)
   const count = data?.pendingTotal ?? data?.pending.length ?? 0
-  const close = () => { show(undefined); setTitle(""); setFailure("") }
+  // An uncertain response leaves the request attached to this dialog.
+  // Submitting an unchanged title retries the original creation.
+  const creation = useRef<{ path: string; title: string; request: string } | null>(null)
+  const close = () => { creation.current = null; show(undefined); setTitle(""); setFailure("") }
   useEffect(() => {
     if (data && generation === channel.revision && thread && !selected) select("")
   }, [data, thread, selected, select, generation, channel.revision])
@@ -115,7 +119,11 @@ export function ProjectView({ client, project, channel, phone, thread, select }:
     if (!title.trim() || busy) return
     setBusy(true)
     try {
-      const item = await client.call<{ id: string }>(path + "/sessions", { title: title.trim() })
+      const name = title.trim()
+      if (creation.current?.path !== path || creation.current.title !== name) {
+        creation.current = { path, title: name, request: newCid() }
+      }
+      const item = await client.call<{ id: string }>(path + "/sessions", { title: name, request: creation.current.request })
       close()
       channel.refresh()
       select(item.id)
@@ -178,7 +186,7 @@ export function ProjectView({ client, project, channel, phone, thread, select }:
       {panel === "create" && (
         <Dialog title={t("New session")} close={close} busy={busy}>
           <form className="pt-stack" onSubmit={e => void create(e)}>
-            <label className="pt-field">{t("Session title")}<input autoFocus value={title} maxLength={120} required onChange={e => setTitle(e.target.value)} /></label>
+            <label className="pt-field">{t("Session title")}<input autoFocus value={title} disabled={busy} maxLength={120} required onChange={e => setTitle(e.target.value)} /></label>
             <p>{t("Everyone with access to this project can read this conversation.")}</p>
             {failure && <p className="pt-error" role="alert">{failure}</p>}
             <button type="submit" className="pt-action primary" disabled={!title.trim() || busy}>{t("Create session")}</button>

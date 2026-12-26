@@ -156,7 +156,7 @@ function startHost({ dir, model, log = () => {}, execute, onStop = () => {} }) {
     const socket = connection = new WebSocket(base.replace(/^http/, "ws") + "/team/v1/host", {
       handshakeTimeout: 10_000, perMessageDeflate: false, maxPayload: 1024 * 1024, followRedirects: false,
     });
-    let phase = "hello", revision, offered, lastPing = Date.now();
+    let phase = "hello", revision, offered, reportsCutoff = false, lastPing = Date.now();
     const heartbeat = setInterval(() => {
       if (Date.now() - lastPing > 70_000) socket.terminate();
     }, 20_000);
@@ -178,6 +178,7 @@ function startHost({ dir, model, log = () => {}, execute, onStop = () => {} }) {
         if (phase === "auth") {
           check(frame.type === "ready" && frame.project === config.project && Number.isSafeInteger(frame.revision));
           revision = frame.revision;
+          reportsCutoff = frame.stopReason === true;
           phase = "idle";
           backoff = 500;
           log("online");
@@ -220,7 +221,8 @@ function startHost({ dir, model, log = () => {}, execute, onStop = () => {} }) {
             }
             phase = "idle";
             if (result.state === "failed") log(failedLocal ? "turn_failed: response_too_large" : "turn_failed");
-            send({ type: "result", id: frame.id, state: result.state, text: result.text });
+            send({ type: "result", id: frame.id, state: result.state, text: result.text,
+              ...(reportsCutoff && result.state === "done" && result.stopReason === "length" ? { stopReason: "length" } : {}) });
           });
           turn = { controller, work };
         } else {

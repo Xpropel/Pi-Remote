@@ -40,8 +40,9 @@ function live(db, job) {
 class TeamStore extends Projects {
   history(actor, id, before = Number.MAX_SAFE_INTEGER) {
     const { thread } = this.thread(actor, id);
-    const rows = this.db.all(`SELECT seq,role,author,body,created,job FROM messages
+    const rows = this.db.all(`SELECT seq,role,author,body,created,job,stop_reason AS stopReason FROM messages
       WHERE thread=? AND seq<? ORDER BY seq DESC LIMIT 41`, id, before);
+    for (const row of rows) if (row.stopReason == null) delete row.stopReason;
     const more = rows.length > 40;
     if (more) rows.pop();
     const running = this.db.one("SELECT id FROM jobs WHERE thread=? AND state='running'", id);
@@ -218,15 +219,17 @@ class TeamStore extends Projects {
     return job && this.validHost(host) && live(this.db, job) ? job : null;
   }
 
-  finish(host, id, state, response) {
+  finish(host, id, state, response, stopReason) {
     check(["done","failed","interrupted"].includes(state));
+    check(stopReason === undefined || (state === "done" && stopReason === "length"));
     return this.db.write(() => {
       const job = this.running(host, id);
       if (!job) return false;
       const now = Date.now();
       if (state === "done") {
         check(typeof response === "string" && response.trim() && Buffer.byteLength(response) <= RESPONSE_BYTES, "bad_message");
-        this.db.run("INSERT INTO messages(thread,job,role,author,body,created) VALUES(?,?,'assistant','Pi',?,?)", job.thread, id, response, now);
+        this.db.run("INSERT INTO messages(thread,job,role,author,body,created,stop_reason) VALUES(?,?,'assistant','Pi',?,?,?)",
+          job.thread, id, response, now, stopReason ?? null);
         this.db.run("UPDATE threads SET updated=? WHERE id=?", now, job.thread);
       }
       this.db.run("UPDATE jobs SET state=?,prompt=CASE WHEN ?='done' THEN '' ELSE prompt END WHERE id=?", state, state, id);

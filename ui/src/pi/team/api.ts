@@ -27,7 +27,7 @@ export type Overview = {
 }
 export type History = {
   thread: { id: string; title: string; project: string }
-  messages: { seq: number; role: "user" | "assistant"; author: string; body: string; created: number; job: string }[]
+  messages: { seq: number; role: "user" | "assistant"; author: string; body: string; created: number; job: string; stopReason?: "length" }[]
   more: boolean; running: string | null
 }
 

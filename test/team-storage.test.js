@@ -160,3 +160,73 @@ test("database rejects hardlinked databases and backups on open/restore and acce
   await assert.rejects(() => restoreTeam(join(setup.root, "restored-link"), copy, "Owner"), { code: "unsafe_database" });
   fs.unlinkSync(copyLink);
 });
+
+test("migrating v1 preserves messages and a backup does not silently upgrade its source", async t => {
+  const f = await service(t);
+  const p = await f.project("Old host");
+  const {id} = await f.owner.call("projects/"+p.id+"/sessions",{title:"Before"});
+  const h = await f.connect(p.key,true);
+  const job = await f.owner.call("sessions/"+id+"/messages",{request:randomUUID(),message:"old message"});
+  await h.wait("offer");
+  h.send({type:"claim",id:job.id});
+  await h.wait("run");
+  h.send({type:"result",id:job.id,state:"done",text:"old reply"});
+  const deadline = Date.now() + 5000;
+  while ((await f.owner.call("sessions/"+id)).messages.length < 2) {
+    assert(Date.now() < deadline);
+    await new Promise(resolve => setTimeout(resolve,15));
+  }
+  const dir = join(f.root,"legacy");
+  fs.mkdirSync(dir, {mode:0o700});
+  await backupTeam(f.dir,join(dir,"team.sqlite"));
+  const db = openTeam(dir);
+  try {
+    db.db.exec("DROP TABLE thread_requests; ALTER TABLE messages DROP COLUMN stop_reason; DROP INDEX approval_page; DROP INDEX history_page; PRAGMA user_version=1;");
+  } finally { db.close(); }
+  const dest = join(f.root,"before-upgrade.sqlite");
+  await backupTeam(dir,dest);
+  const original = openTeam(dir,{migrate:false});
+  try {
+    assert.equal(original.one("PRAGMA user_version").user_version,1);
+    // Force a DDL failure midway. The partial migration must roll back.
+    original.db.exec("CREATE INDEX approval_page ON jobs(state)");
+  } finally { original.close(); }
+  assert.throws(()=>openTeam(dir),/already exists/);
+  const rolledBack = openTeam(dir,{migrate:false});
+  try {
+    assert.equal(rolledBack.one("PRAGMA user_version").user_version,1);
+    assert(!rolledBack.one("SELECT 1 FROM sqlite_master WHERE name='thread_requests'"));
+    rolledBack.db.exec("DROP INDEX approval_page");
+  } finally { rolledBack.close(); }
+  const upgraded = openTeam(dir);
+  try {
+    assert.equal(upgraded.one("PRAGMA user_version").user_version,2);
+    const store = new TeamStore(upgraded);
+    const owner = store.session(store.login({key:f.first.key}).session);
+    assert.deepEqual(store.history(owner,id).messages.map(m=>m.body),["old message","old reply"]);
+    const req = {title:"After",request:randomUUID()};
+    assert.equal(store.start(owner,p.id,req).id,store.start(owner,p.id,req).id);
+  } finally { upgraded.close(); }
+  const restoredDir = join(f.root,"restore-legacy");
+  await restoreTeam(restoredDir,dest,"Owner");
+  const restored = openTeam(restoredDir);
+  try { assert.equal(restored.one("SELECT count(*) AS n FROM messages").n,2); }
+  finally { restored.close(); }
+});
+
+test("thread creation retries survive restarts without merging intentional duplicates or resurrecting deleted sessions", async t => {
+  const setup = fixture(t);
+  const f = await service(t,setup);
+  const p = await f.project("One");
+  const dest = "projects/"+p.id+"/sessions";
+  const body = {title:"Repeat",request:randomUUID()};
+  const first = await f.owner.call(dest,body);
+  await f.app.close();
+  const g = await service(t,setup);
+  assert.deepEqual(await g.owner.call(dest,body),first);
+  await g.owner.call(dest,{...body,title:"Another"},409);
+  assert.notEqual((await g.owner.call(dest,{...body,request:randomUUID()})).id,first.id);
+  await g.owner.call("sessions/"+first.id,{proof:g.owner.key},200,"DELETE");
+  await g.owner.call(dest,body,409);
+  assert.equal((await g.owner.call("projects/"+p.id)).threads.length,1);
+});

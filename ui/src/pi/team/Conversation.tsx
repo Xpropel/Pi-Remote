@@ -3,6 +3,7 @@ import { ArrowUp, Clock3, Trash2 } from "lucide-react"
 import { PiProse, PiUserTurn } from "@/components/pi/conversation"
 import { t } from "@/i18n/index"
 import { newCid } from "@/relay/protocol"
+import { localScheduleTimes, utcOffset } from "@/relay/schedule"
 import { describe, has, type Granted, type History, type Pending, type TeamClient } from "./api"
 import { Dialog, KeyField } from "./controls"
 import { taskNames } from "./labels"
@@ -44,7 +45,8 @@ export function Conversation({ client, project, channel, session, tasks, work, c
       {error ? <button className="pt-link" onClick={channel.refresh}>{error} · {t("Retry")}</button>
         : data ? <Transcript client={client} path={path} data={data} channel={channel} /> : <div />}
       {has(project.bits, "prompt") ? (
-        <Composer client={client} project={project} path={path} tasks={tasks} refresh={channel.refresh} />
+        <Composer client={client} project={project} path={path} tasks={tasks} refresh={channel.refresh}
+          cutoff={!data?.running && data?.messages.at(-1)?.stopReason === "length"} />
       ) : <div className="pt-readonly">{t("Read only. Ask an administrator for permission to send messages.")}</div>}
       {confirm && (
         <Dialog title={t("Delete session")} busy={busy} close={() => { setConfirm(false); setProof(""); setFailure("") }}>
@@ -200,6 +202,7 @@ function Transcript({ client, path, data, channel }: { client: TeamClient; path:
       <small><bdi>{item.author}</bdi> · {new Date(item.created).toLocaleString()}</small>
       {item.role === "user" ? <PiUserTurn item={{ kind: "user", key: String(item.seq), text: item.body, images: [] }} />
         : <PiProse markdown={item.body} />}
+      {item.stopReason === "length" && <small role="status">{t("Length limit reached; reply was truncated")}</small>}
     </article>
   )
   return (
@@ -232,17 +235,19 @@ function Transcript({ client, path, data, channel }: { client: TeamClient; path:
   )
 }
 
-function Composer({ client, path, project, tasks, refresh }: {
-  client: TeamClient; path: string; project: Granted; tasks: Pending[]; refresh: () => void
+function Composer({ client, path, project, tasks, refresh, cutoff }: {
+  client: TeamClient; path: string; project: Granted; tasks: Pending[]; refresh: () => void; cutoff: boolean
 }) {
   const { drafts } = client
   const draft = useSyncExternalStore(drafts.subscribe, () => drafts.get(path))
-  const { message, scheduled, due, busy } = draft
+  const { message, scheduled, due, busy, occurrence = "" } = draft
+  const times = scheduled && due ? localScheduleTimes(due) : []
+  const instant = times.length === 1 ? times[0] : times.find(at => String(at) === occurrence)
   const [error, setError] = useState("")
   const input = useRef<HTMLTextAreaElement>(null)
   const change = (patch: Partial<typeof draft>) => {
     setError("")
-    drafts.put(project.id, path, { ...draft, ...patch, request: undefined })
+    drafts.put(project.id, path, { ...draft, ...patch, request: undefined, submittedDue: undefined })
   }
   const submit = async (event: FormEvent) => {
     event.preventDefault()
@@ -252,10 +257,15 @@ function Composer({ client, path, project, tasks, refresh }: {
       setError(t("Enter a message of up to 32 KB."))
       return
     }
-    const date = scheduled ? new Date(due).getTime() : undefined
-    if (scheduled && (!date || (date <= Date.now() && !draft.request))) { setError(t("Choose a time in the future.")); return }
+    // Never reinterpret an uncertain request if the device changed time zones.
+    const date = scheduled ? draft.submittedDue ?? instant : undefined
+    if (scheduled && !draft.request) {
+      if (!times.length) { setError(t("This time does not exist in your time zone. Choose another time.")); return }
+      if (date === undefined) { setError(t("This time occurs twice. Choose the UTC offset.")); return }
+      if (date <= Date.now()) { setError(t("Choose a time in the future.")); return }
+    }
     const request = draft.request || newCid()
-    drafts.put(project.id, path, { ...draft, busy: true, request })
+    drafts.put(project.id, path, { ...draft, busy: true, request, submittedDue: date })
     setError("")
     try {
       await client.call(path + "/messages", { message: trimmed, due: date, request })
@@ -270,6 +280,12 @@ function Composer({ client, path, project, tasks, refresh }: {
   return (
     <form className="pt-compose" onSubmit={e => void submit(e)}>
       <div className="pt-compose-hints">
+        {cutoff && !message && !scheduled && !tasks.some(task => ["queued", "approval", "running"].includes(task.state)) && (
+          <button type="button" className="pt-link" disabled={busy} onClick={() => {
+            change({ message: t("Continue the previous answer from where it stopped.") })
+            input.current?.focus()
+          }}>{t("Continue")}</button>
+        )}
         {!project.online && <small>{t("Device offline. Messages will wait in the queue.")}</small>}
         {project.approval && <small>{t("Another member must approve each message.")}</small>}
         {tasks.length > 0 && <small role="status">{taskNames[tasks[0].state]} · {t("Tasks")} {tasks.length}</small>}
@@ -277,9 +293,20 @@ function Composer({ client, path, project, tasks, refresh }: {
       </div>
       <div className="pt-compose-box">
         {scheduled && (
-          <label className="pt-field">{t("Send at local time")}
-            <input type="datetime-local" required value={due} disabled={busy} onChange={e => change({ due: e.target.value })} />
-          </label>
+          <div className="pt-field">
+            <label className="pt-field">{t("Send at local time")}
+              <input type="datetime-local" required value={due} disabled={busy}
+                onChange={e => change({ due: e.target.value, occurrence: "" })} />
+            </label>
+            <small>{Intl.DateTimeFormat().resolvedOptions().timeZone}{times.length === 1 && ` · ${utcOffset(times[0])}`}</small>
+            {times.length > 1 && (
+              <select aria-label={t("UTC offset")} value={occurrence} disabled={busy}
+                onChange={event => change({ occurrence: event.currentTarget.value })}>
+                <option value="">{t("UTC offset")}</option>
+                {times.map(at => <option key={at} value={at}>{utcOffset(at)}</option>)}
+              </select>
+            )}
+          </div>
         )}
         <div className="pt-compose-row">
           {has(project.bits, "schedule") && (
