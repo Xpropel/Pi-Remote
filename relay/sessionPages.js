@@ -63,7 +63,7 @@ function publicRow(row, view, paged) {
 
 // Only page when both ends opted in. Filter pending removals BEFORE
 // slicing even on the legacy path so they cannot displace visible rows.
-function sessionList(frame, { accountId, index, rooms, config, paged }) {
+function sessionList(frame, { accountId, index, rooms, config, paged, changes }) {
   const id = frame.id ? String(frame.id) : null;
   const deviceId = typeof frame.deviceId === "string" ? frame.deviceId.trim() : "";
   const fail = (code, message) => errorFrame(code, message, { id, deviceId });
@@ -71,7 +71,10 @@ function sessionList(frame, { accountId, index, rooms, config, paged }) {
   const max = config.maxSessionsListed || limits.sessionPageMax;
   const limit = paged && frame.limit !== undefined ? frame.limit : limits.sessionPageMax;
   let cursor = null;
+  const history = paged && changes && rooms.sessionChanges;
   if (paged) {
+    if (history && frame.loaded !== undefined && (frame.ifRevision === undefined ||
+        !Number.isSafeInteger(frame.loaded) || frame.loaded <= 0)) return fail("bad_args");
     if (deviceId.length > 256 || !Number.isSafeInteger(limit) || limit < 1 || limit > limits.sessionPageMax ||
         (frame.ifRevision !== undefined && (typeof frame.ifRevision !== "string" || !REVISION.test(frame.ifRevision))) ||
         (frame.cursor !== undefined && (frame.ifRevision !== undefined || typeof frame.cursor !== "string" ||
@@ -90,12 +93,25 @@ function sessionList(frame, { accountId, index, rooms, config, paged }) {
     const count = paged ? Math.min(max, limit) : max;
     const page = end => ({ ...response, revision, total, truncated: end < total, nextCursor: end < total ? revision + "." + end : null });
     const unchanged = paged && frame.ifRevision === revision;
-    if (unchanged && view.pageEnds.has(count)) return { ...page(view.pageEnds.get(count)), unchanged: true };
+    const budget = config.viewerMaxBufferBytes || Infinity;
+    if (unchanged && view.pageEnds.has(count)) {
+      if (history && frame.loaded <= total) history.remember(accountId, deviceId, view, frame.loaded);
+      return { ...page(view.pageEnds.get(count)), unchanged: true };
+    }
+    if (history && !unchanged && frame.loaded) {
+      const result = history.diff(accountId, deviceId, view, frame.ifRevision, frame.loaded, count, publicRow);
+      if (result) {
+        const changed = { ...page(result.end), changes: result.changes };
+        if (Buffer.byteLength(JSON.stringify(changed)) <= budget) {
+          history.remember(accountId, deviceId, view, result.end);
+          return changed;
+        }
+      }
+    }
 
     // A smaller socket budget may require fewer than 'limit' rows.
     // Count UTF-8 bytes and keep the cursor at the first unsent row.
     const sessions = [];
-    const budget = config.viewerMaxBufferBytes || Infinity;
     const header = paged
       ? { ...page(total), truncated: false, nextCursor: revision + "." + total, sessions }
       : { ...response, truncated: false, sessions };
@@ -111,6 +127,7 @@ function sessionList(frame, { accountId, index, rooms, config, paged }) {
     }
     if (!paged) return { ...response, sessions, truncated: sessions.length < total };
     const end = start + sessions.length;
+    if (history) history.remember(accountId, deviceId, view, end);
     if (!start) view.pageEnds.set(count, end);
     return { ...page(end), ...(unchanged ? { unchanged: true } : { sessions }) };
   } catch (error) {

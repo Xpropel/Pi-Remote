@@ -1,6 +1,7 @@
 "use strict";
 /** Rooms: in-memory room registry, list broadcasts, resend fallback, image downsizing, and local socket ownership */
 const crypto = require("node:crypto");
+const { SessionChanges } = require("./sessionChanges");
 const { RosterPublisher } = require("./roster");
 const { turnTransition } = require("./turn");
 const { prefix } = require("./liveDraft");
@@ -1063,6 +1064,7 @@ class Rooms {
     this.disposed = false;
     this.viewers = new Set();
     this.rosters = new RosterPublisher(config);
+    this.sessionChanges = new SessionChanges();
     this.commandWaiters = new Map(); // wireId -> CommandEntry
     this.dialogAnswerWaiters = new Map(); // aid -> { ws, origId, room, dialogId, timer } (O2 receipt correlation)
     this.dedupe = new Map();         // `${room}|${dedupeKey}` -> CommandEntry
@@ -1115,6 +1117,7 @@ class Rooms {
     }
     this.commandWaiters.clear();
     this.dedupe.clear();
+    this.sessionChanges.clear();
     for (const viewer of this.viewers) this.rosters.forget(viewer);
     this.viewers.clear();
   }

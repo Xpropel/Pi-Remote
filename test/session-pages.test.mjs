@@ -170,3 +170,119 @@ test("a burst above the viewer budget returns a correlated read delay without we
   assert.equal(legacy.code, "rate_limited")
   assert.ok(!("retryAfterMs" in legacy))
 })
+
+const activeCaps = ["session.pages", "session.changes"]
+function mergeChanges(rows, result) {
+  const { removed, upsert, baseCount } = result.changes
+  assert.equal(baseCount, rows.length)
+  const changed = new Set([...removed, ...upsert.map(item => item.session.id)])
+  assert.equal(changed.size, removed.length + upsert.length)
+  const next = rows.filter(item => !changed.has(item.id))
+  let previous = -1
+  for (const { index, session } of upsert) {
+    assert.ok(index > previous && index <= next.length)
+    previous = index
+    next.splice(index, 0, session)
+  }
+  return next
+}
+
+test("a change to one of 6301 indexed sessions costs one small read, without retaining any old metadata", async t => {
+  const { relay, rows, connect } = await setup(t, 6301)
+  const { query } = await connect(activeCaps)
+  let page = await query()
+  const loaded = [...page.sessions]
+  while (page.nextCursor) {
+    page = await query({ cursor: page.nextCursor })
+    loaded.push(...page.sessions)
+  }
+  assert.equal(loaded.length, 6301)
+  const last = rows.at(-1)
+  const saved = relay.index.applyManifest("admin", "pc", {
+    sessions: [{ ...last, name: "New title", updatedAt: 200_000 }], updatedAt: 200_000,
+  })
+  assert.ok(saved.libraryChanged)
+  const changed = await query({ ifRevision: page.revision, loaded: loaded.length })
+  assert.equal(changed.changes.baseRevision, page.revision)
+  assert.equal(changed.changes.upsert.length, 1)
+  assert.equal(changed.changes.upsert[0].index, 0)
+  assert.equal(changed.changes.upsert[0].session.name, "New title")
+  assert.equal(changed.truncated, false)
+  assert.equal(changed.nextCursor, null)
+  assert.ok(!("sessions" in changed))
+  assert.ok(Buffer.byteLength(JSON.stringify(changed)) < 1200)
+  const updated = mergeChanges(loaded, changed)
+  assert.deepEqual(updated.map(r => r.id), relay.index.orderedSessions("admin", "pc").map(r => r.id))
+  assert.ok((await query({ ifRevision: changed.revision, loaded: updated.length })).unchanged)
+  assert.equal(relay.index.forgetSession("admin", "pc", last.id, 200001), true)
+  const removed = await query({ ifRevision: changed.revision, loaded: updated.length })
+  assert.deepEqual(removed.changes.removed, [last.id])
+  assert.equal(removed.changes.upsert.length, 0)
+  assert.equal(mergeChanges(updated, removed).length, 6300)
+  for (const window of relay.rooms.sessionChanges.windows.values()) {
+    assert.doesNotMatch(JSON.stringify(window), /New title|\/work\/|Review the latest/)
+  }
+})
+
+test("different viewer depths stay consistent across inserts, boundary moves, online changes, cleanup and continuation", async t => {
+  const { relay, connect, rows } = await setup(t, 284)
+  const a = await connect(activeCaps)
+  const b = await connect(activeCaps)
+  const openA = await a.query({ limit: 50 })
+  const openB = await b.query({ limit: 200 })
+  const moreB = await b.query({ cursor: openB.nextCursor })
+  const full = [...openB.sessions, ...moreB.sessions]
+  const update = { ...rows.at(-1), updatedAt: 100010 }
+  const inserted = { ...rows.at(-1), id: "inserted", path: "/sessions/added.jsonl", updatedAt: 100010 }
+  relay.index.applyManifest("admin", "pc", { updatedAt: 100010, sessions: [update, inserted] })
+  relay.rooms.peek(rows[0].id).online = false
+  const [partial, complete] = await Promise.all([
+    a.query({ ifRevision: openA.revision, loaded: 50, limit: 50 }),
+    b.query({ ifRevision: openB.revision, loaded: full.length }),
+  ])
+  assert.equal(partial.revision, complete.revision)
+  assert.equal(complete.nextCursor, null)
+  assert.equal(partial.changes.removed.length, 2)
+  assert.notEqual(partial.nextCursor, null)
+  assert.deepEqual(complete.changes.removed, [])
+  const head = mergeChanges(openA.sessions, partial)
+  const all = mergeChanges(full, complete)
+  assert.equal(head.length, 50)
+  assert.equal(all.length, 285)
+  assert.equal(head[2].online, false)
+  assert.deepEqual(head, all.slice(0, 50))
+  assert.deepEqual((await a.query({ cursor: partial.nextCursor, limit: 11 })).sessions, all.slice(50, 61))
+  assert.ok(relay.rooms.cleanup.begin("admin", "pc", [inserted.id]))
+  const filtered = await a.query({ ifRevision: partial.revision, loaded: 50 })
+  assert.deepEqual(mergeChanges(head, filtered), all.slice(1, 51))
+  assert.ok(relay.rooms.cleanup.finish("pc", [inserted.id], "admin"))
+  const restored = await a.query({ ifRevision: filtered.revision, loaded: 50 })
+  assert.deepEqual(mergeChanges(all.slice(1, 51), restored), head)
+})
+
+test("changes require both capabilities, a known account and device prefix, and small bounded edits", async t => {
+  const { relay, connect, viewer, rows, populate } = await setup(t, 204)
+  populate(rows, 0, "another")
+  const { query } = await connect(activeCaps)
+  const base = await query()
+  assert.equal((await query({ loaded: 10 })).code, "bad_args")
+  assert.equal((await query({ ifRevision: base.revision, loaded: 0 })).code, "bad_args")
+  const other = await query({ ifRevision: base.revision, loaded: 200, deviceId: "another" })
+  assert.ok(other.sessions && !other.changes)
+  const publish = (sessions, updatedAt) => relay.index.applyManifest("admin", "pc", { sessions, updatedAt })
+  publish([{ ...rows[0], name: "Renamed" }], 100010)
+  const unserved = await query({ ifRevision: base.revision, loaded: 204 })
+  assert.ok(unserved.sessions && !unserved.changes)
+  const legacy = await viewer.query({ ifRevision: base.revision, loaded: 200 })
+  assert.ok(legacy.sessions && !legacy.changes)
+  publish(rows.slice(0, 102).map(row => ({ ...row, name: "Many updates" })), 100020)
+  const many = await query({ ifRevision: unserved.revision, loaded: 200 })
+  assert.ok(many.sessions && !many.changes)
+  for (let i = 0; i < 38; i++) {
+    publish([{ ...rows[3], name: "Version " + i }], 100021 + i)
+    await query()
+  }
+  assert.ok(relay.rooms.sessionChanges.windows.size <= 32)
+  const evicted = await query({ ifRevision: many.revision, loaded: 200 })
+  assert.ok(evicted.sessions && !evicted.changes)
+})

@@ -10,6 +10,7 @@ import path from "node:path"
 import WebSocket from "ws"
 import { startRelay } from "../relay/server.js"
 import { authFrame } from "../ui/src/relay/protocol.ts"
+import { createRosterSync } from "../ui/src/relay/rosterSync.ts"
 
 const _prevNav = Object.getOwnPropertyDescriptor(globalThis, "navigator")
 Object.defineProperty(globalThis, "navigator", { value: { languages: ["en-US"], language: "en-US" }, configurable: true })
@@ -160,8 +161,12 @@ function client(port) {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/`)
   const frames = []
   const waiters = []
+  // The test authenticates with the real web capabilities. Use its
+  // decoder so the same stop and timestamp checks run on merged deltas.
+  const decode = createRosterSync(() => assert.fail("unexpected gap in ordered roster stream"))
   ws.on("message", (data) => {
-    const msg = JSON.parse(data.toString())
+    const msg = decode(JSON.parse(data.toString()))
+    if (!msg) return
     frames.push(msg)
     for (const w of [...waiters]) {
       if (!w.pred(msg)) continue
