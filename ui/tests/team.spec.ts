@@ -236,6 +236,13 @@ test("desktop administrator, phone member, enrollment, shared Pi turn, revocatio
     expect(model.requests.every((r: { tools?: object[] }) => !r.tools?.length)).toBe(true)
     expect(JSON.stringify(model.requests[1])).toContain("Team browser test")
     expect(JSON.stringify(model.requests)).not.toContain("Local snapshot")
+    for (const request of model.requests) {
+      const system = request.messages.filter((m: { role: string }) => m.role === "system")
+      expect(system).toHaveLength(1)
+      expect(system[0].content).toContain("text-only assistant in a private team conversation")
+      expect(system[0].content).not.toContain("<cwd>")
+      expect(system[0].content).not.toContain(dir.replaceAll("\\", "/"))
+    }
   }
 })
 

@@ -11,6 +11,8 @@ const { privateDir } = require("./database");
 const { check } = require("./access");
 const { RESPONSE_BYTES } = require("./jobs");
 const { reportedUsage } = require("./usage");
+const { ready } = require("./private-prompt.mjs");
+const promptReady = event => event?.type === "extension_ui_request" && event.method === "notify" && event.message === ready;
 
 const SAFE_ENV_KEYS = [
   "NODE_EXTRA_CA_CERTS",
@@ -180,7 +182,7 @@ function piOptions(dir, environ = process.env, platform = process.platform) {
 const flags = [
   "--offline", "--no-approve", "--no-tools", "--no-mcp", "--no-extensions",
   "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-session",
-  "--system-prompt", "You are Pi, a text-only assistant in a private team conversation. No tools or files are available. Use the supplied conversation for context and answer the latest message.",
+  "--extension", path.join(__dirname, "private-prompt.mjs"),
   "--mode", "rpc",
 ];
 
@@ -204,7 +206,11 @@ function preparePi(dir, selected) {
     input: JSON.stringify({ type: "get_available_models", id: "models" }) + "\n",
   });
   check(probe.status === 0 && !probe.error, "pi_check_failed");
-  const found = probe.stdout.split("\n").some(line => {
+  const events = probe.stdout.split("\n");
+  check(events.some(line => {
+    try { return promptReady(JSON.parse(line)); } catch { return false; }
+  }), "private_prompt_unavailable");
+  const found = events.some(line => {
     try {
       const reply = JSON.parse(line);
       return reply.id === "models" && reply.success && reply.data.models.some(m => m.provider === provider && m.id === model);
@@ -217,6 +223,7 @@ function preparePi(dir, selected) {
 function runPi({ args, dir, provider, model }, job, onText, signal) {
   return new Promise(resolve => {
     const proc = spawn(process.execPath, args, piOptions(dir));
+    let guarded = false;
     let answer, result, usage, stopTimer, cutoff = false, size = 0;
     const rpc = body => proc.stdin.write(JSON.stringify(body) + "\n");
     const finish = (state, text, issue) => {
@@ -245,9 +252,16 @@ function runPi({ args, dir, provider, model }, job, onText, signal) {
       if (result) return;
       let event;
       try { event = JSON.parse(line); } catch { return; }
+      if (promptReady(event)) {
+        guarded = true;
+        return;
+      }
       if (event.type === "response") {
         if (!event.success || event.data?.disposition === "handled") return finish("failed");
         if (event.id === "check") {
+          // Check each new process too. A successful offline probe does
+          // not guarantee the module is still available when a task starts.
+          if (!guarded) return finish("failed");
           if (event.data?.model?.provider !== provider || event.data?.model?.id !== model) return finish("failed");
           rpc({ id: "init", type: "set_auto_retry", enabled: false });
         }

@@ -11,6 +11,21 @@ const { startHost, enrollHost, resumeEnrollment, collect, samePath } = require("
 const { piOptions, findPiPackage, resolveBinEntry } = require("../team/pi");
 const { RESPONSE_BYTES } = require("../team/jobs");
 
+test("the bundled team prompt replaces Pi's working directory without exposing tools", () => {
+  const { default: configure, ready } = require("../team/private-prompt.mjs");
+  const handlers = new Map();
+  configure({ on: (event, handler) => handlers.set(event, handler) });
+  const notes = [];
+  handlers.get("session_start")({}, { ui: { notify: (...args) => notes.push(args) } });
+  assert.deepEqual(notes, [[ready, "info"]]);
+  const { systemPrompt } = handlers.get("before_agent_start")({
+    systemPrompt: "User profile <cwd>/private/project/empty</cwd>",
+  });
+  assert.match(systemPrompt, /text-only assistant/);
+  assert.doesNotMatch(systemPrompt, /<cwd>|profile|project|empty/);
+  assert.equal(handlers.size, 2);
+});
+
 async function until(fn) {
   const deadline = Date.now() + 7000;
   while (Date.now() < deadline) {

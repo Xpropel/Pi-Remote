@@ -331,6 +331,7 @@ if (require.main === module) {
       private_file_required: "Use a private file owned by this user with mode 0600.",
       model_required: "Set --model PROVIDER/ID or select a model in the dedicated Pi profile.",
       model_unavailable: "Check the model ID and credentials in the host's pi directory. Personal credentials are not inherited.",
+      private_prompt_unavailable: "The private team prompt could not be loaded. Check the Pi version and restore the complete worker package.",
       pi_check_failed: "Could not read Pi's offline model catalog. Check the team Pi profile.",
       pi_required: "Install Pi 1.10.0 or newer via npm on the host.",
       node_upgrade: "Use a Node.js release supported by the installed Pi version.",

@@ -9,6 +9,7 @@ All notable changes to this project are documented here in reverse chronological
 - **Breaking change.** Personal clients and computers use [WebSocket protocol 5](protocol/relay-sync.md). Private teams use the separate [HTTP and WebSocket API v2](DOC/team-api.md). Back up the installation and update all components together. Older network clients cannot connect.
 - **Personal access.** New browser and phone identities start with ordinary access. Review the named device and fingerprint before granting administrator rights. Removing those rights also withdraws unused pairing codes issued by that identity.
 - **Private teams.** Each member signs in with an individual key. Administrators grant access per project. Opening a team database upgrades schema versions 1 through 4 to version 5 in one transaction. An ordinary upgrade preserves permissions. A [restore](DOC/90-private-team-mode.md#storage-and-recovery) rotates credentials and requires a fresh access review.
+- **Team worker privacy.** Each Pi process confirms the bundled prompt extension is loaded before receiving a task. The prompt omits the computer’s working directory.
 - **Recovery.** Personal backups restore into a separate directory. Restored scheduled messages wait for review. Local and SSH web updates check the viewer protocol before switching builds.
 - **Large histories.** Session lists, search, viewer registrations and team activity load in pages. Large file previews keep a window of rendered lines while searching the full text.
 
