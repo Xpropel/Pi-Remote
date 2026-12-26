@@ -2596,6 +2596,25 @@ test("terminal derivation: settled infers abort, late end overrides; batched upd
   assert.equal(items[0].durationMs, 10000)
 })
 
+test("terminal escapes are display-only and leave visible links, Unicode and incomplete plain tails intact", () => {
+  const esc = "\x1b", st = esc + "\\", bell = "\x07"
+  const parts = [
+    esc + "]0;title" + bell,
+    esc + "]8;;https://example.invalid/" + st, "Open 🧭", esc + "]8;;" + st,
+    esc + "Pdata\nmore" + st, esc + "^private" + st, esc + "_data" + st,
+    "\u009b31m", " 文件", esc + "[0m", "\nend",
+  ]
+  assert.equal(stripAnsi(parts.join("")), "Open 🧭 文件\nend")
+  assert.equal(stripAnsi("partial" + esc + "Punfinished"), "partialunfinished")
+  const large = ("line\n").repeat(100_000) + "keep 🧭\n\nlast\n\n"
+  assert.deepEqual(tailTerminalOutput(large, 3), {
+    text: "keep 🧭\n\nlast", lines: ["keep 🧭", "", "last"], truncated: true,
+  })
+  assert.deepEqual(tailTerminalOutput("\nline", 2), { text: "\nline", lines: ["", "line"], truncated: false })
+  assert.deepEqual(tailTerminalOutput("\n\n"), { text: "", lines: [], truncated: false })
+  assert.deepEqual(tailTerminalOutput("text", 0), { text: "", lines: [], truncated: true })
+})
+
 test("terminal derivation: strips ANSI + applies \\r line overwrite; keeps last 200 lines and flags truncation", () => {
   const raw = "\u001b[31mred\u001b[0m\r\n\u001b[2KLine 2\nprogress 10%\rprogress 100%"
   assert.equal(stripAnsi(raw), "red\r\nLine 2\nprogress 10%\rprogress 100%")

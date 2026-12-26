@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url"
 import WebSocket from "ws"
 
 import {
+  filePathTarget,
   formatFileTarget,
   looksLikeFilePath,
   normalizeFileTarget,
@@ -57,6 +58,20 @@ describe("ui/src/shell/filePreview.ts: file reference parsing and bare path dete
     assert.equal(formatFileTarget("extension/src/bridge.ts", 12, 28), "extension/src/bridge.ts#L12-L28")
     assert.equal(formatFileTarget("extension/src/bridge.ts", 12), "extension/src/bridge.ts#L12")
     assert.equal(formatFileTarget("extension/src/bridge.ts"), "extension/src/bridge.ts")
+  })
+
+  test("prose excludes controls and shell punctuation without narrowing structured tool paths", () => {
+    const controls = [...Array.from({ length: 32 }, (_, n) => String.fromCharCode(n)), "\x7f"]
+    for (const char of [...controls, ..."|&;<>$`*?{}[]()=!"]) {
+      assert.equal(looksLikeFilePath("src/a" + char + "b.ts", { allowSpaces: true }), false, JSON.stringify(char))
+    }
+    for (const char of ["\r", "\n", "\0"]) {
+      assert.equal(filePathTarget("src/a" + char + "b.ts"), null)
+      assert.equal(parseFileLinkTarget("file:///src/a" + encodeURIComponent(char) + "b.ts"), null)
+    }
+    assert.equal(filePathTarget("src/表 [1](a).ts:10"), "src/表 [1](a).ts")
+    assert.equal(looksLikeFilePath("src/表 🧭.ts", { allowSpaces: true }), true)
+    assert.deepEqual(parseFileTarget("src/你好.ts:2-4"), { path: "src/你好.ts", line: 2, endLine: 4 })
   })
 
   test("looksLikeFilePath covers common extensions and extensionless names while rejecting URLs/versions/domains", () => {
