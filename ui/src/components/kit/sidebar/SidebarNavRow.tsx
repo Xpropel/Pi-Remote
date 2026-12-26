@@ -3,7 +3,7 @@ import type { Forced } from "@/components/kit/types"
 import { cn } from "@/lib/utils"
 import { KitIcon, type IconComponent } from "@/components/kit/icons"
 import { KbdHint } from "@/components/kit/controls/KbdHint"
-import { useSidebarSelection } from "./Sidebar"
+import { useSidebarSelection } from "./selection"
 import { ROW_BOX, ROW_HOVER, ROW_LEAD, ROW_SELECTED, ROW_TEXT } from "./styles"
 
 export interface SidebarNavRowProps extends ComponentProps<"button"> {

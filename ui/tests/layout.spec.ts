@@ -141,3 +141,24 @@ test("color picker restores keyboard focus and discards its menu when access cha
   await expect(page.getByText("Next", { exact: true })).toBeFocused()
   await expect(menu).toHaveCount(0)
 })
+
+test("kit exports retain suggestion sets, status markers, selection, icons and inline syntax marks", async ({ page }) => {
+  await page.goto("http://127.0.0.1/?kit")
+  const rows = page.locator('[data-slot="suggestion-pills"]')
+  await expect(rows).toHaveCount(2)
+  await expect(rows.first()).toContainText("Set up Agent Demos")
+  await expect(rows.last()).toContainText("Multitask")
+  const start = page.getByRole("button", { name: "Start" })
+  const review = page.getByRole("button", { name: "Review" })
+  await expect(start).toHaveAttribute("data-selected", "")
+  await review.click()
+  await expect(review).toHaveAttribute("data-selected", "")
+  await expect(start).not.toHaveAttribute("data-selected", "")
+  await expect(page.locator("#markers [data-marker]")).toHaveCount(10)
+  await expect(page.locator("#plane svg")).toHaveAttribute("width", "16")
+  await expect(page.locator("#plane svg")).toHaveAttribute("stroke-width", "1.5")
+  for (const id of ["#tokens", "#lines"]) {
+    await expect(page.locator(id)).toHaveText("const sum = 1")
+    await expect(page.locator(id + ' [data-slot="diff-word"]')).toHaveText("sum")
+  }
+})

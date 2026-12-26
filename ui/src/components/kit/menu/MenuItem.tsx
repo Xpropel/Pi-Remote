@@ -4,7 +4,8 @@ import type { Forced } from "@/components/kit/types"
 import { Check, ChevronRight } from "@/components/kit/icons"
 import { cn } from "@/lib/utils"
 import { KbdHint } from "../controls/KbdHint"
-import { MENU_ROW_HL, MENU_ROW_HL_DATA, MENU_ROW_HL_HOVER, useMenuContext, type MenuKind } from "./MenuSurface"
+import { useMenuContext } from "./context"
+import { menuItemClass } from "./styles"
 
 export interface MenuItemProps extends Omit<ComponentProps<"div">, "onSelect"> {
   /** Leading icon (16px box, stroke 1.5, --cw-icon-fg). Multi-select rows may pass <><Checkbox variant="menu" /><Folder /></>. */
@@ -34,37 +35,6 @@ export interface MenuItemProps extends Omit<ComponentProps<"div">, "onSelect"> {
   textValue?: string
   /** Selected (click / Enter). In Radix mode, event.preventDefault() keeps the menu open. */
   onSelect?: (event: Event) => void
-}
-
-interface RowClassOptions {
-  kind: MenuKind
-  size?: "md" | "lg"
-  weak?: boolean
-  dim: boolean
-  forcedOn: boolean
-  twoLine: boolean
-}
-
-/** Menu row styling (shared by MenuItem and Submenu trigger). */
-export function menuItemClass({ kind, size = "md", weak, dim, forcedOn, twoLine }: RowClassOptions): string {
-  const dimmed = dim && !weak
-  return cn(
-    "group/menu-item relative flex w-full min-w-0 shrink-0 cursor-default items-center gap-2 rounded-[var(--cw-menu-item-radius,6px)] px-2 text-left outline-none select-none",
-    size === "lg"
-      ? "min-h-(--cw-popover-row-h) text-(length:--cw-text-base)"
-      : "min-h-(--cw-menu-row-h) text-(length:--cw-text-md)",
-    "leading-(--cw-leading-tight)",
-    twoLine && "items-start py-1",
-    weak ? "text-(--cw-text-4)" : dimmed ? "text-(--cw-text-2)" : "text-(--cw-text)",
-    // Highlight: Radix data-highlighted, open submenu data-state=open, static :hover, and forced frame state.
-    MENU_ROW_HL_DATA,
-    kind === "static" && MENU_ROW_HL_HOVER,
-    forcedOn && MENU_ROW_HL,
-    dimmed && "data-[highlighted]:text-(--cw-text) data-[state=open]:text-(--cw-text)",
-    dimmed && kind === "static" && "hover:text-(--cw-text)",
-    dimmed && forcedOn && "text-(--cw-text)",
-    "data-[disabled]:pointer-events-none data-[disabled]:text-(--cw-text-4)",
-  )
 }
 
 interface MenuItemContentProps {

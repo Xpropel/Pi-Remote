@@ -1,7 +1,5 @@
 import {
-  createContext,
   useCallback,
-  useContext,
   useMemo,
   useState,
   type ComponentProps,
@@ -9,27 +7,8 @@ import {
 } from "react"
 import { cn } from "@/lib/utils"
 import { SidebarHeader } from "@/components/kit/chrome/SidebarHeader"
+import { SidebarSelectionContext } from "./selection"
 import { SidebarGroupHeader, type SidebarGroupHeaderProps } from "./SidebarGroupHeader"
-
-interface SidebarSelection {
-  selectedId: string | undefined
-  select: (id: string) => void
-}
-
-const SidebarSelectionContext = createContext<SidebarSelection | null>(null)
-
-/**
- * Row selection state: explicit selected takes priority; otherwise checks whether the outer Sidebar's selectedId matches rowId.
- * Clicking a row calls select() to move Sidebar selection (does not switch main pane content).
- */
-export function useSidebarSelection(rowId?: string, selected?: boolean) {
-  const ctx = useContext(SidebarSelectionContext)
-  const isSelected = selected ?? (rowId != null && ctx?.selectedId === rowId)
-  const select = useCallback(() => {
-    if (rowId != null) ctx?.select(rowId)
-  }, [ctx, rowId])
-  return { isSelected, select }
-}
 
 export interface SidebarProps extends ComponentProps<"aside"> {
   /**

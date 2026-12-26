@@ -1,5 +1,12 @@
 import { StrictMode, useState } from "react"
 import { createRoot } from "react-dom/client"
+import {
+  AGENT_STATUS_MARKERS, AgentStatusMarker, Sidebar, SidebarNavRow,
+  SyntaxTokens, tokenize, tokenizeLines, resolveMarks,
+} from "../src/components/kit"
+import { AgentPlaneIcon, KitIcon } from "../src/components/kit/icons"
+import { SuggestionPills } from "../src/components/kit/composer/SuggestionPills"
+import { RUN_ON_SUGGESTIONS } from "../src/components/kit/composer/suggestions"
 import { UnifiedSidebar } from "../src/pi/sidebar/UnifiedSidebar"
 import type { PiSidebarActions, PiSidebarData } from "../src/pi/sidebar/types"
 import { MobileDrawerNav } from "../src/pi/mobile/MobileDrawerNav"
@@ -12,6 +19,24 @@ const view = location.search.slice(1)
 const widths: number[] = []
 const dismissals: boolean[] = []
 Object.assign(window, { widths, dismissals })
+
+function KitSamples() {
+  const code = "const sum = 1"
+  const marks = resolveMarks(code, ["sum"])
+  return <>
+    <SuggestionPills />
+    <SuggestionPills items={RUN_ON_SUGGESTIONS} />
+    <Sidebar defaultSelectedId="first" header={null}>
+      <SidebarNavRow rowId="first" icon={AgentPlaneIcon} label="Start" />
+      <SidebarNavRow rowId="second" label="Review" />
+    </Sidebar>
+    <div id="plane"><KitIcon icon={AgentPlaneIcon} /></div>
+    <div id="markers">{AGENT_STATUS_MARKERS.map(variant =>
+      <AgentStatusMarker key={variant} variant={variant} time="1m" />)}</div>
+    <code id="tokens"><SyntaxTokens tokens={tokenize(code, "ts")[0]} marks={marks} /></code>
+    <code id="lines"><SyntaxTokens tokens={tokenizeLines([code], "ts")[0]} marks={["sum"]} /></code>
+  </>
+}
 
 function Preferences() {
   const [enabled, enable] = useState(true)
@@ -58,6 +83,7 @@ export function Layout() {
     <button id="exit" onClick={() => setOpen(false)}>Leave</button>
     <button id="collapse" onClick={() => collapse(true)}>Collapse</button>
     <output id="metrics">{snapshot.width}-{formFactor}</output>
+    {view === "kit" && <KitSamples />}
     {view === "settings" && <Preferences />}
     {view === "dual" && <DualControls />}
     {view === "sidebar" && open && <UnifiedSidebar data={data} actions={actions} />}

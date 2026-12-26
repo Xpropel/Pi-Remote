@@ -1,7 +1,8 @@
 import type { ComponentProps } from "react"
 import { ContextMenu as ContextMenuPrimitive, DropdownMenu as DropdownMenuPrimitive } from "radix-ui"
 import { cn } from "@/lib/utils"
-import { MENU_DIVIDER_BG, useMenuContext } from "./MenuSurface"
+import { useMenuContext } from "./context"
+import { MENU_DIVIDER_BG } from "./styles"
 
 export type MenuSeparatorProps = ComponentProps<"div">
 
