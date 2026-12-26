@@ -1,0 +1,105 @@
+import { test, expect } from "@playwright/test"
+import { resolve } from "node:path"
+import { build } from "vite"
+
+// Render real settings and event handlers. Hold the device responses until
+// after a navigation that reuses a local device ID on another server.
+const files = new Map<string, string | Buffer>()
+test.beforeAll(async () => {
+  const root = resolve(import.meta.dirname, "..")
+  const result = await build({
+    root, configFile: false, publicDir: false, logLevel: "error",
+    resolve: { alias: { "@": resolve(root, "src") } },
+    build: { write: false, target: "esnext", rolldownOptions: {
+      input: resolve(root, "tests/lifecycle.fixture.tsx"),
+      external: ["shiki"], output: { entryFileNames: "main.js" },
+    } },
+  })
+  if (!("output" in result)) throw new Error("Missing fixture")
+  for (const file of result.output) files.set("/" + file.fileName, file.type === "chunk" ? file.code : Buffer.from(file.source))
+})
+test.afterAll(() => files.clear())
+test.beforeEach(async ({ page }) => {
+  await page.route("**/*", route => {
+    const { pathname } = new URL(route.request().url())
+    if (pathname === "/") return route.fulfill({ contentType: "text/html",
+      body: '<!doctype html><div id="root"></div><script src="/main.js" type="module"></script>' })
+    const body = files.get(pathname)
+    return body ? route.fulfill({ contentType: "text/javascript", body }) : route.abort()
+  })
+  await page.goto("http://127.0.0.1/")
+})
+
+for (const action of ["finish", "reject"]) {
+  test("a late sleep-prevention " + action + " cannot settle a different computer's save", async ({ page }) => {
+    const sleep = page.getByRole("button", { name: "Prevent sleep" })
+    const change = page.getByRole("button", { name: "Switch server" })
+    await sleep.click()
+    await expect(sleep).toBeDisabled()
+    await change.click()
+    await expect(page.locator("#owner")).toHaveText("Second")
+    await expect(sleep).toBeEnabled()
+    await expect(sleep).toHaveAttribute("aria-pressed", "false")
+    await sleep.click()
+    await page.evaluate(async which => {
+      Reflect.get(window, "pending").get("First")[which]()
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    }, action)
+    await expect(sleep).toBeDisabled()
+    await expect(page.locator("#notice")).toHaveText("")
+    expect(await page.evaluate(() => [...Reflect.get(window, "counts")])).toEqual([["First", 1], ["Second", 1]])
+    await page.evaluate(() => Reflect.get(window, "pending").get("Second").finish())
+    await expect(sleep).toBeEnabled()
+    await expect(sleep).toHaveAttribute("aria-pressed", "true")
+    await expect(page.locator("#notice")).toContainText("Sleep prevention enabled")
+    await change.click()
+    await expect(page.locator("#owner")).toHaveText("First")
+    await expect(sleep).toBeEnabled()
+    await expect(sleep).toHaveAttribute("aria-pressed", String(action === "finish"))
+    expect(await page.evaluate(() => [...Reflect.get(window, "counts")])).toEqual([["First", 2], ["Second", 2]])
+  })
+}
+
+for (const leave of ["New login", "Disconnect", "Leave settings"]) {
+  test(leave + " retires an old save even if the next page reuses the same device", async ({ page }) => {
+    const sleep = page.getByRole("button", { name: "Prevent sleep" })
+    await sleep.click()
+    await expect(sleep).toBeDisabled()
+    await page.getByRole("button", { name: leave }).click()
+    if (leave === "Disconnect") {
+      await expect(sleep).toBeDisabled()
+      await page.getByRole("button", { name: "Reconnect" }).click()
+    }
+    if (leave === "Leave settings") {
+      await expect(sleep).toHaveCount(0)
+      await page.getByRole("button", { name: "Open settings" }).click()
+    }
+    await expect(sleep).toBeEnabled()
+    await page.evaluate(async () => {
+      Reflect.get(window, "pending").get("First").reject()
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    })
+    await expect(page.locator("#notice")).toHaveText("")
+    expect(await page.evaluate(() => Reflect.get(window, "counts").get("First"))).toBe(2)
+  })
+}
+
+test("a confirmed preference stays visible during its refresh without crossing servers", async ({ page }) => {
+  const sleep = page.getByRole("button", { name: "Prevent sleep" })
+  await sleep.click()
+  await page.evaluate(() => {
+    Reflect.get(window, "gate").hold = true
+    Reflect.get(window, "pending").get("First").finish()
+  })
+  await page.waitForFunction(() => !!Reflect.get(window, "gate").release)
+  await expect(sleep).toHaveAttribute("aria-pressed", "true")
+  await page.getByRole("button", { name: "Switch server" }).click()
+  await expect(sleep).toBeEnabled()
+  await expect(sleep).toHaveAttribute("aria-pressed", "false")
+  await page.evaluate(async () => {
+    Reflect.get(window, "gate").release()
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+  })
+  await expect(sleep).toHaveAttribute("aria-pressed", "false")
+  expect(await page.evaluate(() => [...Reflect.get(window, "counts")])).toEqual([["First", 2], ["Second", 1]])
+})

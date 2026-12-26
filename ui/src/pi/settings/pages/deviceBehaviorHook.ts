@@ -1,68 +1,50 @@
-import { useEffect, useRef, useState } from "react"
+import { useLayoutEffect, useRef, useState } from "react"
 import { commandErrorText } from "@/pi/containers/cShared"
 import { useSettings } from "../SettingsContext.tsx"
-import { parsePreventSleepData, preventSleepViewOf, type PreventSleepState } from "./deviceBehavior.ts"
-import { settingsFallbackDeviceIdOf, settingsRunCommand, type SettingsRelayLike } from "./settingsWrite.ts"
+import { parsePreventSleepData, preventSleepViewOf } from "./deviceBehavior.ts"
+import { settingsRunCommand, type SettingsRelayLike } from "./settingsWrite.ts"
+import type { SettingsCommandState } from "./settingsWriteHooks.ts"
 import { t, tpl } from "../../../i18n/index.ts"
-
-export interface PreventSleepQueryLike {
-  phase: "idle" | "loading" | "ready" | "error"
-  data: unknown
-  error?: string
-  reload: () => void
-}
 
 export function usePreventSleepToggle(
   relay: SettingsRelayLike,
   ready: boolean,
-  query: PreventSleepQueryLike,
+  query: SettingsCommandState,
 ) {
   const { act } = useSettings()
-  const deviceKey = settingsFallbackDeviceIdOf(relay) ?? relay.selectedDeviceId ?? ""
-  const [optimistic, setOptimistic] = useState<{ key: string; state: PreventSleepState; baseData: unknown } | null>(null)
-  const [saving, setSaving] = useState(false)
-  const queryDataRef = useRef(query.data)
-  queryDataRef.current = query.data
-
-  useEffect(() => {
-    setOptimistic(null)
-    setSaving(false)
-  }, [deviceKey])
-
-  // Clear optimistic overlay as soon as query.reload() delivers a fresh data reference.
-  useEffect(() => {
-    setOptimistic((cur) => (cur && cur.baseData !== query.data ? null : cur))
-  }, [query.data])
-
-  const queryState = parsePreventSleepData(query.data)
-  const effectiveState =
-    optimistic && optimistic.key === deviceKey && optimistic.baseData === query.data ? optimistic.state : queryState
+  // The reload callback is stable for a single visit to this command's
+  // target. A late response cannot complete another device's pending save.
+  const { reload } = query
+  const [saving, setSaving] = useState<{ reload: typeof reload } | null>(null)
+  const pending = useRef<typeof saving>(null)
+  useLayoutEffect(() => () => { pending.current = null }, [reload])
+  const state = parsePreventSleepData(query.data)
   const view = preventSleepViewOf({
-    ready,
-    phase: query.phase,
-    errorText: query.error || undefined,
-    state: effectiveState,
-    saving,
+    ready, phase: query.phase, errorText: query.error || undefined, state,
+    saving: saving?.reload === reload,
   })
 
   const toggle = async (nextEnabled: boolean) => {
-    if (view.disabled) return
-    setSaving(true)
+    if (view.disabled || pending.current || relay.settingsSession?.current() === false) return
+    const request = { reload }
+    pending.current = request
+    setSaving(request)
     try {
       const result = await settingsRunCommand(relay, "set_prevent_sleep", { enabled: nextEnabled })
-      const nextState = parsePreventSleepData(result) ?? {
-        supported: true,
-        enabled: nextEnabled,
-        active: nextEnabled,
-        tool: effectiveState?.tool ?? null,
-      }
-      setOptimistic({ key: deviceKey, state: nextState, baseData: queryDataRef.current })
-      query.reload()
+      if (pending.current !== request || relay.settingsSession?.current() === false) return
+      reload(parsePreventSleepData(result) ?? {
+        supported: true, enabled: nextEnabled, active: nextEnabled, tool: state?.tool ?? null,
+      })
       act.notify(nextEnabled ? t("Sleep prevention enabled on the controlled device") : t("Sleep prevention disabled on the controlled device"))
     } catch (error) {
-      act.notify(tpl`Failed to update sleep-prevention settings: ${commandErrorText(error)}`, "bad")
+      if (pending.current === request && relay.settingsSession?.current() !== false) {
+        act.notify(tpl`Failed to update sleep-prevention settings: ${commandErrorText(error)}`, "bad")
+      }
     } finally {
-      setSaving(false)
+      if (pending.current === request) {
+        pending.current = null
+        setSaving(null)
+      }
     }
   }
 

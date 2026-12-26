@@ -194,12 +194,12 @@ export interface SettingsCommandState<T = unknown> {
   phase: SettingsDocumentPhase
   data: T | undefined
   error: string
-  reload: () => void
+  /** A confirmed write can supply its value while the device refreshes. */
+  reload: (confirmed?: T) => void
 }
 
-/**
- * Run a single read-only settings command: prefers active online room, falling back to selected/online device attach channel.
- */
+/** A request belongs to one visit to a settings target. Returning to the
+ * same device after a switch must not revive a previous result. */
 export function useSettingsCommand<T = unknown>(
   relay: SettingsRelayLike | null | undefined,
   command: string | null,
@@ -209,44 +209,36 @@ export function useSettingsCommand<T = unknown>(
   const relayRef = useRef(relay)
   useLayoutEffect(() => { relayRef.current = relay }, [relay])
   const ready = Boolean(relay && enabled && command && settingsCommandsReady(relay, command))
-  const key = JSON.stringify([settingsEditorKey(relay ?? {}), extraKey])
-  const [nonce, setNonce] = useState(0)
-  const [state, setState] = useState<{ phase: SettingsDocumentPhase; data: T | undefined; error: string; sig: string }>({
-    phase: ready ? "loading" : "idle",
-    data: undefined,
-    error: "",
-    sig: "",
-  })
-  const sig = `${command ?? ""}|${ready ? "on" : "off"}|${key}|${nonce}`
+  const key = settingsEditorKey(relay ?? {})
+  const target = useMemo(() => ({ command, ready, key, extraKey }), [command, ready, key, extraKey])
+  const [refresh, setRefresh] = useState<{ target: typeof target; confirmed?: T } | null>(null)
+  const reload = useCallback((confirmed?: T) => setRefresh({ target, confirmed }), [target])
+  const pending = refresh?.target === target ? refresh : null
+  const request = pending ?? target
+  const [result, setResult] = useState<{
+    request: typeof request; phase: "ready" | "error"; data?: T; error: string
+  } | null>(null)
 
   useEffect(() => {
-    if (!ready || !command) return
-    const targetRelay = relayRef.current
-    if (!targetRelay) return
-    let alive = true
-    Promise.resolve()
-      .then(() => settingsRunCommand(targetRelay, command))
-      .then(
-        (data) => {
-          if (alive) setState({ phase: "ready", data: data as T, error: "", sig })
-        },
-        (error: unknown) => {
-          const message = error instanceof Error ? error.message.trim() : ""
-          if (alive) setState({ phase: "error", data: undefined, error: message || t("Read failed"), sig })
-        },
-      )
-    return () => {
-      alive = false
-    }
-  }, [ready, command, sig])
+    const source = relayRef.current
+    if (!source || !ready || !command) return
+    let active = true
+    const current = () => active && source.settingsSession?.current() !== false
+    void Promise.resolve().then(async () => {
+      if (!current()) return
+      try {
+        const data = await settingsRunCommand(source, command)
+        if (current()) setResult({ request, phase: "ready", data: data as T, error: "" })
+      } catch (error) {
+        if (!current()) return
+        const message = error instanceof Error ? error.message.trim() : ""
+        setResult({ request, phase: "error", error: message || t("Read failed") })
+      }
+    })
+    return () => { active = false }
+  }, [ready, command, request])
 
-  const reload = useCallback(() => setNonce((value) => value + 1), [])
-  if (!ready || !command) return { phase: "idle", data: undefined, error: "", reload }
-  const fresh = state.sig === sig
-  return {
-    phase: fresh ? state.phase : "loading",
-    data: fresh ? state.data : undefined,
-    error: fresh ? state.error : "",
-    reload,
-  }
+  if (!ready) return { phase: "idle", data: undefined, error: "", reload }
+  if (result?.request !== request) return { phase: "loading", data: pending?.confirmed, error: "", reload }
+  return { phase: result.phase, data: result.data, error: result.error, reload }
 }
