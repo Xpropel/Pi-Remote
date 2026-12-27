@@ -1,4 +1,5 @@
 import { StrictMode, useRef, useState } from "react"
+import { PhoneNavigation } from "./navigation.fixture"
 import { Folders } from "./folders.fixture"
 import { createRoot } from "react-dom/client"
 import {
@@ -169,6 +170,7 @@ export function Layout() {
     {view === "dock" && <TabletTabletopDock
       onSendKey={(data, key) => shortcuts.push(key + "=" + data)}
       onSlashCommand={command => shortcuts.push(command)} />}
+    {view.startsWith("nav") && open && <PhoneNavigation />}
     {view === "folders" && <Folders />}
     {view === "head" && <SessionTitle />}
     {view === "kit" && <KitSamples />}

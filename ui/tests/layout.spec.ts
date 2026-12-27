@@ -317,3 +317,121 @@ test("missing folders update every picker and expire without touching a differen
   await page.clock.runFor(180_000)
   expect(await queries()).toEqual(["pc:/home/one:0", "pc:/home/one:1", "pc:/home/two:2", "pc:/home/one:3", "pc:/home/one:4"])
 })
+
+test("phone history can retry the same unacknowledged link after going back", async ({ page }) => {
+  await page.goto("http://127.0.0.1/?nav&device=desk&session=target#keep")
+  const visited = () => page.evaluate(() => Reflect.get(window, "visited"))
+  const route = page.locator("#route")
+  await expect.poll(visited).toEqual(["1:target"])
+  await expect(route).toHaveText("chat-target")
+  await page.getByText("Refresh 0").click()
+  expect(await visited()).toEqual(["1:target"])
+  await page.goBack()
+  await expect(route).toHaveText("list-none")
+  await page.goForward()
+  await expect(route).toHaveText("chat-target")
+  await expect.poll(visited).toEqual(["1:target", "1:target"])
+  await page.getByText("Arrive").click()
+  await expect(route).toHaveText("chat-none")
+  await page.getByText("Settings").click()
+  await expect(route).toHaveText("settings-none")
+  await page.goBack()
+  await expect(route).toHaveText("chat-none")
+  await page.goBack()
+  await expect(route).toHaveText("list-none")
+  expect(new URL(page.url()).hash).toBe("#keep")
+})
+
+test("phone revocation clears the old deep link without attempting it under a new grant", async ({ page }) => {
+  await page.goto("http://127.0.0.1/?nav&device=desk&session=target#keep")
+  const visited = () => page.evaluate(() => Reflect.get(window, "visited"))
+  await expect.poll(visited).toEqual(["1:target"])
+  await page.getByText("Revoke").click()
+  await expect(page.locator("#route")).toHaveText("list-none")
+  await page.getByText("Refresh 0").click()
+  const url = new URL(page.url())
+  expect(url.searchParams.has("session")).toBe(false)
+  expect(url.searchParams.has("device")).toBe(false)
+  expect(url.hash).toBe("#keep")
+  expect(await visited()).toEqual(["1:target"])
+})
+
+test("phone drops its history listener if unmounted while a stale overlay is being removed", async ({ page }) => {
+  await page.addInitScript(() => {
+    history.replaceState({ __piMobileLayer: true }, "", location.href)
+    history.back = () => {}
+    const handlers = new Set<EventListenerOrEventListenerObject>()
+    const add = window.addEventListener.bind(window)
+    const remove = window.removeEventListener.bind(window)
+    window.addEventListener = (type: string, listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions) => {
+      if (type === "popstate") handlers.add(listener)
+      add(type, listener, options)
+    }
+    window.removeEventListener = (type: string, listener: EventListenerOrEventListenerObject, options?: boolean | EventListenerOptions) => {
+      if (type === "popstate") handlers.delete(listener)
+      remove(type, listener, options)
+    }
+    Object.assign(window, { handlers })
+  })
+  await page.goto("http://127.0.0.1/?nav")
+  await expect(page.locator("#route")).toHaveText("list-none")
+  expect(await page.evaluate(() => Reflect.get(window, "handlers").size)).toBeGreaterThan(0)
+  await page.locator("#exit").click()
+  await expect(page.locator("#route")).toHaveCount(0)
+  expect(await page.evaluate(() => Reflect.get(window, "handlers").size)).toBe(0)
+})
+
+test("a user can explicitly reopen the previous phone address after a new grant", async ({ page }) => {
+  await page.goto("http://127.0.0.1/?nav&device=desk&session=target#keep")
+  const route = page.locator("#route")
+  await expect(route).toHaveText("chat-target")
+  await page.getByText("Revoke").click()
+  await expect(route).toHaveText("list-none")
+  await page.getByText("Select target").click()
+  await expect(route).toHaveText("chat-none")
+  await expect.poll(() => new URL(page.url()).searchParams.get("session")).toBe("target")
+  expect(new URL(page.url()).hash).toBe("#keep")
+})
+
+test("phone overlay history pops sheets, palette or search before leaving the conversation", async ({ page }) => {
+  await page.goto("http://127.0.0.1/?nav&device=desk&session=target#keep")
+  const route = page.locator("#route")
+  await expect(route).toHaveText("chat-target")
+  await page.getByText("Arrive").click()
+  await expect(route).toHaveText("chat-none")
+  // Opening the palette replaces search. Neither should own an extra entry.
+  for (const [name, active] of [
+    ["Search", "true-false-false"], ["Palette", "false-true-false"], ["Sheet", "false-true-true"],
+  ]) {
+    await page.getByRole("button", { name, exact: true }).click()
+    await expect(page.locator("#layers")).toHaveText(active)
+  }
+  for (const state of ["false-true-false", "false-false-false"]) {
+    await page.goBack()
+    await expect(page.locator("#layers")).toHaveText(state)
+    await expect(route).toHaveText("chat-none")
+  }
+  await page.getByRole("button", { name: "Search", exact: true }).click()
+  await expect(page.locator("#layers")).toHaveText("true-false-false")
+  await page.goBack()
+  await expect(page.locator("#layers")).toHaveText("false-false-false")
+  await expect(route).toHaveText("chat-none")
+  await page.goBack()
+  await expect(route).toHaveText("list-none")
+})
+
+test("phone history abandons a stale overlay restoration when access changes mid-traversal", async ({ page }) => {
+  await page.clock.install({ time: new Date("2026-11-01T00:00:00Z") })
+  await page.clock.pauseAt(new Date("2026-11-01T00:01:00Z"))
+  await page.addInitScript(() => {
+    history.replaceState({ __piMobile: "conversation", __piMobileLayer: true }, "", location.href)
+    history.back = () => {}
+  })
+  await page.goto("http://127.0.0.1/?nav&device=desk&session=target#keep")
+  await expect(page.locator("#route")).toHaveText("list-none")
+  await page.getByText("Revoke").evaluate((el: HTMLElement) => el.click())
+  await page.clock.runFor(1_000)
+  await expect(page.locator("#route")).toHaveText("list-none")
+  expect(new URL(page.url()).searchParams.has("session")).toBe(false)
+  expect(await page.evaluate(() => Reflect.get(window, "visited"))).toEqual([])
+})

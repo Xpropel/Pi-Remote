@@ -12,6 +12,7 @@ export type MobileNavigation = {
   route: MobileRoute
   openConversation: (deviceId: string | undefined, sessionId: string) => void
   goIndex: () => void
+  resetIndex: () => void
   replaceIndexDevice: (deviceId: string | undefined) => void
 }
 
@@ -153,6 +154,17 @@ export function useMobileNavigation({ overlayCount, closeTopOverlay }: OverlayOp
     window.history.back()
   }, [])
 
+  /** A retired grant cannot leave the previous address or transition lock
+   * active when the user explicitly chooses the same session again. */
+  const resetIndex = useCallback(() => {
+    routeLockRef.current = 0
+    ignorePopRef.current = 0
+    poppedRef.current = false
+    const index: MobileRoute = { screen: "index" }
+    window.history.replaceState({ __piMobile: "index" }, "", currentUrl(index))
+    applyRoute(index)
+  }, [applyRoute])
+
   const replaceIndexDevice = useCallback(
     (deviceId: string | undefined) => {
       const current = routeRef.current
@@ -164,5 +176,5 @@ export function useMobileNavigation({ overlayCount, closeTopOverlay }: OverlayOp
     [applyRoute],
   )
 
-  return { route, openConversation, goIndex, replaceIndexDevice }
+  return { route, openConversation, goIndex, resetIndex, replaceIndexDevice }
 }

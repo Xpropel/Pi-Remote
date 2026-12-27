@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react"
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type RefObject } from "react"
 import { setPageTitleStandIn } from "@/chat/hooks"
 import type { PiAppProps } from "@/pi/containers/types"
 import { usePiMotion } from "@/pi/hooks/useReducedMotion"
@@ -20,6 +20,7 @@ import {
   type PiPhoneBoot,
   type PiPhoneLayer,
   type PiPhonePageKey,
+  type PiPhonePushClose,
 } from "@/pi/model/phoneRoute"
 import { entryForAddress, openSessionRow } from "@/pi/model/sidebarSource"
 import { mobileRouteUrl, parseMobileRoute, type MobileRoute } from "@/mobile/model"
@@ -52,6 +53,13 @@ export const PHONE_UNAVAILABLE_MS = 5000
 const UA_TRANSITION_WINDOW_MS = 400
 
 type Target = { sessionId: string; deviceId?: string }
+type Visit = {
+  epoch: number
+  base: PiPhoneBase
+  push?: { page: PiPhonePageKey; room: string; draft: string; back?: boolean }
+  returned?: { action: PiPhonePushClose; room: string; page: PiPhonePageKey; phonePage: string }
+}
+
 type NavLayer = PiPhoneLayer | "search"
 type NavHistoryState = { __piMobile?: "index" | "conversation"; __piMobileLayer?: boolean } | null
 
@@ -75,35 +83,55 @@ export interface PiPhoneNav {
 export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot): PiPhoneNav {
   const roomId = relay.roomId
   const deviceId = relay.lazySession?.deviceId ?? relay.rooms.find((r) => r.id === roomId)?.deviceId ?? relay.selectedDeviceId ?? undefined
-  /** Active pushed page state: underlying page, initial session, page kind, and initial draft in that session's composer */
-  const [push, setPush] = useState<{ base: PiPhoneBase; room: string; page: PiPhonePageKey; draft: string } | null>(null)
-  /** Whether the pushed page was dismissed by OS back (closeTopOverlay already returned to underlying page) */
-  const [pushByBack, setPushByBack] = useState(false)
-  const [opening, setOpening] = useState<Target | null>(null)
-  const [unavailable, setUnavailable] = useState(false)
+  const epoch = relay.historyEpoch
+  const [pending, setPending] = useState<{ epoch: number; target: Target } | null>(null)
+  const [failure, setFailure] = useState<Target | null>(null)
+  const target = pending?.epoch === epoch ? pending.target : null
+  const arrived = target && target.sessionId === roomId && (!target.deviceId || target.deviceId === deviceId)
+  const opening = arrived ? null : target
+  const unavailable = !!opening && failure === opening
+  if (pending && !opening) setPending(null)
   // Re-reconcile on popstate or transition-lock expiry
   const [tick, setTick] = useState(0)
   const rerun = useCallback(() => setTick((t) => t + 1), [])
 
   // Search is an overlay (layers.search below), not a page swap: opening search from chat in drawer mode stays on chat without touching history
   const raw = phonePageOf({ boot, view: ui.view, pane: ui.pane, phonePage: ui.phonePage, search: null, roomId, opening: opening != null })
-  const pushClose = push && !isPhonePushPage(raw) && !pushByBack ? phonePushClosed({ base: push.base, roomAtOpen: push.room, roomId, phonePage: ui.phonePage }) : null
-  // New session collided with a running session in the same cwd that was already active: room didn't change, but the draft was moved into its composer
-  // (NewSessionContainer existing; back arrow keeps draft) -> also enter its chat page so user sees the draft and "Switched" notice
-  const closed =
-    pushClose?.kind === "list" && push?.page === "new" && roomId && relay.draft !== push.draft
-      ? ({ kind: "forward", sessionId: roomId } as const)
-      : pushClose
-  const closedKind = closed?.kind ?? null
-  const closedSession = closed?.kind === "forward" ? closed.sessionId : null
-  const page: PiPhonePageKey = closedKind === "list" ? "list" : raw
+  // Record the underlying page only when we enter a pushed page. A return is
+  // consumed once by history reconciliation and never retains the old draft.
+  const [visit, setVisit] = useState<Visit>(() => ({
+    epoch, base: phoneBaseOf({ boot, phonePage: ui.phonePage, roomId }),
+  }))
+  const { base, push, returned } = visit
+  const pushed = isPhonePushPage(raw)
+  if (visit.epoch !== epoch) {
+    setVisit({ epoch, base: "list" })
+  } else if (pushed && !push) {
+    setVisit({ epoch, base, push: { page: raw, room: roomId, draft: relay.draft } })
+  } else if (!pushed && push) {
+    let action: PiPhonePushClose = push.back ? { kind: "none" }
+      : phonePushClosed({ base, roomAtOpen: push.room, roomId, phonePage: ui.phonePage })
+    // An existing session in the same folder received the new prompt.
+    if (action.kind === "list" && push.page === "new" && roomId && relay.draft !== push.draft) {
+      action = { kind: "forward", sessionId: roomId }
+    }
+    setVisit({
+      epoch, base: action.kind === "list" ? "list" : raw,
+      returned: { action, room: roomId, page: raw, phonePage: ui.phonePage },
+    })
+  } else if (!pushed && (returned
+    ? returned.page !== raw || returned.room !== roomId || returned.phonePage !== ui.phonePage
+    : base !== raw)) {
+    setVisit({ epoch, base: raw })
+  }
+  const page: PiPhonePageKey = returned?.action.kind === "list" ? "list" : raw
   const overlays = phoneLayersOf({ page, paletteOpen: ui.paletteOpen, sheet: ui.sheet != null })
   // Search covers the whole list/chat screen as the lowest overlay layer: OS back closes higher layers first, search last
   const layers: NavLayer[] = ui.search != null ? ["search", ...overlays] : overlays
 
-  const latest = useRef({ layers, page, base: null as PiPhoneBase | null, draft: relay.draft })
+  const latest = useRef({ layers, page, base })
   useLayoutEffect(() => {
-    latest.current = { layers, page, base: push?.base ?? null, draft: relay.draft }
+    latest.current = { layers, page, base }
   })
   const closeTopOverlay = useCallback(() => {
     const s = latest.current
@@ -111,21 +139,21 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
     if (top === "sheet") act.closeSheet()
     else if (top === "palette") act.setPaletteOpen(false)
     else if (top === "push") {
-      setPushByBack(true)
+      setVisit(previous => previous.push ? { ...previous, push: { ...previous.push, back: true } } : previous)
       if (s.page === "pane") act.setPane(null)
       else {
         act.setView("session")
-        act.setPhonePage(s.base ?? "list")
+        act.setPhonePage(s.base)
       }
     } else if (top === "search") act.setSearch(null)
-  }, [act])
-  const { openConversation, goIndex } = useMobileNavigation({ overlayCount: layers.length, closeTopOverlay })
+  }, [act, setVisit])
+  const { openConversation, goIndex, resetIndex } = useMobileNavigation({ overlayCount: layers.length, closeTopOverlay })
 
   /** Route mirror: re-read from location.search on popstate; updated directly on openConversation */
   const routeRef = useRef<MobileRoute>({ screen: "index" })
   const startedRef = useRef(false)
   const seenRef = useRef<{ page: PiPhonePageKey; roomId: string; deviceId?: string } | null>(null)
-  const lastBaseRef = useRef<PiPhoneBase | null>(null)
+  const handledReturn = useRef<Visit["returned"]>(undefined)
   const userPopRef = useRef(false)
   const waitBackRef = useRef(false)
   const waitOpenRef = useRef<Target | null>(null)
@@ -138,6 +166,10 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
       fn()
     }, ms)
     timers.current.add(id)
+    return () => {
+      window.clearTimeout(id)
+      timers.current.delete(id)
+    }
   }, [])
   useEffect(() => {
     const set = timers.current
@@ -169,18 +201,21 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
     [later, pushConversation, rerun],
   )
 
-  const show = useCallback(
-    (to: Target) => {
-      if (ui.phonePage !== "chat") act.setPhonePage("chat")
-      if (to.sessionId === roomId && (!to.deviceId || to.deviceId === deviceId)) {
-        setOpening(null)
-      } else {
-        setOpening(to)
-        setUnavailable(false)
-      }
-    },
-    [act, roomId, deviceId, ui.phonePage],
-  )
+  const show = useEffectEvent((to: Target) => {
+    if (ui.phonePage !== "chat") act.setPhonePage("chat")
+    const current = to.sessionId === roomId && (!to.deviceId || to.deviceId === deviceId)
+    setPending(current ? null : { target: to, epoch })
+  })
+
+  const followHistory = useEffectEvent((route: MobileRoute) => {
+    const matching = route.screen === "conversation" && route.deviceId && route.deviceId !== deviceId ? "" : roomId
+    const visible = opening ? (samePhoneRoute(route, routeOfTarget(opening)) ? opening.sessionId : "") : matching
+    const step = phoneRouteStep(route, page === "chat" ? "chat" : "list", visible)
+    if (step.kind === "list" || step.kind === "chat") {
+      act.setPhonePage(step.kind)
+      setPending(null)
+    } else if (step.kind === "open") show(targetOf(step))
+  })
 
   useEffect(() => {
     const onPop = (event: PopStateEvent) => {
@@ -193,7 +228,10 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
       if (changed) {
         // Route changed: either our own goIndex or OS back/forward
         if (waitBackRef.current) waitBackRef.current = false
-        else userPopRef.current = true
+        else {
+          userPopRef.current = true
+          followHistory(next)
+        }
         waitOpenRef.current = null
       } else if (waitOpenRef.current) {
         // Sentinel popped (URL unchanged), push chat entry now
@@ -208,27 +246,7 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
   }, [pushConversation, rerun])
 
   // First render: align URL and UI (layout effect, rewrites current history entry before useMobileNavigation mount effect reads location)
-  const drainRef = useRef<"draining" | "done" | null>(null)
-  useLayoutEffect(() => {
-    if (startedRef.current || drainRef.current === "draining") return
-    // Stale overlay sentinels (same URL) left on stack from before reload: pop them one by one first so OS back doesn't waste presses (same-document popstate)
-    if (drainRef.current === null && historyState()?.__piMobileLayer && layers.length === 0) {
-      drainRef.current = "draining"
-      const finish = () => {
-        if (drainRef.current !== "draining") return
-        window.removeEventListener("popstate", onDrainPop)
-        drainRef.current = "done"
-        rerun()
-      }
-      const onDrainPop = () => {
-        if (historyState()?.__piMobileLayer) window.history.back()
-        else finish()
-      }
-      window.addEventListener("popstate", onDrainPop)
-      window.history.back()
-      later(finish, POP_WAIT_MS)
-      return
-    }
+  const restore = useEffectEvent(() => {
     startedRef.current = true
     const route = parseMobileRoute(window.location.search)
     const base = isPhonePushPage(page) ? phoneBaseOf({ boot, phonePage: ui.phonePage, roomId }) : (page as PiPhoneBase)
@@ -243,54 +261,79 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
       } else show(targetOf(init))
     }
     seenRef.current = { page, roomId, deviceId }
-    // Run on first render only (re-runs while unwinding stale sentinels)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tick])
+  })
+  const grant = useRef(epoch)
+  const drainRef = useRef<"draining" | "done" | null>(null)
+  useLayoutEffect(() => {
+    if (startedRef.current || drainRef.current === "draining") return
+    // Revocation may interrupt an asynchronous back traversal. Let the grant
+    // reset below own the URL and never restore the old session in that case.
+    if (grant.current !== epoch) {
+      startedRef.current = true
+      return
+    }
+    // Stale overlay sentinels (same URL) left on stack from before reload: pop them one by one first so OS back doesn't waste presses (same-document popstate)
+    if (drainRef.current === null && historyState()?.__piMobileLayer && layers.length === 0) {
+      drainRef.current = "draining"
+      const finish = () => {
+        if (drainRef.current !== "draining") return
+        window.removeEventListener("popstate", onDrainPop)
+        drainRef.current = "done"
+        rerun()
+      }
+      const onDrainPop = () => {
+        if (historyState()?.__piMobileLayer) window.history.back()
+        else finish()
+      }
+      window.addEventListener("popstate", onDrainPop)
+      let live = true
+      // Strict Mode may dispose the first mount before the browser traverses.
+      queueMicrotask(() => { if (live && drainRef.current === "draining") window.history.back() })
+      const cancel = later(finish, POP_WAIT_MS)
+      return () => {
+        live = false
+        cancel()
+        window.removeEventListener("popstate", onDrainPop)
+        if (drainRef.current === "draining") drainRef.current = null
+      }
+    }
+    restore()
+  }, [tick, epoch, layers.length, rerun, later])
 
-  const triedRef = useRef("")
-  const grant = useRef(relay.historyEpoch)
-  const arrived = !!opening && roomId === opening.sessionId && (!opening.deviceId || opening.deviceId === deviceId)
+  const triedRef = useRef<{ target: Target; key: string } | null>(null)
   // Every commit: sync pushed page toggle, OS back/forward, and UI navigation to history
   useLayoutEffect(() => {
     if (!startedRef.current) return
-    if (grant.current !== relay.historyEpoch) {
-      grant.current = relay.historyEpoch
+    if (grant.current !== epoch) {
+      grant.current = epoch
       for (const timer of timers.current) window.clearTimeout(timer)
       timers.current.clear()
-      setOpening(null)
-      setUnavailable(false)
-      setPush(null)
-      setPushByBack(false)
+      handledReturn.current = undefined
       waitOpenRef.current = null
       waitBackRef.current = false
       userPopRef.current = false
-      triedRef.current = ""
+      triedRef.current = null
       lockUntilRef.current = 0
-      lastBaseRef.current = "list"
+      if (ui.phonePage !== "list") act.setPhonePage("list")
       seenRef.current = null
       routeRef.current = { screen: "index" }
-      window.history.replaceState(null, "", mobileRouteUrl(location.pathname, location.search, location.hash, routeRef.current))
+      resetIndex()
       return
     }
-    if (arrived) {
-      setOpening(null)
-      setUnavailable(false)
-    }
     if (isPhonePushPage(page)) {
-      if (!push) setPush({ base: lastBaseRef.current ?? phoneBaseOf({ boot, phonePage: ui.phonePage, roomId }), room: roomId, page, draft: latest.current.draft })
       seenRef.current = { page, roomId, deviceId }
       return
     }
-    lastBaseRef.current = page === "chat" ? "chat" : "list"
-    if (push) {
-      if (closedKind === "list") act.setPhonePage("list")
-      else if (closedKind === "forward" && closedSession) {
+    if (returned && handledReturn.current !== returned) {
+      handledReturn.current = returned
+      const closed = returned.action
+      if (closed.kind === "list") act.setPhonePage("list")
+      else if (closed.kind === "forward") {
+        const closedSession = closed.sessionId
         const to: Target = deviceId ? { sessionId: closedSession, deviceId } : { sessionId: closedSession }
         if (historyState()?.__piMobileLayer) pushAfterSentinel(to)
         else pushConversation(to)
       }
-      setPush(null)
-      setPushByBack(false)
       seenRef.current = { page, roomId, deviceId }
       return
     }
@@ -309,16 +352,6 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
     const base: PiPhoneBase = page === "chat" ? "chat" : "list"
     if (userPopRef.current) {
       userPopRef.current = false
-      const matching = route.screen === "conversation" && route.deviceId && route.deviceId !== deviceId ? "" : roomId
-      const step = phoneRouteStep(route, base, opening ? opening.sessionId : matching)
-      if (step.kind === "list") {
-        act.setPhonePage("list")
-        setOpening(null)
-        setUnavailable(false)
-      } else if (step.kind === "chat") {
-        act.setPhonePage("chat")
-        setOpening(null)
-      } else if (step.kind === "open") show(targetOf(step))
       seenRef.current = { page, roomId, deviceId }
       return
     }
@@ -353,35 +386,33 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
       }
     }
     seenRef.current = { page, roomId, deviceId }
-  }, [tick, relay.historyEpoch, arrived, page, roomId, deviceId, boot, ui.phonePage, push, closedKind, closedSession, opening, layers.length, act, show, later, rerun, pushConversation, pushAfterSentinel, goIndex])
+  }, [tick, epoch, page, roomId, deviceId, ui.phonePage, returned, opening, layers.length, act, later, rerun, pushConversation, pushAfterSentinel, goIndex, resetIndex])
 
   // Deep link / forward: resolve real room (matches legacy MobileApp; cross-device rows use sidebarSessionsOf + openSessionRow)
-  const { authed, deviceMode, selectedDeviceId, devices, rooms, sessionDirectory, sessionPages, locateSession, selectListedSession } = relay
+  const { authed, deviceMode, selectedDeviceId, devices, rooms, sessionDirectory, sessionPages,
+    locateSession, selectDevice, selectRoom, selectListedSession } = relay
   const address = opening?.deviceId
   const windowPage = address ? sessionPages[address] : undefined
-  const row = opening && !arrived ? entryForAddress(sessionDirectory.sessions, opening.sessionId, address) : null
+  const row = opening ? entryForAddress(sessionDirectory.sessions, opening.sessionId, address) : null
   useEffect(() => {
-    if (!opening || !authed || arrived || grant.current !== relay.historyEpoch) return
+    if (!opening || !authed || grant.current !== epoch) return
     const wantDevice = opening.deviceId
     if (wantDevice && deviceMode && selectedDeviceId !== wantDevice) {
-      if (devices.some((d) => d.id === wantDevice)) relay.selectDevice(wantDevice)
+      if (devices.some((d) => d.id === wantDevice)) selectDevice(wantDevice)
       return
     }
     if (row) {
-      const key = `${row.deviceId}:${row.id}:${row.openable ? 1 : 0}:${row.accessRevision ?? ""}`
-      if (triedRef.current === key) return
-      triedRef.current = key
-      openSessionRow(relay, row, () => {})
+      const key = JSON.stringify([row.deviceId, row.id, row.openable, row.accessRevision, row.clearedAt])
+      if (triedRef.current?.target === opening && triedRef.current.key === key) return
+      triedRef.current = { target: opening, key }
+      openSessionRow({ roomId, selectedDeviceId, selectDevice, selectRoom, selectListedSession }, row, () => {})
       return
     }
-    if (!deviceMode && rooms.some((r) => r.id === opening.sessionId)) relay.selectRoom(opening.sessionId)
-    // relay method references are stable; relay itself is a fresh object every render, omit from deps
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [opening, authed, arrived, relay.historyEpoch, roomId, deviceMode, selectedDeviceId, devices, rooms, row])
+    if (!deviceMode && rooms.some((r) => r.id === opening.sessionId)) selectRoom(opening.sessionId)
+  }, [opening, authed, epoch, roomId, deviceMode, selectedDeviceId, devices, rooms, row, selectDevice, selectRoom, selectListedSession])
 
   const beyondPage = !!windowPage && (windowPage.hasMore || !!windowPage.error)
-  const epoch = relay.historyEpoch
-  const needsLookup = !row && !arrived && authed && !!address && address === selectedDeviceId && beyondPage
+  const needsLookup = !row && authed && !!address && address === selectedDeviceId && beyondPage
   useEffect(() => {
     if (!needsLookup || !opening || !address || grant.current !== epoch) return
     const controller = new AbortController()
@@ -389,19 +420,19 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
       samePhoneRoute(routeRef.current, routeOfTarget(opening))
     void locateSession(address, opening.sessionId, controller.signal).then(found => {
       if (!active()) return
-      if (!found) setUnavailable(true)
+      if (!found) setFailure(opening)
       else selectListedSession(found)
-    }, () => { if (active()) setUnavailable(true) })
+    }, () => { if (active()) setFailure(opening) })
     return () => controller.abort()
   }, [needsLookup, opening, address, epoch, windowPage?.accessRevision, windowPage?.searchVersion, locateSession, selectListedSession])
 
   // 5s rule: no change to room, current session, or manifest for 5s without finding it -> unavailable (resets on change; cleared when found)
   const { sessionsLoading } = relay
   useEffect(() => {
-    if (!opening || arrived) return
-    const id = window.setTimeout(() => setUnavailable(true), PHONE_UNAVAILABLE_MS)
+    if (!opening) return
+    const id = window.setTimeout(() => setFailure(opening), PHONE_UNAVAILABLE_MS)
     return () => window.clearTimeout(id)
-  }, [opening, arrived, roomId, rooms, sessionsLoading])
+  }, [opening, roomId, rooms, sessionsLoading])
 
   // Tab title: we are not displaying the previous active room in relay, so omit it from title
   const titleStandIn = opening ? (unavailable ? __piT("Session unavailable") : __piT("Opening session…")) : null
@@ -409,8 +440,7 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
   useEffect(() => () => setPageTitleStandIn(null), [])
 
   const back = useCallback(() => {
-    setOpening(null)
-    setUnavailable(false)
+    setPending(null)
     act.setPhonePage("list")
   }, [act])
 
@@ -418,7 +448,6 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
   const { pageTransitionMs } = usePiMotion()
   const anchorRef = useRef<HTMLSpanElement | null>(null)
   const lastPageRef = useRef<PiPhonePageKey | null>(null)
-  const animRef = useRef<Animation | null>(null)
   useLayoutEffect(() => {
     const from = lastPageRef.current
     lastPageRef.current = page
@@ -430,8 +459,8 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
     let el = anchorRef.current?.previousElementSibling ?? null
     while (el?.hasAttribute("data-pi-notice-slot")) el = el.previousElementSibling
     if (!(el instanceof HTMLElement) || typeof el.animate !== "function") return
-    animRef.current?.cancel()
-    animRef.current = el.animate(phonePageFrames(direction), { duration: pageTransitionMs, easing: PHONE_PAGE_EASING })
+    const animation = el.animate(phonePageFrames(direction), { duration: pageTransitionMs, easing: PHONE_PAGE_EASING })
+    return () => animation.cancel()
   }, [page, pageTransitionMs])
 
   return { page, opening: opening ? { sessionId: opening.sessionId, unavailable } : null, back, anchorRef }
