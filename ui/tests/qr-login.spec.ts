@@ -12,7 +12,8 @@ async function openForm(page: Page, native = false) {
   page.on("pageerror", error => errors.push(error.message))
   await page.routeWebSocket(/.*/, socket => { sockets.push(socket.url()) })
   await page.goto("/")
-  if (!native) await page.getByRole("button", { name: "Switch server", exact: true }).click()
+  if (native) await page.waitForFunction(() => typeof Reflect.get(window, "appActivity") === "function")
+  else await page.getByRole("button", { name: "Switch server", exact: true }).click()
   await expect(page.getByRole("button", { name: "Scan QR", exact: true })).toBeVisible()
   expect(workers).toHaveLength(0)
   return { sockets, workers, errors }
@@ -58,13 +59,17 @@ test("a camera that rejects native QR detection falls back locally and releases 
   expect(errors).toEqual([])
 })
 
-test("switching modes terminates an in-flight decoder without waiting for a result", async ({ page }) => {
+async function holdAlbumWorker(page: Page) {
   await page.addInitScript(() => {
     Reflect.deleteProperty(window, "BarcodeDetector")
     window.Worker = class extends Worker {
       constructor() { super(URL.createObjectURL(new Blob(["onmessage=()=>{}"], { type: "text/javascript" }))) }
     }
   })
+}
+
+test("switching modes terminates an in-flight decoder without waiting for a result", async ({ page }) => {
+  await holdAlbumWorker(page)
   const { sockets, errors } = await openForm(page)
   const started = page.waitForEvent("worker", { timeout: 4000 })
   await page.locator('[data-cw-id="pi-qr-album-input"]').setInputFiles(await image(page))
@@ -175,28 +180,35 @@ test("closing while permission is pending stops a late camera stream", async ({ 
   expect(errors).toEqual([])
 })
 
+async function mockAndroidActivity(page: Page) {
+  await page.addInitScript(() => {
+    Object.assign(window, {
+      androidBridge: { postMessage() {} },
+      Capacitor: {
+        PluginHeaders: [{ name: "App", methods: [
+          { name: "addListener", rtype: "callback" }, { name: "removeListener", rtype: "promise" },
+          { name: "getLaunchUrl", rtype: "promise" },
+        ] }],
+        nativeCallback(plugin: string, method: string, opts: { eventName: string }, cb: (event: { isActive: boolean }) => void) {
+          if (plugin === "App" && method === "addListener" && opts.eventName === "appStateChange") {
+            Reflect.set(window, "appActivity", cb)
+          }
+          return opts.eventName
+        },
+        async nativePromise() { return {} },
+      },
+    })
+  })
+}
+
+const setActive = (page: Page, isActive: boolean) =>
+  page.evaluate(isActive => Reflect.get(window, "appActivity")({ isActive }), isActive)
+
 for (const source of ["Android", "pagehide"]) {
   test(source + " suspends a QR scan before a late detection can start a connection", async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 })
     const native = source === "Android"
-    if (native) await page.addInitScript(() => {
-      Object.assign(window, {
-        androidBridge: { postMessage() {} },
-        Capacitor: {
-          PluginHeaders: [{ name: "App", methods: [
-            { name: "addListener", rtype: "callback" }, { name: "removeListener", rtype: "promise" },
-            { name: "getLaunchUrl", rtype: "promise" },
-          ] }],
-          nativeCallback(plugin: string, method: string, opts: { eventName: string }, cb: (event: { isActive: boolean }) => void) {
-            if (plugin === "App" && method === "addListener" && opts.eventName === "appStateChange") {
-              Reflect.set(window, "appActivity", cb)
-            }
-            return opts.eventName
-          },
-          async nativePromise() { return {} },
-        },
-      })
-    })
+    if (native) await mockAndroidActivity(page)
     const { sockets, errors } = await openForm(page, native)
     const { scan, close } = await pendingCamera(page)
     await page.evaluate(native => {
@@ -223,3 +235,62 @@ for (const source of ["Android", "pagehide"]) {
     expect(errors).toEqual([])
   })
 }
+
+test("a selected QR photo waits for Android foreground and ignores an interrupted result", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await mockAndroidActivity(page)
+  const { sockets, errors } = await openForm(page, true)
+  await page.evaluate(() => {
+    const finish: Array<(port: number) => void> = []
+    Reflect.set(window, "detections", finish)
+    Reflect.set(window, "BarcodeDetector", class {
+      detect() {
+        return new Promise(resolve => finish.push(port => {
+          resolve([{ rawValue: "http://127.0.0.1:" + port + "/#t=local-fixture" }])
+        }))
+      }
+    })
+  })
+  const detections = () => page.evaluate(() => Reflect.get(window, "detections").length)
+  const scan = page.locator('[data-cw-id="pi-login-scan-qr"]')
+  await scan.click()
+  const selecting = page.waitForEvent("filechooser")
+  await page.locator('[data-cw-id="pi-qr-source-album"]').click()
+  const chooser = await selecting
+  // Android can deliver the picker result before the app is active again.
+  await setActive(page, false)
+  await chooser.setFiles(await image(page))
+  await expect(scan).toBeDisabled()
+  expect(await detections()).toBe(0)
+  await setActive(page, true)
+  await expect.poll(detections).toBe(1)
+  await setActive(page, false)
+  await page.evaluate(() => Reflect.get(window, "detections")[0](7798))
+  await setActive(page, true)
+  await expect.poll(detections).toBe(2)
+  expect(sockets).toEqual([])
+  await page.evaluate(() => Reflect.get(window, "detections")[1](7799))
+  await expect.poll(() => sockets).toEqual(["ws://127.0.0.1:7799/"])
+  expect(errors).toEqual([])
+})
+
+test("Android suspension stops an album worker and a manual edit retires its pending file", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await mockAndroidActivity(page)
+  await holdAlbumWorker(page)
+  const { sockets, workers, errors } = await openForm(page, true)
+  const started = page.waitForEvent("worker")
+  await page.locator('[data-cw-id="pi-qr-album-input"]').setInputFiles(await image(page))
+  const worker = await started
+  const stopped = worker.waitForEvent("close", { timeout: 4000 })
+  await setActive(page, false)
+  await stopped
+  const address = page.getByLabel("Relay server address", { exact: true })
+  await address.fill("127.0.0.1:7190")
+  await setActive(page, true)
+  await expect(page.locator('[data-cw-id="pi-login-scan-qr"]')).toBeEnabled()
+  await expect(address).toHaveValue("127.0.0.1:7190")
+  expect(workers).toHaveLength(1)
+  expect(sockets).toEqual([])
+  expect(errors).toEqual([])
+})

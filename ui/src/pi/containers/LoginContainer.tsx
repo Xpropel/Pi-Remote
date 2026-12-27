@@ -23,8 +23,40 @@ import {
   type RelayServerProfile,
 } from "@/relay/relayEndpoint"
 import { dismissNativeLaunchLink, nativeHapticConfirm, nativeHapticTap, nativeHapticWarn, nativePickAndScanQrPhoto, nativeReadClipboardText } from "@/platform/android"
+import { watchAppVisibility } from "@/platform/appVisibility"
 import type { PiContainerProps, Relay } from "./types"
 import { t, tpl } from "../../i18n/index.ts"
+
+/** A photo picker can return before Android reports the app is active.
+ * Keep just the selected file while suspended. Each foreground attempt
+ * owns its own decoder, and a new form interaction retires the selection. */
+function decodeLoginPhoto(file: File, signal: AbortSignal) {
+  return new Promise<string | null>(resolve => {
+    let attempt: AbortController | undefined
+    const finish = (value: string | null) => {
+      unwatch()
+      signal.removeEventListener("abort", cancel)
+      resolve(value)
+    }
+    const cancel = () => {
+      attempt?.abort()
+      finish(null)
+    }
+    const unwatch = watchAppVisibility(visible => {
+      if (!visible || signal.aborted) {
+        attempt?.abort()
+        return
+      }
+      const current = new AbortController()
+      attempt = current
+      void decodeQrFromImageFile(file, current.signal).catch(() => null).then(value => {
+        if (!current.signal.aborted) finish(value)
+      })
+    })
+    if (signal.aborted) cancel()
+    else signal.addEventListener("abort", cancel, { once: true })
+  })
+}
 
 /**
  * Login (plan section 7.1 login, lane a): PiLoginCard + relay.login / authError; "Connect" enables only when trimmed token is non-empty (design section 9.2).
@@ -186,7 +218,7 @@ export function LoginContainer(props: Pick<PiContainerProps, "act" | "variant" |
     if (!file) return
     setServerError("")
     const signal = beginRead(true)
-    void decodeQrFromImageFile(file, signal)
+    void decodeLoginPhoto(file, signal)
       .then((decoded) => {
         if (signal.aborted) return
         if (decoded) {
