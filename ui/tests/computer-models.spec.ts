@@ -359,8 +359,26 @@ test("Android provider controls and settings search stay above the keyboard as i
     }
     await page.keyboard.insertText("32000")
     await expect(endpoint).toHaveValue("http://127.0.0.1:32000/v1")
+    // A mouse or pen press spans multiple frames. Blurring on press can
+    // dismiss the keyboard and move the action before the user releases.
+    const cancel = dialog.getByRole("button", { name: "Cancel", exact: true })
+    const point = await cancel.evaluate(el => {
+      const box = el.getBoundingClientRect()
+      return { x: box.x + box.width / 2, y: box.y + box.height / 2 }
+    })
+    // Dragging away still abandons the click and keeps the current edit.
+    await page.mouse.move(point.x, point.y)
+    await page.mouse.down()
+    await page.mouse.move(point.x, point.y - 56)
+    await page.mouse.up()
+    await expect(endpoint).toBeFocused()
+    await expect(endpoint).toHaveValue("http://127.0.0.1:32000/v1")
+    await page.mouse.move(point.x, point.y)
+    await page.mouse.down()
+    await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))))
+    await page.mouse.up()
+    await expect(dialog).toHaveCount(0)
     await resize(844, 0)
-    await dialog.getByRole("button", { name: "Cancel", exact: true }).click()
     await settings.locator(".sm-back").click()
     const search = settings.getByRole("searchbox", { name: "Search settings" })
     await search.fill("Model")
@@ -374,12 +392,27 @@ test("Android provider controls and settings search stay above the keyboard as i
     await page.setViewportSize({ width: 320, height: 660 })
     await search.clear()
     await settings.getByRole("button", { name: "General", exact: true }).click()
+    // Focus the URL as soon as the dialog mounts, before its first paint.
+    // A deferred default focus must not jump back to Display name.
+    await settings.evaluate(root => {
+      const opening = new MutationObserver(() => {
+        const url = root.querySelector<HTMLInputElement>('.settings-modal input[type="url"]')
+        if (!url) return
+        opening.disconnect()
+        url.focus()
+        const caret = url.value.lastIndexOf("/")
+        url.setSelectionRange(caret, caret)
+      })
+      opening.observe(root, { childList: true, subtree: true })
+    })
     await settings.getByTitle("Configure Voice", { exact: true }).click()
     const base = dialog.getByLabel("Base URL *")
-    await base.fill("http://127.0.0.1:31000/")
     await resize(280, 30)
-    await expect.poll(() => reachable(base)).toBe(true)
+    await expect.poll(() => dialog.evaluate(el => el.getBoundingClientRect().bottom)).toBeLessThanOrEqual(310)
     await expect(base).toBeFocused()
+    await expect.poll(() => reachable(base)).toBe(true)
+    await page.keyboard.insertText(":31000")
+    await expect(base).toHaveValue("http://127.0.0.1:31000/")
     const buttons = dialog.locator(".settings-modal-foot button")
     await expect(buttons).toHaveCount(4)
     for (const button of await buttons.all()) await expect.poll(() => reachable(button)).toBe(true)

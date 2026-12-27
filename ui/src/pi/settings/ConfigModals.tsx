@@ -7,7 +7,7 @@
  * Note: secrets and env/headers are write-only; the model catalog contains only safe configuration metadata.
  * All styles reuse `.settings-modal-*` classes and tokens.css variables with no literal color values.
  */
-import { useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react"
+import { useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent, type ReactNode } from "react"
 import { useCommittedCallback } from "../hooks/useCommittedCallback"
 import { createPortal } from "react-dom"
 import { X } from "lucide-react"
@@ -133,6 +133,18 @@ function isValidHttpUrl(raw: string): boolean {
   }
 }
 
+/** A mobile keyboard can disappear between mouse/pen press and release,
+ * moving the button out from under the pointer. Defer its focus to click,
+ * so dragging off a button still cancels the action normally. */
+function buttonAboveKeyboard(event: MouseEvent<HTMLDivElement>) {
+  const field = document.activeElement
+  if (event.button !== 0 || !(event.target instanceof Element) ||
+      !(field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) ||
+      !event.currentTarget.contains(field) ||
+      !event.currentTarget.closest("[data-pi-keyboard] [data-pi-settings-mobile]")) return null
+  return event.target.closest("button")
+}
+
 export function SettingsModal({
   open,
   title,
@@ -209,6 +221,10 @@ export function SettingsModal({
       {...fallbackAttrs}
       onMouseDown={(event) => {
         if (event.target === event.currentTarget && !busy) onClose()
+        else if (buttonAboveKeyboard(event)) event.preventDefault()
+      }}
+      onClickCapture={(event) => {
+        if (event.detail > 0) buttonAboveKeyboard(event)?.focus({ preventScroll: true })
       }}
     >
       <div
