@@ -4080,6 +4080,7 @@ export const JA: Record<string, string> = {
   "This change may already be saved. Check the latest settings before making another change.": "この変更はすでに保存されている可能性があります。次の変更を行う前に現在の設定を確認してください。",
   "Project changes · {0}": "変更するプロジェクト · {0}",
   "Undo": "元に戻す",
+  "This project changed. Undo this edit to keep the others.": "このプロジェクトに変更がありました。この編集を元に戻すと、他の編集は保持されます。",
   "Set up projects": "プロジェクトを設定",
   "Requested by": "申請者",
   "Device setup command": "端末の登録コマンド",

@@ -4080,6 +4080,7 @@ export const ZH_CN: Record<string, string> = {
   "This change may already be saved. Check the latest settings before making another change.": "此更改可能已经保存。再次更改前，请先确认当前设置。",
   "Project changes · {0}": "变更项目 · {0}",
   "Undo": "撤销",
+  "This project changed. Undo this edit to keep the others.": "此项目已发生变化。撤销这项修改即可保留其他修改。",
   "Set up projects": "设置项目",
   "Requested by": "申请人",
   "Device setup command": "设备接入命令",

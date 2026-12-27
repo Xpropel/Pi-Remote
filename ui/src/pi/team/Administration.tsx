@@ -316,23 +316,25 @@ const Grant = memo(function Grant({ project, bits, disabled, change }: {
 
 // Keep the full proposal independent of the current search or page. A
 // change to the administrator's key need not redraw every permission list.
-const GrantReview = memo(function GrantReview({ rows, locked, undo }: {
-  rows: GrantEdit[]; locked: boolean; undo: (project: GrantEdit) => void
+const GrantReview = memo(function GrantReview({ rows, locked, outdated, undo }: {
+  rows: GrantEdit[]; locked: boolean; outdated?: GrantEdit; undo: (project: GrantEdit) => void
 }) {
   const list = useRef<HTMLDivElement>(null)
+  const ordered = outdated ? [outdated, ...rows.filter(row => row !== outdated)] : rows
   return (
-    <div className="pt-stack compact pt-grant-pages" ref={list} role="region" aria-label={t("Proposed permissions")} tabIndex={0}>
-      {rows.map(p => (
+    <div key={outdated?.id} className="pt-stack compact pt-grant-pages" ref={list} role="region" aria-label={t("Proposed permissions")} tabIndex={0}>
+      {ordered.map(p => (
         <div key={p.id} className="pt-invite-grant">
           <div className="pt-row">
             <strong><bdi>{p.device}</bdi> · <bdi>{p.name}</bdi></strong>
-            <button type="button" className="pt-link" disabled={locked}
+            <button type="button" className="pt-link" disabled={locked || (!!outdated && p !== outdated)}
               aria-label={t("Undo") + " " + p.device + " · " + p.name} onClick={() => {
                 list.current?.focus({ preventScroll: true })
                 undo(p)
               }}>{t("Undo")}</button>
           </div>
-          <p>{t("Current permissions")} · {permissionList(p.before)}</p>
+          {p === outdated ? <Problem problem={{ message: t("This project changed. Undo this edit to keep the others.") }} />
+            : <p>{t("Current permissions")} · {permissionList(p.before)}</p>}
           <p className="pt-proposed">{t("Proposed permissions")} · {permissionList(p.bits)}</p>
         </div>
       ))}
@@ -352,6 +354,7 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
   const [active, setActive] = useState(!!member?.active)
   const [role, setRole] = useState(member?.active ? member.role : "member")
   const [changes, setChanges] = useState<Record<string, GrantEdit>>({})
+  const [recovery, setRecovery] = useState<"conflict" | number>()
   const [name, setName] = useState("")
   const [device, setDevice] = useState("")
   const [proof, setProof] = useState("")
@@ -387,16 +390,28 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
   }
   const impact = edit ? reviewed : member?.impact
   const workChanged = !!impact && impact.revision !== latestImpact?.revision
-  const projectChanged = grants.data?.items.some(p => {
+  const changed = useMemo(() => Object.values(changes), [changes])
+  const visible = grants.data?.items.filter(p => changes[p.id]) ?? []
+  const outdated = visible.filter(p => {
     const original = changes[p.id]
-    return original && (original.revision !== p.revision || original.owner?.id !== p.owner?.id || original.before !== p.bits)
+    return original.revision !== p.revision || original.owner?.id !== p.owner?.id || original.before !== p.bits
   })
-  const accessChanged = stale || !version || memberChanged || !!projectChanged || ((!edit || accountChange) && directoryChanged)
+  // After a detected conflict, a new directory version must account for
+  // every remaining proposal. A missing or filtered row is not evidence
+  // that its original grant or worker is still current.
+  const covered = grants.data?.version === version && visible.length === changed.length
+  if (outdated.length && recovery !== "conflict") setRecovery("conflict")
+  if (!changed.length && recovery !== undefined) setRecovery(undefined)
+  const unknown = recovery !== undefined && !covered && (recovery !== version || recovery !== grants.data?.version)
+  const accountConflict = stale || !version || memberChanged || ((!edit || accountChange) && directoryChanged)
+  const projectChanged = !!outdated.length || unknown
+  const accessChanged = accountConflict || projectChanged
   const conflict = accessChanged || workChanged
   const lastAdmin = member?.role === "admin" && member.activated && member.active && draft.administrators === 1
   const unavailable = !read.verified || read.pending || !!read.error ||
     (needsGrants && (grants.generation !== channel.workload || !!grants.error))
-  const changed = useMemo(() => Object.values(changes), [changes])
+  const recoverable = edit && active && !accountConflict && !workChanged && !accountChange && !error && !unavailable &&
+    covered && outdated.length === 1 && changed.length > 1 ? changes[outdated[0].id] : undefined
   const edited = accountChange || !!changed.length
   const registration = action.type === "register"
   const proofRequired = client.requireAdminProof || action.type === "replace"
@@ -412,11 +427,16 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
     })
   }, [])
   const undo = useCallback((item: GrantEdit) => {
+    if (recoverable) {
+      if (item !== recoverable) return
+      setRecovery(version)
+      setReviewed(undefined)
+    }
     change(item, () => item.before)
     setProof("")
     setError(undefined)
     if (changed.length === 1 && !accountChange) setReviewed(undefined)
-  }, [accountChange, change, changed.length])
+  }, [accountChange, change, changed.length, recoverable, version])
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (busy || conflict || unavailable || error?.privateText || (edit && !edited)) return
@@ -503,6 +523,8 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
       </Dialog>
     )
   }
+  const proposal = <GrantReview rows={changed} outdated={recoverable}
+    locked={!!(busy || (conflict && !recoverable) || unavailable)} undo={undo} />
   return (
     <Dialog title={review ? t("Review changes") : title} close={close} busy={busy}
       className={edit ? "pt-choice-dialog" : undefined}>
@@ -557,19 +579,19 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
             {!grants.data && !grants.error && <p>{t("Loading…")}</p>}
             {grants.data?.items.length === 0 && <p>{pager.filter || assigned ? t("No matching results") : t("Enroll a project before granting access.")}</p>}
             {changed.length >= limits.grantChanges && <p>{t("Save these changes before editing more projects.")}</p>}
-            <div className="pt-stack pt-grant-pages" key={JSON.stringify(query)}>
+            {recoverable ? proposal : <div className="pt-stack pt-grant-pages" key={JSON.stringify(query)}>
               {grants.data?.items.map(p => (
                 <Grant key={p.id} project={p} bits={changes[p.id]?.bits ?? p.bits} change={change}
-                  disabled={own || !active || stale || memberChanged || !!projectChanged || (!changes[p.id] && changed.length >= limits.grantChanges)} />
+                  disabled={own || !active || stale || memberChanged || projectChanged || (!changes[p.id] && changed.length >= limits.grantChanges)} />
               ))}
-            </div>
+            </div>}
           </>
         )}
         {review && (
           <>
             {accountChange && <p>{active ? roleLabel(role) : t("Disabled")}</p>}
             {!active && <small>{t("Disabling clears the member’s administrator role and project permissions.")}</small>}
-            {active && !!changed.length && <GrantReview rows={changed} locked={!!(busy || conflict || unavailable)} undo={undo} />}
+            {active && !!changed.length && proposal}
             {active && <small>{t("Other projects keep their current permissions.")}</small>}
             {(!active || changed.some(p => !p.bits && p.owner?.id === member?.id)) &&
               <small>{t("The member stops being the owner of any project they can no longer access.")}</small>}
@@ -611,7 +633,7 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
         {refreshError && <button type="button" className="pt-link" onClick={channel.refresh}>{refreshError} · {t("Retry")}</button>}
         {proofRequired && !conflict && !refreshError && !grants.error && (!edit || review) && <KeyField key={changed.length} label={t("Your member key")} value={proof} onChange={setProof} />}
         {missingMessage ? <Problem problem={{ message: missingMessage, requestId: error?.requestId }} />
-          : <AdminProblem stale={conflict} failure={error} />}
+          : !recoverable && <AdminProblem stale={conflict} failure={error} />}
         {review && workChanged && !accessChanged && (
           <button type="button" className="pt-link" disabled={busy || unavailable} onClick={() => {
             setProof(""); setError(undefined); setReviewed(latestImpact)

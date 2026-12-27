@@ -4080,6 +4080,7 @@ export const KO: Record<string, string> = {
   "This change may already be saved. Check the latest settings before making another change.": "이미 변경 사항이 저장되었을 수 있습니다. 다시 변경하기 전에 현재 설정을 확인하세요.",
   "Project changes · {0}": "프로젝트 변경 · {0}",
   "Undo": "실행 취소",
+  "This project changed. Undo this edit to keep the others.": "이 프로젝트가 변경되었습니다. 이 수정만 되돌리면 다른 수정은 유지됩니다.",
   "Set up projects": "프로젝트 설정",
   "Requested by": "요청자",
   "Device setup command": "기기 등록 명령어",

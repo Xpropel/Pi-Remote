@@ -4874,6 +4874,126 @@ test("two administrators can review different members at once without losing an 
   await noCredentials(phone)
 })
 
+test("filtering cannot hide a known grant conflict before review", async ({ page }) => {
+  const f = await setup({ requireAdminProof: false })
+  const first = await f.project("First")
+  const second = await f.project("Second")
+  const target = await f.member("Artist")
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await button(page, "Manage members").click()
+  await page.getByRole("button", { name: /Artist/ }).click()
+  for (const name of ["First", "Second"]) {
+    await dialog(page).getByRole("group", { name: new RegExp(name) }).getByLabel("Permission template").selectOption("7")
+  }
+  const review = button(page, "Review changes")
+  await expect(review).toBeEnabled()
+  await f.owner.call("admin/projects/" + first.id, { ...await f.owner.guard(), projectRevision: 1, ownerId: null }, 200, "PATCH")
+  await expect(dialog(page).getByRole("alert")).toBeVisible()
+  const search = dialog(page).getByRole("searchbox")
+  await search.fill("Second")
+  await search.press("Enter")
+  await expect(dialog(page).getByRole("group", { name: /Second/ })).toBeVisible()
+  await expect(review).toBeDisabled()
+  await expect(button(page, "Undo First · Workspace")).toHaveCount(0)
+  await confirm(page, "Clear search")
+  await confirm(page, "Undo First · Workspace")
+  await review.click()
+  await confirm(page, "Apply changes")
+  await expect(dialog(page)).toHaveCount(0)
+  const reader = await f.login(target.key)
+  expect((await reader.call("projects")).items).toMatchObject([{ id: second.id, bits: 7 }])
+  await noCredentials(page)
+})
+
+for (const next of ["another contact", "removed project", "member revision", "hidden edit"] as const) {
+  test("a multi-project review rechecks every surviving grant after a changed contact and " + next, async ({ page }) => {
+    const proofRequired = next === "another contact"
+    const f = await setup({ requireAdminProof: proofRequired })
+    const first = await f.project("First")
+    const second = await f.project("Second")
+    const third = await f.project("Third")
+    const target = await f.member("Artist")
+    const contact = await f.member("Contact")
+    await f.owner.edit(contact.member.id, { [first.id]: 1, [second.id]: 1 })
+    await f.owner.edit(target.member.id, { [first.id]: 1 })
+    const changeOwner = async (id: string) => f.owner.call("admin/projects/" + id, {
+      ...await f.owner.guard(), projectRevision: 1, ownerId: contact.member.id,
+    }, 200, "PATCH")
+    const changes: CheckedGrants[] = []
+    page.on("request", req => { if (req.method() === "PATCH") changes.push(req.postDataJSON().grants) })
+    await page.setViewportSize({ width: 360, height: 740 })
+    await page.goto(f.base)
+    await login(page, f.owner.key)
+    await button(page, "Manage members").click()
+    await page.getByRole("button", { name: /Artist/ }).click()
+    const choice = (name: string) => dialog(page).getByRole("group", { name: new RegExp(name) }).getByLabel("Permission template")
+    await choice("Second").selectOption({ label: "Contributor" })
+    await choice("Third").selectOption({ label: "Reviewer" })
+    await choice("First").selectOption({ label: "No access" })
+    if (next === "hidden edit") {
+      await dialog(page).getByRole("searchbox").fill("First")
+      await expect(choice("Second")).toHaveCount(0)
+    }
+    const proof = field(page, "Your member key")
+    const apply = button(page, "Apply changes")
+    const review = async () => {
+      await confirm(page, "Review changes")
+      if (proofRequired) {
+        await expect(proof).toHaveValue("")
+        await proof.fill(f.owner.key)
+      }
+      await expect(apply).toBeEnabled()
+    }
+    await review()
+    const undo = (name: string) => button(page, "Undo " + name + " · Workspace")
+    const update = await holdTeamRead(page, f.api + "admin/members/" + target.member.id + "/grants**")
+    try {
+      await changeOwner(first.id)
+      await update.started
+      await expect(apply).toBeDisabled()
+      await expect(undo("First")).toBeDisabled()
+    } finally { update.resume() }
+    const alert = dialog(page).getByRole("alert")
+    if (next !== "hidden edit") {
+      await expect(alert).toContainText("This project changed")
+      await expect(proof).toHaveCount(0)
+      await expect(undo("Second")).toBeDisabled()
+      await undo("First").click()
+      await expect(choice("First")).toHaveValue("1")
+      await expect(choice("Second")).toHaveValue("7")
+      await expect(choice("Third")).toHaveValue("35")
+      await review()
+    }
+    expect(changes).toHaveLength(0)
+    if (next === "another contact") {
+      await changeOwner(second.id)
+      await expect(alert).toContainText("This project changed")
+      await expect(apply).toBeDisabled()
+      await expect(proof).toHaveCount(0)
+      await undo("Second").click()
+      await review()
+      await apply.click()
+      await expect(dialog(page)).toHaveCount(0)
+      expect(changes).toEqual([{ [third.id]: { before: 0, bits: 35, projectRevision: 1, ownerId: f.owner.member.id } }])
+      const reader = await f.login(target.key)
+      expect((await reader.call("projects")).items.map((p: { bits: number }) => p.bits)).toEqual([1, 35])
+    } else {
+      if (next === "removed project") await f.owner.call("admin/projects/" + second.id, {
+        ...await f.owner.guard(), projectRevision: 1,
+      }, 200, "DELETE")
+      if (next === "member revision") await f.owner.edit(target.member.id, { [third.id]: 1 })
+      await expect(alert).toContainText("The server changed")
+      await expect(apply).toBeDisabled()
+      await expect(undo("Second")).toBeDisabled()
+      await expect(undo("Third")).toBeDisabled()
+      await expect(dialog(page).getByRole("button", { name: /^Undo /, disabled: false })).toHaveCount(0)
+      expect(changes).toHaveLength(0)
+    }
+    await noCredentials(page)
+  })
+}
+
 test("an old grant from a filtered page cannot be written to a replacement device", async ({ page }) => {
   const f = await setup()
   const first = await f.project("Separate")

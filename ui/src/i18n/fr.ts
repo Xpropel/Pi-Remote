@@ -4080,6 +4080,7 @@ export const FR: Record<string, string> = {
   "This change may already be saved. Check the latest settings before making another change.": "Cette modification a peut-être déjà été enregistrée. Vérifiez les paramètres actuels avant toute nouvelle modification.",
   "Project changes · {0}": "Projets modifiés · {0}",
   "Undo": "Annuler",
+  "This project changed. Undo this edit to keep the others.": "Ce projet a changé. Annulez cette modification pour conserver les autres.",
   "Set up projects": "Configurer les projets",
   "Requested by": "Demandeur",
   "Device setup command": "Commande d’enregistrement de l’appareil",
