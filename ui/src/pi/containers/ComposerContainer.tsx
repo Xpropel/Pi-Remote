@@ -37,7 +37,7 @@ import { rememberMobileSettingsPage, rememberSettingsPage } from "@/pi/settings/
 import { useTranscriptStick } from "@/pi/hooks/useTranscriptStick"
 import { changesOfSessionCached, createChangesCache } from "@/components/pi/composer/sessionChanges"
 import { mentionPathsIn } from "@/components/pi/composer/mentionInline"
-import { queueEditInvalidationOf, sharedSendNowLock } from "@/components/pi/composer/queueGuard"
+import { sharedSendNowLock } from "@/components/pi/composer/queueGuard"
 import { composerTriggerOf, slashMenuGroups } from "@/pi/model/composerInput"
 import { composerViewOf, PI_SLOW_ACK_MS } from "@/pi/model/composerView"
 import { modelContextWindowOf, modelExplainerOf } from "@/pi/model/models"
@@ -50,10 +50,9 @@ import { queueSectionsOf, queueSummary, trayItemsOf, type PiQueueSection, type P
 import { compactionNumbersOf, compactionResultText } from "@/relay/compactionResult"
 import { normalizeSendImageMime, toolDisplayState } from "@/relay/transcript"
 import { contextReadout } from "@/relay/contextUsage"
-import { errorCode } from "@/relay/devices"
 import { onDraftPersistFailure, readDraftImages, saveDraftImages } from "@/relay/drafts"
 import { pageLinkView } from "@/relay/presence"
-import { canMutateRemoteQueueItem } from "@/relay/remoteQueue"
+import { useQueueEditor } from "./useQueueEditor"
 import type { ScheduleCreateInput } from "@/relay/schedule"
 import { ApprovalContainer } from "./ApprovalContainer"
 import { importImageFiles } from "./cImages"
@@ -264,107 +263,19 @@ function queuePanelData(relay: Relay, sections: PiQueueSection[]) {
   return { remote: relay.remoteQueue, host, outbox }
 }
 
-type QueueEditing = { id: string; text: string; base: string | undefined; phase: "loading" | "ready" | "saving"; conflict?: boolean; note?: string | null }
-
-/**
- * Data and actions for queue panel (shared by desktop tray popover / phone half-sheet). Edit mirrors chat/composer/RemoteQueueCard.tsx:
- * fetch full text for truncated items first (read-only + note if fetch fails); save sends baseHash (optimistic concurrency); on queue_conflict keep draft,
- * show "Modified elsewhere", offer "Use mine" (overwrite with latest hash explicitly chosen by user) / "Use latest" (replace with latest text).
- */
+/** Queue actions shared by the desktop tray and phone sheet. */
 function useQueue(relay: Relay) {
   // Queue "Send now" interrupt / wait-for-tool: legacy key queueSend (read until P7 pref migration, see model/legacyStyle.ts)
   const legacy = useLegacyStyle()
-  // A late full-text or version read must not save a canceled edit, even
-  // if the same item is reopened before the original response arrives.
-  const editSequence = useRef(0)
-  useLayoutEffect(() => () => { editSequence.current += 1 }, [relay.roomId])
-  const [editing, setEditing] = useState<QueueEditing | null>(null)
+  const editor = useQueueEditor(relay)
   const linkOk = relay.authed && relay.browserOnline
   const deviceOnline = deviceOf(relay)?.online ?? true
   const sections = queueSectionsOf(relay.remoteQueue.items, relay.queue, relay.outbox, linkOk, deviceOnline)
   const data = queuePanelData(relay, sections)
   const fail = (error: unknown) => relay.notify(commandErrorText(error, t("Queue operation failed")), "bad")
-  const patch = (id: string, next: Partial<QueueEditing> | null) =>
-    setEditing((cur) => (!cur || cur.id !== id ? cur : next === null ? null : { ...cur, ...next }))
-  const fetchFull = (id: string) => relay.queueFetchFullText(id)
   // Per-id in-flight lock for "Send now" (UI perf M-6): rapid clicks send only one frame until previous resolves/fails.
   // F4: the in-transcript queued-bubble actions share this same lock instance.
   const sendNowLock = sharedSendNowLock
-  // Item left pending (injected / sent / failed / cancelled elsewhere): discard edit draft and notify explicitly,
-  // never let it silently vanish (UI perf M-6: editability was previously checked only when opening editor)
-  const editingId = editing?.id ?? null
-  const remoteItems = relay.remoteQueue.items
-  const notify = relay.notify
-  const editInvalid = editingId == null ? null : queueEditInvalidationOf(remoteItems, editingId)
-  useEffect(() => {
-    if (editingId == null || editInvalid == null) return
-    editSequence.current++
-    // External frame (remote_queue_state) → local edit state: must sync in effect; avoid firing notices during render
-    // eslint-disable-next-line react/set-state-in-effect
-    setEditing(null)
-    notify(editInvalid === "sent" ? t("This message has already been sent; the edited draft was not saved") : t("This message is no longer in the queue; the edited draft was not saved"), "warn")
-  }, [editingId, editInvalid, notify])
-  const beginEdit = (id: string) => {
-    const item = relay.remoteQueue.items.find((i) => i.id === id)
-    if (!item || !canMutateRemoteQueueItem(item)) {
-      relay.notify(t("This message is already being sent and can’t be edited"), "warn")
-      return
-    }
-    const sequence = ++editSequence.current
-    if (!item.truncated) {
-      setEditing({ id, text: item.text, base: item.textHash, phase: "ready" })
-      return
-    }
-    setEditing({ id, text: "", base: item.textHash, phase: "loading" })
-    fetchFull(id).then(
-      ({ text, textHash }) => {
-        if (sequence === editSequence.current) patch(id, { text, base: textHash ?? item.textHash, phase: "ready" })
-      },
-      (error: unknown) => {
-        if (sequence !== editSequence.current) return
-        patch(id, null)
-        relay.notify(errorCode(error) === "payload_too_large" ? t("Content is too long. View the full text on your computer") : t("Failed to fetch the full text. Click Edit again to retry"), "warn")
-      },
-    )
-  }
-  const save = (force?: string) => {
-    if (!editing || editing.phase !== "ready") return
-    const { id, text } = editing
-    if (!text.trim()) {
-      patch(id, { note: t("Queued message cannot be empty") })
-      return
-    }
-    const sequence = ++editSequence.current
-    patch(id, { phase: "saving", note: null, conflict: false })
-    relay.queueEdit(id, text.trim(), force ?? editing.base).then(
-      () => { if (sequence === editSequence.current) patch(id, null) },
-      (error: unknown) => {
-        if (sequence !== editSequence.current) return
-        if (errorCode(error) === "queue_conflict") {
-          patch(id, { phase: "ready", conflict: true, note: t("This message was just edited elsewhere") })
-        } else patch(id, { phase: "ready", note: commandErrorText(error, t("Failed to save")) })
-      },
-    )
-  }
-  const resolve = (choice: "mine" | "theirs") => {
-    if (!editing || editing.phase !== "ready") return
-    const id = editing.id
-    const sequence = ++editSequence.current
-    patch(id, { phase: "loading", note: null, conflict: false })
-    fetchFull(id).then(
-      ({ text, textHash }) => {
-        if (sequence !== editSequence.current) return
-        if (!textHash) {
-          patch(id, { phase: "ready", conflict: true, note: t("Failed to fetch the latest content") })
-        } else if (choice === "theirs") patch(id, { text, base: textHash, phase: "ready" })
-        else save(textHash)
-      },
-      (error: unknown) => {
-        if (sequence !== editSequence.current) return
-        patch(id, { phase: "ready", conflict: true, note: commandErrorText(error, t("Failed to fetch the latest content")) })
-      },
-    )
-  }
   return {
     ...data,
     // Schedule section (D-§3): current room schedule list + create/cancel; armed count joins panel count -- panel must open
@@ -383,15 +294,7 @@ function useQueue(relay: Relay) {
       relay.queue.followUp.length +
       (data.outbox?.items.length ?? 0) +
       relay.schedules.filter((s) => s.state === "armed" || s.state === "held").length,
-    editing: editing ? { id: editing.id, text: editing.text, phase: editing.phase, conflict: editing.conflict, note: editing.note } : null,
-    beginEdit,
-    onEditChange: (text: string) => editing && patch(editing.id, { text, note: editing.conflict ? editing.note : null }),
-    onEditSave: () => save(),
-    onEditCancel: () => {
-      editSequence.current++
-      setEditing(null)
-    },
-    onEditResolve: resolve,
+    ...editor,
     onAction: (id: string, action: "send-now" | "edit" | "cancel") => {
       if (action === "cancel") void relay.queueCancel(id).catch(fail)
       // "Send now" follows "When sending queued message immediately" setting (legacy queueSend: interrupt / wait for current tool).
@@ -405,7 +308,7 @@ function useQueue(relay: Relay) {
             fail(error)
           },
         )
-      } else beginEdit(id)
+      } else editor.beginEdit(id)
     },
     onOutboxAction: (cid: string, action: "cancel" | "retry", reviewed?: boolean) => (action === "cancel" ? relay.outboxCancel(cid) : relay.outboxRetry(cid, reviewed)),
   }

@@ -195,10 +195,13 @@ describe("source contract: M-2 wiring and M-6 row behavior", () => {
     assert.match(composer, /const EMPTY_MENTION_POOL: string\[\] = \[\]/)
   })
 
-  test("edit draft invalidation: effect clears editing state and shows reason notice", () => {
-    assert.match(composer, /const editInvalid = editingId == null \? null : queueEditInvalidationOf\(remoteItems, editingId\)/)
-    assert.match(composer, /notify\(editInvalid === "sent" \? t\("This message has already been sent; the edited draft was not saved"\) : t\("This message is no longer in the queue; the edited draft was not saved"\), "warn"\)/)
-    assert.match(composer, /setEditing\(null\)/)
+  test("edit draft invalidation drops obsolete text before rendering and reports the reason", () => {
+    const editor = code(read("ui/src/pi/containers/useQueueEditor.ts"))
+    assert.match(composer, /const editor = useQueueEditor\(relay\)/)
+    assert.match(editor, /const editInvalid = editingId == null \? null : queueEditInvalidationOf\(remoteItems, editingId\)/)
+    assert.match(editor, /notify\(reason === "sent" \? t\("This message has already been sent; the edited draft was not saved"\) : t\("This message is no longer in the queue; the edited draft was not saved"\), "warn"\)/)
+    assert.match(editor, /if \(editInvalid\) setState\(\{ owner, draft: null, interrupted: editInvalid \}\)/)
+    assert.match(editor, /sequence === editSequence.current && relay.settingsSession.current\(\)/)
   })
 
   test("Send Now acquires in-flight lock first and unlocks on both success and failure", () => {

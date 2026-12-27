@@ -142,7 +142,9 @@ describe("open queue panel and edit item N directly", () => {
     assert.match(hook, /if \(!arg\) return/)
     assert.match(hook, /if \(q\.editing\?\.id !== arg\) q\.beginEdit\(arg\)\s*drop\(\)/)
     assert.match(hook, /\}, \[arg\]\)/)
-    assert.match(src, /^\s*beginEdit,$/m, "useQueue exposes beginEdit")
+    assert.match(src, /const editor = useQueueEditor\(relay\)/)
+    assert.match(src, /^\s*\.\.\.editor,$/m, "useQueue exposes editor actions")
+    assert.match(code(read("pi/containers/useQueueEditor.ts")), /^\s*beginEdit,$/m, "editor exposes beginEdit")
   })
   test("PiQueuePanel: editor receives focus with caret at end when editing becomes ready", () => {
     const src = code(read("components/pi/composer/PiQueuePanel.tsx"))
