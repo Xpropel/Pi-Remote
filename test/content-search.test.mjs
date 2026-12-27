@@ -99,6 +99,51 @@ test("search checks cold sealed, segmented, rotated and incomplete histories onc
   assert.equal(relay.store.rooms.size, 0, "a search cannot load idle histories into the hot transcript cache")
 })
 
+test("a multi-project search retains one page of small directories without trusting earlier file access", async t => {
+  const rows = range(200).map((row, i) => ({ ...row, cwd: "/work/many/" + i }))
+  const { a, read, reply, relay } = await fixture(t, rows)
+  const store = relay.store
+  const layouts = rows.map(row => {
+    const target = { accountId: "admin", deviceId, cwd: row.cwd, project: row.cwd, platform: "linux" }
+    const active = store._ownedDir(target)
+    const legacy = store._groupedDir(target)
+    fs.mkdirSync(active, { recursive: true })
+    fs.mkdirSync(legacy, { recursive: true })
+    const file = join(active, row.id + ".jsonl")
+    fs.writeFileSync(file, header)
+    return { active, legacy, file }
+  })
+  const folders = new Set(layouts.flatMap(({ active, legacy }) => [active, legacy]))
+  const scans = new Set()
+  const readdir = fs.promises.readdir
+  t.mock.method(fs.promises, "readdir", async (dir, ...args) => {
+    if (folders.has(dir)) scans.add(dir)
+    return readdir(dir, ...args)
+  })
+  async function search(skip = 0) {
+    scans.clear()
+    const result = a.call(op, params)
+    const req = await read()
+    assert.deepEqual(req.files.map(row => row.id), rows.slice(skip).map(row => row.id))
+    reply(req)
+    assert.equal((await result).skippedFiles, skip)
+    return scans.size
+  }
+  assert.equal(folders.size, 400)
+  assert.equal(await search(), folders.size)
+  assert.equal(await search(), 0, "the end of this page must not evict the beginning")
+  // A warm listing proves neither file contents nor absence of a new
+  // segment or incomplete migration. Exercise all three on the next read.
+  fs.writeFileSync(layouts[0].file, header + seal)
+  fs.writeFileSync(join(layouts[1].legacy, rows[1].id + ".0001.jsonl"), seal)
+  fs.writeFileSync(join(layouts[2].active, ".migrate!" + rows[2].id + "!r!new.tmp"), header)
+  const past = new Date(Date.now() - 60000)
+  for (const dir of [layouts[1].legacy, layouts[2].active]) fs.utimesSync(dir, past, past)
+  assert.equal(await search(3), 2)
+  assert.equal(await search(3), 0)
+  assert.equal(store.rooms.size, 0)
+})
+
 test("a masked page advances locally even when no file may be offered; partial replies resume at the first unread row", async t => {
   const rows = range(207)
   for (const i of [...Array.from({ length: 200 }, (_, i) => i), 201, 203]) rows[i].firstMessageEnc = { enc: 1, ct: "hidden" }

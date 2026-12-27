@@ -1,20 +1,28 @@
 "use strict";
 
 const fs = require("node:fs");
+const { limits } = require("../protocol.json");
 
 // One filename index for cold room probes, first opens and archive reads.
 // It contains no file contents, permissions or decisions about encryption.
 // A writer publishing, recovering, migrating or deleting files enumerates
 // the directory independently. Each reader still stats its selected files.
 const stores = new WeakMap();
-const maxDirs = 128;
+// One content page can touch an owned, a grouped and a pinned path
+// per room plus the shared unclassified and flat folders. Cycling through
+// that page should not eject its own first entries. The byte cap remains
+// authoritative when even one workspace has a large filename index.
+const maxDirs = limits.bodySearchFilesMax * 3 + 2;
 const maxWeight = 4 * 1024 * 1024;
 const statOptions = { bigint: true };
 const syncOptions = { ...statOptions, throwIfNoEntry: false };
 
 function sameDirectory(a, b) {
-  return !!a && !!b && a.isDirectory() && b.isDirectory() && a.dev === b.dev && a.ino === b.ino &&
-    a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+  return !!a && !!b && a.isDirectory() && b.isDirectory() && sameVersion(a, b);
+}
+
+function sameVersion(a, b) {
+  return a.dev === b.dev && a.ino === b.ino && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 }
 
 function cacheFor(store) {
@@ -33,7 +41,7 @@ function discard(index, dir) {
 function cached(index, dir, version) {
   const saved = index.dirs.get(dir);
   if (!saved) return;
-  if (!sameDirectory(saved.version, version)) {
+  if (!version.isDirectory() || !sameVersion(saved.version, version)) {
     discard(index, dir);
     return;
   }
@@ -73,7 +81,7 @@ function remember(store, dir, version, names) {
   if (!sorted) names.sort();
   const index = cacheFor(store);
   discard(index, dir);
-  if (store._closing || !version.ino || !version.mtimeNs || !version.ctimeNs) return names;
+  if (store._closing || !version.isDirectory() || !version.ino || !version.mtimeNs || !version.ctimeNs) return names;
   let retained = names;
   let weight = base + 32 * names.length + 2 * characters;
   if (weight > 256 * 1024 && base + characters + 4 * (names.length + 1) <= maxWeight) {
@@ -81,7 +89,9 @@ function remember(store, dir, version, names) {
     weight = base + retained.weight;
   }
   if (weight > maxWeight) return names;
-  index.dirs.set(dir, { names: retained, version, weight });
+  // Retain only the fields used for revalidation, not the full BigIntStats.
+  const { dev, ino, mtimeNs, ctimeNs } = version;
+  index.dirs.set(dir, { names: retained, version: { dev, ino, mtimeNs, ctimeNs }, weight });
   index.weight += weight;
   while (index.dirs.size > maxDirs || index.weight > maxWeight) discard(index, index.dirs.keys().next().value);
   return names;
