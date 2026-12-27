@@ -2,6 +2,7 @@ import { useEffect, useEffectEvent, useRef, useState } from "react"
 import { Camera, Image as ImageIcon, X } from "lucide-react"
 import { PiOverlay, PiSheet } from "@/components/pi/shared/PiOverlay"
 import { cn } from "@/lib/utils"
+import { watchAppVisibility } from "@/platform/appVisibility"
 import { createBarcodeDetector } from "./qrImageDecode"
 import { LocalQrDecoder } from "./qrLocal"
 import { t } from "../../../i18n/index.ts"
@@ -148,10 +149,6 @@ function CameraView({ onClose, onDetected, onPickPhoto }: Omit<PiQrScannerModalP
 
     const start = async () => {
       if (disposed) return
-      if (document.hidden) {
-        close()
-        return
-      }
       if (!video || typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
         setStarting(false)
         setError(t("Camera QR scanning is unavailable here; paste a link instead."))
@@ -236,15 +233,14 @@ function CameraView({ onClose, onDetected, onPickPhoto }: Omit<PiQrScannerModalP
       void tick()
     }
 
-    const onHidden = () => {
-      if (disposed || !document.hidden) return
+    const unwatch = watchAppVisibility(visible => {
+      if (disposed || visible) return
       stopAll()
       close()
-    }
-    document.addEventListener("visibilitychange", onHidden)
+    })
     void start()
     return () => {
-      document.removeEventListener("visibilitychange", onHidden)
+      unwatch()
       stopAll()
     }
   }, [])

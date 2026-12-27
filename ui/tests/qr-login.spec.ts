@@ -4,7 +4,7 @@ import { qrImage } from "./qrImage"
 const image = (page: Page, inverted = false, camera = false, margin = 4) =>
   qrImage(page, "http://127.0.0.1:7799/#t=qr-test-viewer", inverted, camera, margin)
 
-async function openForm(page: Page) {
+async function openForm(page: Page, native = false) {
   const sockets: string[] = []
   const workers: string[] = []
   const errors: string[] = []
@@ -12,7 +12,7 @@ async function openForm(page: Page) {
   page.on("pageerror", error => errors.push(error.message))
   await page.routeWebSocket(/.*/, socket => { sockets.push(socket.url()) })
   await page.goto("/")
-  await page.getByRole("button", { name: "Switch server", exact: true }).click()
+  if (!native) await page.getByRole("button", { name: "Switch server", exact: true }).click()
   await expect(page.getByRole("button", { name: "Scan QR", exact: true })).toBeVisible()
   expect(workers).toHaveLength(0)
   return { sockets, workers, errors }
@@ -76,9 +76,7 @@ test("switching modes terminates an in-flight decoder without waiting for a resu
   expect(sockets).toEqual([])
 })
 
-test("closing the camera with Escape returns focus and discards a late detection", async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 844 })
-  const { sockets, errors } = await openForm(page)
+async function pendingCamera(page: Page) {
   await image(page, false, true)
   await page.evaluate(() => {
     Reflect.set(window, "BarcodeDetector", class {
@@ -94,6 +92,13 @@ test("closing the camera with Escape returns focus and discards a late detection
   await page.locator('[data-cw-id="pi-qr-source-camera"]').click()
   await page.waitForFunction(() => !!Reflect.get(window, "deliverLate"))
   const close = page.getByRole("button", { name: "Close scanner" })
+  return { scan, close }
+}
+
+test("closing the camera with Escape returns focus and discards a late detection", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  const { sockets, errors } = await openForm(page)
+  const { scan, close } = await pendingCamera(page)
   await expect(close).toBeFocused()
   await page.keyboard.press("Shift+Tab")
   await expect(page.locator('[data-cw-id="pi-qr-scanner-pick-photo"]')).toBeFocused()
@@ -169,3 +174,52 @@ test("closing while permission is pending stops a late camera stream", async ({ 
   expect(sockets).toEqual([])
   expect(errors).toEqual([])
 })
+
+for (const source of ["Android", "pagehide"]) {
+  test(source + " suspends a QR scan before a late detection can start a connection", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 })
+    const native = source === "Android"
+    if (native) await page.addInitScript(() => {
+      Object.assign(window, {
+        androidBridge: { postMessage() {} },
+        Capacitor: {
+          PluginHeaders: [{ name: "App", methods: [
+            { name: "addListener", rtype: "callback" }, { name: "removeListener", rtype: "promise" },
+            { name: "getLaunchUrl", rtype: "promise" },
+          ] }],
+          nativeCallback(plugin: string, method: string, opts: { eventName: string }, cb: (event: { isActive: boolean }) => void) {
+            if (plugin === "App" && method === "addListener" && opts.eventName === "appStateChange") {
+              Reflect.set(window, "appActivity", cb)
+            }
+            return opts.eventName
+          },
+          async nativePromise() { return {} },
+        },
+      })
+    })
+    const { sockets, errors } = await openForm(page, native)
+    const { scan, close } = await pendingCamera(page)
+    await page.evaluate(native => {
+      if (native) Reflect.get(window, "appActivity")({ isActive: false })
+      else window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }))
+    }, native)
+    await expect(close).toHaveCount(0)
+    expect(await page.evaluate(() => document.hidden)).toBe(false)
+    expect(await page.evaluate(() => Reflect.get(window, "testCamera").readyState)).toBe("ended")
+    await page.evaluate(async native => {
+      Reflect.get(window, "deliverLate")()
+      if (native) Reflect.get(window, "appActivity")({ isActive: true })
+      else window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }))
+      await new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done())))
+    }, native)
+    expect(sockets).toEqual([])
+    await expect(close).toHaveCount(0)
+    // A fresh explicit request should be the only way to restart scanning.
+    await scan.click()
+    await page.locator('[data-cw-id="pi-qr-source-camera"]').click()
+    await page.waitForFunction(() => Reflect.get(window, "testCamera")?.readyState === "live")
+    await close.click()
+    await expect.poll(() => page.evaluate(() => Reflect.get(window, "testCamera").readyState)).toBe("ended")
+    expect(errors).toEqual([])
+  })
+}

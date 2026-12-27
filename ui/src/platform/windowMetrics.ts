@@ -10,6 +10,7 @@
  *     `visualViewport`, Viewport Segments API, and `matchMedia` with zero throws.
  */
 import { isAndroidNative, isIosNative } from "../relay/relayEndpoint.ts"
+import { watchAppVisibility, type VisibilityHost } from "./appVisibility.ts"
 
 export type WindowPosture = "flat" | "half-opened"
 export type FoldOrientation = "vertical" | "horizontal"
@@ -81,7 +82,7 @@ interface MediaQueryLike {
   removeEventListener?(type: "change", listener: () => void): void
 }
 
-interface WindowMetricsGlobalLike {
+interface WindowMetricsGlobalLike extends VisibilityHost {
   innerWidth?: number
   innerHeight?: number
   visualViewport?: {
@@ -91,11 +92,6 @@ interface WindowMetricsGlobalLike {
     addEventListener?(type: "resize" | "scroll", listener: () => void): void
     removeEventListener?(type: "resize" | "scroll", listener: () => void): void
   } | null
-  document?: {
-    hidden?: boolean
-    addEventListener?(type: "visibilitychange", listener: () => void): void
-    removeEventListener?(type: "visibilitychange", listener: () => void): void
-  }
   getWindowSegments?: () => readonly SegmentLike[] | null
   matchMedia?(query: string): MediaQueryLike
   addEventListener?(type: "resize" | "orientationchange" | "pagehide" | "pageshow", listener: () => void): void
@@ -404,8 +400,7 @@ export function subscribeWindowMetrics(
   const win = options.win === undefined ? defaultGlobal() : options.win
   const plugin = getPiWindowMetricsPlugin(win)
   let disposed = false
-  let pageHidden = false
-  let paused = !!win?.document?.hidden
+  let paused = false
   let last: WindowMetricsSnapshot | null = null
   let rafId: number | null = null
   let nativeHandle: PiWindowMetricsListenerHandle | null = null
@@ -484,8 +479,8 @@ export function subscribeWindowMetrics(
     }
   }
 
-  const visibility = () => {
-    const inactive = pageHidden || !!win?.document?.hidden
+  const unwatch = watchAppVisibility(visible => {
+    const inactive = !visible
     if (disposed || paused === inactive) return
     paused = inactive
     if (paused) {
@@ -496,16 +491,11 @@ export function subscribeWindowMetrics(
     // Recover events missed while the activity or page was suspended.
     if (!pendingNative) void readNative()
     schedule()
-  }
-  const hide = () => { pageHidden = true; visibility() }
-  const show = () => { pageHidden = false; visibility() }
+  }, win)
 
   if (options.emitInitial !== false) emit(readWebWindowMetricsSnapshot(win))
   void readNative()
   void listenNative()
-  win?.document?.addEventListener?.("visibilitychange", visibility)
-  win?.addEventListener?.("pagehide", hide)
-  win?.addEventListener?.("pageshow", show)
   win?.addEventListener?.("resize", onWebChange)
   win?.addEventListener?.("orientationchange", onWebChange)
   win?.visualViewport?.addEventListener?.("resize", onWebChange)
@@ -536,9 +526,7 @@ export function subscribeWindowMetrics(
       nativeHandle = null
       void Promise.resolve().then(() => handle.remove()).catch(() => undefined)
     }
-    win?.document?.removeEventListener?.("visibilitychange", visibility)
-    win?.removeEventListener?.("pagehide", hide)
-    win?.removeEventListener?.("pageshow", show)
+    unwatch()
     win?.removeEventListener?.("resize", onWebChange)
     win?.removeEventListener?.("orientationchange", onWebChange)
     win?.visualViewport?.removeEventListener?.("resize", onWebChange)

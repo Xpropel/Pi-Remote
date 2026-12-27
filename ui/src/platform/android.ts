@@ -7,6 +7,7 @@
  * bootstrap fast and completely decoupled from native runtime globals.
  */
 import { isAndroidNative, isIosNative, isNativeApp } from "../relay/relayEndpoint.ts"
+import { setNativeAppActive } from "./appVisibility.ts"
 
 export type AndroidBackAction =
   | "close-menu"
@@ -458,7 +459,9 @@ export function attachAndroidAppListeners(handlers: {
       }
       if (handlers.onResume) {
         void keep(App.addListener("appStateChange", ({ isActive }) => {
-          if (!disposed && isActive) handlers.onResume?.()
+          if (disposed) return
+          setNativeAppActive(isActive)
+          if (isActive) handlers.onResume?.()
         }))
       }
       if (isAndroidNative()) {

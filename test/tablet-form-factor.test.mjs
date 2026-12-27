@@ -2,6 +2,7 @@
 // Directly imports ui/src/platform/windowMetrics.ts and ui/src/pi/tablet/formFactor.ts in Node.
 import { describe, test } from "node:test"
 import assert from "node:assert/strict"
+import { setNativeAppActive } from "../ui/src/platform/appVisibility.ts"
 import {
   PI_WINDOW_METRICS_PLUGIN_NAME,
   WINDOW_METRICS_CHANGE_EVENT,
@@ -329,6 +330,33 @@ describe("windowMetrics bridge (native plugin contract + Web/Node fallback)", ()
     app.flush()
     assert.equal(seen.at(-1).width, 390)
     stop()
+  })
+
+  test("Android and document activity can resume in either order", () => {
+    const app = viewport()
+    const seen = []
+    const stop = subscribeWindowMetrics(snapshot => seen.push(snapshot), { win: app.win })
+    try {
+      for (const nativeFirst of [true, false]) {
+        setNativeAppActive(false)
+        app.win.innerWidth -= 30
+        app.win.dispatchEvent(new Event("resize"))
+        assert.equal(app.frames.size, 0)
+        app.hide(true)
+        if (nativeFirst) setNativeAppActive(true)
+        else app.hide(false)
+        assert.equal(app.frames.size, 0)
+        if (nativeFirst) app.hide(false)
+        else setNativeAppActive(true)
+        assert.equal(app.frames.size, 1)
+        app.flush()
+        assert.equal(seen.at(-1).width, app.win.innerWidth)
+      }
+      assert.equal(seen.length, 3)
+    } finally {
+      stop()
+      setNativeAppActive(true)
+    }
   })
 
   test("exports frozen Capacitor plugin and event names", () => {
