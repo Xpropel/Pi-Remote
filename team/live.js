@@ -3,24 +3,28 @@
 const { WebSocket, WebSocketServer } = require("ws");
 const { closeAll, closeChannel } = require("./lifecycle");
 const { check, TeamError, permits } = require("./access");
+const { send, event, previewBatch } = require("./delivery");
+const { retire, preview, append, FIRST_PREVIEW_MS, PREVIEW_MS } = require("./preview");
+const { integer, label, optionalLabel } = require("./rows");
+const { objectValue } = require("./protocol/schema.mjs");
 const { hasTeamCredential, limits, required, VERSION } = require("./protocol/models.mjs");
 const {
   viewerHello, workerHello, viewerAuth, workerAuth, viewerReady, workerReady, subscribe,
-  viewerEvent, workerEvent, workerProgress, progressData, progressRecipient, claim, result,
+  workerEvent, claim, result,
 } = require("./protocol/events.mjs");
 
-// Accommodate a full JSON-escaped reply. Backpressure applies to the bytes
-// about to be queued as well as the existing backlog, independently per peer.
-const BACKLOG = 1536 * 1024;
-const FIRST_PREVIEW_MS = 8;
-const PREVIEW_MS = 25;
-const SHARE_PREVIEW_BYTES = 2048;
-const PREVIEW_SIZES = [4 * 1024, 16 * 1024, 64 * 1024, limits.responseBytes];
+/**
+ * @import { Viewer, Worker, Turn, Interrupted, Recipient, Audience, AdminResource,
+ *   ChangeResource, Settlement, AbortReason } from "./peers.mjs"
+ * @import { JobChange } from "./request.mjs"
+ */
+
 const HANDSHAKE_MS = 15_000;
 const WARNING_AFTER = 3;
 
 // Report a prolonged maintenance failure once for the whole service.
 // Only static messages reach the log, never the error or affected IDs.
+/** @param {string} warning @param {string} resolved @returns {(delayed: boolean) => void} */
 function delayReporter(warning, resolved) {
   let failures = 0;
   return delayed => {
@@ -35,6 +39,7 @@ function delayReporter(warning, resolved) {
 
 // A sole author cannot review their own requests. With several authors,
 // every reviewer may decide at least one other person's request.
+/** @param {string | null | undefined} previous @param {string} member */
 function soleAuthor(previous, member) {
   return previous === undefined || previous === member ? member : null;
 }
@@ -49,78 +54,27 @@ const recipientAccess = "JOIN members m ON m.id=l.member " +
 const singleRecipient = recipientFields + "FROM logins l " + recipientAccess + " AND l.hash=?";
 const multipleRecipients = recipientFields + "FROM json_each(?) keys JOIN logins l ON l.hash=keys.value " + recipientAccess;
 
-function send(socket, schema, frame) {
-  if (socket.readyState !== WebSocket.OPEN) return false;
-  if (!schema.is(frame)) { socket.close(1011); return false; }
-  const text = JSON.stringify(frame);
-  return canQueue(socket, Buffer.byteLength(text)) && sendText(socket, text);
-}
-
-function canQueue(socket, bytes) {
-  if (socket.readyState !== WebSocket.OPEN) return false;
-  if (socket.bufferedAmount + bytes <= BACKLOG) return true;
-  socket.terminate();
-  return false;
-}
-
-function sendText(socket, data) {
-  try { socket.send(data, { binary: false }); return true; }
-  catch { socket.terminate(); return false; }
-}
-
-// A prefix belongs to one preview at one offset in one flush. Keep just
-// the last immutable packet. Even equal recipients have their own backlog
-// check before allocating or queueing the payload.
-function sendPreview(socket, shared, recipient) {
-  const tail = JSON.stringify(recipient).slice(1);
-  if (!canQueue(socket, shared.prefix.length + Buffer.byteLength(tail))) return false;
-  if (shared.tail !== tail) {
-    shared.packet = Buffer.concat([shared.prefix, Buffer.from(tail)]);
-    shared.tail = tail;
-  }
-  return sendText(socket, shared.packet);
-}
-
-function byPreview(a, b) {
-  return (a.cursor?.offset ?? 0) - (b.cursor?.offset ?? 0) || a.watchId - b.watchId || a.seq - b.seq;
-}
-
-function event(viewer, frame) {
-  return send(viewer.socket, viewerEvent, { ...frame, seq: ++viewer.seq });
-}
-
-function retire(turn) {
-  if (!turn) return;
-  clearTimeout(turn.timer);
-  turn.buffer = null;
-}
-
-function preview(turn, requested) {
-  let offset = requested?.taskId === turn.taskId ? requested.offset : 0;
-  // A client may have lost the local prefix or supplied a byte inside a
-  // multi-byte character. A fresh prefix is preferable to corrupt text.
-  if (offset > turn.bytes || (offset < turn.bytes && (turn.buffer[offset] & 0xc0) === 0x80)) offset = 0;
-  return { taskId: turn.taskId, offset, text: turn.buffer?.toString("utf8", offset, turn.bytes) ?? "" };
-}
-
-function progressHasCredential(turn, text) {
-  // Every marker ends in a dot. A new one can start up to 37 ASCII
-  // bytes earlier (kind, dot, 32-digit team ID), even across many
-  // fragments. Check just that overlap before exposing more preview.
-  if (!text.includes(".")) return false;
-  const prefix = turn.buffer?.toString("utf8", Math.max(0, turn.bytes - 37), turn.bytes) ?? "";
-  return hasTeamCredential(prefix + text);
+/** @param {import("./rows").Row} row @returns {Recipient} */
+function recipient(row) {
+  return { id: label(row.id), role: label(row.role), bits: integer(row.bits) };
 }
 
 class TeamLive {
+  /** @param {import("./jobs").TeamStore} store @param {import("./rate-limit").Limiter} limiter */
   constructor(store, limiter) {
     this.store = store;
     this.limiter = limiter;
     /** @type {WeakSet<WebSocket>} */
     this.awaitingPong = new WeakSet();
+    /** @type {Map<string, Worker>} */
     this.hosts = new Map();
+    /** @type {Set<Viewer>} */
     this.viewers = new Set();
+    /** @type {Map<string, Interrupted>} */
     this.interruptions = new Map();
+    this.closed = false;
+    /** @type {Promise<void> | undefined} */
+    this.closing = undefined;
     const options = { noServer: true, perMessageDeflate: false };
     this.events = new WebSocketServer({ ...options, maxPayload: 2048 });
     this.workers = new WebSocketServer({ ...options, maxPayload: limits.responseBytes * 6 + 1024 });
@@ -140,7 +94,8 @@ class TeamLive {
       } catch (error) {
         // Retry a rolled-back SQLite sweep next tick. Credentials and
         // dispatch check deadlines independently of this maintenance.
-        if (error?.code !== "ERR_SQLITE_ERROR" || store.db.db.isTransaction) return this.disconnectAll();
+        if (!(error instanceof Error) || !("code" in error) || error.code !== "ERR_SQLITE_ERROR" ||
+            store.db.db.isTransaction) return this.disconnectAll();
       }
       try {
         reportExpiry(!expired);
@@ -156,14 +111,22 @@ class TeamLive {
     }, 1000);
   }
 
+  /** @param {string} id */
   online(id) { return !this.interruptions.has(id) && this.hosts.get(id)?.socket.readyState === WebSocket.OPEN; }
 
+  /**
+   * @param {import("node:http").IncomingMessage} req
+   * @param {import("node:stream").Duplex} socket
+   * @param {Buffer} head
+   * @param {boolean} worker
+   */
   accept(req, socket, head, worker) {
     const addr = this.limiter.address(req);
     if (this.workers.clients.size + this.events.clients.size >= 256 || this.limiter.blocked("ws", addr)) {
       return socket.destroy();
     }
     (worker ? this.workers : this.events).handleUpgrade(req, socket, head, ws => {
+      /** @type {Worker | Viewer | undefined} */
       let peer;
       ws.on("pong", () => this.awaitingPong.delete(ws));
       ws.on("error", () => ws.terminate());
@@ -171,7 +134,7 @@ class TeamLive {
       ws.on("close", () => {
         clearTimeout(timer);
         if (!peer) return;
-        if (worker) this.detach(peer);
+        if ("host" in peer) this.detach(peer);
         else {
           this.viewers.delete(peer);
           try { this.presenceChanged(peer); } catch { this.disconnectAll(); }
@@ -180,7 +143,8 @@ class TeamLive {
       ws.on("message", (raw, binary) => {
         if (ws.readyState !== WebSocket.OPEN || this.closed) return;
         try {
-          check(!binary && (peer || raw.length <= 1024));
+          check(!binary && Buffer.isBuffer(raw) && (peer || raw.length <= 1024));
+          /** @type {unknown} */
           const frame = JSON.parse(raw.toString());
           if (!peer) {
             check(!this.limiter.blocked("ws", addr));
@@ -192,7 +156,7 @@ class TeamLive {
               this.workerPresence(peer.host.id);
               this.pump(peer.host.id);
             } else if (peer) this.presenceChanged(peer);
-          } else if (worker) this.receive(peer, frame);
+          } else if ("host" in peer) this.receive(peer, frame);
           else this.watch(peer, frame);
         } catch (err) {
           if (!peer) this.limiter.fail("ws", addr);
@@ -200,12 +164,13 @@ class TeamLive {
           ws.close(protocol ? (peer ? 4002 : 4001) : 1011);
         }
       });
-      send(ws, worker ? workerHello : viewerHello, {
-        type: "hello", channel: worker ? "worker" : "viewer", mode: "team", version: VERSION, teamId: this.store.id,
-      });
+      const hello = /** @type {const} */ ({ type: "hello", mode: "team", version: VERSION, teamId: this.store.id });
+      if (worker) send(ws, workerHello, { ...hello, channel: "worker" });
+      else send(ws, viewerHello, { ...hello, channel: "viewer" });
     });
   }
 
+  /** @param {WebSocket} socket @param {unknown} frame */
   attachWorker(socket, frame) {
     check(workerAuth.is(frame));
     const host = this.store.host(frame.token);
@@ -218,16 +183,19 @@ class TeamLive {
       this.detach(old);
       old.socket.terminate();
     }
+    /** @type {Worker} */
     const peer = { socket, host, instanceId: frame.instanceId, offer: null, turn: null };
     this.hosts.set(host.id, peer);
     send(socket, workerReady, { type: "ready", projectId: host.id, projectRevision: host.revision });
     return peer;
   }
 
+  /** @param {WebSocket} socket @param {unknown} frame */
   attachViewer(socket, frame) {
     check(viewerAuth.is(frame));
     const actor = this.store.session(frame.token);
     check(actor);
+    /** @type {Viewer} */
     const peer = {
       socket, hash: actor.hash, member: actor.id, project: null, thread: null, administration: false,
       cursor: null, watchId: 0, seq: 0,
@@ -237,6 +205,7 @@ class TeamLive {
     return peer;
   }
 
+  /** @param {Viewer} peer @param {unknown} frame */
   watch(peer, frame) {
     check(subscribe.is(frame) && frame.watchId > peer.watchId);
     const { watchId, projectId, threadId, administration, devices = false, resume } = frame;
@@ -250,7 +219,7 @@ class TeamLive {
         this.store.project(actor, projectId);
         peer.project = projectId;
       }
-      if (threadId) {
+      if (threadId && projectId) {
         const { project } = this.store.thread(actor, threadId);
         check(project.id === projectId, "missing", 404);
         peer.thread = threadId;
@@ -262,7 +231,7 @@ class TeamLive {
         }
       }
     } catch (err) {
-      if (err.code !== "missing") throw err;
+      if (!(err instanceof TeamError) || err.code !== "missing") throw err;
       available = false;
     }
     event(peer, { type: "subscribed", watchId, projectId, threadId, available, preview: current });
@@ -270,6 +239,12 @@ class TeamLive {
 
   // Subscriptions are only a prefilter. Resolve every current login and
   // project grant in one indexed query immediately before a synchronous fanout.
+  /**
+   * @param {string | null} project
+   * @param {(peer: Viewer) => boolean} interested
+   * @param {(peer: Viewer, actor: Recipient) => void} publish
+   * @param {((a: Viewer, b: Viewer) => number) | null} [order]
+   */
   deliver(project, interested, publish, order) {
     const viewers = [];
     for (const peer of this.viewers) {
@@ -280,7 +255,7 @@ class TeamLive {
       const viewer = viewers[0];
       const actor = this.store.db.one(singleRecipient, project, viewer.hash);
       if (!actor) viewer.socket.close(4001);
-      else publish(viewer, actor);
+      else publish(viewer, recipient(actor));
       return;
     }
     if (order) viewers.sort(order);
@@ -289,17 +264,20 @@ class TeamLive {
     for (const viewer of viewers) {
       const actor = access.get(viewer.hash);
       if (!actor) viewer.socket.close(4001);
-      else publish(viewer, actor);
+      else publish(viewer, recipient(actor));
     }
   }
 
+  /** @param {AdminResource} resource */
   admin(resource) {
     this.deliver(null, peer => peer.administration, (peer, actor) => {
       if (actor.role === "admin") event(peer, { type: "change", resource });
     });
   }
 
+  /** @param {string} member */
   connectedLogins(member) {
+    /** @type {Set<string>} */
     const hashes = new Set();
     for (const viewer of this.viewers) {
       if (viewer.member === member && viewer.socket.readyState === WebSocket.OPEN) hashes.add(viewer.hash);
@@ -307,6 +285,7 @@ class TeamLive {
     return hashes;
   }
 
+  /** @param {Viewer} peer */
   presenceChanged(peer) {
     if (this.closed) return;
     let interested = false;
@@ -319,19 +298,22 @@ class TeamLive {
     }
     // Explicit sign-outs and resets already notified the other sessions.
     if (!interested || !this.store.lookup(peer.hash)) return;
-    this.deliver(null, item => item.member === peer.member && item.hash !== peer.hash && item.devices,
+    this.deliver(null, item => item.member === peer.member && item.hash !== peer.hash && !!item.devices,
       item => event(item, { type: "change", resource: "logins" }));
   }
 
+  /** @param {string} member @param {boolean} [activated] */
   sessionsChanged(member, activated = false) {
     this.deliver(null, peer => peer.member === member, peer => event(peer, { type: "change", resource: "logins" }));
     this.admin(activated ? "directory" : "audit");
   }
 
+  /** @param {string} member @param {Set<string>} [projects] */
   coverageChanged(member, projects) {
     if (!projects?.size) return;
+    /** @type {Set<string>} */
     const watched = new Set();
-    for (const peer of this.viewers) if (projects.has(peer.project)) watched.add(peer.project);
+    for (const peer of this.viewers) if (peer.project && projects.has(peer.project)) watched.add(peer.project);
     for (const projectId of watched) {
       // With two other reviewers, every author still has someone available.
       // With just one, only that person cannot approve their own work.
@@ -348,9 +330,12 @@ class TeamLive {
   // many projects. For each home screen pick one potentially relevant grant.
   // The normal delivery path still rechecks the login and exact grant.
   // Mark all examined homes handled, even those without a matching grant.
+  /** @param {Set<string>} owners @param {JobChange[]} affected */
   changedHomes(owners, affected) {
+    /** @type {Set<Viewer>} */
     const homes = new Set();
     if (!this.viewers.size || owners.size + affected.length < 2) return homes;
+    /** @type {Map<string, string | null>} */
     const changed = new Map();
     // A contact change is visible to every reader, including a sole author.
     for (const project of owners) changed.set(project, null);
@@ -358,6 +343,7 @@ class TeamLive {
       if (job.state === "approval") changed.set(job.project, soleAuthor(changed.get(job.project), job.member));
     }
     if (changed.size < 2) return homes;
+    /** @type {Set<string>} */
     const members = new Set();
     for (const peer of this.viewers) {
       if (!peer.watchId || peer.project || peer.administration || peer.socket.readyState !== WebSocket.OPEN) continue;
@@ -375,7 +361,7 @@ class TeamLive {
           OR c.project IN (SELECT value FROM json_each(?)) LIMIT 1
       ) AS project FROM json_each(?) ids`,
     JSON.stringify(Object.fromEntries(changed)), JSON.stringify([...owners]), JSON.stringify([...members]));
-    const targets = new Map(rows.map(row => [row.member, row.project]));
+    const targets = new Map(rows.map(row => [label(row.member), optionalLabel(row.project)]));
     for (const project of new Set(targets.values())) {
       if (!project) continue;
       const right = owners.has(project) ? "view" : "approve";
@@ -400,9 +386,11 @@ class TeamLive {
     for (const project of new Set(affected.map(job => job.project))) this.pump(project);
   }
 
+  /** @param {JobChange[]} jobs @param {Set<Viewer>} [refreshedHomes] */
   affected(jobs, refreshedHomes) {
     if (!jobs.length || !this.viewers.size) return;
     refreshedHomes ??= this.changedHomes(new Set(), jobs);
+    /** @type {Map<string, Audience & {members: Set<string>}>} */
     const byProject = new Map();
     for (const row of jobs) {
       let group = byProject.get(row.project);
@@ -437,7 +425,7 @@ class TeamLive {
         previous.socket.close(4001);
       }
     } else this.pump(projectId);
-    this.deliver(projectId, peer => revoked?.has(peer.member) || granted === peer.member, (peer, actor) => {
+    this.deliver(projectId, peer => !!revoked?.has(peer.member) || granted === peer.member, (peer, actor) => {
       const lost = !!revoked?.has(actor.id);
       if (!lost && !permits(actor.bits, "view")) return;
       if (lost && peer.project === projectId) {
@@ -450,11 +438,13 @@ class TeamLive {
 
   // An authenticated worker's connection changes its online indicator.
   // It neither rotates a credential nor changes the directory revision.
+  /** @param {string} projectId */
   workerPresence(projectId) {
     this.metadata(projectId, { admin: false });
     this.admin("workers");
   }
 
+  /** @param {string} projectId @param {{admin?: boolean, refreshedHomes?: Set<Viewer>}} [options] */
   metadata(projectId, { admin = true, refreshedHomes } = {}) {
     this.deliver(projectId, peer => !peer.administration && !refreshedHomes?.has(peer) &&
       (!peer.project || peer.project === projectId), (peer, actor) => {
@@ -465,8 +455,15 @@ class TeamLive {
     if (admin) this.admin("directory");
   }
 
+  /**
+   * @param {string} projectId
+   * @param {ChangeResource} resource
+   * @param {Audience} [audience]
+   * @param {boolean} [admin]
+   */
   change(projectId, resource, audience = {}, admin = true) {
-    const home = peer => audience.review && peer.watchId && !peer.project && !peer.administration &&
+    /** @param {Viewer} peer */
+    const home = peer => !!audience.review && !!peer.watchId && !peer.project && !peer.administration &&
       !audience.refreshedHomes?.has(peer);
     this.deliver(projectId, peer => peer.project === projectId || resource === "removed" || home(peer), (peer, actor) => {
       if (!permits(actor.bits, "view")) return;
@@ -483,29 +480,27 @@ class TeamLive {
         Boolean(audience.review && permits(actor.bits, "approve"));
       if (resource === "tasks" && !tasks) return;
       if (resource === "files" && !permits(actor.bits, "files")) return;
-      const frame = { type: "change", resource, projectId };
-      if (resource === "tasks" && audience.addedOnly) frame.addedOnly = true;
       if (resource === "messages" || resource === "removed") {
-        frame.threadId = audience.thread;
-        frame.tasks = tasks;
-      }
-      if (resource === "removed" && peer.thread === audience.thread) peer.thread = peer.cursor = null;
-      event(peer, frame);
+        const threadId = audience.thread;
+        check(threadId, "unavailable", 503);
+        if (resource === "removed" && peer.thread === threadId) peer.thread = peer.cursor = null;
+        event(peer, { type: "change", resource, projectId, threadId, tasks });
+      } else if (resource === "tasks" && audience.addedOnly) {
+        event(peer, { type: "change", resource, projectId, addedOnly: true });
+      } else event(peer, { type: "change", resource, projectId });
     });
     if (admin) this.admin(resource === "threads" || resource === "files" ? "audit" : "workload");
   }
 
   // Keep at most one UTF-8 preview per running worker, never per viewer.
   // A final reply is the only generated text persisted to SQLite.
+  /** @param {Worker} peer @param {Record<string, unknown>} frame */
   progress(peer, frame) {
     const { turn } = peer;
+    check(turn);
     if (turn.stopping !== undefined) return;
-    const bytes = typeof frame.text === "string" ? Buffer.byteLength(frame.text) : 0;
-    let error;
-    if (turn.bytes + bytes > limits.responseBytes) error = "response_too_large";
-    else if (!workerProgress.is(frame) || frame.offset !== turn.bytes || progressHasCredential(turn, frame.text)) {
-      error = "invalid_progress";
-    }
+    const first = turn.bytes === 0;
+    const error = append(turn, frame);
     if (error) {
       const failed = this.store.finish(peer.host, turn.taskId, {
         state: "failed", issue: error === "invalid_progress" ? "invalid_result" : error,
@@ -514,24 +509,15 @@ class TeamLive {
       if (failed) this.change(peer.host.id, "messages", turn);
       return;
     }
-    // Most replies are small. Grow geometrically instead of reserving the
-    // full 192 KiB on every first fragment, still with one buffer per turn.
-    const end = turn.bytes + bytes;
-    if (!turn.buffer || turn.buffer.length < end) {
-      const next = Buffer.alloc(PREVIEW_SIZES.find(capacity => capacity >= end));
-      turn.buffer?.copy(next, 0, 0, turn.bytes);
-      turn.buffer = next;
-    }
-    turn.buffer.write(frame.text, turn.bytes);
-    turn.bytes = end;
     turn.timer ??= setTimeout(() => {
       try { this.flush(peer, turn); }
       catch { peer.socket.close(1011); }
-    }, turn.bytes === bytes ? FIRST_PREVIEW_MS : PREVIEW_MS);
+    }, first ? FIRST_PREVIEW_MS : PREVIEW_MS);
   }
 
+  /** @param {Worker} peer @param {Turn} turn */
   flush(peer, turn) {
-    clearTimeout(turn.timer);
+    if (turn.timer) clearTimeout(turn.timer);
     turn.timer = null;
     if (this.closed || peer.turn !== turn || turn.stopping !== undefined ||
       peer.socket.readyState !== WebSocket.OPEN || this.hosts.get(peer.host.id) !== peer) return;
@@ -539,52 +525,29 @@ class TeamLive {
     this.publishPreview(peer, turn);
   }
 
+  /** @param {Worker} peer @param {Turn} turn */
   publishPreview(peer, turn) {
-    const projectId = peer.host.id;
-    // Validate and encode a shared suffix once even if every subscriber has
-    // a different sequence. Keep at most one offset within the batch. The
-    // authorization check below still runs for every viewer on every flush.
-    let part, shared;
-    // Group only large bursts. A long conversation with short deltas
-    // should not pay for sorting on every update.
-    const order = turn.bytes - (turn.publishedBytes || 0) >= SHARE_PREVIEW_BYTES ? byPreview : null;
-    turn.publishedBytes = turn.bytes;
-    this.deliver(projectId, viewer => viewer.project === projectId && viewer.thread === turn.thread, (viewer, actor) => {
-      if (!permits(actor.bits, "view")) return;
-      const offset = viewer.cursor?.taskId === turn.taskId ? viewer.cursor.offset : 0;
-      if (part?.offset !== offset) {
-        part = preview(turn, viewer.cursor);
-        shared = undefined;
-      }
-      if (!part.text) return;
-      if (turn.bytes - part.offset < SHARE_PREVIEW_BYTES || this.viewers.size === 1) {
-        if (!event(viewer, { type: "progress", watchId: viewer.watchId, projectId, threadId: turn.thread, ...part })) return;
-      } else {
-        if (!shared) {
-          const data = { type: "progress", projectId, threadId: turn.thread, ...part };
-          if (!progressData.is(data)) return viewer.socket.close(1011);
-          shared = { prefix: Buffer.from(JSON.stringify(data).slice(0, -1) + ",") };
-        }
-        const recipient = { seq: ++viewer.seq, watchId: viewer.watchId };
-        if (!progressRecipient.is(recipient)) return viewer.socket.close(1011);
-        // Join two JSON objects at their outer braces. JSON.stringify
-        // escapes *all* values, including model-supplied text, before joining.
-        if (!sendPreview(viewer.socket, shared, recipient)) return;
-      }
-      viewer.cursor = { taskId: turn.taskId, offset: turn.bytes };
+    const project = peer.host.id;
+    const { publish, order } = previewBatch(project, turn, this.viewers.size === 1);
+    this.deliver(project, viewer => viewer.project === project && viewer.thread === turn.thread, (viewer, actor) => {
+      if (permits(actor.bits, "view")) publish(viewer);
     }, order);
   }
 
+  /** @param {Worker} peer @param {unknown} frame */
   receive(peer, frame) {
     const { host, socket, turn } = peer;
     if (this.hosts.get(host.id) !== peer) return;
+    check(objectValue(frame));
     if (frame.type === "claim") {
       check(claim.is(frame) && peer.offer && frame.taskId === peer.offer);
       peer.offer = null;
+      /** @type {import("./jobs").Dispatch} */
       const outcome = {};
       // No await between the final transactional authorization and delivery.
       const payload = this.store.dispatch(host, frame.taskId, outcome);
       if (payload) {
+        check(outcome.member, "unavailable", 503);
         peer.turn = { taskId: frame.taskId, thread: payload.threadId, member: outcome.member, bytes: 0 };
         send(socket, workerEvent, { type: "run", ...payload });
         this.change(host.id, "messages", peer.turn);
@@ -599,15 +562,18 @@ class TeamLive {
     check(turn && frame.taskId === turn.taskId);
     if (frame.type === "progress") return this.progress(peer, frame);
     check(frame.type === "result");
-    let disposition = "discarded", error = turn.error;
+    /** @type {Settlement["disposition"]} */
+    let disposition = "discarded";
+    let error = turn.error;
     if (turn.stopping === undefined) {
       const valid = result.is(frame);
       const pending = !!turn.timer;
-      clearTimeout(turn.timer);
+      if (turn.timer) clearTimeout(turn.timer);
       turn.timer = null;
       if (!valid) error = "invalid_result";
       else if (frame.state === "done" && (!frame.text.trim() || hasTeamCredential(frame.text))) error = "bad_message";
-      const changed = this.store.finish(host, turn.taskId, error ? { state: "failed", issue: "invalid_result" } : frame);
+      const changed = this.store.finish(host, turn.taskId,
+        valid && !error ? frame : { state: "failed", issue: "invalid_result" });
       if (changed) {
         // An accepted result has just passed the full transactional check.
         // Do not publish the last buffered fragment if that commit failed.
@@ -622,8 +588,10 @@ class TeamLive {
     this.pump(host.id);
   }
 
+  /** @param {Worker} peer @param {AbortReason} reason */
   abort(peer, reason) {
     const { turn } = peer;
+    check(turn);
     if (turn.stopping !== undefined) return;
     turn.stopping = performance.now();
     if (reason !== "stopped") turn.error = reason;
@@ -631,6 +599,7 @@ class TeamLive {
     send(peer.socket, workerEvent, { type: "abort", taskId: turn.taskId, reason });
   }
 
+  /** @param {string} [project] */
   pump(project) {
     const workers = project ? [this.hosts.get(project)] : this.hosts.values();
     for (const peer of workers) {
@@ -645,6 +614,7 @@ class TeamLive {
     }
   }
 
+  /** @param {Worker} peer */
   advance(peer) {
     const { socket, host, turn } = peer;
     if (socket.readyState !== WebSocket.OPEN) return;
@@ -669,6 +639,7 @@ class TeamLive {
     if (started !== undefined && performance.now() - started > HANDSHAKE_MS) socket.terminate();
   }
 
+  /** @param {Worker} peer */
   detach(peer) {
     retire(peer.turn);
     if (this.closed || this.hosts.get(peer.host.id) !== peer) return;
@@ -687,8 +658,10 @@ class TeamLive {
   // result and the disconnect transition. Keep only the IDs needed to retry
   // marking it interrupted. Never re-run the prompt or offer the next one
   // while an unresolved dispatch still occupies the project.
+  /** @param {string} project */
   recoverTurn(project) {
     const item = this.interruptions.get(project);
+    if (!item) return;
     let changed;
     try {
       changed = this.store.finish(item.host, item.taskId, { state: "interrupted", issue: "worker_disconnected" });

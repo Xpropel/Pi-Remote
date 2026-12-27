@@ -363,7 +363,7 @@ class Projects extends Membership {
       outcome.project = project.id;
       const affected = this.db.all(`SELECT DISTINCT member,state FROM jobs WHERE thread=?
         AND state IN ('queued','approval','running','interrupted','failed','rejected','missed')`, id);
-      outcome.affected = affected.map(row => ({ member: label(row.member), state: label(row.state) }));
+      outcome.affected = affected.map(row => ({ project: project.id, member: label(row.member), state: label(row.state) }));
       this.db.run("UPDATE threads SET deleted=?,title='' WHERE id=?", Date.now(), id);
       this.db.run("DELETE FROM messages WHERE thread=?", id);
       this.db.run("UPDATE jobs SET state='deleted',prompt='',rejection_reason=NULL WHERE thread=?", id);

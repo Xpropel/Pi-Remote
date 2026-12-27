@@ -16,7 +16,7 @@ export type Effects = {
   clearedOwners?: string[]
   granted?: string
   revoked?: Set<string>
-  affected?: { member: string, state: string, project?: string, thread?: string | null }[]
+  affected?: JobChange[]
   project?: string
   changedJob?: JobChange
 }

@@ -516,7 +516,8 @@ class TeamStore extends Projects {
         now, this.db.requestId ?? null, cutoff,
       ).changes;
       const affected = missed && collectAffected
-        ? this.db.all("SELECT DISTINCT project,member,state " + source, cutoff) : [];
+        ? this.db.all("SELECT DISTINCT project,member,state " + source, cutoff)
+          .map(row => ({ project: label(row.project), member: label(row.member), state: label(row.state) })) : [];
       if (missed) this.db.run(`UPDATE jobs SET state='missed' WHERE ${missedWhere}`, cutoff);
       return { invitations, missed, affected };
     };
