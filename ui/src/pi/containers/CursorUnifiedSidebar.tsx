@@ -10,7 +10,7 @@ import { PiButton, PiDialog, PiMenu, usePiMenuSurface, usePiStatic } from "@/com
 import type { PiTheme } from "@/components/pi/shared/viewport"
 import { clampSidebarWidth, UnifiedSidebar, type PiSidebarActions, type PiSidebarGroup, type PiSidebarSession } from "@/pi/sidebar"
 import { MoreVerticalIcon } from "@/pi/sidebar/components/icons"
-import { presetNewSession, resetNewSessionSelection } from "./NewSessionContainer"
+import { presetNewSession, resetNewSessionSelection } from "@/relay/newSessionState"
 import { useSessionSidebar } from "@/pi/hooks/useSessionSidebar"
 import { openBodySearchHit } from "@/pi/hooks/useBodySearch"
 import type { SidebarDrawerControl } from "@/pi/hooks/useSidebarDrawer"

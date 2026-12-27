@@ -73,7 +73,7 @@ describe("sidebar workspace hover actions, rename persistence, new-session reset
     assert.match(sidebar, /Restore default name/)
     assert.match(sidebar, /Copy directory path/)
 
-    const ns = read("ui/src/pi/containers/NewSessionContainer.tsx")
+    const ns = read("ui/src/relay/newSessionState.ts")
     assert.match(ns, /export function resetNewSessionSelection\(\)/)
   })
 

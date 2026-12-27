@@ -95,11 +95,12 @@ describe("new session: freeze preselection on entry and preserve selection acros
     assert.match(comp, /const sessionsKnown = !!device && relay\.sessionsByDevice\[device\.id\] !== undefined/)
     assert.match(comp, /if \(isStatic \|\| state\.deviceId \|\| state\.folder \|\| !device \|\| !sessionsKnown\) return/)
     assert.match(comp, /setStore\(\{ auto: \{ deviceId: device\.id, folder \} \}\)/)
-    assert.match(comp, /return \(\) => setStore\(\{ auto: null, browsing: false \}\)/)
+    assert.match(src, /attachNewSessionView\(cancel\)/)
   })
-  test("module store persists in import.meta.hot.data so HMR preserves selection (no hot in production build)", () => {
-    assert.match(src, /\.\.\.\(import\.meta\.hot\?\.data\.newSession as Partial<NewState> \| undefined\)/)
-    assert.match(src, /if \(import\.meta\.hot\) import\.meta\.hot\.data\.newSession = store/)
+  test("hot refresh retains device selection without duplicating an in-flight prompt", () => {
+    const state = code(read("relay/newSessionState.ts"))
+    assert.match(state, /import\.meta\.hot\?\.data\.newSession/)
+    assert.match(state, /import\.meta\.hot\.data\.newSession = \{ deviceId, folder, model, thinking \}/)
   })
 })
 

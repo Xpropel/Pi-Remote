@@ -242,3 +242,46 @@ test("Ask only keeps the initial draft local until an administrator authorizes t
     await close()
   }
 })
+
+test("a late local attachment cannot edit the next new-session visit", async ({ page }) => {
+  await page.addInitScript(() => {
+    const read = File.prototype.arrayBuffer
+    File.prototype.arrayBuffer = function () {
+      if (this.name === "broken.md") return Promise.reject(new Error("file unavailable"))
+      if (this.name !== "late.md") return read.call(this)
+      return new Promise<ArrayBuffer>(resolve => {
+        Object.assign(window, { finishRead: () => resolve(new TextEncoder().encode("Previous document").buffer) })
+      })
+    }
+  })
+  const { close } = await computer(page, false)
+  try {
+    const back = page.getByRole("button", { name: "Return to session" })
+    const create = page.getByRole("button", { name: "New session", exact: true }).first()
+    const draft = page.locator('[data-cw-id="pi-new-input"]:visible').first()
+    const file = page.locator('input[type=file][accept^="text/"]').first()
+    const attachment = (name: string) => ({ name, mimeType: "text/markdown", buffer: Buffer.from("Current document") })
+    await back.click()
+    await create.click()
+    await draft.fill("First visit")
+    await file.setInputFiles(attachment("late.md"))
+    await page.waitForFunction(() => typeof Reflect.get(window, "finishRead") === "function")
+    await page.getByRole("button", { name: "Settings", exact: true }).click()
+    await expect(draft).toHaveCount(0)
+    await back.click()
+    await create.click()
+    await draft.fill("New draft")
+    await page.evaluate(async () => {
+      Reflect.get(window, "finishRead")()
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    })
+    await expect(draft).toHaveValue("New draft")
+    await file.setInputFiles(attachment("broken.md"))
+    await expect(page.getByText("Could not read file", { exact: true })).toBeVisible()
+    await expect(draft).toHaveValue("New draft")
+    await file.setInputFiles(attachment("current.md"))
+    await expect(draft).toHaveValue(/New draft[\s\S]+Current document/)
+  } finally {
+    await close()
+  }
+})

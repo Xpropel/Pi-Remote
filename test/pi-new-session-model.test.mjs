@@ -198,3 +198,51 @@ test("Ask only never allows a first message before the host has authorized and c
   await assert.rejects(submit({ ...initial, canSetTools: true }), { code: "admin_required" })
   assert.deepEqual(calls, ["set_model", "set_active_tools"])
 })
+
+test("new-session launches and model selections retire together on a change of login even with an empty draft", async () => {
+  const { newSessionSnapshot, updateNewSession, subscribeNewSession } = await import("../ui/src/relay/newSessionState.ts")
+  const storage = { get: () => null, set: () => true, remove: () => true }
+  bindNewSessionDraft("laptop", "owner", storage)
+  const initial = newSessionSnapshot()
+  const launch = { text: "Private", deviceId: "same", phase: "start" }
+  updateNewSession({ deviceId: "same", folder: "/files", model: { provider: "local", modelId: "one" }, error: "earlier", starting: launch })
+  const seen = []
+  const detach = subscribeNewSession(() => seen.push([newSessionSnapshot(), newSessionDraftOf()]))
+  try {
+    bindNewSessionDraft("laptop", "owner", storage)
+    assert.equal(newSessionSnapshot().starting, launch)
+    assert.deepEqual(seen, [])
+    bindNewSessionDraft("laptop", "another", storage)
+    assert.deepEqual(seen, [[initial, ""]])
+    setNewSessionDraft("Second account")
+    updateNewSession({ folder: "/other", browsing: true })
+    bindNewSessionDraft("another-relay", "another", storage)
+    assert.deepEqual(seen.at(-1), [initial, ""])
+    updateNewSession({ deviceId: "same", folder: "/project" })
+    bindNewSessionDraft("", "", storage)
+    assert.deepEqual(newSessionSnapshot(), initial)
+  } finally {
+    detach()
+    bindNewSessionDraft("", "", storage)
+  }
+})
+
+test("layout changes preserve the new-session visit and real navigation cancels one active request", async () => {
+  const { attachNewSessionView, newSessionSnapshot, updateNewSession } = await import("../ui/src/relay/newSessionState.ts")
+  const cancellations = []
+  const cancel = id => cancellations.push(id)
+  const desktop = attachNewSessionView(cancel)
+  const initial = newSessionSnapshot()
+  updateNewSession({ deviceId: "desk", auto: { deviceId: "desk", folder: "/example" }, starting: { deviceId: "desk" } })
+  const pending = newSessionSnapshot()
+  desktop()
+  const phone = attachNewSessionView(cancel)
+  await Promise.resolve()
+  assert.equal(newSessionSnapshot(), pending)
+  assert.deepEqual(cancellations, [])
+  phone()
+  phone()
+  await Promise.resolve()
+  assert.deepEqual(cancellations, ["desk"])
+  assert.deepEqual(newSessionSnapshot(), initial)
+})

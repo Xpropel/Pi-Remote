@@ -10,6 +10,7 @@
  *    with explicit notice if restore fails (see DRAFT_IMAGES_STORAGE_KEY helpers).
  */
 
+import { clearNewSessionState } from "./newSessionState.ts"
 import { newCid } from "./protocol.ts"
 import type { SessionTarget } from "./sessionTarget.ts"
 import { MAX_PENDING_IMAGES, SEND_IMAGE_TOTAL_MAX_CHARS } from "../chat/composerTools.ts"
@@ -495,9 +496,13 @@ const START_DRAFT_KEY = "pi_remote_start_draft_v1"
 let startOwner = ""
 let startSaved = false
 
-function updateNewDraft(value: string) {
-  if (newSessionDraft === value) return
+function updateNewDraft(value: string, ownerChanged = false) {
+  const changed = newSessionDraft !== value
   newSessionDraft = value
+  // Both stores must reflect the new login before either notifies a reader,
+  // even if both accounts happen to have identical (often empty) text.
+  if (ownerChanged) clearNewSessionState()
+  if (!changed) return
   for (const listener of [...newSessionDraftListeners]) listener()
 }
 
@@ -518,7 +523,7 @@ export function bindNewSessionDraft(relay: string, account: string, storage = br
   } else {
     storage.remove(START_DRAFT_KEY)
   }
-  updateNewDraft(text)
+  updateNewDraft(text, true)
 }
 
 export function keepStartingDraft(storage = browserStore("session")): void {

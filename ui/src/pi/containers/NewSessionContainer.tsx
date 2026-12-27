@@ -22,6 +22,10 @@ import { rememberMobileSettingsPage, rememberSettingsPage } from "@/pi/settings/
 import { HARNESS_START_TIMEOUT_MS, SESSION_ONLINE_WATCH_MS, pendingStartHint } from "@/relay/devices"
 import { AdminTokenForm } from "@/pi/settings/ProfileAccess"
 import { prepareInitialPrompt } from "@/relay/initialPrompt"
+import {
+  attachNewSessionView, clearNewSessionState, newSessionSnapshot, subscribeNewSession, updateNewSession as setStore,
+  type NewState, type Starting,
+} from "@/relay/newSessionState"
 import { keepStartingDraft, newSessionDraftOf, setNewSessionDraft, subscribeNewSessionDraft } from "@/relay/drafts"
 import { C_IDS, commandErrorText, useDeviceDefaultModel, useDeviceModelData } from "./cShared"
 import { SheetHost } from "./ComposerContainer"
@@ -39,7 +43,7 @@ import { t, tpl } from "../../i18n/index.ts"
  * When the selected folder already has an online session (runningRoomOf, same rule), shows a note below with "Open that session" (keeps draft on this page).
  * "Pair a new device..." in device menu / folder picker opens lane a pairing: openPiDialog(p, { id: PI_UI_IDS.pairing }).
  * Desktop renders inside shell body (ui.view === "new"); mobile is a full page with its own PiPhonePage and sheet slot.
- * Draft, selected device/folder, and start progress live in this module's small store so desktop/mobile switches and revisits preserve them (cleared on reload).
+ * Draft, selected device/folder, and start progress use shared per-login state so desktop/mobile switches and revisits preserve them (cleared on reload).
  * Auto-preselection freezes for the duration of the visit (auto) so room online/offline churn doesn't swap folders under the user.
  */
 
@@ -50,68 +54,6 @@ const SUGGESTIONS = [
   { key: "todo", label: t("List TODOs in the code") },
 ]
 
-type ChosenNewModel = { provider: string; modelId: string; name: string; thinkingLevels?: string[] }
-
-/** phase existing: a session already runs in this folder (already_running), roomId = that room.
- *  knownRoomIds (F3): every room id that existed when the start was issued.
- *  The start phase may only treat a room change as "the new room is ready"
- *  when the room is NOT in this set -- a switch to a pre-existing room is
- *  the already-running room, never a freshly created one. */
-type Starting = {
-  deviceId: string
-  cwd: string
-  text: string
-  prevRoomId: string
-  askOnly: boolean
-  at: number
-  phase: "select" | "start" | "send" | "existing"
-  launchId?: string
-  tmuxSession?: string
-  confirmed?: boolean
-  roomId?: string
-  knownRoomIds: readonly string[]
-  model?: ChosenNewModel | null
-  defaultModel?: ChosenNewModel | null
-  thinking?: string | null
-}
-/** `draft` is kept only for legacy store shape compat: real draft source is the shared @/relay/drafts store (survives skin switches),
- *  synced via setStore({ draft }) writes; reads always use the useSyncExternalStore snapshot.
- *  browsing: desktop folder browser is open (mobile uses ui.sheet = C_IDS.newBrowse).
- *  auto: frozen preselection for this visit when not manually chosen; cleared on leave.
- *  model / thinking: locally staged target model and thinking level; never sent to any existing room, applied only after creating the new room before sending the first message. */
-type NewState = {
-  deviceId: string | null
-  folder: string | null
-  model: ChosenNewModel | null
-  thinking: string | null
-  draft: string
-  starting: Starting | null
-  error: string | null
-  browsing: boolean
-  auto: { deviceId: string; folder: string | null } | null
-}
-
-// HMR re-runs this module (it also exports presetNewSession, not a Fast Refresh boundary); persist store on import.meta.hot.data in dev (absent in prod builds)
-let store: NewState = {
-  deviceId: null,
-  folder: null,
-  model: null,
-  thinking: null,
-  draft: "",
-  starting: null,
-  error: null,
-  browsing: false,
-  auto: null,
-  ...(import.meta.hot?.data.newSession as Partial<NewState> | undefined),
-}
-const listeners = new Set<() => void>()
-function setStore(patch: Partial<NewState>) {
-  if (patch.draft !== undefined) setNewSessionDraft(patch.draft)
-  store = { ...store, ...patch }
-  if (import.meta.hot) import.meta.hot.data.newSession = store
-  for (const fn of [...listeners]) fn()
-}
-
 function firstLineTitleOf(text: string): string {
   const firstLine = text
     .split(/\r?\n/)
@@ -120,29 +62,8 @@ function firstLineTitleOf(text: string): string {
   return firstLine ? firstLine.slice(0, 36) : ""
 }
 
-/** Sidebar group header "+" (new session in this folder, m6): preselects this group's device and folder, keeps draft; no-ops while starting */
-export function presetNewSession(deviceId: string, folder: string) {
-  if (store.starting) return
-  const deviceChanged = store.deviceId !== deviceId
-  setStore({ deviceId, folder, error: null })
-  if (deviceChanged) setStore({ model: null, thinking: null })
-}
-/** Topbar "New session" clears any lock from workspace group "+" or prior in-page choice, re-picking default device and project */
-export function resetNewSessionSelection() {
-  if (store.starting) return
-  setStore({ deviceId: null, folder: null, model: null, thinking: null, auto: null, error: null, browsing: false })
-}
-function useNewState(): NewState {
-  return useSyncExternalStore(
-    (fn) => {
-      listeners.add(fn)
-      return () => {
-        listeners.delete(fn)
-      }
-    },
-    () => store,
-    () => store,
-  )
+function useNewState() {
+  return useSyncExternalStore(subscribeNewSession, newSessionSnapshot, newSessionSnapshot)
 }
 
 /** Active device and folder (uses frozen auto-preselection when unchosen, or live provisional before freezing; falls back to first allowed folder if out of scope) */
@@ -190,13 +111,13 @@ function useStartFlow(p: PiContainerProps, state: NewState) {
   const s = state.starting
 
   useEffect(() => {
-    if (!s || store.starting !== s) return
+    if (!s || newSessionSnapshot().starting !== s) return
     if (s.phase === "select") {
       if (relay.selectedDeviceId !== s.deviceId) return
       const next: Starting = { ...s, phase: "start" }
       setStore({ starting: next })
       void relay.createSession(s.cwd).then((result) => {
-        if (store.starting !== next) return
+        if (newSessionSnapshot().starting !== next) return
         if (!result?.ok) {
           setStore({ starting: null, error: result?.error || t("Failed to start") })
         } else if (result.alreadyRunning && result.roomId) {
@@ -205,7 +126,7 @@ function useStartFlow(p: PiContainerProps, state: NewState) {
           setStore({ starting: { ...next, confirmed: true, roomId: result.roomId, launchId: result.launchId, tmuxSession: result.tmuxSession } })
         }
       }).catch(() => {
-        if (store.starting === next) setStore({ starting: null, error: t("Failed to start") })
+        if (newSessionSnapshot().starting === next) setStore({ starting: null, error: t("Failed to start") })
       })
       return
     }
@@ -221,8 +142,8 @@ function useStartFlow(p: PiContainerProps, state: NewState) {
       const own = relay.captureDraft().read() || ""
       const text = newSessionDraftOf()
       relay.setDraft(own.trim() && own.trim() !== text.trim() ? `${own}\n\n${text}` : text)
-      setStore({ starting: null, error: null, draft: "" })
-      setStore({ deviceId: null, folder: null, model: null, thinking: null })
+      clearNewSessionState()
+      setNewSessionDraft("")
       act.openSession()
       return
     }
@@ -247,7 +168,8 @@ function useStartFlow(p: PiContainerProps, state: NewState) {
     const draft = relay.captureDraft()
     const askOnly = s.askOnly
     const autoTitle = piSettings.newSessionAutoTitle ? firstLineTitleOf(s.text) : ""
-    setStore({ starting: null, error: null, draft: "", deviceId: null, folder: null, model: null, thinking: null })
+    clearNewSessionState()
+    setNewSessionDraft("")
     markSessionLaunching(id)
     act.openSession()
     void (async () => {
@@ -279,7 +201,7 @@ function useStartFlow(p: PiContainerProps, state: NewState) {
     if (!s) return
     const wait = Math.max(0, s.at + HARNESS_START_TIMEOUT_MS + SESSION_ONLINE_WATCH_MS - Date.now())
     const timer = window.setTimeout(() => {
-      if (store.starting === s) setStore({ starting: null, error: pendingStartHint(s.tmuxSession) })
+      if (newSessionSnapshot().starting === s) setStore({ starting: null, error: pendingStartHint(s.tmuxSession) })
     }, wait)
     return () => window.clearTimeout(timer)
   }, [s])
@@ -366,16 +288,6 @@ function NewComposer(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick)
     if (state.auto?.deviceId === device.id && state.auto.folder === folder) return
     setStore({ auto: { deviceId: device.id, folder } })
   })
-  useEffect(() => {
-    if (isStatic) return
-    return () => setStore({ auto: null, browsing: false })
-  }, [isStatic])
-  useEffect(() => {
-    if (isStatic) return
-    return () => {
-      if (!store.starting) setStore({ deviceId: null, folder: null })
-    }
-  }, [isStatic])
   const starting = state.starting
   const counts = sessionCountsOf(relay.sessionsByDevice, relay.devices, relay.sessionPages)
   const openId = phone ? ui.sheet?.id : ui.menu?.id
@@ -414,7 +326,7 @@ function NewComposer(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick)
   const pair = <MenuItem onSelect={() => openPiDialog(p, { id: PI_UI_IDS.pairing })}>{t("Pair a new device…")}</MenuItem>
   const start = () => {
     const text = draft.trim()
-    if (!device || !folder || !text || !device.online || starting || store.starting || needsAdmin) return
+    if (!device || !folder || !text || !device.online || starting || newSessionSnapshot().starting || needsAdmin) return
     keepStartingDraft()
     setStore({
       error: null,
@@ -705,27 +617,14 @@ function PhoneNewHero({ relay }: { relay: Relay }) {
   )
 }
 
-// A layout switch can replace this component in one commit. Give its
-// successor the current request, but release it on actual navigation.
-let currentStartView: symbol | null = null
-
 export function NewSessionContainer(props: PiContainerProps) {
   const { act, variant, relay } = props
   const { starting } = useNewState()
   const cancel = relay.cancelSessionStart
+  const isStatic = usePiStatic()
   useEffect(() => {
-    const view = Symbol()
-    currentStartView = view
-    return () => {
-      queueMicrotask(() => {
-        if (currentStartView !== view) return
-        currentStartView = null
-        if (!store.starting) return
-        cancel(store.starting.deviceId)
-        setStore({ starting: null, error: null, model: null, thinking: null, deviceId: null, folder: null })
-      })
-    }
-  }, [cancel])
+    if (!isStatic) return attachNewSessionView(cancel)
+  }, [cancel, isStatic, relay.settingsSession?.id])
   const textInputRef = useRef<HTMLInputElement>(null)
   const onPickAttach = (pick: PiAttachPick) => {
     if (pick === "text") {
@@ -741,14 +640,18 @@ export function NewSessionContainer(props: PiContainerProps) {
       hidden
       accept="text/*,.md,.txt,.json,.ts,.tsx,.js,.mjs,.cjs,.py,.sh,.go,.rs,.yaml,.yml,.toml,.css,.html"
       onChange={(event) => {
-        const file = event.currentTarget.files?.[0]
-        event.currentTarget.value = ""
+        const input = event.currentTarget
+        const file = input.files?.[0]
+        input.value = ""
         if (!file) return
         if (file.size > TEXT_FILE_MAX_BYTES) {
           relay.notify(tpl`${file.name} exceeds 64 KB and wasn’t inserted`, "warn")
           return
         }
+        const current = () => input === textInputRef.current &&
+          relay.settingsSession?.current() !== false && !newSessionSnapshot().starting
         void file.arrayBuffer().then((buffer) => {
+          if (!current()) return
           const decoded = decodeTextFile(new Uint8Array(buffer))
           if (!decoded.ok) {
             relay.notify(decoded.reason, "warn")
@@ -761,6 +664,8 @@ export function NewSessionContainer(props: PiContainerProps) {
           }
           setNewSessionDraft(inserted.text)
           if (inserted.truncated) relay.notify(tpl`${file.name} is too long; truncated ${inserted.omittedChars} characters`, "warn")
+        }, () => {
+          if (current()) relay.notify(t("Could not read file"), "warn")
         })
       }}
     />
