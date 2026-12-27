@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type RefObject } from "react"
-import { ArrowUpToLine, ChevronRight, Monitor, Plus, UserRound, UsersRound } from "lucide-react"
+import { Activity as Pulse, ArrowUpToLine, ChevronRight, Monitor, Plus, UserRound, UsersRound } from "lucide-react"
 import { t, tpl } from "@/i18n/index"
 import {
   adjust, describe, has, problemOf, rejectedWrite, rights, TeamError, type Device, type Entry, type Granted, type Right,
@@ -12,6 +12,7 @@ import { AdminProblem, AdminSubmit, ProjectAccess, type AdminFailure } from "./P
 import { Invitation } from "./Invitation"
 import { timedStatus, useTicketExpiry } from "./ticketExpiry"
 import { DeviceEnrollment } from "./DeviceEnrollment"
+import { ServiceStatus } from "./ServiceStatus"
 import { PermissionTemplate } from "./PermissionTemplate"
 import { useTeamData, useViewAction, type Channel } from "./useTeam"
 import { usePager } from "./Pager"
@@ -36,6 +37,7 @@ export function Administration({ client, self, channel, setup, openProject, veri
   client: TeamClient; self: Self; channel: Channel; setup: boolean; verified: boolean; openProject: (project: Device) => void
 }) {
   const [tab, setTab] = useState(setup ? 1 : 0)
+  const [status, showStatus] = useState(false)
   const firstVisit = useRef(setup)
   const frame = useRef<HTMLElement>(null)
   const [draft, setDraft] = useState<Draft>()
@@ -45,6 +47,7 @@ export function Administration({ client, self, channel, setup, openProject, veri
   const [access, viewAccess] = useState<{ project: Device; version: number; memberId?: string }>()
   const people = usePager(), projects = usePager()
   const ready = verified && channel.projectReady
+  if (status && (!ready || tab !== 2)) showStatus(false)
   const members = useTeamData(client, tab === 0 && ready && !ticket ?
     client.resource("members", {}, people.query) : undefined, channel.workload, { onData: people.received, paused: !!inviting })
   const devices = useTeamData(client, tab === 1 && ready && !ticket ?
@@ -84,8 +87,13 @@ export function Administration({ client, self, channel, setup, openProject, veri
           : t("Refreshing…")}</div>
       )}
       {ready && <div className="pt-body pt-admin">
-        <div className="pt-row">
+        <div className="pt-row pt-admin-heading">
           <h1>{t("Manage members")}</h1>
+          {tab === 2 && (
+            <button type="button" className="pt-action" aria-haspopup="dialog" onClick={() => showStatus(true)}>
+              <Pulse size={16} />{t("Service status")}
+            </button>
+          )}
           {version && tab < 2 && (
             <button className="pt-action primary" disabled={checking} onClick={() => tab === 0 ? invite({ opened: channel.directory }) : open({ type: "register" })}>
               <Plus size={16} />{tab === 0 ? titles.invite : titles.register}
@@ -152,7 +160,8 @@ export function Administration({ client, self, channel, setup, openProject, veri
           </>
         )}
         {tab < 2 && !version && !error && <p>{t("Loading…")}</p>}
-        {tab === 2 && <Activity client={client} channel={channel} frame={frame} />}
+        {tab === 2 && <Activity client={client} channel={channel} frame={frame} covered={status} />}
+        {status && <ServiceStatus client={client} close={() => showStatus(false)} />}
       </div>}
       {/* The directory stays subscribed while these dialogs are open.
           Cancel only flushes real changes. A second, delayed invalidation
@@ -693,22 +702,24 @@ const ActivityItem = memo(function ActivityItem(row: Audit) {
 
 // An audit event can accompany every task transition. Bound repeated reads
 // during a burst independently of interactive search and navigation.
-function useActivityRevision(revision: number) {
+function useActivityRevision(revision: number, covered: boolean) {
   const [current, setCurrent] = useState(revision)
   const next = useRef(0)
   useEffect(() => {
-    if (revision === current) return
+    // Coalesce background writes while the status dialog covers the list.
+    // Keep any existing read so closing an unchanged view costs no request.
+    if (covered || revision === current) return
     const timer = window.setTimeout(() => {
       next.current = performance.now() + 400
       setCurrent(revision)
     }, Math.max(0, next.current - performance.now()))
     return () => window.clearTimeout(timer)
-  }, [revision, current])
+  }, [revision, current, covered])
   return current
 }
 
-function Activity({ client, channel, frame }: {
-  client: TeamClient; channel: Channel; frame: RefObject<HTMLElement | null>
+function Activity({ client, channel, frame, covered }: {
+  client: TeamClient; channel: Channel; frame: RefObject<HTMLElement | null>; covered: boolean
 }) {
   const pager = usePager()
   const needle = searchKey(pager.filter)
@@ -723,7 +734,7 @@ function Activity({ client, channel, frame }: {
   const [refresh, reload] = useState(0)
   const paused = !!key && held === key
   if (held && held !== key) hold(undefined)
-  const revision = useActivityRevision(channel.audit)
+  const revision = useActivityRevision(channel.audit, covered)
   const { data, error, generation } = useTeamData(client, resource, revision, {
     // A read already in flight must not replace the page after it is held.
     onData: pager.received, paused, restart: paused ? -1 : refresh,

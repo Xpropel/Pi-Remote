@@ -157,6 +157,10 @@ In **Activity**, search by member, project or the action as shown on screen. Try
 
 Scroll down or select a request ID to hold the events you are reading. Scroll back to the top to resume updates. When new activity arrives, **Jump to latest** opens the newest events for your current search.
 
+In **Manage members → Activity → Service status**, administrators can check online workers, running tasks, open pages and pending recoveries. Use **Refresh** to update the snapshot. Separate tabs count separately. One viewer reset tells all open pages to reconnect after a missed notification. Counts and recovery times apply to the current service instance.
+
+If task expiry or worker recovery is delayed, check free disk space and database write access. The service retries automatically. A replacement worker can stay offline until the previous task is marked interrupted. Check the task history before sending the same prompt again.
+
 To manage access from the project, choose **Grant access**, find the member and pick a permission template. Use **Edit access** beside an existing member to adjust just this project. The confirmation also shows any queued or running work in other projects that the account change would stop. Finish or cancel a pending owner change before editing permissions. On approval projects check the **Active reviewers** count. One reviewer can decide other members’ requests but cannot approve their own.
 
 The server asks for the acting member’s own key to confirm administrative writes and shared session deletion. An explicit `requireAdminProof: false` in the [server configuration](../team/config.example.json) relaxes these prompts. Server-side role, grant and version checks still apply. Replacing a worker or signing another device out always requires your key.

@@ -733,6 +733,27 @@
 
 .pt-resources { margin-block: -8px; }
 .pt-resources .pt-link { min-height: 44px; margin-left: auto; flex-shrink: 0; }
+.pt-admin-heading { flex-wrap: wrap; }
+.pt-status { gap: 14px; }
+.pt-status > .pt-row { flex-wrap: wrap; gap: 4px 12px; }
+.pt-status .pt-link { min-height: 44px; margin-left: auto; }
+.pt-status dl {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  background: var(--pt-tint);
+  margin: 0;
+  padding: 16px;
+  border-radius: 14px;
+}
+.pt-status dl > div { display: grid; grid-template-rows: 1fr auto; }
+.pt-status dt { color: var(--pt-muted); font-size: 13px; line-height: 1.3; }
+.pt-status dd { margin: 3px 0 0; font-size: 19px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.pt-status-check { border-top: 1px solid var(--pt-border); padding-top: 14px; display: flex; gap: 10px; }
+.pt-status-check > svg { margin-top: 2px; color: var(--pt-muted); }
+.pt-status-check[data-state="ready"] > svg { color: var(--pt-brand); }
+.pt-status-check[data-state="delayed"] > svg { color: var(--cw-pi-error); }
+.pt-status-check small { display: block; margin-top: 3px; }
 .pt-usage-dialog { scroll-padding-top: 58px; }
 .pt-usage-dialog > .pt-row {
   position: sticky;
