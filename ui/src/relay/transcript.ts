@@ -943,52 +943,25 @@ function indexOfKey(items: Item[], key: string | null): number {
   return -1
 }
 
-/*
- * Trim from the head down to item/byte caps while preserving the tail (newest messages, live item, active bash output)
- * and dropping pendingTools for evicted tool cards so stale patches never resurrect.
- * Runs only at the end of an action; O(1) check during streaming deltas via incremental WeakMap totals.
- */
+/** Keep the newest rows, including both active writers. Pending patches
+ * belong to the live reply, never to an evicted row with the same tool ID. */
 function trimTranscript(d: Draft): void {
   const items = d.items
-  if (!items.length) return
-  // Both the live bubble and active bash output may sit before the tail (e.g. !cmd before a streaming reply): protect the earlier one
-  let protectedAt = Number.POSITIVE_INFINITY
+  let bytes = estimatedBytesOf(d)
+  if (items.length <= TRANSCRIPT_MAX_ITEMS && bytes <= TRANSCRIPT_MAX_BYTES) return
+  // Keep at least the last item even when it exceeds the page budget.
+  let stop = items.length - 1
   for (const at of [indexOfKey(items, d.liveKey), indexOfKey(items, d.bashKey)]) {
-    if (at >= 0 && at < protectedAt) protectedAt = at
+    if (at >= 0) stop = Math.min(stop, at)
   }
-  if (protectedAt === 0) return
-  const total = estimatedBytesOf(d)
-  let remove = Math.max(0, items.length - TRANSCRIPT_MAX_ITEMS)
-  if (total > TRANSCRIPT_MAX_BYTES) {
-    let remaining = total
-    let k = 0
-    // Always keep at least the last item and never cross live/bash (no choice if a single image/output exceeds cap)
-    while (k < items.length - 1 && k < protectedAt && remaining > TRANSCRIPT_MAX_BYTES) {
-      remaining -= estimateItemBytes(items[k])
-      k += 1
-    }
-    if (k > remove) remove = k
+  let removed = 0
+  while (removed < stop && (items.length - removed > TRANSCRIPT_MAX_ITEMS || bytes > TRANSCRIPT_MAX_BYTES)) {
+    bytes -= estimateItemBytes(items[removed++])
   }
-  if (remove > protectedAt) remove = protectedAt
-  if (remove <= 0) return
-  if (remove >= items.length) remove = items.length - 1
-
-  let removedBytes = 0
-  let pending: Record<string, ToolPatch> | null = null
-  for (let k = 0; k < remove; k += 1) {
-    const item = items[k]
-    removedBytes += estimateItemBytes(item)
-    if (item.kind !== "assistant") continue
-    for (const block of item.blocks) {
-      if (block.kind !== "tool" || !block.id || !(block.id in d.pendingTools)) continue
-      pending = pending || { ...d.pendingTools }
-      delete pending[block.id]
-    }
-  }
-  if (pending) d.pendingTools = pending
-  items.splice(0, remove)
-  setEstimatedBytes(d, total - removedBytes)
-  stateDrops.set(d, historyDroppedOf(d) + remove)
+  if (!removed) return
+  items.splice(0, removed)
+  setEstimatedBytes(d, bytes)
+  stateDrops.set(d, historyDroppedOf(d) + removed)
 }
 
 /** Scan all items from the tail for a cid (long-queued messages may have been pushed behind dozens of tool cards) */
@@ -1050,7 +1023,7 @@ function blocksFromContent(content: unknown, pending: Record<string, ToolPatch>)
       blocks.push({ kind: "thinking", text: raw.redacted ? "" : typeof raw.thinking === "string" ? raw.thinking : "" })
     } else if (raw.type === "toolCall") {
       const id = typeof raw.id === "string" ? raw.id : ""
-      const saved = id ? pending[id] : undefined
+      const saved = id && Object.hasOwn(pending, id) ? pending[id] : undefined
       const clipped = raw.truncated === true
       const input = clipped ? undefined : isRecord(raw.arguments) ? raw.arguments : saved?.input
       blocks.push({
@@ -1087,6 +1060,12 @@ function previewOnly(message: AgentMessage) {
   return blocks.some(block => isRecord(block) && block.type === "image" && ++images > SNAPSHOT_IMAGES_MAX)
 }
 
+// Tool IDs may repeat on the next request. An optimistic or failed send
+// can still sit below the running reply and must not split that turn.
+function committedPrompt(item: Item): boolean {
+  return item.kind === "user" && item.echo === undefined && !item.failed
+}
+
 /** Tool execution and the assistant's committed message can arrive in either order. */
 function takeStandaloneTools(d: Draft, content: unknown) {
   if (!Array.isArray(content)) return
@@ -1103,7 +1082,7 @@ function takeStandaloneTools(d: Draft, content: unknown) {
   const stop = Math.max(0, d.items.length - ECHO_WINDOW)
   for (let i = d.items.length - 1; i >= stop && ids.size; i--) {
     const item = d.items[i]
-    if (item.kind === "user") break
+    if (committedPrompt(item)) break
     if (item.kind !== "assistant" || !item.standaloneTool) continue
     const block = item.blocks[0]
     if (block?.kind !== "tool" || !ids.delete(block.id)) continue
@@ -1132,6 +1111,14 @@ function assistantItem(pending: Record<string, ToolPatch>, message: AgentMessage
     durationMs,
     timestamp,
   }
+}
+
+function settleLive(d: Draft) {
+  const at = indexOfKey(d.items, d.liveKey)
+  const item = d.items[at]
+  if (item?.kind === "assistant" && item.live) setItem(d, at, { ...item, live: false })
+  d.liveKey = null
+  d.pendingTools = {}
 }
 
 function appendSettled(d: Draft, source: AgentMessage, event?: { cid?: string }): void {
@@ -1169,6 +1156,9 @@ function appendSettled(d: Draft, source: AgentMessage, event?: { cid?: string })
       const at = indexOfCid(items, cid)
       if (at >= 0) removeItemAt(d, at)
     }
+    // A gap replay may start at the next prompt. Its answer must not
+    // overwrite a partial reply above this new turn.
+    settleLive(d)
     addItem(d, { kind: "user", key: issueKey(d, "u"), text: raw, images, remote: remote || !!cid || undefined,
       ...(cid ? { cid, status: "delivered" as const } : {}), timestamp, ...preview })
     return
@@ -1176,12 +1166,14 @@ function appendSettled(d: Draft, source: AgentMessage, event?: { cid?: string })
   if (message.role === "assistant") {
     takeStandaloneTools(d, message.content)
     const at = indexOfKey(items, d.liveKey)
+    const pending = d.pendingTools
     d.liveKey = null
+    d.pendingTools = {}
     if (at >= 0) {
-      setItem(d, at, assistantItem(d.pendingTools, message, items[at].key, false))
+      setItem(d, at, assistantItem(pending, message, items[at].key, false))
       return
     }
-    addItem(d, assistantItem(d.pendingTools, message, issueKey(d, "a"), false))
+    addItem(d, assistantItem(pending, message, issueKey(d, "a"), false))
     return
   }
   if (message.role === "toolResult") {
@@ -1249,44 +1241,44 @@ function appendSettled(d: Draft, source: AgentMessage, event?: { cid?: string })
   addItem(d, { kind: "custom", key: issueKey(d, "n"), label: message.role || t("Message"), text, timestamp: stampOf(message.timestamp), ...preview })
 }
 
+function addToolCard(d: Draft, id: string, patch: ToolPatch): void {
+  addItem(d, {
+    kind: "assistant",
+    ...(id && { standaloneTool: true }),
+    key: issueKey(d, "t"),
+    blocks: [{
+      kind: "tool",
+      ...(patch.truncated && { truncated: true }),
+      id,
+      name: patch.name || "",
+      argsText: patch.argsText || "",
+      input: patch.input,
+      outputText: patch.outputText || "",
+      images: patch.images,
+      state: patch.state || (id ? "input-streaming" : "output-available"),
+      errorText: patch.errorText,
+      exitCode: patch.exitCode,
+      stderr: patch.stderr,
+      tasks: patch.tasks,
+      patch: patch.patch,
+      firstChangedLine: patch.firstChangedLine,
+      patchTruncated: patch.patchTruncated,
+      detailEntries: patch.detailEntries,
+      outcome: patch.outcome,
+    }],
+  })
+}
+
 function patchTool(d: Draft, id: string, patch: ToolPatch): void {
+  if (!id) return addToolCard(d, id, patch)
   const items = d.items
-  if (!id) {
-    addItem(d, {
-      kind: "assistant",
-      key: issueKey(d, "t"),
-      blocks: [
-        {
-          kind: "tool",
-          ...(patch.truncated && { truncated: true }),
-          id: "",
-          name: patch.name || "",
-          argsText: patch.argsText || "",
-          input: patch.input,
-          outputText: patch.outputText || "",
-          images: patch.images,
-          state: patch.state || "output-available",
-          errorText: patch.errorText,
-          exitCode: patch.exitCode,
-          stderr: patch.stderr,
-          tasks: patch.tasks,
-          patch: patch.patch,
-          firstChangedLine: patch.firstChangedLine,
-          patchTruncated: patch.patchTruncated,
-          detailEntries: patch.detailEntries,
-          outcome: patch.outcome,
-        },
-      ],
-    })
-    return
-  }
-  // Cache patch: finalizing rebuilds blocks from message.content, so tool state must be restored from here.
-  // Keep existing name if patch.name is empty (model hasn't reported the tool name yet)
-  const known = d.pendingTools[id]
-  d.pendingTools = { ...d.pendingTools, [id]: { ...known, ...patch, name: patch.name || known?.name || "" } }
+  // Only a live assistant can rebuild its blocks before committing. A
+  // settled call owns its result directly. Standalone cards are recovered
+  // by takeStandaloneTools when their assistant message arrives.
   // Tool cards are almost always in the last 1-2 assistant messages: scan backward and stop on match
   for (let k = items.length - 1; k >= 0; k -= 1) {
     const item = items[k]
+    if (committedPrompt(item)) break
     if (item.kind !== "assistant") continue
     const b = item.blocks.findIndex((block) => block.kind === "tool" && block.id === id)
     if (b < 0) continue
@@ -1312,37 +1304,14 @@ function patchTool(d: Draft, id: string, patch: ToolPatch): void {
       detailEntries: patch.detailEntries ?? block.detailEntries,
       outcome: patch.outcome ?? block.outcome,
     }
+    if (item.live || (item.standaloneTool && d.liveKey)) {
+      d.pendingTools = { ...d.pendingTools, [id]: blocks[b] }
+    }
     setItem(d, k, { ...item, blocks })
     return
   }
-  const saved = d.pendingTools[id]
-  addItem(d, {
-    kind: "assistant",
-    standaloneTool: true,
-    key: issueKey(d, "t"),
-    blocks: [
-      {
-        kind: "tool",
-        ...(saved.truncated && { truncated: true }),
-        id,
-        name: saved.name || "",
-        argsText: saved.argsText || "",
-        input: saved.input,
-        outputText: saved.outputText || "",
-        images: saved.images,
-        state: saved.state || "input-streaming",
-        errorText: saved.errorText,
-        exitCode: saved.exitCode,
-        stderr: saved.stderr,
-        tasks: saved.tasks,
-        patch: saved.patch,
-        firstChangedLine: saved.firstChangedLine,
-        patchTruncated: saved.patchTruncated,
-        detailEntries: saved.detailEntries,
-        outcome: saved.outcome,
-      },
-    ],
-  })
+  if (d.liveKey) d.pendingTools = { ...d.pendingTools, [id]: patch }
+  addToolCard(d, id, patch)
 }
 
 /** Locate a tool block: contentIndex is the content slot (primary streaming key), id/toolCallId is the tool call id.
@@ -1394,7 +1363,7 @@ function applyLiveEvent(blocks: Block[], pending: Transcript["pendingTools"], ev
     replacement = { kind: "thinking", text }
   } else if (event.type === "toolcall_start") {
     const id = event.id || ""
-    const saved = id ? pending[id] : undefined
+    const saved = id && Object.hasOwn(pending, id) ? pending[id] : undefined
     replacement = {
       kind: "tool",
       ...(saved?.truncated && { truncated: true }),
@@ -1478,22 +1447,6 @@ function updateLiveBatch(state: Transcript, events: AssistantEvent[]): Transcrip
   return d
 }
 
-/** After finalization, prune pendingTools already materialized into blocks (scan tail only) */
-function prunePending(d: Draft): void {
-  const ids = Object.keys(d.pendingTools)
-  if (!ids.length) return
-  const used = new Set<string>()
-  for (let k = d.items.length - 1, stop = Math.max(0, d.items.length - ECHO_WINDOW); k >= stop; k -= 1) {
-    const item = d.items[k]
-    if (item.kind !== "assistant") continue
-    for (const block of item.blocks) if (block.kind === "tool") used.add(block.id)
-  }
-  if (!ids.some((id) => used.has(id))) return
-  const pending: Record<string, ToolPatch> = {}
-  for (const id of ids) if (!used.has(id)) pending[id] = d.pendingTools[id]
-  d.pendingTools = pending
-}
-
 /**
  * Append bash output delta to the live tail output bubble (same !cmd). Single deltas and batches share this path;
  * output is tail-capped (UI perf M-3) so long outputs stay within global limits.
@@ -1553,7 +1506,6 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
               (item.status === "delivered" || action.settled?.has(item.cid))) removeItemAt(d, i)
         }
       }
-      prunePending(d)
       trimTranscript(d)
       return d
     }
@@ -1567,11 +1519,7 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
         return next
       }
       const d = draftOf(state)
-      const at = indexOfKey(d.items, d.liveKey)
-      const item = at >= 0 ? d.items[at] : undefined
-      if (item && item.kind === "assistant" && item.live) setItem(d, at, { ...item, live: false })
-      d.liveKey = null
-      d.pendingTools = {}
+      settleLive(d)
       trimTranscript(d)
       return d
     }
@@ -1608,6 +1556,7 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
     case "message-start": {
       if (action.message.role !== "assistant") return state
       const d = draftOf(state)
+      takeStandaloneTools(d, action.message.content)
       const last = d.items.at(-1)
       if (last?.kind === "assistant" && last.live && last.timestamp !== undefined && last.timestamp === action.message.timestamp && action.message.stopReason === "pending") {
         setItem(d, d.items.length - 1, assistantItem(d.pendingTools, action.message, last.key, true))
@@ -1626,7 +1575,6 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
     case "message-end": {
       const d = draftOf(state)
       appendSettled(d, action.message, action)
-      prunePending(d)
       trimTranscript(d)
       return d
     }

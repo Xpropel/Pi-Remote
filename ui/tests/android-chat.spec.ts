@@ -1139,6 +1139,28 @@ for (const largeTools of ["output", "stderr"] as const) {
   })
 }
 
+test("two turns reusing a tool ID show their own result, including an early result", async ({ page }) => {
+  const call = (path: string) => ({ role: "assistant", content: [{ type: "toolCall", id: "call_1", name: "read", arguments: { path } }] })
+  const result = (content: string) => ({ role: "toolResult", toolCallId: "call_1", toolName: "read", truncated: true, content })
+  const history = historyFixture(0, 0)
+  history.snapshot = () => [
+    { role: "user", content: "First check" }, call("first.md"), result("First excerpt"),
+    { role: "user", content: "Second check" }, result("Second excerpt"), call("second.md"),
+    { role: "user", content: "Third check" }, call("third.md"),
+  ].map((message, index) => ({ ...message, timestamp: 1700000000000 + 1000 * index }))
+  const host = await connectToList(page, "light", true, "list", history)
+  await page.locator('[data-pi-row-key="weekly"]').first().click()
+  await expect(page.getByText("Third check", { exact: true })).toBeVisible()
+  const partial = page.locator('[data-pi-part="partial-tool"]')
+  await expect(partial).toHaveCount(2)
+  for (const [i, text] of ["First excerpt", "Second excerpt"].entries()) {
+    const card = partial.nth(i)
+    await card.getByRole("button").first().click()
+    await expect(card.getByText(text, { exact: true })).toBeVisible()
+  }
+  expect(host.sends).toEqual([])
+})
+
 test("a mismatched history page is discarded and a refresh requests a new snapshot without sending the draft", async ({ page }) => {
   const history = historyFixture(50, 25, { staleOnce: true })
   const { list, measure, load, host } = await readHistory(page, history, 49)
