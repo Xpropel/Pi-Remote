@@ -1846,6 +1846,11 @@ test("review search checks each eligible name and title once for the first page 
     assert.equal(next.total, 63);
     assert.deepEqual(ids([...page.items, ...next.items]), ids(jobs).reverse());
     assert.equal(read("zoë").total, 64);
+    // A name match must not keep a retired conversation in the total.
+    store.removeThread(owner, setup.thread(2), { proof: setup.first.key, projectRevision: 1, operationId: randomUUID() });
+    const remaining = read("zoë");
+    assert.equal(remaining.total, 63);
+    assert.equal(read("zoë", remaining.page.next).items.length, 23);
     assert.equal(read("Unrelated").total, 0);
     for (const item of next.items) store.decide(owner, item.id, {
       operationId: randomUUID(), action: "reject", taskRevision: 1, projectRevision: 1,
