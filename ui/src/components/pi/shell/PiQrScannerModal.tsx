@@ -136,7 +136,11 @@ function CameraView({ onClose, onDetected, onPickPhoto }: Omit<PiQrScannerModalP
       disposed = true
       decoder.dispose()
       window.clearTimeout(nextScan)
-      if (nextFrame !== undefined) video?.cancelVideoFrameCallback?.(nextFrame)
+      if (nextFrame !== undefined) {
+        try { video?.cancelVideoFrameCallback?.(nextFrame) }
+        catch { /* A partial WebView API must not prevent track cleanup. */ }
+        nextFrame = undefined
+      }
       camera?.removeEventListener("ended", cameraUnavailable)
       if (video) video.srcObject = null
       if (stream) {

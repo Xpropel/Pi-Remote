@@ -19,10 +19,11 @@ async function openForm(page: Page, native = false) {
   return { sockets, workers, errors }
 }
 
-for (const mode of ["normal", "inverted", "tight inverted", "no worker", "blocked worker"] as const) {
+for (const mode of ["normal", "inverted", "tight inverted", "image element", "no worker", "blocked worker"] as const) {
   test(`album decodes a local connection QR with ${mode}`, async ({ page }) => {
     await page.addInitScript(mode => {
       Reflect.deleteProperty(window, "BarcodeDetector")
+      if (mode === "image element") Reflect.set(window, "createImageBitmap", undefined)
       if (mode === "no worker") Reflect.deleteProperty(window, "Worker")
       if (mode === "blocked worker") {
         // An asynchronous policy/load failure occurs *after* the pixel
@@ -371,6 +372,101 @@ test("Android suspension stops an album worker and a manual edit retires its pen
   await expect(page.locator('[data-cw-id="pi-login-scan-qr"]')).toBeEnabled()
   await expect(address).toHaveValue("127.0.0.1:7190")
   expect(workers).toHaveLength(1)
+  expect(sockets).toEqual([])
+  expect(errors).toEqual([])
+})
+
+for (const source of ["bitmap", "padded canvas", "image element", "pending image"] as const) {
+  test("Android releases a QR photo on suspension before the decoder finishes — " + source, async ({ page }) => {
+    await mockAndroidActivity(page)
+    const { sockets, errors } = await openForm(page, true)
+    const file = await image(page)
+    await page.evaluate(source => {
+      const usage = { active: 0, ready: false, released: 0 }
+      Reflect.set(window, "photoUsage", usage)
+      if (source === "bitmap" || source === "padded canvas") {
+        const create = window.createImageBitmap.bind(window)
+        Reflect.set(window, "createImageBitmap", async (file: File) => {
+          const bitmap = await create(file)
+          const close = bitmap.close.bind(bitmap)
+          usage.active++
+          bitmap.close = () => {
+            usage.active--
+            usage.released++
+            close()
+          }
+          return bitmap
+        })
+      } else {
+        Reflect.set(window, "createImageBitmap", undefined)
+        const create = URL.createObjectURL.bind(URL), revoke = URL.revokeObjectURL.bind(URL)
+        const photos = new Set<string>()
+        URL.createObjectURL = data => {
+          const url = create(data)
+          if (data instanceof File) { photos.add(url); usage.active++ }
+          return url
+        }
+        URL.revokeObjectURL = url => {
+          if (photos.has(url)) { usage.active--; usage.released++ }
+          revoke(url)
+        }
+        if (source === "pending image") {
+          const src = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src")!
+          Object.defineProperty(HTMLImageElement.prototype, "src", {
+            ...src, set(value: string) {
+              if (photos.has(value)) usage.ready = true
+              else src.set!.call(this, value)
+            },
+          })
+        }
+      }
+      Reflect.set(window, "BarcodeDetector", class {
+        async detect(image: ImageBitmapSource) {
+          if (source === "padded canvas" && !(image instanceof HTMLCanvasElement)) return []
+          usage.ready = true
+          return new Promise(resolve => {
+            Reflect.set(window, "completeDetection", () => resolve([{ rawValue: "http://127.0.0.1:7799/#t=stale" }]))
+          })
+        }
+      })
+    }, source)
+    await page.locator('[data-cw-id="pi-qr-album-input"]').setInputFiles(file)
+    await page.waitForFunction(() => Reflect.get(window, "photoUsage").ready)
+    const stats = () => page.evaluate(() => Reflect.get(window, "photoUsage"))
+    expect(await stats()).toMatchObject({ active: 1, released: 0 })
+    await setActive(page, false)
+    await expect.poll(stats).toMatchObject({ active: 0, released: 1 })
+    await page.getByLabel("Viewer token", { exact: true }).fill("manual")
+    await page.evaluate(() => Reflect.get(window, "completeDetection")?.())
+    await setActive(page, true)
+    await expect(page.getByLabel("Viewer token", { exact: true })).toHaveValue("manual")
+    expect(await stats()).toMatchObject({ active: 0, released: 1 })
+    expect(sockets).toEqual([])
+    expect(errors).toEqual([])
+  })
+}
+
+test("closing a frozen camera releases its track even if the WebView cannot cancel the next frame", async ({ page }) => {
+  await mockAndroidActivity(page)
+  await page.clock.install()
+  const { sockets, errors } = await openForm(page, true)
+  await image(page, false, true)
+  await page.evaluate(() => {
+    Reflect.set(window, "BarcodeDetector", class { async detect() { return [] } })
+    HTMLVideoElement.prototype.requestVideoFrameCallback = () => {
+      Reflect.set(window, "waitingForFrame", true)
+      return 123
+    }
+    HTMLVideoElement.prototype.cancelVideoFrameCallback = () => { throw new DOMException("Unavailable", "NotSupportedError") }
+  })
+  await page.locator('[data-cw-id="pi-login-scan-qr"]').click()
+  await page.locator('[data-cw-id="pi-qr-source-camera"]').click()
+  await page.waitForFunction(() => (document.querySelector("video")?.readyState ?? 0) >= 2)
+  await page.clock.runFor(1100)
+  expect(await page.evaluate(() => Reflect.get(window, "waitingForFrame"))).toBe(true)
+  await page.getByRole("button", { name: "Close scanner" }).click()
+  await expect.poll(() => page.evaluate(() => Reflect.get(window, "testCamera").readyState)).toBe("ended")
+  await expect(page.getByRole("button", { name: "Scan QR", exact: true })).toBeVisible()
   expect(sockets).toEqual([])
   expect(errors).toEqual([])
 })

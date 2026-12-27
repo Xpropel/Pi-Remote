@@ -98,6 +98,22 @@ function hasLightMargin(ctx: CanvasRenderingContext2D, pad: number) {
     light(pad, pad, edge, h) && light(pad + w - edge, pad, edge, h)
 }
 
+// Native image loading and detection can remain pending while the app
+// is suspended. Let the owner release the URL, bitmap and canvas now.
+// A late fulfillment or rejection stays attached to the original attempt.
+async function whileActive<T>(work: Promise<T>, signal?: AbortSignal): Promise<T | null> {
+  if (!signal) return work
+  let cancel!: () => void
+  const stopped = new Promise<null>(resolve => { cancel = () => resolve(null) })
+  if (signal.aborted) cancel()
+  else signal.addEventListener("abort", cancel, { once: true })
+  try {
+    return await Promise.race([work, stopped])
+  } finally {
+    signal.removeEventListener("abort", cancel)
+  }
+}
+
 /**
  * Decode a QR code from an image source using native BarcodeDetector first,
  * then multi-pass offline `jsqr` with quiet-zone padding and both normal & inverted polarity
@@ -114,8 +130,8 @@ export async function decodeQrFromImageSource(
   const detector = createBarcodeDetector()
   if (detector) {
     try {
-      const hits = await detector.detect(source)
-      if (signal?.aborted) return null
+      const hits = await whileActive(detector.detect(source), signal)
+      if (!hits || signal?.aborted) return null
       const direct = hits.find((h) => h.rawValue)?.rawValue?.trim()
       if (direct) return direct
     } catch {
@@ -148,8 +164,8 @@ export async function decodeQrFromImageSource(
       // need to start the worker or fetch the JavaScript decoder.
       if (detector && pass === full) {
         try {
-          const hits = await detector.detect(canvas)
-          if (signal?.aborted) return null
+          const hits = await whileActive(detector.detect(canvas), signal)
+          if (!hits || signal?.aborted) return null
           const val = hits.find((h) => h.rawValue)?.rawValue?.trim()
           if (val) return val
         } catch {
@@ -177,21 +193,8 @@ export async function decodeQrFromImageSource(
   } finally {
     signal?.removeEventListener("abort", decoder.dispose)
     decoder.dispose()
+    canvas.width = canvas.height = 0
   }
-}
-
-function loadHtmlImageFromFile(file: File): Promise<{ img: HTMLImageElement; cleanup: () => void }> {
-  return new Promise((resolve, reject) => {
-    const url = URL.createObjectURL(file)
-    const img = new Image()
-    const cleanup = () => URL.revokeObjectURL(url)
-    img.onload = () => resolve({ img, cleanup })
-    img.onerror = () => {
-      cleanup()
-      reject(new Error("Failed to load image"))
-    }
-    img.src = url
-  })
 }
 
 /**
@@ -218,11 +221,20 @@ export async function decodeQrFromImageFile(file: File, signal?: AbortSignal): P
   }
   if (signal?.aborted) return null
   try {
-    const { img, cleanup } = await loadHtmlImageFromFile(file)
+    const img = new Image()
+    const url = URL.createObjectURL(file)
     try {
+      const loaded = new Promise<boolean>(resolve => {
+        img.onload = () => resolve(true)
+        img.onerror = () => resolve(false)
+        img.src = url
+      })
+      if (!await whileActive(loaded, signal) || signal?.aborted) return null
       return await decodeQrFromImageSource(img, img.naturalWidth || img.width, img.naturalHeight || img.height, signal)
     } finally {
-      cleanup()
+      img.onload = img.onerror = null
+      URL.revokeObjectURL(url)
+      img.removeAttribute("src")
     }
   } catch {
     return null
