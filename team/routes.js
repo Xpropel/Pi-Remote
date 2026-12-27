@@ -145,7 +145,11 @@ function notify({ live, operation, outcome, actor, params, body }, data) {
       return live.pump(outcome.project);
     }
     case "submitTask": {
-      live.change(outcome.project, "tasks", { member: actor.id, review: data.state === "approval" });
+      // Revisions and resubmissions also retire an existing task. Only
+      // a standalone insertion leaves every previously read task intact.
+      live.change(outcome.project, "tasks", {
+        member: actor.id, review: data.state === "approval", addedOnly: !body.retryOf && !body.replacePending,
+      });
       if (data.state === "queued") live.pump(outcome.project);
       return;
     }

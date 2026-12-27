@@ -425,6 +425,7 @@ class TeamLive {
       if (resource === "tasks" && !tasks) return;
       if (resource === "files" && !permits(actor.bits, "files")) return;
       const frame = { type: "change", resource, projectId };
+      if (resource === "tasks" && audience.addedOnly) frame.addedOnly = true;
       if (resource === "messages" || resource === "removed") {
         frame.threadId = audience.thread;
         frame.tasks = tasks;

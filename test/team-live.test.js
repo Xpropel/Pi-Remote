@@ -56,7 +56,11 @@ test("project subscriptions separate public messages, private tasks and administ
   assert.deepEqual(await f.owner.start(p.id, creation), sibling);
   const pending = { message: "For review only", operationId: opaqueId() };
   const task = await writer.submit(thread.id, pending);
-  for (const viewer of [reviews, author]) assert.equal((await viewer.wait("change")).resource, "tasks");
+  for (const viewer of [reviews, author]) {
+    const { seq, ...change } = await viewer.wait("change");
+    assert(seq > 0);
+    assert.deepEqual(change, { type: "change", resource: "tasks", projectId: p.id, addedOnly: true });
+  }
   assert.deepEqual(await writer.submit(thread.id, pending), task);
   assert.equal((await reader.summary(p.id)).total, 0);
   await reader.call("tasks/" + task.id, null, 404);
@@ -64,7 +68,11 @@ test("project subscriptions separate public messages, private tasks and administ
   const approval = { action: "approve", operationId: opaqueId() };
   await reviewer.decide(task.id, approval);
   await reviewer.call("tasks/" + task.id, null, 404);
-  for (const viewer of [reviews, author]) assert.equal((await viewer.wait("change")).resource, "tasks");
+  for (const viewer of [reviews, author]) {
+    const { seq, ...change } = await viewer.wait("change");
+    assert(seq > 0);
+    assert.deepEqual(change, { type: "change", resource: "tasks", projectId: p.id });
+  }
   const run = await claim(worker, task.id);
   assert.equal(run.message, pending.message);
   for (const viewer of participants) {
@@ -623,6 +631,33 @@ test("a large broadcast stays a single JSON text frame for every watch and canno
   assert(!viewers[0].frames.some(frame => frame.type === "progress"));
   worker.send({ type: "result", state: "done", text: "Complete", taskId: task.id });
   assert.equal((await worker.wait("settled")).disposition, "committed");
+});
+
+test("only an independent submission can leave a pinned status current", async t => {
+  const f = await service(t);
+  const p = await f.project("Actions", true);
+  const th = await f.owner.start(p.id, { title: "Queued" });
+  const writer = await participant(f, p, "Author", 3);
+  const reviewer = await participant(f, p, "Reviewer", 35);
+  const peer = await f.connect(reviewer.session);
+  await peer.watch(p.id);
+  const changed = async addedOnly => {
+    const { seq, ...frame } = await peer.wait("change");
+    assert(seq > 0);
+    assert.deepEqual(frame, { type: "change", resource: "tasks", projectId: p.id, ...(addedOnly ? { addedOnly } : {}) });
+  };
+  const draft = await writer.submit(th.id, { message: "First" });
+  await changed(true);
+  const revised = await writer.submit(th.id, {
+    message: "New approval", replacePending: { taskId: draft.id, taskRevision: draft.revision },
+  });
+  await changed(false);
+  const rejected = await reviewer.decide(revised.id, { action: "reject" });
+  await changed(false);
+  await writer.submit(th.id, {
+    message: "Retry", retryOf: { taskId: revised.id, taskRevision: rejected.revision },
+  });
+  await changed(false);
 });
 
 test("a new review refreshes the eligible home page without disclosing a project, task, thread or author", async t => {

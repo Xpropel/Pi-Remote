@@ -595,13 +595,13 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
   // unchanged operation ID is the only way to recover its receipt safely.
   const uncertain = !!draft.operationId && !busy
   const status = useTeamData(client, retry && !draft.operationId && ready
-    ? client.resource("task", { taskId: retry.taskId }) : undefined, channel.tasks)
+    ? client.resource("task", { taskId: retry.taskId }) : undefined, channel.taskStatus)
   const row = status.data
   const matched = !!retry && row?.threadId === path && row.projectId === project.id &&
     row.revision === retry.taskRevision && (retry.replacePending
       ? row.state === retry.replacePending && row.dispatched === null
       : historyStates.some(state => state === row.state))
-  const authorized = !retry || (ready && (uncertain || (matched && !status.error && status.generation === channel.tasks)))
+  const authorized = !retry || (ready && (uncertain || (matched && !status.error && status.generation === channel.taskStatus)))
   const times = scheduled && due ? localScheduleTimes(due) : []
   const instant = fixedDue ?? (times.length === 1 ? times[0] : times.find(at => String(at) === occurrence))
   const [issue, report] = useState<{ source?: string; problem: TeamProblem; limit?: boolean }>()

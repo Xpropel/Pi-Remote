@@ -101,7 +101,7 @@ export function useTeamData<T>(
 }
 
 type Selection = { project: string; thread: string; admin: boolean; devices: boolean }
-const initial = { home: 0, project: 0, files: 0, directory: 0, workers: 0, workload: 0, audit: 0, threads: 0, tasks: 0, messages: 0, logins: 0 }
+const initial = { home: 0, project: 0, files: 0, directory: 0, workers: 0, workload: 0, audit: 0, threads: 0, tasks: 0, taskStatus: 0, messages: 0, logins: 0 }
 type Revision = keyof typeof initial
 const all = Object.keys(initial) as Revision[]
 
@@ -152,7 +152,7 @@ export function useTeamChannel(
     all.forEach(key => dirty.current.add(key))
     flush()
   }, [flush])
-  const changed = useCallback((id: string, resource: Change["resource"], session?: string, tasks = true) => {
+  const changed = useCallback((id: string, resource: Change["resource"], session?: string, tasks = true, addedOnly = false) => {
     const keys = dirty.current
     const active = selection.current
     if (resource === "removed" && session) {
@@ -177,10 +177,19 @@ export function useTeamChannel(
         flush()
         return
       }
-      if (resource === "project" || resource === "threads" || resource === "tasks") keys.add(resource)
+      // A new, independent submission shifts pages and counts but cannot
+      // supersede a pinned review. Any other task change in the same batch
+      // still invalidates that review, even if the latest event was an add.
+      if (resource === "tasks") {
+        keys.add("tasks")
+        if (!addedOnly) keys.add("taskStatus")
+      } else if (resource === "project" || resource === "threads") keys.add(resource)
       else {
         keys.add("threads")
-        if (tasks) keys.add("tasks")
+        if (tasks) {
+          keys.add("tasks")
+          keys.add("taskStatus")
+        }
         if (resource === "messages" && session === active.thread) {
           // Start the active transcript read without waiting for a workspace
           // render. A burst during that read still produces one follow-up.
@@ -294,7 +303,8 @@ export function useTeamChannel(
             if (frame.revoked && frame.projectId === active.project) flush()
           } else if (frame.type === "change") {
             changed("projectId" in frame ? frame.projectId : "", frame.resource,
-              "threadId" in frame ? frame.threadId : undefined, "tasks" in frame ? frame.tasks : true)
+              "threadId" in frame ? frame.threadId : undefined, "tasks" in frame ? frame.tasks : true,
+              frame.resource === "tasks" && frame.addedOnly)
             if (frame.resource === "removed") {
               if (frame.threadId === active.thread) flush()
               removed(frame.threadId)

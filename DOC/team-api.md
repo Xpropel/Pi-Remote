@@ -394,6 +394,8 @@ The remaining `change.resource` values are `projects`, `project`, `files`, `thre
 
 A `files` change goes to viewers subscribed to this project with file access. It includes only the project ID alongside the event metadata. Immediately hide stale file text and cancel pending file and project reads. Fetch `GET projects/{projectId}` again. Reject responses from before the change, including when multiple changes arrive during a slow read. An unchanged file keeps its ID. If the name now points to another ID, offer a fresh read. Do the same access check after reconnection.
 
+For `resource: "tasks"`, the optional flag `addedOnly: true` means a new submission left all existing tasks unchanged. Refresh the summary and visible lists. An open task can keep its verified status. Without this flag, recheck the open task as well. A replacement, resubmission or decision always requires that check. When grouping notifications, keep any pending status check. A reconnect still requires a fresh read. This hint carries no task, member or session identifier and grants no permission to act.
+
 A new or withdrawn review can trigger `projects` for eligible home subscriptions. This event carries no project or task identifiers. A change in whether an author has another reviewer triggers `project` for affected open projects.
 
 ## Enroll and operate a worker

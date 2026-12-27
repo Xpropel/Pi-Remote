@@ -176,13 +176,13 @@ type Detail = { prompt?: Prompt; explain: boolean; error?: string; retry: () => 
 
 // A long request can move off its original page while someone reads it.
 // Fetch its body once. Recheck this task's small status document on each
-// invalidation. Neither pagination nor other submissions can replace it.
+// change that can affect an existing task. New submissions only move the list.
 function TaskDetail({ item, client, channel, project, open, close, explain }: TaskProps & {
   item: Pending; explain: boolean; close: () => void
 }) {
   const [attempt, retry] = useState(0)
   const task = { taskId: item.id }
-  const status = useTeamData(client, client.resource("task", task), channel.tasks + attempt, {
+  const status = useTeamData(client, client.resource("task", task), channel.taskStatus + attempt, {
     onData: current => { if (current.state !== item.state || current.revision !== item.revision) close() },
     onMissing: close,
   })
@@ -205,7 +205,7 @@ function TaskDetail({ item, client, channel, project, open, close, explain }: Ta
   const current = !error && !!row && row.revision === item.revision && row.state === item.state && !!matches
   return (
     <TaskCard client={client} project={project} open={open} item={item}
-      current={channel.connected && current && status.generation === channel.tasks + attempt}
+      current={channel.connected && current && status.generation === channel.taskStatus + attempt}
       detail={{ prompt: current ? payload : undefined, explain, error, retry: () => retry(n => n + 1) }}
       refresh={() => channel.changed(project.id, "tasks")} completed={close} />
   )

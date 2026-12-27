@@ -2687,6 +2687,57 @@ test("the project access sheet refuses a stale edit when a member starts a job e
   await noCredentials(page)
 })
 
+for (const replace of [false, true]) {
+  test("a pinned decision already pressed " + (replace ? "stops on replacement" : "survives an unrelated submission"),
+    async ({ page }) => {
+      const f = await setup()
+      const p = await f.project("Review workspace", true)
+      const user = await f.member("Writer")
+      await f.owner.edit(user.member.id, { [p.id]: 3 })
+      const writer = await f.login(user.key)
+      const thread = await f.owner.start(p.id, { title: "Launch" })
+      const item = await writer.submit(thread.id, { message: "First request" })
+      await page.setViewportSize({ width: 360, height: 740 })
+      await page.goto(f.base)
+      await login(page, f.owner.key)
+      await page.getByRole("button", { name: /Review workspace/ }).click()
+      await page.getByRole("button", { name: /Tasks 1/ }).click()
+      await confirm(page, "Add a reason")
+      await field(page, "Rejection reason").fill("Clarify the date")
+      const reject = button(page, "Reject")
+      await expect(reject).toBeEnabled()
+      const resource = f.api + "tasks/" + item.id
+      const counts = { status: 0, decisions: 0 }
+      page.on("request", req => {
+        if (req.url() === resource) counts.status++
+        if (req.url() === resource + "/decisions") counts.decisions++
+      })
+      const gate = await holdTeamRead(page, resource)
+      try {
+        await reject.hover()
+        await page.mouse.down()
+        await writer.submit(thread.id, {
+          message: "Second request",
+          ...(replace ? { replacePending: { taskId: item.id, taskRevision: item.revision } } : {}),
+        })
+        if (replace) {
+          await expect.poll(() => counts.status).toBe(1)
+          await expect(reject).toBeDisabled()
+          await expect(dialog(page)).not.toContainText("First request")
+        } else await expect(dialog(page)).toContainText("Review requests · 2")
+        await page.mouse.up()
+        if (!replace) {
+          await expect.poll(() => counts.decisions).toBe(1)
+          expect(counts.status).toBe(0)
+        }
+      } finally { gate.resume() }
+      await expect(dialog(page)).toContainText("Second request")
+      await expect(dialog(page)).toContainText("Review requests · 1")
+      expect(counts.decisions).toBe(replace ? 0 : 1)
+      if (!replace) expect((await writer.call("tasks/" + item.id)).state).toBe("rejected")
+    })
+}
+
 test("a reviewer can send a private reason from a pinned task even after other submissions move it off the page", async ({ page, browser }) => {
   const f = await setup()
   const p = await f.project("Feedback", true)
