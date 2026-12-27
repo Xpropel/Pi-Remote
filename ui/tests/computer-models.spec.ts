@@ -105,6 +105,21 @@ for (const phone of [false, true]) {
         const edit = local.locator("[data-model-id]").nth(50).getByRole("button", { name: "Edit" })
         await expect(edit).toBeFocused()
         await expect(edit).toBeInViewport({ ratio: 1 })
+        // Changing a row from the first page must keep a later page's
+        // choice, even after a navigation search refreshes the shell.
+        const level = (id: string) => local.getByRole("combobox", { name: "Thinking level for " + id })
+        await level("model-80").selectOption("high")
+        await expect.poll(() => host.profile().modelThinkingLevels).toEqual({ "local/model-80": "high" })
+        await expect(level("model-01")).toBeEnabled()
+        const rail = page.getByRole("searchbox", { name: "Search settings" })
+        await rail.fill("model")
+        await rail.press("Escape")
+        await level("model-01").selectOption("medium")
+        await expect.poll(() => host.profile().modelThinkingLevels).toEqual({
+          "local/model-80": "high", "local/model-01": "medium",
+        })
+        await expect(level("model-80")).toHaveValue("high")
+        expect(count("profile.update")).toBe(2)
       }
       expect(count("models.list")).toBe(2)
       const filter = local.getByRole("searchbox", { name: "Search models" })

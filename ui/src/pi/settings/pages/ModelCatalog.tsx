@@ -1,10 +1,11 @@
-import { useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react"
+import { memo, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react"
 import { ChevronDown, ChevronRight, Plus, RefreshCw, Search } from "lucide-react"
 import { ProviderIcon } from "@/components/pi/composer/ProviderIcon"
-import { t, tpl } from "../../../i18n/index.ts"
+import { getLanguage, t, tpl } from "../../../i18n/index.ts"
 import type { CatalogModel, ModelsData, ProviderInfo } from "../../../relay/data/contract.generated.ts"
 import type { CatalogEdit } from "../../../relay/data/computerModels.ts"
 import { errorCode } from "../../../relay/devices.ts"
+import { useCommittedCallback } from "../../hooks/useCommittedCallback.ts"
 import { ModelConfigModal, ProviderConfigModal, ProviderModelsFetchModal, SettingsModal } from "../ConfigModals.tsx"
 import { focusBoundary } from "../dialogFocus.ts"
 import { useSettings } from "../useSettings.ts"
@@ -236,6 +237,50 @@ type DetailProps = Settings & {
   refresh: () => void
 }
 
+type ModelRowProps = {
+  item: CatalogModel
+  language: ReturnType<typeof getLanguage>
+  checked: boolean
+  level: string
+  canEdit: boolean
+  canWrite: boolean
+  edit: (item: CatalogModel) => void
+  setLevel: (key: string, level: string) => void
+  select: (key: string, on: boolean) => void
+}
+
+// Appending a page keeps the preceding model objects intact. Reuse their
+// controls across appends, navigation searches and unrelated dialog edits.
+const ModelRow = memo(function ModelRow({
+  item, language, checked, level, canEdit, canWrite, edit, setLevel, select,
+}: ModelRowProps) {
+  const key = item.provider + "/" + item.id
+  return (
+    <div className="catalog-model" data-model-id={item.id}>
+      <div className="catalog-title">
+        <strong>{item.name || item.id}</strong>
+        {item.name && item.name !== item.id && <small>{item.id}</small>}
+      </div>
+      <div className="catalog-actions">
+        {item.editable && <button type="button" className="catalog-btn" disabled={!canEdit}
+          onClick={() => edit(item)}>{t("Edit", [], language)}</button>}
+        <select aria-label={t("Thinking level for {0}", [item.id], language)} disabled={!canWrite}
+          value={level} onChange={event => setLevel(key, event.target.value)}>
+          <option value="">{t("Default", [], language)}</option>
+          {MODEL_THINKING_LEVELS.map(option => (
+            <option key={option} disabled={item.thinkingLevels && !item.thinkingLevels.includes(option)}>{option}</option>
+          ))}
+        </select>
+        <label className="catalog-toggle">
+          <input type="checkbox" role="switch" aria-label={t("Enable {0}", [item.id], language)} checked={checked}
+            disabled={!canWrite || (!checked && !item.available)}
+            onChange={event => select(key, event.target.checked)} />
+        </label>
+      </div>
+    </div>
+  )
+})
+
 function ProviderDetail({ source, revision, provider, data, canEdit, open, writer, configured, thinking, refresh }: DetailProps) {
   const catalog = data.page?.models ?? []
   const stale = !!data.page && data.page.revision !== revision
@@ -243,7 +288,17 @@ function ProviderDetail({ source, revision, provider, data, canEdit, open, write
   const [error, setError] = useState("")
   const request = useRef<AbortController | null>(null)
   useLayoutEffect(() => () => request.current?.abort(), [source])
-  const select = async (key: string, on: boolean) => {
+  const language = getLanguage()
+  const enabled = useMemo(() => configured && new Set(configured), [configured])
+  // Existing rows must act on the latest catalog and whole-profile maps.
+  const edit = useCommittedCallback((item: CatalogModel) => open({ kind: "model", provider, initial: item, catalog }))
+  const setLevel = useCommittedCallback((key: string, value: string) => {
+    const next = { ...thinking }
+    if (value) next[key] = value
+    else delete next[key]
+    void writer.save("modelThinkingLevels", modelThinkingLevelsPatch(next))
+  })
+  const select = useCommittedCallback(async (key: string, on: boolean) => {
     if (request.current || !writer.canWrite) return
     const controller = new AbortController()
     request.current = controller
@@ -267,7 +322,7 @@ function ProviderDetail({ source, revision, provider, data, canEdit, open, write
       request.current = null
       if (!controller.signal.aborted) setPending(false)
     }
-  }
+  })
   const canWrite = !pending && writer.canWrite && canEdit
   if (stale) return (
     <div className="catalog-alert" role="alert">
@@ -287,36 +342,9 @@ function ProviderDetail({ source, revision, provider, data, canEdit, open, write
       <Filter label={t("Search models")} data={data} />
       {catalog.map(item => {
         const key = item.provider + "/" + item.id
-        const checked = configured ? configured.includes(key) || configured.includes(item.id) : item.available
-        return (
-          <div className="catalog-model" key={key} data-model-id={item.id}>
-            <div className="catalog-title">
-              <strong>{item.name || item.id}</strong>
-              {item.name && item.name !== item.id && <small>{item.id}</small>}
-            </div>
-            <div className="catalog-actions">
-              {item.editable && <button type="button" className="catalog-btn" disabled={!canEdit}
-                onClick={() => open({ kind: "model", provider, initial: item, catalog })}>{t("Edit")}</button>}
-              <select aria-label={tpl`Thinking level for ${item.id}`} disabled={!canWrite}
-                value={thinking[key] ?? ""} onChange={event => {
-                  const next = { ...thinking }
-                  if (event.target.value) next[key] = event.target.value
-                  else delete next[key]
-                  void writer.save("modelThinkingLevels", modelThinkingLevelsPatch(next))
-                }}>
-                <option value="">{t("Default")}</option>
-                {MODEL_THINKING_LEVELS.map(level => (
-                  <option key={level} disabled={item.thinkingLevels && !item.thinkingLevels.includes(level)}>{level}</option>
-                ))}
-              </select>
-              <label className="catalog-toggle">
-                <input type="checkbox" role="switch" aria-label={tpl`Enable ${item.id}`} checked={checked}
-                  disabled={!canWrite || (!checked && !item.available)}
-                  onChange={event => void select(key, event.target.checked)} />
-              </label>
-            </div>
-          </div>
-        )
+        const checked = enabled ? enabled.has(key) || enabled.has(item.id) : item.available
+        return <ModelRow key={key} item={item} language={language} checked={checked} level={thinking[key] ?? ""}
+          canEdit={canEdit} canWrite={canWrite} edit={edit} setLevel={setLevel} select={select} />
       })}
       {error && <p className="catalog-alert" role="alert">{error}</p>}
       <PageStatus data={data} />
