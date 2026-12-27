@@ -3,9 +3,9 @@ import { liveMessageCount, liveContextUsage, liveSessionUsage, requestLiveUsage 
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { EXT_VERSION, IMAGE_RETURN_MAX_CHARS, IMMEDIATE_COMMANDS, RPC_UNSUPPORTED, RemoteError, platformId, remoteErrorCode } from "./constants";
-import { attachDiagState, caseInsensitivePaths, currentPiVersion, diagRecentErrors, fileReadContext, log, readFileInRoot, readLogTail, realDir, redactDiagText, recordDiagError } from "./diag";
+import { attachDiagState, caseInsensitivePaths, currentPiVersion, deviceIdentity, diagRecentErrors, fileReadContext, log, readFileInRoot, readLogTail, realDir, redactDiagText, recordDiagError } from "./diag";
 import { BASH_COMMAND_MAX_CHARS, BASH_CONTEXT_MAX_CHARS, BASH_RESULT_MAX_CHARS, addressEntryImages, addressMessageImages, availableThinkingLevels, entryAddressableBlocks, extractMessages, mirrorMessages, shrinkDeep, shrinkEntryDeep, toModel } from "./event-projection";
-import { canShareSession, manifestProjectDirs, previewTarget } from "./session-files";
+import { canShareSession, checkSessionBinding, manifestProjectDirs, previewTarget } from "./session-files";
 import { previewReply } from "./read-file";
 import { encryptTextCt } from "./crypto";
 import { openRoomCommand, roomCommandContext, roomRequiresSealing, sealRoomResult } from "./room-commands";
@@ -15,14 +15,17 @@ import { isIdleKillManaged } from "./bridge-sync";
 /* ---------- Remote commands: read-only run immediately, others serialize; timeout follows relay timeoutMs ---------- */
 export function bridgeRunCommand(bridge: any, msg: any) {
   const id = msg.id;
-  const room = msg.room ? String(msg.room) : bridge.roomId;
+  const room = typeof msg.room === "string" && msg.room ? msg.room : bridge.roomId;
   const command = String(msg.command || "");
   const args = msg.args && typeof msg.args === "object" ? msg.args : {};
   // Command sent to an old room during a session switch window: running it on the new session would mutate the wrong target
   const sending = command === "prompt" || command === "steer" || command === "follow_up";
+  const wrongDevice = () => msg.deviceId !== undefined &&
+    (!msg.deviceId || msg.deviceId !== (bridge.deviceKey?.deviceId || deviceIdentity().deviceId));
   if (sending && (typeof id !== "string" || !id || id.length > 128 || !id.trim())) return;
   if (((sending || command === "abort") && (!bridge.roomId || msg.room !== bridge.roomId)) ||
-      (msg.room && String(msg.room) !== bridge.roomId)) {
+      (msg.room !== undefined && msg.room !== bridge.roomId) ||
+      wrongDevice() || !checkSessionBinding(bridge)) {
     bridge.sendResult(room, id, false, null, "The target session changed before the command could run", "session_switched");
     return;
   }
@@ -40,6 +43,9 @@ export function bridgeRunCommand(bridge: any, msg: any) {
     return;
   }
   const gen = bridge.gen;
+  const session = bridge.sessionRevision;
+  const switched = () => session !== bridge.sessionRevision || room !== bridge.roomId ||
+    wrongDevice() || !checkSessionBinding(bridge);
   let context;
   try {
     context = roomCommandContext(bridge, msg, room, command);
@@ -67,11 +73,9 @@ export function bridgeRunCommand(bridge: any, msg: any) {
       return rejectBoth(new RemoteError("queue_timeout", "Queue timed out: earlier commands took too long, so " + command + " was not executed"));
     }
     // Session may have switched while waiting in queue: running on the new session mutates the wrong target and replies to the old room
-    if (msg.room && bridge.roomId && String(msg.room) !== bridge.roomId) {
-      return rejectBoth(new RemoteError("session_switched", "Target session changed (current session: " + bridge.roomId + "); command was not executed"));
-    }
     const exec = Promise.resolve().then(() => {
-      if (room !== bridge.roomId || bridge.ws !== socket || bridge.shareBlocked || access !== (bridge.shareGeneration || 0) ||
+      if (switched()) throw new RemoteError("session_switched", "Target session changed before the command could run.");
+      if (bridge.ws !== socket || bridge.shareBlocked || access !== (bridge.shareGeneration || 0) ||
           !canShareSession(bridge)) {
         throw new RemoteError("session_switched", "The connection or sharing policy changed before the command could run.");
       }
@@ -101,14 +105,20 @@ export function bridgeRunCommand(bridge: any, msg: any) {
     bridge.cmdQueue = chained.then((x) => x.settled, () => undefined);
   }
   const current = () => !bridge.shareBlocked && bridge.ws === socket && access === (bridge.shareGeneration || 0);
+  // Session-changing commands deliberately return to their source room.
+  // Read replies must still belong to the exact binding that requested them.
+  const read = command.startsWith("get_") || command === "export_session" || command === "queue_get";
+  const staleRead = () => read && (gen !== bridge.gen || switched());
   const fail = (e: any) => {
     if (!current()) return;
+    if (staleRead()) e = new RemoteError("session_switched");
     const detail = context || roomRequiresSealing(bridge, room) ? undefined : String((e && e.message) || e);
     bridge.sendResult(room, id, false, null, detail, remoteErrorCode(e));
   };
   p.then(data => {
     if (!current()) return;
     try {
+      if (staleRead()) throw new RemoteError("session_switched");
       if (!context && roomCommandContext(bridge, msg, room, command)) throw new RemoteError("session_switched");
       bridge.sendResult(room, id, true, context ? sealRoomResult(context, data) : data);
     } catch (e) { fail(e); }

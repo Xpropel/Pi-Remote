@@ -456,6 +456,41 @@ const lastQueue = (sent) => {
   return all[all.length - 1];
 };
 
+for (const transition of ["turn end", "interrupt wait", "return before flush"]) {
+  test("a pending remote turn cannot cross a Pi manager handoff during " + transition, async () => {
+    const { bridge, delivered, sent, setIdle } = wiredBusy();
+    let active = bridge.roomId;
+    bridge.ctx.sessionManager = { getSessionId: () => active };
+    try {
+      const { queueId } = await bridge.cmdSendLike("steer", { message: "first session", cid: "waiting" });
+      assert.equal(Object.hasOwn(lastQueue(sent).items[0], "sessionRevision"), false);
+      if (transition === "interrupt wait") {
+        const gate = Promise.withResolvers();
+        bridge.ctx.abort = () => gate.promise;
+        const attempt = bridge.cmdQueueSend({ id: queueId });
+        active = "next-session";
+        setIdle(true);
+        gate.resolve();
+        await assert.rejects(attempt, { code: "session_switched" });
+      } else {
+        active = "next-session";
+        if (transition === "return before flush") {
+          bridge.forward({ type: "turn_start" });
+          active = bridge.roomId;
+        }
+        bridge.flushRemoteQueue("turn_end");
+      }
+      assert.equal(delivered.length, 0);
+      assert.equal(bridge.pendingDeliveries.length, 0);
+      assert.equal(bridge.remoteQueue[0].status, "failed");
+      assert.equal(bridge.remoteQueue[0].code, "session_switched");
+      const failed = events(sent, "remote_message_failed").filter(event => event.cid === "waiting");
+      assert.equal(failed.length, 1);
+      assert.equal(failed[0].code, "session_switched");
+    } finally { quiet(bridge); }
+  });
+}
+
 test("message retries with the same cid survive socket replacement without duplicating a queue item or injection", async () => {
   const { bridge, delivered, setIdle } = wiredBusy();
   try {
@@ -1305,6 +1340,7 @@ test("Track1A: fork position (before/at), turn-1 before uses newSession, get_for
   let newSessionCalls = [];
   let activeId = "s-orig";
   let activeFile = "/tmp/s-orig.jsonl";
+  bridge.roomId = activeId;
   const allEntries = [
     { id: "u1", parentId: null, type: "message", message: { role: "user", content: [{ type: "text", text: "First question" }] } },
     { id: "a1", parentId: "u1", type: "message", message: { role: "assistant", content: [{ type: "text", text: "First answer" }] } },
@@ -1316,7 +1352,7 @@ test("Track1A: fork position (before/at), turn-1 before uses newSession, get_for
   bridge.ctx = {
     isIdle: () => true,
     sessionManager: {
-      sessionId: activeId,
+      get sessionId() { return activeId; },
       cwd: "/tmp/proj",
       getSessionId: () => activeId,
       getSessionFile: () => activeFile,
@@ -1347,6 +1383,7 @@ test("Track1A: fork position (before/at), turn-1 before uses newSession, get_for
   assert.equal(branchCalls.at(-1), "a1");
   assert.equal(beforeU2.text, "Second question");
   assert.equal(beforeU2.sessionId, "s-branched-a1");
+  assert.equal(bridge.roomId, beforeU2.sessionId);
   assert.equal(bridge.sessionContextDirty, true, "bindSession inside runSessionOp does not clear sessionContextDirty");
 
   // u2 explicit at -> stops at u2 without returning text.

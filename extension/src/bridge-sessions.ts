@@ -6,7 +6,7 @@ import { attachDiagState, deviceIdentity, log, readFdBytes } from "./diag";
 import { setWindowControl, stopAttachWindow } from "./auto-online";
 import { msgText } from "./event-projection";
 import { modelPreferences } from "./config-bridge";
-import { canShareSession, previewTarget, readSessionHeaderLine, sessionIdFromPath, sessionProjects } from "./session-files";
+import { canShareSession, checkSessionBinding, previewTarget, readSessionHeaderLine, sessionIdFromPath, sessionProjects } from "./session-files";
 import { sessionProjectKey } from "./config-io";
 import { sessionFileStamp, sessionContentTag, sessionFileRevision } from "./read-file";
 
@@ -427,6 +427,7 @@ export async function bridgeRunSessionOp(bridge: any, kind: string, args: any, c
   const sm: any = bridge.ctx && bridge.ctx.sessionManager;
   if (!sm) throw new RemoteError("not_ready", "Current context is unavailable (runtime may be stale). Please try again.");
   const access = bridge.shareGeneration || 0;
+  const session = bridge.sessionRevision;
   const socket = bridge.ws;
   const room = bridge.roomId;
   const generation = bridge.gen;
@@ -453,6 +454,7 @@ export async function bridgeRunSessionOp(bridge: any, kind: string, args: any, c
   }
   const assertCurrent = () => {
     if (generation !== bridge.gen || sm !== bridge.ctx?.sessionManager || room !== bridge.roomId || (!commandCtx && (socket !== bridge.ws ||
+        session !== bridge.sessionRevision || !checkSessionBinding(bridge) ||
         access !== (bridge.shareGeneration || 0) || !canShareSession(bridge)))) {
       throw new RemoteError("session_switched", "The target session is no longer shared.");
     }

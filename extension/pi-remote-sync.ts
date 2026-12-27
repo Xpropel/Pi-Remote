@@ -3953,6 +3953,8 @@ export type RemoteQueueItem = {
   /** The user's choice must still hold when a queued turn reaches Pi.
    * Never copied into remote_queue_state. */
   expectedSelection?: unknown;
+  /** Local room binding at enqueue time. Never sent to the relay. */
+  sessionRevision: number;
   /** Internal cancellation flag: already removed from queue, but cmdQueueSend may still hold this reference
    *  while awaiting abort and must never inject a canceled message. */
   canceled?: boolean;
@@ -5043,6 +5045,30 @@ export function sessionProjects(bridge: any, verdict?: any): Map<string, string>
     for (const key of projects.keys()) if (!requested.has(key)) projects.delete(key);
   }
   return projects;
+}
+
+/** Pi can switch its session manager before the new room is bound, for
+ * example while awaiting model selection. Never read or act on the new
+ * session for the old room. An observed mismatch also retires work queued
+ * before a switch that returns to the original room. */
+export function checkSessionBinding(bridge: any): boolean {
+  const room = bridge.roomId;
+  if (!room) return true;
+  try {
+    const sm = bridge.ctx?.sessionManager;
+    const direct = sm?.sessionId;
+    const current = sm?.getSessionId?.();
+    const header = sm?.getHeader?.()?.id;
+    if (direct || current || header) {
+      if ((!direct || direct === room) && (!current || current === room) && (!header || header === room)) return true;
+    } else {
+      // Once Pi has identified a room, losing that identity cannot
+      // authorize a different manager. Legacy bindings can use the file.
+      if (sm?.sessionFile === room || (!bridge.sessionRevision && typeof sm?.getSessionId !== "function")) return true;
+    }
+  } catch { /* A retired context can throw from any session getter. */ }
+  bridge.sessionRevision = (bridge.sessionRevision || 0) + 1;
+  return false;
 }
 
 /** Stop before room registration or a remote side effect, including work
@@ -9979,6 +10005,7 @@ export function bridgeBindSession(bridge: any, ctx: any, opts?: { preserveContex
     if (!opts?.preserveContextDirty && changed) {
       bridge.clearSessionContextDirty();
     }
+    if (changed || !bridge.sessionRevision) bridge.sessionRevision = (bridge.sessionRevision || 0) + 1;
     if (changed) {
       discardMigration(bridge, true);
       clearBranchProof(bridge);
@@ -10043,6 +10070,7 @@ export function bridgeBindSession(bridge: any, ctx: any, opts?: { preserveContex
 
 /** Mirror messages = current branch path (mirrorMessages); getter throws when runtime is stale */
 export function bridgeMirror(bridge: any, source?: { branch?: any[]; ids?: string[] }): any[] | null {
+  if (!checkSessionBinding(bridge)) return null;
   const sm = bridge.ctx && bridge.ctx.sessionManager;
   if (!sm || typeof sm.getBranch !== "function") return null;
   const entries = sm.getBranch() || [];
@@ -10058,7 +10086,7 @@ export function bridgeRequestSync(bridge: any, reason: string, register = false)
   // auth_result ok the relay has not accepted this connection (the
   // post-auth catch-up in onAuthSuccess re-registers the current room,
   // so nothing is lost by waiting).
-  if (!bridge.roomId || !bridge.connected || !bridge.authed || !canShareSession(bridge)) return;
+  if (!bridge.roomId || !bridge.connected || !bridge.authed || !checkSessionBinding(bridge) || !canShareSession(bridge)) return;
   if (!register && bridge.migrationTrailerSent && bridge.migrationPending) {
     bridge.migrationPending.needsSync = true;
     return;
@@ -10138,6 +10166,7 @@ export function bridgeAlignTail(bridge: any, L: any[], info: any, hashFn: (m: an
 }
 
 export function bridgeSyncSnapshot(bridge: any, info: any) {
+  if (!checkSessionBinding(bridge)) return;
   // The timeline and task list must describe the same branch. Keep the
   // array only for this one synchronous projection.
   const source: { branch?: any[] } = {};
@@ -10189,7 +10218,7 @@ export function bridgePushSnapshot(bridge: any, reason: string, pre?: any[], roo
     // Snapshots are business frames too: they wait for auth_result ok.
     // Every caller is reachable post-auth (post room_registered, relay
     // snapshot requests, the -- auth-gated -- requestSync fallback).
-    if (!bridge.authed || !canShareSession(bridge)) return;
+    if (!bridge.authed || !checkSessionBinding(bridge) || !canShareSession(bridge)) return;
     // Phase 4 gate A: a key_stale room has no key to seal a snapshot
     // with, and a plaintext snapshot must never be seeded into its
     // encrypted relay generation. Withhold it loudly -- the same stop
@@ -10497,7 +10526,7 @@ function bridgeTrackSyntheticRetry(bridge: any, event: any) {
 /** Event forwarding: preserves every event in order; payloads go through projectEvent and deltas coalesce via emitEvent.
  *  Never throws into pi's event loop. translate=false avoids recursion from session_compact_failed. */
 export function bridgeForward(bridge: any, event: any, translate = true) {
-  if (!event || !bridge.roomId) return;
+  if (!event || !bridge.roomId || !checkSessionBinding(bridge)) return;
   // Emit queue changes before this frame (matching pi's ordering). Skip queue_update to prevent recursion.
   if (event.type !== "queue_update") {
     try { bridge.syncOutboundQueue(event); } catch (e: any) { log("Outbound queue update failed:", event.type, e?.message); }
@@ -10677,7 +10706,8 @@ export function bridgeOnAuthSuccess(bridge: any) {
 }
 
 export function bridgeHandle(bridge: any, msg: any) {
-  if (bridge.shareBlocked || (["message", "dialog_answer"].includes(msg?.type) && !canShareSession(bridge))) return;
+  if (bridge.shareBlocked || (["message", "dialog_answer"].includes(msg?.type) &&
+      (!checkSessionBinding(bridge) || !canShareSession(bridge)))) return;
   if (!msg || typeof msg.type !== "string") return;
   if (msg.type === "auth_result") {
     bridge.clearAuthDeadline();
@@ -10829,7 +10859,7 @@ export function bridgeHandle(bridge: any, msg: any) {
     return;
   }
   if (msg.type === "room_registered") {
-    if (!bridge.roomId || String(msg.room) !== bridge.roomId) return;
+    if (!bridge.roomId || msg.room !== bridge.roomId || !checkSessionBinding(bridge)) return;
     if (msg.epoch !== undefined && msg.epoch !== bridge.gen) return;
     if (bridge.keyState && (bridge.keyState.stage === "waiting" || bridge.keyState.roomId !== bridge.roomId ||
         bridge.keyState.gen !== bridge.gen || !bridge.ackReportedFp)) return;
@@ -10861,7 +10891,7 @@ export function bridgeHandle(bridge: any, msg: any) {
     return;
   }
   if (msg.type === "resend_snapshot") {
-    if (historyPending(bridge)) return;
+    if (historyPending(bridge) || !checkSessionBinding(bridge)) return;
     const room = msg.room != null && msg.room !== "" ? String(msg.room) : bridge.roomId;
     if (!room || (bridge.roomId && String(room) !== String(bridge.roomId))) {
       log("Ignoring resend_snapshot for other room:", room);
@@ -10874,6 +10904,7 @@ export function bridgeHandle(bridge: any, msg: any) {
     return;
   }
   if (msg.type === "ext_status_request") {
+    if (!checkSessionBinding(bridge)) return;
     const room = msg.room != null && msg.room !== "" ? String(msg.room) : bridge.roomId;
     if (!room || (bridge.roomId && String(room) !== String(bridge.roomId))) {
       log("Ignoring ext_status_request for other room:", room);
@@ -11670,6 +11701,7 @@ export function bridgeEnqueueRemoteMessage(bridge: any, segment: RemoteQueueSegm
   }
   const item: RemoteQueueItem = {
     id: newRemoteQueueId(),
+    sessionRevision: bridge.sessionRevision,
     segment,
     source: REMOTE_QUEUE_SOURCE,
     text,
@@ -11781,13 +11813,19 @@ export function bridgeCmdQueueCancel(bridge: any, args: any) {
   return { ok: true, rev: bridge.remoteQueueRev, id };
 }
 
+function queuedSessionError(bridge: any, item: RemoteQueueItem): RemoteError | null {
+  return item.sessionRevision !== bridge.sessionRevision || !checkSessionBinding(bridge)
+    ? new RemoteError("session_switched", "Target session changed before the message could run.") : null;
+}
+
 /** Hand a pending item to pi; mark injected before injecting so it can no longer be edited.
  *  Injection failures mark it failed via deliverText's sync/async paths by queueId. */
 export function bridgeInjectRemoteQueueItem(bridge: any, item: RemoteQueueItem, forceSteer = false) {
   // Recheck before injecting: item must still be in queue and pending. An item canceled or cleared during abort wait
   // must never be injected even if the caller holds an old reference.
   if (item.status !== "pending" || item.canceled || !bridge.remoteQueue.includes(item)) return;
-  const blocked = bridge.cannotPrompt() || promptSelectionError(bridge, item.expectedSelection, item.images);
+  const blocked = queuedSessionError(bridge, item) || bridge.cannotPrompt() ||
+    promptSelectionError(bridge, item.expectedSelection, item.images);
   if (blocked) {
     bridge.markRemoteQueueFailed(item.id, blocked.message, blocked.code);
     // B-3: also emit the cid failure frame (same discipline as
@@ -11820,7 +11858,7 @@ export async function bridgeCmdQueueSend(bridge: any, args: any) {
   if (!item) throw new RemoteError("not_found", "Pending message not found or already removed: " + id);
   if (item.status !== "pending") throw new RemoteError("queue_locked", "This message has already been injected into pi and cannot be edited or canceled");
   // Do not abort a running turn for an item we already know cannot run.
-  const mismatch = promptSelectionError(bridge, item.expectedSelection, item.images);
+  const mismatch = queuedSessionError(bridge, item) || promptSelectionError(bridge, item.expectedSelection, item.images);
   if (mismatch) throw mismatch;
   const interrupt = args?.interrupt !== false;
   if (interrupt && !bridge.isIdleNow()) {
@@ -12619,10 +12657,10 @@ export function resetLiveUsage(bridge: any) {
 }
 
 function liveReading(bridge: any, manager: any): Reading | undefined {
-  if (!bridge.roomId || !manager || typeof manager.getSessionId !== "function" ||
-      typeof manager.getEntryCount !== "function" || typeof manager.getLeafEntry !== "function") return;
+  if (!bridge.roomId || !manager || typeof manager.getSessionId !== "function") return;
   const room = manager.getSessionId();
   if (room !== bridge.roomId) throw new RemoteError("session_switched");
+  if (typeof manager.getEntryCount !== "function" || typeof manager.getLeafEntry !== "function") return;
   const count = manager.getEntryCount();
   const leaf = manager.getLeafEntry();
   if (!Number.isSafeInteger(count) || count < 1 || !leaf || typeof leaf !== "object" || !leaf.id) return;
@@ -12821,7 +12859,7 @@ export function requestLiveUsage(bridge: any) {
       return;
     }
     try {
-      if (!canShareSession(bridge)) return;
+      if (!checkSessionBinding(bridge) || !canShareSession(bridge)) return;
       const usage = bridge.buildUsage();
       const payload = JSON.stringify(usage);
       if (payload === bridge._lastUsagePayload) return;
@@ -12838,14 +12876,17 @@ export function requestLiveUsage(bridge: any) {
 /* ---------- Remote commands: read-only run immediately, others serialize; timeout follows relay timeoutMs ---------- */
 export function bridgeRunCommand(bridge: any, msg: any) {
   const id = msg.id;
-  const room = msg.room ? String(msg.room) : bridge.roomId;
+  const room = typeof msg.room === "string" && msg.room ? msg.room : bridge.roomId;
   const command = String(msg.command || "");
   const args = msg.args && typeof msg.args === "object" ? msg.args : {};
   // Command sent to an old room during a session switch window: running it on the new session would mutate the wrong target
   const sending = command === "prompt" || command === "steer" || command === "follow_up";
+  const wrongDevice = () => msg.deviceId !== undefined &&
+    (!msg.deviceId || msg.deviceId !== (bridge.deviceKey?.deviceId || deviceIdentity().deviceId));
   if (sending && (typeof id !== "string" || !id || id.length > 128 || !id.trim())) return;
   if (((sending || command === "abort") && (!bridge.roomId || msg.room !== bridge.roomId)) ||
-      (msg.room && String(msg.room) !== bridge.roomId)) {
+      (msg.room !== undefined && msg.room !== bridge.roomId) ||
+      wrongDevice() || !checkSessionBinding(bridge)) {
     bridge.sendResult(room, id, false, null, "The target session changed before the command could run", "session_switched");
     return;
   }
@@ -12863,6 +12904,9 @@ export function bridgeRunCommand(bridge: any, msg: any) {
     return;
   }
   const gen = bridge.gen;
+  const session = bridge.sessionRevision;
+  const switched = () => session !== bridge.sessionRevision || room !== bridge.roomId ||
+    wrongDevice() || !checkSessionBinding(bridge);
   let context;
   try {
     context = roomCommandContext(bridge, msg, room, command);
@@ -12890,11 +12934,9 @@ export function bridgeRunCommand(bridge: any, msg: any) {
       return rejectBoth(new RemoteError("queue_timeout", "Queue timed out: earlier commands took too long, so " + command + " was not executed"));
     }
     // Session may have switched while waiting in queue: running on the new session mutates the wrong target and replies to the old room
-    if (msg.room && bridge.roomId && String(msg.room) !== bridge.roomId) {
-      return rejectBoth(new RemoteError("session_switched", "Target session changed (current session: " + bridge.roomId + "); command was not executed"));
-    }
     const exec = Promise.resolve().then(() => {
-      if (room !== bridge.roomId || bridge.ws !== socket || bridge.shareBlocked || access !== (bridge.shareGeneration || 0) ||
+      if (switched()) throw new RemoteError("session_switched", "Target session changed before the command could run.");
+      if (bridge.ws !== socket || bridge.shareBlocked || access !== (bridge.shareGeneration || 0) ||
           !canShareSession(bridge)) {
         throw new RemoteError("session_switched", "The connection or sharing policy changed before the command could run.");
       }
@@ -12924,14 +12966,20 @@ export function bridgeRunCommand(bridge: any, msg: any) {
     bridge.cmdQueue = chained.then((x) => x.settled, () => undefined);
   }
   const current = () => !bridge.shareBlocked && bridge.ws === socket && access === (bridge.shareGeneration || 0);
+  // Session-changing commands deliberately return to their source room.
+  // Read replies must still belong to the exact binding that requested them.
+  const read = command.startsWith("get_") || command === "export_session" || command === "queue_get";
+  const staleRead = () => read && (gen !== bridge.gen || switched());
   const fail = (e: any) => {
     if (!current()) return;
+    if (staleRead()) e = new RemoteError("session_switched");
     const detail = context || roomRequiresSealing(bridge, room) ? undefined : String((e && e.message) || e);
     bridge.sendResult(room, id, false, null, detail, remoteErrorCode(e));
   };
   p.then(data => {
     if (!current()) return;
     try {
+      if (staleRead()) throw new RemoteError("session_switched");
       if (!context && roomCommandContext(bridge, msg, room, command)) throw new RemoteError("session_switched");
       bridge.sendResult(room, id, true, context ? sealRoomResult(context, data) : data);
     } catch (e) { fail(e); }
@@ -14139,6 +14187,7 @@ export async function bridgeRunSessionOp(bridge: any, kind: string, args: any, c
   const sm: any = bridge.ctx && bridge.ctx.sessionManager;
   if (!sm) throw new RemoteError("not_ready", "Current context is unavailable (runtime may be stale). Please try again.");
   const access = bridge.shareGeneration || 0;
+  const session = bridge.sessionRevision;
   const socket = bridge.ws;
   const room = bridge.roomId;
   const generation = bridge.gen;
@@ -14165,6 +14214,7 @@ export async function bridgeRunSessionOp(bridge: any, kind: string, args: any, c
   }
   const assertCurrent = () => {
     if (generation !== bridge.gen || sm !== bridge.ctx?.sessionManager || room !== bridge.roomId || (!commandCtx && (socket !== bridge.ws ||
+        session !== bridge.sessionRevision || !checkSessionBinding(bridge) ||
         access !== (bridge.shareGeneration || 0) || !canShareSession(bridge)))) {
       throw new RemoteError("session_switched", "The target session is no longer shared.");
     }
@@ -15613,6 +15663,10 @@ export class Bridge {
   confirmedRoom: string | null = null;
 
   roomId: string | null = null;
+
+  /** Local binding changes must invalidate queued work even when Pi
+   * returns to the same room. The relay's branch epoch stays separate. */
+  sessionRevision = 0;
 
   sessionName: string | null = null;
 

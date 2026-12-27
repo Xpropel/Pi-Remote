@@ -6,7 +6,7 @@ import { DELIVERY_MAX_WAIT_MS, DELIVERY_TIMEOUT_MS, IMAGE_QUEUE_BODY, REMOTE_QUE
 import type { RemoteQueueItem, RemoteQueueSegment } from "./event-projection";
 import { encryptTextCt, remoteEchoMatchesText, remoteHashOf } from "./crypto";
 import { roomRequiresSealing } from "./room-commands";
-import { formatBytes } from "./session-files";
+import { checkSessionBinding, formatBytes } from "./session-files";
 import { settingsFilePath, settingsReadFile } from "./config-bridge";
 
 /* ---------- Remote message injection ---------- */
@@ -403,6 +403,7 @@ export function bridgeEnqueueRemoteMessage(bridge: any, segment: RemoteQueueSegm
   }
   const item: RemoteQueueItem = {
     id: newRemoteQueueId(),
+    sessionRevision: bridge.sessionRevision,
     segment,
     source: REMOTE_QUEUE_SOURCE,
     text,
@@ -514,13 +515,19 @@ export function bridgeCmdQueueCancel(bridge: any, args: any) {
   return { ok: true, rev: bridge.remoteQueueRev, id };
 }
 
+function queuedSessionError(bridge: any, item: RemoteQueueItem): RemoteError | null {
+  return item.sessionRevision !== bridge.sessionRevision || !checkSessionBinding(bridge)
+    ? new RemoteError("session_switched", "Target session changed before the message could run.") : null;
+}
+
 /** Hand a pending item to pi; mark injected before injecting so it can no longer be edited.
  *  Injection failures mark it failed via deliverText's sync/async paths by queueId. */
 export function bridgeInjectRemoteQueueItem(bridge: any, item: RemoteQueueItem, forceSteer = false) {
   // Recheck before injecting: item must still be in queue and pending. An item canceled or cleared during abort wait
   // must never be injected even if the caller holds an old reference.
   if (item.status !== "pending" || item.canceled || !bridge.remoteQueue.includes(item)) return;
-  const blocked = bridge.cannotPrompt() || promptSelectionError(bridge, item.expectedSelection, item.images);
+  const blocked = queuedSessionError(bridge, item) || bridge.cannotPrompt() ||
+    promptSelectionError(bridge, item.expectedSelection, item.images);
   if (blocked) {
     bridge.markRemoteQueueFailed(item.id, blocked.message, blocked.code);
     // B-3: also emit the cid failure frame (same discipline as
@@ -553,7 +560,7 @@ export async function bridgeCmdQueueSend(bridge: any, args: any) {
   if (!item) throw new RemoteError("not_found", "Pending message not found or already removed: " + id);
   if (item.status !== "pending") throw new RemoteError("queue_locked", "This message has already been injected into pi and cannot be edited or canceled");
   // Do not abort a running turn for an item we already know cannot run.
-  const mismatch = promptSelectionError(bridge, item.expectedSelection, item.images);
+  const mismatch = queuedSessionError(bridge, item) || promptSelectionError(bridge, item.expectedSelection, item.images);
   if (mismatch) throw mismatch;
   const interrupt = args?.interrupt !== false;
   if (interrupt && !bridge.isIdleNow()) {

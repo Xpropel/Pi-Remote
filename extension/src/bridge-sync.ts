@@ -17,7 +17,7 @@ import { bridgePrefetchMessageFiles, bridgeInvalidateFileCacheForTool } from "./
 import { NOTIFY_PROJECTED, hashOf, mirrorMessages, projectEvent, projectNotifyEvent, stoppedMarkable } from "./event-projection";
 import { signAuthChallenge } from "./crypto";
 import { profileRuntimeOverrides } from "./config-io";
-import { canShareSession } from "./session-files";
+import { canShareSession, checkSessionBinding } from "./session-files";
 import { settingsAgentDir, settingsFilePath, settingsReadFile } from "./config-bridge";
 
 export function bridgeRoomPayload(bridge: any) {
@@ -199,6 +199,7 @@ export function bridgeBindSession(bridge: any, ctx: any, opts?: { preserveContex
     if (!opts?.preserveContextDirty && changed) {
       bridge.clearSessionContextDirty();
     }
+    if (changed || !bridge.sessionRevision) bridge.sessionRevision = (bridge.sessionRevision || 0) + 1;
     if (changed) {
       discardMigration(bridge, true);
       clearBranchProof(bridge);
@@ -263,6 +264,7 @@ export function bridgeBindSession(bridge: any, ctx: any, opts?: { preserveContex
 
 /** Mirror messages = current branch path (mirrorMessages); getter throws when runtime is stale */
 export function bridgeMirror(bridge: any, source?: { branch?: any[]; ids?: string[] }): any[] | null {
+  if (!checkSessionBinding(bridge)) return null;
   const sm = bridge.ctx && bridge.ctx.sessionManager;
   if (!sm || typeof sm.getBranch !== "function") return null;
   const entries = sm.getBranch() || [];
@@ -278,7 +280,7 @@ export function bridgeRequestSync(bridge: any, reason: string, register = false)
   // auth_result ok the relay has not accepted this connection (the
   // post-auth catch-up in onAuthSuccess re-registers the current room,
   // so nothing is lost by waiting).
-  if (!bridge.roomId || !bridge.connected || !bridge.authed || !canShareSession(bridge)) return;
+  if (!bridge.roomId || !bridge.connected || !bridge.authed || !checkSessionBinding(bridge) || !canShareSession(bridge)) return;
   if (!register && bridge.migrationTrailerSent && bridge.migrationPending) {
     bridge.migrationPending.needsSync = true;
     return;
@@ -358,6 +360,7 @@ export function bridgeAlignTail(bridge: any, L: any[], info: any, hashFn: (m: an
 }
 
 export function bridgeSyncSnapshot(bridge: any, info: any) {
+  if (!checkSessionBinding(bridge)) return;
   // The timeline and task list must describe the same branch. Keep the
   // array only for this one synchronous projection.
   const source: { branch?: any[] } = {};
@@ -409,7 +412,7 @@ export function bridgePushSnapshot(bridge: any, reason: string, pre?: any[], roo
     // Snapshots are business frames too: they wait for auth_result ok.
     // Every caller is reachable post-auth (post room_registered, relay
     // snapshot requests, the -- auth-gated -- requestSync fallback).
-    if (!bridge.authed || !canShareSession(bridge)) return;
+    if (!bridge.authed || !checkSessionBinding(bridge) || !canShareSession(bridge)) return;
     // Phase 4 gate A: a key_stale room has no key to seal a snapshot
     // with, and a plaintext snapshot must never be seeded into its
     // encrypted relay generation. Withhold it loudly -- the same stop
@@ -717,7 +720,7 @@ function bridgeTrackSyntheticRetry(bridge: any, event: any) {
 /** Event forwarding: preserves every event in order; payloads go through projectEvent and deltas coalesce via emitEvent.
  *  Never throws into pi's event loop. translate=false avoids recursion from session_compact_failed. */
 export function bridgeForward(bridge: any, event: any, translate = true) {
-  if (!event || !bridge.roomId) return;
+  if (!event || !bridge.roomId || !checkSessionBinding(bridge)) return;
   // Emit queue changes before this frame (matching pi's ordering). Skip queue_update to prevent recursion.
   if (event.type !== "queue_update") {
     try { bridge.syncOutboundQueue(event); } catch (e: any) { log("Outbound queue update failed:", event.type, e?.message); }
@@ -897,7 +900,8 @@ export function bridgeOnAuthSuccess(bridge: any) {
 }
 
 export function bridgeHandle(bridge: any, msg: any) {
-  if (bridge.shareBlocked || (["message", "dialog_answer"].includes(msg?.type) && !canShareSession(bridge))) return;
+  if (bridge.shareBlocked || (["message", "dialog_answer"].includes(msg?.type) &&
+      (!checkSessionBinding(bridge) || !canShareSession(bridge)))) return;
   if (!msg || typeof msg.type !== "string") return;
   if (msg.type === "auth_result") {
     bridge.clearAuthDeadline();
@@ -1049,7 +1053,7 @@ export function bridgeHandle(bridge: any, msg: any) {
     return;
   }
   if (msg.type === "room_registered") {
-    if (!bridge.roomId || String(msg.room) !== bridge.roomId) return;
+    if (!bridge.roomId || msg.room !== bridge.roomId || !checkSessionBinding(bridge)) return;
     if (msg.epoch !== undefined && msg.epoch !== bridge.gen) return;
     if (bridge.keyState && (bridge.keyState.stage === "waiting" || bridge.keyState.roomId !== bridge.roomId ||
         bridge.keyState.gen !== bridge.gen || !bridge.ackReportedFp)) return;
@@ -1081,7 +1085,7 @@ export function bridgeHandle(bridge: any, msg: any) {
     return;
   }
   if (msg.type === "resend_snapshot") {
-    if (historyPending(bridge)) return;
+    if (historyPending(bridge) || !checkSessionBinding(bridge)) return;
     const room = msg.room != null && msg.room !== "" ? String(msg.room) : bridge.roomId;
     if (!room || (bridge.roomId && String(room) !== String(bridge.roomId))) {
       log("Ignoring resend_snapshot for other room:", room);
@@ -1094,6 +1098,7 @@ export function bridgeHandle(bridge: any, msg: any) {
     return;
   }
   if (msg.type === "ext_status_request") {
+    if (!checkSessionBinding(bridge)) return;
     const room = msg.room != null && msg.room !== "" ? String(msg.room) : bridge.roomId;
     if (!room || (bridge.roomId && String(room) !== String(bridge.roomId))) {
       log("Ignoring ext_status_request for other room:", room);

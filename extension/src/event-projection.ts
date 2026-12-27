@@ -740,6 +740,8 @@ export type RemoteQueueItem = {
   /** The user's choice must still hold when a queued turn reaches Pi.
    * Never copied into remote_queue_state. */
   expectedSelection?: unknown;
+  /** Local room binding at enqueue time. Never sent to the relay. */
+  sessionRevision: number;
   /** Internal cancellation flag: already removed from queue, but cmdQueueSend may still hold this reference
    *  while awaiting abort and must never inject a canceled message. */
   canceled?: boolean;

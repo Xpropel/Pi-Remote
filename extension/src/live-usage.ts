@@ -1,5 +1,5 @@
 import { RemoteError, remoteErrorCode } from "./constants";
-import { canShareSession } from "./session-files";
+import { canShareSession, checkSessionBinding } from "./session-files";
 import { log } from "./diag";
 
 type TokenCount = { input: number; output: number; cacheRead: number; cacheWrite: number; total: number };
@@ -43,10 +43,10 @@ export function resetLiveUsage(bridge: any) {
 }
 
 function liveReading(bridge: any, manager: any): Reading | undefined {
-  if (!bridge.roomId || !manager || typeof manager.getSessionId !== "function" ||
-      typeof manager.getEntryCount !== "function" || typeof manager.getLeafEntry !== "function") return;
+  if (!bridge.roomId || !manager || typeof manager.getSessionId !== "function") return;
   const room = manager.getSessionId();
   if (room !== bridge.roomId) throw new RemoteError("session_switched");
+  if (typeof manager.getEntryCount !== "function" || typeof manager.getLeafEntry !== "function") return;
   const count = manager.getEntryCount();
   const leaf = manager.getLeafEntry();
   if (!Number.isSafeInteger(count) || count < 1 || !leaf || typeof leaf !== "object" || !leaf.id) return;
@@ -245,7 +245,7 @@ export function requestLiveUsage(bridge: any) {
       return;
     }
     try {
-      if (!canShareSession(bridge)) return;
+      if (!checkSessionBinding(bridge) || !canShareSession(bridge)) return;
       const usage = bridge.buildUsage();
       const payload = JSON.stringify(usage);
       if (payload === bridge._lastUsagePayload) return;

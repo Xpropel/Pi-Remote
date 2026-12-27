@@ -401,6 +401,7 @@ test("delivery confirmation avoids false positives; session switch fails pending
   assert.equal(b.pendingDeliveries.length, 0)
 
   b.roomId = "A"
+  b.ctx.sessionManager.sessionId = "A"
   let release
   const gate = new Promise((r) => { release = r })
   const calls = []
@@ -413,6 +414,7 @@ test("delivery confirmation avoids false positives; session switch fails pending
   await new Promise((r) => setImmediate(r))
   b.runCommand({ id: "2", room: "A", command: "set_session_name", args: { name: "x" }, timeoutMs: 30000 })
   b.roomId = "B"
+  b.ctx.sessionManager.sessionId = "B"
   release()
   const deadline = Date.now() + 1000
   while (!sent.some((m) => m.type === "command_result" && m.id === "2") && Date.now() < deadline) {

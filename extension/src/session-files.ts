@@ -201,6 +201,30 @@ export function sessionProjects(bridge: any, verdict?: any): Map<string, string>
   return projects;
 }
 
+/** Pi can switch its session manager before the new room is bound, for
+ * example while awaiting model selection. Never read or act on the new
+ * session for the old room. An observed mismatch also retires work queued
+ * before a switch that returns to the original room. */
+export function checkSessionBinding(bridge: any): boolean {
+  const room = bridge.roomId;
+  if (!room) return true;
+  try {
+    const sm = bridge.ctx?.sessionManager;
+    const direct = sm?.sessionId;
+    const current = sm?.getSessionId?.();
+    const header = sm?.getHeader?.()?.id;
+    if (direct || current || header) {
+      if ((!direct || direct === room) && (!current || current === room) && (!header || header === room)) return true;
+    } else {
+      // Once Pi has identified a room, losing that identity cannot
+      // authorize a different manager. Legacy bindings can use the file.
+      if (sm?.sessionFile === room || (!bridge.sessionRevision && typeof sm?.getSessionId !== "function")) return true;
+    }
+  } catch { /* A retired context can throw from any session getter. */ }
+  bridge.sessionRevision = (bridge.sessionRevision || 0) + 1;
+  return false;
+}
+
 /** Stop before room registration or a remote side effect, including work
  * previously queued on this same Pi process. The local terminal continues. */
 export function canShareSession(bridge: any, verdict?: any): boolean {

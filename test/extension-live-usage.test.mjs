@@ -187,6 +187,164 @@ test("first synchronization reads the branch once and sends the transcript befor
   assert.equal(reads.contexts, 1)
 })
 
+test("a changed Pi manager cannot publish the next session to a still-confirmed room", async t => {
+  const { bridge, rows, manager, state, reads, frames } = fixture(t)
+  const room = bridge.roomId
+  const marker = "private-" + crypto.randomUUID()
+  // A new hook can replace the active Pi context before session_start
+  // binds the new room. The old room still receives late requests.
+  state.id = "other-session"
+  rows.push(sent(marker, "initial", "assistant", { model: marker, usage: usage() }))
+  rows.push({ type: "custom", id: "plan", parentId: marker, customType: "plan-mode",
+    data: { todos: [{ step: 1, text: marker, completed: true }] } })
+  delete manager.getEntryCount
+  bridge.handle({ type: "room_registered", room, msgCount: 0 })
+  bridge.handle({ type: "resend_snapshot", room })
+  bridge.forward({ type: "message_end", message: rows[1].message })
+  bridge.pushUsage()
+  await turn()
+  assert.equal(JSON.stringify(frames).includes(marker), false)
+  assert.equal(frames.some(f => ["snapshot", "usage"].includes(f.type)), false)
+  assert.equal(reads.branches + reads.entries + reads.contexts, 0)
+  rows.splice(1)
+  state.id = room
+  bridge.handle({ type: "room_registered", room, msgCount: 0 })
+  await turn()
+  assert.ok(frames.some(f => f.type === "snapshot" && f.room === room))
+  assert.ok(frames.some(f => f.type === "usage" && f.room === room))
+})
+
+test("a queued room read rechecks the active Pi session before accessing history", async t => {
+  const { bridge, state, frames, rows, reads } = fixture(t)
+  const room = bridge.roomId
+  bridge.handle({ type: "command", id: "late", command: "get_messages", room, args: {} })
+  state.id = "next-room"
+  rows.push(sent("new-session-content", "initial", "assistant"))
+  await turn()
+  const reply = frames.find(f => f.type === "command_result" && f.id === "late")
+  assert.equal(reply?.code, "session_switched")
+  assert.equal(reads.branches, 0)
+  assert.equal(JSON.stringify(frames).includes("new-session-content"), false)
+})
+
+test("a real new_session operation preserves its reply but declines reads during the handoff", async t => {
+  const { bridge, state, manager, frames, rows } = fixture(t)
+  const old = bridge.roomId
+  const next = "newly-created"
+  const marker = "new-content-" + crypto.randomUUID()
+  manager.newSession = () => {
+    state.id = next
+    state.path = path.join(dir, next + ".jsonl")
+    rows.splice(0, rows.length, sent(marker, null, "user"))
+    // Pi has switched files while the host is still aligning the model.
+    queueMicrotask(() => {
+      bridge.handle({ type: "room_registered", room: old, msgCount: 0 })
+      bridge.handle({ type: "command", room: old, id: "during", command: "get_entries", args: {} })
+    })
+    return state.path
+  }
+  bridge.handle({ type: "command", room: old, id: "switch", command: "new_session", args: {} })
+  await bridge.cmdQueue
+  await turn()
+  assert.equal(bridge.roomId, next)
+  const reply = id => frames.find(frame => frame.id === id)
+  assert.equal(reply("switch")?.ok, true)
+  assert.equal(reply("switch").room, old)
+  assert.equal(reply("switch").data.sessionId, next)
+  assert.equal(reply("during")?.code, "session_switched")
+  assert.equal(JSON.stringify(frames).includes(marker), false)
+  bridge.handle({ type: "room_registered", room: next, msgCount: 0 })
+  assert.ok(frames.some(frame => frame.room === next && frame.type === "snapshot" && JSON.stringify(frame).includes(marker)))
+})
+
+test("returning to the same room cannot revive an earlier queued write or an in-flight read", async t => {
+  const { bridge, state, frames } = fixture(t)
+  const room = bridge.roomId
+  let releaseWrite, releaseRead, writes = 0
+  bridge.cmdQueue = new Promise(resolve => { releaseWrite = resolve })
+  const started = Promise.withResolvers()
+  bridge.executeCommand = name => {
+    if (name === "get_messages") {
+      started.resolve()
+      return new Promise(resolve => { releaseRead = resolve })
+    }
+    writes++
+    return { ok: true }
+  }
+  const write = id => bridge.handle({ type: "command", room, id, command: "set_session_name", args: { name: "work" } })
+  write("queued")
+  bridge.handle({ type: "command", id: "reading", room, command: "get_messages", args: {} })
+  await started.promise
+  for (const id of ["second-room", room]) {
+    state.id = id
+    bridge.bindSession(bridge.ctx)
+    assert.equal(bridge.roomId, id)
+  }
+  releaseRead({ messages: ["stale history"] })
+  releaseWrite()
+  await bridge.cmdQueue
+  await turn()
+  assert.equal(writes, 0)
+  const result = id => frames.find(f => f.type === "command_result" && f.id === id)
+  assert.equal(result("queued")?.code, "session_switched")
+  assert.equal(result("reading")?.code, "session_switched")
+  assert.equal(JSON.stringify(frames).includes("stale history"), false)
+  write("same-room")
+  bridge.bindSession(bridge.ctx)
+  await bridge.cmdQueue
+  await turn()
+  assert.equal(writes, 1)
+  assert.equal(result("same-room")?.ok, true)
+})
+
+test("a mismatched device or malformed room cannot select the local branch", async t => {
+  const { bridge, frames, reads } = fixture(t)
+  const room = bridge.roomId
+  for (const [i, selector] of [{ room: [room] }, { room: "" }, { room, deviceId: "other-device" }].entries()) {
+    bridge.handle({ type: "command", id: "wrong-" + i, ...selector, command: "get_messages", args: {} })
+    await turn()
+    assert.equal(frames.find(f => f.id === "wrong-" + i)?.code, "session_switched")
+  }
+  assert.equal(reads.branches, 0)
+})
+
+test("a known room cannot fall back to an unidentifiable Pi manager or conflicting IDs", async t => {
+  const { bridge, manager, frames, reads } = fixture(t)
+  bridge.bindSession(bridge.ctx)
+  const room = bridge.roomId
+  for (const [i, sm] of [
+    { ...manager, getSessionId: undefined },
+    { ...manager, sessionId: "other-session" },
+    { ...manager, getHeader: () => ({ id: "other-session" }) },
+    { ...manager, getSessionId: () => { throw new Error("retired") } },
+  ].entries()) {
+    bridge.ctx.sessionManager = sm
+    bridge.handle({ type: "command", id: "invalid-" + i, room, command: "get_messages", args: {} })
+    await turn()
+    assert.equal(frames.find(f => f.id === "invalid-" + i)?.code, "session_switched")
+  }
+  assert.equal(reads.branches, 0)
+})
+
+test("a device selector is checked again after a command waited in the queue", async t => {
+  const { bridge, frames } = fixture(t)
+  const previous = process.env.PI_REMOTE_DEVICE_ID
+  t.after(() => {
+    if (previous === undefined) delete process.env.PI_REMOTE_DEVICE_ID
+    else process.env.PI_REMOTE_DEVICE_ID = previous
+  })
+  process.env.PI_REMOTE_DEVICE_ID = "office"
+  let calls = 0
+  bridge.executeCommand = () => { calls++ }
+  bridge.handle({ type: "command", id: "queued", command: "set_session_name", room: bridge.roomId,
+    deviceId: "office", args: { name: "old room" } })
+  process.env.PI_REMOTE_DEVICE_ID = "home"
+  await bridge.cmdQueue
+  await turn()
+  assert.equal(calls, 0)
+  assert.equal(frames.find(f => f.id === "queued")?.code, "session_switched")
+})
+
 test("message_end and settle share one post-persistence update without broadcasting stale token totals", async t => {
   const { bridge, rows, reads, updates } = fixture(t)
   const entry = sent("a", "initial", "assistant", { usage: usage() })

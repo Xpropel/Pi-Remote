@@ -63,6 +63,10 @@ export class Bridge {
 
   roomId: string | null = null;
 
+  /** Local binding changes must invalidate queued work even when Pi
+   * returns to the same room. The relay's branch epoch stays separate. */
+  sessionRevision = 0;
+
   sessionName: string | null = null;
 
   /** After runSessionOp / navigateTreeWithSummary mutates SessionManager, AgentSession.state.messages may still hold stale context;
