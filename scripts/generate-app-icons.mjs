@@ -490,6 +490,7 @@ function main() {
   console.log("Generated sleek π Android mipmaps, ic_stat_pi.xml, and ic_splash_pi.xml");
 
   // 3. iOS AppIcon (1024x1024 + @2x/@3x iPhone/iPad RGB PNGs) & Splash images (when ios/ project exists)
+  if (process.argv.includes("--android-only")) return;
   const iosAppDir = path.join(ROOT, "ios", "App", "App");
   const iosAssetsDir = path.join(iosAppDir, "Assets.xcassets");
   if (!fs.existsSync(iosAssetsDir)) return;

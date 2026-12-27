@@ -27,7 +27,7 @@ npm run build:android -- --release
 node scripts/sign-android.mjs --check-unsigned
 ```
 
-The `--check` command reads local prerequisites without changing project files or starting Gradle. The first build downloads the pinned Gradle distribution and build dependencies. The builder checks the package ID, version and build mode before replacing the APK in `dist/`. Local debug builds also verify the debug signature.
+The `--check` command reads local prerequisites without changing project files or starting Gradle. The first build downloads the pinned Gradle distribution and build dependencies. The builder checks the package ID, version and build mode before replacing the APK in `dist/`. Local debug builds also verify the debug signature. The command repackages the APK from current inputs so incremental updates cannot leave unused space behind. It reuses the Gradle compilation cache.
 
 Provide `ANDROID_HOME`, `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and, if different, `ANDROID_KEY_PASSWORD` through your local secret manager. Run `node scripts/sign-android.mjs` to align, sign and verify the APK. The script checks the package, version, release mode, signature and certificate digest before publishing a signed file to `dist/`. Do not install an APK whose name ends in `-unsigned.apk`.
 

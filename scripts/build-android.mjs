@@ -81,7 +81,7 @@ function main() {
   syncAndroidGradleVersion(version);
 
   console.log("[1/5] Generating PWA & Android icons...");
-  runOrFail(process.execPath, [path.join(ROOT, "scripts", "generate-app-icons.mjs")], { cwd: ROOT });
+  runOrFail(process.execPath, [path.join(ROOT, "scripts", "generate-app-icons.mjs"), "--android-only"], { cwd: ROOT });
 
   if (!skipUi) {
     console.log("[2/5] Typechecking & building Web UI...");
@@ -96,8 +96,11 @@ function main() {
 
   console.log(`[4/5] Building Android ${variant} APK...`);
   const gradlew = process.platform === "win32" ? wrapper : path.join(ANDROID_DIR, wrapper);
-  const gradleTask = isRelease ? "assembleRelease" : "assembleDebug";
-  launch(gradlew, [gradleTask, "--no-daemon", `-PpiRemoteParallel=${parallel}`], ANDROID_DIR, env);
+  const buildType = isRelease ? "Release" : "Debug";
+  // Incremental APK updates can leave large gaps when DEX or assets change.
+  // Rebuild just the final container, retaining expensive compilation caches.
+  launch(gradlew, [`:app:package${buildType}`, "--rerun", `:app:assemble${buildType}`,
+    "--no-daemon", `-PpiRemoteParallel=${parallel}`], ANDROID_DIR, env);
 
   const apkRel = isRelease
     ? path.join("app", "build", "outputs", "apk", "release", "app-release-unsigned.apk")
