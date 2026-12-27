@@ -1,16 +1,16 @@
-import { useEffect, useLayoutEffect, useRef } from "react"
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef } from "react"
 import { clearHighlightCache } from "@/components/pi/conversation/highlightCache"
-import { usePiFrame, usePiStatic } from "@/components/pi/shared"
+import { PiSpinner } from "@/components/pi/shared/PiSpinner"
+import { usePiFrame } from "@/components/pi/shared/frame"
+import { usePiStatic } from "@/components/pi/shared/layers"
 import type { PiTheme } from "@/components/pi/shared/viewport"
 import { hasHubDeepLink, readDeviceHubPicked, shouldAutoOpenDeviceHub } from "@/pi/model/deviceHub"
 import { readPiSettingsPrefs } from "@/pi/model/settingsHost"
 import { purgeSignalDecision } from "./purgeSignal"
-import { DesktopApp } from "./DesktopApp"
-import { DeviceHubContainer } from "./DeviceHubContainer"
 import { LoginContainer } from "./LoginContainer"
-import { ViewerRecovery } from "./ViewerRecovery"
-import { PhoneApp } from "./PhoneApp"
 import type { PiAppProps, PiVariant } from "./types"
+
+const SessionSurface = lazy(() => import("./SessionSurface"))
 
 /**
  * Root of the container tree (plan P5.3: no token -> LoginContainer, otherwise DesktopApp / PhoneApp by breakpoint).
@@ -74,7 +74,9 @@ export function PiAppBody(props: PiAppProps & { variant: PiVariant; theme?: PiTh
     }
   }, [relay.token, frame.mode, isStatic, variant, act])
   if (!app.relay.token) return <LoginContainer {...props} />
-  if (!relay.authed && relay.authError && relay.viewerIdentity.registered) return <ViewerRecovery {...props} />
-  if (ui.deviceHub && !isStatic) return <DeviceHubContainer {...app} variant={variant} theme={theme} />
-  return variant === "desktop" ? <DesktopApp {...app} theme={theme} /> : <PhoneApp {...app} theme={theme} />
+  return (
+    <Suspense fallback={<div className="absolute inset-0 grid place-items-center"><PiSpinner size={24} live /></div>}>
+      <SessionSurface {...app} variant={variant} theme={theme} />
+    </Suspense>
+  )
 }

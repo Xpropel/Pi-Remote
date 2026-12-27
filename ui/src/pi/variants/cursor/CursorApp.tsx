@@ -1,4 +1,5 @@
-import { PiLayerProvider, PiRoot } from "@/components/pi/shared"
+import { PiLayerProvider } from "@/components/pi/shared/layers"
+import { PiRoot } from "@/components/pi/shared/PiRoot"
 import { PiAppBody } from "@/pi/containers/PiAppBody"
 import type { VariantAppProps } from "../types"
 

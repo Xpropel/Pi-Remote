@@ -1,4 +1,4 @@
-import { Spinner, type SpinnerProps } from "@/components/kit"
+import { Spinner, type SpinnerProps } from "@/components/kit/controls/Spinner"
 import { t } from "../../../i18n/index.ts"
 
 export interface PiSpinnerProps extends SpinnerProps {

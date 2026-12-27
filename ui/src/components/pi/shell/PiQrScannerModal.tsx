@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react"
 import { Camera, Image as ImageIcon, X } from "lucide-react"
-import { PiSheet } from "@/components/pi/shared"
+import { PiSheet } from "@/components/pi/shared/PiOverlay"
 import { cn } from "@/lib/utils"
 import { createBarcodeDetector, loadJsQr, type JsQrDecodeFn } from "./qrImageDecode"
 import { t } from "../../../i18n/index.ts"
