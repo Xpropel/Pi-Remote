@@ -20,22 +20,39 @@ Use a trusted **relay** release ZIP with prebuilt `web/` assets, Node.js 22.18 o
 
 These examples assume a new systemd machine with `useradd`, `install`, `unzip` and `curl`. Run setup as a system administrator. Keep local credentials, private projects and archives outside the release staging directory.
 
-1. Extract the relay ZIP into a new private staging directory as an ordinary user. Check that `package-lock.json`, `relay/server.js`, `deploy/pi-remote.service` and `web/index.html` exist. Run `npm ci --omit=dev --ignore-scripts` in that directory.
-2. Create the service account if needed. Install the clean package in a **new** `/opt/pi-remote/app`. The relay user needs read access to code and dependencies, and write access only to its data and log directories. The following commands assume the current directory is the clean staging directory.
+1. Extract `Pi-Remote-relay-v<version>.zip` into a new private staging directory as an ordinary user. Change to the directory containing `package-lock.json` and run `npm ci --omit=dev --ignore-scripts`. The relay ZIP already contains the viewer.
+2. Compare `command -v node` with `ExecStart` in `deploy/pi-remote.service`. Check the absolute runtime path and adjust the staged unit if necessary.
+3. Run the following block from the clean staging directory. It checks the required files and stops if it finds an existing application or service definition. For a running service, use the [update procedure](../deploy/README.md#4-updating-an-existing-installation).
 
 ```sh
-getent passwd pi-remote >/dev/null || sudo useradd --system --user-group \
-  --home-dir /opt/pi-remote/app --no-create-home --shell /usr/sbin/nologin pi-remote
-sudo install -d -m 0755 /opt/pi-remote
-sudo mkdir -m 0755 /opt/pi-remote/app
-sudo cp -R --no-preserve=ownership . /opt/pi-remote/app/
-sudo install -d -m 0700 -o pi-remote -g pi-remote \
-  /opt/pi-remote/app/data /opt/pi-remote/app/data/accounts \
-  /opt/pi-remote/app/data/rooms /opt/pi-remote/app/logs
-sudo install -m 0644 deploy/pi-remote.service /etc/systemd/system/pi-remote.service
+(
+  set -eu
+  app=/opt/pi-remote/app
+  unit=/etc/systemd/system/pi-remote.service
+  for file in package-lock.json relay/server.js deploy/pi-remote.service web/index.html node_modules/ws/package.json; do
+    if [ ! -s "$file" ]; then
+      printf 'Missing %s in the staged release.\n' "$file" >&2
+      exit 1
+    fi
+  done
+  for target in "$app" "$unit"; do
+    if sudo test -e "$target" || sudo test -L "$target"; then
+      printf 'Existing installation at %s. Use the update procedure.\n' "$target" >&2
+      exit 1
+    fi
+  done
+  getent passwd pi-remote >/dev/null || sudo useradd --system --user-group \
+    --home-dir "$app" --no-create-home --shell /usr/sbin/nologin pi-remote
+  sudo mkdir -p -m 0755 /opt/pi-remote
+  sudo mkdir -m 0755 "$app"
+  sudo cp -R --no-preserve=ownership . "$app/"
+  sudo install -d -m 0700 -o pi-remote -g pi-remote \
+    "$app/data" "$app/data/accounts" "$app/data/rooms" "$app/logs"
+  sudo install -m 0644 deploy/pi-remote.service "$unit"
+)
 ```
 
-Stop on any error, including an existing application directory. If the archive unpacked with restrictive modes, grant the service group read and traversal access to the clean release files and dependencies. Check the service user can read the entry points and that it cannot edit code. Keep private data and credentials out of any recursive permission change.
+Stop on any error. If the archive unpacked with restrictive modes, grant the service group read and traversal access to the clean release files and dependencies. Check the service user can read the entry points and that it cannot edit code. Keep private data and credentials out of any recursive permission change.
 
 ## 3. Set credentials and start
 
