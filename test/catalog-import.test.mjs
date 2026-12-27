@@ -465,3 +465,57 @@ test("a competing revision, malformed continuation or cross-page duplicate leave
   const fresh = inventory(app, rows)
   assert.equal((await fresh.submit()).catalogDigest, fresh.digest)
 })
+
+test("closing the relay joins a catalog worker already retiring for idleness", async t => {
+  const { relay, upload, send } = await host(t)
+  assert.ok((await send(upload(records()))).ok)
+  const imports = relay.rooms.catalogImports
+  const worker = imports.worker
+  let exited = false
+  worker.once("exit", () => { exited = true })
+  const retiring = imports.retire()
+  const closing = imports.close()
+  assert.equal(imports.close(), closing)
+  try {
+    await closing
+    assert.ok(exited, "shutdown reported completion before the SQLite worker exited")
+    imports.warm()
+    assert.equal(imports.worker, null)
+  } finally {
+    await retiring
+  }
+})
+
+test("an import during slow worker retirement transfers once after the prior worker exits", async t => {
+  const { relay, upload, send, index, pc } = await host(t)
+  const rows = records()
+  assert.ok((await send(upload(rows))).ok)
+  const imports = relay.rooms.catalogImports
+  const old = imports.worker
+  const release = Promise.withResolvers()
+  const terminate = old.terminate.bind(old)
+  t.mock.method(old, "terminate", async () => {
+    await release.promise
+    return terminate()
+  })
+  const retiring = imports.retire()
+  const previous = imports.sequence
+  rows[1].name = "During retirement"
+  const result = send(upload(rows, 2))
+  try {
+    const pong = once(pc.socket, "pong")
+    pc.socket.ping()
+    await pong
+    assert.equal(imports.sequence, previous + 1)
+    assert.equal(imports.worker, null)
+    assert.equal(imports.queue.length, 1)
+  } finally {
+    release.resolve()
+    await retiring
+    await result
+  }
+  assert.equal((await result).ok, true)
+  assert.equal(imports.queue.length, 0)
+  assert.notEqual(imports.worker, old)
+  assert.equal(index.getSession("admin", "pc", rows[1].id).name, "During retirement")
+})
