@@ -427,6 +427,7 @@ class TeamStore extends Projects {
       const now = Date.now();
       if (state === "done") {
         check(reply.is(response) && response.trim(), "bad_message");
+        check(!hasTeamCredential(response), "private_content");
         this.db.run("INSERT INTO messages(thread,job,role,author,body,created,stop_reason) VALUES(?,?,'assistant','Pi',?,?,?)",
           job.thread, id, response, now, stopReason ?? null);
         this.db.run("UPDATE threads SET updated=? WHERE id=?", now, job.thread);

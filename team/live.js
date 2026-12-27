@@ -2,7 +2,7 @@
 
 const { WebSocket, WebSocketServer } = require("ws");
 const { check, TeamError, permits } = require("./access");
-const { limits, VERSION } = require("./protocol/models.mjs");
+const { hasTeamCredential, limits, VERSION } = require("./protocol/models.mjs");
 const {
   viewerHello, workerHello, viewerAuth, workerAuth, viewerReady, workerReady, subscribe,
   viewerEvent, workerEvent, workerProgress, progressData, progressRecipient, claim, result,
@@ -58,6 +58,15 @@ function preview(turn, requested) {
   // multi-byte character. A fresh prefix is preferable to corrupt text.
   if (offset > turn.bytes || (offset < turn.bytes && (turn.buffer[offset] & 0xc0) === 0x80)) offset = 0;
   return { taskId: turn.taskId, offset, text: turn.buffer?.toString("utf8", offset, turn.bytes) ?? "" };
+}
+
+function progressHasCredential(turn, text) {
+  // Every marker ends in a dot. A new one can start up to 37 ASCII
+  // bytes earlier (kind, dot, 32-digit team ID), even across many
+  // fragments. Check just that overlap before exposing more preview.
+  if (!text.includes(".")) return false;
+  const prefix = turn.buffer?.toString("utf8", Math.max(0, turn.bytes - 37), turn.bytes) ?? "";
+  return hasTeamCredential(prefix + text);
 }
 
 class TeamLive {
@@ -360,7 +369,9 @@ class TeamLive {
     const bytes = typeof frame.text === "string" ? Buffer.byteLength(frame.text) : 0;
     let error;
     if (turn.bytes + bytes > limits.responseBytes) error = "response_too_large";
-    else if (!workerProgress.is(frame) || frame.offset !== turn.bytes) error = "invalid_progress";
+    else if (!workerProgress.is(frame) || frame.offset !== turn.bytes || progressHasCredential(turn, frame.text)) {
+      error = "invalid_progress";
+    }
     if (error) {
       const failed = this.store.finish(peer.host, turn.taskId, {
         state: "failed", issue: error === "invalid_progress" ? "invalid_result" : error,
@@ -457,7 +468,7 @@ class TeamLive {
       clearTimeout(turn.timer);
       turn.timer = null;
       if (!valid) error = "invalid_result";
-      else if (frame.state === "done" && !frame.text.trim()) error = "bad_message";
+      else if (frame.state === "done" && (!frame.text.trim() || hasTeamCredential(frame.text))) error = "bad_message";
       const changed = this.store.finish(host, turn.taskId, error ? { state: "failed", issue: "invalid_result" } : frame);
       if (changed) {
         // An accepted result has just passed the full transactional check.

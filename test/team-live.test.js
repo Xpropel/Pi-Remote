@@ -198,6 +198,48 @@ test("bad worker offsets fail one turn, erase its preview and leave the worker r
   assert.equal((await f.owner.history(th.id)).items.at(-1).body, "Good answer");
 });
 
+test("team credential markers in worker replies stay out of previews, history and metering", async t => {
+  const f = await service(t);
+  const p = await f.project("Replies");
+  const th = await f.owner.start(p.id, { title: "Shared" });
+  const reader = await participant(f, p, "Observer", 1);
+  const viewer = await f.connect(reader.session);
+  await viewer.watch(p.id, th.id);
+  const worker = await f.connect(p.key, true);
+  const run = async () => {
+    const task = await f.owner.submit(th.id, { message: "Question" });
+    assert.deepEqual((await claim(worker, task.id)).history, []);
+    return task.id;
+  };
+  const marker = "PtH1." + "a".repeat(32) + ".";
+  const first = await run();
+  assert.equal((await finish(worker, first, "Result: " + marker)).disposition, "failed");
+
+  for (const split of [0, 1, marker.length - 1]) {
+    const taskId = await run();
+    const prefix = "答复 ".repeat(600) + marker.slice(0, split);
+    worker.send({ type: "progress", taskId, offset: 0, text: prefix });
+    assert.equal((await viewer.wait("progress")).text, prefix);
+    worker.send({ type: "progress", taskId, offset: Buffer.byteLength(prefix), text: marker.slice(split) + "private" });
+    assert.equal((await finish(worker, taskId, "Late result")).disposition, "failed");
+    assert.equal((await worker.wait("abort")).reason, "invalid_progress");
+    assert.equal((await viewer.watch(p.id, th.id)).preview, null);
+    assert(!viewer.frames.some(frame => frame.type === "progress"));
+  }
+
+  const saved = await reader.history(th.id);
+  assert.equal(saved.running, null);
+  assert.deepEqual(saved.items.map(row => row.role), Array(4).fill("user"));
+  const history = await f.owner.call("projects/" + p.id + "/tasks/history");
+  assert.equal(history.total, 4);
+  assert(history.items.every(row => row.state === "failed" && row.issue === "invalid_result"));
+  assert.deepEqual((await f.owner.call("projects/" + p.id + "/usage")).items, []);
+  const valid = await run();
+  const answer = "The pth1. prefix denotes a team worker.";
+  assert.equal((await finish(worker, valid, answer)).disposition, "committed");
+  assert.equal((await reader.history(th.id)).items.at(-1).body, answer);
+});
+
 test("an approval withdrawn before dispatch refreshes the writer without leaking a task event to readers", async t => {
   const f = await service(t);
   const p = await f.project("Scope", true);
