@@ -161,11 +161,14 @@ unconfirmed version. Restore write access and free space, then run `--recover` b
 The installer leaves local permissions on the saved viewer unchanged.
 
 Keep the private `.pi-remote-web.json` file in the application directory. It records which viewer
-builds the installer can verify. A changed or damaged recorded build blocks rollback until you restore
-the original files or deploy a fresh build. A previous site without a receipt still needs the protocol 5
+builds the installer can verify. If the receipt file is damaged, restore the original file before
+rolling back. A changed or damaged recorded build blocks rollback until you restore the original
+files or deploy a fresh build. A previous site without a receipt still needs the protocol 5
 build marker and must pass the package and HTTP checks. Deploy a matching build if the marker is
 missing. When rotating a modified or unrecognized copy, the installer reports a private `web-saved-*`
-directory outside `web/`. Review it for any local files you want to keep.
+directory outside `web/`. Review it for any local files you want to keep. If a file changes in
+the new viewer during verification, the installer restores the original site and keeps the edited
+copy for review.
 
 ### 4.1 Linux device kit
 

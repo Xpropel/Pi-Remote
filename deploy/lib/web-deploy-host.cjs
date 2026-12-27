@@ -238,7 +238,10 @@ function receipts(file) {
     const data = JSON.parse(bytes);
     if (data?.format === receiptFormat && Object.keys(data).length === 2 && Array.isArray(data.sites) && data.sites.length <= 2 &&
         data.sites.every(pair => Array.isArray(pair) && pair.length === 2 && pair.every(item => typeof item === "string") &&
-          /^\d+:\d+$/.test(pair[0]) && /^[a-f0-9]{64}$/.test(pair[1]))) return { bytes, known: new Map(data.sites) };
+          /^\d+:\d+$/.test(pair[0]) && /^[a-f0-9]{64}$/.test(pair[1]))) {
+      const known = new Map(data.sites);
+      if (known.size === data.sites.length) return { bytes, known };
+    }
   } catch {}
   return null;
 }
@@ -379,7 +382,10 @@ async function publish(app, work, action, verifyLive) {
   if (previous) inventory(loc.previous, false);
   if (action === "rollback") {
     if (!previous) fail("No previous web release is available.");
-    const known = history?.known.get(previous);
+    // Only an absent file is a legacy installation. An unreadable
+    // receipt cannot establish whether the saved build was modified.
+    if (!history) fail("Cannot verify the viewer receipt. Restore .pi-remote-web.json before rollback.");
+    const known = history.known.get(previous);
     if (known && fingerprint(loc.previous) !== known) {
       fail("The previous viewer was modified or damaged. Both copies were kept. Check web.prev before retrying.");
     }
@@ -411,6 +417,9 @@ async function publish(app, work, action, verifyLive) {
     syncDir(app);
     await verifyLive(samples);
     if (directory(loc.site) !== state.next || directory(loc.previous) !== previous) fail("Another update changed the site.");
+    // The network probe only samples files. An in-place edit can
+    // preserve both the directory identity and every sampled response.
+    if (fingerprint(loc.site) !== state.fingerprint) fail("The viewer changed during verification.");
     if (old) {
       if (previous) fs.renameSync(loc.previous, loc.earlier);
       fs.renameSync(old, loc.previous);

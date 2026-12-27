@@ -420,6 +420,55 @@ test("rollback declines a changed lazy chunk even if the previous site still has
   checkData();
 });
 
+test("an unreadable deployment receipt cannot silently turn a recorded rollback into a legacy rollback", linux, t => {
+  const box = fixture(t);
+  const { app, rootDir, read, checkData } = box;
+  build(rootDir);
+  assert.equal(localRelease(box).status, 0);
+  fs.rmSync(path.join(rootDir, "web"), { recursive: true });
+  build(rootDir, "654321");
+  assert.equal(localRelease(box).status, 0);
+  const receipt = path.join(app, ".pi-remote-web.json");
+  const saved = fs.readFileSync(receipt);
+  const partial = saved.subarray(0, saved.length - 1);
+  const duplicate = JSON.parse(saved);
+  duplicate.sites[1] = duplicate.sites[0];
+  for (const damaged of [partial, Buffer.from(JSON.stringify(duplicate))]) {
+    fs.writeFileSync(receipt, damaged);
+    const result = localRelease(box, "rollback");
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /receipt/i);
+    assert.deepEqual(fs.readFileSync(receipt), damaged);
+    assert.equal(read("web/verify.html"), "Check 654321");
+    assert.equal(read("web.prev/verify.html"), "Check 123456");
+  }
+  fs.writeFileSync(receipt, saved);
+  assert.equal(localRelease(box, "rollback").status, 0);
+  assert.equal(read("web/verify.html"), "Check 123456");
+  checkData();
+});
+
+test("a matching directory identity cannot confirm a build edited during live verification", linux, async t => {
+  const { app, rootDir, home, read, checkData } = fixture(t);
+  build(app);
+  build(rootDir, "654321");
+  const staging = home();
+  write(path.join(staging, "web.tar.gz"), pack(rootDir).archive);
+  const item = "assets/lazy-654321.js";
+  await assert.rejects(publish(app, staging, "install", async () => {
+    const file = path.join(app, "web", item);
+    fs.writeFileSync(file, "X".repeat(fs.statSync(file).size));
+  }), /changed during verification/);
+  fs.rmSync(staging, { recursive: true });
+  assert.equal(read("web/verify.html"), "Check 123456");
+  assert.equal(fs.existsSync(path.join(app, ".web-pending")), false);
+  const saved = fs.readdirSync(app).find(name => name.startsWith("web-saved-"));
+  const copy = fs.readdirSync(path.join(app, saved)).find(name => ["candidate", "unverified", "before"].includes(name));
+  assert.match(read(path.join(saved, copy, item)), /^X+$/);
+  assert.equal(fs.statSync(path.join(app, saved)).mode & 0o777, 0o700);
+  checkData();
+});
+
 test("restoring a failed publication preserves edits inside the unconfirmed site", linux, async t => {
   const { app, rootDir, home, read } = fixture(t);
   build(app);
