@@ -1,4 +1,4 @@
-import { memo, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { memo, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react"
 import { Check, X } from "lucide-react"
 import { getLanguage, t } from "@/i18n/index"
 import {
@@ -11,7 +11,7 @@ import { sharedInput } from "./sharedInput"
 import type { Result } from "./generated/contract"
 import { activeStates, hasTeamCredential, historyStates, limits, searchKey } from "./generated/models"
 import { draftLimitMessage, taskIssues, taskNames } from "./labels"
-import { useListReturn, usePager } from "./Pager"
+import { useListReturn, usePager, type ListPlace } from "./Pager"
 import { useTeamData, useViewAction, type Channel } from "./useTeam"
 
 type TaskProps = {
@@ -38,18 +38,30 @@ export function Tasks({ summary, startReviews, ...props }: TaskProps & { summary
           ))}
         </nav>
       )}
-      {counts[current] ? <TaskSection key={current} {...props} section={current} total={counts[current]} />
-        : <p>{t("No reviews pending")}</p>}
+      {sections.map(section => counts[section] ? (
+        <TaskSection key={section} {...props} section={section} total={counts[section]} selected={section === current} />
+      ) : null)}
+      {!counts[current] && <p>{t("No reviews pending")}</p>}
     </>
   )
 }
 
-function TaskSection({ client, channel, project, section, total, open }: TaskProps & {
-  section: Section; total: number
-}) {
+type SectionProps = TaskProps & { section: Section; total: number }
+type Status = Pending["state"] | ""
+
+// Retain only navigation while switching tabs. Unmount the reader, its
+// results, open prompt and decision form as soon as the tab is hidden.
+function TaskSection({ selected, ...props }: SectionProps & { selected: boolean }) {
   const pager = usePager()
+  const [status, filter] = useState<Status>("")
+  const place = useRef<ListPlace>(null)
+  return selected ? <TaskList {...props} pager={pager} status={status} filter={filter} place={place} /> : null
+}
+
+function TaskList({ client, channel, project, section, total, open, pager, status, filter, place }: SectionProps & {
+  pager: ReturnType<typeof usePager>; status: Status; filter: (value: Status) => void; place: RefObject<ListPlace | null>
+}) {
   const [focus, inspect] = useState<{ item: Pending; explain: boolean }>()
-  const [status, filter] = useState<Pending["state"] | "">("")
   const hide = useRef<HTMLButtonElement>(null)
   // A complete section can be filtered immediately. For paged sections
   // the service applies both filters before choosing the 40 visible rows.
@@ -59,7 +71,7 @@ function TaskSection({ client, channel, project, section, total, open }: TaskPro
     client.resource(section, { projectId: project.id }, query), channel.tasks, { onData: pager.received })
   // A new task can shift every row while the reader has the complete
   // request open. Restore the invoking control on the refreshed page.
-  const { frame: list, remember } = useListReturn(JSON.stringify([pager.query, status]), !focus && !!data)
+  const { frame: list, remember } = useListReturn(JSON.stringify([pager.query, status]), !focus && !!data, place)
   const lastPage = useRef({ position: pager.position, filter: pager.filter, status })
   useLayoutEffect(() => {
     list.current?.scrollTo(0, 0)
@@ -132,7 +144,7 @@ function TaskSection({ client, channel, project, section, total, open }: TaskPro
                 <span>{t("Status")}</span>
                 <select value={status} onChange={event => {
                   pager.first()
-                  filter(event.currentTarget.value as Pending["state"] | "")
+                  filter(event.currentTarget.value as Status)
                 }}>
                   <option value="">{t("All")}{!paged && " · " + found.length}</option>
                   {states.map(state => (

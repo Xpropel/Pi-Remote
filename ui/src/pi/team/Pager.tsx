@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState } from "react"
+import { useCallback, useLayoutEffect, useRef, useState, type RefObject } from "react"
 import { t } from "@/i18n/index"
 import { SearchField } from "./controls"
 import type { Page } from "./api"
@@ -7,12 +7,24 @@ type Position = { before: string } | { after: string }
 
 // Phone navigation removes the whole list. Save only its position and
 // three opaque row IDs on activation, never the list data or a scroll log.
-type Place = {
+export type ListPlace = {
   page: string; top: number; keyboard: boolean; rows: { id: string; offset: number }[]
 }
-export function useListReturn(page: string, ready: boolean) {
+export function useListReturn(page: string, ready: boolean, retainedRef?: RefObject<ListPlace | null>) {
   const frame = useRef<HTMLElement>(null)
-  const place = useRef<Place | null>(null)
+  const localRef = useRef<ListPlace | null>(null)
+  const placeRef = retainedRef ?? localRef
+  // Tab changes have no invoking list row. Capture one offset before React
+  // detaches the scroller. Preserve a full request's original list position
+  // if it is open, without moving focus away from the selected tab.
+  useLayoutEffect(() => {
+    const root = frame.current
+    if (!root || !retainedRef) return
+    return () => {
+      if (retainedRef.current) retainedRef.current.keyboard = false
+      else if (root.scrollTop) retainedRef.current = { page, top: root.scrollTop, keyboard: false, rows: [] }
+    }
+  }, [page, retainedRef])
   function remember(target: HTMLButtonElement, keyboard: boolean) {
     const root = frame.current
     if (!root) return
@@ -20,13 +32,13 @@ export function useListReturn(page: string, ready: boolean) {
     const rows = [target, target.nextElementSibling, target.previousElementSibling].flatMap(row =>
       row instanceof HTMLElement && row.dataset.listRow
         ? [{ id: row.dataset.listRow, offset: row.getBoundingClientRect().top - top }] : [])
-    place.current = { page, top: root.scrollTop, keyboard, rows }
+    placeRef.current = { page, top: root.scrollTop, keyboard, rows }
   }
   useLayoutEffect(() => {
     const root = frame.current
-    const saved = place.current
+    const saved = placeRef.current
     if (!root || !saved || !ready) return
-    place.current = null
+    placeRef.current = null
     if (saved.page !== page) return
     const top = root.getBoundingClientRect().top
     const matches = saved.rows.flatMap(row => {
@@ -40,7 +52,7 @@ export function useListReturn(page: string, ready: boolean) {
     const target = saved.keyboard ? first : nearest ?? first
     root.scrollTop = target?.y ?? saved.top
     if (saved.keyboard) target?.node.focus({ preventScroll: true })
-  }, [page, ready])
+  }, [page, ready, placeRef])
   return { frame, remember }
 }
 
