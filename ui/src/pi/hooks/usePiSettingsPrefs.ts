@@ -60,7 +60,9 @@ function createReader(storage: SettingsStorage | null | undefined) {
   }
 
   function onStorage(event: StorageEvent) {
-    if (event.key === null || event.key === SETTINGS_STORAGE_KEY) refresh()
+    if (event.key !== null && event.key !== SETTINGS_STORAGE_KEY) return
+    if (event.storageArea && event.storageArea !== target()) return
+    refresh()
   }
 
   function observe() {

@@ -2,7 +2,7 @@
  * Defaults, thinking behavior and compaction belong to the profile. */
 import { useMemo } from "react"
 import { thinkingLevelZh } from "@/pi/model/models"
-import { useSettings } from "../../SettingsContext.tsx"
+import { useSettings } from "../../useSettings.ts"
 import { DefaultModelChoice, ModelCatalog } from "../../pages/ModelCatalog.tsx"
 import {
   MODEL_NEW_SESSION_MODES,

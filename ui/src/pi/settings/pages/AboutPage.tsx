@@ -15,7 +15,7 @@ import { useAboutDiagnostics } from "@/pi/settings/pages/useAboutDiagnostics"
 import { serverDisplayName } from "@/pi/model/serverName"
 import { relayDisplayHostFromUrl, relayHttpBaseFromUrl } from "@/relay/relayEndpoint"
 import { CLIENT_VERSION } from "@/relay/protocol"
-import { useSettings } from "../SettingsContext"
+import { useSettings } from "../useSettings"
 import { SettingsHoverTitle, SettingsPageTitle, SettingsStatusBadge } from "../ui"
 import {
   OPEN_SOURCE_LICENSES,

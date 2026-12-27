@@ -23,7 +23,7 @@ import {
 } from "@/relay/controllers"
 import { useNow } from "@/pi/hooks/useNow"
 import { isAndroidNative, nativeCopyText, nativeSaveFile } from "@/platform/android"
-import { useSettings } from "../SettingsContext"
+import { useSettings } from "../useSettings"
 import { SettingsGroup, SettingsStatusDot } from "../ui"
 import { lastOnlineTextOf } from "./devicesLogic"
 import { MobileActionRow, MobileCard, MobileGroup, MobileTag } from "../mobile/atoms"

@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from "react"
 import { commandErrorText } from "@/pi/containers/cShared"
-import { useSettings } from "../SettingsContext.tsx"
+import { useSettings } from "../useSettings.ts"
 import { parsePreventSleepData, preventSleepViewOf } from "./deviceBehavior.ts"
 import { settingsRunCommand, type SettingsRelayLike } from "./settingsWrite.ts"
 import type { SettingsCommandState } from "./settingsWriteHooks.ts"

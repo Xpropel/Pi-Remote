@@ -26,7 +26,7 @@ import {
 } from "@/pi/usage"
 import { usageStatus } from "../../usage/activityStatus.ts"
 import { settingsDeviceOfflineOf } from "../model"
-import { useSettings } from "../SettingsContext"
+import { useSettings } from "../useSettings"
 import type { SettingsUsageMetric, SettingsUsageRange } from "../types"
 import { SettingsHoverTitle, SettingsSegmented } from "../ui"
 import "./usage.css"

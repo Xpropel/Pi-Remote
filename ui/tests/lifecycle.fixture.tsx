@@ -13,6 +13,9 @@ import { SETTINGS_WRITE_PENDING_RESTART_TEXT } from "../src/pi/settings/pages/se
 import { SettingsPiRestartDialog, SettingsPiUpdateDialog } from "../src/pi/settings/pages/SettingsPiDialogs.tsx"
 import { useSettingsPiRestart } from "../src/pi/settings/pages/useSettingsPiRestart.ts"
 import { SettingsProvider } from "../src/pi/settings/SettingsContext"
+import { usePiSettingsPrefs } from "../src/pi/hooks/usePiSettingsPrefs"
+import { useSettingsLocalState } from "../src/pi/settings/useSettingsLocalState"
+import { SETTINGS_PREFS_EVENT, SETTINGS_STORAGE_KEY } from "../src/pi/settings/model"
 import type { SettingsContextValue } from "../src/pi/settings/types"
 import { useHostCommand } from "../src/pi/settings/mobile/data"
 import { usePreventSleepToggle } from "../src/pi/settings/pages/deviceBehaviorHook"
@@ -158,12 +161,34 @@ function Diagnostics({ mobile }: { mobile: boolean }) {
   </>
 }
 
+function LocalSettings({ preview }: { preview: boolean }) {
+  const storage = preview ? null : undefined
+  const [prefs, actions] = useSettingsLocalState({ storage })
+  const host = usePiSettingsPrefs({ storage })
+  const [reviewed] = useState(prefs)
+  const [result, report] = useState("")
+  return <>
+    <output id="host">{host.privacyMode ? "private" : "public"}-{host.sendKey}</output>
+    <output id="current">{prefs.privacyMode ? "private" : "public"}-{prefs.sendKey}</output>
+    <button onClick={() => actions.setPref("privacyMode", !prefs.privacyMode)}>Privacy</button>
+    <button onClick={() => actions.setPref("sendKey", "ctrl-enter")}>Shortcut</button>
+    <button onClick={() => report(actions.mergePrefs({ sendKey: "ctrl-enter" }, reviewed) ? "saved" : "stale")}>Import</button>
+    <output id="result">{result}</output>
+  </>
+}
+
 const scenario = new URLSearchParams(location.search).get("case")
+if (scenario === "local" || scenario === "preview") {
+  const events: string[] = []
+  window.addEventListener(SETTINGS_PREFS_EVENT, () => events.push(SETTINGS_STORAGE_KEY))
+  Object.assign(window, { events, settingsKey: SETTINGS_STORAGE_KEY })
+}
 Object.assign(window, { pending, counts, gate, firstView })
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <PiLayerProvider>
-      {scenario?.startsWith("voice") ? <Dictation />
+      {scenario === "local" || scenario === "preview" ? <LocalSettings preview={scenario === "preview"} />
+        : scenario?.startsWith("voice") ? <Dictation />
         : scenario?.startsWith("stt") ? <SpeechSettings mobile={scenario === "stt-phone"} />
         : scenario === "restart" ? <RestartControls /> : scenario?.startsWith("diag")
         ? <Diagnostics mobile={scenario === "diag-phone"} /> : scenario ? <Configuration kind={scenario} /> : <Settings />}

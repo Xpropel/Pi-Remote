@@ -11,7 +11,7 @@
 import { useMemo, useState, type ReactNode } from "react"
 import { commandErrorText, commandsReady, useRelayCommand } from "@/pi/containers/cShared"
 import { SessionPolicy } from "./SessionPolicy"
-import { useSettings } from "../SettingsContext"
+import { useSettings } from "../useSettings"
 import { settingsItemInert } from "../types"
 import {
   APPROVAL_TOOLS_EMPTY_HINT,

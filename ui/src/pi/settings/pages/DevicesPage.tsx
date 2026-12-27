@@ -34,7 +34,7 @@ import { adminTokenErrorText, registrationTarget, canRevoke, deviceErrorText, EN
 import { useNow } from "@/pi/hooks/useNow"
 import { useReducedMotion } from "@/pi/hooks/useReducedMotion"
 import { hapticSelection, hapticSuccess, hapticWarning } from "@/platform/haptics"
-import { useSettings } from "../SettingsContext"
+import { useSettings } from "../useSettings"
 import { usePreventSleepToggle } from "./deviceBehaviorHook"
 import { settingsCommandsReady, settingsFallbackDeviceIdOf } from "./settingsWrite.ts"
 import { useSettingsCommand, useSettingsPendingRestartAt } from "./settingsWriteHooks.ts"

@@ -18,7 +18,7 @@ import { useRegistrationToken } from "@/pi/settings/pages/RegistrationToken"
 import { useRef, useState } from "react"
 import { useNow } from "@/pi/hooks/useNow"
 import { ShieldCheck } from "lucide-react"
-import { useSettings } from "../../SettingsContext.tsx"
+import { useSettings } from "../../useSettings.ts"
 import { downloadTextFile } from "../../pages/dataTools.ts"
 import {
   createIdentityBackup,

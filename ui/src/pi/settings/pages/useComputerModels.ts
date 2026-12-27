@@ -3,7 +3,7 @@ import { t } from "../../../i18n/index.ts"
 import type { ModelsData } from "../../../relay/data/contract.generated.ts"
 import { extendCatalog, type ComputerModels, type ModelTarget } from "../../../relay/data/computerModels.ts"
 import { deviceErrorText, errorCode } from "../../../relay/devices.ts"
-import { useSettings } from "../SettingsContext.tsx"
+import { useSettings } from "../useSettings.ts"
 import { settingsSessionKey } from "./useSettingsOperationTarget.ts"
 
 export type CatalogSource = { client: ComputerModels; target: ModelTarget; version: number }

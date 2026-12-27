@@ -6,7 +6,7 @@ import type { CatalogModel, ModelsData, ProviderInfo } from "../../../relay/data
 import type { CatalogEdit } from "../../../relay/data/computerModels.ts"
 import { errorCode } from "../../../relay/devices.ts"
 import { ModelConfigModal, ProviderConfigModal, ProviderModelsFetchModal, SettingsModal } from "../ConfigModals.tsx"
-import { useSettings } from "../SettingsContext.tsx"
+import { useSettings } from "../useSettings.ts"
 import { importedModels, keySourceLabel, modelEdit, modelError, modelForm, providerEdit, providerForm } from "./catalogEdits.ts"
 import { catalogModelSpecsOf } from "./modelContextOptions.ts"
 import { MODEL_THINKING_LEVELS, toggledEnabledModelsOf } from "./modelData.ts"

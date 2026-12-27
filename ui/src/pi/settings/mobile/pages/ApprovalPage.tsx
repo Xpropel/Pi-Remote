@@ -11,7 +11,7 @@ import { useMemo, useState } from "react"
 import { commandsReady } from "@/pi/containers/cShared"
 import { toolRowsOf } from "@/pi/model/dialogsData"
 import { SessionPolicy } from "../../pages/SessionPolicy"
-import { useSettings } from "../../SettingsContext.tsx"
+import { useSettings } from "../../useSettings.ts"
 import { hostCommandsReady, useHostCommand } from "../data.ts"
 import {
   APPROVAL_TOOLS_NOTE,

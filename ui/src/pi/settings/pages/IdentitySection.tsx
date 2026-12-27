@@ -25,7 +25,7 @@ import { useRegistrationToken } from "@/pi/settings/pages/RegistrationToken"
 import { useRef, useState } from "react"
 import { useNow } from "@/pi/hooks/useNow"
 import { ShieldCheck } from "lucide-react"
-import { useSettings } from "../SettingsContext"
+import { useSettings } from "../useSettings"
 import { SettingsGroup, SettingsNote, SettingsRow } from "../ui"
 import { downloadTextFile } from "./dataTools"
 import {

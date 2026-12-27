@@ -17,7 +17,8 @@ import { ProfileAccess } from "../ProfileAccess.tsx"
 import { MobilePageBody } from "./atoms.tsx"
 import { MobileIdentitySection } from "./pages/IdentitySection.tsx"
 import { useSettingsDialogFocus } from "../dialogFocus.ts"
-import { SettingsProvider, useSettingsLocalState } from "../SettingsContext.tsx"
+import { SettingsProvider } from "../SettingsContext.tsx"
+import { useSettingsLocalState } from "../useSettingsLocalState.ts"
 import { getRememberedMobileSettingsPage, rememberMobileSettingsPage as setRememberedMobileSettingsPage } from "../rememberPage.ts"
 import {
   settingsThemeOf,

@@ -340,3 +340,48 @@ for (const view of ["stt", "stt-phone"]) {
     await expect(name).toHaveCount(0)
   })
 }
+
+test("two settings views merge edits, reject outdated imports and handle a remote clear", async ({ page }) => {
+  await page.goto("http://127.0.0.1/?case=local")
+  await page.evaluate(() => {
+    const frame = document.createElement("iframe")
+    frame.src = "/?case=local"
+    document.body.appendChild(frame)
+  })
+  const peer = page.frameLocator("iframe")
+  await expect(peer.locator("#current")).toHaveText("public-enter")
+  await page.getByRole("button", { name: "Privacy" }).click()
+  await expect(peer.locator("#current")).toHaveText("private-enter")
+  await expect(peer.locator("#host")).toHaveText("private-enter")
+  await peer.getByRole("button", { name: "Import" }).click()
+  await expect(peer.locator("#result")).toHaveText("stale")
+  await expect(page.locator("#current")).toHaveText("private-enter")
+  await peer.getByRole("button", { name: "Shortcut" }).click()
+  await expect(page.locator("#current")).toHaveText("private-ctrl-enter")
+  await expect(page.locator("#host")).toHaveText("private-ctrl-enter")
+  await page.evaluate(() => localStorage.clear())
+  await expect(peer.locator("#current")).toHaveText("public-enter")
+  expect(await page.evaluate(() => localStorage.getItem(Reflect.get(window, "settingsKey")))).toBeNull()
+})
+
+test("a different storage area cannot publish an unrelated change, and previews stay isolated", async ({ page }) => {
+  for (const scenario of ["local", "preview"]) {
+    await page.goto("http://127.0.0.1/?case=" + scenario)
+    await page.getByRole("button", { name: "Privacy" }).click()
+    await expect(page.locator("#current")).toHaveText("private-enter")
+    const isolated = scenario === "preview"
+    const state = await page.evaluate(() => {
+      const key = Reflect.get(window, "settingsKey")
+      const stored = localStorage.getItem(key)
+      localStorage.removeItem(key)
+      window.dispatchEvent(new StorageEvent("storage", { key, storageArea: sessionStorage }))
+      return { saved: stored !== null, events: Reflect.get(window, "events").length }
+    })
+    expect(state).toEqual({ saved: !isolated, events: isolated ? 0 : 1 })
+    await expect(page.locator("#current")).toHaveText("private-enter")
+    await expect(page.locator("#host")).toHaveText(isolated ? "public-enter" : "private-enter")
+    await page.evaluate(() => window.dispatchEvent(new StorageEvent("storage", { key: null, storageArea: localStorage })))
+    await expect(page.locator("#host")).toHaveText("public-enter")
+    await expect(page.locator("#current")).toHaveText(isolated ? "private-enter" : "public-enter")
+  }
+})

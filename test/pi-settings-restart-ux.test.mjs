@@ -129,7 +129,7 @@ test("settingsPiRestart: banner and button copy for each phase", () => {
 })
 
 test("settings Restart Pi loop wiring: Context / Hooks / feedback bar / rail / config pages / devices page", () => {
-  const contextSrc = read("ui/src/pi/settings/SettingsContext.tsx")
+  const contextSrc = read("ui/src/pi/settings/useSettings.ts")
   assert.match(contextSrc, /export function useOptionalSettings/)
 
   const writeHooksSrc = read("ui/src/pi/settings/pages/settingsWriteHooks.ts")

@@ -456,12 +456,12 @@ describe("M-20, M-21, M-22: 6-language runtime behavior, bundle splitting, and i
     }
   })
 
-  test("M-20 & M-21: ATokenInput uses explicit hideLabel, SettingsContext checks storage before state update, bundle splits catalogs", () => {
+  test("M-20 & M-21: ATokenInput uses explicit hideLabel, useSettingsLocalState checks storage before state update, bundle splits catalogs", () => {
     const parts = read("ui/src/components/pi/shell/parts.tsx")
     assert.doesNotMatch(parts, /\.replace\(\/Show\/i/)
     assert.match(parts, /hideLabel\?: string/)
 
-    const settingsCtx = read("ui/src/pi/settings/SettingsContext.tsx")
+    const settingsCtx = read("ui/src/pi/settings/useSettingsLocalState.ts")
     const commitIdx = settingsCtx.indexOf("const commit = useCallback")
     const end = settingsCtx.indexOf("const applyPatch = useCallback", commitIdx)
     assert.ok(commitIdx >= 0 && end > commitIdx)

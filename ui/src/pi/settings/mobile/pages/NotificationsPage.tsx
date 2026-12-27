@@ -24,7 +24,7 @@ import {
   type LiveUpdateStatus,
 } from "@/platform/liveActivity"
 import { LiveDetailContext } from "../../../hooks/useAndroidLiveUpdate.ts"
-import { useSettings } from "../../SettingsContext.tsx"
+import { useSettings } from "../../useSettings.ts"
 import {
   MobileActionBar,
   MobileActionButton,

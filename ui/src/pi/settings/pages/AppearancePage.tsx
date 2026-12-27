@@ -10,7 +10,7 @@ import type { KeyboardEvent as ReactKeyboardEvent } from "react"
 import "@fontsource-variable/inter/wght.css"
 import "@fontsource-variable/geist/wght.css"
 import { nextEnabledOptionIndex, radioArrowStep } from "../radioNav.ts"
-import { useSettings } from "../SettingsContext"
+import { useSettings } from "../useSettings"
 import {
   SETTINGS_ACCENT_LABELS,
   SETTINGS_DENSITIES,

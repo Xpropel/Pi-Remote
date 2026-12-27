@@ -1,7 +1,7 @@
 import { Fragment, useId, useLayoutEffect, useRef, useState } from "react"
 import { t, tpl } from "@/i18n"
 import { ChevronLeft, ChevronRight, KeyRound, MonitorSmartphone, RefreshCw } from "lucide-react"
-import { useSettings } from "../SettingsContext"
+import { useSettings } from "../useSettings"
 import { identityActions } from "./identityApi"
 import type { Relay } from "@/relay/useRelay"
 import { ADMIN_TOKEN_COPY, errorCode } from "@/relay/devices"

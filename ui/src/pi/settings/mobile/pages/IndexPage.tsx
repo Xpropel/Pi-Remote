@@ -7,7 +7,7 @@
 import { ArrowUpCircle, PanelLeft, RotateCw } from "lucide-react"
 import { useNow } from "@/pi/hooks/useNow"
 import { isNativeApp } from "@/relay/relayEndpoint"
-import { useSettings } from "../../SettingsContext.tsx"
+import { useSettings } from "../../useSettings.ts"
 import { settingsPiRestartBannerOf } from "../../pages/settingsPiRestart.ts"
 import { settingsPiUpdateRowOf } from "../../pages/settingsPiUpdate.ts"
 import { SettingsPiRestartDialog, SettingsPiUpdateDialog } from "../../pages/SettingsPiDialogs.tsx"

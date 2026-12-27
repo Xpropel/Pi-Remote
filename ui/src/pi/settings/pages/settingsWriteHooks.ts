@@ -5,7 +5,7 @@ import { t } from "../../../i18n/index.ts"
 import type { ProfileData, ProfileUpdate } from "../../../relay/data/contract.generated.ts"
 import type { ProfileState, ProfileTarget } from "../../../relay/data/computerProfiles.ts"
 import { RelayError } from "../../../relay/devices.ts"
-import { useSettings } from "../SettingsContext.tsx"
+import { useSettings } from "../useSettings.ts"
 import { profileRestarts } from "./profileRestarts.ts"
 import { settingsSessionKey } from "./useSettingsOperationTarget.ts"
 import {

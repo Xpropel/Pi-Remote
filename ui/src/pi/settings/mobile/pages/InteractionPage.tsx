@@ -7,7 +7,7 @@
  */
 import { Check } from "lucide-react"
 import { PI_MOBILE_NAV_COPY, type PiMobileNavMode } from "@/pi/mobile/types"
-import { useSettings } from "../../SettingsContext.tsx"
+import { useSettings } from "../../useSettings.ts"
 import { MOBILE_NAV_DEFAULT } from "../types.ts"
 import { MobileGroup, MobileNote, MobilePageBody } from "../atoms.tsx"
 

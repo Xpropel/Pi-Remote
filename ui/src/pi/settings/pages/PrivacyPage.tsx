@@ -1,6 +1,6 @@
 import { PrivacyActions, PrivacyStorage } from "./PrivacyTools.tsx"
 import { DELETE_NOTE, RETENTION_NOTE } from "./privacyData.ts"
-import { useSettings } from "../SettingsContext"
+import { useSettings } from "../useSettings"
 import {
   SETTINGS_RETENTION,
   SETTINGS_RETENTION_LABELS,

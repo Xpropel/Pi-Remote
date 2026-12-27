@@ -8,7 +8,7 @@
  */
 import { useMemo, useState } from "react"
 import { McpServers } from "../../pages/McpServers.tsx"
-import { useSettings } from "../../SettingsContext.tsx"
+import { useSettings } from "../../useSettings.ts"
 import { useHostCommand } from "../data.ts"
 import {
   BUILTIN_EXTENSION_SPECS,

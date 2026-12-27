@@ -85,8 +85,8 @@ test("MULTI-01 settingsPrefsEqual checks every field including shortcut actions"
   assert.equal(model.settingsPrefsEqual(base, sameShortcuts), true)
 })
 
-test("MULTI-01 SettingsContext: reads latest storage before writing, listens to storage, never writes stale full object", () => {
-  const source = read("ui/src/pi/settings/SettingsContext.tsx")
+test("MULTI-01 useSettingsLocalState: reads latest storage before writing, listens to storage, never writes stale full object", () => {
+  const source = read("ui/src/pi/settings/useSettingsLocalState.ts")
   assert.match(source, /loadSettingsLocal\(target\(\)\)\.prefs/, "must read latest storage before write")
   assert.match(source, /mergeSettingsPrefs\(latest, effective\)/, "must merge patch onto latest prefs")
   assert.match(source, /mergeSettingsShortcuts\(/, "shortcuts must merge per action")

@@ -24,7 +24,7 @@ import {
 import { useSttConfig } from "@/pi/hooks/useSttConfig"
 import { settingsSessionKey } from "./useSettingsOperationTarget"
 import { SettingsModal } from "../ConfigModals"
-import { useSettings } from "../SettingsContext"
+import { useSettings } from "../useSettings"
 import {
   SettingsActionBar,
   SettingsActionButton,

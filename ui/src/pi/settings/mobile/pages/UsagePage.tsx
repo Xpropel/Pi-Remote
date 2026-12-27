@@ -15,7 +15,7 @@ import { MONTHLY_BUDGET_PRESETS, monthlyBudgetPresetLabel, monthlyQuotaSummaryOf
 import { useUsageActivity } from "@/pi/usage/useUsage"
 import type { UsageDay } from "@/pi/usage/types"
 import { settingsDeviceOfflineOf } from "../../model.ts"
-import { useSettings } from "../../SettingsContext.tsx"
+import { useSettings } from "../../useSettings.ts"
 import { UsageHeatmap } from "../../../usage/UsageHeatmap.tsx"
 import { usageValue as metricValueOf, weeklyUsage, type UsageMetric } from "../../../usage/calendar.ts"
 import { MOBILE_SETTINGS_METRICS } from "../types.ts"

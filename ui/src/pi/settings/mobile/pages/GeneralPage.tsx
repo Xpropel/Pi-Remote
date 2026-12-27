@@ -18,7 +18,7 @@ import { serverDisplayName } from "@/pi/model/serverName"
 import { isNativeApp, relayDisplayHostFromUrl, relayHttpBaseFromUrl } from "@/relay/relayEndpoint"
 import { switchDisplayStateOf } from "@/pi/model/switchSync"
 import type { PiApprovalGateTier } from "@/pi/model/prefs"
-import { useSettings } from "../../SettingsContext.tsx"
+import { useSettings } from "../../useSettings.ts"
 import { SettingsShortcutCapture } from "../../ui.tsx"
 import type { SettingsDeliveryMode, SettingsSendKey, SettingsStartView } from "../../types.ts"
 import {

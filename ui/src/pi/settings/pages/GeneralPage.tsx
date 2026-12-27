@@ -20,7 +20,7 @@ import { serverDisplayName } from "@/pi/model/serverName"
 import { relayDisplayHostFromUrl, relayHttpBaseFromUrl } from "@/relay/relayEndpoint"
 import { switchDisplayStateOf } from "@/pi/model/switchSync"
 import type { PiApprovalGateTier } from "@/pi/model/prefs"
-import { useSettings } from "../SettingsContext"
+import { useSettings } from "../useSettings"
 import {
   SETTINGS_AUTO_ARCHIVE,
   SETTINGS_LANGUAGES,

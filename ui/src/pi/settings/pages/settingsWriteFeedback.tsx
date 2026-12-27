@@ -8,7 +8,7 @@
  */
 import type { ReactNode } from "react"
 import { CircleAlert, CircleCheck, Info, LoaderCircle, Lock, RotateCw, TriangleAlert, type LucideIcon } from "lucide-react"
-import { useOptionalSettings } from "../SettingsContext.tsx"
+import { useOptionalSettings } from "../useSettings.ts"
 import {
   SETTINGS_RESTART_APPLIED_TEXT,
   SETTINGS_WRITE_OK_TEXT,

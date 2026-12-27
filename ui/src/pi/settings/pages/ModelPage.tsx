@@ -1,7 +1,7 @@
 /** The computer catalog and its credentials are independent of live rooms.
  * Defaults, thinking behavior and compaction belong to the profile. */
 import { useMemo } from "react"
-import { useSettings } from "../SettingsContext.tsx"
+import { useSettings } from "../useSettings.ts"
 import { DefaultModelChoice, ModelCatalog } from "./ModelCatalog.tsx"
 import {
   MODEL_NEW_SESSION_MODES,

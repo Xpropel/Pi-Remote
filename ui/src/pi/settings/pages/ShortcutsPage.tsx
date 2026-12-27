@@ -10,7 +10,7 @@
  */
 import { useMemo, useState, type KeyboardEvent } from "react"
 import { Pencil, Search } from "lucide-react"
-import { useSettings } from "../SettingsContext"
+import { useSettings } from "../useSettings"
 import {
   SETTINGS_SHORTCUT_ACTIONS,
   SETTINGS_SHORTCUT_GROUP_LABELS,

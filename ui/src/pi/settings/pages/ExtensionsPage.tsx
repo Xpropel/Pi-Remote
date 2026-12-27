@@ -8,7 +8,7 @@
  */
 import { useMemo, useState, type ReactNode } from "react"
 import { McpServers } from "./McpServers.tsx"
-import { useSettings } from "../SettingsContext"
+import { useSettings } from "../useSettings"
 import type { SettingsItemStatus } from "../types"
 import {
   ExtensionResourceModal,

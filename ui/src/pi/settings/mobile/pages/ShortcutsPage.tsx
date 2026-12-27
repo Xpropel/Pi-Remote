@@ -4,7 +4,7 @@
  * Web app's own keybinding system, unrelated to pi's keybindings.json.
  * Mainly for external keyboards on mobile; tap the shortcut on the right of a row to record a new combo and save to local preferences.
  */
-import { useSettings } from "../../SettingsContext.tsx"
+import { useSettings } from "../../useSettings.ts"
 import { SETTINGS_SHORTCUT_ACTIONS, SETTINGS_SHORTCUT_GROUP_LABELS, type SettingsShortcutId } from "../../types.ts"
 import { SettingsShortcutCapture } from "../../ui.tsx"
 import { MobileGroup, MobilePageBody, MobileRow } from "../atoms.tsx"
