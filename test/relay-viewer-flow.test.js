@@ -283,3 +283,34 @@ test("snapshotBodyFrom includes writePending and writeConflict sparsely and Mess
   const d3 = new MessageDispatch({}, { maxPayloadBytes: 16 * 1024 * 1024 }, {});
   assert.equal(d3.maxBytes, 16 * 1024 * 1024);
 });
+
+test("one broadcast measures its UTF-8 payload once while preserving each viewer's flow control", async t => {
+  const { broadcast } = require("../relay/wire");
+  const peers = [peer(t), peer(t), peer(t)];
+  const busy = peers[1];
+  busy.ws.bufferedAmount = cfg.viewerMaxBufferBytes;
+  const frame = { type: "room_event", room: "first", event: { type: "message_end", text: "工作正常 🎉" } };
+  const payload = JSON.stringify(frame);
+  const actual = Buffer.byteLength;
+  let measures = 0;
+  const stub = t.mock.method(Buffer, "byteLength", (text, encoding) => {
+    if (text === payload) measures++;
+    return actual(text, encoding);
+  });
+  try {
+    broadcast(new Set(peers.map(row => row.ws)), frame, cfg);
+  } finally { stub.mock.restore(); }
+  assert.equal(measures, 1);
+  assert.deepEqual(peers[0].frames, [frame]);
+  assert.deepEqual(peers[2].frames, [frame]);
+  assert.deepEqual(busy.frames, []);
+  assert.equal(busy.budget.bytes, actual(payload));
+  busy.ws.bufferedAmount = 0;
+  await until(() => busy.frames.length === 1);
+  assert.deepEqual(busy.frames, [frame]);
+  for (const row of peers) {
+    assert.equal(row.budget.inFlight, actual(payload));
+    row.callbacks.shift()();
+    assert.equal(row.budget.inFlight, 0);
+  }
+});

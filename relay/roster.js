@@ -1,6 +1,6 @@
 "use strict";
 
-const { send } = require("./wire");
+const { prepareText, sendPrepared } = require("./wire");
 const { success } = require("./api/replies");
 
 // These are already pruned viewer projections. Never compare raw rooms,
@@ -12,7 +12,8 @@ const BUDGET = 16 * 1024 * 1024;
  * @typedef {Record<string, unknown>} Row
  * @typedef {{rooms?: Row[], devices?: Row[], inbox?: Row[], cleanupPending?: boolean, type?: string, transportLimited?: boolean}} Projection
  * @typedef {{id: string, op: string}} Request
- * @typedef {{_rosterRev?: number}} Viewer
+ * @typedef {import("./wire").Outbound & {_rosterRev?: number}} Viewer
+ * @typedef {ReturnType<typeof prepareText>} Payload
  * @typedef {Map<string, string>} Rows
  * @typedef {{users: number, rev: number, bytes: number, contentBytes: number, cleanupPending?: boolean,
  *   rooms?: Rows, devices?: Rows, inbox?: Rows}} Baseline
@@ -105,8 +106,8 @@ function delta(before, after, frame, bytes) {
     changed = true;
   }
   if (!changed) return null;
-  const data = JSON.stringify({ type: "update", op: "roster", data: patch });
-  return Buffer.byteLength(data) < bytes ? data : undefined;
+  const data = prepareText(JSON.stringify({ type: "update", op: "roster", data: patch }));
+  return data.bytes < bytes ? data : undefined;
 }
 
 /** @param {Projection} frame @param {number} rosterRev */
@@ -143,18 +144,18 @@ class RosterPublisher {
     const rosterRev = ++this.sequence;
     const login = frame.type === "auth_result";
     const incremental = !login && !request && connections.some(socket => this.baselines.has(socket));
-    /** @type {string | undefined} */
+    /** @type {Payload | undefined} */
     let full;
     function snapshot() {
       if (full === undefined) {
-        full = JSON.stringify(login ? { ...frame, rosterRev } : request ? success(request, { ...frame, rosterRev })
-          : update(frame, rosterRev));
+        full = prepareText(JSON.stringify(login ? { ...frame, rosterRev } : request ? success(request, { ...frame, rosterRev })
+          : update(frame, rosterRev)));
       }
       return full;
     }
 
     const limit = this.config.viewerMaxBufferBytes;
-    let next = !incremental && Buffer.byteLength(snapshot()) > limit
+    let next = !incremental && snapshot().bytes > limit
       ? null : project(frame, rosterRev, this.budget - this.bytes, incremental);
     let bytes = 0;
     if (next && incremental) {
@@ -165,7 +166,7 @@ class RosterPublisher {
       bytes = Buffer.byteLength(JSON.stringify(update(empty, rosterRev))) + next.contentBytes;
       if (bytes > limit) next = null;
     }
-    /** @type {Map<Baseline, string | null | undefined>} */
+    /** @type {Map<Baseline, Payload | null | undefined>} */
     const patches = new Map();
     for (const socket of connections) {
       const previous = this.baselines.get(socket);
@@ -176,7 +177,7 @@ class RosterPublisher {
         if (payload === null) continue;
       }
       this.forget(socket);
-      if (!send(socket, payload ?? snapshot(), this.config)) continue;
+      if (!sendPrepared(socket, payload ?? snapshot(), this.config)) continue;
       socket._rosterRev = rosterRev;
       if (next) {
         if (!next.users++) this.bytes += next.bytes;

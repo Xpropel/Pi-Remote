@@ -987,7 +987,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             if (config.serverName) authResult.serverName = config.serverName;
             sendAuthResult(socket, authResult);
             controllers.changed(state.accountId);
-            log("viewer authenticated (rooms:", rooms.list().length, ")", helloText(state));
+            log("viewer authenticated (rooms:", authResult.rooms.length, ")", helloText(state));
           } else {
             // Reject business/malformed frames before auth without side effects.
             noteAuthFailure(source);

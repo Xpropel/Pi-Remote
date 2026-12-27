@@ -591,3 +591,15 @@ test("a fresh viewer, a delayed viewer and an explicit reader converge without r
   for (const client of peers) publisher.forget(client)
   assert.equal(publisher.bytes, 0)
 })
+
+test("viewer login computes the account's roster once, without rebuilding other accounts for logging", async t => {
+  const { relay, populate, connect, close } = await openDataRelay()
+  t.after(close)
+  populate(sessionRows(60), 60)
+  populate([{ id: "outside" }], 1, "other", "another")
+  await nextTurn()
+  const listing = t.mock.method(relay.rooms, "list")
+  const viewer = await connect(["room.inbox"])
+  assert.equal(viewer.auth.rooms.length, 60)
+  assert.equal(listing.mock.callCount(), 1)
+})

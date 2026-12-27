@@ -36,6 +36,7 @@ const STRICT = new Set([
   "deploy/lib/storage-diagnostics.cjs",
   "relay/readiness.js",
   "relay/roster.js",
+  "relay/wire.js",
   "relay/storageStatus.js",
   "relay/store.js",
   "relay/store/methods.js",
