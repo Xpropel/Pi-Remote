@@ -288,6 +288,17 @@ test("changing a search discards a delayed match, and continuing a search does n
   }
 })
 
+async function addOffice(host: Awaited<ReturnType<typeof library>>) {
+  const other = await host.connect([], "local")
+  other.send({ type: "device_register", device: { sessionAccess: "all", id: "office", name: "Office", requiresSealedContent: false, platform: "linux", projects: ["/office"] } })
+  const sessions = sessionRows(144).map((row, i) => ({
+    ...row, cwd: "/office", id: "office-" + i, name: "Office " + i,
+    firstMessage: i === 143 ? "Notebook 258 is in a preview" : "Other text",
+  }))
+  await publisher(other, "office").publish(sessions, { full: true })
+  await expect.poll(() => host.relay.index.listSessions("admin", "office").total).toBe(144)
+}
+
 test("a previous device's pending search cannot populate a second device using the same query", async ({ page }) => {
   const host = await library(page, "Desk only · ")
   let release: (() => void) | undefined
@@ -301,14 +312,7 @@ test("a previous device's pending search cannot populate a second device using t
       })
     })
     await host.login()
-    const other = await host.connect([], "local")
-    other.send({ type: "device_register", device: { sessionAccess: "all", id: "office", name: "Office", requiresSealedContent: false, platform: "linux", projects: ["/office"] } })
-    const sessions = sessionRows(144).map((row, i) => ({
-      ...row, cwd: "/office", id: "office-" + i, name: "Office " + i,
-      firstMessage: i === 143 ? "Notebook 258 is in a preview" : "Other text",
-    }))
-    await publisher(other, "office").publish(sessions, { full: true })
-    await expect.poll(() => host.relay.index.listSessions("admin", "office").total).toBe(144)
+    await addOffice(host)
     const search = async () => {
       await page.getByRole("button", { name: /Search sessions/ }).first().click()
       await page.locator('input[aria-label="Search sessions"]:visible').fill("Notebook 258")
@@ -574,9 +578,9 @@ for (const mobile of [false, true]) {
 
 // A list landing must not download, mark as viewed or configure a live
 // conversation that the owner has never opened.
-async function mobileLanding(page: Page) {
+async function mobileLanding(page: Page, mobileNav: "list" | "drawer" = "list") {
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.addInitScript(() => localStorage.setItem("pi_remote_pi_prefs", JSON.stringify({ theme: "light", mobileNav: "list" })))
+  await page.addInitScript(mobileNav => localStorage.setItem("pi_remote_pi_prefs", JSON.stringify({ theme: "light", mobileNav })), mobileNav)
   const host = await library(page)
   const subscriptions: string[] = [], lookups: string[] = [], previews: string[] = []
   const commands: string[] = [], pages: string[] = []
@@ -610,9 +614,94 @@ async function mobileLanding(page: Page) {
   }
   const visit = (n: number) => page.goto(url + "?device=desk&session=session-" + String(n).padStart(5, "0"))
   return {
-    ...host, subscriptions, commands, pages, lookups, previews, live, visit,
+    ...host, subscriptions, commands, pages, lookups, previews, live, visit, url,
     hold: () => { hold = true }, waiting: () => !!release, release: () => release?.(),
   }
+}
+
+test("a phone device link opens that list without subscribing to the previously viewed conversation", async ({ page }) => {
+  const host = await mobileLanding(page)
+  try {
+    await host.live("session-00000")
+    await host.login()
+    await addOffice(host)
+    await page.locator('[data-pi-row-key="session-00000"]').first().click()
+    await expect.poll(() => host.subscriptions).toEqual(["session-00000"])
+    await page.goto(host.url + "?keep=1&device=office#reading")
+    await expect(page.getByRole("button", { name: /Switch device: current Office/ })).toBeVisible()
+    await expect(page.locator("[data-load-older-sessions]:visible").first()).toContainText("100 / 144")
+    expect(host.subscriptions).toEqual(["session-00000"])
+    expect(host.previews).toEqual([])
+    expect(host.lookups).toEqual([])
+  } finally {
+    await page.close()
+    await host.close()
+  }
+})
+
+test("switching a phone list between computers replaces the address and survives reload", async ({ page }) => {
+  const host = await mobileLanding(page)
+  try {
+    await host.login()
+    await addOffice(host)
+    await page.goto(host.url + "?keep=1&device=desk#reading")
+    const trigger = page.getByRole("button", { name: /Switch device:/ })
+    await expect(trigger).toHaveAccessibleName(/My device/)
+    const before = await page.evaluate(() => history.length)
+    await trigger.click()
+    await page.getByRole("menuitemradio", { name: /Office/ }).click()
+    await expect(trigger).toHaveAccessibleName(/Office/)
+    await expect(page).toHaveURL(host.url + "?keep=1&device=office#reading")
+    expect(await page.evaluate(() => history.length)).toBe(before)
+    await page.reload()
+    await expect(trigger).toHaveAccessibleName(/Office/)
+    await expect(page.locator("[data-load-older-sessions]:visible").first()).toContainText("100 / 144")
+    expect(host.subscriptions).toEqual([])
+    expect(host.previews).toEqual([])
+  } finally {
+    await page.close()
+    await host.close()
+  }
+})
+
+for (const viaHub of [false, true]) {
+  test("switching computers via " + (viaHub ? "Device Center" : "the drawer") + " leaves the previous chat", async ({ page }) => {
+    const host = await mobileLanding(page, "drawer")
+    const errors: string[] = []
+    page.on("pageerror", error => errors.push(error.message))
+    try {
+      await host.live("session-00000")
+      await host.login()
+      await addOffice(host)
+      await page.locator('[data-pi-row-key="session-00000"]').first().click()
+      await expect.poll(() => host.subscriptions).toEqual(["session-00000"])
+      await page.getByRole("button", { name: /Open sidebar/ }).click()
+      await page.getByRole("button", { name: /Switch device: current My device/ }).click()
+      if (viaHub) {
+        await page.getByRole("menuitem", { name: /Device Center/ }).click()
+        await page.locator('[data-pi-device-card="office"]').click()
+      } else {
+        await page.getByRole("menuitemradio", { name: /Office/ }).click()
+      }
+      await expect(page.locator('[data-pi-phone-nav="list"]')).toHaveCount(1)
+      await expect(page.locator("[data-load-older-sessions]:visible").first()).toContainText("100 / 144")
+      await expect(page).toHaveURL(host.url + "?device=office")
+      expect(host.subscriptions).toEqual(["session-00000"])
+      expect(host.previews).toEqual([])
+      // An explicit Forward still owns the old chat. Returning from there
+      // must honor the computer on the list entry, without a stale choice.
+      await page.goForward()
+      await expect(page.locator('[data-pi-phone-nav="chat"]')).toHaveCount(1)
+      await expect.poll(() => host.subscriptions).toEqual(["session-00000", "session-00000"])
+      await page.goBack()
+      await expect(page.getByRole("button", { name: /Switch device: current Office/ })).toBeVisible()
+      await expect(page).toHaveURL(host.url + "?device=office")
+      expect(errors).toEqual([])
+    } finally {
+      await page.close()
+      await host.close()
+    }
+  })
 }
 
 test("phone list requests only the chosen live room, then restores it on reload", async ({ page }) => {

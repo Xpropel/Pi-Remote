@@ -56,7 +56,7 @@ type Target = { sessionId: string; deviceId?: string }
 type Visit = {
   epoch: number
   base: PiPhoneBase
-  push?: { page: PiPhonePageKey; room: string; draft: string; back?: boolean }
+  push?: { page: PiPhonePageKey; room: string; device?: string; draft: string; back?: boolean }
   returned?: { action: PiPhonePushClose; room: string; page: PiPhonePageKey; phonePage: string }
 }
 
@@ -83,6 +83,7 @@ export interface PiPhoneNav {
 export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot): PiPhoneNav {
   const roomId = relay.roomId
   const deviceId = relay.lazySession?.deviceId ?? relay.rooms.find((r) => r.id === roomId)?.deviceId ?? relay.selectedDeviceId ?? undefined
+  const listDevice = ui.phonePage === "list" && ui.phoneListDevice === relay.selectedDeviceId ? ui.phoneListDevice : undefined
   const epoch = relay.historyEpoch
   const [pending, setPending] = useState<{ epoch: number; target: Target } | null>(null)
   const [failure, setFailure] = useState<Target | null>(null)
@@ -107,10 +108,10 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
   if (visit.epoch !== epoch) {
     setVisit({ epoch, base: "list" })
   } else if (pushed && !push) {
-    setVisit({ epoch, base, push: { page: raw, room: roomId, draft: relay.draft } })
+    setVisit({ epoch, base, push: { page: raw, room: roomId, device: deviceId, draft: relay.draft } })
   } else if (!pushed && push) {
     let action: PiPhonePushClose = push.back ? { kind: "none" }
-      : phonePushClosed({ base, roomAtOpen: push.room, roomId, phonePage: ui.phonePage })
+      : phonePushClosed({ base, roomAtOpen: push.room, deviceAtOpen: push.device, roomId, deviceId, phonePage: ui.phonePage })
     // An existing session in the same folder received the new prompt.
     if (action.kind === "list" && push.page === "new" && roomId && relay.draft !== push.draft) {
       action = { kind: "forward", sessionId: roomId }
@@ -147,7 +148,7 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
       }
     } else if (top === "search") act.setSearch(null)
   }, [act, setVisit])
-  const { openConversation, goIndex, resetIndex } = useMobileNavigation({ overlayCount: layers.length, closeTopOverlay })
+  const { openConversation, goIndex, resetIndex, replaceIndexDevice } = useMobileNavigation({ overlayCount: layers.length, closeTopOverlay })
 
   /** Route mirror: re-read from location.search on popstate; updated directly on openConversation */
   const routeRef = useRef<MobileRoute>({ screen: "index" })
@@ -208,6 +209,8 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
   })
 
   const followHistory = useEffectEvent((route: MobileRoute) => {
+    if (route.screen === "index" && route.deviceId && route.deviceId !== relay.selectedDeviceId &&
+        relay.devices.some(device => device.id === route.deviceId)) relay.selectDevice(route.deviceId)
     const matching = route.screen === "conversation" && route.deviceId && route.deviceId !== deviceId ? "" : roomId
     const visible = opening ? (samePhoneRoute(route, routeOfTarget(opening)) ? opening.sessionId : "") : matching
     const step = phoneRouteStep(route, page === "chat" ? "chat" : "list", visible)
@@ -249,6 +252,13 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
   const restore = useEffectEvent(() => {
     startedRef.current = true
     const route = parseMobileRoute(window.location.search)
+    // Device Center replaces the phone shell. Its explicit choice must win
+    // over the chat address left behind by the previous mount. Leave seenRef
+    // unset so normal reconciliation pops the chat, then updates the list.
+    if (listDevice && route.screen === "conversation" && historyState()?.__piMobile === "conversation") {
+      routeRef.current = route
+      return
+    }
     const base = isPhonePushPage(page) ? phoneBaseOf({ boot, phonePage: ui.phonePage, roomId }) : (page as PiPhoneBase)
     const init = phoneNavInit({ route, ownConversation: historyState()?.__piMobile === "conversation", base, roomId, deviceId })
     if (init.kind === "rewrite") {
@@ -350,6 +360,16 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
     if (waitBackRef.current) return
     const route = routeRef.current
     const base: PiPhoneBase = page === "chat" ? "chat" : "list"
+    // Consume a deliberate switch only after arriving at the real index,
+    // never on an overlay sentinel or on the previous chat's history entry.
+    if (ui.phoneListDevice && !listDevice) act.setPhonePage(ui.phonePage)
+    if (listDevice && page === "list" && route.screen === "index" && !layers.length && !historyState()?.__piMobileLayer) {
+      if (route.deviceId !== listDevice) {
+        replaceIndexDevice(listDevice)
+        routeRef.current = { screen: "index", deviceId: listDevice }
+      }
+      act.setPhonePage("list")
+    }
     if (userPopRef.current) {
       userPopRef.current = false
       seenRef.current = { page, roomId, deviceId }
@@ -386,7 +406,8 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
       }
     }
     seenRef.current = { page, roomId, deviceId }
-  }, [tick, epoch, page, roomId, deviceId, ui.phonePage, returned, opening, layers.length, act, later, rerun, pushConversation, pushAfterSentinel, goIndex, resetIndex])
+  }, [tick, epoch, page, roomId, deviceId, ui.phonePage, returned, opening, layers.length, act, later, rerun,
+    pushConversation, pushAfterSentinel, goIndex, resetIndex, replaceIndexDevice, listDevice, ui.phoneListDevice])
 
   // Deep link / forward: resolve real room (matches legacy MobileApp; cross-device rows use sidebarSessionsOf + openSessionRow)
   const { authed, deviceMode, selectedDeviceId, devices, rooms, sessionDirectory, sessionPages,

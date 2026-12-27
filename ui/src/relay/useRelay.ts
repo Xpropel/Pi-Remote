@@ -2567,7 +2567,10 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
           // A second, independent restore could open a different room or
           // apply an archived selection after the owner has gone back.
           const previous = restoreRef.current
-          const destination = previous && phoneEntry?.sessionId ? phoneEntry : undefined
+          // A phone list link (?device= without a session) is a destination,
+          // too. Select its computer before the first page request and don't
+          // subscribe to a saved conversation under the list.
+          const destination = previous && (phoneEntry?.sessionId || phoneEntry?.deviceId) ? phoneEntry : undefined
           const linkedDevice = destination?.deviceId
           if (linkedDevice && nextDevices.some(d => d.id === linkedDevice)) {
             selectedDeviceRef.current = linkedDevice

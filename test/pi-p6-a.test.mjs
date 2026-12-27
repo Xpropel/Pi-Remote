@@ -153,6 +153,9 @@ describe("overlays and push pages", () => {
     // First message starts a new room -> push into chat
     assert.deepEqual(phonePushClosed({ base: "list", roomAtOpen: "r-s1", roomId: "r-new", phonePage: "chat" }), { kind: "forward", sessionId: "r-new" })
     assert.deepEqual(phonePushClosed({ base: "chat", roomAtOpen: "", roomId: "r-new", phonePage: "chat" }), { kind: "forward", sessionId: "r-new" })
+    assert.deepEqual(phonePushClosed({
+      base: "list", roomAtOpen: "copy", deviceAtOpen: "desk", roomId: "copy", deviceId: "office", phonePage: "chat",
+    }), { kind: "forward", sessionId: "copy" })
     // chat -> changes/settings -> back stays on chat
     assert.deepEqual(phonePushClosed({ base: "chat", roomAtOpen: "r-s1", roomId: "r-s1", phonePage: "chat" }), { kind: "none" })
     // list -> settings -> already back on list
@@ -189,6 +192,13 @@ describe("route <-> UI mapping", () => {
     assert.deepEqual(phoneNavInit({ route: conv("r-s4"), ownConversation: false, base: "list", roomId: "" }), { kind: "open", sessionId: "r-s4" })
     // Own entry whose UI switched session while on desktop -> rewrite URL keeping state
     assert.deepEqual(phoneNavInit({ route: conv("r-s4"), ownConversation: true, base: "chat", roomId: "r-s1" }), { kind: "rewrite", route: conv("r-s1"), keepState: true })
+    // A desktop switch between copies still changes the destination.
+    assert.deepEqual(phoneNavInit({
+      route: conv("copy", "desk"), ownConversation: true, base: "chat", roomId: "copy", deviceId: "office",
+    }), { kind: "rewrite", route: conv("copy", "office"), keepState: true })
+    assert.deepEqual(phoneNavInit({
+      route: conv("copy", "desk"), ownConversation: false, base: "chat", roomId: "copy", deviceId: "office",
+    }), { kind: "open", sessionId: "copy", deviceId: "desk" })
     // Own entry after reload before relay connects -> open target session
     assert.deepEqual(phoneNavInit({ route: conv("r-s4"), ownConversation: true, base: "list", roomId: "" }), { kind: "open", sessionId: "r-s4" })
     assert.deepEqual(phoneNavInit({ route: conv("r-s1"), ownConversation: true, base: "chat", roomId: "r-s1" }), { kind: "open", sessionId: "r-s1" })

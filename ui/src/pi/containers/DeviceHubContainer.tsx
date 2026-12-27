@@ -58,7 +58,7 @@ export function DeviceHubContainer(props: PiAppProps & { variant: PiVariant; the
         act.openSession()
       } else {
         act.setView("session")
-        act.setPhonePage("list")
+        act.setPhonePage("list", deviceId)
         act.closeDeviceHub()
       }
       return

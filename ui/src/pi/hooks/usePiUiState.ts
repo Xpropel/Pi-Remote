@@ -38,6 +38,9 @@ export interface PiUi {
   paletteOpen: boolean
   /** Phone: session list page / conversation page */
   phonePage: "list" | "chat"
+  /** One deliberate computer choice, consumed after reaching its list.
+   * Device Center temporarily unmounts the phone navigation hook. */
+  phoneListDevice?: string
   /** Sidebar search: null = inactive; "" = search box just opened */
   search: string | null
   /** Anchored menus and popover panel above tray (desktop) */
@@ -86,7 +89,7 @@ export interface PiUiActions {
   /** Open file view */
   openFile(path: string): void
   setPaletteOpen(open: boolean): void
-  setPhonePage(page: "list" | "chat"): void
+  setPhonePage(page: "list" | "chat", listDevice?: string): void
   setSearch(query: string | null): void
   openMenu(menu: PiUiOverlay): void
   closeMenu(): void
@@ -219,7 +222,7 @@ export function usePiUiState(options: { seed?: PiUiSeed; persist?: boolean; onPe
     const patch = (next: (cur: PiUi) => Partial<PiUi>) => setUi((cur) => ({ ...cur, ...next(cur) }))
     return {
       clearSessionViews: () => patch(() => ({
-        phonePage: "list", pane: null, file: null, paletteOpen: false, search: null,
+        phonePage: "list", phoneListDevice: undefined, pane: null, file: null, paletteOpen: false, search: null,
         dialog: null, menu: null, sheet: null,
       })),
       openSession: () =>
@@ -251,7 +254,7 @@ export function usePiUiState(options: { seed?: PiUiSeed; persist?: boolean; onPe
       togglePane: () => patch((cur) => (cur.view !== "session" ? {} : { pane: cur.pane ? null : lastPane.current })),
       openFile: (path) => patch(() => ({ pane: "file", file: path })),
       setPaletteOpen: (paletteOpen) => patch(() => (paletteOpen ? { paletteOpen: true, search: null } : { paletteOpen: false })),
-      setPhonePage: (phonePage) => patch(() => ({ phonePage })),
+      setPhonePage: (phonePage, listDevice) => patch(() => ({ phonePage, phoneListDevice: phonePage === "list" ? listDevice : undefined })),
       setSearch: (search) => patch(() => (search !== null ? { search, paletteOpen: false } : { search: null })),
       openMenu: (menu) => patch(() => ({ menu })),
       closeMenu: () => patch(() => ({ menu: null })),

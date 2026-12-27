@@ -236,7 +236,11 @@ function CursorMobileShell({
       resetNewSessionSelection()
       act.newSession()
     },
-    selectDevice: (deviceId) => relay.selectDevice(deviceId),
+    selectDevice: (deviceId) => {
+      if (relay.selectedDeviceId === deviceId) return
+      relay.selectDevice(deviceId)
+      act.setPhonePage("list", deviceId)
+    },
     addDevice: () => act.openSheet({ id: "a:pairing" }),
     openDeviceHub: () => act.openDeviceHub(),
     // Matches desktop sidebar: pin / archive only live in this browser; show a normal notice card when adding, silent when removing
