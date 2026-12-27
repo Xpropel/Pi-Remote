@@ -557,9 +557,13 @@ function scheduleError(times: number[], selected: number | undefined, now = Date
   return ""
 }
 
+const autoSize = typeof CSS !== "undefined" && CSS.supports("field-sizing", "content")
+
 function fitInput(el: HTMLTextAreaElement) {
-  el.style.height = "auto"
-  el.style.height = el.value ? el.scrollHeight + "px" : ""
+  const scroll = el.scrollTop
+  el.style.height = ""
+  if (el.value) el.style.height = el.scrollHeight + "px"
+  if (scroll) el.scrollTop = scroll
 }
 
 function Unconfirmed({ discard }: { discard: () => void }) {
@@ -639,10 +643,34 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
     observer.observe(el)
     return () => observer.disconnect()
   }, [scheduled, error, retry?.taskId, review, uncertain, pendingEdit, changed])
+  // Older WebViews need a new measurement when text wraps differently,
+  // including after rotation without a keystroke. Ignore our own height changes.
+  useLayoutEffect(() => {
+    const el = input.current
+    if (el && !autoSize) fitInput(el)
+  }, [message, path])
+  useLayoutEffect(() => {
+    const el = input.current
+    if (!el || autoSize || typeof ResizeObserver === "undefined") return
+    let width: number | undefined
+    let frame: number | undefined
+    const observer = new ResizeObserver(([entry]) => {
+      if (!entry || entry.contentRect.width === width) return
+      width = entry.contentRect.width
+      if (frame === undefined && el.value) frame = requestAnimationFrame(() => {
+        frame = undefined
+        fitInput(el)
+      })
+    })
+    observer.observe(el)
+    return () => {
+      observer.disconnect()
+      if (frame !== undefined) cancelAnimationFrame(frame)
+    }
+  }, [path])
   useLayoutEffect(() => {
     const el = input.current
     if (!el) return
-    fitInput(el)
     if (retry?.taskId) {
       el.setSelectionRange(0, 0)
       el.scrollTop = 0
@@ -681,7 +709,6 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
       })
       drafts.settle(path, operationId, true)
       channel.changed(project.id, "tasks")
-      if (input.current && !drafts.get(path).message) input.current.style.height = ""
     } catch (err) {
       // The member may already be typing in another session. Keep this
       // outcome attached to its original request, including after returning.
@@ -776,7 +803,6 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
             if (retry) drafts.cancelRevision(path, retry.taskId)
             else {
               drafts.put(project.id, project.revision, path, { message: "", due: "", scheduled: false })
-              if (input.current) input.current.style.height = ""
             }
           }} />
         )}
@@ -787,7 +813,7 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
             <button type="button" className="pt-icon" aria-pressed={scheduled} aria-label={t("Schedule message")}
               onClick={() => change({ scheduled: !scheduled })} disabled={busy || uncertain}><Clock3 size={18} /></button>
           )}
-          <textarea rows={1} ref={input} aria-label={t("Message")} placeholder={t("Message Pi")} readOnly={busy || uncertain} value={message}
+          <textarea rows={1} ref={input} data-auto-size={autoSize || undefined} aria-label={t("Message")} placeholder={t("Message Pi")} readOnly={busy || uncertain} value={message}
             onPaste={event => {
               messageInput.onPaste(event)
               const el = event.currentTarget
@@ -800,7 +826,7 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
             }}
             onChange={event => {
               if (!drafts.fits(path, event.currentTarget.value.length)) return limit()
-              if (messageInput.onChange(event)) fitInput(event.currentTarget)
+              messageInput.onChange(event)
             }}
             onKeyDown={e => {
               if (!retry && !review && !uncertain && e.key === "Enter" && !e.shiftKey &&

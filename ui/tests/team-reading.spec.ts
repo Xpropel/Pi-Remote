@@ -296,6 +296,54 @@ const frames = (page: Page) => page.evaluate(async () => {
   for (let i = 0; i < 6; i++) await new Promise(requestAnimationFrame)
 })
 
+for (const fallback of [false, true]) test.describe(fallback ? "Older WebView composer" : "Native field sizing", () => {
+  test.use({ viewport: { width: 600, height: 780 }, isMobile: true, hasTouch: true })
+
+  test("a team draft follows width changes without losing its selection or exceeding the height cap", async ({ page }) => {
+    if (fallback) {
+      await page.addInitScript(() => {
+        const supports = CSS.supports.bind(CSS)
+        CSS.supports = (name: string, value?: string) => {
+          if (name === "field-sizing") return false
+          return value === undefined ? supports(name) : supports(name, value)
+        }
+      })
+      await page.reload()
+    }
+    const draft = page.getByRole("textbox", { name: "Message", exact: true })
+    const height = () => draft.evaluate(el => el.clientHeight)
+    const single = await height()
+    await draft.evaluate(el => {
+      const read = Object.getOwnPropertyDescriptor(Element.prototype, "scrollHeight")!.get!
+      let reads = 0
+      Object.defineProperty(el, "scrollHeight", { configurable: true, get() {
+        reads++
+        return read.call(el)
+      } })
+      Reflect.set(window, "editorReads", () => reads)
+    })
+    const text = "Review this version. ".repeat(5)
+    await draft.fill(text)
+    await draft.pressSequentially("Thank you")
+    const reads = await page.evaluate(() => Reflect.get(window, "editorReads")() as number)
+    if (!fallback) expect(reads).toBe(0)
+    const wide = await height()
+    expect(wide).toBeGreaterThan(single)
+    await draft.evaluate(el => (el as HTMLTextAreaElement).setSelectionRange(8, 14))
+    await page.setViewportSize({ width: 320, height: 780 })
+    await expect.poll(height).toBeGreaterThan(wide)
+    await expect(draft).toHaveValue(text + "Thank you")
+    await expect(draft).toBeFocused()
+    await page.keyboard.insertText("THIS")
+    await expect(draft).toHaveValue(text.slice(0, 8) + "THIS" + text.slice(14) + "Thank you")
+    await draft.fill("多行草稿\n".repeat(60))
+    await expect.poll(height).toBeLessThanOrEqual(210)
+    await expect(button(page, "Send")).toBeInViewport()
+    await draft.fill("Short")
+    await expect.poll(height).toBe(single)
+  })
+})
+
 test.describe("streaming and reopening team reports", () => {
   test.use({ viewport: { width: 360, height: 740 }, isMobile: true, hasTouch: true })
   test("typing through long paragraph reflow keeps the tail pinned until the reader moves away", async ({ page }) => {

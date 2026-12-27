@@ -429,6 +429,7 @@
 }
 .pt-compose-info > .pt-field { padding: 5px 12px 10px; }
 .pt-compose-row { display: flex; align-items: flex-end; gap: 4px; min-width: 0; }
+.pt-compose-row textarea[data-auto-size] { field-sizing: content; }
 .pt-compose-row textarea {
   margin: 0;
   font: inherit;
