@@ -3436,6 +3436,38 @@ test("replacing an open snapshot preserves the conversation, draft and live task
   await expect(page.getByText("Shared files updated")).toHaveCount(2)
 })
 
+test("a withdrawn file response is released even while its dialog remains open", async ({ page }) => {
+  const f = await setup()
+  const project = await f.project("Desk")
+  const bytes = 96 * 1024
+  await replaceSnapshots(f, project, [{ name: "Private.txt", content: "x".repeat(bytes) }])
+  // Observe only the file response. A weak reference lets Chromium collect
+  // the parsed data as soon as the reader has released its last reference.
+  await page.addInitScript(path => {
+    const json = Response.prototype.json
+    Response.prototype.json = async function () {
+      const result = await json.call(this)
+      if (this.url.startsWith(path)) Reflect.set(window, "fileResponse", new WeakRef(result.data))
+      return result
+    }
+  }, f.api + "projects/" + project.id + "/files/")
+  const retained = async () => {
+    await page.requestGC()
+    return page.evaluate(() => Reflect.get(window, "fileResponse").deref()?.content.length ?? 0)
+  }
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await page.getByRole("button", { name: /Workspace/ }).click()
+  await button(page, "Private.txt").click()
+  await expect(dialog(page).locator(".pt-file")).toBeVisible()
+  expect(await retained()).toBe(bytes)
+  await replaceSnapshots(f, project, [])
+  await expect(dialog(page)).toContainText("This file is no longer shared")
+  await expect(dialog(page).locator(".pt-file")).toHaveCount(0)
+  await expect.poll(retained).toBe(0)
+  await expect(dialog(page)).toBeVisible()
+})
+
 test("a phone discards a late file response after a replacement and after losing access", async ({ browser }) => {
   const f = await setup()
   const p = await f.project("Documents")

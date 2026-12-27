@@ -83,7 +83,13 @@ export function useTeamData<T>(
       } while (requested !== undefined && !signal.aborted)
       pending = false
     }
-    return () => controller.abort()
+    return () => {
+      controller.abort()
+      // A disabled resource can outlive its last read, for example when an
+      // open file is withdrawn. The callback still closes over that payload.
+      previous = undefined
+      request.current = () => {}
+    }
   }, [client, key, connection, restart])
   useEffect(() => {
     if (!key || paused) return
