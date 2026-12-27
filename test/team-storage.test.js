@@ -54,6 +54,57 @@ test("all seven grants require their prerequisites across all 128 masks", () => 
   for (const n of [-1,128,1.1,null,"1",{}]) assert.throws(() => checkedMask(n));
 });
 
+test("a failed SQLite startup closes the open file before the next team start", t => {
+  const { dir, first } = fixture(t);
+  const { DatabaseSync } = require("node:sqlite");
+  const exec = DatabaseSync.prototype.exec;
+  let failed;
+  const fault = t.mock.method(DatabaseSync.prototype, "exec", function (sql) {
+    if (!failed) {
+      failed = this;
+      throw Object.assign(new Error("fixture startup error"), { code: "EIO" });
+    }
+    return exec.call(this, sql);
+  });
+  try {
+    assert.throws(() => openTeam(dir), { code: "EIO" });
+    assert.equal(failed.isOpen, false);
+  } finally {
+    fault.mock.restore();
+    if (failed?.isOpen) failed.close();
+  }
+  const next = openTeam(dir);
+  try { assert.equal(next.team().id, first.id); }
+  finally { next.close(); }
+});
+
+test("synchronous team transactions reject deferred work before committing and leave the writer reusable", t => {
+  const { dir } = fixture(t);
+  const db = openTeam(dir);
+  cleanup(t, () => db.close());
+  const previous = db.team();
+  let invoked = false;
+  assert.throws(() => db.write(async () => {
+    invoked = true;
+    db.run("UPDATE team SET version=version+1");
+  }), { code: "async_transaction" });
+  assert.equal(invoked, false);
+  for (const defer of [() => Promise.resolve(1), () => ({ then() {} })]) {
+    assert.throws(() => db.write(() => {
+      db.run("UPDATE team SET version=version+1");
+      return defer();
+    }), { code: "async_transaction" });
+    assert.equal(db.db.isTransaction, false);
+    assert.deepEqual(db.team(), previous);
+  }
+  const result = db.write(() => {
+    db.run("UPDATE team SET version=version+1");
+    return db.team();
+  });
+  assert.equal(result.version, previous.version + 1);
+  assert.deepEqual(db.team(), result);
+});
+
 test("an audit failure rolls back the sensitive operation and the previous version is usable", t => {
   const { first, dir } = fixture(t);
   const db = openTeam(dir);

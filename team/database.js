@@ -2,10 +2,13 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { DatabaseSync, backup } = require("node:sqlite");
+const { isAsyncFunction, isPromise } = require("node:util/types");
 const { snapshotFile, openSnapshot, verifySnapshot } = require("./snapshot");
-const { check, text, identity, issue, digest, opaqueId } = require("./access");
+const { check, TeamError, text, identity, issue, digest, opaqueId } = require("./access");
 const { limits, required, searchKey, taskIssues } = require("./protocol/models.mjs");
 
+/** @typedef {import("node:sqlite").SQLInputValue} SqlValue */
+/** @typedef {(key: string) => void} SaveKey */
 const SCHEMA_VERSION = 5;
 const schema = `
   CREATE TABLE team(
@@ -154,6 +157,7 @@ const version4 = `
 
 // A few development v4 databases already have review feedback. Do not
 // replace it. The remaining migration and the schema marker commit together.
+/** @param {TeamDatabase} db */
 function upgradeToFive(db) {
   if (!db.one("SELECT 1 FROM pragma_table_info('jobs') WHERE name='rejection_reason'")) {
     db.db.exec("ALTER TABLE jobs ADD COLUMN rejection_reason TEXT");
@@ -189,17 +193,19 @@ function upgradeToFive(db) {
   `);
 }
 
+/** @param {string} folder */
 function privateDir(folder) {
   const absolute = path.resolve(folder);
   fs.mkdirSync(absolute, { recursive: true, mode: 0o700 });
   const stat = fs.lstatSync(absolute);
   check(stat.isDirectory() && !stat.isSymbolicLink(), "unsafe_directory");
   if (process.platform !== "win32") {
-    check(stat.uid === process.getuid() && !(stat.mode & 0o077), "private_directory_required");
+    check(stat.uid === process.getuid?.() && !(stat.mode & 0o077), "private_directory_required");
   }
   return outsideWeb(fs.realpathSync(absolute));
 }
 
+/** @param {string} root */
 function outsideWeb(root) {
   const web = path.resolve(__dirname, "../web");
   const served = fs.existsSync(web) ? fs.realpathSync(web) : web;
@@ -209,37 +215,71 @@ function outsideWeb(root) {
   return root;
 }
 
+/** @param {string} dir */
 function databaseFile(dir) {
   return path.join(privateDir(dir), "team.sqlite");
 }
 
 class TeamDatabase {
+  /** @param {string} filename */
   constructor(filename) {
     this.db = new DatabaseSync(filename, { allowExtension: false });
-    this.db.function("team_lower", { deterministic: true, directOnly: true },
-      value => typeof value === "string" ? searchKey(value) : null);
-    this.db.exec("PRAGMA busy_timeout=3000; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;");
+    try {
+      this.db.function("team_lower", { deterministic: true, directOnly: true },
+        value => typeof value === "string" ? searchKey(value) : null);
+      this.db.exec("PRAGMA busy_timeout=3000; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;");
+    } catch (error) {
+      // A failed constructor has no instance for its caller to close.
+      this.db.close();
+      throw error;
+    }
+    /** @type {Map<string, import("node:sqlite").StatementSync>} */
     this.statements = new Map();
+    /** @type {string | null} */
+    this.requestId = null;
   }
   // The hot path rechecks live grants, credentials and jobs. Cache compiled
   // SQL only. Rows and authority are deliberately never cached here.
+  /** @param {string} sql */
   statement(sql) {
     let statement = this.statements.get(sql);
     if (!statement) {
-      if (this.statements.size >= 128) this.statements.delete(this.statements.keys().next().value);
+      if (this.statements.size >= 128) {
+        const oldest = this.statements.keys().next();
+        if (!oldest.done) this.statements.delete(oldest.value);
+      }
       statement = this.db.prepare(sql);
       this.statements.set(sql, statement);
     }
     return statement;
   }
+  /** @param {string} sql @param {...SqlValue} args */
   one(sql, ...args) { return this.statement(sql).get(...args); }
+  /** @param {string} sql @param {...SqlValue} args */
   all(sql, ...args) { return this.statement(sql).all(...args); }
+  /** @param {string} sql @param {...SqlValue} args */
   iterate(sql, ...args) { return this.statement(sql).iterate(...args); }
+  /** @param {string} sql @param {...SqlValue} args */
   run(sql, ...args) { return this.statement(sql).run(...args); }
+  /**
+   * The writer owns a synchronous transaction. It cannot safely stay open
+   * while another request runs on the same connection.
+   * @template T
+   * @param {() => T & (T extends PromiseLike<unknown> ? never : unknown)} fn
+   * @returns {T}
+   */
   write(fn) {
+    check(!isAsyncFunction(fn), "async_transaction");
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const result = fn();
+      if (result && (typeof result === "object" || typeof result === "function") &&
+          "then" in result && typeof result.then === "function") {
+        // Report a single transaction failure even if a returned promise
+        // rejects later. No callback is allowed to commit deferred work.
+        if (isPromise(result)) void result.catch(() => {});
+        throw new TeamError("async_transaction");
+      }
       this.db.exec("COMMIT");
       return result;
     } catch (error) {
@@ -247,10 +287,16 @@ class TeamDatabase {
       throw error;
     }
   }
-  team() { return this.one("SELECT id,name,version FROM team WHERE singleton=1"); }
+  team() {
+    const row = this.one("SELECT id,name,version FROM team WHERE singleton=1");
+    if (typeof row?.id !== "string" || typeof row.name !== "string" || typeof row.version !== "number") {
+      throw new TeamError("unsupported_database");
+    }
+    return { id: row.id, name: row.name, version: row.version };
+  }
   schemaVersion() {
     const version = this.one("PRAGMA main.user_version")?.user_version;
-    check(typeof version === "number" && version >= 1 && version <= SCHEMA_VERSION, "unsupported_database");
+    if (typeof version !== "number" || version < 1 || version > SCHEMA_VERSION) throw new TeamError("unsupported_database");
     return version;
   }
 
@@ -266,11 +312,18 @@ class TeamDatabase {
   }
   // Only the synchronous request transaction owns this identifier. No
   // browser-supplied ID, key, proof, prompt or body enters the audit trail.
+  /** @template T @param {string} requestId @param {() => T} fn @returns {T} */
   withinRequest(requestId, fn) {
     const previous = this.requestId;
     this.requestId = requestId;
     try { return fn(); } finally { this.requestId = previous; }
   }
+  /**
+   * @param {string | null} actor
+   * @param {string} action
+   * @param {string | null} [target]
+   * @param {string | null} [relatedMember]
+   */
   audit(actor, action, target = null, relatedMember = null) {
     this.run(`INSERT INTO audit(created,actor,action,target,version,request_id,related_member)
       VALUES(?,?,?,?,(SELECT version FROM team),?,?)`, Date.now(), actor, action, target, this.requestId ?? null, relatedMember);
@@ -278,12 +331,14 @@ class TeamDatabase {
   close() { this.statements.clear(); this.db.close(); }
 }
 
+/** @param {string} dir */
 function syncFolder(dir) {
   if (process.platform === "win32") return;
   const fd = fs.openSync(dir, "r");
   try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 }
 
+/** @param {string} target @param {string} code */
 function unused(target, code) {
   // Never attach an orphaned SQLite journal to a newly published database.
   for (const suffix of ["", "-wal", "-shm", "-journal"]) {
@@ -293,13 +348,14 @@ function unused(target, code) {
 
 // A private file is complete and closed before the destination name can
 // become visible. A hard link is exclusive even if two publishers race.
+/** @param {string} file @param {string} target @param {string} code */
 function publish(file, target, code) {
   const fd = fs.openSync(file, "r+");
   try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
   unused(target, code);
   try { fs.linkSync(file, target); }
   catch (error) {
-    check(error.code !== "EEXIST", code);
+    if (error instanceof Error && "code" in error && error.code === "EEXIST") throw new TeamError(code);
     throw error;
   }
   fs.unlinkSync(file);
@@ -313,6 +369,7 @@ function verifyDatabase(db, schemaName = "main") {
     !db.prepare("PRAGMA " + prefix + "foreign_key_check").get(), "unsafe_database");
 }
 
+/** @param {string} dir @param {string} name @param {string} adminName @param {SaveKey} [saveKey] */
 function createTeam(dir, name, adminName, saveKey) {
   const target = databaseFile(dir);
   unused(target, "already_initialized");
@@ -340,15 +397,16 @@ function createTeam(dir, name, adminName, saveKey) {
   } finally { fs.rmSync(stage, { recursive: true, force: true }); }
 }
 
+/** @param {string} dir @param {{migrate?: boolean}} [options] */
 function openTeam(dir, { migrate = true } = {}) {
   const file = databaseFile(dir);
   check(fs.existsSync(file), "not_initialized");
   const stat = fs.lstatSync(file);
-  check(stat.isFile() && stat.nlink === 1 && (process.platform === "win32" || (stat.uid === process.getuid() && !(stat.mode & 0o077))), "unsafe_database");
+  check(stat.isFile() && stat.nlink === 1 && (process.platform === "win32" || (stat.uid === process.getuid?.() && !(stat.mode & 0o077))), "unsafe_database");
   const db = new TeamDatabase(file);
   try {
     const current = db.schemaVersion();
-    check(db.team(), "unsupported_database");
+    db.team();
     if (migrate && current < SCHEMA_VERSION) db.write(() => db.migrateSchema());
     return db;
   } catch (error) {
@@ -357,6 +415,7 @@ function openTeam(dir, { migrate = true } = {}) {
   }
 }
 
+/** @param {string} dir @param {string} dest */
 async function backupTeam(dir, dest) {
   const parent = outsideWeb(fs.realpathSync(path.dirname(dest)));
   const target = path.join(parent, path.basename(dest));
@@ -384,6 +443,7 @@ async function backupTeam(dir, dest) {
 
 // Restore into a private staging directory. The destination only becomes a
 // runnable database after every previous credential and grant is invalidated.
+/** @param {string} dir @param {string} src @param {string} adminName @param {SaveKey} [saveKey] */
 async function restoreTeam(dir, src, adminName, saveKey) {
   const target = databaseFile(dir);
   const parent = path.dirname(target);
@@ -404,7 +464,7 @@ async function restoreTeam(dir, src, adminName, saveKey) {
       verifyDatabase(db.db);
       db.write(() => {
         const owner = db.one("SELECT id FROM members WHERE login=? AND role='admin' AND active=1 AND key_hash IS NOT NULL", identity(adminName));
-        check(owner, "missing", 404);
+        if (typeof owner?.id !== "string") throw new TeamError("missing", 404);
         db.run("UPDATE team SET id=?, version=version+1", id);
         db.run("DELETE FROM thread_requests");
         db.run("DELETE FROM decision_requests");

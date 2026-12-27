@@ -5,7 +5,7 @@ const path = require("node:path");
 const { createHash } = require("node:crypto");
 const { snapshotFile, openSnapshot, verifySnapshot } = require("./snapshot");
 const { acquireDataDirLock, releaseDataDirLock } = require("../relay/dirLock");
-const { check } = require("./access");
+const { check, TeamError } = require("./access");
 const { databaseFile, openTeam } = require("./database");
 const { historyStates } = require("./protocol/models.mjs");
 
@@ -22,6 +22,7 @@ const candidates = ` WHERE j.seq IN (
 ) AND j.state IN (SELECT value FROM json_each(?)) AND (? IS NULL OR j.updated<?)
   AND (octet_length(j.prompt)>0 OR octet_length(j.rejection_reason)>0)`;
 
+/** @param {string | undefined} before @param {readonly string[]} [states] */
 function selection(before, states = historyStates) {
   check(Array.isArray(states) && states.length && states.length === new Set(states).size &&
     states.every(state => historyStates.includes(state)), "cleanup_filter");
@@ -37,8 +38,13 @@ function selection(before, states = historyStates) {
 
 // Only metadata and byte counts leave SQLite. Bind confirmation to this
 // database, its exact candidate set and the chosen scope, not just totals.
+/**
+ * @param {import("node:sqlite").DatabaseSync} db
+ * @param {string} identity
+ * @param {ReturnType<typeof selection>} filter
+ */
 function plan(db, identity, filter) {
-  check(db.prepare("PRAGMA user_version").get().user_version === 5, "unsupported_database");
+  check(db.prepare("PRAGMA user_version").get()?.user_version === 5, "unsupported_database");
   const team = db.prepare("SELECT id,version,(SELECT max(seq) FROM audit) AS latest FROM team WHERE singleton=1").get();
   check(team, "unsupported_database");
   const hash = createHash("sha256").update(JSON.stringify(["team.cleanup/1", identity, team, filter.bindings]));
@@ -50,6 +56,10 @@ function plan(db, identity, filter) {
     "FROM jobs j JOIN members m ON m.id=j.member JOIN projects p ON p.id=j.project" +
     candidates + " ORDER BY j.seq");
   for (const row of rows.iterate(...filter.bindings)) {
+    if (typeof row.state !== "string" || !Object.hasOwn(states, row.state) ||
+        typeof row.bytes !== "number" || !Number.isSafeInteger(row.bytes) || row.bytes < 0) {
+      throw new TeamError("unsafe_database");
+    }
     hash.update(JSON.stringify(row));
     tasks++;
     textBytes += row.bytes;
@@ -60,6 +70,10 @@ function plan(db, identity, filter) {
   return { before: filter.before, states, tasks, textBytes, confirmation: tasks ? hash.digest("hex") : null };
 }
 
+/**
+ * @param {string} dir
+ * @param {{before?: string, states?: readonly string[], confirm?: string}} [options]
+ */
 function cleanupTeam(dir, { before, states, confirm } = {}) {
   const filter = selection(before, states);
   check(fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory(), "not_initialized");
