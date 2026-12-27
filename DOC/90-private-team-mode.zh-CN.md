@@ -124,7 +124,9 @@ npm run team -- host --host-dir "$HOME/team-hosts/atlas" --model PROVIDER/MODEL_
 
 使用 PowerShell 时，可在单独的终端中设置 `$env:PI_CODING_AGENT_DIR`，完成供应商登录后关闭该终端。如果专用配置已选好 `defaultProvider` 与 `defaultModel`，启动命令可省略 `--model`。离线检查核对本机配置中的模型，不会发模型消息，也无法核验余额和供应商可用性。
 
-请保持团队服务和设备工作进程运行。每轮对话都会在空目录里启动独立的纯文本 Pi 进程，发送当前消息以及最多 24 条、合计不超过 96 KiB 的近期对话（若最新单条回复本身超过 96 KiB，会在 UTF-8 字符边界安全截断后保留）。不会自动把共享文件发给模型。内置扩展 `team/private-prompt.mjs` 会设置完整的系统提示，避免 Pi 自动附上设备工作目录。即便已经完成离线模型检查，每轮发送前仍会确认内置扩展已启动。除隔离的 `PATH` 与专用配置路径外，仅转发 `NODE_EXTRA_CA_CERTS`、`HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY`（及其小写形式），在 Windows 上额外转发 `SystemRoot`、`WINDIR`、`ComSpec`、`PATHEXT`。终端、模型工具、用户安装的扩展、MCP、技能、项目上下文文件、`HOME` 以及个人 `PI_*` 与供应商凭据均已关闭或排除。操作系统层面的文件权限隔离需要设备持有人自行配置受限系统账号（Windows 上依赖 NTFS ACL）。
+若用密钥管理器为自定义供应商提供密钥，请在工作机的 `pi/models.json` 中为该供应商填写 `"apiKey": "$PI_REMOTE_TEAM_MODEL_API_KEY"`。在执行 `--check` 和正常启动时，将 `PI_REMOTE_TEAM_MODEL_API_KEY` 注入**工作进程**。仅当选定供应商使用这一完整引用时，工作进程才会将该变量传给 Pi。缺失时会提示 `model_key_required`。不要把密钥值写入团队服务器、应用或命令行。
+
+请保持团队服务和设备工作进程运行。每轮对话都会在空目录里启动独立的纯文本 Pi 进程，发送当前消息以及最多 24 条、合计不超过 96 KiB 的近期对话（若最新单条回复本身超过 96 KiB，会在 UTF-8 字符边界安全截断后保留）。不会自动把共享文件发给模型。内置扩展 `team/private-prompt.mjs` 会设置完整的系统提示，避免 Pi 自动附上设备工作目录。即便已经完成离线模型检查，每轮发送前仍会确认内置扩展已启动。除可选的专用模型密钥、隔离的 `PATH` 与专用配置路径外，仅转发 `NODE_EXTRA_CA_CERTS`、`HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY`（及其小写形式），在 Windows 上额外转发 `SystemRoot`、`WINDIR`、`ComSpec`、`PATHEXT`。终端、模型工具、用户安装的扩展、MCP、技能、项目上下文文件、`HOME` 以及个人 `PI_*` 与供应商凭据均已关闭或排除。操作系统层面的文件权限隔离需要设备持有人自行配置受限系统账号（Windows 上依赖 NTFS ACL）。
 
 工作进程会跳过普通日志行。单个 Pi 事件超过 12 MiB 或文本回复超过 192 KiB 时，只将当前任务标为失败，后续任务仍可处理。这些字节上限不限制模型运行时长。
 

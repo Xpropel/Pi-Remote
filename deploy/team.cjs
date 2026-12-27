@@ -335,6 +335,7 @@ if (require.main === module) {
       private_file_required: "Use a private file owned by this user with mode 0600.",
       model_required: "Set --model PROVIDER/ID or select a model in the dedicated Pi profile.",
       model_settings_invalid: "Check read access and JSON syntax in the dedicated Pi settings.json. Use strings for defaultProvider and defaultModel.",
+      model_key_required: "Set PI_REMOTE_TEAM_MODEL_API_KEY for this worker through a secret manager, or update the selected provider in the dedicated models.json.",
       model_unavailable: "Check the model ID and credentials in the host's pi directory. Personal credentials are not inherited.",
       private_prompt_unavailable: "The private team prompt could not be loaded. Check the Pi version and restore the complete worker package.",
       pi_check_failed: "Could not read Pi's offline model catalog. Check the team Pi profile.",

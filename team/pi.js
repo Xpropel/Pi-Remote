@@ -161,15 +161,31 @@ function piEntry({ platform = process.platform, env = process.env, home = os.hom
   return resolveBinEntry(pkg.packageDir, bin, platform);
 }
 
-// The operator provisions a dedicated profile. Do not forward environment
-// secrets, the personal Pi configuration, the workspace, or the host key.
+// The key is supplied to this worker process by its operator. Only pass it
+// to Pi when this provider explicitly references it in the private profile.
+// Never resolve arbitrary environment names or execute config commands here.
+const TEAM_KEY = "PI_REMOTE_TEAM_MODEL_API_KEY";
+
+/** @param {string} agent @param {string} provider */
+function usesTeamKey(agent, provider) {
+  try {
+    const file = path.join(agent, "models.json");
+    const providers = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "")).providers;
+    return objectValue(providers) && Object.hasOwn(providers, provider) &&
+      objectValue(providers[provider]) && providers[provider].apiKey === "$" + TEAM_KEY;
+  } catch { return false; }
+}
+
+// Keep the personal profile, unrelated environment variables, workspace
+// and host key out of the dedicated Pi process.
 /**
  * @param {string} dir
  * @param {NodeJS.ProcessEnv} [environ]
  * @param {NodeJS.Platform} [platform]
+ * @param {string} [provider]
  * @returns {import("./pi-turn").SpawnOptions & {env: {PI_CODING_AGENT_DIR: string}}}
  */
-function piOptions(dir, environ = process.env, platform = process.platform) {
+function piOptions(dir, environ = process.env, platform = process.platform, provider) {
   const win = platform === "win32";
   const agent = privateDir(path.join(dir, "pi"));
   const home = privateDir(path.join(dir, "home"));
@@ -182,6 +198,11 @@ function piOptions(dir, environ = process.env, platform = process.platform) {
     PI_CODING_AGENT_DIR: agent, PI_SKIP_VERSION_CHECK: "1", PI_OFFLINE: "1", DO_NOT_TRACK: "1",
     PI_REMOTE_DISABLE_SHELL: "1", PI_REMOTE_ALLOW_BASH: "0",
   };
+  if (provider && usesTeamKey(agent, provider)) {
+    const teamKey = lookupEnv(environ, TEAM_KEY, win);
+    check(teamKey && teamKey.trim(), "model_key_required");
+    env[TEAM_KEY] = teamKey;
+  }
   for (const key of SAFE_ENV_KEYS) {
     const value = environ?.[key];
     if (typeof value === "string" && value) env[key] = value;
@@ -226,15 +247,15 @@ function defaultModel(agent) {
 /** @param {string} dir @param {string} [selected] @returns {import("./pi-turn").Execute} */
 function preparePi(dir, selected) {
   const entry = piEntry();
-  const options = piOptions(dir);
-  if (!selected) selected = defaultModel(options.env.PI_CODING_AGENT_DIR);
+  if (!selected) selected = defaultModel(privateDir(path.join(dir, "pi")));
   const parts = /^([a-zA-Z0-9_.-]+)\/([^\s]+)$/.exec(selected || "");
   if (!parts || parts[1].startsWith("-") || parts[2].startsWith("-")) throw new TeamError("model_required");
   const [, provider, model] = parts;
+  const options = () => piOptions(dir, process.env, process.platform, provider);
   const args = [entry, ...flags, "--provider", provider, "--model", model];
   const request = { type: "get_available_models", id: "models" };
   const probe = spawnSync(process.execPath, args, {
-    ...options, stdio: ["pipe", "pipe", "ignore"], timeout: 15000, maxBuffer: RPC_BYTES, encoding: "utf8",
+    ...options(), stdio: ["pipe", "pipe", "ignore"], timeout: 15000, maxBuffer: RPC_BYTES, encoding: "utf8",
     input: JSON.stringify(request) + "\n",
   });
   check(probe.status === 0 && !probe.error, "pi_check_failed");
@@ -256,7 +277,7 @@ function preparePi(dir, selected) {
   }
   check(catalog.data.models.some(m => objectValue(m) && m.provider === provider && m.id === model), "model_unavailable");
   const invocation = { args, provider, model };
-  return (job, onText, signal) => runPi(invocation, piOptions(dir), job, onText, signal);
+  return (job, onText, signal) => runPi(invocation, options(), job, onText, signal);
 }
 
 module.exports = { preparePi, piEntry, piOptions, findPiPackage, resolveBinEntry };

@@ -320,6 +320,31 @@ test("piOptions allowlists safe proxy, CA, and Windows system vars while isolati
   assert.equal(win.env.PI_API_KEY, undefined);
 });
 
+test("a dedicated worker key is scoped to the selected custom provider and its current private profile", t => {
+  const { root } = fixture(t);
+  const field = "PI_REMOTE_TEAM_MODEL_API_KEY";
+  const env = { [field]: "dedicated-test-value", OTHER_API_KEY: "personal-test-value" };
+  const options = (provider, vars = env) => piOptions(root, vars, "linux", provider).env;
+  const file = path.join(options("private").PI_CODING_AGENT_DIR, "models.json");
+  assert.equal(options("private")[field], undefined);
+  const configure = apiKey => fs.writeFileSync(file, JSON.stringify({ providers: { private: { apiKey } } }));
+  configure("$" + field);
+  assert.equal(options("private")[field], env[field]);
+  assert.equal(options("private").OTHER_API_KEY, undefined);
+  assert.equal(options("personal")[field], undefined);
+  assert.equal(options()[field], undefined);
+  for (const vars of [{}, { [field]: "" }, { [field]: "  " }]) {
+    assert.throws(() => options("private", vars), { code: "model_key_required" });
+  }
+  const windows = piOptions(root, { [field.toLowerCase()]: env[field] }, "win32", "private");
+  assert.equal(windows.env[field], env[field]);
+  configure("$OTHER_API_KEY");
+  assert.equal(options("private")[field], undefined);
+  assert.equal(options("private").OTHER_API_KEY, undefined);
+  fs.writeFileSync(file, "{");
+  assert.equal(options("private")[field], undefined);
+});
+
 test("resolveBinEntry and findPiPackage handle string bin, object bin, Volta, pnpm, nvm, and samePath", t => {
   const { root } = fixture(t);
   const makePkg = pkgDir => {

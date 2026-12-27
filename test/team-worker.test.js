@@ -142,6 +142,30 @@ test("host --check validates the private profile before probing Pi and works wit
   assert(!fs.existsSync(path.join(pkg, "calls")));
 });
 
+test("host --check explains the dedicated model key without exposing it or sending a prompt", async t => {
+  const { f, dir, pkg, args, env } = await workerSetup(t, []);
+  await f.app.close();
+  const key = "PI_REMOTE_TEAM_MODEL_API_KEY";
+  const config = { providers: { fixture: { apiKey: "$" + key } } };
+  fs.writeFileSync(path.join(dir, "pi", "models.json"), JSON.stringify(config));
+  const run = more => {
+    const probe = spawnSync(process.execPath, [...args, "--check"], {
+      env: { ...env, ...more }, encoding: "utf8", timeout: 12000,
+    });
+    const output = probe.stdout + probe.stderr;
+    assert.doesNotMatch(output, /test-only-value/);
+    return { status: probe.status, output };
+  };
+  const missing = run({ OPENAI_API_KEY: "test-only-value" });
+  assert.equal(missing.status, 1);
+  assert.match(missing.output, /model_key_required/);
+  assert.match(missing.output, /PI_REMOTE_TEAM_MODEL_API_KEY/);
+  assert.equal(fs.existsSync(path.join(pkg, "probes")), false);
+  assert.equal(run({ [key]: "test-only-value" }).status, 0);
+  assert.equal(fs.readFileSync(path.join(pkg, "probes"), "utf8"), "1");
+  assert.equal(fs.existsSync(path.join(pkg, "calls")), false);
+});
+
 test("host --check distinguishes missing defaults, invalid settings and a configured offline model", async t => {
   const { f, dir, pkg, args, env } = await workerSetup(t, []);
   await f.app.close();
