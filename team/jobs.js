@@ -357,6 +357,17 @@ class TeamStore extends Projects {
     });
   }
   expire({ collectAffected = true } = {}) {
+    // An idle tick needs one read and no write reservation. Check the same
+    // three deadlines used below. The writer evaluates them again after
+    // acquiring SQLite's lock, including during startup reconciliation.
+    if (!this.db.db.isTransaction) {
+      const now = Date.now();
+      const due = this.db.one(`SELECT 1 FROM invitations WHERE expires<=?
+        UNION ALL SELECT 1 FROM member_claims WHERE expires<=?
+        UNION ALL SELECT 1 FROM jobs INDEXED BY due_jobs WHERE ${missedWhere}
+        LIMIT 1`, now, now, now - MISSED_AFTER);
+      if (!due) return { invitations: 0, missed: 0, affected: [] };
+    }
     // The timer publishes one notification batch. If an audit write fails,
     // retry every transition together, including directory expirations.
     const apply = () => {

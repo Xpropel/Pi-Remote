@@ -668,6 +668,30 @@ test("a failed v3 upgrade changes no table, then v5 preserves grants, credential
   } finally { clean.close(); }
 });
 
+test("idle expiry is read-only and checks pending claims independently of invitation deadlines", t => {
+  const setup = fixture(t);
+  const db = openTeam(setup.dir);
+  cleanup(t, () => db.close());
+  const store = new TeamStore(db);
+  const owner = store.session(store.login({ key: setup.first.key }).session);
+  const invitation = store.invite(owner, { proof: setup.first.key, name: "Pending", operationId: randomUUID() });
+  store.join({ name: invitation.name, code: invitation.code });
+  const writes = t.mock.method(db, "write");
+  const none = { invitations: 0, missed: 0, affected: [] };
+  assert.deepEqual(store.expire(), none);
+  assert.equal(writes.mock.callCount(), 0);
+  db.run("UPDATE member_claims SET expires=1");
+  assert.deepEqual(store.expire(), none);
+  assert.equal(writes.mock.callCount(), 1);
+  assert.equal(db.one("SELECT count(*) AS n FROM member_claims").n, 0);
+  assert.equal(db.one("SELECT count(*) AS n FROM invitations").n, 1);
+  db.run("UPDATE invitations SET expires=1");
+  assert.deepEqual(store.expire(), { ...none, invitations: 1 });
+  assert.equal(writes.mock.callCount(), 2);
+  assert.deepEqual(store.expire(), none);
+  assert.equal(writes.mock.callCount(), 2);
+});
+
 test("scheduler compares indexed immediate and timed queue heads with a stable sequence tie-break", t => {
   const setup = fixture(t);
   const db = openTeam(setup.dir);
