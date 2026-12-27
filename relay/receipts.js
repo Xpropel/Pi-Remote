@@ -5,7 +5,7 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const { safeKey } = require("./index");
 const { UNREGISTERED_DEVICE } = require("./devices");
-const { readMetadata, sameRevision, syncParent, writeMetadata } = require("./metadata");
+const { readMetadata, sameRevision, syncDirectory, writeMetadata } = require("./metadata");
 const { SendLedger, fileOf: ledgerFile, expiredLedger } = require("./sendLedger");
 const { cleanCid } = require("./store");
 const { log } = require("./util");
@@ -54,12 +54,39 @@ function unlink(file) {
   catch (error) { return error.code === "ENOENT"; }
 }
 
-function removeFiles(file) {
-  const complete = unlink(file);
-  const sends = unlink(ledgerFile(file));
-  if (!complete || !sends) return false;
-  try { syncParent(file); return true; }
-  catch (error) { return error.code === "ENOENT"; }
+// Most catalog rows have never had a remote delivery. Avoid throwing
+// twice for each absent pair, but never treat an I/O error as absence.
+function unlinkPresent(file) {
+  try { return !fs.lstatSync(file, { throwIfNoEntry: false }) || unlink(file); }
+  catch { return false; }
+}
+
+function removeFiles(files, deleting) {
+  const directories = new Map();
+  let saved = true;
+  for (const file of files) {
+    const directory = path.dirname(file);
+    let removed = directories.get(directory);
+    if (!removed) directories.set(directory, removed = []);
+    const complete = unlinkPresent(file);
+    const sends = unlinkPresent(ledgerFile(file));
+    if (complete && sends) removed.push(file);
+    else { deleting.add(file); saved = false; }
+  }
+  // One directory sync commits every preceding unlink in that account.
+  // Retry even when both files are absent. An earlier unlink may be
+  // visible before the directory change reaches durable storage.
+  for (const [directory, removed] of directories) {
+    let synced = true;
+    try { syncDirectory(directory); }
+    catch (error) { synced = error.code === "ENOENT"; }
+    for (const file of removed) {
+      if (synced) deleting.delete(file);
+      else deleting.add(file);
+    }
+    if (!synced) saved = false;
+  }
+  return saved;
 }
 
 const FILE_NAME = /^[a-f0-9]{64}\.(?:json|sends)(?:\.[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.tmp)?$/;
@@ -176,7 +203,7 @@ class DeliveryReceipts {
     } else if (removed) {
       this.remove(room.accountId, room.deviceId, [room.id]);
     } else if (this.deleting.has(file)) {
-      if (removeFiles(file)) this.deleting.delete(file);
+      removeFiles([file], this.deleting);
     } else if (!existing && !this._restore(record)) {
       this._defer(record);
     }
@@ -357,7 +384,7 @@ class DeliveryReceipts {
   }
 
   remove(accountId, deviceId, ids) {
-    let saved = true;
+    const files = [];
     for (const id of ids) {
       const file = this._file(accountId, deviceId, id);
       const record = this.records.get(file)?.deref();
@@ -369,10 +396,9 @@ class DeliveryReceipts {
         this.pending.delete(file);
         this._setState(record, undefined);
       }
-      if (removeFiles(file)) this.deleting.delete(file);
-      else { this.deleting.add(file); saved = false; }
+      files.push(file);
     }
-    return saved;
+    return removeFiles(files, this.deleting);
   }
 
   get writePending() {
@@ -386,7 +412,7 @@ class DeliveryReceipts {
   }
 
   retry(onRecovered) {
-    for (const file of this.deleting) if (removeFiles(file)) this.deleting.delete(file);
+    if (this.deleting.size) removeFiles(this.deleting, this.deleting);
     for (const record of this.pending.values()) {
       if (record.unreadable) {
         const removed = this.isDeleted ? this.isDeleted(record.target) : false;

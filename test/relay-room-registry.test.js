@@ -814,6 +814,94 @@ test("receipt directory sync is part of a host's durable acknowledgement", t => 
   assert(store.canAcknowledge(room, ack));
 });
 
+test("bulk receipt cleanup syncs once per directory even when recovering already absent files", t => {
+  const { store, room, file } = handoffs(t);
+  const directory = path.dirname(file);
+  const ids = Array.from({ length: 200 }, (_, i) => "room-" + i);
+  for (const id of ids.slice(0, 3)) {
+    const target = { ...room, id };
+    store.attach(target);
+    assert.equal(store.reserveSend(target, "queued").state, "reserved");
+    recordFinalFrame(target, "sent", "delivered");
+    store.save(target);
+  }
+  const sibling = { ...room, id: ids[0], deviceId: "other" };
+  store.attach(sibling);
+  assert.equal(store.reserveSend(sibling, "queued").state, "reserved");
+  const opens = t.mock.method(fs, "openSync");
+  const unlinks = t.mock.method(fs, "unlinkSync");
+  const attempts = () => opens.mock.calls.filter(call => call.arguments[0] === directory).length;
+  assert.ok(store.remove(room.accountId, room.deviceId, ids));
+  assert.equal(attempts(), 1);
+  assert.equal(unlinks.mock.callCount(), 6);
+  assert.ok(store.remove(room.accountId, room.deviceId, ids));
+  assert.equal(attempts(), 2, "a crash may precede the first successful directory sync");
+  assert.equal(unlinks.mock.callCount(), 6);
+  assert.equal(store.reserveSend(sibling, "queued").state, "duplicate");
+});
+
+test("a failed directory sync keeps the whole affected receipt group pending across retries", t => {
+  const { store, room, file } = handoffs(t);
+  const directories = [path.dirname(file), path.dirname(store._file("b", room.deviceId, "two"))];
+  const ids = ["one", "two", "three"];
+  for (const accountId of ["a", "b"]) for (const id of ids) {
+    const target = { ...room, id, accountId };
+    store.attach(target);
+    assert.equal(store.reserveSend(target, "queued").state, "reserved");
+  }
+  const blocked = new Set(directories);
+  const open = fs.openSync;
+  const attempts = [];
+  t.mock.method(fs, "openSync", function (target, ...args) {
+    if (directories.includes(target)) attempts.push(target);
+    if (blocked.has(target)) throw Object.assign(new Error("receipt sync failure"), { code: "EIO" });
+    return open.call(this, target, ...args);
+  });
+  for (const account of ["a", "b"]) assert.equal(store.remove(account, room.deviceId, ids), false);
+  assert.equal(store.deleting.size, 6);
+  store.attach(room);
+  assert.equal(store.reserveSend(room, "queued").state, "unknown");
+  attempts.length = 0;
+  blocked.delete(directories[1]);
+  store.retry();
+  assert.deepEqual(attempts, directories);
+  assert.deepEqual([...store.deleting], ids.map(id => store._file("a", room.deviceId, id)));
+  blocked.clear();
+  store.retry();
+  assert.equal(store.deleting.size, 0);
+  assert.equal(store.reserveSend(room, "queued").state, "reserved");
+});
+
+test("receipt cleanup retries inaccessible ledger and metadata paths without losing successful removals", t => {
+  const { store, room, file, ledger } = handoffs(t);
+  const ids = [room.id, "stat-denied", "clean"];
+  for (const id of ids) {
+    const target = { ...room, id };
+    store.attach(target);
+    assert.equal(store.reserveSend(target, "queued").state, "reserved");
+    recordFinalFrame(target, "sent", "delivered");
+    store.save(target);
+  }
+  const other = store._file(room.accountId, room.deviceId, ids[1]);
+  const deny = (method, blocked) => {
+    const original = fs[method];
+    return t.mock.method(fs, method, function (target, ...args) {
+      if (target === blocked) throw Object.assign(new Error("fixture"), { code: "EACCES" });
+      return original.call(this, target, ...args);
+    });
+  };
+  const first = deny("unlinkSync", ledger);
+  const second = deny("lstatSync", other);
+  assert.equal(store.remove(room.accountId, room.deviceId, ids), false);
+  assert.deepEqual([...store.deleting], [file, other]);
+  first.mock.restore();
+  second.mock.restore();
+  assert.deepEqual(fs.readdirSync(path.dirname(file)).sort(), [path.basename(ledger), path.basename(other)].sort());
+  store.retry();
+  assert.equal(store.deleting.size, 0);
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), []);
+});
+
 test("a silent short handoff write cannot authorize dispatch and a missing newline preserves a prior ID", t => {
   const { store, room, ledger, restart } = handoffs(t);
   const originalOpen = fs.openSync;

@@ -5,6 +5,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { SessionCleanup } = require("../relay/sessionCleanup.js");
+const { DeliveryReceipts } = require("../relay/receipts.js");
 const { AccountIndex } = require("../relay/index.js");
 const { RoomStore } = require("../relay/store.js");
 const { purgeSessions } = require("../relay/purge.js");
@@ -133,6 +134,51 @@ test("verified restore persists its origin across scans and a new account index"
   const fresh = new AccountIndex(root);
   assert.equal(fresh.getSession(account, device, "x").clearedAt, now - 4);
   fresh.release();
+});
+
+test("receipt sync failure leaves the cleanup journal pending until recovery confirms the directory", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-receipt-cleanup-"));
+  const accountId = "admin", deviceId = "desk", ids = ["first", "second"];
+  const index = new AccountIndex(root);
+  t.after(() => {
+    index.release();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const frames = [];
+  const viewer = { readyState: 1, bufferedAmount: 0, _state: { accountId }, send: text => frames.push(JSON.parse(text)) };
+  const rooms = {
+    sessionPolicy: () => ({ revision: "a".repeat(32) }),
+    peek: () => null, viewers: new Set([viewer]), broadcastRoomList() {},
+    purgeSessionState: (...args) => rooms.receipts.remove(...args),
+  };
+  const restart = () => {
+    rooms.cleanup = new SessionCleanup(root, accountId);
+    rooms.receipts = new DeliveryReceipts(root, { deferSweep: true });
+  };
+  restart();
+  const target = { accountId, deviceId, id: ids[0] };
+  rooms.receipts.attach(target);
+  assert.equal(rooms.receipts.reserveSend(target, "pending").state, "reserved");
+  const directory = path.dirname(rooms.receipts._file(accountId, deviceId, target.id));
+  const open = fs.openSync;
+  const fail = t.mock.method(fs, "openSync", function (file, ...args) {
+    if (file === directory) throw Object.assign(new Error("directory unavailable"), { code: "EIO" });
+    return open.call(this, file, ...args);
+  });
+  const purge = recovering => purgeSessions({
+    accountId, deviceId, ids, rooms, index, devices: new Map(), config: {}, recovering,
+    store: { dropMany: candidates => new Set(candidates) },
+  });
+  assert.deepEqual(purge(false), []);
+  assert.deepEqual(fs.readdirSync(directory), []);
+  restart();
+  assert.deepEqual(rooms.cleanup.pendingIds(accountId, deviceId), ids);
+  assert.deepEqual(purge(true), []);
+  assert.equal(frames.length, 0);
+  fail.mock.restore();
+  assert.deepEqual(purge(true), ids);
+  assert.deepEqual(frames.map(frame => frame.data.removed), [ids]);
+  assert.equal(new SessionCleanup(root, accountId).pending.size, 0);
 });
 
 test("one host read serves multiple active selections and ignores invalidated completions", () => {
