@@ -26,6 +26,7 @@ import { useDualPaneDrawer } from "../src/pi/hooks/useSidebarDrawer"
 import { PiHeadlessRoot, usePiFrame, usePiRootGeometry } from "../src/pi/headless"
 import { TabletTabletopDock } from "../src/pi/tablet/TabletTabletopDock"
 import { useFormFactor } from "../src/pi/tablet/useFormFactor"
+import { useMobileViewport } from "../src/mobile/useMobileViewport"
 
 const view = location.search.slice(1)
 const widths: number[] = []
@@ -43,6 +44,15 @@ Object.assign(window, { widths, dismissals, branchQueries, shortcuts })
 function FrameValues() {
   const { mode, safeTop, keyboardH } = usePiFrame()
   return <output id="frame">{mode}-{safeTop}-{keyboardH}</output>
+}
+
+function Viewport() {
+  const { width, height, keyboard, compactHeight, shortHeight } = useMobileViewport()
+  return <>
+    <output id="viewport">{[width, height, keyboard, compactHeight, shortHeight].join("-")}</output>
+    <input aria-label="Title" autoFocus={view === "viewport-auto"} />
+    <textarea aria-label="Body" />
+  </>
 }
 
 function MeasuredLayout() {
@@ -167,6 +177,7 @@ export function Layout() {
     <button id="collapse" onClick={() => collapse(true)}>Collapse</button>
     <output id="metrics">{snapshot.width}-{formFactor}</output>
     {(view === "probe" || view === "preset") && open && <MeasuredLayout />}
+    {view.startsWith("viewport") && open && <Viewport />}
     {view === "dock" && <TabletTabletopDock
       onSendKey={(data, key) => shortcuts.push(key + "=" + data)}
       onSlashCommand={command => shortcuts.push(command)} />}

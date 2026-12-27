@@ -912,6 +912,22 @@ test("returning to the tail retires a page that is still loading", async ({ page
   expect(history.calls).toHaveLength(1)
 })
 
+test("the phone composer height cap follows an unfocused resize and keyboard dismissal", async ({ page }) => {
+  await openConversation(page, "light", true)
+  const dock = page.locator("[data-pi-dock]")
+  await expect(dock).toHaveAttribute("data-pi-dock-max", "422")
+  await page.setViewportSize({ width: 390, height: 634 })
+  await expect(dock).toHaveAttribute("data-pi-dock-max", "317")
+  const editor = dock.locator("textarea:visible").first()
+  await editor.fill("Keep this draft")
+  await page.setViewportSize({ width: 390, height: 400 })
+  await expect(dock).toHaveAttribute("data-pi-dock-max", "240")
+  await editor.blur()
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect(dock).toHaveAttribute("data-pi-dock-max", "422")
+  await expect(editor).toHaveValue("Keep this draft")
+})
+
 test("keyboard geometry follows visual viewport changes while a reply arrives and the user types", async ({ page }) => {
   const host = await openConversation(page, "light", true)
   const editor = page.locator('textarea[data-cw-id="pi-composer-input"]:visible').first()

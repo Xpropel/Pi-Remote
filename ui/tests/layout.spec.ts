@@ -67,6 +67,58 @@ for (const mode of ["list", "drawer"]) {
   })
 }
 
+test("a phone updates its viewport dimensions even when no input is focused", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto("http://127.0.0.1/?viewport")
+  const view = page.locator("#viewport")
+  await expect(view).toHaveText("390-844-false-false-false")
+  await page.setViewportSize({ width: 406, height: 610 })
+  await expect(view).toHaveText("406-610-false-true-false")
+  await page.setViewportSize({ width: 690, height: 390 })
+  await expect(view).toHaveText("690-390-false-true-true")
+})
+
+test("an auto-focused field tracks the keyboard without mistaking pinch zoom for input", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto("http://127.0.0.1/?viewport-auto")
+  const view = page.locator("#viewport")
+  await expect(page.getByLabel("Title")).toBeFocused()
+  const scale = (value: number) => page.evaluate(value => {
+    const viewport = window.visualViewport!
+    Object.defineProperties(viewport, {
+      scale: { value, configurable: true },
+      height: { value: 422, configurable: true },
+    })
+    viewport.dispatchEvent(new Event("resize"))
+    return new Promise<void>(resolve => requestAnimationFrame(() => resolve()))
+  }, value)
+  await scale(2)
+  await expect(view).toHaveText("390-844-false-false-false")
+  await scale(1)
+  await expect(view).toHaveText("390-422-true-true-true")
+  await page.locator("#exit").click()
+  await expect(view).toHaveCount(0)
+  await expect.poll(() => page.evaluate(() => document.documentElement.style.getPropertyValue("--app-height"))).toBe("")
+})
+
+test("Android resize keeps the keyboard open across fields and releases it after dismissal", async ({ page }) => {
+  await page.clock.install()
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto("http://127.0.0.1/?viewport")
+  const view = page.locator("#viewport")
+  await page.getByLabel("Title").fill("New title")
+  // Android's adjustResize shrinks the layout and visual viewports together.
+  await page.setViewportSize({ width: 390, height: 466 })
+  await expect(view).toHaveText("390-466-true-true-true")
+  await page.getByLabel("Body").fill("Draft")
+  await page.clock.runFor(250)
+  await expect(view).toHaveText("390-466-true-true-true")
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect(view).toHaveText("390-844-false-false-false")
+  await expect(page.getByLabel("Body")).toBeFocused()
+  await expect(page.getByLabel("Title")).toHaveValue("New title")
+})
+
 test("layout hysteresis survives a return into the same width band", async ({ page }) => {
   await page.setViewportSize({ width: 640, height: 850 })
   await page.goto("http://127.0.0.1/?metrics")

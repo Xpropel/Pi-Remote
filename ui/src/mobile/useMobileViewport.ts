@@ -102,14 +102,15 @@ export function useMobileViewport(): MobileViewport {
       }
       const focused = focusedRef.current
 
-      if (!baselineRef.current) baselineRef.current = focused ? layoutHeight || visualHeight : layoutHeight || visualHeight
+      if (!baselineRef.current) baselineRef.current = layoutHeight || visualHeight
       if (!focused) {
         baselineRef.current = layoutHeight || visualHeight
         clearExit()
-        if (keyboardRef.current) {
-          apply(snapshot(false))
-          window.scrollTo(0, 0)
-        }
+        // Sheet height and compact layout follow resizes even when the
+        // keyboard was never shown (rotation, split screen, browser bars).
+        const wasOpen = keyboardRef.current
+        apply(snapshot(false))
+        if (wasOpen) window.scrollTo(0, 0)
         return
       }
 
@@ -121,13 +122,7 @@ export function useMobileViewport(): MobileViewport {
 
       if (!keyboardRef.current) {
         if (!entering) {
-          const frame = viewportFrame(false)
-          apply({
-            ...frame,
-            keyboard: false,
-            compactHeight: isCompactHeight(frame.height),
-            shortHeight: isShortHeight(frame.height),
-          })
+          apply(snapshot(false))
           return
         }
         clearExit()
@@ -165,22 +160,14 @@ export function useMobileViewport(): MobileViewport {
 
     const onFocusIn = (event: FocusEvent) => {
       if (!isTextInput(event.target)) return
+      // Android adjustResize shrinks innerHeight too. Keep the pre-keyboard
+      // baseline when focus moves directly from one editor to another.
+      if (!focusedRef.current) {
+        baselineRef.current = Math.round(window.innerHeight) || Math.round(window.visualViewport?.height ?? 0)
+      }
       focusedRef.current = true
-      // Compare against height at focus time: Android resizes-content shrinks innerHeight too.
-      baselineRef.current = Math.round(window.innerHeight) || Math.round(window.visualViewport?.height ?? 0)
       clearExit()
       schedule()
-    }
-
-    const onFocusOut = () => {
-      // Do not exit keyboard mode when focus moves directly between text inputs.
-      window.setTimeout(() => {
-        if (isTextInput(document.activeElement)) return
-        focusedRef.current = false
-        baselineRef.current = Math.round(window.innerHeight)
-        clearExit()
-        schedule()
-      }, 0)
     }
 
     let resumeTimer: number | null = null
@@ -251,7 +238,9 @@ export function useMobileViewport(): MobileViewport {
     }
 
     document.addEventListener("focusin", onFocusIn, true)
-    document.addEventListener("focusout", onFocusOut, true)
+    // By the next frame activeElement identifies the new editor, if any.
+    // This also lets teardown cancel a pending blur via the existing RAF.
+    document.addEventListener("focusout", schedule, true)
     document.addEventListener("visibilitychange", onVisibilityChange)
     window.addEventListener("focus", onWindowFocus)
     window.addEventListener("resize", onResize)
@@ -259,10 +248,13 @@ export function useMobileViewport(): MobileViewport {
     vv?.addEventListener("resize", schedule)
     vv?.addEventListener("scroll", onVvScroll)
 
-    apply(snapshot(false))
+    // A child can auto-focus during commit, before these listeners exist.
+    focusedRef.current = isTextInput(document.activeElement)
+    baselineRef.current = Math.round(window.innerHeight)
+    evaluate()
     return () => {
       document.removeEventListener("focusin", onFocusIn, true)
-      document.removeEventListener("focusout", onFocusOut, true)
+      document.removeEventListener("focusout", schedule, true)
       document.removeEventListener("visibilitychange", onVisibilityChange)
       window.removeEventListener("focus", onWindowFocus)
       window.removeEventListener("resize", onResize)
