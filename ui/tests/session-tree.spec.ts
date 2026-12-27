@@ -11,7 +11,7 @@ const messages = Array.from({ length: 6 }, (_, index) => ({
 const editor = (page: Page) => page.locator('textarea[data-cw-id="pi-composer-input"]:visible')
 const forkButtons = (page: Page) => page.locator('[data-cw-id="pi-reply-fork"]:visible')
 
-async function open(page: Page, phone: boolean, operation: "browse" | "fork" | "reply" | "clone" | "late") {
+async function open(page: Page, phone: boolean, operation: "browse" | "fork" | "reply" | "clone" | "late" | "timed") {
   await page.setViewportSize(phone ? { width: 320, height: 700 } : { width: 1280, height: 860 })
   await page.addInitScript(id => {
     sessionStorage.setItem("pi_room", id)
@@ -22,6 +22,13 @@ async function open(page: Page, phone: boolean, operation: "browse" | "fork" | "
   const subscriptions: string[] = []
   const queries: Record<string, unknown>[] = []
   const writes: { name: string; args: Record<string, unknown> }[] = []
+  let rooms = [room]
+  let branch: {
+    publish: (...peers: string[]) => void
+    reply: () => void
+    reject: (code: string) => void
+    reconnect: (...peers: string[]) => Promise<void>
+  } | undefined
   let release: (() => void) | undefined
   let current = revision
   await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, ws => {
@@ -31,7 +38,7 @@ async function open(page: Page, phone: boolean, operation: "browse" | "fork" | "
       const { id, type, command, args } = frame
       const acknowledge = (data: object) => send({ type: "ack", id, room: frame.room, ok: true, data })
       if (type === "auth") {
-        send({ ...viewerHello, rooms: [room], devices: [device] })
+        send({ ...viewerHello, rooms, devices: [device] })
       } else if (type === "query") {
         send(emptyData(frame))
       } else if (type === "subscribe") {
@@ -74,6 +81,28 @@ async function open(page: Page, phone: boolean, operation: "browse" | "fork" | "
           }
           const next = { ...room, id: "copy", name: "New branch" }
           const reply = () => acknowledge({ ok: true, sessionId: next.id, text: "    const task = line\n\n" })
+          if (operation === "timed") {
+            send({ type: "command_accepted", id, room: frame.room, timeoutMs: 30_000 })
+            let rosterRev = 1
+            const replacement = (ids: string[]) => [
+              { ...room, online: false }, ...ids.map(id => id === next.id ? next : { ...room, id, name: id }),
+            ]
+            branch = {
+              publish(...peers) {
+                rooms = replacement(peers)
+                send({ type: "update", op: "roster", data: {
+                  kind: "snapshot", rosterRev: ++rosterRev, cleanupPending: false, inbox: [], devices: [device], rooms,
+                } })
+              },
+              reply,
+              reject: code => send({ type: "ack", id, room: frame.room, ok: false, code, error: "Fork unavailable" }),
+              async reconnect(...peers) {
+                rooms = replacement(peers)
+                await ws.close()
+              },
+            }
+            return
+          }
           if (operation === "late") {
             const unrelated = { ...room, id: "other", name: "Other work" }
             const update = (rosterRev: number, rooms: typeof room[]) => send({ type: "update", op: "roster", data: {
@@ -109,7 +138,11 @@ async function open(page: Page, phone: boolean, operation: "browse" | "fork" | "
     else await row.click({ button: "right" })
     await page.locator('[data-pi-menu-item="' + item + '"]:visible').click()
   }
-  return { subscriptions, queries, writes, menu, release: () => release?.() }
+  const accepted = async () => {
+    await expect.poll(() => !!branch).toBe(true)
+    return branch!
+  }
+  return { subscriptions, queries, writes, menu, accepted, release: () => release?.() }
 }
 
 for (const phone of [false, true]) {
@@ -237,6 +270,115 @@ test("selecting a different room while a fork is pending retires the late reply"
   expect(host.subscriptions).toEqual([sessionId, "other"])
   expect(await page.evaluate(() => sessionStorage.getItem("pi_room"))).toBe("other")
   await expect(editor(page)).toHaveValue("New work belongs to the chosen session")
+  expect(host.writes).toHaveLength(1)
+})
+
+test("a 21-second fork waits for the accepted command even when its target is already listed", async ({ page }) => {
+  await page.clock.install()
+  const host = await open(page, false, "timed")
+  await forkButtons(page).first().click()
+  const branch = await host.accepted()
+  branch.publish("other", "copy")
+  await expect(page.locator('[data-pi-row-key="copy"]:visible').first()).toBeVisible()
+  await page.clock.fastForward(21_000)
+  expect(host.subscriptions).toEqual([sessionId])
+  branch.reply()
+  await expect.poll(() => host.subscriptions).toEqual([sessionId, "copy"])
+  await expect(forkButtons(page)).toHaveCount(1)
+  expect(host.writes).toHaveLength(1)
+})
+
+for (const reconnect of [false, true]) {
+  test("phone fork keeps the draft when its acknowledged target first appears " + (reconnect ? "on reconnect" : "after 21 seconds"), async ({ page }) => {
+    await page.clock.install()
+    const host = await open(page, true, "timed")
+    await editor(page).fill("My draft")
+    await host.menu("fork")
+    const dialog = page.locator('[data-slot="pi-fork-dialog"]')
+    await dialog.getByText("Request 88", { exact: true }).click()
+    const branch = await host.accepted()
+    if (!reconnect) await page.clock.fastForward(21_000)
+    branch.reply()
+    await expect(dialog).toBeHidden()
+    if (reconnect) {
+      await branch.reconnect("other", "copy")
+    } else {
+      branch.publish("other")
+      await page.clock.fastForward(4000)
+      expect(host.subscriptions).toEqual([sessionId])
+      branch.publish("other", "copy")
+    }
+    await expect.poll(() => host.subscriptions).toEqual([sessionId, "copy"])
+    await expect(editor(page)).toHaveValue("My draft\n    const task = line\n\n")
+    await expect.poll(() => page.evaluate(() => new URL(location.href).searchParams.get("session"))).toBe("copy")
+    expect(host.writes).toHaveLength(1)
+  })
+}
+
+for (const acknowledged of [false, true]) {
+  test("a manual choice wins while waiting for the " + (acknowledged ? "fork target" : "21-second fork reply"), async ({ page }) => {
+    await page.clock.install()
+    const host = await open(page, false, "timed")
+    await forkButtons(page).first().click()
+    const branch = await host.accepted()
+    if (acknowledged) {
+      branch.reply()
+      await expect(page.getByText(/Branched from here/).first()).toBeVisible()
+    }
+    branch.publish("other")
+    await page.locator('[data-pi-row-key="other"]:visible').first().click()
+    await expect.poll(() => host.subscriptions).toEqual([sessionId, "other"])
+    await editor(page).fill("Manual choice")
+    await page.clock.fastForward(21_000)
+    await expect(page.getByText(/Check the session list before trying again/)).toHaveCount(0)
+    if (!acknowledged) branch.reply()
+    branch.publish("other", "copy")
+    await expect(page.locator('[data-pi-row-key="copy"]:visible').first()).toBeVisible()
+    expect(host.subscriptions).toEqual([sessionId, "other"])
+    await expect(editor(page)).toHaveValue("Manual choice")
+    expect(host.writes).toHaveLength(1)
+  })
+}
+
+for (const failure of ["stale_cursor", "result_unknown", "no response"] as const) {
+  test("a fork with " + failure + " releases the session for a later direct switch", async ({ page }) => {
+    await page.clock.install()
+    const host = await open(page, false, "timed")
+    await forkButtons(page).first().click()
+    const branch = await host.accepted()
+    if (failure === "no response") {
+      // The accepted command expires after the relay deadline and the
+      // channel's delivery margin. It must never be issued twice.
+      await page.clock.fastForward(21_000)
+      await expect(page.getByText(/No response received/)).toHaveCount(0)
+      await page.clock.fastForward(15_000)
+      await expect(page.getByText(/No response received/).first()).toBeVisible()
+    } else {
+      branch.reject(failure)
+      const error = failure === "stale_cursor" ? /The session changed/ : /Fork unavailable/
+      await expect(page.getByText(error).first()).toBeVisible()
+    }
+    expect(host.subscriptions).toEqual([sessionId])
+    branch.publish("direct")
+    await expect.poll(() => host.subscriptions).toEqual([sessionId, "direct"])
+    expect(host.writes).toHaveLength(1)
+  })
+}
+
+test("a successful fork whose target never registers ends its wait without guessing a peer", async ({ page }) => {
+  await page.clock.install()
+  const host = await open(page, false, "timed")
+  await forkButtons(page).first().click()
+  const branch = await host.accepted()
+  branch.reply()
+  await expect(page.getByText(/Branched from here/).first()).toBeVisible()
+  branch.publish("other")
+  await expect(page.locator('[data-pi-row-key="other"]:visible').first()).toBeVisible()
+  await page.clock.fastForward(21_000)
+  await expect(page.getByText(/Check the session list before trying again/).first()).toBeVisible()
+  expect(host.subscriptions).toEqual([sessionId])
+  branch.publish("direct")
+  await expect.poll(() => host.subscriptions).toEqual([sessionId, "direct"])
   expect(host.writes).toHaveLength(1)
 })
 

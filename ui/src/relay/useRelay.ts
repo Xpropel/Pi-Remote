@@ -749,6 +749,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
   const resolvedArmingAt = useRef(new Set<number>())
   const onOffline = useCallback(() => {
     setOnline(false)
+    setNotice(previous => previous?.codes?.includes("progress") ? clearConnectivity(previous) : previous)
     setBusy(false)
     setActivity("")
     clearRetryFallback(false)
@@ -759,11 +760,13 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
     setExtStatus(null)
     resetTurn()
     setTurnEnd(null)
-  }, [clearRetryFallback, resetTurn])
+  }, [clearRetryFallback, resetTurn, setNotice])
   const onSwitching = useCallback(() => {
     setNotice({ text: t("Switching session…"), tone: "warn", codes: ["connectivity", "progress"] })
   }, [setNotice])
-  const { resetRoomSwitch, scheduleOffline, cancelOffline, takePendingRooms } = useRelayRoomTransition({
+  const {
+    resetRoomSwitch, finishRoomSwitch, abandonRoomSwitch, waitForRoomTarget, scheduleOffline, cancelOffline, takePendingRooms,
+  } = useRelayRoomTransition({
     roomRef, roomsRef, devicesRef, onOffline, onSwitching, onlineRef, expectedSessionFile, expectedRoomId,
     pendingSwitchRef, switchTicketRef, pendingBackfillRef, switchDeviceRef, pendingWatchRef, armingRef, resolvedArmingAt,
   })
@@ -890,8 +893,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
   const subscribeRef = useRef<(id: string, force?: boolean) => void>(() => {})
   const completeRoomSwitch = useCallback(
     (switched: RoomInfo) => {
-      expectedRoomId.current = null
-      pendingSwitchRef.current = false
+      finishRoomSwitch()
       subscribeRef.current(switched.id)
       // Expected file after request passes validation
       if (expectedSessionFile.current) {
@@ -899,7 +901,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
       }
       setNotice({ text: tpl`Switched to “${roomTitle(switched)}”`, tone: "warn", context: `room:${switched.id}` })
     },
-    [checkSwitchedRoom, setNotice],
+    [checkSwitchedRoom, finishRoomSwitch, setNotice],
   )
   const deviceModeRef = useRef(false)
   /** Seq gap detected while disconnected: trigger backfill subscribe once socket recovers */
@@ -2108,6 +2110,16 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
       }
       return { list, previous, openCapped, nextDevices, withdrawn }
     }
+    function openExpectedRoom(list: RoomInfo[]) {
+      const id = expectedRoomId.current
+      if (!id || id === roomRef.current) return false
+      const target = list.find(room => room.online && room.id === id &&
+        (!switchDeviceRef.current || roomDeviceId(room) === switchDeviceRef.current))
+      if (!target) return false
+      waitingForRoom = ""
+      completeRoomSwitch(target)
+      return true
+    }
     function applyRosterUpdate(msg: RosterData) {
       if (!currentConnection()) return
       if (msg.transportLimited) setNotice({ text: t("Some session previews were left out to fit the connection."), tone: "warn" })
@@ -2143,14 +2155,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
         // Abandoned old start: room came up anyway, do not auto-open or send
         for (const item of started) suppressStartedRoomsRef.current.delete(`${item.deviceId}:${item.room.id}`)
       }
-      const expectedOnline = expectedRoomId.current
-        ? list.find((room) => room.online && room.id === expectedRoomId.current && room.id !== roomRef.current &&
-          (!switchDeviceRef.current || roomDeviceId(room) === switchDeviceRef.current))
-        : undefined
-      if (expectedOnline) {
-        completeRoomSwitch(expectedOnline)
-        return
-      }
+      if (openExpectedRoom(list)) return
       const current = list.find((room) => room.id === roomRef.current)
       if (waitingForRoom) {
         // A delayed copy in the same working directory is not evidence
@@ -2641,6 +2646,9 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
           })
           noteCleanup(roster.cleanupPending)
           if (withdrawn || restoring) return
+          // The first roster after reconnect can be the only one that
+          // announces the branch acknowledged just before the disconnect.
+          if (openExpectedRoom(list)) return
           if (lazySessionRef.current) {
             // User only previewed an unloaded session: do not auto-subscribe another room on reconnect and clobber selection.
             // Queued send attaches via room_list/subscribed matching target sessionId.
@@ -3091,8 +3099,8 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
     const sync = syncRef.current
     // Same room (reconnect / re-clicking active room) with existing mirror: request delta after seq without blanking
     const resume = sameOwner && roomRef.current === id && sync.room === id && !!sync.rev
-    if (roomRef.current && roomRef.current !== id) pendingSwitchRef.current = false
-    if (id === expectedRoomId.current) expectedRoomId.current = null
+    if (id === expectedRoomId.current) finishRoomSwitch()
+    else if (roomRef.current && roomRef.current !== id && pendingSwitchRef.current) resetRoomSwitch()
     roomRef.current = id
     lastRoomRef.current = id
     setRoomId(id)
@@ -3171,7 +3179,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
     if (ws && ws.readyState === WebSocket.OPEN) {
       subscribeSocket(ws, id, resume)
     }
-  }, [resetHistoryRead, subscribeSocket, traffic, cancelOffline, clearPendingFiles, clearPendingImages, dispatch, resetTurn, resetTerminals, seedSessionModel, setDraftOwner, draftRef, draftOwnerRef, draftHydratedRef, setDraft, persistDraftNow, setNotice, resetSendState, setLazySelection, relayId, loginSession])
+  }, [resetHistoryRead, subscribeSocket, traffic, cancelOffline, finishRoomSwitch, resetRoomSwitch, clearPendingFiles, clearPendingImages, dispatch, resetTurn, resetTerminals, seedSessionModel, setDraftOwner, draftRef, draftOwnerRef, draftHydratedRef, setDraft, persistDraftNow, setNotice, resetSendState, setLazySelection, relayId, loginSession])
 
   useEffect(() => {
     subscribeRef.current = subscribe
@@ -3891,9 +3899,6 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
       expectedSessionFile.current =
         args && typeof args.sessionPath === "string" ? String(args.sessionPath).replace(/\\/g, "/") : null
       pendingSwitchRef.current = true
-      window.setTimeout(() => {
-        if (switchTicketRef.current === ticket && pendingSwitchRef.current) resetRoomSwitch()
-      }, 20000)
     }
     // Timeout is no longer guessed client-side: relay replies command_accepted.timeoutMs (longer for compact/regenerate),
     // and command channel resets timer accordingly; retries coalesce/replay via dedupeKey on relay without double execution.
@@ -3904,9 +3909,9 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
       const execute = () => channel.command(effectiveRoomId, command, args, lostMessage)
       data = await (!pinnedRoomId && !args ? traffic.read(command, effectiveRoomId, execute) : execute())
     } catch (error) {
-      // No response and unreachable after disconnect: command may have run, so keep expected target for switching commands
-      const unknownOutcome = errorCode(error) === "result_unknown"
-      if (switchesRoom && !unknownOutcome && switchTicketRef.current === ticket) resetRoomSwitch()
+      // Even an unknown outcome is terminal for this request. No target
+      // was confirmed, so do not choose an existing peer or retry the write.
+      if (switchesRoom && switchTicketRef.current === ticket) abandonRoomSwitch()
       throw error
     }
     if (switchesRoom) {
@@ -3914,13 +3919,15 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
       // The host may have completed the operation, but a later manual choice
       // owns navigation and the input box. Never pass its predecessor's draft through.
       if (ticket !== switchTicketRef.current) return { selectionChanged: true }
-      if (res?.cancelled) resetRoomSwitch()
-      else if (res) {
+      if (res?.cancelled || !res?.nextRoomId) abandonRoomSwitch()
+      else {
         if (res.nextFile) expectedSessionFile.current = res.nextFile
         const target = roomsRef.current.find(room => room.online && room.id === res.nextRoomId &&
           (!switchDeviceRef.current || roomDeviceId(room) === switchDeviceRef.current))
-        if (res.nextRoomId && target) completeRoomSwitch(target)
-        else if (res.nextRoomId) expectedRoomId.current = res.nextRoomId
+        if (target) completeRoomSwitch(target)
+        else waitForRoomTarget(res.nextRoomId, () => {
+          setNotice({ text: t("Check the session list before trying again. The computer may have already applied this change."), tone: "warn" })
+        })
       }
     }
     applyCommandModelResult(command, data, effectiveRoomId, current)
@@ -3935,7 +3942,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
       }
     }
     return data
-  }, [library, traffic, channel, commandTarget, completeRoomSwitch, resetRoomSwitch, availableModels, replyOrder, applyCommandModelResult, modelSourceRef])
+  }, [library, traffic, channel, commandTarget, completeRoomSwitch, resetRoomSwitch, abandonRoomSwitch, waitForRoomTarget, setNotice, availableModels, replyOrder, applyCommandModelResult, modelSourceRef])
 
   useEffect(() => {
     commandSendRef.current = runCommand
