@@ -3,6 +3,7 @@ node_modules/
 relay/config.json
 team/config.json
 deploy/web-build.json
+deploy/runtime-ws.tgz
 deploy/docker/*.sqlite
 deploy/docker/*.pem
 logs/

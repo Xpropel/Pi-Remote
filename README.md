@@ -150,6 +150,8 @@ This branch uses [WebSocket protocol 5](protocol/v5.json) for personal service a
 
 ### Personal setup on this computer
 
+**Installing from a release archive with limited connectivity?** Device and relay archives include the locked `ws` package. Setup checks its SHA-512 digest against `package-lock.json` and installs it offline using a temporary npm cache. Node.js and npm must already be available. Device setup also needs Pi. For a server-only relay archive run `npm run setup:runtime` from the extracted directory. This step leaves service credentials and Pi profiles untouched. A source checkout or a web rebuild can still require registry access.
+
 1. In the Pi-Remote directory run `npm run personal`. It checks Pi, installs the locked relay dependency, prepares the web app, creates local credentials and installs the extension. Device archives include a web build. Setup verifies it against the sources, lockfiles and asset inventory before use. A source checkout or changed bundle triggers a local build. A new installation listens on this computer only.
 2. Run `pi` in your project. If this is your first time using Pi, configure your provider in Pi and check that you can send a message there. Pi-Remote uses that session's model. Provider keys stay in Pi.
 3. Open the printed address on this computer. Sign in with `viewerToken` from `relay/config.json`. Keep all tokens private. A device token or model API key will not sign you into the web app.

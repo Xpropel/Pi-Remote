@@ -1310,3 +1310,120 @@ test("customized same-name entry appears in the plan and diagnostics before setu
   assert.ok(logs.some(line => line.includes(path.join(agent, backup[0], "RESTORE.txt"))));
   assert.ok(!logs.some(line => line.includes("hand-maintained extension")));
 });
+
+test("a clean personal setup installs only locked production dependencies", t => {
+  const { root, run } = fixture(t);
+  const calls = [];
+  prepareRuntime(root, (cwd, args) => { calls.push(args); run(cwd, args); }, () => {});
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], "ci");
+  assert(calls[0].includes("--ignore-scripts"));
+  assert(calls[0].includes("--omit=dev"));
+  assert(!calls[0].includes("--include=dev"));
+  assert(runtimeReady(root, "8.22.0"));
+});
+
+function runtimeBundleFixture(t) {
+  const setup = fixture(t);
+  const archive = path.join(setup.root, "deploy", "runtime-ws.tgz");
+  const lockPath = path.join(setup.root, "package-lock.json");
+  const lock = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+  const content = Buffer.from("a locked package for an isolated installer test");
+  const integrity = "sha512-" + require("node:crypto").createHash("sha512").update(content).digest("base64");
+  Object.assign(lock.packages["node_modules/ws"], {
+    resolved: "https://registry.npmjs.org/ws/-/ws-8.22.0.tgz", integrity,
+  });
+  fs.writeFileSync(lockPath, JSON.stringify(lock));
+  fs.writeFileSync(archive, content);
+  return { ...setup, archive, content, lockPath, lock };
+}
+
+test("a packaged runtime seeds an isolated cache, never contacts the registry and reuses a checked install", t => {
+  const { root, archive, content, run } = runtimeBundleFixture(t);
+  const calls = [];
+  const npm = (stage, args) => {
+    calls.push(args[0]);
+    assert.equal(path.dirname(stage), root);
+    assert(args.includes("--offline") && args.includes("--ignore-scripts") && args.includes("--cache=./.runtime-cache"));
+    if (args[0] === "cache") {
+      assert.equal(args[1], "add");
+      assert.deepEqual(fs.readFileSync(path.join(stage, args[2])), content);
+      fs.writeFileSync(archive, "updated during install");
+    } else {
+      assert(args.includes("--omit=dev"));
+      run(stage, args);
+    }
+  };
+  assert.equal(prepareRuntime(root, npm, () => {}), true);
+  assert.equal(prepareRuntime(root, assert.fail, () => {}), false);
+  assert.deepEqual(calls, ["cache", "ci"]);
+  assert(!fs.readdirSync(root).some(name => name.startsWith(".personal-deps-")));
+});
+
+for (const fault of ["wrong bytes", "unexpected URL", "wrong integrity", "directory", "link", "additional dependency"]) {
+  test("a bundled runtime with " + fault + " stops before npm and leaves installed files unchanged", t => {
+    const { root, archive, lockPath, lock } = runtimeBundleFixture(t);
+    const bad = lock.packages["node_modules/ws"];
+    const ws = path.join(root, "node_modules", "ws");
+    fs.mkdirSync(ws, { recursive: true });
+    fs.writeFileSync(path.join(ws, "package.json"), "{}");
+    if (fault === "additional dependency") lock.packages["node_modules/extra"] = { version: "1.0.0" };
+    if (fault === "wrong bytes") fs.writeFileSync(archive, "truncated");
+    if (fault === "unexpected URL") bad.resolved = "https://example.invalid/another-file";
+    if (fault === "wrong integrity") bad.integrity = "sha512-invalid";
+    if (fault === "directory" || fault === "link") {
+      fs.unlinkSync(archive);
+      if (fault === "directory") fs.mkdirSync(archive);
+      else {
+        try { fs.symlinkSync(lockPath, archive); }
+        catch (error) { if (error.code === "EPERM") return t.skip("Symlink permissions unavailable"); throw error; }
+      }
+    }
+    fs.writeFileSync(lockPath, JSON.stringify(lock));
+    assert.throws(() => prepareRuntime(root, assert.fail, () => {}), /runtime archive/i);
+    assert.equal(fs.readFileSync(path.join(ws, "package.json"), "utf8"), "{}");
+    assert(!fs.readdirSync(root).some(name => name.startsWith(".personal-deps-")));
+  });
+}
+
+test("failed offline installs preserve previous files, and a repair keeps only the recovery data", t => {
+  const { root, run } = runtimeBundleFixture(t);
+  const ws = path.join(root, "node_modules/ws");
+  fs.mkdirSync(ws, { recursive: true });
+  fs.writeFileSync(path.join(ws, "package.json"), "{}");
+  const stages = () => fs.readdirSync(root).filter(name => name.startsWith(".personal-deps-"));
+  let fault;
+  const npm = (stage, args) => {
+    if (args[0] === "cache") fs.mkdirSync(path.join(stage, ".runtime-cache"));
+    if (args[0] === fault) throw new Error("interrupted");
+    if (args[0] === "ci") run(stage, args);
+  };
+  for (fault of ["cache", "ci"]) {
+    assert.throws(() => prepareRuntime(root, npm, () => {}), /interrupted/);
+    assert.equal(fs.readFileSync(path.join(ws, "package.json"), "utf8"), "{}");
+    assert.deepEqual(stages(), []);
+  }
+  fault = null;
+  prepareRuntime(root, npm, () => {});
+  assert(runtimeReady(root, "8.22.0"));
+  assert.equal(stages().length, 1);
+  const backup = path.join(root, stages()[0]);
+  assert.equal(fs.readFileSync(path.join(backup, "previous-ws/package.json"), "utf8"), "{}");
+  for (const file of [".runtime-cache", "ws.tgz", "verified-ws"]) assert(!fs.existsSync(path.join(backup, file)));
+});
+
+test("server-only runtime setup shares the personal installer lock and never configures a Pi profile", t => {
+  const { setupRuntime } = require("../deploy/setup-runtime.cjs");
+  const { withProcessLock } = require("../relay/dirLock.js");
+  const { root, agent, run } = fixture(t);
+  const lock = path.join(root, ".personal-setup.lock");
+  withProcessLock(lock, () => {
+    assert.throws(() => setupRuntime(root, assert.fail), { code: "LOCK_BUSY" });
+  });
+  assert.equal(fs.existsSync(lock), false);
+  prepareRuntime(root, run, () => {});
+  const messages = [];
+  setupRuntime(root, line => messages.push(line));
+  assert.match(messages.join("\n"), /ready/);
+  for (const file of [agent, lock, path.join(root, ".env"), path.join(root, "relay/config.json")]) assert(!fs.existsSync(file));
+});

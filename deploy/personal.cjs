@@ -105,7 +105,7 @@ function runNpm(cwd, args, { platform = process.platform, env = process.env, spa
     cwd, stdio: "inherit", windowsHide: true, ...extra, env: { ...env, ...extraEnv, PI_GALLERY: "0" },
   });
   if (result.error || result.status !== 0) {
-    const error = new Error("npm " + args[0] + " failed. Check the npm output above, then run npm run personal again.");
+    const error = new Error("npm " + args[0] + " failed. Check the npm output above, then retry the setup command.");
     // A compiler can fail after its initial import. Do not retry startup
     // errors, interrupted commands or dependency installation failures.
     if (args[0] === "run" && args[1] === "build" && !result.error && !result.signal &&

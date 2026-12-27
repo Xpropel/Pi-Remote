@@ -59,6 +59,7 @@ function materialize(dir) {
   })
   for (const required of [
     ...common, ...ui, "extension/pi-remote-sync.ts", "protocol/v5.json", "protocol/personal-v5.schema.json",
+    "deploy/lib/runtime-archive.cjs", "deploy/setup-runtime.cjs",
     "deploy/attach.cjs", "deploy/lib/contract.generated.mjs", "deploy/lib/account-keys.cjs",
     "deploy/lib/personal-web.cjs", "deploy/lib/personal-data.cjs", "deploy/personal.cjs", "deploy/team.cjs", "team/server.js", "team/protocol/contract.mjs",
     "team/protocol/openapi.cjs", "relay/server.js", "relay/api/contract.mjs", "ui/src/pi/main.tsx",
@@ -70,6 +71,20 @@ function materialize(dir) {
     .map(name => name.slice(6)).sort()
   if (!isDeepStrictEqual(shipped, relay)) throw new Error("Review deploy/relay-files.txt before building a release.")
   return paths
+}
+
+// Obtain the original registry tarball, including its license. Never repack
+// a local node_modules directory or accept an existing archive as input.
+export function bundleRuntime(dir, invoke = run) {
+  const from = createRequire(path.join(dir, "package.json"))
+  const { archivePath, archiveSpec, readArchive } = from("./deploy/lib/runtime-archive.cjs")
+  const spec = archiveSpec(dir)
+  invoke("npm", ["pack", spec.url, "--ignore-scripts", "--prefer-offline", "--loglevel=error"], dir)
+  const packed = path.join(dir, "ws-" + spec.version + ".tgz")
+  const data = readArchive(packed, spec)
+  fs.writeFileSync(path.join(dir, archivePath), data, { flag: "wx", mode: 0o644 })
+  fs.unlinkSync(packed)
+  return archivePath
 }
 
 function buildWeb(dir) {
@@ -115,6 +130,7 @@ export function packageRelease(tag, destination = path.join(root, "dist/release-
     if (tag !== "v" + version || !/^v\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(tag)) throw new Error("Invalid package version")
     const from = createRequire(path.join(dir, "package.json"))
     from("./deploy/lib/component-update.cjs").validateRuntime(dir)
+    files.push(bundleRuntime(dir))
     const assets = buildWeb(dir)
     const server = files.filter(name => !name.startsWith("ui/") && !name.startsWith("extension/"))
     const archive = kind => "Pi-Remote-" + kind + "-" + tag + ".zip"

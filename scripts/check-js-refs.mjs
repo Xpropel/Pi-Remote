@@ -30,7 +30,9 @@ const IGNORE_REL = new Set([
 // boundaries explicitly as the rest of the relay is migrated.
 const STRICT = new Set([
   "deploy/team.cjs",
+  "deploy/setup-runtime.cjs",
   "deploy/lib/diagnostic-text.cjs",
+  "deploy/lib/runtime-archive.cjs",
   "deploy/lib/storage-diagnostics.cjs",
   "relay/readiness.js",
   "relay/storageStatus.js",

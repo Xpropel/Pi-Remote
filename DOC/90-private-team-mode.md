@@ -30,7 +30,9 @@ The Team landing page loads its own sign-in screen without restoring a personal 
 
 ## Start a team server
 
-Use a separate OS account and data directory. Use Node.js 24 LTS, or a release supported by both the project and Pi. Use the same code revision for the server, web app and worker. Run the following in a full checkout on the server.
+Use a separate OS account and data directory. Use Node.js 24 LTS, or a release supported by both the project and Pi. Use the same code revision for the server, web app and worker. In an extracted **relay release archive**, run `npm run setup:runtime` with Node.js and npm installed. It verifies and installs the bundled dependency offline. The web app is already built. Continue with the `init` and `serve` commands below for a new team. An existing team only needs `serve` after the upgrade checks.
+
+For a **full source checkout**, run all five commands on the server for a new team.
 
 ```sh
 npm ci

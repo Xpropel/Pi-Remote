@@ -151,8 +151,7 @@ function prepareRuntime(root, run, write) {
   let keep = false;
   try {
     for (const file of ["package.json", "package-lock.json"]) fs.copyFileSync(path.join(root, file), path.join(stage, file));
-    write("Installing the locked relay dependencies…");
-    run(stage, ["ci", "--include=dev", "--ignore-scripts", "--prefer-offline", "--no-audit", "--no-fund"]);
+    require("./runtime-archive.cjs").installRuntime(root, stage, run, write);
     if (!runtimeReady(stage, version)) throw new Error("The installed ws package failed its load check. The existing dependencies were kept.");
     const marker = path.join(stage, "verified-ws");
     fs.writeFileSync(marker, version, { mode: 0o600, flag: "wx", flush: true });

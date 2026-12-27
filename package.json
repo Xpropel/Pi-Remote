@@ -8,6 +8,7 @@
     "node": ">=22.18.0"
   },
   "scripts": {
+    "setup:runtime": "node deploy/setup-runtime.cjs",
     "team": "node deploy/team.cjs",
     "personal": "node deploy/personal.cjs",
     "relay": "node relay/server.js",
