@@ -77,16 +77,16 @@ function DefaultPicker({ source, value, writer, onClose }: {
 
 export function DefaultModelChoice({ value, writer }: { value: string; writer: SettingsWriter }) {
   const source = useComputerModels()
-  const [opened, setOpened] = useState<CatalogSource | null>(null)
+  const [opened, setOpened] = useState<CatalogSource["target"] | null>(null)
   return (
     <>
       <button type="button" className="catalog-default" disabled={!source || !writer.canWrite} aria-haspopup="dialog"
-        onClick={() => setOpened(source)} aria-label={t("Default model")}>
+        onClick={() => setOpened(source?.target ?? null)} aria-label={t("Default model")}>
         <span>{t("Default model")}</span>
         <span className="catalog-current">{value || t("Not set (fall back to pi)")}</span>
         <ChevronRight size={16} aria-hidden="true" />
       </button>
-      {source && opened === source && (
+      {source && opened === source.target && (
         <DefaultPicker source={source} value={value} writer={writer} onClose={() => setOpened(null)} />
       )}
     </>

@@ -28,8 +28,12 @@ export function useComputerModels(): CatalogSource | null {
     () => active ? client.version(id) : 0,
     () => 0,
   )
-  return useMemo(() => id && version ? { client, target: { deviceId: id, owner }, version } : null,
-    [client, id, owner, version])
+  // Refresh results in place on a new catalog revision. Disconnects and
+  // account or device changes also retire the chooser's target.
+  const connected = version !== 0
+  const computer = useMemo(() => id && connected ? { client, target: { deviceId: id, owner } } : null,
+    [client, id, owner, connected])
+  return useMemo(() => computer && { ...computer, version }, [computer, version])
 }
 
 /** One query owns its exact filter and page sequence. Retiring an editor,

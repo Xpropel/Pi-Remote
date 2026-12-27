@@ -160,6 +160,68 @@ for (const phone of [false, true]) {
   })
 }
 
+test("a peer edit refreshes the open default chooser and a late result cannot replace it", async ({ page, context }) => {
+  const host = await setup(page, false)
+  const viewer = await context.newPage()
+  try {
+    // Hold only the real filtered responses from the computer. The second
+    // tab receives the revision update before its original read completes.
+    const release: (() => void)[] = []
+    const operations: string[] = []
+    await viewer.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, client => {
+      const socket = client.connectToServer()
+      client.onMessage(raw => {
+        const frame = JSON.parse(String(raw))
+        if (["models.list", "profile.update", "models.discover"].includes(frame.op)) {
+          operations.push(frame.type + " " + frame.op)
+        }
+        socket.send(raw)
+      })
+      socket.onMessage(raw => {
+        const frame = JSON.parse(String(raw))
+        if (frame.op === "models.list" && frame.data?.models?.length === 1) release.push(() => client.send(raw))
+        else client.send(raw)
+      })
+    })
+    await viewer.goto(page.url())
+    await viewer.getByRole("button", { name: "Settings", exact: true }).click()
+    await viewer.getByRole("button", { name: "Models & sessions", exact: true }).click()
+    const choice = viewer.getByRole("button", { name: "Default model", exact: true })
+    await choice.click()
+    const dialog = viewer.getByRole("dialog", { name: "Default model" })
+    const search = dialog.getByRole("searchbox", { name: "Search models" })
+    const options = dialog.locator("button.catalog-choice")
+    await expect(options).toHaveCount(50)
+    await search.fill("model-80")
+    await expect.poll(() => release.length).toBe(1)
+
+    const local = host.body.locator('[data-settings-provider="local"]')
+    await local.locator("button[aria-expanded]").click()
+    await local.getByRole("searchbox", { name: "Search models" }).fill("model-80")
+    await local.locator('[data-model-id="model-80"]').getByRole("button", { name: "Edit" }).click()
+    const edit = page.locator(".settings-modal:visible")
+    await edit.getByLabel("Display name (optional)").fill("Peer revision")
+    await edit.getByRole("button", { name: "Save", exact: true }).click()
+    await expect(edit).toHaveCount(0)
+    await expect.poll(() => release.length).toBe(2)
+    await expect(search).toHaveValue("model-80")
+    await expect(search).toBeFocused()
+    await expect(options).toHaveCount(0)
+    release[1]()
+    await expect(options).toContainText("Peer revision")
+    release[0]()
+    await options.filter({ hasText: "Peer revision" }).click()
+    await expect(choice).toContainText("local/model-80")
+    expect(host.profile().defaultModel).toBe("model-80")
+    expect(operations).toEqual([
+      "query models.list", "query models.list", "cancel models.list", "query models.list", "mutation profile.update",
+    ])
+  } finally {
+    await viewer.close()
+    await host.close()
+  }
+})
+
 test("Android provider controls and settings search stay above the keyboard as it moves", async ({ page }) => {
   await android(page)
   await page.emulateMedia({ reducedMotion: "reduce" })
