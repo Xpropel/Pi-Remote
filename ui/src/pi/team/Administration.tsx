@@ -49,7 +49,7 @@ export function Administration({ client, self, channel, setup, openProject, veri
     client.resource("members", {}, people.query) : undefined, channel.workload, { onData: people.received, paused: !!inviting })
   const devices = useTeamData(client, tab === 1 && ready && !ticket ?
     client.resource("devices", {}, projects.query) : undefined, channel.directory, {
-      paused: !!inviting,
+      refresh: channel.workers, paused: !!inviting,
       onData: value => {
         projects.received(value)
         if (!firstVisit.current) return

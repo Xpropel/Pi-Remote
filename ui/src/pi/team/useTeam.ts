@@ -25,6 +25,8 @@ type ReadOptions<T> = {
   onMissing?: () => void
   connection?: number
   restart?: number
+  /** Refresh in the background without invalidating the current authority. */
+  refresh?: number
   paused?: boolean
   observe?: (read: () => void) => () => void
 }
@@ -33,7 +35,7 @@ type ReadOptions<T> = {
 // View changes cancel obsolete reads before any new view can display them.
 export function useTeamData<T>(
   client: TeamClient, resource: Resource<T> | undefined, generation: number,
-  { onData, onMissing, connection = 0, restart = 0, paused = false, observe }: ReadOptions<T> = {},
+  { onData, onMissing, connection = 0, restart = 0, refresh = 0, paused = false, observe }: ReadOptions<T> = {},
 ): { data?: T; error?: string; generation?: number } {
   const key = resource?.key
   const update = useEffectEvent((value: T) => onData?.(value))
@@ -88,12 +90,12 @@ export function useTeamData<T>(
     const read = () => request.current(generation)
     read()
     return observe?.(read)
-  }, [client, key, generation, connection, restart, paused, observe])
+  }, [client, key, generation, connection, restart, refresh, paused, observe])
   return snapshot?.client === client && snapshot.key === key && snapshot.connection === connection ? snapshot : {}
 }
 
 type Selection = { project: string; thread: string; admin: boolean; devices: boolean }
-const initial = { home: 0, project: 0, files: 0, directory: 0, workload: 0, audit: 0, threads: 0, tasks: 0, messages: 0, logins: 0 }
+const initial = { home: 0, project: 0, files: 0, directory: 0, workers: 0, workload: 0, audit: 0, threads: 0, tasks: 0, messages: 0, logins: 0 }
 type Revision = keyof typeof initial
 const all = Object.keys(initial) as Revision[]
 
@@ -153,7 +155,9 @@ export function useTeamChannel(
       if (!active.project && !active.admin && tasks) keys.add("home")
     }
     if (resource === "logins") keys.add("logins")
-    else if (resource === "directory" || resource === "workload" || resource === "audit") {
+    else if (resource === "workers") {
+      if (active.admin) keys.add("workers")
+    } else if (resource === "directory" || resource === "workload" || resource === "audit") {
       if (active.admin) {
         keys.add("audit")
         if (resource !== "audit") keys.add("workload")

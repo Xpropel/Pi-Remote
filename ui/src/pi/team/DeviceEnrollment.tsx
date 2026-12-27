@@ -30,6 +30,9 @@ export function DeviceEnrollment({ client, channel, ticket, forget, close, open 
   const status = useTeamData(client, channel.connected && !ended ? timedStatus(client.resource("device", { projectId: ticket.id })) : undefined,
     channel.directory, {
       connection: channel.connection, restart: channel.directory,
+      // An unenrolled device has no worker. Only refresh online state
+      // after enrollment, when the one-time code is already gone.
+      refresh: ticket.code ? 0 : channel.workers,
       onMissing: () => { forget(); end(true) },
       onData: value => {
         if (!matches(value, ticket) || (!value.project.enrolled && value.project.expires !== ticket.expires)) {

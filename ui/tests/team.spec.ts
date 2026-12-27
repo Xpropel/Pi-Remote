@@ -4558,9 +4558,9 @@ test("the first phone project goes straight to registration, copies a credential
   const other = await f.project("Other")
   await otherReady
   const conversation = await f.owner.start(other.id, { title: "Other work" })
-  const worker = await f.connect(other.key, true)
   await expect.poll(async () => await secret.count() > 0 && await secret.inputValue() === code).toBe(true)
   const before = reads.length
+  const worker = await f.connect(other.key, true)
   for (let i = 0; i < 6; i++) {
     const job = await f.owner.submit(conversation.id, { message: "Queue " + i })
     await worker.wait("offer")
@@ -4571,7 +4571,12 @@ test("the first phone project goes straight to registration, copies a credential
   }
   await expect(button(phone, "Device setup command")).toBeEnabled()
   expect(reads.slice(before).filter(p => p === "admin/projects" || p === path)).toHaveLength(0)
-  await f.enroll({ projectId: ticket.id, code, grantOwner: true, approval: false })
+  const enrolled = await f.enroll({ projectId: ticket.id, code, grantOwner: true, approval: false })
+  await expect(dialog(phone)).toContainText("Device enrolled · Offline")
+  const online = await f.connect(enrolled.key, true)
+  await expect(dialog(phone)).toContainText("Device enrolled · Online")
+  online.ws.close()
+  await online.closed
   await expect(dialog(phone)).toContainText("Device enrolled · Offline")
   await expect(secret).toHaveCount(0)
   await expect(button(phone, "Device setup command")).toHaveCount(0)
@@ -5949,4 +5954,30 @@ test("a fast phone clock cannot mark current server invitations or projects as e
   await expect(page.locator(".pt-admin-item").filter({ hasText: "Pending reader" })).toContainText("Invited")
   await button(page, "Projects").click()
   await expect(page.locator(".pt-admin-item").filter({ hasText: "In review" })).toContainText("Awaiting enrollment")
+})
+
+test("worker activity refreshes the device directory without disturbing a permission review", async ({ page }) => {
+  const f = await setup()
+  const project = await f.project("Design")
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await button(page, "Manage members").click()
+  await button(page, "Projects").click()
+  const row = page.locator(".pt-project-entry").filter({ hasText: "Design" })
+  await expect(row).toContainText("Offline")
+  const online = await f.connect(project.key, true)
+  await expect(row).toContainText("Online")
+  await row.getByRole("button", { name: /Project access/ }).click()
+  await expect(dialog(page)).toContainText("Owner")
+  const reads: string[] = []
+  page.on("request", request => {
+    if (request.url().startsWith(f.api) && request.method() === "GET") reads.push(request.url().slice(f.api.length))
+  })
+  await expect(button(page, "Grant access")).toBeEnabled()
+  online.ws.close()
+  await online.closed
+  await expect(row).toContainText("Offline")
+  await expect(button(page, "Grant access")).toBeEnabled()
+  expect(reads.filter(path => path.includes("/members"))).toEqual([])
+  expect(reads.filter(path => path === "admin/projects")).toHaveLength(1)
 })

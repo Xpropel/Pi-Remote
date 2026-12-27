@@ -142,7 +142,7 @@ class TeamLive {
             if (peer && worker) {
               // Register the authenticated peer with the close handler
               // before a presence or queue read can fail.
-              this.metadata(peer.host.id);
+              this.workerPresence(peer.host.id);
               this.pump(peer.host.id);
             } else if (peer) this.presenceChanged(peer);
           } else if (worker) this.receive(peer, frame);
@@ -356,6 +356,13 @@ class TeamLive {
       event(peer, { type: "access", projectId, revoked: lost });
     });
     this.admin("directory");
+  }
+
+  // An authenticated worker's connection changes its online indicator.
+  // It neither rotates a credential nor changes the directory revision.
+  workerPresence(projectId) {
+    this.metadata(projectId, { admin: false });
+    this.admin("workers");
   }
 
   metadata(projectId, { admin = true, refreshedHomes } = {}) {
@@ -577,7 +584,7 @@ class TeamLive {
         this.interruptions.set(peer.host.id, { host: peer.host, taskId, thread, member });
         this.recoverTurn(peer.host.id);
       }
-      this.metadata(peer.host.id);
+      this.workerPresence(peer.host.id);
     } catch { this.disconnectAll(); }
   }
 
@@ -593,7 +600,7 @@ class TeamLive {
     } catch { return; }
     this.interruptions.delete(project);
     if (changed) this.change(project, "messages", item);
-    if (this.online(project)) this.metadata(project);
+    if (this.online(project)) this.workerPresence(project);
   }
 
   *connections() {

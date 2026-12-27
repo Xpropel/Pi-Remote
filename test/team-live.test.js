@@ -94,7 +94,7 @@ test("project subscriptions separate public messages, private tasks and administ
   assert(directory.frames.length > 0);
   for (const entry of directory.frames) {
     assert.equal(entry.type, "change");
-    assert(["directory", "workload", "audit"].includes(entry.resource));
+    assert(["directory", "workload", "audit", "workers"].includes(entry.resource));
     assert.deepEqual(Object.keys(entry).sort(), ["resource", "seq", "type"]);
   }
 });
@@ -844,6 +844,31 @@ test("one-recipient delivery rechecks a revoked login and releases the last prev
   assert.deepEqual(viewer.socket.frames, []);
   assert.equal(viewer.socket.code, 4001);
   assert.equal(store.task(owner, obsolete.taskId).state, "done");
+});
+
+test("worker arrivals and departures refresh presence without invalidating administrator credentials", async t => {
+  const f = await service(t);
+  const p = await f.project("Lab");
+  const admin = await f.connect(f.owner.session);
+  const ungranted = await f.connect((await f.member("Guest")).session);
+  await ungranted.watch();
+  await admin.watch(null, null, { administration: true });
+  admin.frames.length = 0;
+  const host = await f.connect(p.key, true);
+  const check = async online => {
+    const update = await admin.wait("change");
+    assert.equal(update.resource, "workers");
+    assert.deepEqual(Object.keys(update).sort(), ["resource", "seq", "type"]);
+    assert.equal((await f.owner.call("admin/projects/" + p.id)).project.online, online);
+    await admin.watch(null, null, { administration: true });
+    assert(!admin.frames.some(frame => frame.type === "change"));
+  };
+  await check(true);
+  host.ws.close();
+  await host.closed;
+  await check(false);
+  await ungranted.watch();
+  assert(!ungranted.frames.some(frame => frame.type === "change"));
 });
 
 test("admin workload events carry no IDs and never ask a device directory to refresh on each turn", async t => {
