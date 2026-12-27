@@ -2,27 +2,39 @@
 
 const { check } = require("./access");
 const { limits, workerUsage } = require("./protocol/models.mjs");
+const { objectValue } = require("./protocol/schema.mjs");
+
+/** @typedef {import("./protocol/schema.mjs").Infer<typeof workerUsage>} Metering */
+/** @typedef {ReturnType<typeof import("./database").openTeam>} Ledger */
+/** @typedef {{id: string, revision: number, role: string}} UsageReader */
 
 const UTC_DAY = 86_400_000;
+/** @param {number} time */
 const dayStart = time => time - (time % UTC_DAY);
 
 // A Pi message may include provider fields, reasoning or model metadata.
 // Forward only internally consistent, bounded counters from the final reply.
 // Pi supplies zeroes for missing pricing, which cannot establish a free turn.
+/** @param {unknown} raw @returns {Metering | undefined} */
 function reportedUsage(raw) {
-  if (!raw || typeof raw !== "object") return;
+  if (!objectValue(raw)) return;
   const { input, output, cacheRead, cacheWrite } = raw;
   const usage = { input, output, cacheRead, cacheWrite, estimatedUsdMicros: null };
   if (!workerUsage.is(usage)) return;
-  if (raw.totalTokens != null && raw.totalTokens !== input + output + cacheRead + cacheWrite) return;
-  const usd = raw.cost?.total;
-  const rounded = Number.isFinite(usd) ? Math.round(usd * 1_000_000) : 0;
-  if (rounded > 0 && rounded <= limits.usdMicrosPerReply) usage.estimatedUsdMicros = rounded;
-  return usage;
+  if (raw.totalTokens != null && raw.totalTokens !== usage.input + usage.output + usage.cacheRead + usage.cacheWrite) return;
+  const usd = objectValue(raw.cost) ? raw.cost.total : undefined;
+  const rounded = typeof usd === "number" && Number.isFinite(usd) ? Math.round(usd * 1_000_000) : 0;
+  return rounded > 0 && rounded <= limits.usdMicrosPerReply ? { ...usage, estimatedUsdMicros: rounded } : usage;
 }
 
 // Exactly one update inside the completed reply transaction, including
 // replies with no provider metering. No stream events touch this table.
+/**
+ * @param {Pick<Ledger, "run">} db
+ * @param {{project: string, project_rev: number, member: string, member_rev: number}} job
+ * @param {number} now
+ * @param {Metering} [usage]
+ */
 function recordUsage(db, job, now, usage) {
   check(usage === undefined || workerUsage.is(usage), "invalid_result");
   db.run(
@@ -41,6 +53,13 @@ function recordUsage(db, job, now, usage) {
   );
 }
 
+/**
+ * @param {{db: Pick<Ledger, "all">,
+ *   project: (actor: UsageReader, id: string, permission: "prompt" | "view") => {revision: number}}} store
+ * @param {UsageReader} actor
+ * @param {string} projectId
+ * @param {{days?: "7" | "30", scope?: import("./protocol/models.mjs").UsageScope}} [query]
+ */
 function readUsage(store, actor, projectId, query = {}) {
   const { days = "7", scope = "mine" } = query;
   check(["7", "30"].includes(days) && ["mine", "project"].includes(scope));

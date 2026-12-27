@@ -58,6 +58,12 @@ function localPi(marker) {
     }
     if (type !== "prompt") return;
     fs.appendFileSync(calls, mode + "\n");
+    if (mode === "late-text" || mode === "second-result") {
+      send({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [text("completed")] } });
+      if (mode === "second-result") return complete([text("second")]);
+      send({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "after end" } });
+      return send({ type: "agent_settled" });
+    }
     if (mode === "large-log") process.stdout.write("log".repeat(5 * 1024 * 1024) + "\n");
     if (mode === "broken-stream") {
       process.stdout.write('{"type":"message_update","partial":"' + "x".repeat(13 * 1024 * 1024) + '"}\n');
@@ -136,6 +142,29 @@ test("host --check validates the private profile before probing Pi and works wit
   assert(!fs.existsSync(path.join(pkg, "calls")));
 });
 
+test("host --check distinguishes missing defaults, invalid settings and a configured offline model", async t => {
+  const { f, dir, pkg, args, env } = await workerSetup(t, []);
+  await f.app.close();
+  const file = path.join(dir, "pi", "settings.json");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const run = (settings, expected, pattern) => {
+    fs.writeFileSync(file, settings);
+    const check = spawnSync(process.execPath, [...args.slice(0, -2), "--check"], { env, encoding: "utf8", timeout: 12000 });
+    const text = check.stdout + check.stderr;
+    assert.equal(check.status, expected);
+    assert.match(text, pattern);
+    assert.equal(text.includes("private-marker") || text.includes(f.root), false);
+    assert.equal(fs.readFileSync(file, "utf8"), settings);
+  };
+  run('{"private-marker":', 1, /model_settings_invalid/);
+  run('{"defaultProvider":"fixture","defaultModel":["local"]}', 1, /model_settings_invalid/);
+  run('{}', 1, /model_required/);
+  assert.equal(fs.existsSync(path.join(pkg, "probes")), false);
+  run('\uFEFF{"defaultProvider":"fixture","defaultModel":"local"}', 0, /No test prompt/);
+  assert.equal(fs.readFileSync(path.join(pkg, "probes"), "utf8"), "1");
+  assert.equal(fs.existsSync(path.join(pkg, "calls")), false);
+});
+
 async function runWorker(t, modes) {
   const { f, project, env, args, pkg } = await workerSetup(t, modes);
   const thread = await f.owner.start(project, { title: "Operations" });
@@ -197,6 +226,14 @@ test("malformed Pi content fails only its own job and non-event output cannot st
     ["failed", "invalid_result"], ["failed", "invalid_result"],
     ["failed", "response_too_large"], ["failed", "response_too_large"], ["done", null], ["done", null],
   ]);
+});
+
+test("the worker cannot replace a finished reply with text or a second answer before settlement", async t => {
+  const result = await runWorker(t, ["late-text", "second-result", "next"]);
+  assert.deepEqual(result.states, [
+    ["failed", "invalid_result"], ["failed", "invalid_result"], ["done", null],
+  ]);
+  assert.deepEqual(result.replies, ["Reply next"]);
 });
 
 test("worker discards huge log lines, bounds a single RPC event and remains usable after rejecting malformed work", async t => {

@@ -3,16 +3,14 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { spawn, spawnSync } = require("node:child_process");
-const { RPC_BYTES, readPiEvents } = require("./pi-events");
+const { spawnSync } = require("node:child_process");
+const { RPC_BYTES } = require("./pi-events");
+const { runPi, promptReady } = require("./pi-turn");
+const { objectValue } = require("./protocol/schema.mjs");
 const { findPiPackageDir, findOnPath, piUpgradeAvailable, PI_PACKAGE_NAME } = require("../deploy/lib/attach-sysops.cjs");
 const { nvmNodeBins } = require("../deploy/lib/attach-env.cjs");
 const { privateDir } = require("./database");
-const { check } = require("./access");
-const { RESPONSE_BYTES } = require("./jobs");
-const { reportedUsage } = require("./usage");
-const { ready } = require("./private-prompt.mjs");
-const promptReady = event => event?.type === "extension_ui_request" && event.method === "notify" && event.message === ready;
+const { check, TeamError } = require("./access");
 
 const SAFE_ENV_KEYS = [
   "NODE_EXTRA_CA_CERTS",
@@ -21,6 +19,12 @@ const SAFE_ENV_KEYS = [
 ];
 const WIN_ENV_KEYS = ["SystemRoot", "WINDIR", "ComSpec", "PATHEXT"];
 
+/**
+ * @typedef {{platform?: NodeJS.Platform, env?: NodeJS.ProcessEnv, home?: string}} PiPaths
+ * @param {NodeJS.ProcessEnv} environ
+ * @param {string} key
+ * @param {boolean} caseInsensitive
+ */
 function lookupEnv(environ, key, caseInsensitive) {
   if (!environ || typeof environ !== "object") return undefined;
   if (typeof environ[key] === "string") return environ[key];
@@ -32,11 +36,12 @@ function lookupEnv(environ, key, caseInsensitive) {
   return undefined;
 }
 
+/** @param {string} packageDir @param {unknown} binField @param {NodeJS.Platform} [platform] */
 function resolveBinEntry(packageDir, binField, platform = process.platform) {
   const rel = typeof binField === "string"
     ? binField
-    : (binField && typeof binField === "object" ? (binField.pi || binField["pi-coding-agent"]) : null);
-  check(typeof rel === "string" && rel.trim(), "pi_required");
+    : (objectValue(binField) ? (binField.pi || binField["pi-coding-agent"]) : null);
+  if (typeof rel !== "string" || !rel.trim()) throw new TeamError("pi_required");
   const realPkg = fs.realpathSync(packageDir);
   const resolved = fs.realpathSync(path.resolve(realPkg, rel));
   const lhs = platform === "win32" ? resolved.toLowerCase() : resolved;
@@ -45,6 +50,7 @@ function resolveBinEntry(packageDir, binField, platform = process.platform) {
   return resolved;
 }
 
+/** @param {string} binary */
 function readShimCandidates(binary) {
   if (!binary) return [];
   try {
@@ -72,10 +78,13 @@ function readShimCandidates(binary) {
   }
 }
 
+/** @param {string | null | undefined} binary @param {PiPaths} [options] */
 function findPiPackage(binary, { platform = process.platform, env = process.env, home = os.homedir() } = {}) {
   const win = platform === "win32";
   const pkgSegments = PI_PACKAGE_NAME.split("/");
+  /** @type {string[]} */
   const candidates = [];
+  /** @param {string} dir */
   const add = dir => { if (dir) candidates.push(dir); };
 
   if (binary) {
@@ -88,9 +97,10 @@ function findPiPackage(binary, { platform = process.platform, env = process.env,
   }
 
   // Volta layouts (both explicit VOLTA_HOME, default home, and binary-relative shim root).
+  const localAppData = win ? lookupEnv(env, "LOCALAPPDATA", true) : null;
   const voltaRoots = [
     lookupEnv(env, "VOLTA_HOME", win),
-    win && lookupEnv(env, "LOCALAPPDATA", true) ? path.join(lookupEnv(env, "LOCALAPPDATA", true), "Volta") : null,
+    localAppData ? path.join(localAppData, "Volta") : null,
     home ? path.join(home, ".volta") : null,
     binary && path.basename(path.dirname(binary)).toLowerCase() === "bin" ? path.dirname(path.dirname(binary)) : null,
   ];
@@ -102,7 +112,6 @@ function findPiPackage(binary, { platform = process.platform, env = process.env,
   }
 
   // pnpm global layouts (global/node_modules and global/<store-ver>/node_modules).
-  const localAppData = win ? lookupEnv(env, "LOCALAPPDATA", true) : null;
   const pnpmRoots = [
     lookupEnv(env, "PNPM_HOME", win),
     binary ? path.dirname(binary) : null,
@@ -141,11 +150,12 @@ function findPiPackage(binary, { platform = process.platform, env = process.env,
   return null;
 }
 
+/** @param {PiPaths} [options] */
 function piEntry({ platform = process.platform, env = process.env, home = os.homedir() } = {}) {
   const win = platform === "win32";
   const binary = findOnPath(win ? ["pi.cmd","pi.exe","pi.bat","pi"] : ["pi"], platform, env);
   const pkg = findPiPackage(binary, { platform, env, home });
-  check(pkg?.version && !piUpgradeAvailable(pkg.version, "1.10.0"), "pi_required");
+  if (!pkg?.version || piUpgradeAvailable(pkg.version, "1.10.0")) throw new TeamError("pi_required");
   check(!pkg.minimumNode || !piUpgradeAvailable(process.versions.node, pkg.minimumNode), "node_upgrade");
   const { bin } = JSON.parse(fs.readFileSync(path.join(pkg.packageDir, "package.json"), "utf8"));
   return resolveBinEntry(pkg.packageDir, bin, platform);
@@ -153,12 +163,19 @@ function piEntry({ platform = process.platform, env = process.env, home = os.hom
 
 // The operator provisions a dedicated profile. Do not forward environment
 // secrets, the personal Pi configuration, the workspace, or the host key.
+/**
+ * @param {string} dir
+ * @param {NodeJS.ProcessEnv} [environ]
+ * @param {NodeJS.Platform} [platform]
+ * @returns {import("./pi-turn").SpawnOptions & {env: {PI_CODING_AGENT_DIR: string}}}
+ */
 function piOptions(dir, environ = process.env, platform = process.platform) {
   const win = platform === "win32";
   const agent = privateDir(path.join(dir, "pi"));
   const home = privateDir(path.join(dir, "home"));
   const cwd = privateDir(path.join(dir, "empty"));
   const envPath = lookupEnv(environ, "PATH", win);
+  /** @type {NodeJS.ProcessEnv & {PI_CODING_AGENT_DIR: string}} */
   const env = {
     ...(envPath !== undefined ? { PATH: envPath } : {}),
     LANG: "C.UTF-8", HOME: home, USERPROFILE: home,
@@ -186,19 +203,33 @@ const flags = [
   "--mode", "rpc",
 ];
 
+/** @param {string} agent */
+function defaultModel(agent) {
+  const file = path.join(agent, "settings.json");
+  let prefs;
+  try {
+    prefs = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return;
+    throw new TeamError("model_settings_invalid");
+  }
+  if (!objectValue(prefs)) throw new TeamError("model_settings_invalid");
+  const { defaultProvider, defaultModel } = prefs;
+  if (defaultProvider == null || defaultModel == null) return;
+  if (typeof defaultProvider !== "string" || typeof defaultModel !== "string") throw new TeamError("model_settings_invalid");
+  if (defaultProvider && defaultModel) return defaultProvider + "/" + defaultModel;
+}
+
 // Pi can exit successfully with an "unknown" model or substitute a custom
 // model for a typo. Compare against its configured catalog before accepting
 // work. This offline check does not contact a model or verify account credit.
+/** @param {string} dir @param {string} [selected] @returns {import("./pi-turn").Execute} */
 function preparePi(dir, selected) {
   const entry = piEntry();
   const options = piOptions(dir);
-  if (!selected) {
-    const file = path.join(options.env.PI_CODING_AGENT_DIR, "settings.json");
-    const prefs = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
-    if (prefs.defaultProvider && prefs.defaultModel) selected = prefs.defaultProvider + "/" + prefs.defaultModel;
-  }
+  if (!selected) selected = defaultModel(options.env.PI_CODING_AGENT_DIR);
   const parts = /^([a-zA-Z0-9_.-]+)\/([^\s]+)$/.exec(selected || "");
-  check(parts && !parts[1].startsWith("-") && !parts[2].startsWith("-"), "model_required");
+  if (!parts || parts[1].startsWith("-") || parts[2].startsWith("-")) throw new TeamError("model_required");
   const [, provider, model] = parts;
   const args = [entry, ...flags, "--provider", provider, "--model", model];
   const request = { type: "get_available_models", id: "models" };
@@ -207,122 +238,25 @@ function preparePi(dir, selected) {
     input: JSON.stringify(request) + "\n",
   });
   check(probe.status === 0 && !probe.error, "pi_check_failed");
-  let guarded = false, catalog;
+  let guarded = false;
+  /** @type {Record<string, unknown> | undefined} */
+  let catalog;
   for (const line of probe.stdout.split("\n")) {
     let event;
     try { event = JSON.parse(line); } catch { continue; }
+    if (!objectValue(event)) continue;
     if (promptReady(event)) guarded = true;
     if (event?.type === "response" && event.id === request.id &&
       (event.command === undefined || event.command === request.type)) catalog ??= event;
     if (guarded && catalog) break;
   }
   check(guarded, "private_prompt_unavailable");
-  check(catalog?.success === true && Array.isArray(catalog.data?.models), "pi_check_failed");
-  check(catalog.data.models.some(m => m?.provider === provider && m.id === model), "model_unavailable");
-  return (job, onText, signal) => runPi({ args, dir, provider, model }, job, onText, signal);
-}
-
-function runPi({ args, dir, provider, model }, job, onText, signal) {
-  if (signal.aborted) return Promise.resolve({ state: "interrupted" });
-  return new Promise(resolve => {
-    const proc = spawn(process.execPath, args, piOptions(dir));
-    let guarded = false, phase = "check";
-    let answer, result, usage, stopTimer, cutoff = false, size = 0;
-    const rpc = body => proc.stdin.write(JSON.stringify(body) + "\n");
-    let stopReading = () => {};
-    const finish = (state, text, issue) => {
-      if (result) return;
-      stopReading();
-      result = { state, text, issue, ...(state === "done" && cutoff ? { stopReason: "length" } : {}) };
-      if (state === "done" && usage) result.usage = usage;
-      if (state !== "done") {
-        if (proc.stdin.writable) rpc({ type: "abort" });
-        proc.kill("SIGTERM");
-      }
-      proc.stdin.end();
-      stopTimer = setTimeout(() => proc.kill("SIGKILL"), 3000);
-    };
-    const abort = () => finish("interrupted");
-    const invalid = () => finish("failed", undefined, "invalid_result");
-    proc.stdin.on("error", () => finish("failed"));
-    proc.on("error", () => finish("failed"));
-    proc.on("close", () => {
-      stopReading();
-      signal.removeEventListener("abort", abort);
-      clearTimeout(stopTimer);
-      resolve(result || { state: "failed" });
-    });
-    signal.addEventListener("abort", abort, { once: true });
-    if (signal.aborted) return abort();
-    stopReading = readPiEvents(proc.stdout, event => {
-      if (result) return;
-      if (promptReady(event)) {
-        guarded = true;
-        return;
-      }
-      if (event.type === "response") {
-        const expected = event.id === "check" ? "get_state" : event.id === "init" ? "set_auto_retry" : event.id === "turn" ? "prompt" : undefined;
-        if (expected && event.command !== undefined && event.command !== expected) return invalid();
-        if (event.success !== true || event.data?.disposition === "handled") return finish("failed");
-        if (event.id === "check") {
-          // Check each new process too. A successful offline probe does
-          // not guarantee the module is still available when a task starts.
-          if (!guarded) return finish("failed");
-          if (event.data?.model?.provider !== provider || event.data?.model?.id !== model) return finish("failed");
-          if (phase !== "check") return;
-          phase = "init";
-          rpc({ id: "init", type: "set_auto_retry", enabled: false });
-        }
-        if (event.id === "init") {
-          // Only our outstanding initialization can release a prompt.
-          // Repeated acknowledgements must never send it a second time.
-          if (phase === "turn") return;
-          if (phase !== "init") return invalid();
-          phase = "turn";
-          // A constant non-command prefix also protects prompts beginning
-          // with slash and bash syntax. Only this code emits RPC commands.
-          const message = "Recent conversation (JSON)\n" + JSON.stringify(job.history) + "\n\nLatest message\n" + job.message;
-          rpc({ id: "turn", type: "prompt", message });
-        }
-      }
-      if (event.type === "message_update" && event.assistantMessageEvent?.type === "text_delta") {
-        const text = event.assistantMessageEvent.delta;
-        if (phase !== "turn" || typeof text !== "string") return invalid();
-        if (!text) return;
-        size += Buffer.byteLength(text);
-        if (size > RESPONSE_BYTES) return finish("failed", undefined, "response_too_large");
-        onText(text);
-      }
-      if (event.type === "message_end" && event.message?.role === "assistant") {
-        const { stopReason, content } = event.message;
-        if (phase !== "turn") return invalid();
-        if (!["stop","length"].includes(stopReason)) return finish("failed");
-        if (!Array.isArray(content)) return invalid();
-        const parts = [];
-        let units = 0;
-        for (const part of content) {
-          if (typeof part?.type !== "string") return invalid();
-          if (part.type !== "text") continue;
-          if (typeof part.text !== "string") return invalid();
-          if (!part.text) continue;
-          // Bound the join before checking its exact UTF-8 size.
-          units += part.text.length;
-          if (units > RESPONSE_BYTES) return finish("failed", undefined, "response_too_large");
-          parts.push(part.text);
-        }
-        cutoff = stopReason === "length";
-        answer = parts.join("");
-        usage = reportedUsage(event.message.usage);
-      }
-      if (event.type === "agent_settled") {
-        if (phase !== "turn") return invalid();
-        if (event.aborted || !answer?.trim()) return finish("failed");
-        if (Buffer.byteLength(answer) > RESPONSE_BYTES) return finish("failed", undefined, "response_too_large");
-        finish("done", answer);
-      }
-    }, issue => finish("failed", undefined, issue));
-    rpc({ id: "check", type: "get_state" });
-  });
+  if (catalog?.success !== true || !objectValue(catalog.data) || !Array.isArray(catalog.data.models)) {
+    throw new TeamError("pi_check_failed");
+  }
+  check(catalog.data.models.some(m => objectValue(m) && m.provider === provider && m.id === model), "model_unavailable");
+  const invocation = { args, provider, model };
+  return (job, onText, signal) => runPi(invocation, piOptions(dir), job, onText, signal);
 }
 
 module.exports = { preparePi, piEntry, piOptions, findPiPackage, resolveBinEntry };
