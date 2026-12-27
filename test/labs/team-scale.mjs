@@ -3,6 +3,7 @@
 import assert from "node:assert/strict"
 import { performance } from "node:perf_hooks"
 import { parseArgs } from "node:util"
+import { WebSocket } from "ws"
 import { fixture, service } from "../helpers/team.js"
 import { openTeam } from "../../team/database.js"
 import { TeamStore } from "../../team/jobs.js"
@@ -123,11 +124,28 @@ async function broadcast(f, shared, worker, viewers, readers) {
   // Only this disposable service runs in this process. Time its synchronous
   // flush separately from WebSocket delivery and the 64 receiving clients.
   const original = TeamLive.prototype.flush
+  const send = WebSocket.prototype.send
   const spans = []
+  let packets, encodedBytes, copies
+  // Count immutable server buffers only during the synchronous flush.
+  // Weak references keep the sampler from extending their lifetimes.
+  WebSocket.prototype.send = function (data, ...rest) {
+    if (packets && Buffer.isBuffer(data) && !packets.has(data)) {
+      packets.add(data)
+      encodedBytes += data.length
+      copies++
+    }
+    return send.call(this, data, ...rest)
+  }
   TeamLive.prototype.flush = function (...args) {
+    packets = new WeakSet()
+    encodedBytes = copies = 0
     const then = performance.now()
     try { return original.apply(this, args) }
-    finally { spans.push(performance.now() - then) }
+    finally {
+      spans.push(performance.now() - then)
+      packets = null
+    }
   }
   try {
     for (let round = -1; round < rounds; round++) {
@@ -148,14 +166,18 @@ async function broadcast(f, shared, worker, viewers, readers) {
         assert.equal(frame.watchId, 1 + i % 8)
         assert(frame.text === text)
       }
+      assert.equal(copies, new Set(frames.map(frame => frame.seq + ":" + frame.watchId)).size)
       worker.send({ type: "result", taskId, state: "done", text: "Complete" })
       assert.equal((await worker.wait("settled")).disposition, "committed")
       if (round >= 0) samples.push({
-        flushMs: milliseconds(spans[0]), elapsedMs: milliseconds(elapsed), processCpuMs: milliseconds((usage.user + usage.system) / 1000),
+        copies, encodedBytes, flushMs: milliseconds(spans[0]), elapsedMs: milliseconds(elapsed), processCpuMs: milliseconds((usage.user + usage.system) / 1000),
       })
     }
     return { viewers: clients.length, bodyBytes: Buffer.byteLength(text), samples }
-  } finally { TeamLive.prototype.flush = original }
+  } finally {
+    TeamLive.prototype.flush = original
+    WebSocket.prototype.send = send
+  }
 }
 
 try {

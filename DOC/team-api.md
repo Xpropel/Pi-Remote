@@ -460,7 +460,7 @@ node test/labs/team-scale.mjs --rounds 3
 node test/labs/team-audit.mjs --records 55000 --rounds 6
 ~~~
 
-The scale lab creates a disposable database with synthetic members, grants, 55,000 tasks and 12 simultaneous loopback viewers. It validates exact streamed bytes and reports directory, queue, task-list and delivery measurements. It uses no existing team profile or model account.
+The scale lab creates a disposable database with synthetic members, grants and 55,000 tasks. It checks streamed text with 12 simultaneous loopback viewers, then delivers a 192 KiB update to 64 viewers with different subscription sequences. The `copies` and `encodedBytes` fields count distinct outgoing buffers for that update. Each viewer still receives a complete message. The lab also reports directory, queue, task-list and delivery measurements. It uses no existing team profile or model account.
 
 The audit lab runs sparse activity searches while another member opens the project list. It measures both HTTP requests. Add `--browser` to check that an event stays in place as new activity arrives.
 

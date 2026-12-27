@@ -330,7 +330,11 @@ test("burst delivery rechecks authorization once per batch and isolates a backlo
   const th = store.start(actor, p.id, { ...write(), title: "Stream" });
   const socket = () => ({
     readyState: WebSocket.OPEN, bufferedAmount: 0, frames: [],
-    send(raw) { this.frames.push(JSON.parse(raw)); },
+    send(raw) {
+      const frame = JSON.parse(raw);
+      this.frames.push(frame);
+      if (frame.type === "progress") this.progressPacket = raw;
+    },
     terminate() { this.terminated = true; this.readyState = WebSocket.CLOSED; },
     close(code) { this.code = code; this.readyState = WebSocket.CLOSED; },
   });
@@ -339,6 +343,10 @@ test("burst delivery rechecks authorization once per batch and isolates a backlo
     live.watch(viewer, { type: "subscribe", watchId: 1, projectId: p.id, threadId: th.id, administration: false });
     return viewer;
   });
+  // Alternate watch numbers so equal recipients are not adjacent.
+  for (const [index, peer] of peers.entries()) {
+    if (index % 2) live.watch(peer, { type: "subscribe", watchId: 2, projectId: p.id, threadId: th.id, administration: false });
+  }
   const host = live.attachWorker(socket(), { type: "authenticate", token: hostKey, instanceId: opaqueId() });
   const { id: taskId } = store.submit(actor, th.id, { ...write(), message: "Question" });
   live.pump(p.id);
@@ -362,6 +370,7 @@ test("burst delivery rechecks authorization once per batch and isolates a backlo
   const offset = Buffer.byteLength(part) * 5000;
   live.receive(host, { type: "progress", taskId, offset, text: suffix });
   reads = 0;
+  const positions = peers.map(peer => ({ seq: peer.seq, watchId: peer.watchId }));
   db.run("DELETE FROM logins WHERE hash=?", stale.hash);
   live.flush(host, host.turn);
   assert(reads > 0 && reads < 10);
@@ -372,10 +381,35 @@ test("burst delivery rechecks authorization once per batch and isolates a backlo
     const progress = peer.socket.frames.filter(frame => frame.type === "progress");
     assert.equal(progress.length, 1);
     assert.equal(progress[0].text, part.repeat(5000) + suffix);
+    const prior = positions[peers.indexOf(peer)];
+    assert.equal(progress[0].seq, prior.seq + 1);
+    assert.equal(progress[0].watchId, prior.watchId);
   }
+  const packets = new Set(peers.slice(2).map(peer => peer.socket.progressPacket));
+  assert.equal(packets.size, 2, "one immutable packet per identical large preview in a flush");
+  assert.ok(!packets.has(late.socket.progressPacket), "a shorter suffix requires its own packet");
   assert.deepEqual(late.socket.frames.at(-1), {
     type: "progress", watchId: 9, seq: 2, projectId: p.id, threadId: th.id, taskId, offset, text: suffix,
   });
+  // A CJK suffix can exceed the shared byte threshold with fewer than
+  // 2,048 UTF-16 units. Keep the previous buffers immutable for slow writes.
+  const previous = peers[2].socket.progressPacket;
+  const unicode = "答💬".repeat(512);
+  const at = host.turn.bytes;
+  live.receive(host, { type: "progress", taskId, offset: at, text: unicode });
+  live.flush(host, host.turn);
+  const updated = new Set(peers.slice(2).map(peer => peer.socket.progressPacket));
+  assert.equal(updated.size, 2);
+  assert.ok([...updated].every(packet => Buffer.isBuffer(packet)), "large Unicode traffic shares encoded bytes too");
+  assert.ok(!updated.has(previous));
+  assert.equal(JSON.parse(previous).text, part.repeat(5000) + suffix);
+  for (const peer of [...peers.slice(2), late]) {
+    const frame = peer.socket.frames.at(-1);
+    assert.equal(frame.offset, at);
+    assert.equal(frame.text, unicode);
+    assert.equal(frame.watchId, peer.watchId);
+    assert.equal(frame.seq, peer.socket.frames.at(-2).seq + 1);
+  }
   const running = host.turn;
   live.receive(host, { type: "result", taskId, state: "done", text: "Canonical" });
   assert.equal(running.buffer, null);

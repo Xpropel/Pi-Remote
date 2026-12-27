@@ -13,6 +13,7 @@ const {
 const BACKLOG = 1536 * 1024;
 const FIRST_PREVIEW_MS = 8;
 const PREVIEW_MS = 25;
+const SHARE_PREVIEW_BYTES = 2048;
 const PREVIEW_SIZES = [4 * 1024, 16 * 1024, 64 * 1024, limits.responseBytes];
 const HANDSHAKE_MS = 15_000;
 const WARNING_AFTER = 3;
@@ -50,17 +51,37 @@ const multipleRecipients = recipientFields + "FROM json_each(?) keys JOIN logins
 function send(socket, schema, frame) {
   if (socket.readyState !== WebSocket.OPEN) return false;
   if (!schema.is(frame)) { socket.close(1011); return false; }
-  return sendText(socket, JSON.stringify(frame));
+  const text = JSON.stringify(frame);
+  return canQueue(socket, Buffer.byteLength(text)) && sendText(socket, text);
 }
 
-function sendText(socket, data, tail) {
+function canQueue(socket, bytes) {
   if (socket.readyState !== WebSocket.OPEN) return false;
-  if (socket.bufferedAmount + Buffer.byteLength(data) + (tail?.length ?? 0) > BACKLOG) {
-    socket.terminate();
-    return false;
-  }
-  try { socket.send(tail ? Buffer.concat([data, tail]) : data, { binary: false }); return true; }
+  if (socket.bufferedAmount + bytes <= BACKLOG) return true;
+  socket.terminate();
+  return false;
+}
+
+function sendText(socket, data) {
+  try { socket.send(data, { binary: false }); return true; }
   catch { socket.terminate(); return false; }
+}
+
+// A prefix belongs to one preview at one offset in one flush. Keep just
+// the last immutable packet. Even equal recipients have their own backlog
+// check before allocating or queueing the payload.
+function sendPreview(socket, shared, recipient) {
+  const tail = JSON.stringify(recipient).slice(1);
+  if (!canQueue(socket, shared.prefix.length + Buffer.byteLength(tail))) return false;
+  if (shared.tail !== tail) {
+    shared.packet = Buffer.concat([shared.prefix, Buffer.from(tail)]);
+    shared.tail = tail;
+  }
+  return sendText(socket, shared.packet);
+}
+
+function byPreview(a, b) {
+  return (a.cursor?.offset ?? 0) - (b.cursor?.offset ?? 0) || a.watchId - b.watchId || a.seq - b.seq;
 }
 
 function event(viewer, frame) {
@@ -247,7 +268,7 @@ class TeamLive {
 
   // Subscriptions are only a prefilter. Resolve every current login and
   // project grant in one indexed query immediately before a synchronous fanout.
-  deliver(project, interested, publish) {
+  deliver(project, interested, publish, order) {
     const viewers = [];
     for (const peer of this.viewers) {
       if (peer.socket.readyState === WebSocket.OPEN && interested(peer)) viewers.push(peer);
@@ -260,6 +281,7 @@ class TeamLive {
       else publish(viewer, actor);
       return;
     }
+    if (order) viewers.sort(order);
     const hashes = JSON.stringify([...new Set(viewers.map(peer => peer.hash))]);
     const access = new Map(this.store.db.all(multipleRecipients, hashes, project).map(row => [row.hash, row]));
     for (const viewer of viewers) {
@@ -518,6 +540,10 @@ class TeamLive {
     // a different sequence. Keep at most one offset within the batch. The
     // authorization check below still runs for every viewer on every flush.
     let part, shared;
+    // Group only large bursts. A long conversation with short deltas
+    // should not pay for sorting on every update.
+    const order = turn.bytes - (turn.publishedBytes || 0) >= SHARE_PREVIEW_BYTES ? byPreview : null;
+    turn.publishedBytes = turn.bytes;
     this.deliver(projectId, viewer => viewer.project === projectId && viewer.thread === turn.thread, (viewer, actor) => {
       if (!permits(actor.bits, "view")) return;
       const offset = viewer.cursor?.taskId === turn.taskId ? viewer.cursor.offset : 0;
@@ -526,22 +552,22 @@ class TeamLive {
         shared = undefined;
       }
       if (!part.text) return;
-      if (part.text.length < 2048 || this.viewers.size === 1) {
-        event(viewer, { type: "progress", watchId: viewer.watchId, projectId, threadId: turn.thread, ...part });
+      if (turn.bytes - part.offset < SHARE_PREVIEW_BYTES || this.viewers.size === 1) {
+        if (!event(viewer, { type: "progress", watchId: viewer.watchId, projectId, threadId: turn.thread, ...part })) return;
       } else {
         if (!shared) {
           const data = { type: "progress", projectId, threadId: turn.thread, ...part };
           if (!progressData.is(data)) return viewer.socket.close(1011);
-          shared = Buffer.from(JSON.stringify(data).slice(0, -1) + ",");
+          shared = { prefix: Buffer.from(JSON.stringify(data).slice(0, -1) + ",") };
         }
         const recipient = { seq: ++viewer.seq, watchId: viewer.watchId };
         if (!progressRecipient.is(recipient)) return viewer.socket.close(1011);
         // Join two JSON objects at their outer braces. JSON.stringify
         // escapes *all* values, including model-supplied text, before joining.
-        sendText(viewer.socket, shared, Buffer.from(JSON.stringify(recipient).slice(1)));
+        if (!sendPreview(viewer.socket, shared, recipient)) return;
       }
       viewer.cursor = { taskId: turn.taskId, offset: turn.bytes };
-    });
+    }, order);
   }
 
   receive(peer, frame) {
