@@ -109,7 +109,8 @@ const { startRelay } = require(join(process.cwd(), "relay/server.js"));
       ["-NoProfile", "-NonInteractive", "-File", script, "-Server", "relaybox", ...(opts.rollback ? ["-Rollback"] : [])] :
       [script, "--server", "relaybox", ...(opts.rollback ? ["--rollback"] : [])], {
       cwd: dir, encoding: "utf8", timeout: 20000, env: {
-        HOME: dir, PATH: bin + ":" + process.env.PATH, LANG: "C.UTF-8", REMOTE_HOME: home, CALLS: calls,
+        HOME: dir, TMPDIR: dir, PATH: bin + ":" + process.env.PATH, LANG: "C.UTF-8", REMOTE_HOME: home, CALLS: calls,
+        POWERSHELL_TELEMETRY_OPTOUT: "1", POWERSHELL_UPDATECHECK: "Off",
         PI_REMOTE_APP_DIR: app, PI_REMOTE_UNIT_FILE: unit, PI_REMOTE_ENV_FILE: join(dir, "private.env"),
         PI_REMOTE_DROPIN_FILE: join(dir, "no-dropin"), PI_REMOTE_SERVICE_NODE: process.execPath,
         HEALTH: join(dir, "health"), PROBE: join(dir, "probe.cjs"), FAULT: opts.fault || "",
@@ -121,6 +122,7 @@ const { startRelay } = require(join(process.cwd(), "relay/server.js"));
     assert.equal(read(join(app, "data/accounts/sentinel")), "unrelated");
     assert.equal(read(join(app, "logs/sentinel")), "log");
     assert.equal(fs.readdirSync(home).filter(x => x.endsWith(".tgz")).length, 0, output);
+    assert.deepEqual(fs.readdirSync(dir).filter(x => /^pi-relay[.-]/.test(x)), [], "local staging files left behind");
     return { status: result.status, output };
   };
   function original() {
@@ -169,6 +171,7 @@ for (const ps of [false, true]) {
   const name = ps ? "PowerShell" : "Bash";
   test(name + " installs a clean runnable relay and recovers the prior unit and code", { skip: ps ? !powershell : !linux }, t => {
     const h = lab(t);
+    fs.chmodSync(join(h.source, "relay/api/models.js"), 0o400);
     const r = h.run(ps);
     assert.equal(r.status, 0, r.output);
     assert.match(r.output, /OK checksum_and_runtime/);
@@ -187,6 +190,29 @@ for (const ps of [false, true]) {
     h.original();
   });
 }
+
+test("PowerShell rejects empty or linked release sources before contacting the server", { skip: !powershell }, t => {
+  const h = lab(t);
+  const dir = join(h.source, "relay/api");
+  const file = join(dir, "models.js");
+  const original = h.read(file);
+  const rejected = () => {
+    const result = h.run(true);
+    assert.notEqual(result.status, 0);
+    assert.equal(h.read(h.calls), "");
+    h.original();
+  };
+  fs.writeFileSync(file, "");
+  rejected();
+  fs.unlinkSync(file);
+  fs.symlinkSync(join(h.source, "relay/extra.js"), file);
+  rejected();
+  fs.unlinkSync(file);
+  fs.writeFileSync(file, original);
+  fs.renameSync(dir, dir + "-copy");
+  fs.symlinkSync(dir + "-copy", dir, "dir");
+  rejected();
+});
 
 
 test("incomplete, mispackaged and corrupted releases leave the current service untouched", { skip: !linux }, t => {

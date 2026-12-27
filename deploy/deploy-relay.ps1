@@ -13,8 +13,8 @@ $root = Split-Path -Parent $PSScriptRoot
 $relay = Join-Path $root "relay"
 $sshOptions = @("-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=./known_hosts")
 function Read-ReleaseItem([string]$Path) {
-  $item = Get-Item -Force -LiteralPath $Path
-  if ($item.PSIsContainer -or $item.Length -eq 0 -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+  $item = [IO.FileInfo]::new($Path)
+  if (-not $item.Exists -or $item.Length -eq 0 -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
     throw "Expected an ordinary, non-empty file in the release."
   }
   return $item.FullName
@@ -56,14 +56,14 @@ try {
     if ($name -cnotmatch '^([A-Za-z0-9_-]+/)*[A-Za-z0-9_][-A-Za-z0-9._]*\.(js|mjs|cjs)$' -and $name -cne "protocol.json") {
       throw "Invalid release path in deploy/relay-files.txt"
     }
-    $source = Read-ReleaseItem (Join-Path $relay $name)
+    $source = Read-ReleaseItem ([IO.Path]::Combine($relay, $name))
     $parent = [IO.FileInfo]::new($source).Directory
     while ($parent -and $parent.FullName -ne $root) {
       if ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Linked directory in the release." }
       $parent = $parent.Parent
     }
     if (-not $parent) { throw "Source outside the release tree." }
-    $dest = Join-Path $stage $name
+    $dest = [IO.Path]::Combine($stage, $name)
     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest))
     [IO.File]::Copy($source, $dest, $false)
   }
@@ -71,7 +71,7 @@ try {
     [void](Read-ReleaseItem (Join-Path $stage $name))
   }
   if (-not $unit.EndsWith("`n")) { $unit += "`n" }
-  [IO.File]::WriteAllText((Join-Path $tmp "pi-remote.service"), $unit, (New-Object System.Text.UTF8Encoding $false))
+  [IO.File]::WriteAllText((Join-Path $tmp "pi-remote.service"), $unit, ([Text.UTF8Encoding]::new($false)))
   $archive = Join-Path $tmp "release.tgz"
   & tar -czf $archive -C $tmp relay pi-remote.service
   if ($LASTEXITCODE -ne 0) { throw "Could not create the relay archive." }
@@ -90,5 +90,11 @@ try {
   Write-Host "DONE. Relay updated and verified."
   Write-Host "Rollback with deploy\deploy-relay.ps1 -Server $Server -Rollback"
 } finally {
-  Remove-Item -LiteralPath $tmp -Recurse -Force
+  # Delete the private staging tree without walking every file through
+  # the PowerShell provider. Windows may need -Force for read-only copies.
+  try {
+    [IO.Directory]::Delete($tmp, $true)
+  } catch {
+    Remove-Item -LiteralPath $tmp -Recurse -Force
+  }
 }
