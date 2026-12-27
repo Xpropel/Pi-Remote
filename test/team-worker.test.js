@@ -2,7 +2,7 @@
 
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const { spawn } = require("node:child_process");
+const { spawn, spawnSync } = require("node:child_process");
 const { once } = require("node:events");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -30,6 +30,7 @@ function localPi(marker) {
   require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
     const { type } = JSON.parse(line);
     if (type === "get_available_models") {
+      fs.appendFileSync(path.join(__dirname, "probes"), "1");
       hello();
       return success("models", { models: [model] });
     }
@@ -79,6 +80,37 @@ async function workerSetup(t, modes) {
   const env = { HOME: f.root, USERPROFILE: f.root, PATH: f.root, PNPM_HOME: f.root, PI_OFFLINE: "1", PI_SKIP_VERSION_CHECK: "1" };
   return { f, dir, pkg, project, args, env };
 }
+
+test("host --check validates the private profile before probing Pi and works with the service offline", async t => {
+  const { f, dir, pkg, args, env } = await workerSetup(t, []);
+  await f.app.close();
+  const file = path.join(dir, "host.json");
+  const saved = JSON.parse(fs.readFileSync(file, "utf8"));
+  const probe = () => {
+    const result = spawnSync(process.execPath, [...args, "--check"], { env, encoding: "utf8", timeout: 12000 });
+    const output = result.stdout + result.stderr;
+    assert.equal([saved.server, saved.team, saved.project, saved.key, f.owner.key, "private-note", dir]
+      .some(value => output.includes(value)), false, "private profile data in diagnostics");
+    return { code: result.status, output };
+  };
+  const valid = probe();
+  assert.equal(valid.code, 0);
+  assert.match(valid.output, /No test prompt was sent/);
+  for (const [content, expected] of [
+    ['{"note":"private-note","key":', /invalid_host/],
+    [JSON.stringify({ ...saved, project: [saved.project] }), /invalid_host/],
+    [JSON.stringify({ ...saved, key: f.owner.key }), /invalid_host/],
+    [JSON.stringify({ ...saved, server: saved.server + "/private-note" }), /invalid_origin/],
+  ]) {
+    fs.writeFileSync(file, content);
+    const result = probe();
+    assert.equal(result.code, 1);
+    assert.match(result.output, expected);
+    assert.equal(fs.readFileSync(file, "utf8") === content, true);
+  }
+  assert.equal(fs.readFileSync(path.join(pkg, "probes"), "utf8"), "1");
+  assert(!fs.existsSync(path.join(pkg, "calls")));
+});
 
 async function runWorker(t, modes) {
   const { f, project, env, args, pkg } = await workerSetup(t, modes);

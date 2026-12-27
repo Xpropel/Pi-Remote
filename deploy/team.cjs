@@ -236,8 +236,7 @@ async function main([command, ...args]) {
     check(o["host-dir"], "usage");
     const worker = require("../team/host");
     if (o.check) {
-      worker.readPrivate(path.join(o["host-dir"], "host.json"));
-      require("../team/pi").preparePi(privateDir(o["host-dir"]), o.model);
+      worker.checkHost({ dir: o["host-dir"], model: o.model });
       console.log("Pi found the configured team model locally. No test prompt was sent.");
       return;
     }

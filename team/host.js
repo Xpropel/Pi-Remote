@@ -9,7 +9,7 @@ const { sharedFiles, snapshotName, snapshotInfo, snapshotChanges, FILE_LIMIT } =
 const { serverOrigin } = require("./server");
 const { preparePi } = require("./pi");
 const { operations, routePath } = require("./protocol/contract.mjs");
-const { failure, hasTeamCredential, limits, reply, workerUsage } = require("./protocol/models.mjs");
+const { failure, hasTeamCredential, id, limits, reply, workerUsage } = require("./protocol/models.mjs");
 const { sockets, workerHello, workerAuth, workerReady, workerEvent, workerProgress, claim, result } = require("./protocol/events.mjs");
 
 function samePath(a, b, platform = process.platform) {
@@ -282,11 +282,20 @@ function runTurn(run, job, send, settle, log) {
 function readHost(dir) {
   check(fs.existsSync(dir), "invalid_host");
   const folder = privateDir(dir);
-  const config = JSON.parse(readPrivate(path.join(folder, "host.json")));
+  const content = readPrivate(path.join(folder, "host.json"));
+  let config;
+  try { config = JSON.parse(content); }
+  catch { throw new TeamError("invalid_host"); }
+  check(id.is(config?.team) && id.is(config.project) && secretHash("host", config.team, config.key), "invalid_host");
   const base = serverOrigin(config.server);
-  check(/^[a-f0-9]{32}$/.test(config.team) && /^[a-f0-9]{32}$/.test(config.project) &&
-    secretHash("host", config.team, config.key), "invalid_host");
   return { folder, config, base };
+}
+
+// Validate the same private identity as startup. This check stays offline
+// and does not claim that the server still accepts the local enrollment.
+function checkHost({ dir, model }) {
+  const { folder } = readHost(dir);
+  preparePi(folder, model);
 }
 
 // The host chooses every path. No server field is ever used as a local
@@ -447,4 +456,4 @@ function startHost({ dir, model, log = () => {}, execute, onStop = () => {} }) {
   };
 }
 
-module.exports = { startHost, enrollHost, resumeEnrollment, updateSnapshots, readPrivate, collect, samePath };
+module.exports = { startHost, checkHost, enrollHost, resumeEnrollment, updateSnapshots, readPrivate, collect, samePath };
