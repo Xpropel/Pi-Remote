@@ -509,23 +509,28 @@ class ScheduleStore {
     return armed;
   }
 
-  keepsRoom(room, now = this._now()) {
+  _roomEntries(roomId, accountId) {
+    if (accountId) return this._accounts.get(accountId)?.room(roomId) ?? EMPTY;
+    const entries = [];
     for (const bucket of this._accounts.values()) {
-      for (const entry of bucket.room(room.id)) {
-        if (pastRetention(entry, now)) continue;
-        if (entry.state === "armed" || entry.state === "held" || (awaitingReceipt(entry) && matchesTarget(entry, room))) return true;
-      }
+      for (const entry of bucket.room(roomId)) entries.push(entry);
+    }
+    return entries;
+  }
+
+  keepsRoom(room, now = this._now()) {
+    for (const entry of this._roomEntries(room.id, room.accountId)) {
+      if (pastRetention(entry, now) || !matchesTarget(entry, room)) continue;
+      if (entry.state === "armed" || entry.state === "held" || awaitingReceipt(entry)) return true;
     }
     return false;
   }
 
-  /** All armed entries for a room across accounts (used when retiring on session end). */
-  armedOfRoom(roomId) {
+  /** Session end applies only to the copy whose host is leaving. */
+  armedOfRoom(roomId, target) {
     const armed = [];
-    for (const bucket of this._accounts.values()) {
-      for (const entry of bucket.room(roomId)) {
-        if (entry.state === "armed" && entry.retireReason !== "access_changed") armed.push(entry);
-      }
+    for (const entry of this._roomEntries(roomId, target?.accountId)) {
+      if (entry.state === "armed" && entry.retireReason !== "access_changed" && (!target || matchesTarget(entry, target))) armed.push(entry);
     }
     return armed;
   }

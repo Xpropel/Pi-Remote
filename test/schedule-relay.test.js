@@ -95,12 +95,12 @@ function client(port) {
   return api;
 }
 
-async function extensionRoom(relay, roomId) {
+async function extensionRoom(relay, roomId, deviceId) {
   const c = client(relay.localPort);
   await c.opened;
   c.send({ type: "auth", proto: 5, role: "local", token: LOCAL_TOKEN });
   await c.type("auth_result");
-  c.send({ type: "room_register", room: { id: roomId, label: roomId, cwd: "/tmp", epoch: 1, instance: "inst-" + roomId } });
+  c.send({ type: "room_register", room: { id: roomId, deviceId, label: roomId, cwd: "/tmp", epoch: 1, instance: "inst-" + (deviceId || roomId) } });
   await c.type("room_registered");
   return c;
 }
@@ -516,6 +516,45 @@ test("restored timers stay bound to the original device when another host opens 
     v.close();
   } finally { await relay.close(); }
 });
+
+for (const transition of ["closed", "replaced"]) {
+  test("ending a copied session retires only that computer's timers when " + transition, async t => {
+    const dataDir = tmpDir();
+    let relay = await boot({ dataDir, scheduleTickMs: 60000 });
+    t.after(async () => {
+      await relay.close();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    });
+    const at = Date.now() + 30000;
+    const create = async deviceId => {
+      const host = await extensionRoom(relay, R1, deviceId);
+      const { v } = await viewer(relay, CAPS);
+      const job = await query(v, { op: "schedules.create", roomId: R1, kind: "once", deviceId, at, text: deviceId, segment: "steer" });
+      v.close();
+      assert.equal(job.ok, true);
+      return { host, id: job.data.id };
+    };
+    const original = await create("laptop");
+    original.host.close();
+    await relay.close();
+    relay = await boot({ dataDir, scheduleTickMs: 60000 });
+    const copy = await create("desktop");
+    if (transition === "closed") copy.host.send({ type: "room_closed", room: R1 });
+    // Use the same transport to order both frames, including the
+    // change of instance that clears transient room state.
+    copy.host.send({ type: "room_register", room: { id: R1, deviceId: "laptop", cwd: "/tmp", epoch: 1, instance: "back" } });
+    await copy.host.type("room_registered");
+    const store = relay.schedule.store;
+    assert.equal(store.get("admin", copy.id).retireReason, "session_ended");
+    assert.equal(store.get("admin", original.id).state, "armed");
+    assert.deepEqual(relay.inbox.snapshot().map(item => item.key), ["sched:" + copy.id]);
+    relay.schedule.tick(at + 1);
+    const prompt = await copy.host.type("command", item => item.command === "prompt");
+    assert.equal(prompt.args.cid, original.id + "_1");
+    assert.equal(prompt.args.message, "laptop");
+    copy.host.close();
+  });
+}
 
 test("legacy queue cancellation replies settle a scheduled message without an extension cancel event", async t => {
   const relay = await boot({ scheduleTickMs: 60000 });

@@ -1731,9 +1731,8 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             // An unexpected disconnect followed by a new Pi process can
             // represent the very same session. Capture its old owner before
             // registration updates the room in place.
-            const previousOwner = !room.online && !room.local
-              ? { deviceId: room.deviceId, accountId: room.accountId }
-              : null;
+            const previousOwner = { id: rid, deviceId: room.deviceId, accountId: room.accountId };
+            const wasOffline = !room.online && !room.local;
             if (socket._room) discardMigration(socket._room.id, socket);
             if (room.local && room.local !== socket) {
               discardMigration(room.id, room.local);
@@ -1807,9 +1806,9 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             if (instance && room.instance && room.instance !== instance) {
               log("extension instance replaced:", room.id, room.instance, "->", instance);
               // A-2: broadcast null if clearing an unread summary so connected trackers drop the old state
-              const keepSchedules = previousOwner && previousOwner.deviceId === room.deviceId &&
+              const keepSchedules = wasOffline && previousOwner.deviceId === room.deviceId &&
                 previousOwner.accountId === room.accountId;
-              if (clearSessionState(room, { keepSchedules: !!keepSchedules })) broadcastRoomAttention(rooms, room, config);
+              if (clearSessionState(room, { keepSchedules, scheduleTarget: previousOwner })) broadcastRoomAttention(rooms, room, config);
             }
             const epochChanged = epoch && room.epoch && epoch !== room.epoch && sameInstance;
             socket._room = room;
@@ -1825,7 +1824,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             if (epochChanged && !decision.waiting) {
               try { store.reset(room.id); } catch (storeResetError) { log("store reset error:", storeResetError.message); }
               rooms.invalidate(room.id);
-              if (clearSessionState(room)) broadcastRoomAttention(rooms, room, config);
+              if (clearSessionState(room, { scheduleTarget: previousOwner })) broadcastRoomAttention(rooms, room, config);
               log("session generation changed, resetting store:", room.id, room.epoch, "->", epoch);
             }
             room.pendingEpoch = null;

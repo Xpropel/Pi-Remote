@@ -553,9 +553,10 @@ class InboxStore {
     return true;
   }
 
-  hasScheduleAlert(accountId, roomId) {
+  hasScheduleAlert(accountId, roomId, deviceId) {
     for (const entry of this._accounts.get(accountId)?.entries.values() || []) {
-      if (entry.roomId === roomId && entry.subkind === "schedule") return true;
+      if (entry.roomId === roomId && entry.subkind === "schedule" &&
+          (!deviceId || !entry.deviceId || entry.deviceId === deviceId)) return true;
     }
     return false;
   }

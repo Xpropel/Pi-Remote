@@ -16,6 +16,7 @@ const path = require("node:path");
 const WebSocket = require("ws");
 const { Rooms, recordFinalFrame, finalFramesOf, snapshotBodyWithFinalFrames, FINAL_FRAMES_TTL_MS, FINAL_FRAMES_MAX_PER_ROOM } = require("../relay/rooms.js");
 const { InboxStore } = require("../relay/inbox.js");
+const { ScheduleStore, ScheduleEngine } = require("../relay/schedule.js");
 const { startRelay } = require("../relay/server.js");
 
 const ADMIN_TOKEN = "registry-admin-token-0123456789";
@@ -86,6 +87,36 @@ test("D-4: supersede reclaims empty shells for the same device+workspace; leaves
   shell(rooms, "other-dev", { deviceId: "dev-2" });
   assert.equal(rooms.supersedeStaleShells(live), 3);
   assert.deepEqual([...rooms.map.keys()].sort(), ["live-1", "other-cwd", "other-dev"]);
+});
+
+test("reaping a room only retires timers for the account and device owning that shell", t => {
+  const store = new ScheduleStore(null);
+  const schedule = new ScheduleEngine({ store });
+  const inbox = new InboxStore(null);
+  const rooms = makeRooms({ schedule, inbox });
+  t.after(() => rooms.dispose());
+  const id = "copy";
+  const task = { roomId: id, kind: "once", at: Date.now() + 60000, text: "check", segment: "steer" };
+  const create = (accountId, deviceId) => {
+    shell(rooms, id, { accountId, deviceId });
+    return schedule.create(accountId, task).entry;
+  };
+  const otherOwner = create("other", "desktop");
+  const otherComputer = create("admin", "laptop");
+  const current = create("admin", "desktop");
+  assert.equal(rooms.shellHasArmedSchedule(rooms.peek(id)), true);
+  assert.equal(rooms.reapShell(id), true);
+  assert.equal(current.retireReason, "session_ended");
+  assert.equal(otherOwner.state, "armed");
+  assert.equal(otherComputer.state, "armed");
+  const empty = shell(rooms, id, { accountId: "admin", deviceId: "desktop" });
+  assert.equal(rooms.shellHasArmedSchedule(empty), false);
+  assert.equal(rooms.shellHasArmedSchedule({ ...empty, deviceId: "laptop" }), true);
+  assert.equal(rooms.shellHasArmedSchedule({ ...empty, accountId: "other" }), true);
+  const alert = { key: "sched:late", accountId: "admin", deviceId: "tablet", roomId: id, at: Date.now() };
+  assert.ok(inbox.upsertScheduleError(alert));
+  assert.equal(rooms.shellHasArmedSchedule(empty), false);
+  assert.equal(rooms.shellHasArmedSchedule({ ...empty, deviceId: "tablet" }), true);
 });
 
 test("D-4: supersede is a no-op for live rooms missing deviceId or cwd", () => {

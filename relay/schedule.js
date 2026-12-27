@@ -238,7 +238,7 @@ class ScheduleEngine {
     if (!complete) entry._restoreAlert = true;
     else {
       delete entry._restoreAlert;
-      if (reason && entry.deviceId && this.inbox.hasScheduleAlert(entry.accountId, entry.roomId) &&
+      if (reason && entry.deviceId && this.inbox.hasScheduleAlert(entry.accountId, entry.roomId, entry.deviceId) &&
           !this.host.peekRoom?.(entry.roomId)) this.host.restoreRoom?.(entry);
       this.host.flushInbox?.();
     }
@@ -267,10 +267,11 @@ class ScheduleEngine {
     this._changed();
   }
 
-  /** Session ended/reset (clearSessionState hook in rooms): retire all armed entries for the room and record inbox notice. */
-  retireRoom(roomId, now = this._now()) {
+  /** Session ended/reset: retire armed entries for the departing account and computer. */
+  retireRoom(roomId, now = this._now(), target = this.host?.peekRoom?.(roomId)) {
+    if (!target || target.id !== roomId) return 0;
     let retired = 0;
-    for (const entry of this.store.armedOfRoom(roomId)) {
+    for (const entry of this.store.armedOfRoom(roomId, target)) {
       this._retire(entry, "session_ended", now);
       this._inboxError(entry, this._endedReason(entry), now);
       retired += 1;

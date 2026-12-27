@@ -1888,7 +1888,7 @@ class Rooms {
   shellHasArmedSchedule(room) {
     if (!room || !this.schedule || !this.schedule.store) return false;
     try {
-      if (this.inbox?.hasScheduleAlert?.(room.accountId || DEFAULT_ACCOUNT, room.id)) return true;
+      if (this.inbox?.hasScheduleAlert?.(room.accountId || DEFAULT_ACCOUNT, room.id, room.deviceId || UNREGISTERED_DEVICE)) return true;
       if (this.schedule.store.keepsRoom) return this.schedule.store.keepsRoom(room);
       const armed = this.schedule.store.armedOfRoom(room.id);
       return !!(armed && armed.length);
@@ -2001,7 +2001,7 @@ class Rooms {
     }
     // Armed schedules retire with the room (session_ended): there is
     // nowhere left to deliver them (design section 3.5).
-    if (this.schedule) this.schedule.retireRoom(roomId);
+    if (this.schedule) this.schedule.retireRoom(roomId, undefined, room);
     if (swept) this._flushInbox();
     return true;
   }
@@ -2110,11 +2110,11 @@ function ownRoom(socket, frame) {
 
 /** Clear transient per-session caches on room_closed, extension replacement, or branch epoch reset.
  *  Preserves identity fields (label/cwd/epoch/instance) and transcript storage. Returns true if lastTurnEnd existed. */
-function clearSessionState(room, { keepSchedules = false } = {}) {
+function clearSessionState(room, { keepSchedules = false, scheduleTarget = room } = {}) {
   if (!room) return false;
   // Schedules (design D section 3): retire armed schedules on session end/reset (writes inbox error).
   if (!keepSchedules && room._scheduleRef && typeof room._scheduleRef.engine.retireRoom === "function") {
-    try { room._scheduleRef.engine.retireRoom(room.id); } catch {}
+    try { room._scheduleRef.engine.retireRoom(room.id, undefined, scheduleTarget); } catch {}
   }
   livePreview.reset(room);
   const hadTurnEnd = !!room.lastTurnEnd;
