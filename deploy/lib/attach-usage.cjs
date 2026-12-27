@@ -126,9 +126,11 @@ async function contribution(item, today, signal, deadline, workerRead = false) {
   if (run.bytes < item.size || (run.partial && performance.now() >= deadline)) return null;
   sessionDay ||= Object.keys(days).sort()[0];
   if (sessionDay) bucket(days, sessionDay).sessions++;
+  const totalErrors = errors + run.invalid + run.discarded;
   return {
     revision: item.stamp, size: item.size, days, models,
-    errors: errors + run.invalid + run.discarded,
+    errors: totalErrors,
+    ...(item.size > MAX_LINE_BYTES && totalErrors && { discarded: run.discarded }),
     // A future-dated log can become valid tomorrow without another write.
     ...(errors && { checkedDay: today }),
   };
@@ -203,6 +205,9 @@ function validEntry(item, entry, today, checked) {
   if (!object(entry) || entry.revision !== item.stamp || entry.size !== item.size ||
       !count(entry.errors) || !object(entry.days) || !object(entry.models) ||
       (entry.checkedDay && entry.checkedDay !== today)) return false;
+  // Older readers could discard an entire image-bearing message when
+  // the data field crossed chunks. Recheck only potentially stale rows.
+  if (item.size > MAX_LINE_BYTES && entry.errors && !count(entry.discarded)) return false;
   for (const [date, stats] of Object.entries(entry.days)) {
     if (!checked.dates.has(date)) {
       if (!/^\d{4}-\d\d-\d\d$/.test(date) || date > today || shiftDay(date, 0) !== date) return false;

@@ -6,6 +6,7 @@ const fs = require("node:fs");
 const { isMainThread } = require("node:worker_threads");
 const { setImmediate: yieldTurn } = require("node:timers/promises");
 const CHUNK = 64 * 1024;
+const PARTIAL_DATA_KEY = /"data"\s*(?::\s*)?$|"(?:d|da|dat|data)?$/;
 
 const { sessionFileStamp: version } = require("./read-file.cjs");
 
@@ -34,7 +35,7 @@ async function scanRows(record, options, visit) {
     const end = Math.min(size, maxBytes);
     const parts = [];
     let bytes = 0, length = 0, invalid = 0, discarded = 0, span = 0;
-    let tooLong = false, image = false, stop = false;
+    let tooLong = false, image = false, imagePrefix = "", stop = false;
     let slice = performance.now() + 5;
     function feed(part, final) {
       // Search still treats the original on-disk length as the line
@@ -46,9 +47,13 @@ async function scanRows(record, options, visit) {
       }
       // Neither reader consumes image data. Drop only interior ASCII base64
       // chunks of a data field, keeping its delimiters, escapes and tail.
-      if (!tooLong && skipImageData && !final && image && /^[a-zA-Z0-9+/]+$/.test(part.toString("latin1"))) return;
       if (!tooLong && skipImageData && !final) {
-        image = /"data"\s*:\s*"[a-zA-Z0-9+/]*$/.test(part.toString("latin1"));
+        const text = imagePrefix + part.toString("latin1");
+        if (image && /^[a-zA-Z0-9+/]+$/.test(text)) return;
+        image = /"data"\s*:\s*"[a-zA-Z0-9+/]*$/.test(text);
+        // The field name or separator can cross a read boundary.
+        // Carry at most the unfinished key, never its value or padding.
+        imagePrefix = image ? "" : (text.match(PARTIAL_DATA_KEY)?.[0] || "").replace(/\s/g, "");
       }
       length += part.length;
       if (length > maxLineBytes) {
@@ -68,6 +73,7 @@ async function scanRows(record, options, visit) {
       length = 0;
       parts.length = 0;
       tooLong = image = false;
+      imagePrefix = "";
     }
 
     while (!stop && bytes < end && performance.now() < deadline) {

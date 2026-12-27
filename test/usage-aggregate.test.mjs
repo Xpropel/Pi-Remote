@@ -410,6 +410,56 @@ test("streaming preserves usage after long text, binary data, escapes and split 
   } finally { fs.rmSync(root, { recursive: true, force: true }) }
 })
 
+test("an image key split between chunks preserves usage and repairs just the affected cache entry", async t => {
+  const root = mkTemp(), cachePath = path.join(root, "cache.json")
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const options = { sessionRoot: root, now: SESSION_DAY, cachePath }
+  writeSession(root, "small", [sessionRow(), msg("user", SESSION_DAY)])
+  const file = writeSession(root, "image", [sessionRow()])
+  const block = Buffer.alloc(64 * 1024, "A")
+  const row = JSON.stringify(msg("assistant", SESSION_DAY, {
+    usage: usageOf(81), content: [{ type: "text", text: "private" }, { type: "image", data: "@payload" }],
+  }))
+  const padding = block.length - fs.statSync(file).size - row.indexOf('"data":"') - 3
+  const [prefix, suffix] = row.replace("private", "private" + "x".repeat(padding)).split("@payload")
+  fs.appendFileSync(file, prefix)
+  for (let i = 0; i < 132; i++) fs.appendFileSync(file, block)
+  fs.appendFileSync(file, suffix + "\n")
+  const verify = ({ snapshot }) => {
+    assert.equal(snapshot.summary.totals.tokens, 81)
+    assert.equal(snapshot.summary.totals.messagesAssistant, 1)
+    assert.equal(snapshot.summary.totals.messagesUser, 1)
+    assert.equal(snapshot.coverage.errors, 0)
+    assert.equal(snapshot.coverage.truncated, false)
+  }
+  verify(await scanUsage(options))
+  const text = fs.readFileSync(cachePath, "utf8")
+  assert.ok(!text.includes("private"))
+  const cache = JSON.parse(text)
+  const previous = Object.values(cache.files).find(entry => entry.size === fs.statSync(file).size)
+  // An older host discarded the whole message as too long. Reuse the
+  // healthy file while correcting the stale counters without a log edit.
+  Object.assign(previous, { days: {}, models: {}, errors: 1 })
+  fs.writeFileSync(cachePath, JSON.stringify(cache))
+  const repaired = await scanUsage(options)
+  verify(repaired)
+  assert.equal(repaired.diagnostics.parsedFiles, 1)
+  assert.equal(repaired.diagnostics.cacheHitFiles, 1)
+  const again = await scanUsage(options)
+  verify(again)
+  assert.equal(again.diagnostics.cacheHitFiles, 2)
+  // Ordinary text still counts towards the line budget. Cache the
+  // partial result without retrying the stable oversized row forever.
+  fs.appendFileSync(file, '{"type":"message","message":{"role":"user","content":"')
+  for (let i = 0; i < 132; i++) fs.appendFileSync(file, block)
+  fs.appendFileSync(file, '"}}\n')
+  const oversized = await scanUsage(options)
+  assert.equal(oversized.snapshot.summary.totals.tokens, 81)
+  assert.equal(oversized.diagnostics.errors, 1)
+  assert.equal(oversized.diagnostics.truncated, true)
+  assert.equal((await scanUsage(options)).diagnostics.cacheHitFiles, 2)
+})
+
 test("an aborted scan closes the open stream and preserves the last complete usage cache", async t => {
   const root = mkTemp(), cachePath = path.join(root, "last.json")
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
