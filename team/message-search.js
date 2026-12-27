@@ -45,12 +45,14 @@ function excerpt(entry, found) {
   };
 }
 
-// While even the longest legal reply fits, read the text with its size.
-// At the tail of the byte budget, read only metadata until we know the
-// complete body fits. Both passes continue strictly below the last row.
+// Read short replies together with their sizes. Keep the inline threshold
+// within the remaining budget, restarting below the last row when it no
+// longer fits. Halving the tail still batches short rows and permits at
+// most one larger, separately fetched body per pass.
 function* candidates(db, threadId, before) {
   let remaining = limits.searchBytes, rows = limits.searchRows;
-  for (const inline of [Math.min(limits.searchBytes, limits.responseBytes), 0]) {
+  while (rows && remaining) {
+    const inline = Math.min(limits.responseBytes, Math.ceil(remaining / 2));
     for (const entry of db.iterate(`SELECT seq,role,author,created,job AS taskId,octet_length(body) AS bytes,
       CASE WHEN octet_length(body)<=? THEN body END AS body
       FROM messages WHERE thread=? AND seq<? ORDER BY seq DESC LIMIT ?`, inline, threadId, before, rows)) {
@@ -60,7 +62,6 @@ function* candidates(db, threadId, before) {
       before = entry.seq;
       remaining -= entry.bytes;
       rows--;
-      if (!rows || !remaining) return;
       if (remaining < inline) break;
     }
     if (remaining >= inline) return;

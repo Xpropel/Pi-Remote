@@ -1513,6 +1513,22 @@ test("message search reads short rows together and never loads a body beyond the
     assert.equal(earlier.scan.first, large.scan.last - 1);
     assert.equal(earlier.items[0].suffix, " outside");
     assert.equal(earlier.items[0].newer, large.scan.last);
+
+    // A few long reports leave room for hundreds of short replies. The
+    // tail should be read in batches, even below the maximum reply size.
+    const short = "Earlier reply 计划";
+    const tiny = limits.searchRows - full;
+    db.write(() => {
+      for (let i = 0; i < tiny; i++) add(600 + i, short);
+      for (let i = 0; i < full; i++) add(1000 + i, "c".repeat(limits.responseBytes));
+    });
+    read.mock.resetCalls();
+    const mixed = scan();
+    assert.equal(mixed.scan.count, limits.searchRows);
+    assert.equal(mixed.scan.bytes, full * limits.responseBytes + tiny * Buffer.byteLength(short));
+    const queries = read.mock.calls.filter(call => call.arguments[0].includes("FROM messages")).length;
+    assert(queries <= 3, `mixed search used ${queries} message queries`);
+    assert.equal(scan(mixed.page.next).scan.first, large.scan.first);
   } finally { db.close(); }
 });
 
