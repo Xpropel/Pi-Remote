@@ -135,13 +135,18 @@ async function readRows(ctl, record, options, visit) {
   }
 }
 
-async function scanOne(ctl, record, file, needle, options) {
+async function scanOne(ctl, record, file, needle, scope, options) {
   const { row } = record;
   const snippets = [];
   let matchCount = 0, header = false, invalid = false, partial = false;
   const report = await readRows(ctl, record, options, entry => {
     if (!header) {
-      if (entry?.type !== "session" || entry.id !== row.id || entry.cwd !== row.cwd) return false;
+      if (entry?.type !== "session" || entry.id !== row.id) return false;
+      // A project-scoped catalog publishes the pinned workspace spelling.
+      // Accept a different spelling only through the same header and
+      // source checks that admitted the file to that exact project.
+      if (entry.cwd !== row.cwd && (scope.allowed?.get(record.project) !== row.cwd ||
+          history.headerProject(record.file, scope, entry) !== record.project)) return false;
       header = true;
       return;
     }
@@ -209,7 +214,7 @@ async function run(ctl, frame, signal) {
       // A first oversized file can supply a partial result. Keep large
       // rows isolated and reserve each small file's full size up front.
       if ((batch.length && bytes > SMALL) || (index && bytes > budget)) break;
-      const data = scanOne(ctl, record, file, needle, {
+      const data = scanOne(ctl, record, file, needle, scope, {
         signal, deadline, maxBytes: budget, maxLineBytes: limits.bodySearchLineMaxBytes,
         skipImageData: true, fullLineLimit: true,
       });

@@ -76,6 +76,23 @@ test("a session with a UTF-8 BOM is searchable under the same validated header a
   assert.deepEqual(data.results[0].snippets, [{ entryId: "hello", text: "田园 notes" }]);
 });
 
+test("a pinned workspace keeps its search results when a Pi header uses a trailing separator", async t => {
+  const { encodeCwdDir } = require("../deploy/lib/attach-launch.cjs");
+  const { ctl, folder, cwd, write, search, candidates } = fixture(t);
+  ctl.sessionAccess = "projects";
+  const project = path.join(path.dirname(folder), encodeCwdDir(cwd, ctl.platform));
+  write("wanted", [message("one", "Search target")], project, cwd + path.sep);
+  write("outside", [message("two", "Search private")], project, cwd + "-other" + path.sep);
+  await ctl.publishLibrary();
+  assert.deepEqual(candidates().map(f => f.id), ["wanted"]);
+  assert.equal(ctl.publishedSessions.get("wanted").row.cwd, cwd);
+  const { data } = await search("Search");
+  assert.equal(data.skippedFiles + data.partialFiles, 0);
+  assert.deepEqual(data.results.map(row => row.id), ["wanted"]);
+  assert.equal(data.results[0].cwd, cwd);
+  assert.ok(!JSON.stringify(data).includes("private"));
+});
+
 test("one device search finds messages without an online room and ignores titles, tools, attachments and private fields", async t => {
   const { ctl, write, cwd, search } = fixture(t);
   const file = write("session", [
