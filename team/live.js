@@ -385,7 +385,9 @@ class TeamLive {
     return homes;
   }
 
+  /** @param {string} member @param {import("./request.mjs").Effects} changes */
   memberChanged(member, { affected, clearedOwners, reviewCoverage }) {
+    check(affected && clearedOwners && reviewCoverage, "unavailable", 503);
     this.deliver(null, peer => peer.member === member, () => {});
     this.admin("directory");
     const owners = new Set(clearedOwners);
@@ -419,6 +421,7 @@ class TeamLive {
     }
   }
 
+  /** @param {string} projectId @param {import("./request.mjs").Effects} changes */
   projectChanged(projectId, { revoked, granted }) {
     if (revoked) {
       // Unbinding committed first, including interruption of any dispatch.
@@ -710,6 +713,14 @@ class TeamLive {
         }
       }
     } catch { this.disconnectAll(); }
+  }
+
+  // A committed write with an uncertain notification requires fresh
+  // viewer snapshots. Recheck workers against the committed state so
+  // current work on unrelated projects survives the refresh.
+  refreshAfterCommit() {
+    for (const socket of this.events.clients) socket.terminate();
+    this.pump();
   }
 
   disconnectAll() {

@@ -4,37 +4,24 @@ const { check, TeamError } = require("./access");
 const { requireAdmin } = require("./members");
 const { readUsage } = require("./usage");
 const { searchMessages } = require("./message-search");
-const { BASE, VERSION, id } = require("./protocol/models.mjs");
-const { operations, parseQuery } = require("./protocol/contract.mjs");
+const { VERSION, id, operationId } = require("./protocol/models.mjs");
+const { objectValue } = require("./protocol/schema.mjs");
+const { resolve } = require("./routing");
 
-// Routes contain literal segments and named opaque IDs. HTTP methods, paths,
-// access levels, request schemas and replies all come from the public contract.
-const routes = Object.entries(operations).map(([operation, spec]) => ({
-  operation, spec, segments: spec.path.split("/"),
-}));
+/**
+ * @typedef {import("./request.mjs").RequestContext} RequestContext
+ * @typedef {import("./protocol/contract.mjs").Operation} Operation
+ * @typedef {import("./live").TeamLive} TeamLive
+ */
 
-function resolve(method, url) {
-  const parts = url.pathname.slice(BASE.length).split("/");
-  let known = false;
-  for (const { operation, spec, segments } of routes) {
-    if (segments.length !== parts.length) continue;
-    const params = {};
-    if (!segments.every((segment, i) => {
-      if (!segment.startsWith("{")) return segment === parts[i];
-      if (!id.is(parts[i])) return false;
-      params[segment.slice(1, -1)] = parts[i];
-      return true;
-    })) continue;
-    known = true;
-    if (method !== spec.method) continue;
-    const query = parseQuery(operation, url.searchParams);
-    check(query);
-    return { operation, spec, params, query };
-  }
-  throw known ? new TeamError("method", 405) : new TeamError("missing", 404);
-}
-
+/** @template {{id: string}} T @param {TeamLive} live @param {T} project */
 const online = (live, project) => ({ ...project, online: live.online(project.id) });
+/**
+ * @template {{id: string}} T
+ * @template {{items: T[]}} P
+ * @param {TeamLive} live
+ * @param {P & {items: T[]}} list
+ */
 const presence = (live, list) => ({ ...list, items: list.items.map(project => online(live, project)) });
 
 // A hint for identifying a login, never an authority. Keep neither the raw
@@ -48,6 +35,7 @@ function platform(agent = "") {
   return "other";
 }
 
+/** @type {import("./request.mjs").Handlers} */
 const handlers = {
   service({ store }) {
     const { id, name } = store.db.team();
@@ -115,58 +103,117 @@ const handlers = {
   publishSnapshots: ({ store, host, body, outcome }) => store.publishSnapshots(host, body, outcome),
 };
 
+/** @param {import("./request.mjs").Input<"active" | "history" | "reviews">} request */
 function taskList({ store, actor, params, query, operation }) {
   return store.taskPage(actor, params.projectId, operation, query);
 }
 
-function notify({ live, operation, outcome, actor, params, body }, data) {
-  switch (operation) {
-    case "login":
-      live.coverageChanged(data.member.id, outcome.reviewCoverage);
-      return live.sessionsChanged(data.member.id, outcome.activated);
-    case "revokeLogin":
-    case "logout": return live.sessionsChanged(actor.id);
-    case "editMember":
-    case "resetMember": return live.memberChanged(params.memberId, outcome);
-    case "assignOwner": return live.metadata(params.projectId);
-    case "replaceHost":
-    case "removeProject": return live.projectChanged(params.projectId, outcome);
-    case "enrollHost": return live.projectChanged(data.project.id, outcome);
-    case "publishSnapshots": return live.change(params.projectId, "files");
-    case "join": return live.admin("audit");
-    case "invite":
-    case "registerProject":
-    case "renewProject": return live.admin("directory");
-    case "createThread": return live.change(params.projectId, "threads");
-    case "deleteThread": {
-      const members = new Set(outcome.affected.map(item => item.member));
-      const review = outcome.affected.some(item => item.state === "approval");
-      live.change(outcome.project, "removed", { thread: params.threadId, members, review });
-      return live.pump(outcome.project);
-    }
-    case "submitTask": {
-      // Revisions and resubmissions also retire an existing task. Only
-      // a standalone insertion leaves every previously read task intact.
-      live.change(outcome.project, "tasks", {
-        member: actor.id, review: data.state === "approval", addedOnly: !body.retryOf && !body.replacePending,
-      });
-      if (data.state === "queued") live.pump(outcome.project);
-      return;
-    }
-    case "decideTask": {
-      const job = outcome.changedJob;
-      if (job.state === "running" && body.action === "cancel") {
-        live.change(job.project, "messages", { thread: job.thread, member: job.member });
-      } else live.change(job.project, "tasks", { member: job.member, review: job.state === "approval" });
-      return live.pump(job.project);
-    }
+/**
+ * Deliver only validated responses. Each notifier sees the parameters
+ * and result of its own operation, and a replay never broadcasts twice.
+ * @type {import("./request.mjs").Notifications}
+ */
+const notifications = {
+  login({ live, outcome }, data) {
+    live.coverageChanged(data.member.id, outcome.reviewCoverage);
+    live.sessionsChanged(data.member.id, outcome.activated);
+  },
+  revokeLogin: ({ live, actor }) => live.sessionsChanged(actor.id),
+  logout: ({ live, actor }) => live.sessionsChanged(actor.id),
+  editMember: ({ live, params, outcome }) => live.memberChanged(params.memberId, outcome),
+  resetMember: ({ live, params, outcome }) => live.memberChanged(params.memberId, outcome),
+  assignOwner: ({ live, params }) => live.metadata(params.projectId),
+  replaceHost: ({ live, params, outcome }) => live.projectChanged(params.projectId, outcome),
+  removeProject: ({ live, params, outcome }) => live.projectChanged(params.projectId, outcome),
+  enrollHost: ({ live, outcome }, data) => live.projectChanged(data.project.id, outcome),
+  publishSnapshots: ({ live, params }) => live.change(params.projectId, "files"),
+  join: ({ live }) => live.admin("audit"),
+  invite: ({ live }) => live.admin("directory"),
+  registerProject: ({ live }) => live.admin("directory"),
+  renewProject: ({ live }) => live.admin("directory"),
+  createThread: ({ live, params }) => live.change(params.projectId, "threads"),
+  deleteThread({ live, params, outcome }) {
+    const { project, affected } = outcome;
+    check(project && affected, "unavailable", 503);
+    const members = new Set(affected.map(item => item.member));
+    const review = affected.some(item => item.state === "approval");
+    live.change(project, "removed", { thread: params.threadId, members, review });
+    live.pump(project);
+  },
+  submitTask({ live, actor, body, outcome }, data) {
+    // Revisions also retire a task. Only a standalone insertion leaves
+    // every previously read task intact.
+    check(outcome.project, "unavailable", 503);
+    live.change(outcome.project, "tasks", {
+      member: actor.id, review: data.state === "approval", addedOnly: !("retryOf" in body) && !("replacePending" in body),
+    });
+    if (data.state === "queued") live.pump(outcome.project);
+  },
+  decideTask({ live, outcome, body }) {
+    const job = outcome.changedJob;
+    check(job, "unavailable", 503);
+    if (job.state === "running" && body.action === "cancel") {
+      live.change(job.project, "messages", { thread: job.thread, member: job.member });
+    } else live.change(job.project, "tasks", { member: job.member, review: job.state === "approval" });
+    live.pump(job.project);
+  },
+};
+
+/**
+ * resolve() already checks paths and queries. Requests only reach this
+ * point after resolving the principal required by the selected route.
+ * @template {Operation} K
+ * @param {K} operation
+ * @param {RequestContext} context
+ * @returns {context is RequestContext & import("./request.mjs").Input<K>}
+ */
+function validInput(operation, context) {
+  return context.operation === operation && context.spec.body.is(context.body);
+}
+
+/** @param {RequestContext["spec"]} spec */
+function mutation(spec) {
+  return spec.method !== "GET" && !("readOnly" in spec && spec.readOnly);
+}
+
+/**
+ * @template {Operation} K
+ * @param {K} operation
+ * @param {RequestContext} context
+ */
+function dispatch(operation, context) {
+  check(validInput(operation, context));
+  const { spec, requestId, body, outcome, live } = context;
+  const data = handlers[operation](context);
+  const changed = mutation(spec) && !outcome.replayed && !outcome.unchanged;
+  /** @type {{ok: true, requestId: string, data: typeof data, receipt?: import("./protocol/models.mjs").Receipt}} */
+  const response = { ok: true, requestId, data };
+  if (spec.durable && body && "operationId" in body && operationId.is(body.operationId) &&
+    objectValue(data) && "id" in data && id.is(data.id)) {
+    response.receipt = { operationId: body.operationId, resourceId: data.id, replayed: !!outcome.replayed };
   }
+  if (!spec.success.is(response)) {
+    if (changed) live.refreshAfterCommit();
+    throw new TeamError("unavailable", 503);
+  }
+  if (changed) {
+    // A transport failure after commit cannot turn a single-use ticket
+    // into an apparent failure. Reconnect for an authoritative snapshot.
+    try { notifications[operation]?.(context, data); }
+    catch { live.refreshAfterCommit(); }
+  }
+  return response;
 }
 
 // The principal is resolved after reading the request. No await separates
 // authorization from the transaction, or its commit from event delivery.
+/**
+ * @param {RequestContext} context
+ * @param {import("node:http").IncomingMessage} req
+ * @param {import("./rate-limit").Limiter} limiter
+ */
 function execute(context, req, limiter) {
-  const { spec, store, operation, body, requestId, outcome } = context;
+  const { spec, store, operation, body } = context;
   if (operation === "login") context.device = platform(req.headers["user-agent"]);
   if (spec.surface === "operator" || spec.surface === "host") check(req.headers.origin === undefined, "forbidden", 403);
   if (spec.surface === "host") {
@@ -178,7 +225,7 @@ function execute(context, req, limiter) {
     check(actor, "unauthorized", 401);
     if (spec.surface === "admin") requireAdmin(actor);
     const guarded = operation === "deleteThread" || operation === "revokeLogin" ||
-      (spec.surface === "admin" && spec.method !== "GET" && !spec.readOnly);
+      (spec.surface === "admin" && mutation(spec));
     if (guarded && (store.requireAdminProof || ["replaceHost", "revokeLogin"].includes(operation) || body?.proof !== undefined)) {
       check(typeof body?.proof === "string" && body.proof.trim(), "verify_key", 403);
     }
@@ -186,20 +233,7 @@ function execute(context, req, limiter) {
       check(!limiter.blocked("admin", actor.id), "slow_down", 429);
     }
   }
-  check(spec.body.is(body));
-  const data = handlers[operation](context);
-  const response = { ok: true, requestId, data };
-  if (spec.durable) {
-    response.receipt = { operationId: body.operationId, resourceId: data.id, replayed: !!outcome.replayed };
-  }
-  if (spec.method !== "GET" && !spec.readOnly && !outcome.replayed && !outcome.unchanged) {
-    // A transport failure after commit must never turn a single-use ticket
-    // into an apparent failure. Reconnect for an authoritative snapshot.
-    try { notify(context, data); }
-    catch { context.live.disconnectAll(); }
-  }
-  check(spec.success.is(response), "unavailable", 503);
-  return response;
+  return dispatch(operation, context);
 }
 
 module.exports = { handlers, resolve, execute };

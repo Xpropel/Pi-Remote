@@ -9,7 +9,7 @@ import { sockets } from "../team/protocol/events.mts"
 import { operations as browser } from "../ui/src/pi/team/generated/contract.ts"
 import { sockets as browserSockets } from "../ui/src/pi/team/generated/events.ts"
 import { openapi } from "../team/protocol/openapi.cjs"
-import { handlers } from "../team/routes.js"
+import { handlers, resolve as resolveOperation } from "../team/routes.js"
 import { service } from "./helpers/team.js"
 import { issue, opaqueId } from "../team/access.js"
 
@@ -26,6 +26,26 @@ test("the deployed team server, worker and CLI run without a TypeScript loader",
   ], { encoding: "utf8" })
   assert.equal(cli.status, 0, cli.stderr)
   assert.deepEqual(JSON.parse(cli.stdout), JSON.parse(JSON.stringify(openapi)))
+})
+
+test("every client route resolves to the same operation, exact IDs and supported method on the server", () => {
+  for (const [operation, spec] of Object.entries(operations)) {
+    const params = Object.fromEntries([...spec.path.matchAll(/\{(\w+)\}/g)].map(match => [match[1], opaqueId()]))
+    const query = operation === "taskPrompt" ? { revision: "3" } : {}
+    const path = routePath(operation, params, query)
+    const url = new URL(path, "https://studio.example")
+    const route = resolveOperation(spec.method, url)
+    assert.equal(route.operation, operation)
+    assert.deepEqual(route.params, params)
+    assert.deepEqual(route.query, query)
+    assert.equal(route.spec.surface, spec.surface)
+    assert.equal(route.spec.durable, spec.durable)
+    assert.equal(typeof handlers[route.operation], "function")
+    assert.throws(() => resolveOperation("HEAD", url), { code: "method", status: 405 })
+    const different = new URL(url)
+    different.pathname += "/extra"
+    assert.throws(() => resolveOperation(spec.method, different), { code: "missing", status: 404 })
+  }
 })
 
 test("machine-readable HTTP and socket contracts, browser mirror and handlers stay in sync", () => {

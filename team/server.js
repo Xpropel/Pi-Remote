@@ -10,6 +10,7 @@ const { authLimit, clientAddress, LIMIT_MAX, LIMIT_WINDOW_MS } = require("./rate
 const { check, opaqueId, TeamError } = require("./access");
 const { openTeam, privateDir } = require("./database");
 const { TeamStore } = require("./jobs");
+const { objectValue } = require("./protocol/schema.mjs");
 const { BASE, failure } = require("./protocol/models.mjs");
 const { local, serverOrigin } = require("./origin");
 const { originPolicy, appendVary, makeWebCspBuilder } = require("./http-policy");
@@ -20,11 +21,14 @@ const { TeamLive } = require("./live");
 
 const apiDescription = JSON.stringify(openapi);
 const API_CSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'";
+/** @param {Record<string, unknown> | null} body */
 const hasProof = body => typeof body?.proof === "string" && body.proof.trim().length > 0;
 
+/** @param {http.IncomingMessage} req @param {number} limit @returns {Promise<Record<string, unknown>>} */
 async function readBody(req, limit) {
   check(/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(req.headers["content-type"] || ""), "json_required", 415);
   check(!req.headers["content-length"] || Number(req.headers["content-length"]) <= limit, "too_large", 413);
+  /** @type {Buffer[]} */
   const chunks = [];
   let length = 0;
   for await (const chunk of req) {
@@ -33,12 +37,14 @@ async function readBody(req, limit) {
     chunks.push(chunk);
   }
   try {
-    const parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
-    check(parsed && Object.getPrototypeOf(parsed) === Object.prototype);
+    /** @type {unknown} */
+    const parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, length)));
+    check(objectValue(parsed));
     return parsed;
   } catch { throw new TeamError("invalid"); }
 }
 
+/** @param {http.ServerResponse} res @param {number} status @param {unknown} data */
 function reply(res, status, data) {
   const body = Buffer.from(JSON.stringify(data));
   res.writeHead(status, {
@@ -70,16 +76,20 @@ async function startTeamServer({ dir, host = "127.0.0.1", port = 8443, tls, publ
     const db = resources.db = openTeam(dir);
     const store = new TeamStore(db, { requireAdminProof });
     const live = resources.live = new TeamLive(store, limiter);
+    /** @param {http.IncomingMessage} req @param {http.ServerResponse} res */
     const handler = async (req, res) => {
       if (securityHeaders !== false) {
         res.setHeader("X-Content-Type-Options", "nosniff");
         res.setHeader("Referrer-Policy", "no-referrer");
         res.setHeader("X-Frame-Options", "DENY");
       }
-      const context = { store, live, requestId: opaqueId(), outcome: {} };
+      const requestId = opaqueId();
+      /** @type {import("./request.mjs").RequestContext | undefined} */
+      let active;
+      let durable = false;
       const address = limiter.address(req);
       try {
-        check(req.url.startsWith("/") && !req.url.startsWith("//"));
+        check(req.url && req.url.startsWith("/") && !req.url.startsWith("//"));
         const url = new URL(req.url, "http://localhost");
         if (!url.pathname.startsWith("/team/")) {
           if (url.pathname === "/healthz") {
@@ -94,7 +104,7 @@ async function startTeamServer({ dir, host = "127.0.0.1", port = 8443, tls, publ
           return serve(req, res);
         }
         if (securityHeaders !== false) res.setHeader("Content-Security-Policy", API_CSP);
-        res.setHeader("X-Request-Id", context.requestId);
+        res.setHeader("X-Request-Id", requestId);
         check(url.pathname.startsWith(BASE) && url.pathname === req.url.split("?")[0], "missing", 404);
         check(allowed(req), "origin_denied", 403);
         appendVary(res, "Origin");
@@ -110,40 +120,43 @@ async function startTeamServer({ dir, host = "127.0.0.1", port = 8443, tls, publ
           });
           return res.end();
         }
-        check(["GET","POST","PUT","PATCH","DELETE"].includes(req.method), "method", 405);
+        check(req.method && ["GET","POST","PUT","PATCH","DELETE"].includes(req.method), "method", 405);
         if (req.method === "GET" && url.pathname === BASE + "openapi.json") {
           check(!url.searchParams.size);
           res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
           return res.end(apiDescription);
         }
-        Object.assign(context, resolve(req.method, url));
-        if (["auth", "operator", "host"].includes(context.spec.surface)) {
+        const route = resolve(req.method, url);
+        durable = route.spec.durable;
+        if (["auth", "operator", "host"].includes(route.spec.surface)) {
           check(!limiter.blocked("login", address), "slow_down", 429);
         }
-        const limit = ["enrollHost", "publishSnapshots"].includes(context.operation) ? 2400 * 1024 : 200 * 1024;
-        context.body = req.method === "GET" ? null : await readBody(req, limit);
+        const limit = ["enrollHost", "publishSnapshots"].includes(route.operation) ? 2400 * 1024 : 200 * 1024;
+        const body = req.method === "GET" ? null : await readBody(req, limit);
         check(!lifetime.closing, "unavailable", 503);
-        reply(res, 200, db.withinRequest(context.requestId, () => execute(context, req, limiter)));
+        const context = active = { ...route, store, live, requestId, outcome: {}, body };
+        reply(res, 200, db.withinRequest(requestId, () => execute(context, req, limiter)));
       } catch (err) {
+        const actor = active?.actor;
         const error = err instanceof TeamError ? err : new TeamError("unavailable", 503);
         if (["bad_key","bad_invite"].includes(error.code)) limiter.fail("login", address);
-        else if (error.code === "verify_key" && context.actor && hasProof(context.body)) limiter.fail("admin", context.actor.id);
-        if (context.actor && [403,404,409].includes(error.status)) {
+        else if (error.code === "verify_key" && actor && hasProof(active?.body ?? null)) limiter.fail("admin", actor.id);
+        if (actor && [403,404,409].includes(error.status)) {
           try {
-            db.withinRequest(context.requestId, () => db.audit(context.actor.id, "deny_" + error.code));
+            db.withinRequest(requestId, () => db.audit(actor.id, "deny_" + error.code));
             live.admin("audit");
           } catch { /* still denied */ }
         }
         if (!res.headersSent && !res.destroyed) {
           const limited = error.status === 429;
-          const retryable = limited || (error.status === 503 && (req.method === "GET" || req.method === "PUT" || !!context.spec?.durable));
+          const retryable = limited || (error.status === 503 && (req.method === "GET" || req.method === "PUT" || durable));
           /** @type {{code: string, retryable: boolean, retryAfterMs?: number}} */
           const problem = { code: error.code, retryable };
           if (limited) {
-            problem.retryAfterMs = context.actor ? limiter.remaining("admin", context.actor.id) : limiter.remaining("login", address);
+            problem.retryAfterMs = actor ? limiter.remaining("admin", actor.id) : limiter.remaining("login", address);
             res.setHeader("Retry-After", String(Math.max(1, Math.ceil(problem.retryAfterMs / 1000))));
           }
-          const response = { ok: false, requestId: context.requestId, error: problem };
+          const response = { ok: false, requestId, error: problem };
           if (failure.is(response)) reply(res, error.status, response);
           else reply(res, 503, { ...response, error: { code: "unavailable", retryable: false } });
         }

@@ -6,6 +6,7 @@ const { randomUUID } = require("node:crypto");
 const { fixture, service } = require("./helpers/team");
 const { openTeam } = require("../team/database");
 const { TeamStore } = require("../team/jobs");
+const { TeamLive } = require("../team/live");
 const { limits } = require("../team/protocol/models.mjs");
 
 const path = thread => "threads/" + thread.id + "/tasks";
@@ -48,6 +49,50 @@ async function approval(t, profile) {
     return { job: result, prompt };
   };
   return { f, p, thread, reviewer, reject };
+}
+
+for (const failure of ["reply", "notification"]) {
+  test("a failed " + failure + " after commit keeps the receipt and unrelated worker turn", async t => {
+    const f = await service(t);
+    const busy = await f.project("Busy");
+    const running = await f.owner.start(busy.id, { title: "Active" });
+    const worker = await f.connect(busy.key, true);
+    const active = await f.owner.submit(running.id, { message: "Already dispatched" });
+    await claim(worker, active);
+
+    const other = await f.project("Other");
+    const thread = await f.owner.start(other.id, { title: "New" });
+    const viewer = await f.connect(f.owner.session);
+    await viewer.watch(other.id, thread.id);
+    const original = TeamStore.prototype.submit;
+    const changes = t.mock.method(TeamLive.prototype, "change");
+    if (failure === "reply") {
+      t.mock.method(TeamStore.prototype, "submit", function (...args) {
+        const saved = original.apply(this, args);
+        return { ...saved, state: "unexpected" };
+      }, { times: 1 });
+    } else {
+      changes.mock.mockImplementationOnce(() => { throw new Error("synthetic fanout error"); });
+    }
+    const body = { message: "Submit once", projectRevision: 1, operationId: randomUUID() };
+    const first = await post(f, f.owner, thread, body);
+    assert.equal(first.status, failure === "reply" ? 503 : 200);
+    if (failure === "reply") {
+      assert.equal(first.error.code, "unavailable");
+      assert.equal(first.error.retryable, true);
+      assert.equal(changes.mock.callCount(), 0);
+    }
+    await viewer.closed;
+    const again = await post(f, f.owner, thread, body);
+    assert.equal(again.status, 200);
+    assert.equal(again.receipt.replayed, true);
+    assert.equal(again.receipt.operationId, body.operationId);
+    const queued = await f.owner.call("projects/" + other.id + "/tasks/active");
+    assert.deepEqual(queued.items.map(item => item.id), [again.data.id]);
+    assert.equal((await state(f.owner, active)).state, "running");
+    assert.equal((await finish(worker, active, { state: "done", text: "Unaffected" })).disposition, "committed");
+    assert.equal((await f.owner.history(running.id)).items.at(-1).body, "Unaffected");
+  });
 }
 
 test("team decisions and receipt replays read only metadata after the full prompt check", async t => {

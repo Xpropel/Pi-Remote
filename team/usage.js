@@ -1,7 +1,7 @@
 "use strict";
 
 const { check } = require("./access");
-const { limits, workerUsage } = require("./protocol/models.mjs");
+const { limits, workerUsage, usageDay } = require("./protocol/models.mjs");
 const { objectValue } = require("./protocol/schema.mjs");
 
 /** @typedef {import("./protocol/schema.mjs").Infer<typeof workerUsage>} Metering */
@@ -59,6 +59,7 @@ function recordUsage(db, job, now, usage) {
  * @param {UsageReader} actor
  * @param {string} projectId
  * @param {{days?: "7" | "30", scope?: import("./protocol/models.mjs").UsageScope}} [query]
+ * @returns {import("./protocol/contract.mjs").Result<"usage">}
  */
 function readUsage(store, actor, projectId, query = {}) {
   const { days = "7", scope = "mine" } = query;
@@ -68,7 +69,8 @@ function readUsage(store, actor, projectId, query = {}) {
   check(mine || actor.role === "admin", "forbidden", 403);
   const asOf = Date.now();
   const today = dayStart(asOf);
-  const from = today - (Number(days) - 1) * UTC_DAY;
+  const count = days === "30" ? 30 : 7;
+  const from = today - (count - 1) * UTC_DAY;
   const member = mine ? " AND member=? AND member_rev=?" : "";
   const items = store.db.all(
     `SELECT day,sum(replies) AS replies,sum(reported) AS reported,sum(priced) AS priced,
@@ -78,7 +80,8 @@ function readUsage(store, actor, projectId, query = {}) {
       " GROUP BY day ORDER BY day DESC",
     projectId, project.revision, from, today, ...(mine ? [actor.id, actor.revision] : []),
   );
-  return { projectId, projectRevision: project.revision, scope, days: Number(days), from, asOf, items };
+  check(items.every(usageDay.is), "unavailable", 503);
+  return { projectId, projectRevision: project.revision, scope, days: count, from, asOf, items };
 }
 
 module.exports = { reportedUsage, recordUsage, readUsage };
