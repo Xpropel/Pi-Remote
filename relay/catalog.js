@@ -159,16 +159,22 @@ function openCatalog(socket, budget, context) {
       }
       return null;
     });
-    // A worker can finish COMMIT just before its connection is retired.
-    // Refresh the local view on both success and failure.
-    const latest = index.sessionCatalog(accountId, deviceId);
-    latest.reload();
+    // COMMIT can precede a worker exit. Invalidate whichever handle is
+    // current before even the policy read, which can fail independently.
+    index.catalogs.invalidate(store.file);
+    if (outcome.ok && outcome.written) rooms.archiveCache.drop(device);
+    let latest;
+    try { latest = index.sessionCatalog(accountId, deviceId); }
+    catch {
+      // An identical retry can hit the newly stored proof. Notify once
+      // now so viewers still revalidate a committed change in that case.
+      return publish(device, { ok: false, reason: "write_failed", libraryChanged: outcome.libraryChanged }, confirmed);
+    }
     if (outcome.ok && latest.revision !== outcome.revision) return { ok: false, reason: "stale_revision" };
     if (group && outcome.ok) group.commit(latest.revision, outcome.lastId);
     if (outcome.ok && stamp && matches(device, header.inventory?.total ?? header.batch.total, stamp)) {
       outcome.catalogDigest = catalogDigest;
     }
-    if (outcome.ok && outcome.written) rooms.archiveCache.drop(device);
     outcome.changed = [];
     return publish(device, outcome, confirmed);
   }

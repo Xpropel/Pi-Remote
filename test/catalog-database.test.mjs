@@ -59,6 +59,25 @@ test("deep pages skip records on the compact ordering index before loading their
   }
 })
 
+test("a transient read failure after narrowing access retries the committed scope", t => {
+  const { index } = fixture(t)
+  const target = { id: device, platform: "linux" }
+  assert.ok(index.upsertDevice(account, { ...target, sessionAccess: "all" }).ok)
+  const rows = [indexed(0, 0), indexed(1, 0)]
+  assert.ok(index.applyManifest(account, device, { sessions: rows }).ok)
+  const store = index.sessionCatalog(account, device)
+  assert.equal(store.page(0, 2).length, 2)
+  const narrower = index.upsertDevice(account, { ...target, sessionAccess: "projects", projects: [rows[1].cwd] })
+  const state = store.sql("SELECT revision, total, proof, access FROM catalog")
+  const failure = t.mock.method(state, "get", () => { throw new Error("temporary read failure") })
+  assert.throws(() => index.sessionCatalog(account, device), /temporary read failure/)
+  failure.mock.restore()
+  assert.equal(state.get().access, narrower.row.sessionPolicy.revision)
+  const current = index.sessionCatalog(account, device)
+  assert.deepEqual(current.page(0, 2).map(row => row.id), [rows[1].id])
+  assert.equal(current.read(rows[0].id), null)
+})
+
 test("every hot-prefix read and filtered search agrees with a separate reference across edits, deletions, restorations and clock changes", t => {
   const { index } = fixture(t)
   const rows = new Map()

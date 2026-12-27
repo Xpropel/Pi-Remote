@@ -64,20 +64,14 @@ class CatalogStore {
     this.identity = fileInfo(file);
     this.db = db;
     this.statements = new Map();
-    this.head = [];
-    this.headBytes = 0;
     this.writer = prepareWriter(this.db);
-    const state = this.sql("SELECT revision, total, proof, access FROM catalog").get();
-    this.revision = state.revision;
-    this.total = state.total;
-    this.proof = state.proof;
-    this.access = state.access;
-    this.exhaustive = null;
+    this.reload();
   }
 
   check() {
     const stat = fileInfo(this.file);
     if (stat?.ino !== this.identity.ino || stat?.dev !== this.identity.dev) throw unavailable("catalog_changed");
+    if (this.needsReload) this.reload();
     return this;
   }
 
@@ -290,6 +284,9 @@ class CatalogStore {
   }
 
   reload() {
+    // A failed read after a durable change must fence the old head and
+    // proof on every subsequent open until the metadata can be read.
+    this.needsReload = true;
     const state = this.sql("SELECT revision, total, proof, access FROM catalog").get();
     this.proof = state.proof;
     this.access = state.access;
@@ -300,6 +297,7 @@ class CatalogStore {
       this.head = [];
       this.headBytes = 0;
     }
+    this.needsReload = false;
   }
 
   forget(ids, at) {
@@ -403,6 +401,11 @@ class CatalogStore {
 
 class Catalogs {
   constructor() { this.live = new Map(); }
+
+  invalidate(file) {
+    const store = this.live.get(file);
+    if (store) store.needsReload = true;
+  }
 
   open(file, account, device, create = false) {
     let store = this.live.get(file);

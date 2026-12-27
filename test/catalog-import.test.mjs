@@ -196,6 +196,37 @@ test("hidden cleanup rows, removed files, partial uploads and unobserved paths c
   assert.equal((await match()).code, "upload_required")
 })
 
+test("a failed revision reload cannot serve a superseded page or confirm the prior catalog", async t => {
+  const { relay, index, connect, upload, write, probe, send } = await host(t)
+  const rows = records()
+  const first = upload(rows)
+  assert.ok((await send(first)).ok)
+  const viewer = await connect()
+  const params = { deviceId: "pc", limit: 2 }
+  const original = await viewer.call("sessions.list", params)
+  const notified = relay.devices.get("pc").libraryRev
+  const store = index.sessionCatalog("admin", "pc")
+  const sql = store.sql
+  const failure = t.mock.method(store, "sql", function (text) {
+    if (text.includes("FROM catalog")) throw new Error("temporary metadata read failure")
+    return sql.call(this, text)
+  })
+  const locked = { ...rows[0], fileRevision: "changed", firstMessage: null, firstMessageEnc: { enc: 1, ct: "sealed" } }
+  const second = upload([locked, ...rows.slice(1)])
+  assert.equal((await send(second)).code, "write_failed")
+  assert.equal(store.read(locked.id).fileRevision, locked.fileRevision, "the worker committed")
+  assert.equal((await viewer.request("sessions.list", params)).error?.code, "server_error")
+  failure.mock.restore()
+  const latest = await viewer.call("sessions.list", params)
+  assert.notEqual(latest.revision, original.revision)
+  assert.equal(latest.sessions[0].fileRevision, locked.fileRevision)
+  assert.deepEqual(latest.sessions[0].firstMessage, locked.firstMessageEnc)
+  assert.equal((await viewer.request("sessions.list", { ...params, cursor: original.nextCursor })).error.code, "stale_cursor")
+  assert.equal((await write.submit(probe(first))).code, "upload_required")
+  assert.ok((await send(second)).ok)
+  assert.ok(relay.devices.get("pc").libraryRev > notified)
+})
+
 test("the worker validates every row and never exposes part of a failed import", async t => {
   const { write, index, upload, send } = await host(t)
   await write.publish(["previous"])
