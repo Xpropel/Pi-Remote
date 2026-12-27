@@ -4,6 +4,7 @@
 // fit in the ordinary envelope with their metadata.
 import type { Operation } from "./contract.ts"
 import { limits } from "./models.ts"
+import { objectValue } from "./schema.ts"
 
 const envelopeBytes = 1024 * 1024
 const pageBytes = 6 * limits.historyBytes + envelopeBytes
@@ -37,7 +38,12 @@ export async function readTeamJson(response: Response, operation: Operation): Pr
       if (bytes > limit) throw new TypeError("Team response is too large")
       text += decoder.decode(value, { stream: true })
     }
-    return JSON.parse(text + decoder.decode())
+    const payload: unknown = JSON.parse(text + decoder.decode())
+    const requestId = response.headers.get("x-request-id")
+    if (requestId !== null && (!objectValue(payload) || payload.requestId !== requestId)) {
+      throw new TypeError("Mismatched team response")
+    }
+    return payload
   } finally {
     if (!complete) void reader.cancel().catch(() => {})
     reader.releaseLock()

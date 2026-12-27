@@ -173,14 +173,12 @@ async function request<K extends Operation>(
     if (signal.aborted) throw signal.reason
     throw new TeamError(invalid)
   }
-  const requestId = res.headers.get("X-Request-Id")
   if (!res.ok) {
-    if (!failure.is(payload) || (requestId && requestId !== payload.requestId)) throw new TeamError(invalid)
+    if (!failure.is(payload)) throw new TeamError(invalid)
     const { error } = payload
     throw new TeamError(error.code, res.status, error.retryable, error.retryAfterMs, payload.requestId)
   }
-  if (!validReply(operation, payload, { ...identity, params, query, body }) ||
-    (requestId && requestId !== payload.requestId)) throw new TeamError(invalid)
+  if (!validReply(operation, payload, { ...identity, params, query, body })) throw new TeamError(invalid)
   return payload.data
 }
 

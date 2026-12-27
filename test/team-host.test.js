@@ -63,6 +63,30 @@ test("only individually selected regular UTF-8 snapshots can be shared", t => {
   assert.notEqual(run.cwd, forShare);
 });
 
+test("host setup stops at an inconsistent service receipt before opening the project or creating local state", async t => {
+  const f = await service(t);
+  const { createServer } = require("node:http");
+  const ticket = await f.owner.call("admin/projects", {
+    ...await f.owner.guard(), device: "Workstation", name: "Example",
+  });
+  const seen = [];
+  const proxy = createServer((req, res) => {
+    seen.push(req.method);
+    req.resume();
+    res.writeHead(200, { "Content-Type": "application/json", "X-Request-Id": "1".repeat(32) });
+    res.end(JSON.stringify({
+      ok: true, requestId: "2".repeat(32), data: { mode: "team", version: 2, team: { id: f.first.id, name: "Lab" } },
+    }));
+  });
+  await new Promise(resolve => proxy.listen(0, "127.0.0.1", resolve));
+  cleanup(t, () => new Promise(resolve => { proxy.close(resolve); proxy.closeAllConnections(); }));
+  const server = "http://127.0.0.1:" + proxy.address().port;
+  const dir = path.join(f.root, "setup");
+  await assert.rejects(enrollHost({ server, code: ticket.code, dir, confirm: () => true }), { code: "wrong_team" });
+  assert.deepEqual(seen, ["GET"]);
+  assert.equal(fs.existsSync(dir), false);
+});
+
 test("enrollment rechecks the selected snapshot after confirmation without consuming a changed selection", async t => {
   const f = await service(t);
   const dir = path.join(f.root, "worker");
