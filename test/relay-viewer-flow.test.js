@@ -314,3 +314,56 @@ test("one broadcast measures its UTF-8 payload once while preserving each viewer
     assert.equal(row.budget.inFlight, 0);
   }
 });
+
+test("a successful send wakes a blocked viewer without waiting for the fallback poll", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { ws, budget, put, callbacks, frames } = peer(t);
+  assert.ok(put({ type: "ack", id: "one" }));
+  assert.ok(put({ type: "ack", id: "two" }));
+  ws.bufferedAmount = cfg.viewerMaxBufferBytes;
+  assert.ok(put({ type: "room_event", room: "first" }));
+  assert.ok(put({ type: "ack", id: "three" }));
+  assert.equal(budget.waiting, 2);
+  ws.bufferedAmount = 0;
+  callbacks.shift()();
+  callbacks.shift()();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(frames.map(row => row.id || row.type), ["one", "two", "room_event", "three"]);
+  assert.equal(budget.waiting, 0);
+  assert.equal(budget.bytes, 0);
+  t.mock.timers.tick(500);
+  assert.equal(frames.length, 4);
+  for (const done of callbacks) done();
+  assert.equal(budget.inFlight, 0);
+});
+
+test("disconnect or navigation cancels a pending drain of an old subscription", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const operation of ["stop", "leave"]) {
+    const { ws, budget, put, callbacks, frames } = peer(t);
+    assert.ok(put({ type: "ack", id: "sent" }));
+    ws.bufferedAmount = cfg.viewerMaxBufferBytes;
+    assert.ok(put({ type: "room_event", room: "previous" }));
+    ws.bufferedAmount = 0;
+    callbacks.shift()();
+    ws._viewerFlow[operation]();
+    await new Promise(resolve => setImmediate(resolve));
+    t.mock.timers.tick(500);
+    assert.equal(frames.length, 1);
+    assert.equal(budget.waiting + budget.bytes + budget.inFlight, 0);
+  }
+});
+
+test("a synchronous transport failure cannot report successful delivery or keep a roster baseline", t => {
+  const { RosterPublisher } = require("../relay/roster");
+  const { ws, budget, put } = peer(t);
+  const publisher = new RosterPublisher(cfg);
+  ws.send = (_, done) => done(new Error("transport stopped"));
+  publisher.publish([ws], { rooms: [{ id: "room" }], devices: [], inbox: [], cleanupPending: false });
+  assert.equal(ws.readyState, 3);
+  assert.equal(budget.stalled, 1);
+  assert.equal(budget.inFlight + budget.bytes, 0);
+  assert.equal(publisher.bytes, 0);
+  assert.equal(ws._rosterRev, undefined);
+  assert.equal(put({ type: "ack", id: "later" }), false);
+});
