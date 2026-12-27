@@ -19,6 +19,9 @@ function fixture(t) {
   const home = path.join(root, "home")
   const jdk = path.join(root, "JDK 21")
   const env = { ANDROID_HOME: sdk, PI_ANDROID_JAVA_HOME: jdk }
+  const resources = "android/app/src/main/res"
+  fs.cpSync(new URL("../" + resources + "/", import.meta.url), path.join(root, resources), { recursive: true })
+  for (const name of ["icon-192.png", "icon-512.png"]) file("ui/public/" + name)
   file("android/variables.gradle", "ext {\n  compileSdkVersion = 36\n}\n")
   file("android/app/build.gradle", "android { versionCode 5678 }")
   file("android/gradle/wrapper/gradle-wrapper.properties")
@@ -49,6 +52,36 @@ test("Android build recognizes a full toolchain and reports an incompatible comp
   assert.deepEqual(inspect({ skipUi: true }).problems, [])
   fs.unlinkSync(path.join(root, "ui", "node_modules", "@capacitor", "cli", "bin", "capacitor"))
   assert.match(inspect().problems.join("\n"), /npm --prefix ui ci/)
+})
+
+test("preflight checks committed launcher and web artwork without rewriting it", t => {
+  const { root, inspect, file } = fixture(t)
+  const launcher = path.join(root, "android/app/src/main/res/mipmap-hdpi/ic_launcher_foreground.png")
+  const pwa = path.join(root, "ui/public/icon-192.png")
+  const before = fs.readFileSync(launcher)
+  assert.deepEqual(inspect().problems, [])
+  assert.deepEqual(fs.readFileSync(launcher), before)
+  fs.unlinkSync(launcher)
+  assert.match(inspect().problems.join("\n"), /ic_launcher_foreground\.png.*generate-app-icons\.mjs --android-only/)
+  assert.equal(fs.existsSync(launcher), false)
+  fs.writeFileSync(launcher, before)
+  fs.unlinkSync(pwa)
+  assert.match(inspect().problems.join("\n"), /icon-192\.png/)
+  file("web/index.html")
+  assert.deepEqual(inspect({ skipUi: true }).problems, [])
+})
+
+test("preflight bypasses an unsupported Gradle JVM unless explicitly selected", t => {
+  const { jdk, sdk, inspect, file } = fixture(t)
+  const preferred = path.join(jdk, "bin")
+  file("JDK 21/bin/" + (process.platform === "win32" ? "javac.exe" : "javac"))
+  const env = { ANDROID_HOME: sdk, JAVA_HOME: "recent", PATH: preferred }
+  const probe = dir => dir === "recent" ? 25 : dir === fs.realpathSync(jdk) ? 21 : 0
+  assert.equal(inspect({ env, probe }).javaHome, fs.realpathSync(jdk))
+  assert.equal(inspect({ probe: () => 23 }).java, 23)
+  for (const version of [24, 25]) {
+    assert.match(inspect({ probe: () => version }).problems.join("\n"), /JDK 21.*Gradle.*javac 2[45]/)
+  }
 })
 
 test("Android Studio local SDK pins, numeric versions and partial tool directories are handled consistently", t => {

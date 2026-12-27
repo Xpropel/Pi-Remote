@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Check local prerequisites before generating icons, syncing Capacitor or
+// Check local prerequisites before building the UI, syncing Capacitor or
 // touching the version file. Signing a release is always a separate step.
 import fs from "node:fs";
 import path from "node:path";
@@ -80,21 +80,18 @@ function main() {
   const version = pkg.version || "0.0.0";
   syncAndroidGradleVersion(version);
 
-  console.log("[1/5] Generating PWA & Android icons...");
-  runOrFail(process.execPath, [path.join(ROOT, "scripts", "generate-app-icons.mjs"), "--android-only"], { cwd: ROOT });
-
   if (!skipUi) {
-    console.log("[2/5] Typechecking & building Web UI...");
+    console.log("[1/4] Typechecking & building Web UI...");
     const npmBin = process.platform === "win32" ? "npm.cmd" : "npm";
     launch(npmBin, ["run", "build"], UI_DIR, env);
   } else {
-    console.log("[2/5] Skipping UI build (--skip-ui)");
+    console.log("[1/4] Skipping UI build (--skip-ui)");
   }
 
-  console.log("[3/5] Syncing web bundle & Capacitor plugins into android/...");
+  console.log("[2/4] Syncing web bundle & Capacitor plugins into android/...");
   runOrFail(process.execPath, [cap, "sync", "android"], { cwd: UI_DIR, env });
 
-  console.log(`[4/5] Building Android ${variant} APK...`);
+  console.log(`[3/4] Building Android ${variant} APK...`);
   const gradlew = process.platform === "win32" ? wrapper : path.join(ANDROID_DIR, wrapper);
   const buildType = isRelease ? "Release" : "Debug";
   // Incremental APK updates can leave large gaps when DEX or assets change.
@@ -112,9 +109,9 @@ function main() {
 
   const outName = `Pi-Remote-v${version}-android-${variant}${isRelease ? "-unsigned" : ""}.apk`;
   const outApk = path.join(DIST_DIR, outName);
-  const sizeMb = (fs.statSync(builtApk).size / (1024 * 1024)).toFixed(2);
+  const sizeMiB = (fs.statSync(builtApk).size / (1024 * 1024)).toFixed(2);
 
-  console.log(`[5/5] Verifying APK (${outName}, ${sizeMb} MB)...`);
+  console.log(`[4/4] Verifying APK (${outName}, ${sizeMiB} MiB)...`);
   if (!isRelease) {
     runOrFail(path.join(javaHome, "bin", process.platform === "win32" ? "java.exe" : "java"),
       ["-jar", tools.signer, "verify", builtApk], { env });
@@ -134,7 +131,7 @@ function main() {
     fs.renameSync(file, outApk);
   } finally { fs.rmSync(stage, { recursive: true, force: true }); }
 
-  console.log(`\nAndroid APK ready: ${outApk} (${sizeMb} MB)`);
+  console.log(`\nAndroid APK ready: ${outApk} (${sizeMiB} MiB)`);
   if (isRelease) console.log(`Unsigned. Sign with node scripts/sign-android.mjs${parallel ? " --parallel" : ""}`);
   else console.log(`Install via USB:   adb install -r "${outApk}"`);
 }

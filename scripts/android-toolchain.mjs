@@ -5,6 +5,9 @@ import os from "node:os"
 import { spawnSync } from "node:child_process"
 
 const JAVA = 21
+// Gradle 8.11.1 runs on Java up to 23. Java 24 needs Gradle 8.14.
+// https://docs.gradle.org/current/userguide/compatibility.html#java_runtime
+const MAX_JAVA = 23
 const BUILD_TOOLS = "35.0.0"
 const executable = process.platform === "win32" ? ".exe" : ""
 
@@ -82,10 +85,10 @@ export function inspectAndroid(root, { env = process.env, home = os.homedir(), s
   let javaHome = "", java = 0
   for (const dir of javaHomes(env)) {
     const feature = probe(dir)
-    if (feature >= JAVA) { javaHome = path.resolve(dir); java = feature; break }
+    if (feature >= JAVA && feature <= MAX_JAVA) { javaHome = path.resolve(dir); java = feature; break }
     java = Math.max(java, feature)
   }
-  if (!javaHome) problems.push(`Install JDK ${JAVA} and set PI_ANDROID_JAVA_HOME or JAVA_HOME to its root directory.` +
+  if (!javaHome) problems.push(`Install JDK ${JAVA} and set PI_ANDROID_JAVA_HOME or JAVA_HOME to its root directory. This Gradle build supports JDK ${JAVA} to ${MAX_JAVA}.` +
     (java ? ` Found javac ${java}.` : " A JDK with javac is required."))
 
   // Match Gradle's sdk.dir precedence. Do not verify against a different SDK.
@@ -110,6 +113,18 @@ export function inspectAndroid(root, { env = process.env, home = os.homedir(), s
   if (skipUi && !isFile(path.join(root, "web", "index.html"))) {
     problems.push("Missing web/index.html. Build the UI first or omit --skip-ui.")
   }
+  // Use the checked-in artwork as a build input. Re-encoding the same
+  // pixels with another Node/zlib version dirties the checkout.
+  const icons = [
+    ...["mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi"].flatMap(density =>
+      ["ic_launcher", "ic_launcher_round", "ic_launcher_foreground"].map(name => `mipmap-${density}/${name}.png`)),
+    "values/ic_launcher_background.xml", "drawable/ic_stat_pi.xml",
+    "drawable/ic_stat_pi_word.xml", "drawable/ic_splash_pi.xml",
+  ].map(icon => "android/app/src/main/res/" + icon)
+  if (!skipUi) icons.push("ui/public/icon-192.png", "ui/public/icon-512.png")
+  const missing = icons.find(icon => !isFile(path.join(root, icon)))
+  if (missing) problems.push(`Missing ${missing}. Restore the files or run node scripts/generate-app-icons.mjs --android-only.`)
+
   const wrapper = process.platform === "win32" ? "gradlew.bat" : "gradlew"
   if (!isFile(path.join(android, wrapper)) || !isFile(path.join(android, "gradle", "wrapper", "gradle-wrapper.jar")) ||
       !isFile(path.join(android, "gradle", "wrapper", "gradle-wrapper.properties"))) {
