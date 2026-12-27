@@ -117,6 +117,7 @@
 .model-catalog small { display: block; margin-top: 2px }
 .model-catalog .catalog-detail { padding: 0 0 12px 32px }
 .model-catalog .catalog-detail .catalog-model + .catalog-model { border-top: 1px solid var(--st-hairline) }
+.model-catalog .catalog-toggle { display: inline-grid; place-items: center }
 .model-catalog .catalog-actions input[type="checkbox"] {
   width: 18px;
   height: 18px;
@@ -139,9 +140,10 @@
 @media (max-width: 767px) {
   .model-catalog { padding: 12px; font-size: 15px }
   .model-catalog .catalog-filter { min-height: 44px; font-size: 16px }
-  .model-catalog :is(.catalog-btn, select) { min-height: 42px; font-size: 14px }
+  .model-catalog :is(.catalog-btn, select) { min-height: var(--sm-touch, 44px); font-size: 14px }
   .model-catalog .catalog-detail { padding-left: 0 }
   .model-catalog .catalog-count, .model-catalog small, .model-catalog .catalog-stat { font-size: 13px }
-  .model-catalog .catalog-actions input[type="checkbox"] { width: 22px; height: 22px }
+  .model-catalog .catalog-toggle { min-width: var(--sm-touch, 44px); min-height: var(--sm-touch, 44px) }
+  .model-catalog .catalog-actions input[type="checkbox"] { width: 22px; height: 22px; margin: 0 }
   .catalog-default { min-height: 52px; font-size: 15px }
 }

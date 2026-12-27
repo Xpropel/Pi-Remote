@@ -276,9 +276,11 @@ function ProviderDetail({ source, revision, provider, data, canEdit, open, write
                   <option key={level} disabled={item.thinkingLevels && !item.thinkingLevels.includes(level)}>{level}</option>
                 ))}
               </select>
-              <input type="checkbox" role="switch" aria-label={tpl`Enable ${item.id}`} checked={checked}
-                disabled={!canWrite || (!checked && !item.available)}
-                onChange={event => void select(key, event.target.checked)} />
+              <label className="catalog-toggle">
+                <input type="checkbox" role="switch" aria-label={tpl`Enable ${item.id}`} checked={checked}
+                  disabled={!canWrite || (!checked && !item.available)}
+                  onChange={event => void select(key, event.target.checked)} />
+              </label>
             </div>
           </div>
         )

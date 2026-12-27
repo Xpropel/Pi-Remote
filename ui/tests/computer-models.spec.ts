@@ -163,6 +163,11 @@ for (const phone of [false, true]) {
 test("Android provider controls and settings search stay above the keyboard as it moves", async ({ page }) => {
   await android(page)
   await page.emulateMedia({ reducedMotion: "reduce" })
+  await page.route("**/api/stt/config", route => route.fulfill({ json: {
+    configured: true, activeProviderId: "voice", updatedAt: 100,
+    providers: [{ id: "voice", name: "Voice", protocol: "openai_whisper", baseUrl: "http://127.0.0.1/",
+      model: "standard", models: ["standard"], prompt: "", builtin: false, hasApiKey: true }],
+  } }))
   const host = await setup(page, true)
   const resize = (height: number, offsetTop: number) => page.evaluate(({ height, offsetTop }) => {
     const view = window.visualViewport!
@@ -206,7 +211,74 @@ test("Android provider controls and settings search stay above the keyboard as i
     await resize(392, 34)
     await expect.poll(() => reachable(search)).toBe(true)
     await expect(search).toHaveValue("Model")
+
+    // The speech form has two more actions than the model provider form.
+    // All four and the active field should fit even on a narrow device.
+    await resize(660, 0)
+    await page.setViewportSize({ width: 320, height: 660 })
+    await search.clear()
+    await settings.getByRole("button", { name: "General", exact: true }).click()
+    await settings.getByTitle("Configure Voice", { exact: true }).click()
+    const base = dialog.getByLabel("Base URL *")
+    await base.fill("http://127.0.0.1:31000/")
+    await resize(280, 30)
+    await expect.poll(() => reachable(base)).toBe(true)
+    await expect(base).toBeFocused()
+    const buttons = dialog.locator(".settings-modal-foot button")
+    await expect(buttons).toHaveCount(4)
+    for (const button of await buttons.all()) await expect.poll(() => reachable(button)).toBe(true)
     expect(host.count("models.update")).toBe(0)
     expect(host.count("models.discover")).toBe(0)
   } finally { await host.close() }
+})
+
+test.describe("Android touch", () => {
+  test.use({ hasTouch: true })
+  test("model switches and long provider actions remain reachable on a small screen", async ({ page }) => {
+    await android(page)
+    await page.emulateMedia({ reducedMotion: "reduce" })
+    const host = await setup(page, true)
+    try {
+      await page.setViewportSize({ width: 320, height: 660 })
+      const local = host.body.locator('[data-settings-provider="local"]')
+      await local.locator("button[aria-expanded]").click()
+      const toggle = local.getByRole("switch", { name: "Enable model-01" })
+      await expect(toggle).toBeChecked()
+      const point = await toggle.evaluate(el => {
+        el.scrollIntoView({ block: "center" })
+        const box = el.getBoundingClientRect()
+        const target = (el.closest("label") ?? el).getBoundingClientRect()
+        return { x: box.x + box.width / 2, y: box.y + box.height / 2, size: Math.min(target.width, target.height) }
+      })
+      expect(point.size).toBeGreaterThanOrEqual(44)
+      // A tap near the edge of the target should reach the compact icon.
+      await page.touchscreen.tap(point.x + 19, point.y)
+      await expect(toggle).not.toBeChecked()
+      await expect.poll(() => host.profile().enabledModels?.length).toBe(81)
+      expect(host.profile().enabledModels).not.toContain("local/model-01")
+
+      for (const width of [320, 390]) {
+        await page.setViewportSize({ width, height: 660 })
+        await local.getByRole("button", { name: "Configure" }).tap()
+        const dialog = page.locator(".settings-modal:visible")
+        const buttons = dialog.getByRole("button")
+        const fits = () => buttons.evaluateAll(controls => controls.every(control => {
+          const box = control.getBoundingClientRect()
+          const panel = control.closest(".settings-modal")!.getBoundingClientRect()
+          return box.width >= 44 && box.height >= 44 && box.left >= panel.left && box.right <= panel.right &&
+            [.1, .5, .9].every(fraction => control.contains(document.elementFromPoint(box.x + box.width * fraction, box.y + box.height / 2)))
+        }))
+        const remove = dialog.getByRole("button", { name: "Delete provider", exact: true })
+        await expect(remove).toBeVisible()
+        expect(await fits()).toBe(true)
+        await remove.tap()
+        await expect(dialog.getByRole("button", { name: "Confirm provider deletion?" })).toBeVisible()
+        expect(await fits()).toBe(true)
+        await dialog.getByRole("button", { name: "Cancel" }).tap()
+        await expect(dialog).toHaveCount(0)
+      }
+      expect(host.count("models.update")).toBe(0)
+      expect(host.count("models.discover")).toBe(0)
+    } finally { await host.close() }
+  })
 })
