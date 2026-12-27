@@ -314,7 +314,13 @@ class InboxStore {
    * Returns { entry, created }, or null when nothing changed (no persist or transition, keeping reconciliation idempotent).
    */
   upsert(raw, now = this._now()) {
-    const entry = cleanEntry(raw);
+    const change = this._stageUpsert(cleanEntry(raw), now);
+    if (!change) return null;
+    this._persist(change.entry.accountId, now);
+    return this._publishUpsert(change, now);
+  }
+
+  _stageUpsert(entry, now) {
     if (!entry) return null;
     const bucket = this._load(entry.accountId);
     const prev = bucket.entries.get(entry.key);
@@ -333,12 +339,12 @@ class InboxStore {
       // Remember capacity eviction just like a manual dismissal.
       if (victim.subkind === "schedule") bucket.tombs.set(victim.key, { goneAt: now, goneReason: "stale" });
     }
-    if (!retained && created && evicted.length === 1) {
-      if (entry.subkind === "schedule") this._persist(entry.accountId, now);
-      return null;
-    }
+    if (!retained && created && evicted.length === 1 && entry.subkind !== "schedule") return null;
     if (retained) bucket.tombs.delete(entry.key);
-    this._persist(entry.accountId, now);
+    return { entry, created, prev, evicted, retained };
+  }
+
+  _publishUpsert({ entry, created, prev, evicted, retained }, now) {
     for (const victim of evicted) {
       const removed = victim === entry ? prev : victim;
       if (!removed) continue;
@@ -531,9 +537,31 @@ class InboxStore {
    * subkind:"schedule" error entries (key format sched:<scheduleId>).
    */
   upsertScheduleError(raw, now = this._now()) {
-    const entry = cleanEntry({ ...raw, kind: "error", subkind: "schedule" });
-    if (!entry) return null;
-    return this.upsert(entry, now);
+    return this.upsert({ ...raw, kind: "error", subkind: "schedule" }, now);
+  }
+
+  /** Timers expiring together share an account write. Preserve the
+   * original per-entry transitions when capacity or repeated keys could
+   * remove or replace an alert from this same group. */
+  upsertScheduleErrors(rows, now = this._now()) {
+    const groups = new Map();
+    for (const raw of rows) {
+      const entry = cleanEntry({ ...raw, kind: "error", subkind: "schedule" });
+      if (!entry) continue;
+      if (!groups.has(entry.accountId)) groups.set(entry.accountId, []);
+      groups.get(entry.accountId).push(entry);
+    }
+    for (const [accountId, entries] of groups) {
+      if (entries.length === 1 || this._load(accountId).entries.size + entries.length > INBOX_PENDING_MAX ||
+          new Set(entries.map(entry => entry.key)).size !== entries.length) {
+        for (const entry of entries) this.upsert(entry, now);
+        continue;
+      }
+      const changes = entries.map(entry => this._stageUpsert(entry, now)).filter(Boolean);
+      if (!changes.length) continue;
+      this._persist(accountId, now);
+      for (const change of changes) this._publishUpsert(change, now);
+    }
   }
 
   /** A crash can leave the timer newer than its notification. Rebuild

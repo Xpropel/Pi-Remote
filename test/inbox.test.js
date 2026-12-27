@@ -266,6 +266,72 @@ test("drainChanges: upsert and remove within the same window cancel out to net r
   assert.equal(s.drainChanges(), null);
 });
 
+test("simultaneous schedule alerts preserve account boundaries, receipt identities and publication order", t => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const s = store(dir);
+  const rows = [ACCT, "second"].flatMap(accountId => ["a", "b", "c"].map((key, i) => ({
+    accountId, key: "sched:" + key, roomId: "room", at: 1000 + i,
+  })));
+  const published = [];
+  s.onTransition(({ entry }) => {
+    const saved = JSON.parse(fs.readFileSync(s._file(entry.accountId), "utf8")).entries;
+    published.push([entry.accountId, entry.key, saved.length, saved.some(row => row.receiptId === entry.receiptId)]);
+  });
+  const persist = t.mock.method(s, "_persist");
+  s.upsertScheduleErrors(rows, 1100);
+  assert.deepEqual(published, rows.map(row => [row.accountId, row.key, 3, true]));
+  assert.deepEqual(persist.mock.calls.map(call => call.arguments[0]), [ACCT, "second"]);
+  const before = s.snapshot();
+  s.upsertScheduleErrors(rows, 1200);
+  assert.equal(persist.mock.callCount(), 2);
+  assert.equal(published.length, rows.length);
+  const restored = store(dir);
+  restored.primeAll();
+  const ids = snapshot => snapshot.map(entry => entry.receiptId).sort();
+  assert.deepEqual(ids(restored.snapshot()), ids(before));
+  assert.equal(new Set(ids(before)).size, rows.length);
+});
+
+test("an unavailable inbox write retries the complete alert group without issuing new receipts", t => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const s = store(dir);
+  const rename = fs.renameSync;
+  const events = [];
+  s.onTransition(event => events.push(event.entry.receiptId));
+  const fault = t.mock.method(fs, "renameSync", (from, to) => {
+    if (to.endsWith("inbox.json")) throw Object.assign(Error("read-only"), { code: "EROFS" });
+    rename(from, to);
+  });
+  const rows = ["a", "b", "c"].map((id, index) => ({ key: "sched:" + id, accountId: ACCT, roomId: "room", at: 1000 + index }));
+  s.upsertScheduleErrors(rows, 1100);
+  assert.equal(s.writePending, true);
+  assert.equal(events.length, 3);
+  fault.mock.restore();
+  s.retryWrites();
+  assert.equal(s.writePending, false);
+  const restored = store(dir);
+  restored.primeAll();
+  assert.deepEqual(restored.snapshot().map(item => item.receiptId).sort(), [...events].sort());
+});
+
+test("a full inbox preserves schedule eviction order and tombstones when many timers end together", () => {
+  const s = new InboxStore(null);
+  const item = n => ({ key: "sched:" + n, accountId: ACCT, roomId: "room", at: 1000 + n });
+  for (let i = 1; i <= INBOX_PENDING_MAX; i++) s.upsertScheduleError(item(i));
+  s.drainChanges();
+  const events = [];
+  s.onTransition(event => events.push([event.type, event.entry.key]));
+  s.upsertScheduleErrors([item(0), item(80), item(81)], 1200);
+  assert.deepEqual(events, [
+    ["removed", "sched:1"], ["created", "sched:80"], ["removed", "sched:2"], ["created", "sched:81"],
+  ]);
+  assert.equal(s.snapshot().length, INBOX_PENDING_MAX);
+  for (const n of [0, 1, 2]) s.reconcileSchedule({ ...item(n), at: 1300 + n, title: "Restored" }, 1400);
+  assert.equal(events.length, 4, "capacity eviction prevents restoration from timer metadata");
+});
+
 test("at capacity, a new entry evicted immediately changes neither deltas nor notifications", () => {
   const s = new InboxStore(null);
   for (let i = 0; i < INBOX_PENDING_MAX; i++) {

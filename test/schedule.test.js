@@ -1119,11 +1119,13 @@ for (const operation of ["close", "expire", "missed", "reconnect", "timeout", "c
       w.advance(operation === "missed" ? 1000000 : 2000);
     }
     const persist = t.mock.method(w.store, "_persist");
+    const alerts = t.mock.method(w.inbox, "_persist");
     if (operation === "close") assert.equal(w.engine.retireRoom(room.id), tasks.length);
     else w.engine.tick();
     assert.equal(persist.mock.callCount(), 1);
     assert.equal(w.deliveries.length, operation === "timeout" ? tasks.length : 0);
     assert.equal(w.inboxEntries().length, ["expire", "reconnect"].includes(operation) ? 0 : tasks.length);
+    assert.equal(alerts.mock.callCount(), w.inboxEntries().length ? 1 : 0);
     const restored = new ScheduleStore(w.accountsDir, { now: w.now });
     restored.primeAll();
     assert.equal(restored.readPending, false);

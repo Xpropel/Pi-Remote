@@ -208,7 +208,7 @@ class ScheduleEngine {
     this.store.update(entry, now, batch?.writes);
     const reason = unconfirmedFire ? "unconfirmed" : "delivery_failed";
     if (batch) batch.alerts.push([entry, reason]);
-    else this._inboxError(entry, reason, now);
+    else this._inboxErrors([[entry, reason]], now);
   }
 
   // Each account's table includes the full message bodies. A reconnect
@@ -216,23 +216,33 @@ class ScheduleEngine {
   // those transitions together before publishing alerts or sending work.
   _saveMaintenance(batch, now) {
     for (const accountId of batch.writes) this.store.saveUpdate(accountId);
-    for (const [entry, reason] of batch.alerts) this._inboxError(entry, reason, now);
+    this._inboxErrors(batch.alerts, now);
   }
 
-  _inboxError(entry, reason, now) {
-    if (!this.inbox || typeof this.inbox.upsertScheduleError !== "function") return;
-    try {
-      this.inbox.upsertScheduleError({
-        key: `sched:${entry.id}`,
-        accountId: entry.accountId,
-        roomId: entry.roomId,
-        deviceId: entry.deviceId || null,
-        title: INBOX_TITLES[reason] || INBOX_TITLES.delivery_failed,
-        at: now,
-      }, now);
-      if (typeof this.host?.flushInbox === "function") this.host.flushInbox();
-    } catch (inboxError) {
-      log("failed to write schedule failure to inbox:", entry.id, inboxError.message);
+  _inboxErrors(alerts, now) {
+    if (!alerts.length || !this.inbox?.upsertScheduleError) return;
+    const rows = alerts.map(([entry, reason]) => ({
+      key: `sched:${entry.id}`,
+      accountId: entry.accountId,
+      roomId: entry.roomId,
+      deviceId: entry.deviceId || null,
+      title: INBOX_TITLES[reason] || INBOX_TITLES.delivery_failed,
+      at: now,
+    }));
+    if (rows.length > 1 && this.inbox.upsertScheduleErrors) {
+      try {
+        this.inbox.upsertScheduleErrors(rows, now);
+        this.host?.flushInbox?.();
+        return;
+      } catch { /* isolate a failed account below */ }
+    }
+    for (const row of rows) {
+      try {
+        this.inbox.upsertScheduleError(row, now);
+        this.host?.flushInbox?.();
+      } catch (error) {
+        log("failed to write schedule failure to inbox:", row.key, error.message);
+      }
     }
   }
 
