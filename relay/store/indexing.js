@@ -1413,8 +1413,8 @@ const indexingMethods = {
           if (pinned && spec.dir && spec.dir !== pinned) continue;
           const layout = this._layoutIn(spec.id, spec.dir || this._roomDir(spec.id));
           if (!layout.exists || layout.total < this.prewarmMinBytes) continue;
-          const base = this._probeBase(spec.id, layout, { quiet: true });
-          if (layout.total - base.end < this.prewarmMinBytes) {
+          const base = this._probeBase(spec.id, layout, { quiet: true, prewarm: true });
+          if (!base || layout.total - base.end < this.prewarmMinBytes) {
             await new Promise(resolve => setImmediate(resolve));
             continue;
           }

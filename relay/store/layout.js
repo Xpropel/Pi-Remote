@@ -470,7 +470,7 @@ const layoutMethods = {
   /** Read manifest and verify each entry against layout.sealed (matching filename and byte size) and _stateRecValid.
    *  Returns {entries, base, encMeta}: base is the latest fully valid entry {state, end (virtual offset), upto}.
    *  Missing/corrupt/wrong-version manifests yield empty entries and null base (caller rescans and rebuilds). */
-  _readManifest(roomId, layout) {
+  _readManifest(roomId, layout, { sizeOnly = false } = {}) {
     const empty = { entries: layout.sealed.map(() => null), base: null, encMeta: null };
     let raw;
     try {
@@ -478,6 +478,7 @@ const layoutMethods = {
       // Some older manifests repeated whole tool outputs in every
       // segment. Prefer a bounded rescan over parsing them synchronously.
       if (fs.statSync(file).size > MAX_MANIFEST_READ) return { ...empty, rebuild: true };
+      if (sizeOnly) return empty;
       raw = fs.readFileSync(file, "utf8");
     } catch {
       return empty;
@@ -575,17 +576,25 @@ const layoutMethods = {
   },
 
   /** Choose the cold-open base offset: pick whichever valid checkpoint or manifest base covers more virtual bytes.
-   *  Returns {kind:"ckpt"|"manifest"|"none", end, checkpoint?, state?, entries, encMeta}. */
-  _probeBase(roomId, layout, { quiet = false } = {}) {
+   *  Returns {kind:"ckpt"|"manifest"|"none", end, checkpoint?, state?, entries, encMeta}.
+   *  A speculative probe can return null when there is no tail to prewarm. */
+  _probeBase(roomId, layout, { quiet = false, prewarm = false } = {}) {
     if (layout.sealed.some((segment, i) => segment.segmentNumber !== i + 1)) {
       return { kind: "none", end: 0, checkpoint: null, entries: layout.sealed.map(() => null), encMeta: null };
     }
-    const manifest = this._readManifest(roomId, layout);
+    // A verified checkpoint can rule out a prewarm job by itself. In that
+    // case only check for a required rebuild. Loading and validating all
+    // older segment snapshots would block other rooms just to discard them.
+    let checkpoint;
+    if (prewarm) checkpoint = this._readCheckpoint(roomId, layout, { quiet });
+    const covered = checkpoint && layout.total - checkpoint.end < this.prewarmMinBytes;
+    const manifest = this._readManifest(roomId, layout, { sizeOnly: covered });
     // Recover oversized legacy manifests with a single sequential scan.
     // Reusing a late checkpoint here would leave earlier segment states
     // unavailable and prevent all subsequent manifest replacements.
     if (manifest.rebuild) return { kind: "none", end: 0, checkpoint: null, entries: manifest.entries, encMeta: null };
-    const checkpoint = this._readCheckpoint(roomId, layout, { quiet });
+    if (covered) return null;
+    if (!prewarm) checkpoint = this._readCheckpoint(roomId, layout, { quiet });
     const checkpointEnd = checkpoint ? checkpoint.end : -1;
     const manifestEnd = manifest.base ? manifest.base.end : -1;
     if (manifest.base && manifestEnd >= checkpointEnd) {

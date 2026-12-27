@@ -265,6 +265,67 @@ test("prewarming respects the number of attempts and keeps the newest fitting ro
   assert.equal(store.info(id + "7").seq, 4);
 });
 
+test("a current checkpoint avoids reading older manifest snapshots during speculative prewarm only", async t => {
+  const { open, file } = fixture(t);
+  const prior = open();
+  const messages = batch(18);
+  write(prior, messages);
+  assert.ok(prior._writeCheckpoint(prior.rooms.get(id)));
+  const tail = msg(18, 100);
+  write(prior, [tail]);
+  await prior.close();
+  const manifest = file(".index.json");
+  assert.ok(JSON.parse(fs.readFileSync(manifest)).segments.length > 2);
+
+  const read = fs.readFileSync;
+  let reads = 0;
+  t.mock.method(fs, "readFileSync", function (name) {
+    if (name === manifest) reads++;
+    return read.apply(this, arguments);
+  });
+  const store = open({ prewarm: true, prewarmMinBytes: 1024 });
+  await store.prewarmReady();
+  assert.equal(store._prewarmed.size, 0);
+  assert.equal(reads, 0, "a verified checkpoint already bounds the tail");
+  assert.equal((await ready(store)).msgCount, messages.length + 1);
+  assert.ok(reads > 0, "opening the room still loads its manifest");
+  exact(store, [...messages, tail]);
+});
+
+test("prewarming repairs an oversized manifest even when a checkpoint covers the transcript", async t => {
+  const { open, file } = fixture(t);
+  const prior = open();
+  const messages = batch(10);
+  write(prior, messages);
+  assert.ok(prior._writeCheckpoint(prior.rooms.get(id)));
+  await prior.close();
+  const manifest = file(".index.json");
+  fs.truncateSync(manifest, 8 * MB + 1);
+  const store = open({ prewarm: true, prewarmMinBytes: 1024 });
+  await store.prewarmReady();
+  assert.equal(store._prewarmed.has(id), true);
+  assert.ok(fs.statSync(manifest).size < MB);
+  assert.ok(JSON.parse(fs.readFileSync(manifest)).segments.every(segment => segment.state));
+  exact(store, messages);
+});
+
+test("prewarming verifies the checkpoint before skipping a segmented room", async t => {
+  const { open, file } = fixture(t);
+  const prior = open();
+  const messages = batch(10);
+  write(prior, messages);
+  assert.ok(prior._writeCheckpoint(prior.rooms.get(id)));
+  await prior.close();
+  const pointer = file(".ckpt.json");
+  const bad = { ...JSON.parse(fs.readFileSync(pointer)), sum: "0".repeat(40) };
+  fs.writeFileSync(pointer, JSON.stringify(bad));
+  const store = open({ prewarm: true, prewarmMinBytes: 1024 });
+  await store.prewarmReady();
+  assert.equal(store._prewarmed.has(id), true);
+  assert.notEqual(JSON.parse(fs.readFileSync(pointer)).sum, bad.sum);
+  exact(store, messages);
+});
+
 test("a short backward read must not truncate complete messages before the torn tail", t => {
   const { open, file } = fixture(t);
   const room = { id, file: file(".jsonl") };
