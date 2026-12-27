@@ -664,6 +664,44 @@ test("the home review count covers every eligible project and stays independent 
   assert(adminGrants.items.every(p => !Object.hasOwn(p, "reviews")));
 });
 
+test("a paginated home list counts matching projects and all review requests in one pass", t => {
+  const setup = fixture(t);
+  const db = openTeam(setup.dir);
+  try {
+    const store = new TeamStore(db);
+    const owner = store.session(store.login({ key: setup.first.key }).session);
+    const initialGrants = {};
+    for (let i = 0; i < 52; i++) {
+      const project = store.propose(owner, {
+        proof: setup.first.key, version: db.team().version, device: i < 45 ? "Équipe" : "Bureau", name: "Project " + i,
+      });
+      store.enroll({ code: project.code, projectId: project.id, hostKey: issue("host", setup.first.id),
+        grantOwner: true, approval: true, files: [] });
+      initialGrants[project.id] = { ownerId: owner.id, projectRevision: 1, bits: i < 50 ? 35 : 1 };
+      const thread = store.start(owner, project.id, { projectRevision: 1, title: "Review", operationId: randomUUID() });
+      const submit = () => store.submit(owner, thread.id, { projectRevision: 1, operationId: randomUUID(), message: "Private" });
+      submit();
+      if (!i) submit();
+    }
+    const ticket = store.invite(owner, { proof: setup.first.key, operationId: randomUUID(), name: "Reviewer", initialGrants });
+    const { key } = store.join({ name: ticket.name, code: ticket.code });
+    const reviewer = store.session(store.login({ key }).session);
+    db.db.exec("ANALYZE");
+    const counts = t.mock.method(db, "one");
+    for (const [query, total] of [
+      [{}, 52], [{ reviews: "pending" }, 50], [{ q: "ÉQUIPE" }, 45], [{ q: "ÉQUIPE", reviews: "pending" }, 45],
+      [{ q: "Bureau", reviews: "pending" }, 5], [{ q: "absent" }, 0],
+    ]) {
+      counts.mock.resetCalls();
+      const list = store.projects(reviewer, query);
+      assert.equal(list.total, total);
+      assert.equal(list.reviews, 51);
+      assert.equal(list.items.length, Math.min(total, 40));
+      assert.equal(counts.mock.callCount(), 1);
+    }
+  } finally { db.close(); }
+});
+
 test("only activated reviewers count, a sole reviewer cannot cover themselves and read-only accounts see no coverage", async t => {
   const f = await service(t);
   const project = await f.project("Approval", true);

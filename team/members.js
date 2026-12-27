@@ -206,18 +206,24 @@ class Membership {
     const visible = `FROM projects p JOIN grants g ON g.project=p.id
       WHERE g.member=? AND p.active=1 AND p.host_hash IS NOT NULL AND (g.bits&1)=1`;
     const pending = query.reviews === "pending";
-    const source = visible + (pending ? ` AND ${reviewing} AND EXISTS (SELECT 1 ${pendingReviews})` : "") + filter.sql;
+    const eligible = visible + (pending ? ` AND ${reviewing} AND EXISTS (SELECT 1 ${pendingReviews})` : "");
+    const source = eligible + filter.sql;
     const args = [actor.id, ...filter.args];
     const result = page(this.db, actor, query, {
       kind: "projects", target: ["mine", pending], fields: projectFields + ",g.bits," + reviewCount + " AS reviews", source, args,
     });
     const complete = !result.page.next && !query.before && !query.after;
-    const total = complete ? result.items.length : this.db.one("SELECT count(*) AS n " + source, ...args).n;
-    // The badge covers every project this login can review, independently
-    // of the page or text filter. No task text, IDs or member names leave it.
-    const reviews = complete && !query.q ? result.items.reduce((n, row) => n + row.reviews, 0)
-      : this.db.one("SELECT coalesce(sum(" + reviewCount + "),0) AS n " + visible, actor.id).n;
-    return { ...result, total, reviews, items: result.items.map(row => ({
+    // Count both totals in one pass over grants. A pending-only list omits
+    // projects with zero reviews. Search limits the project count alone,
+    // so the badge still covers every request this login can review.
+    const badge = `coalesce(sum(${reviewCount}),0)`;
+    const match = filter.sql && ` FILTER (WHERE 1${filter.sql})`;
+    const counts = complete ? {
+      total: result.items.length,
+      reviews: query.q ? this.db.one(`SELECT ${badge} AS n ${visible}`, actor.id).n
+        : result.items.reduce((n, row) => n + row.reviews, 0),
+    } : this.db.one(`SELECT count(*)${match} AS total,${badge} AS reviews ${eligible}`, ...filter.args, actor.id);
+    return { ...result, ...counts, items: result.items.map(row => ({
       ...grantedProject(row), ...(row.reviews ? { reviews: row.reviews } : {}),
     })) };
   }
