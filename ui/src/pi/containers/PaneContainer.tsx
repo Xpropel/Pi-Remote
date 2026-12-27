@@ -209,7 +209,9 @@ export function PaneContainer(props: PiContainerProps) {
 
   if (phone) {
     const shellActive = view === "shell" && !!mountedShellKey
-    const fillViewport = shellActive || (view === "file" && !!ui.file && file.status === "loading")
+    // The change list owns the scrollport used to decorate nearby rows.
+    // Keep its totals and collapse button reachable on a long mobile diff.
+    const fillViewport = shellActive || view === "changes" || (view === "file" && !!ui.file && file.status === "loading")
     return (
       <PiPhonePage
         topBar={

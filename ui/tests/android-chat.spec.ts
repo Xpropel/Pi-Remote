@@ -263,6 +263,105 @@ test("the phone panels menu follows keyboard input and counts changes made while
   await expect(page.locator('[data-pi-part="changes-pane"]')).toContainText("third.txt")
 })
 
+for (const width of [390, 1440]) {
+  test("large changes keep native text, selection, and wrapped row positions at " + width, async ({ page }) => {
+    const phone = width === 390
+    await page.setViewportSize({ width, height: 844 })
+    await page.emulateMedia({ reducedMotion: "reduce" })
+    const host = await connectToList(page, "light", false)
+    await page.locator('[data-pi-row-key="weekly"]').first().click()
+    await expect(page.getByText("Message 0", { exact: true })).toBeAttached()
+    const lines = Array.from({ length: 1536 }, (_, i) =>
+      i % 37 === 35 ? "" : "row_" + String(i + 1).padStart(4, "0") + (i % 23 ? "" : " repeated 中文".repeat(12)))
+    const stamp = Date.now()
+    host.event({ type: "message_end", message: {
+      role: "assistant", timestamp: stamp, stopReason: "toolUse",
+      content: [{ type: "toolCall", name: "edit", id: "large", arguments: { path: "large.ts" } }],
+    } })
+    host.event({ type: "message_end", message: {
+      role: "toolResult", timestamp: stamp + 1, toolName: "edit", toolCallId: "large", content: "Saved",
+      details: { patch: "@@ -0,0 +1,1536 @@\n+" + lines.join("\n+") + "\n" },
+    } })
+    if (phone) {
+      await page.locator('[data-cw-id="pi-phone-pane-trigger"]:visible').click()
+      const changes = page.getByRole("menuitem", { name: /Changes/ })
+      await expect(changes).toContainText("+1536")
+      await changes.click()
+    } else {
+      const changes = page.locator('[data-cw-id="pi-pane-rail-changes"]:visible')
+      await expect(changes.locator('[data-pi-part="pane-rail-dot"]')).toBeAttached()
+      await changes.click()
+    }
+    const pane = page.locator('[data-pi-part="changes-pane"]')
+    const diff = pane.locator('[data-slot="unified-diff"]')
+    const rows = diff.locator('[data-slot="diff-line"]')
+    await expect(rows.first()).toContainText("row_0001")
+    expect(await rows.count()).toBeLessThan(400)
+    await expect(diff).toContainText("row_0801")
+    await expect(diff).toContainText("row_1536")
+    // Start a native selection spanning multiple segments before scrolling.
+    const pick = await diff.evaluate(root => {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+      const range = new Range()
+      while (walker.nextNode()) {
+        const node = walker.currentNode
+        const text = node.textContent ?? ""
+        if (text.includes("row_0797")) range.setStart(node, text.indexOf("row_0797"))
+        if (text.includes("row_0907")) {
+          range.setEnd(node, text.indexOf("row_0907") + 8)
+          break
+        }
+      }
+      const selection = getSelection()!
+      selection.removeAllRanges()
+      selection.addRange(range)
+      range.startContainer.parentElement?.scrollIntoView({ block: "center" })
+      return selection.toString()
+    })
+    expect(pick).toBe(lines.slice(796, 907).join("\n"))
+    const box = pane.locator('[data-slot="diff-file-section"]').locator("..")
+    const read = () => box.evaluate(el => ({ y: el.scrollTop, height: el.scrollHeight, selection: getSelection()?.toString() }))
+    await box.evaluate(el => { el.scrollTop = el.scrollHeight / 2 })
+    const middle = await read()
+    expect(middle.y).toBeGreaterThan(0)
+    host.event({ type: "agent_start" })
+    host.event({ type: "message_start", message: { role: "assistant", id: "more", timestamp: stamp + 2, content: [] } })
+    host.event({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "New unrelated text" } })
+    if (!phone) await expect(page.getByText("New unrelated text", { exact: true })).toBeAttached()
+    await page.evaluate(async () => { for (let i = 0; i < 5; i++) await new Promise(requestAnimationFrame) })
+    expect((await read()).selection).toBe(pick)
+    await page.evaluate(() => getSelection()?.removeAllRanges())
+    await expect(rows.filter({ hasText: "row_0801" })).toHaveCount(1)
+    const restored = await read()
+    expect(Math.abs(restored.height - middle.height)).toBeLessThanOrEqual(2)
+    expect(Math.abs(restored.y - middle.y)).toBeLessThanOrEqual(2)
+    await box.evaluate(el => { el.scrollTop = el.scrollHeight })
+    await expect(rows.last()).toContainText("row_1536")
+    await expect(rows.last().locator('[data-slot="diff-lineno"]')).toHaveText("1536")
+    await expect(rows.last()).toBeInViewport()
+    expect(await rows.count()).toBeLessThan(400)
+    await box.evaluate(el => { el.scrollTop = 0 })
+    await expect(rows.first()).toContainText("row_0001")
+    await expect(rows.first()).toBeInViewport()
+    // Begin Find inside this pane. On desktop the transcript can also
+    // display the same tool result. The scriptable Find API selects the
+    // text but does not scroll a nested viewport on its own.
+    const found = await diff.evaluate(root => {
+      const selection = getSelection()!
+      selection.collapse(root, 0)
+      if (!Reflect.get(window, "find").call(window, "row_1242", true, false, false)) return false
+      if (!root.contains(selection.anchorNode)) return false
+      selection.anchorNode?.parentElement?.scrollIntoView({ block: "center" })
+      return true
+    })
+    expect(found).toBe(true)
+    await page.evaluate(async () => { for (let i = 0; i < 4; i++) await new Promise(requestAnimationFrame) })
+    expect((await read()).selection).toBe("row_1242")
+    await page.evaluate(() => getSelection()?.removeAllRanges())
+    await expect(rows.filter({ hasText: "row_1242" })).toBeInViewport()
+  })
+}
+
 test("a visible reply advances at its own minute boundary without a navigation event", async ({ page }) => {
   await page.clock.install({ time: Date.now() })
   await openConversation(page, "light", false)

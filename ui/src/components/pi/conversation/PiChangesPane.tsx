@@ -105,8 +105,9 @@ export const PiChangesPane = memo(function PiChangesPane({ files, total, variant
         className={cn("shrink-0 border-t border-(--cw-divider)", phone ? cn("h-11 pr-4 pl-4", TOUCH_44_CHILD_BUTTON) : "pr-3.5")}
       />
       <div
+        data-diff-scroll=""
         className={cn(
-          "min-h-0 flex-1 overflow-y-auto [scrollbar-width:thin]",
+          "min-h-0 flex-1 overflow-y-auto overscroll-contain [scrollbar-width:thin]",
           UNMODIFIED_SECONDARY,
           phone ? "space-y-2 px-3 py-3" : "space-y-2 p-3",
         )}
