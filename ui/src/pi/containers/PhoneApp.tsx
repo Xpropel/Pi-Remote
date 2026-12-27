@@ -6,6 +6,7 @@ import { changeTotalsOf, createChangesCache } from "@/components/pi/composer/ses
 import { MobileInboxPage, MobileNavShell, PI_MOBILE_METRICS, useMobileSidebarData, type MobileInboxGroup } from "@/pi/mobile"
 import { PI_SIDEBAR_COPY, type PiSidebarActions, type PiSidebarSession } from "@/pi/sidebar"
 import { useNow } from "@/pi/hooks/useNow"
+import { watchAppVisibility } from "@/platform/appVisibility"
 import { usePiSettingsPrefs } from "@/pi/hooks/usePiSettingsPrefs"
 import { filterSessionsByRetention } from "@/pi/model/settingsHost"
 import { inboxViewOf, openInboxEntry, type InboxViewRow } from "@/pi/model/inboxView"
@@ -93,8 +94,24 @@ function PhoneNavShell(props: PiAppProps & { theme?: PiTheme }) {
   const { anchorRef, ...nav } = usePiPhoneNav(props, useBootKind(props.relay), layers)
   useEffect(() => {
     if (!props.relay.authed) return
-    const timer = window.setTimeout(() => preloadSettingsPage("phone"), 900)
-    return () => window.clearTimeout(timer)
+    // Login may finish after the WebView has gone into the background.
+    // Warm up once in the foreground, checking data saving at load time.
+    let timer: number | undefined
+    const unwatch = watchAppVisibility(visible => {
+      if (!visible) {
+        window.clearTimeout(timer)
+        timer = undefined
+        return
+      }
+      timer = window.setTimeout(() => {
+        unwatch()
+        preloadSettingsPage("phone")
+      }, 900)
+    })
+    return () => {
+      unwatch()
+      window.clearTimeout(timer)
+    }
   }, [props.relay.authed])
   return (
     <>

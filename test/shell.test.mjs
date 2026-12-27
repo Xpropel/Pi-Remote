@@ -6,6 +6,7 @@ import test from "node:test"
 import { readFileSync } from "node:fs"
 import assert from "node:assert/strict"
 import { createDisplayClock, watchDisplayClock, watchVisibleClock } from "../ui/src/pi/hooks/displayClock.ts"
+import { setNativeAppActive } from "../ui/src/platform/appVisibility.ts"
 import { BREAKPOINTS, PI_LAYOUT_BREAKPOINT, bpOf, isDesktop, isDesktopBreakpoint } from "../ui/src/shell/breakpoints.ts"
 import {
   LINK_DEGRADE_MS,
@@ -390,6 +391,7 @@ test("one display timer per interval, no hidden ticks, immediate resume and no r
     clearInterval(handle) { timers.delete(handle) },
   })
   const doc = Object.assign(new EventTarget(), { hidden: false })
+  view.document = doc
   const saved = { window: globalThis.window, document: globalThis.document }
   globalThis.window = view
   globalThis.document = doc
@@ -452,6 +454,28 @@ test("one display timer per interval, no hidden ticks, immediate resume and no r
   assert.deepEqual(active(), [1000])
   next()
   assert.deepEqual(active(), [])
+  try {
+    setNativeAppActive(false)
+    const mounted = register(1000, listener)
+    assert.deepEqual(active(), [], "an inactive Android WebView may still have a visible document")
+    change(false)
+    assert.equal(seen.length, 9)
+    setNativeAppActive(true)
+    assert.equal(seen.length, 10, "a suspended mount catches up immediately on native resume")
+    const delayed = timers.values().next().value.fn
+    setNativeAppActive(false)
+    assert.deepEqual(active(), [])
+    delayed()
+    assert.equal(seen.length, 10, "a queued interval callback must stay silent")
+    change(true)
+    setNativeAppActive(true)
+    assert.deepEqual(active(), [])
+    change(false)
+    assert.equal(seen.length, 11, "refresh once after both layers return")
+    mounted()
+  } finally {
+    setNativeAppActive(true)
+  }
 })
 
 test("reply clocks observe only visible times and release their shared observer and timer", t => {
@@ -474,6 +498,7 @@ test("reply clocks observe only visible times and release their shared observer 
     clearInterval(id) { timers.delete(id) },
   })
   const doc = Object.assign(new EventTarget(), { hidden: false })
+  view.document = doc
   const observed = new Set()
   const observers = []
   const cleanup = []
@@ -531,6 +556,22 @@ test("reply clocks observe only visible times and release their shared observer 
   assert.equal(timers.size, 0)
   show(first, true)
   assert.equal(timers.size, 1)
+  try {
+    setNativeAppActive(false)
+    const before = seen.length
+    show(second, true)
+    show(first, false)
+    assert.equal(timers.size, 0, "a delayed intersection cannot rearm hidden labels")
+    assert.equal(seen.length, before)
+    now += 300_000
+    setNativeAppActive(true)
+    assert.deepEqual(seen.slice(before), [second], "only the current label resumes")
+    assert.equal(timers.size, 1)
+    show(second, false)
+    show(first, true)
+  } finally {
+    setNativeAppActive(true)
+  }
   a()
   assert.equal(timers.size, 0)
   assert.equal(observed.size, 1)

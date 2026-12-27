@@ -1,9 +1,13 @@
 /** Only presentation refreshes belong here. The relay has its own heartbeat
  * and delivery timers, which must keep working in a hidden tab. */
+import { watchAppVisibility } from "../../platform/appVisibility.ts"
+
 type Tick = (now: number) => void
 type Group = { listeners: Set<Tick>; timer: number | null }
 
 const groups = new Map<number, Group>()
+let visible = true
+let unwatch: (() => void) | null = null
 
 /** React needs a stable value between notifications. Each new cadence
  * samples once, including a timer reactivated after minutes of idle time. */
@@ -21,6 +25,7 @@ export function createDisplayClock(intervalMs: number, fixed: number | null) {
 }
 
 function publish(group: Group) {
+  if (!visible) return
   const now = Date.now()
   // A notification may mount another subscriber or detach a sibling.
   // Only tick those present at the beginning of this publication.
@@ -30,7 +35,7 @@ function publish(group: Group) {
 }
 
 function start(group: Group, intervalMs: number) {
-  if (group.timer != null || document.hidden) return
+  if (group.timer != null || !visible) return
   group.timer = window.setInterval(() => publish(group), intervalMs)
 }
 
@@ -44,8 +49,10 @@ function suspend() {
   for (const group of groups.values()) stop(group)
 }
 
-function updateVisibility() {
-  if (document.hidden) return suspend()
+function updateVisibility(active: boolean) {
+  if (visible === active) return
+  visible = active
+  if (!visible) return suspend()
   // A foregrounded page or a restored back/forward cache entry can be
   // hours behind. Publish now even for a one-minute display interval.
   for (const [intervalMs, group] of Array.from(groups)) {
@@ -57,17 +64,13 @@ function updateVisibility() {
 }
 
 function observePage() {
-  if (groups.size || labels.size) return
-  document.addEventListener("visibilitychange", updateVisibility)
-  window.addEventListener("pagehide", suspend)
-  window.addEventListener("pageshow", updateVisibility)
+  unwatch ??= watchAppVisibility(updateVisibility)
 }
 
 function releasePage() {
   if (groups.size || labels.size) return
-  document.removeEventListener("visibilitychange", updateVisibility)
-  window.removeEventListener("pagehide", suspend)
-  window.removeEventListener("pageshow", updateVisibility)
+  unwatch?.()
+  unwatch = null
 }
 
 /** Share a single timer for subscribers with the same update frequency. */
@@ -107,9 +110,10 @@ function cancelAlarm() {
 }
 
 function scheduleLabels() {
+  if (!visible) return
   let first = Infinity
   for (const label of shown) first = Math.min(first, label.at)
-  if (first === due || document.hidden) return
+  if (first === due) return
   cancelAlarm()
   if (!Number.isFinite(first)) return
   due = first
@@ -121,7 +125,7 @@ function scheduleLabels() {
 }
 
 function refreshLabels(force: boolean) {
-  if (document.hidden || !shown.size) return cancelAlarm()
+  if (!visible || !shown.size) return cancelAlarm()
   const now = Date.now()
   for (const label of shown) {
     if (!force && now < label.at) continue

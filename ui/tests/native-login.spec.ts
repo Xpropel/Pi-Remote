@@ -1,13 +1,17 @@
-import { expect, test, type Page } from "@playwright/test"
+import { expect, test, type Page, type WebSocketRoute } from "@playwright/test"
+import { emptyData, historyGrant, viewerHello } from "./personalFrames"
 
 const link = (port: number) =>
   "pi-remote://connect?" + new URLSearchParams({ url: "http://127.0.0.1:" + port, token: "local-viewer-fixture" })
 
-async function nativeLogin(page: Page, delayBack = false) {
+async function nativeLogin(page: Page, delayBack = false, connect?: (socket: WebSocketRoute) => void) {
   const sockets: string[] = []
   const errors: string[] = []
   page.on("pageerror", err => errors.push(err.message))
-  await page.routeWebSocket(/.*/, socket => { sockets.push(socket.url()) })
+  await page.routeWebSocket(/.*/, socket => {
+    sockets.push(socket.url())
+    connect?.(socket)
+  })
   await page.setViewportSize({ width: 390, height: 844 })
   await page.addInitScript(delayBack => {
     const events: Array<(data: { url: string }) => void> = []
@@ -25,6 +29,7 @@ async function nativeLogin(page: Page, delayBack = false) {
         nativeCallback(plugin: string, name: string, opts: { eventName: string }, cb: (data: { url: string }) => void) {
           if (plugin === "App" && name === "addListener") {
             if (opts.eventName === "appUrlOpen") events.push(cb)
+            if (opts.eventName === "appStateChange") Reflect.set(window, "appActivity", cb)
             if (delayBack && opts.eventName === "backButton") {
               return new Promise(resolve => Reflect.set(window, "finishBack", () => resolve(opts.eventName)))
             }
@@ -151,3 +156,52 @@ test("Android login retains current window mode, IME and field focus across over
   await expect(address).toHaveValue("127.0.0.1:7190")
   expect(sockets).toEqual([])
 })
+
+for (const saveData of [false, true]) {
+  test("Android login finishing in the background defers idle settings loading, data saver " + saveData, async ({ page }) => {
+    await page.clock.install()
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, "connection", { configurable: true, value: { effectiveType: "4g", saveData: false } })
+    })
+    const settings: string[] = []
+    page.on("request", request => {
+      if (request.resourceType() === "script" && /\/MobileSettingsPage-/.test(request.url())) settings.push(request.url())
+    })
+    let finish: (() => void) | undefined
+    const { address, token, errors, sockets } = await nativeLogin(page, false, socket => {
+      const send = (frame: object) => socket.send(JSON.stringify(frame))
+      socket.onMessage(raw => {
+        const frame = JSON.parse(String(raw))
+        if (frame.type === "auth") finish = () => send({
+          ...viewerHello, devices: [{ ...historyGrant, id: "desk", name: "Desk", platform: "linux", online: true }],
+          rooms: [{ enc: 0, id: "today", name: "Today", deviceId: "desk", accountId: "admin",
+            label: "Today", online: true, busy: false, cwd: "/work" }],
+        })
+        else if (frame.type === "query") send(emptyData(frame))
+        else if (frame.type === "ping") send({ type: "pong" })
+      })
+    })
+    await address.fill("127.0.0.1:7190")
+    await token.fill("local-viewer-fixture")
+    await page.getByRole("button", { name: "Connect", exact: true }).click()
+    await expect.poll(() => !!finish).toBe(true)
+    const activate = (isActive: boolean) => page.evaluate(active => Reflect.get(window, "appActivity")({ isActive: active }), isActive)
+    await activate(false)
+    finish!()
+    await expect(page.locator('[data-pi-row-key="today"]').first()).toBeVisible()
+    await page.clock.fastForward(3000)
+    expect(settings).toEqual([])
+    await page.evaluate(saveData => {
+      Object.defineProperty(navigator, "connection", { value: { effectiveType: "4g", saveData } })
+    }, saveData)
+    await activate(true)
+    await page.clock.fastForward(3000)
+    if (saveData) expect(settings).toEqual([])
+    else await expect.poll(() => settings.length).toBe(1)
+    await page.getByRole("button", { name: "Settings", exact: true }).click()
+    await expect(page.locator("[data-pi-settings-mobile]")).toBeVisible()
+    expect(settings).toHaveLength(1)
+    expect(sockets).toHaveLength(1)
+    expect(errors).toEqual([])
+  })
+}
