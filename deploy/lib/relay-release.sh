@@ -63,6 +63,15 @@ backup_unit() {
   fi
 }
 
+# Both an update and an operator-requested rollback must retain the
+# running code and unit until their replacement has restarted safely.
+save_running_release() {
+  mv relay relay.cur
+  restore_on_failure=1
+  chmod 700 relay.cur
+  backup_unit
+}
+
 # Only staged release code is safe to make readable. Unrelated files at
 # the application root may include private archives and deployment notes.
 # Apply permissions before carrying local settings into the release.
@@ -273,12 +282,29 @@ verify_release() (
 )
 
 restore_release() {
-  local src=relay.prev
+  local src=relay.prev manual=0
   if [ -d relay.cur ]; then src=relay.cur; fi
   check_recovery_copy "$src"
   local candidate
-  candidate=$(mktemp -d "$app/.relay-restore.XXXXXXXX")
+  if [ "$action" = rollback ] && [ "$src" = relay.prev ] && [ -d relay ]; then
+    manual=1
+    staging=$(mktemp -d "$app/.relay-restore.XXXXXXXX")
+    candidate=$staging/relay
+    mkdir "$candidate"
+  else
+    candidate=$(mktemp -d "$app/.relay-restore.XXXXXXXX")
+  fi
   cp -a "$src/." "$candidate/"
+  if [ "$manual" = 1 ]; then
+    # A code rollback must not undo a later settings change or bring
+    # back a deliberately removed credential file.
+    if [ -f relay/config.json ]; then
+      cp -p relay/config.json "$candidate/config.json"
+    else
+      rm -f "$candidate/config.json"
+    fi
+    save_running_release
+  fi
   if [ -f "$candidate/.previous-service" ]; then
     install_unit "$candidate/.previous-service"
     rm -f "$candidate/.previous-service"
@@ -295,6 +321,10 @@ restore_release() {
   systemctl restart pi-remote.service
   verify_release
   systemctl is-active pi-remote.service
+  if [ "$manual" = 1 ]; then
+    restore_on_failure=0
+    mv -T relay.cur relay.failed
+  fi
   # Keep the recovery source until the restored service proves healthy.
   if [ "$src" = relay.cur ]; then
     rm -rf relay.cur
@@ -313,10 +343,18 @@ finish() {
   if [ -n "$upload" ]; then rm -f "$upload"; fi
   if [ -n "$staging" ]; then rm -rf "$staging"; fi
   if [ "$status" != 0 ] && [ "$restore_on_failure" = 1 ]; then
-    echo "Deploy failed. Automatically rolling back to the previous relay."
+    if [ "$action" = rollback ]; then
+      echo "Rollback failed. Restoring the previously running relay."
+    else
+      echo "Deploy failed. Automatically rolling back to the previous relay."
+    fi
     ( set -e; restore_release )
     if [ "$?" = 0 ]; then
-      echo "Automatically rolled back to the pre-deploy version."
+      if [ "$action" = rollback ]; then
+        echo "Restored the relay that was running before the rollback attempt."
+      else
+        echo "Automatically rolled back to the pre-deploy version."
+      fi
     else
       echo "Automatic rollback needs attention. Check pi-remote.service and run --rollback." >&2
     fi
@@ -358,10 +396,7 @@ if [ -d relay.cur ]; then
   if [ -d relay ]; then mv relay relay.failed; chmod 700 relay.failed; fi
   restore_on_failure=1
 elif [ -d relay ]; then
-  mv relay relay.cur
-  restore_on_failure=1
-  chmod 700 relay.cur
-  backup_unit
+  save_running_release
 fi
 mv "$staging/relay" relay
 install_unit "$staging/pi-remote.service"

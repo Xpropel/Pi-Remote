@@ -109,7 +109,13 @@ test("both deploy entry points use one installer, the same runtime manifest and 
   const installer = read("lib/relay-release.sh");
   assert.match(installer, /flock -n/);
   assert.match(installer, /require\("\.\/catalogWorker\.js"\)/);
-  assert.ok(installer.indexOf('check_release "$3"') < installer.indexOf('mv relay relay.cur'));
+  const update = installer.slice(installer.indexOf("flock -n 9"));
+  const rollback = installer.slice(installer.indexOf("restore_release() {"), installer.indexOf("finish() {"));
+  assert.match(installer, /save_running_release\(\) \{\s+mv relay relay.cur\s+restore_on_failure=1\s+chmod 700 relay.cur\s+backup_unit\s+\}/);
+  assert.ok(update.indexOf('check_release "$3"') >= 0 && update.indexOf("save_running_release") > update.indexOf('check_release "$3"'));
+  assert.ok(rollback.indexOf('check_recovery_copy "$src"') >= 0 &&
+    rollback.indexOf("save_running_release") > rollback.indexOf('check_recovery_copy "$src"') &&
+    rollback.indexOf('install_unit "$candidate/.previous-service"') > rollback.indexOf("save_running_release"));
   assert.ok(installer.indexOf("verify_release 5") < installer.indexOf("mv relay.cur relay.prev"));
   assert.match(installer, /trap finish EXIT/);
   assert.match(installer, /restore_release/);

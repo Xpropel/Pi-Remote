@@ -82,7 +82,10 @@ case "$1" in
   is-active) echo active ;;
   restart)
     if grep -qx previous "$PI_REMOTE_APP_DIR/relay/server.js"; then
-      printf '{"ok":true,"proto":4}' >"$HEALTH"
+      if [ "\${FAULT:-}" = rollback-restart ]; then exit 1
+      elif [ "\${FAULT:-}" = rollback-verify ]; then printf '{"ok":false,"proto":4}' >"$HEALTH"
+      else printf '{"ok":true,"proto":4}' >"$HEALTH"
+      fi
     elif [ "\${FAULT:-}" = restart ]; then exit 1
     elif [ "\${FAULT:-}" = verify ]; then printf '{"ok":true,"proto":4}' >"$HEALTH"
     else
@@ -332,6 +335,41 @@ test("an incomplete recovery directory cannot displace the last working relay", 
   assert.equal(h.read(join(dir, "operator-note")), "keep");
   h.original();
 });
+
+for (const fault of ["rollback-restart", "rollback-verify"]) {
+  test("a failed manual rollback restores the running release and leaves the backup available: " + fault, { skip: !linux }, t => {
+    const h = lab(t);
+    assert.equal(h.run(false).status, 0);
+    const entry = join(h.app, "relay/server.js");
+    const active = h.read(entry), service = h.read(h.unit);
+    const result = h.run(false, { rollback: true, fault });
+    assert.notEqual(result.status, 0);
+    assert.doesNotMatch(result.output, /DONE/);
+    assert.equal(h.read(entry) === active, true, "a failed rollback must not strand the stopped code");
+    assert.equal(h.read(h.unit), service);
+    assert.equal(h.read(join(h.app, "relay.prev/server.js")), "previous");
+    assert.equal(fs.existsSync(join(h.app, "relay.cur")), false);
+    assert.equal(h.run(false, { rollback: true }).status, 0);
+    h.original();
+  });
+}
+
+for (const change of ["updated", "removed"]) {
+  test("rolling back code preserves the operator's " + change + " relay configuration", { skip: !linux }, t => {
+    const h = lab(t);
+    assert.equal(h.run(false).status, 0);
+    const config = join(h.app, "relay/config.json");
+    const updated = JSON.stringify({ serverName: "new local settings" });
+    if (change === "removed") fs.unlinkSync(config);
+    else fs.writeFileSync(config, updated);
+    const result = h.run(false, { rollback: true });
+    assert.equal(result.status, 0, result.output);
+    assert.equal(h.read(join(h.app, "relay/server.js")), "previous");
+    assert.equal(h.read(h.unit), "[Service]\nDescription=previous\n");
+    if (change === "removed") assert.equal(fs.existsSync(config), false);
+    else assert.equal(h.read(config), updated);
+  });
+}
 
 test("concurrent installs cannot change a running deployment or rotate its rollback copy", { skip: !linux }, t => {
   const h = lab(t);

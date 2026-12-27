@@ -286,7 +286,17 @@ Keep the service stopped while switching. On the standard layout, move the origi
 
 A component rollback changes code only. Check the data format and client protocol before starting older code. If a data migration occurred, restore a matching pre-upgrade copy into a **new directory**. Keep any newer data for reconciliation. Do not combine registration files, schedules or queued operations from separate snapshots.
 
-The relay script accepts `--rollback` or `-Rollback`. A web deployment keeps a previous build when available. For a local personal installation, `npm run personal -- --rollback-web` changes only the web build. Restore the matching extension and restart Pi. Recheck the service on loopback after each change.
+For the relay, run `bash deploy/deploy-relay.sh --server private-relay --rollback` or
+`.\deploy\deploy-relay.ps1 -Server private-relay -Rollback`. A manual rollback restores the previous
+code and service definition. It keeps the current `relay/config.json`, including an intentional
+removal. If the older release fails to restart or pass its health check, the installer attempts to
+restore the release that was running. Check the command result before trying another update.
+
+If an interrupted swap leaves `relay.cur`, keep that directory intact. The rollback command uses
+it before `relay.prev`. If recovery fails, check free space, file permissions and service logs
+before retrying. Keep a private copy of the installation before repairing files manually.
+
+A web deployment keeps a previous build when available. For a local personal installation, `npm run personal -- --rollback-web` changes only the web build. Restore the matching extension and restart Pi. Recheck the service on loopback after each change.
 
 ## 9. Monitoring & Troubleshooting
 
