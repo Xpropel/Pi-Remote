@@ -350,6 +350,41 @@ test("burst delivery rechecks authorization once per batch and isolates a backlo
   assert.equal(store.history(actor, th.id).items.at(-1).body, "Canonical");
 });
 
+test("a failed initial queue read releases the worker slot for a fresh process", async t => {
+  const f = await service(t);
+  const project = await f.project("Restart");
+  const other = await f.project("Unrelated");
+  const worker = await f.connect(other.key, true);
+  const thread = await f.owner.start(other.id, { title: "Active" });
+  const running = await f.owner.submit(thread.id, { message: "Unrelated turn" });
+  await claim(worker, running.id);
+
+  const candidate = TeamStore.prototype.candidate;
+  const fault = t.mock.method(TeamStore.prototype, "candidate", function (host) {
+    if (host.id === project.id) throw new Error("temporary queue read failure");
+    return candidate.call(this, host);
+  });
+  const failed = await f.connect(project.key, true);
+  assert.equal(await failed.closed, 1011);
+  fault.mock.restore();
+  assert.equal((await f.owner.call("projects/" + project.id)).project.online, false);
+  assert.equal((await finish(worker, running.id, "Complete")).disposition, "committed");
+
+  // A fresh process has a new instance ID. A leftover slot would make
+  // the server reject this connection as an already-running worker.
+  const retry = new WebSocket(f.api.replace("http:", "ws:") + "worker");
+  cleanup(t, () => retry.terminate());
+  const closed = once(retry, "close").then(([code]) => code);
+  await once(retry, "message");
+  const ready = once(retry, "message").then(([raw]) => JSON.parse(raw).type);
+  retry.send(JSON.stringify({ type: "authenticate", token: project.key, instanceId: opaqueId() }));
+  assert.equal(await Promise.race([ready, closed]), "ready");
+  const offered = once(retry, "message");
+  const fresh = await f.owner.start(project.id, { title: "Retry" });
+  const task = await f.owner.submit(fresh.id, { message: "Next turn" });
+  assert.equal(JSON.parse((await offered)[0]).taskId, task.id);
+});
+
 test("a failed expiry audit retries without interrupting an unrelated worker", async t => {
   let now = Date.now();
   t.mock.method(Date, "now", () => now);

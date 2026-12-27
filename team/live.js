@@ -139,7 +139,12 @@ class TeamLive {
             check(!this.limiter.blocked("ws", addr));
             peer = worker ? this.attachWorker(ws, frame) : this.attachViewer(ws, frame);
             clearTimeout(timer);
-            if (peer && !worker) this.presenceChanged(peer);
+            if (peer && worker) {
+              // Register the authenticated peer with the close handler
+              // before a presence or queue read can fail.
+              this.metadata(peer.host.id);
+              this.pump(peer.host.id);
+            } else if (peer) this.presenceChanged(peer);
           } else if (worker) this.receive(peer, frame);
           else this.watch(peer, frame);
         } catch (err) {
@@ -169,8 +174,6 @@ class TeamLive {
     const peer = { socket, host, instanceId: frame.instanceId, offer: null, turn: null };
     this.hosts.set(host.id, peer);
     send(socket, workerReady, { type: "ready", projectId: host.id, projectRevision: host.revision });
-    this.metadata(host.id);
-    this.pump(host.id);
     return peer;
   }
 
