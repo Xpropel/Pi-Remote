@@ -28,6 +28,31 @@ function finish(worker, taskId, text) {
   return worker.wait("settled", event => event.taskId === taskId);
 }
 
+async function watchChanges(f, account, projectId) {
+  const peer = await f.connect(account.session);
+  await peer.watch(projectId);
+  return async () => {
+    await peer.watch(projectId);
+    if (!projectId) {
+      for (const frame of peer.frames) assert.deepEqual(Object.keys(frame).sort(), ["resource", "seq", "type"]);
+    }
+    return peer.frames.map(frame => frame.resource);
+  };
+}
+
+function countHomeChecks(t) {
+  let checks = 0;
+  const deliver = TeamLive.prototype.deliver;
+  t.mock.method(TeamLive.prototype, "deliver", function (project, interested, publish) {
+    return deliver.call(this, project, peer => {
+      const selected = interested(peer);
+      if (selected && project && !peer.project) checks++;
+      return selected;
+    }, publish);
+  });
+  return () => checks;
+}
+
 test("project subscriptions separate public messages, private tasks and administration", async t => {
   const f = await service(t);
   const p = await f.project("Shared", true);
@@ -761,31 +786,16 @@ test("one member reset refreshes each eligible home and project subscription onc
     await contact.submit(thread.id, { message: "Pending" });
   }
 
-  const watch = async (account, projectId) => {
-    const peer = await f.connect(account.session);
-    await peer.watch(projectId);
-    return async () => {
-      await peer.watch(projectId);
-      return peer.frames.map(row => row.resource);
-    };
-  };
+  const watch = (account, projectId) => watchChanges(f, account, projectId);
   const home = await watch(f.owner), details = await watch(f.owner, a.id);
   const ownerOnly = await watch(reader), reviewsOnly = await watch(reviewer);
   const noApproval = await watch(readOnly), none = await watch(hidden);
   const revoked = await f.connect(contact.session);
   await revoked.watch();
-  let homeChecks = 0;
-  const deliver = TeamLive.prototype.deliver;
-  t.mock.method(TeamLive.prototype, "deliver", function (project, interested, publish) {
-    return deliver.call(this, project, peer => {
-      const selected = interested(peer);
-      if (selected && project && !peer.project) homeChecks++;
-      return selected;
-    }, publish);
-  });
+  const checks = countHomeChecks(t);
   await f.owner.call("admin/members/" + id + "/invitations", await f.owner.guard(id));
 
-  assert.equal(homeChecks, 3);
+  assert.equal(checks(), 3);
   assert.deepEqual(await home(), ["projects"]);
   assert.deepEqual(await details(), ["project", "tasks"]);
   assert.deepEqual(await ownerOnly(), ["projects"]);
@@ -822,6 +832,39 @@ test("expiring scheduled reviews refreshes only home pages with another author's
   };
   assert.deepEqual(await expire([f.owner, f.owner]), [[], ["projects"]]);
   assert.deepEqual(await expire([reviewer, f.owner]), [["projects"], ["projects"]]);
+});
+
+test("a multi-project expiry checks each eligible home once and excludes each project's sole author", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const f = await service(t);
+  const a = await f.project("One", true), b = await f.project("Two", true), c = await f.project("Three", true);
+  const author = await participant(f, b, "Writer", 127);
+  const reviewer = await participant(f, c, "Reviewer", 127);
+  const reader = await participant(f, a, "Reader", 1);
+  const hidden = await f.member("No grants");
+  for (const [project, actor] of [[a, f.owner], [b, author], [c, f.owner]]) {
+    const thread = await f.owner.start(project.id, { title: "Scheduled" });
+    await actor.submit(thread.id, { message: "Pending", due: now + 1000 });
+    if (project === c) await reviewer.submit(thread.id, { message: "Another author", due: now + 1000 });
+  }
+  const watch = (account, projectId) => watchChanges(f, account, projectId);
+  const ownerHome = await watch(f.owner), authorHome = await watch(author), details = await watch(author, b.id);
+  const review = await watch(reviewer), tab = await watch(reviewer), read = await watch(reader), none = await watch(hidden);
+  const checks = countHomeChecks(t);
+  now += 16 * 60000;
+  t.mock.timers.tick(1000);
+  assert.equal(checks(), 3);
+  // The owner must skip the first project. The second project's sole author
+  // still needs a task refresh. In the third, each can review the other.
+  assert.deepEqual(await ownerHome(), ["projects"]);
+  assert.deepEqual(await authorHome(), []);
+  assert.deepEqual(await details(), ["tasks"]);
+  assert.deepEqual(await review(), ["projects"]);
+  assert.deepEqual(await tab(), ["projects"]);
+  assert.deepEqual(await read(), []);
+  assert.deepEqual(await none(), []);
 });
 
 test("review availability invalidates only affected authors and follows a replacement key through activation", async t => {

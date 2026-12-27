@@ -31,6 +31,12 @@ function delayReporter(warning, resolved) {
   };
 }
 
+// A sole author cannot review their own requests. With several authors,
+// every reviewer may decide at least one other person's request.
+function soleAuthor(previous, member) {
+  return previous === undefined || previous === member ? member : null;
+}
+
 // Both fanout paths resolve the same current authority. A single recipient
 // can use the login index directly without preparing a JSON collection.
 const recipientFields = "SELECT l.hash,m.id,m.role,CASE WHEN p.id IS NULL THEN 0 ELSE g.bits END AS bits ";
@@ -311,15 +317,19 @@ class TeamLive {
     }
   }
 
-  // A member change can withdraw approvals or contacts across many
-  // projects. For each home screen pick one potentially relevant grant.
+  // Expiry and member changes can withdraw approvals or contacts across
+  // many projects. For each home screen pick one potentially relevant grant.
   // The normal delivery path still rechecks the login and exact grant.
   // Mark all examined homes handled, even those without a matching grant.
-  memberHomes(owners, affected) {
+  changedHomes(owners, affected) {
     const homes = new Set();
     if (!this.viewers.size || owners.size + affected.length < 2) return homes;
-    const changed = new Set(owners);
-    for (const job of affected) if (job.state === "approval") changed.add(job.project);
+    const changed = new Map();
+    // A contact change is visible to every reader, including a sole author.
+    for (const project of owners) changed.set(project, null);
+    for (const job of affected) {
+      if (job.state === "approval") changed.set(job.project, soleAuthor(changed.get(job.project), job.member));
+    }
     if (changed.size < 2) return homes;
     const members = new Set();
     for (const peer of this.viewers) {
@@ -328,16 +338,22 @@ class TeamLive {
       members.add(peer.member);
     }
     if (!homes.size) return homes;
-    const rows = this.store.db.all(`SELECT ids.value AS member, (
-        SELECT g.project FROM grants g WHERE g.member=ids.value AND g.project IN (SELECT value FROM json_each(?))
-          AND ((g.bits&${required.approve})=${required.approve} OR g.project IN (SELECT value FROM json_each(?))) LIMIT 1
-      ) AS project FROM json_each(?) ids`, JSON.stringify([...changed]), JSON.stringify([...owners]), JSON.stringify([...members]));
+    // Start with the changed projects even when a viewer has many unrelated
+    // grants. Skip their own requests before selecting a single target.
+    const rows = this.store.db.all(`WITH changed AS MATERIALIZED (
+        SELECT key AS project,value AS author FROM json_each(?)
+      ) SELECT ids.value AS member, (
+        SELECT c.project FROM changed c CROSS JOIN grants g ON c.project=g.project AND g.member=ids.value
+        WHERE ((g.bits&${required.approve})=${required.approve} AND c.author IS NOT ids.value)
+          OR c.project IN (SELECT value FROM json_each(?)) LIMIT 1
+      ) AS project FROM json_each(?) ids`,
+    JSON.stringify(Object.fromEntries(changed)), JSON.stringify([...owners]), JSON.stringify([...members]));
     const targets = new Map(rows.map(row => [row.member, row.project]));
     for (const project of new Set(targets.values())) {
       if (!project) continue;
       const right = owners.has(project) ? "view" : "approve";
       this.deliver(project, peer => homes.has(peer) && targets.get(peer.member) === project, (peer, actor) => {
-        if (permits(actor.bits, right)) event(peer, { type: "change", resource: "projects" });
+        if (actor.id !== changed.get(project) && permits(actor.bits, right)) event(peer, { type: "change", resource: "projects" });
       });
     }
     return homes;
@@ -347,7 +363,7 @@ class TeamLive {
     this.deliver(null, peer => peer.member === member, () => {});
     this.admin("directory");
     const owners = new Set(clearedOwners);
-    const refreshedHomes = this.memberHomes(owners, affected);
+    const refreshedHomes = this.changedHomes(owners, affected);
     for (const project of owners) this.metadata(project, { admin: false, refreshedHomes });
     // Project metadata already includes the current reviewer availability.
     this.coverageChanged(member, owners.size ? reviewCoverage.difference(owners) : reviewCoverage);
@@ -357,7 +373,7 @@ class TeamLive {
 
   affected(jobs, refreshedHomes) {
     if (!jobs.length || !this.viewers.size) return;
-    refreshedHomes ??= new Set();
+    refreshedHomes ??= this.changedHomes(new Set(), jobs);
     const byProject = new Map();
     for (const row of jobs) {
       let group = byProject.get(row.project);
@@ -367,9 +383,7 @@ class TeamLive {
       }
       group.members.add(row.member);
       if (row.state === "approval") {
-        // Exclude a sole author from review badge changes. With multiple
-        // authors every reviewer can decide at least one other request.
-        group.member = group.review && group.member !== row.member ? null : row.member;
+        group.member = soleAuthor(group.member, row.member);
         group.review = true;
       }
       if (row.state === "running") group.thread = row.thread;
