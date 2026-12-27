@@ -47,6 +47,10 @@ const INBOX_TITLES = {
 const WITHDRAWN_INTENT = Object.freeze({ code: "session_switched", error: "Target session changed; operation was not executed" });
 const CREATION_UNKNOWN = "Creation unconfirmed. Check the schedule list before creating another task.";
 
+function receiptTarget(entry) {
+  return { id: entry.roomId, deviceId: entry.deviceId, accountId: entry.accountId };
+}
+
 class ScheduleEngine {
   constructor({ store, inbox = null, now, tickMs, graceMs, startGraceMs } = {}) {
     if (!store) throw new Error("ScheduleEngine requires a ScheduleStore");
@@ -300,8 +304,8 @@ class ScheduleEngine {
   noteRemoteFailed(cid, errorText, now = this._now(), sourceRoom = null) {
     const parsed = parseScheduleCid(cid);
     if (!parsed) return false;
-    const entry = this.store.findById(parsed.scheduleId);
-    if (!entry || (sourceRoom && !matchesTarget(entry, sourceRoom))) return false;
+    const entry = this.store.findById(parsed.scheduleId, sourceRoom);
+    if (!entry) return false;
     if (entry.state !== "armed" && !entry.deliveryPending && entry._unconfirmedFire !== parsed.fireNo) return false;
     if (entry._unconfirmedFire === parsed.fireNo) {
       this._fail(entry, now, errorText || "Message was not injected");
@@ -320,8 +324,8 @@ class ScheduleEngine {
   noteRemoteUnknown(cid, now = this._now(), sourceRoom = null) {
     const parsed = parseScheduleCid(cid);
     if (!parsed) return false;
-    const entry = this.store.findById(parsed.scheduleId);
-    if (!entry || (sourceRoom && !matchesTarget(entry, sourceRoom))) return false;
+    const entry = this.store.findById(parsed.scheduleId, sourceRoom);
+    if (!entry) return false;
     const pending = entry._firing?.fireNo ?? (entry.deliveryPending ? entry.firedCount : 0);
     if (!pending || pending !== parsed.fireNo || entry._confirmedFire === pending ||
         entry._canceledFire === pending || entry._unconfirmedFire === pending) return false;
@@ -335,8 +339,8 @@ class ScheduleEngine {
   noteRemoteCanceled(cid, now = this._now(), sourceRoom = null) {
     const parsed = parseScheduleCid(cid);
     if (!parsed) return false;
-    const entry = this.store.findById(parsed.scheduleId);
-    if (!entry || (sourceRoom && !matchesTarget(entry, sourceRoom))) return false;
+    const entry = this.store.findById(parsed.scheduleId, sourceRoom);
+    if (!entry) return false;
     if (entry._unconfirmedFire === parsed.fireNo) {
       this._settleLate(entry, parsed.fireNo, true, now);
       return true;
@@ -374,8 +378,8 @@ class ScheduleEngine {
   noteRemoteDelivered(cid, now = this._now(), sourceRoom = null) {
     const parsed = parseScheduleCid(cid);
     if (!parsed) return;
-    const entry = this.store.findById(parsed.scheduleId);
-    if (!entry || (sourceRoom && !matchesTarget(entry, sourceRoom))) return;
+    const entry = this.store.findById(parsed.scheduleId, sourceRoom);
+    if (!entry) return;
     if (entry._unconfirmedFire === parsed.fireNo) {
       this._settleLate(entry, parsed.fireNo, false, now);
       return;
@@ -409,13 +413,14 @@ class ScheduleEngine {
       return;
     }
     if (!receipt || receipt.at < entry.createdAt) return;
+    const target = receiptTarget(entry);
     if (receipt.disposition === "unknown") {
-      this.noteRemoteUnknown(cid, now);
+      this.noteRemoteUnknown(cid, now, target);
       return;
     }
-    if (receipt.disposition === "delivered") this.noteRemoteDelivered(cid, now);
-    else if (receipt.disposition === "canceled") this.noteRemoteCanceled(cid, now);
-    else this.noteRemoteFailed(cid, "Message was not injected", now);
+    if (receipt.disposition === "delivered") this.noteRemoteDelivered(cid, now, target);
+    else if (receipt.disposition === "canceled") this.noteRemoteCanceled(cid, now, target);
+    else this.noteRemoteFailed(cid, "Message was not injected", now, target);
   }
 
   /* ---------------- tick and delivery ---------------- */
@@ -534,9 +539,10 @@ class ScheduleEngine {
         if (entry.state !== "retired" || !entry.deliveryPending || entry.firedCount !== fireNo ||
             this.store.get(entry.accountId, entry.id) !== entry) return;
         const cid = scheduleCid(entry, fireNo);
-        if (outcome?.confirmed) this.noteRemoteDelivered(cid);
-        else if (outcome?.canceled) this.noteRemoteCanceled(cid);
-        else if (!outcome?.ok && !outcome?.unknown) this.noteRemoteFailed(cid, outcome?.error);
+        const target = receiptTarget(entry);
+        if (outcome?.confirmed) this.noteRemoteDelivered(cid, this._now(), target);
+        else if (outcome?.canceled) this.noteRemoteCanceled(cid, this._now(), target);
+        else if (!outcome?.ok && !outcome?.unknown) this.noteRemoteFailed(cid, outcome?.error, this._now(), target);
         return;
       }
       entry._firing = null;

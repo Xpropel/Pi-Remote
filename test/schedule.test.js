@@ -557,6 +557,54 @@ test("an in-flight schedule accepts receipts only from its original room and dev
   assert.equal(entry.retireReason, "max_fires");
 });
 
+for (const source of ["live receipt", "restored receipt", "host acknowledgement after stop"]) {
+  test("a matching schedule ID in another account cannot intercept a " + source, t => {
+    const w = makeWorld();
+    t.after(() => fs.rmSync(path.dirname(w.accountsDir), { recursive: true, force: true }));
+    const first = w.addRoom("first");
+    const other = w.addRoom("second", true, "other-account");
+    other.deviceId = "dev-2";
+    const timer = createEvery(w, first.id, 60000);
+    // Each file is valid by itself. Restoring an independent account
+    // must not require its timer IDs to be globally unique.
+    const raw = JSON.parse(fs.readFileSync(w.store._file(ACCT), "utf8"));
+    raw.accountId = other.accountId;
+    Object.assign(raw.entries[0], { accountId: other.accountId, roomId: other.id, deviceId: other.deviceId });
+    const file = w.store._file(other.accountId);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(raw));
+    const open = lookupReceipt => {
+      const store = new ScheduleStore(w.accountsDir, { now: w.now });
+      store.prime(ACCT);
+      store.prime(other.accountId);
+      const engine = new ScheduleEngine({ store, inbox: w.inbox, now: w.now });
+      engine.bindHost({ ...w.engine.host, lookupReceipt });
+      return engine;
+    };
+    let engine = open();
+    w.advance(60000);
+    engine.tick();
+    assert.equal(w.deliveries.length, 2);
+    const cid = scheduleCid(timer, 1);
+    if (source === "live receipt") engine.noteRemoteDelivered(cid, w.now(), other);
+    if (source === "restored receipt") {
+      for (const run of w.deliveries) run.done({ ok: true, pending: true });
+      engine = open(entry => entry.accountId === other.accountId ? { disposition: "delivered", at: w.now() } : null);
+      engine.tick();
+    }
+    if (source === "host acknowledgement after stop") {
+      assert.equal(engine.cancel(other.accountId, timer.id, w.now(), true).retireReason, "canceled");
+      w.deliveries[1].done({ ok: true, confirmed: true });
+    }
+    assert.equal(engine.store.get(ACCT, timer.id)._confirmedFire, undefined);
+    assert.equal(engine.store.get(other.accountId, timer.id)._confirmedFire, 1);
+    assert.equal(engine.noteRemoteFailed(cid, "ambiguous"), false);
+    assert.equal(engine.noteRemoteUnknown(cid, w.now(), first), true);
+    assert.equal(engine.noteRemoteCanceled(cid, w.now(), first), true);
+    assert.equal(engine.store.get(other.accountId, timer.id)._confirmedFire, 1);
+  });
+}
+
 test("canceling a host queue item settles the final schedule and leaves future intervals available", () => {
   const w = makeWorld();
   const room = w.addRoom("r1");

@@ -411,13 +411,20 @@ class ScheduleStore {
     return entry && entry.retireReason !== "access_changed" && !pastRetention(entry, this._now()) ? entry : null;
   }
 
-  /** Look up a schedule across all loaded accounts (for remote_message_failed correlation / room retirement). */
-  findById(id) {
-    for (const accountId of this._knownAccounts()) {
-      const entry = this.get(accountId, id);
-      if (entry) return entry;
+  /** IDs are unique within a table. Never use load order to route a receipt. */
+  findById(id, sourceRoom) {
+    if (sourceRoom?.accountId) {
+      const entry = this.get(sourceRoom.accountId, id);
+      return entry && matchesTarget(entry, sourceRoom) ? entry : null;
     }
-    return null;
+    let found = null;
+    for (const accountId of this._accounts.keys()) {
+      const entry = this.get(accountId, id);
+      if (!entry || (sourceRoom && !matchesTarget(entry, sourceRoom))) continue;
+      if (found) return null;
+      found = entry;
+    }
+    return found;
   }
 
   // Keep a withdrawn job only for the normal terminal retention period.
