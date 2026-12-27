@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { memo, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { flushSync } from "react-dom"
 import { sessionRanges, sessionWindow } from "../../model/sessionWindow.ts"
 import type { PiSidebarSession } from "../types.ts"
@@ -17,9 +17,23 @@ interface Props {
   children?: ReactNode
 }
 
+// Compare the actual row and renderer references plus the logical position.
+// Constructing position objects before this boundary would invalidate every
+// mounted row on each scroll. Keep the same component across the threshold.
+const SessionItem = memo(function SessionItem({ row, render, index, size }: {
+  row: PiSidebarSession
+  render: Props["render"]
+  index?: number
+  size: number
+}) {
+  return render(row, index === undefined ? undefined : {
+    role: "listitem", "aria-posinset": index + 1, "aria-setsize": size, "data-session-index": index,
+  })
+})
+
 /** Keep the user's real scroll container, row keys and ordinary layout.
  * The spacers replace only the rows outside the mounted ranges. */
-export function SessionRows({ className, sessions, render, children }: Props) {
+export const SessionRows = memo(function SessionRows({ className, sessions, render, children }: Props) {
   const count = sessions.length
   const windowed = count > 80
   const host = useRef<HTMLDivElement>(null)
@@ -93,8 +107,11 @@ export function SessionRows({ className, sessions, render, children }: Props) {
     return rows
   }, [sessions, windowed, focused, menu])
   const content: ReactNode[] = []
+  const item = (row: PiSidebarSession, index?: number) => (
+    <SessionItem key={row.key} row={row} render={render} index={index} size={count} />
+  )
   if (!windowed) {
-    sessions.forEach(row => content.push(render(row)))
+    sessions.forEach(row => content.push(item(row)))
   } else {
     let cursor = 0
     for (const { start, end } of sessionRanges(count, view, keep)) {
@@ -103,9 +120,7 @@ export function SessionRows({ className, sessions, render, children }: Props) {
         content.push(<div key={"gap-" + cursor} aria-hidden="true" style={{ height, flexShrink: 0, overflowAnchor: "none" }} />)
       }
       for (let i = start; i < end; i++) {
-        content.push(render(sessions[i], {
-          role: "listitem", "aria-posinset": i + 1, "aria-setsize": count, "data-session-index": i,
-        }))
+        content.push(item(sessions[i], i))
       }
       cursor = end
     }
@@ -130,4 +145,4 @@ export function SessionRows({ className, sessions, render, children }: Props) {
       {children}
     </div>
   )
-}
+})

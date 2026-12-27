@@ -6,6 +6,7 @@ import { changeTotalsOf, createChangesCache } from "@/components/pi/composer/ses
 import { MobileInboxPage, MobileNavShell, PI_MOBILE_METRICS, useMobileSidebarData, type MobileInboxGroup } from "@/pi/mobile"
 import { PI_SIDEBAR_COPY, type PiSidebarActions, type PiSidebarSession } from "@/pi/sidebar"
 import { useNow } from "@/pi/hooks/useNow"
+import { useCommittedCallback } from "@/pi/hooks/useCommittedCallback"
 import { watchAppVisibility } from "@/platform/appVisibility"
 import { usePiSettingsPrefs } from "@/pi/hooks/usePiSettingsPrefs"
 import { filterSessionsByRetention } from "@/pi/model/settingsHost"
@@ -238,19 +239,30 @@ function CursorMobileShell({
   const [archiveView, setArchiveView] = useState(listVisit?.position?.archive ?? false)
   const shellTheme = mobileThemeOf(theme)
   const mobileSide = useMobileSidebarData(p, { theme: shellTheme, listHome: page !== "chat", archiveView })
-  const currentGroupId = mobileSide.data.groups.find((group) => group.kind === "workspace" && group.sessions.some((session) => session.selected))?.id
+  const groups = mobileSide.data.groups
+  const currentGroupId = useMemo(() =>
+    groups.find((group) => group.kind === "workspace" && group.sessions.some((session) => session.selected))?.id, [groups])
   const revealFolder = mobileSide.revealFolder
   useEffect(() => {
     if (!isStatic && !archiveView && currentGroupId) revealFolder(currentGroupId)
   }, [isStatic, archiveView, currentGroupId, revealFolder])
-  const selectSession = (key: string) => {
+  // A stable row action still resolves the latest device, room and visit
+  // when a user taps during a background reply.
+  const activating = useRef<string | null>(null)
+  const selectSession = useCommittedCallback((key: string) => {
     const row = mobileSide.byKey.get(key)
-    if (!row) return
+    if (!row || activating.current === key) return
+    // A second activation can arrive before the selected room commits.
+    // Coalesce just this key in the current turn, without a tap delay.
+    activating.current = key
+    queueMicrotask(() => {
+      if (activating.current === key) activating.current = null
+    })
     openSessionRow(relay, row, () => {
       act.openSession()
       act.setPhonePage("chat")
     })
-  }
+  })
   const selectBodyHit = (hitId: string) => {
     const hit = mobileSide.hits.find((h) => h.id === hitId)
     if (hit) {

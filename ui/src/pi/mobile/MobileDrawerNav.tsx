@@ -151,19 +151,20 @@ export function MobileDrawerNav({
       previous?.focus?.()
     }
   }, [interactive])
+  const pick = useCallback((sessionKey: string) => {
+    onOpenSession(sessionKey)
+    beginClose()
+  }, [onOpenSession, beginClose])
+  const menuKey = preview?.session.key
+  const renderRow = useCallback((session: PiSidebarSession, position?: RowPosition) => (
+    <DrawerSessionRow key={session.key} session={session} position={position}
+      menuOpen={menuKey === session.key} onOpen={pick} onLongPress={openPreview} />
+  ), [menuKey, pick, openPreview])
   if (phase === "closed") return null
   const pinnedGroup = data.groups.find((group) => group.kind === "pinned")
   const workspaceGroups = data.groups.filter((group) => group.kind !== "pinned" && group.kind !== "archive")
   const showInbox = typeof data.inboxCount === "number" && !!actions.openInbox
   const inboxCount = data.inboxCount ?? 0
-  const pick = (sessionKey: string) => {
-    onOpenSession(sessionKey)
-    beginClose()
-  }
-  const renderRow = (session: PiSidebarSession, position?: RowPosition) => (
-    <DrawerSessionRow key={session.key} session={session} position={position}
-      menuOpen={preview?.session.key === session.key} onOpen={pick} onLongPress={openPreview} />
-  )
   return (
     <div className="pm-drawer-layer" data-pi-mobile-mode={mode} data-pi-mobile-surface="P11-MOB-02" data-closing={phase === "closing" ? "" : undefined}>
       <button type="button" className="pm-drawer-mask" data-pi-mobile-drawer-close="" aria-label={t("Close sidebar")} onClick={beginClose} />

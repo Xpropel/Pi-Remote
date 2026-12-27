@@ -1110,3 +1110,87 @@ for (const mode of ["list", "drawer"] as const) {
     }
   })
 }
+
+test.describe("phone session actions", () => {
+  test.use({ hasTouch: true })
+  for (const mode of ["list", "drawer"] as const) {
+    test(mode + " keeps keyboard actions current through a rename and separates a swipe, hold and tap", async ({ page }) => {
+      await page.clock.install()
+      await page.emulateMedia({ reducedMotion: "reduce" })
+      const host = await mobileLanding(page, mode)
+      try {
+        await host.live("session-00000")
+        await host.live("session-00001")
+        await host.login()
+        const visited = mode === "drawer" ? ["session-00000"] : []
+        if (mode === "drawer") {
+          await page.locator('[data-pi-row-key="session-00000"]').first().tap()
+          await page.getByRole("button", { name: /Open sidebar/ }).tap()
+        }
+        const scroll = page.locator(mode === "drawer" ? ".pm-drawer-scroll" : ".pm-home-scroll")
+        const current = scroll.locator('[data-pi-row-key="session-00002"]')
+        const card = page.locator(".pm-longpress-card")
+        await current.press("Shift+F10")
+        await expect(card).toHaveAccessibleName("Notebook 2 session actions")
+        const rename = card.getByRole("button", { name: "Rename", exact: true })
+        await rename.focus()
+        await host.rename(2, "New title")
+        await expect(current).toHaveAccessibleName(/^New title/)
+        // Keep the selected file revision bound to this open card. Only
+        // the next explicit invocation may use the refreshed selection.
+        await expect(card).toHaveAccessibleName("Notebook 2 session actions")
+        await expect(rename).toBeFocused()
+        await page.keyboard.press("Escape")
+        await expect(current).toBeFocused()
+        await current.press("Shift+F10")
+        await expect(card).toHaveAccessibleName("New title session actions")
+        await page.keyboard.press("Escape")
+        await expect(current).toBeFocused()
+
+        const live = scroll.locator('[data-pi-row-key="session-00001"]')
+        if (mode === "drawer") {
+          const time = live.locator(".pm-drawer-session-time")
+          await expect(time).toHaveText("Just now")
+          await page.clock.fastForward(65_000)
+          await expect(time).toHaveText("1m")
+        }
+        host.relay.inbox.upsertScheduleError({
+          key: "sched:sch_0123456789", accountId: "admin", deviceId: "desk", roomId: "session-00001",
+          at: Date.now(), title: "Delayed report",
+        })
+        host.relay.rooms.broadcastRoomList()
+        await expect(scroll.getByRole("button", { name: "Pending (1)", exact: true })).toBeVisible()
+        const touch = { pointerId: 2, isPrimary: true, pointerType: "touch", button: 0, clientX: 120, clientY: 180 }
+        await live.dispatchEvent("pointerdown", touch)
+        await live.dispatchEvent("pointermove", { ...touch, clientY: 142 })
+        await live.dispatchEvent("pointercancel", touch)
+        await page.clock.fastForward(550)
+        await expect(card).toHaveCount(0)
+        await live.dispatchEvent("pointerdown", touch)
+        await page.clock.fastForward(550)
+        await expect(card).toBeVisible()
+        await live.dispatchEvent("pointerup", touch)
+        await live.dispatchEvent("click", { detail: 1 })
+        await expect(card).toBeVisible()
+        expect(host.subscriptions).toEqual(visited)
+        await page.keyboard.press("Escape")
+        await expect(live).toBeFocused()
+        await live.tap()
+        await expect.poll(() => host.subscriptions).toEqual([...visited, "session-00001"])
+        await expect(page.locator('[data-pi-phone-nav="chat"]')).toHaveCount(1)
+        if (mode === "drawer") {
+          await expect(scroll).toHaveCount(0)
+          await page.getByRole("button", { name: /Open sidebar/ }).tap()
+        } else await page.goBack()
+        // A duplicate activation in one event turn still opens one room.
+        const next = scroll.locator('[data-pi-row-key="session-00000"]')
+        await next.evaluate((button: HTMLElement) => { button.click(); button.click() })
+        await expect(page).toHaveURL(host.url + "?device=desk&session=session-00000")
+        await expect.poll(() => host.subscriptions).toEqual([...visited, "session-00001", "session-00000"])
+      } finally {
+        await page.close()
+        await host.close()
+      }
+    })
+  }
+})

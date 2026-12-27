@@ -1,4 +1,4 @@
-import { SessionRows } from "../sidebar/components/SessionRows.tsx"
+import { SessionRows, type RowPosition } from "../sidebar/components/SessionRows.tsx"
 import { OlderSessions } from "../sidebar/components/OlderSessions"
 import { useMobileDeviceMenu } from "./useMobileDeviceMenu"
 import { useCallback, useMemo, useState } from "react"
@@ -13,6 +13,18 @@ import { MobileTopBar } from "./MobileTopBar"
 import { SwipeRow } from "./SwipeRow"
 import type { PiMobileNavProps } from "./types.ts"
 import { t, tpl } from "../../i18n/index.ts"
+
+function useSwipeRenderer(
+  onOpen: PiMobileNavProps["onOpenSession"],
+  onLongPress: (session: PiSidebarSession, rect?: DOMRect) => void,
+  activeMenuKey: string | null,
+  minimal = false,
+) {
+  return useCallback((session: PiSidebarSession, position?: RowPosition) => (
+    <SwipeRow key={session.key} session={session} position={position} minimal={minimal}
+      menuOpen={activeMenuKey === session.key} onOpen={onOpen} onLongPress={onLongPress} />
+  ), [activeMenuKey, minimal, onLongPress, onOpen])
+}
 
 function IconPlus() {
   return (
@@ -120,6 +132,7 @@ export function MobileListHome({
   const { scrollBehavior } = usePiMotion()
   const { wrapRef, triggerRef, activeDevice, online, open: menuOpen, toggle, dismiss, onTriggerKeyDown } = useMobileDeviceMenu(data, actions)
   const groups = useMemo(() => data.groups.filter((group) => group.kind !== "archive"), [data.groups])
+  const renderRecent = useSwipeRenderer(onOpenSession, openPreview, preview?.session.key ?? null, true)
   // Flat recent conversations list (ChatGPT mobile style): deduplicated, pinned first, newest eventAt first.
   const recentSessions = useMemo(() => {
     if (archiveView || showFolders) return []
@@ -251,18 +264,7 @@ export function MobileListHome({
                   <p className="pm-home-note pm-chats-empty">{data.sessionPage?.loading ? t("Loading sessions…") : t("No sessions yet")}</p>
                 ) : null
               ) : (
-                <SessionRows className="pm-chats-list" sessions={recentSessions}
-                  render={(session, position) => (
-                    <SwipeRow
-                      key={session.key}
-                      session={session}
-                      position={position}
-                      minimal
-                      menuOpen={preview?.session.key === session.key}
-                      onOpen={onOpenSession}
-                      onLongPress={openPreview}
-                    />
-                  )} />
+                <SessionRows className="pm-chats-list" sessions={recentSessions} render={renderRecent} />
               )}
             </section>
           )}
@@ -343,6 +345,7 @@ function ListGroup({
   onLongPress: (session: PiSidebarSession, rect?: DOMRect) => void
 }) {
   const pinned = group.kind === "pinned"
+  const render = useSwipeRenderer(onOpen, onLongPress, activeMenuKey)
   const collapsed = !pinned && group.collapsed
   const empty = !pinned && group.count === 0 && group.sessions.length === 0
   const tone = collapsed ? mobileGroupToneOf(group) : "idle"
@@ -361,16 +364,7 @@ function ListGroup({
         </button>
       )}
       {!collapsed
-        ? <SessionRows className="pm-group-sessions" sessions={group.sessions} render={(session, position) => (
-            <SwipeRow
-              key={session.key}
-              session={session}
-              position={position}
-              menuOpen={activeMenuKey === session.key}
-              onOpen={onOpen}
-              onLongPress={onLongPress}
-            />
-          )} />
+        ? <SessionRows className="pm-group-sessions" sessions={group.sessions} render={render} />
         : null}
       {/* D-3: rows past the per-group cap need a visible way in on mobile too. */}
       {!collapsed && actions.toggleExpanded && group.more != null && group.more > 0 ? (
