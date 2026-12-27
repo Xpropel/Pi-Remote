@@ -247,7 +247,7 @@ public class LiveUpdateService extends Service {
     }
 
     /** Direct notification fallback if background FGS start is restricted by the OS. */
-    static void postDirectNotification(
+    static boolean postDirectNotification(
         Context context, String ticket,
         @Nullable String rawPhase,
         @Nullable String rawChip,
@@ -265,12 +265,12 @@ public class LiveUpdateService extends Service {
         int rawTaskTotal,
         long startedAt
     ) {
-        if (updates.claim(ticket) != LiveUpdateOrder.Action.SHOW) return;
+        if (updates.claim(ticket) != LiveUpdateOrder.Action.SHOW) return false;
         ensureChannel(context);
         String p = sanitizePhase(rawPhase);
         if ("idle".equals(p)) {
-            cancelDirect(context);
-            return;
+            updates.ifCurrent(ticket, () -> cancelDirect(context));
+            return true;
         }
         String chip = cleanWord(sanitizeAscii(rawChip, defaultChipFor(p), 12), defaultChipFor(p), 10);
         String title = sanitizeCardLine(rawTitle, defaultTitleFor(p), 56);
@@ -316,17 +316,19 @@ public class LiveUpdateService extends Service {
                 /* ignore */
             }
         }
-        updates.ifCurrent(ticket, () -> {
-            currentPhase = p;
+        synchronized (updates) {
+            if (!updates.current(ticket)) return false;
             NotificationManager nm = context.getSystemService(NotificationManager.class);
-            if (nm != null) {
-                try {
-                    nm.notify(NOTIFICATION_ID, notif);
-                } catch (Throwable t) {
-                    Log.w(TAG, "direct notify failed", t);
-                }
+            if (nm == null) return false;
+            try {
+                nm.notify(NOTIFICATION_ID, notif);
+                currentPhase = p;
+                return true;
+            } catch (RuntimeException unavailable) {
+                Log.w(TAG, "direct notify failed", unavailable);
+                return false;
             }
-        });
+        }
     }
 
     public static void cancelDirect(Context context) {

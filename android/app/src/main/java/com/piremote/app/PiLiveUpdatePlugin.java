@@ -1,16 +1,18 @@
 package com.piremote.app;
 
 import android.Manifest;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.Settings;
+import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
-import com.getcapacitor.PermissionState;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
@@ -83,11 +85,8 @@ public class PiLiveUpdatePlugin extends Plugin {
 
     @PluginMethod
     public void requestPermission(PluginCall call) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || hasPostNotificationPermission(getContext())) {
-            JSObject ret = new JSObject();
-            ret.put("granted", true);
-            ret.put("canPostPromoted", LiveUpdateService.canPostPromoted(getContext()));
-            call.resolve(ret);
+        if (hasRuntimePermission(getContext())) {
+            onNotificationPermissionResult(call);
             return;
         }
         requestPermissionForAlias("notifications", call, "onNotificationPermissionResult");
@@ -95,8 +94,7 @@ public class PiLiveUpdatePlugin extends Plugin {
 
     @PermissionCallback
     private void onNotificationPermissionResult(PluginCall call) {
-        boolean granted = getPermissionState("notifications") == PermissionState.GRANTED
-            || hasPostNotificationPermission(getContext());
+        boolean granted = hasPostNotificationPermission(getContext());
         JSObject ret = new JSObject();
         ret.put("granted", granted);
         ret.put("canPostPromoted", LiveUpdateService.canPostPromoted(getContext()));
@@ -109,7 +107,14 @@ public class PiLiveUpdatePlugin extends Plugin {
         String pkg = ctx.getPackageName();
         boolean opened = false;
 
-        if (Build.VERSION.SDK_INT >= 36) {
+        // Point a blocked user at the setting that can unblock delivery.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && channelBlocked(ctx)) {
+            Intent channel = new Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, pkg)
+                .putExtra(Settings.EXTRA_CHANNEL_ID, LiveUpdateService.CHANNEL_ID);
+            opened = openSettings(ctx, channel);
+        }
+        if (!opened && Build.VERSION.SDK_INT >= 36 && hasPostNotificationPermission(ctx)) {
             Intent promoted = new Intent(Settings.ACTION_APP_NOTIFICATION_PROMOTION_SETTINGS);
             opened = openSettings(ctx, promoted.putExtra(Settings.EXTRA_APP_PACKAGE, pkg));
         }
@@ -193,9 +198,10 @@ public class PiLiveUpdatePlugin extends Plugin {
             }
         }
 
-        startLiveService(ctx, intent);
+        boolean accepted = startLiveService(ctx, intent);
         JSObject ret = new JSObject();
-        ret.put("ok", true);
+        ret.put("ok", accepted);
+        if (!accepted) ret.put("reason", "service_unavailable");
         ret.put("phase", phase);
         ret.put("canPostPromoted", LiveUpdateService.canPostPromoted(ctx));
         call.resolve(ret);
@@ -227,57 +233,75 @@ public class PiLiveUpdatePlugin extends Plugin {
                 intent.putExtra(LiveUpdateService.EXTRA_PHASE, phase);
             }
         }
-        startLiveService(ctx, intent);
+        boolean accepted = startLiveService(ctx, intent);
         JSObject ret = new JSObject();
-        ret.put("ok", true);
+        ret.put("ok", accepted);
+        if (!accepted) ret.put("reason", "service_unavailable");
         ret.put("canPostPromoted", LiveUpdateService.canPostPromoted(ctx));
         call.resolve(ret);
     }
 
-    private static boolean hasPostNotificationPermission(Context ctx) {
+    private static boolean hasRuntimePermission(Context ctx) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true;
         return ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS)
             == PackageManager.PERMISSION_GRANTED;
     }
 
-    private static void startLiveService(Context ctx, Intent intent) {
-        String ticket = LiveUpdateService.updates.begin();
-        intent.putExtra(LiveUpdateService.EXTRA_TICKET, ticket);
+    private static boolean hasPostNotificationPermission(Context ctx) {
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                ctx.startForegroundService(intent);
-            } else {
-                ctx.startService(intent);
-            }
-            return;
-        } catch (Throwable ignored) {
-            try {
-                ctx.startService(intent);
-                return;
-            } catch (Throwable ignored2) {
-                // Background FGS/service launch restricted: post promoted Live Update directly via NotificationManager
-                if (LiveUpdateService.ACTION_UPDATE.equals(intent.getAction())) {
-                    LiveUpdateService.postDirectNotification(
-                        ctx, ticket,
-                        intent.getStringExtra(LiveUpdateService.EXTRA_PHASE),
-                        intent.getStringExtra(LiveUpdateService.EXTRA_CHIP),
-                        intent.getStringExtra(LiveUpdateService.EXTRA_TITLE),
-                        intent.getStringExtra(LiveUpdateService.EXTRA_DETAIL),
-                        intent.getStringExtra(LiveUpdateService.EXTRA_SESSION_TITLE),
-                        intent.getStringExtra(LiveUpdateService.EXTRA_MODEL_PROVIDER),
-                        intent.getStringExtra(LiveUpdateService.EXTRA_MODEL_ID),
-                        intent.getIntExtra(LiveUpdateService.EXTRA_CONTEXT_PERCENT, -1),
-                        intent.getStringExtra(LiveUpdateService.EXTRA_ACTIVE_TASK),
-                        intent.getStringExtra(LiveUpdateService.EXTRA_LIVE_ACTIVITY),
-                        intent.getStringArrayExtra(LiveUpdateService.EXTRA_TASK_LINES),
-                        intent.getIntExtra(LiveUpdateService.EXTRA_PROGRESS, -1),
-                        intent.getIntExtra(LiveUpdateService.EXTRA_TASK_COMPLETED, 0),
-                        intent.getIntExtra(LiveUpdateService.EXTRA_TASK_TOTAL, 0),
-                        intent.getLongExtra(LiveUpdateService.EXTRA_STARTED_AT, 0L)
-                    );
-                }
-            }
+            return hasRuntimePermission(ctx) && NotificationManagerCompat.from(ctx).areNotificationsEnabled()
+                && !channelBlocked(ctx);
+        } catch (RuntimeException unavailable) {
+            return false;
         }
+    }
+
+    private static boolean channelBlocked(Context ctx) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false;
+        try {
+            NotificationManager manager = ctx.getSystemService(NotificationManager.class);
+            if (manager == null) return true;
+            NotificationChannel channel = manager.getNotificationChannel(LiveUpdateService.CHANNEL_ID);
+            return channel != null && channel.getImportance() == NotificationManager.IMPORTANCE_NONE;
+        } catch (RuntimeException unavailable) {
+            return true;
+        }
+    }
+
+    private static boolean startLiveService(Context ctx, Intent intent) {
+        boolean queued = LiveUpdateService.updates.enqueue(Build.VERSION.SDK_INT >= Build.VERSION_CODES.O,
+            (ticket, foreground) -> {
+                intent.putExtra(LiveUpdateService.EXTRA_TICKET, ticket);
+                try {
+                    if (foreground && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        return ctx.startForegroundService(intent) != null;
+                    }
+                    return ctx.startService(intent) != null;
+                } catch (RuntimeException unavailable) {
+                    return false;
+                }
+            });
+        if (queued) return true;
+        // A multi-stage demo needs the service. Real work can still post a single card.
+        if (!LiveUpdateService.ACTION_UPDATE.equals(intent.getAction())) return false;
+        return LiveUpdateService.postDirectNotification(
+            ctx, LiveUpdateService.updates.begin(),
+            intent.getStringExtra(LiveUpdateService.EXTRA_PHASE),
+            intent.getStringExtra(LiveUpdateService.EXTRA_CHIP),
+            intent.getStringExtra(LiveUpdateService.EXTRA_TITLE),
+            intent.getStringExtra(LiveUpdateService.EXTRA_DETAIL),
+            intent.getStringExtra(LiveUpdateService.EXTRA_SESSION_TITLE),
+            intent.getStringExtra(LiveUpdateService.EXTRA_MODEL_PROVIDER),
+            intent.getStringExtra(LiveUpdateService.EXTRA_MODEL_ID),
+            intent.getIntExtra(LiveUpdateService.EXTRA_CONTEXT_PERCENT, -1),
+            intent.getStringExtra(LiveUpdateService.EXTRA_ACTIVE_TASK),
+            intent.getStringExtra(LiveUpdateService.EXTRA_LIVE_ACTIVITY),
+            intent.getStringArrayExtra(LiveUpdateService.EXTRA_TASK_LINES),
+            intent.getIntExtra(LiveUpdateService.EXTRA_PROGRESS, -1),
+            intent.getIntExtra(LiveUpdateService.EXTRA_TASK_COMPLETED, 0),
+            intent.getIntExtra(LiveUpdateService.EXTRA_TASK_TOTAL, 0),
+            intent.getLongExtra(LiveUpdateService.EXTRA_STARTED_AT, 0L)
+        );
     }
 
     private static void stopLiveService(Context ctx) {

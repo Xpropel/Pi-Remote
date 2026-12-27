@@ -9,8 +9,23 @@ import java.util.UUID;
 final class LiveUpdateOrder {
     enum Action { SHOW, IGNORE, STOP }
 
+    interface ServiceStart {
+        boolean start(String ticket, boolean foreground);
+    }
+
     private String latest;
     private boolean claimed;
+
+    /** A rejected preview must not retire a running task or its expiry.
+     * The asynchronous service can claim the intent after the enqueue returns. */
+    synchronized boolean enqueue(boolean tryForeground, ServiceStart starter) {
+        String ticket = UUID.randomUUID().toString();
+        boolean queued = tryForeground && starter.start(ticket, true);
+        if (!queued && !starter.start(ticket, false)) return false;
+        latest = ticket;
+        claimed = false;
+        return true;
+    }
 
     synchronized String begin() {
         // An intent surviving a process restart cannot match a fresh request.

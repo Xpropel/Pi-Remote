@@ -16,6 +16,55 @@ import org.junit.Test;
 
 /** Pure JVM tests. No Android runtime, permissions or lock screen needed. */
 public final class LiveUpdateOrderTest {
+    @Test public void deniedPreviewPreservesTheExistingCardAndExpiry() {
+        LiveUpdateOrder order = new LiveUpdateOrder();
+        String task = order.begin();
+        assertEquals(SHOW, order.claim(task));
+        List<String> attempts = new ArrayList<>();
+        assertFalse(order.enqueue(true, (ticket, foreground) -> {
+            attempts.add(ticket);
+            return false;
+        }));
+        assertEquals(2, attempts.size());
+        assertEquals(attempts.get(0), attempts.get(1));
+        assertEquals(IGNORE, order.claim(attempts.get(0)));
+        assertTrue(order.current(task));
+        order.ifCurrent(task, order::clear);
+        assertEquals(STOP, order.claim(task));
+    }
+
+    @Test public void serviceFallbackClaimsExactlyOnce() {
+        LiveUpdateOrder order = new LiveUpdateOrder();
+        List<String> accepted = new ArrayList<>();
+        assertTrue(order.enqueue(true, (ticket, foreground) -> {
+            if (foreground) return false;
+            accepted.add(ticket);
+            return true;
+        }));
+        assertEquals(1, accepted.size());
+        assertEquals(SHOW, order.claim(accepted.get(0)));
+        assertEquals(IGNORE, order.claim(accepted.get(0)));
+        order.clear();
+        assertEquals(STOP, order.claim(accepted.get(0)));
+    }
+
+    @Test public void ordinaryServiceOnOldAndroidIsAttemptedOnlyOnce() {
+        LiveUpdateOrder order = new LiveUpdateOrder();
+        List<Boolean> calls = new ArrayList<>();
+        assertFalse(order.enqueue(false, (ticket, foreground) -> {
+            calls.add(foreground);
+            return false;
+        }));
+        assertEquals(1, calls.size());
+        assertFalse(calls.get(0));
+        assertTrue(order.enqueue(true, (ticket, foreground) -> {
+            calls.add(foreground);
+            return true;
+        }));
+        assertEquals(2, calls.size());
+        assertTrue(calls.get(1));
+    }
+
     @Test public void signOutBeforeServiceCreationInvalidatesPendingIntent() {
         LiveUpdateOrder order = new LiveUpdateOrder();
         String delayed = order.begin();
