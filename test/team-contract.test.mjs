@@ -202,6 +202,13 @@ test("an independently routed HTTP client completes every team operation using t
   assert.equal(initial.bits, 0)
   const ticket = await call("renewProject", admin, p, { ...await guard(), projectRevision: 1 })
   assert.equal(ticket.version, project.version + 1)
+  for (const path of ["hosts/inspections", "hosts/confirmations"]) {
+    const lookup = openapi.paths[BASE + path].post
+    assert.equal(lookup["x-read-only"], true)
+    assert.equal(lookup["x-replayable"], false)
+    assert.match(lookup.description, /enrollment/)
+    assert.doesNotMatch(lookup.description, /messages|invitations/)
+  }
   const { operator } = await call("inspectHost", null, {}, { code: ticket.code })
   assert.equal(operator, member.name)
   const hostKey = issue("host", team.id)
@@ -210,7 +217,8 @@ test("an independently routed HTTP client completes every team operation using t
     grantOwner: true,
   })
   assert.deepEqual(Object.keys(enrolled), ["project"])
-  await call("confirmHost", null, {}, { ...p, key: hostKey })
+  const confirmation = await call("confirmHost", null, {}, { ...p, key: hostKey })
+  assert.deepEqual(await call("confirmHost", null, {}, { ...p, key: hostKey }), confirmation)
   const accepted = await call("device", admin, p)
   assert.equal(accepted.enrollmentVersion, ticket.version)
   assert.equal(accepted.project.enrolled, true)

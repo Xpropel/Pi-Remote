@@ -402,6 +402,8 @@ A new or withdrawn review can trigger `projects` for eligible home subscriptions
 
 Only a local, non-browser worker can call `hosts/` operations or open the worker channel. Requests with an Origin header are rejected. Verify the team via `GET service`, then call `POST hosts/inspections` with `code`. Show the returned `operator`, project, device, team, snapshot names, approval policy and proposed initial grant to the device owner.
 
+Both `POST hosts/inspections` and `POST hosts/confirmations` have `x-read-only` set to `true`. Their request bodies keep private inputs out of URLs. Repeating either lookup does not consume a code or change enrollment.
+
 After local confirmation, generate a `pth1` host key and persist it in a private staging file. Send `POST hosts/enrollments` with `projectId`, `code`, `hostKey`, `approval`, `grantOwner` and `files`. A true `grantOwner` grants all rights and assigns the requesting administrator as contact. The local operator can decline that initial grant. If the response is lost, verify the staged key via `POST hosts/confirmations` with `projectId` and `key` before retrying enrollment.
 
 The CLI’s `enroll --resume` checks the private record and original origin before connecting. It checks `GET service` for the expected team before sending the host key. A successful confirmation must return the original project ID. Revalidate the local directory and staged record before activation. A confirmation alone cannot grant access, consume a code, submit snapshots or rebind a project.

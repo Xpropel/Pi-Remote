@@ -155,15 +155,21 @@ export const operations = {
     object({ ...projectGuard, proof: credential }), enrollment),
   removeProject: action("DELETE", "admin/projects/{projectId}", "admin", object(projectGuard), empty),
 
-  inspectHost: action("POST", "hosts/inspections", "operator", object({ code: credential }),
-    object({ project, operator: name })),
+  inspectHost: {
+    ...action("POST", "hosts/inspections", "operator", object({ code: credential }),
+      object({ project, operator: name })),
+    readOnly: true as const,
+  },
   enrollHost: action("POST", "hosts/enrollments", "operator", object({
     projectId: id, code: credential, approval: bool, hostKey: credential,
     files: sharedFiles,
     grantOwner: bool,
   }), object({ project })),
-  confirmHost: action("POST", "hosts/confirmations", "operator", object({ projectId: id, key: credential }),
-    object({ projectId: id })),
+  confirmHost: {
+    ...action("POST", "hosts/confirmations", "operator", object({ projectId: id, key: credential }),
+      object({ projectId: id })),
+    readOnly: true as const,
+  },
   hostSnapshots: read("hosts/{projectId}/snapshots", "host", snapshotInventory),
   publishSnapshots: action("PUT", "hosts/{projectId}/snapshots", "host", object({
     projectRevision: revision, snapshotRevision: id, files: sharedFiles,

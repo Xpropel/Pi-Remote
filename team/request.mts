@@ -1,6 +1,6 @@
 // Server-only request types. The browser and the server use the same
 // path, query, body and response declarations in protocol/contract.mts.
-import type { Body, MemberOperation, Operation, Params, Query, Result, operations } from "./protocol/contract.mjs"
+import type { Body, MemberOperation, Mutation, Operation, Params, Query, Result, operations } from "./protocol/contract.mjs"
 import type { Member } from "./protocol/models.mjs"
 import type { TeamLive } from "./live.js"
 import type { TeamStore } from "./jobs.js"
@@ -48,4 +48,6 @@ export type Input<K extends Operation> = Shared & Identity<K> & {
 }
 
 export type Handlers = { [K in Operation]: (input: Input<K>) => Result<K> }
-export type Notifications = { [K in Operation]?: (input: Input<K>, data: Result<K>) => void }
+type Notification<K extends Operation> = (input: Input<K>, data: Result<K>) => void
+export type MutationNotifications = { [K in Mutation]: Notification<K> }
+export type Notifications = { [K in Operation]?: Notification<K> }

@@ -23,6 +23,7 @@ export type History = {
 export type Resource<T> = { key: string; read: (signal: AbortSignal, previous?: T) => Promise<T> }
 export type ViewerMutation = Exclude<Extract<Mutation, MemberOperation>, "logout">
 type ViewerRead = Extract<ReadOperation, MemberOperation>
+type ViewerBodyRead = Extract<BodyRead, MemberOperation>
 
 // A team profile contains only an address. Never restore a credential on a
 // shared phone or let a pasted link introduce a path, query or user info.
@@ -239,7 +240,7 @@ export class TeamClient {
   write<K extends ViewerMutation>(operation: K, params: Params<K>, body: Body<K>, signal?: AbortSignal) {
     return this.exchange(operation, params, {}, body, signal)
   }
-  private async exchange<K extends ViewerRead | ViewerMutation | BodyRead>(
+  private async exchange<K extends ViewerRead | ViewerMutation | ViewerBodyRead>(
     operation: K, params: Params<K>, query: QueryValues, body: Body<K> | undefined, signal?: AbortSignal,
   ): Promise<Result<K>> {
     const timer = new AbortController()

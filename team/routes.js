@@ -113,7 +113,7 @@ function taskList({ store, actor, params, query, operation }) {
  * and result of its own operation, and a replay never broadcasts twice.
  * @type {import("./request.mjs").Notifications}
  */
-const notifications = {
+const notifications = /** @satisfies {import("./request.mjs").MutationNotifications} */ ({
   login({ live, outcome }, data) {
     live.coverageChanged(data.member.id, outcome.reviewCoverage);
     live.sessionsChanged(data.member.id, outcome.activated);
@@ -157,7 +157,7 @@ const notifications = {
     } else live.change(job.project, "tasks", { member: job.member, review: job.state === "approval" });
     live.pump(job.project);
   },
-};
+});
 
 /**
  * resolve() already checks paths and queries. Requests only reach this
