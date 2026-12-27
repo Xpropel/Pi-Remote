@@ -69,6 +69,12 @@ cp "$archive" "$REMOTE_HOME/\${dest#*:}"
 if [ "\${FAULT:-}" = upload ]; then printf bad >>"$REMOTE_HOME/\${dest#*:}"; fi`);
   tool("id", 'case "\${1:-}" in -u|-g) echo 1000;; *) echo pi-remote;; esac');
   tool("chown", 'exit 0');
+  tool("cp", `
+if [ "$FAULT" = unit-copy ] && [ "$1" = -p ] && [ "$2" = "$PI_REMOTE_UNIT_FILE" ]; then
+  printf incomplete >"$3"
+  exit 1
+fi
+exec /bin/cp "$@"`);
   tool("sleep", 'exit 0');
   tool("systemctl", `
 echo "systemctl $*" >>"$CALLS"
@@ -271,6 +277,61 @@ for (const fault of ["restart", "verify"]) {
     }
   });
 }
+
+for (const unitSaved of [false, true]) {
+  test("retrying an interrupted relay swap retains private settings and the original unit, saved " + unitSaved, { skip: !linux }, t => {
+    const h = lab(t);
+    const previous = join(h.app, "relay.cur");
+    fs.renameSync(join(h.app, "relay"), previous);
+    fs.chmodSync(previous, 0o700);
+    if (unitSaved) {
+      fs.copyFileSync(h.unit, join(previous, ".previous-service"));
+      fs.writeFileSync(h.unit, "[Service]\nDescription=unconfirmed\n");
+    }
+    const updated = h.run(false);
+    assert.equal(updated.status, 0, updated.output);
+    assert.equal(h.read(join(h.app, "relay/config.json")), JSON.stringify({ serverName: "existing" }));
+    assert.equal(fs.existsSync(join(h.app, "relay/.previous-service")), false);
+    assert.equal(fs.existsSync(join(h.app, "relay/api/obsolete.js")), false);
+    const rollback = h.run(false, { rollback: true });
+    assert.equal(rollback.status, 0, rollback.output);
+    h.original();
+  });
+}
+
+test("a partial unit backup cannot replace the last working service on rollback", { skip: !linux }, t => {
+  const h = lab(t);
+  const result = h.run(false, { fault: "unit-copy" });
+  assert.notEqual(result.status, 0);
+  assert.doesNotMatch(result.output, /DONE/);
+  h.original();
+});
+
+test("recovery never follows a linked configuration from an interrupted relay swap", { skip: !linux }, t => {
+  const h = lab(t);
+  const previous = join(h.app, "relay.cur");
+  fs.renameSync(join(h.app, "relay"), previous);
+  fs.unlinkSync(join(previous, "config.json"));
+  fs.symlinkSync(join(h.source, "relay/extra.js"), join(previous, "config.json"));
+  const result = h.run(false);
+  assert.notEqual(result.status, 0);
+  assert.match(result.output, /linked_configuration/);
+  assert.doesNotMatch(h.read(h.calls), /scp|systemctl/);
+  assert.equal(h.read(join(previous, "server.js")), "previous");
+});
+
+test("an incomplete recovery directory cannot displace the last working relay", { skip: !linux }, t => {
+  const h = lab(t);
+  const dir = join(h.app, "relay.cur");
+  fs.mkdirSync(dir);
+  fs.writeFileSync(join(dir, "operator-note"), "keep");
+  const result = h.run(false);
+  assert.notEqual(result.status, 0);
+  assert.match(result.output, /no_recovery_copy/);
+  assert.doesNotMatch(h.read(h.calls), /scp|systemctl/);
+  assert.equal(h.read(join(dir, "operator-note")), "keep");
+  h.original();
+});
 
 test("concurrent installs cannot change a running deployment or rotate its rollback copy", { skip: !linux }, t => {
   const h = lab(t);

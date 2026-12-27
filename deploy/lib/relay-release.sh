@@ -16,6 +16,19 @@ restore_on_failure=0
 
 fail() { printf 'FAIL %s\n' "$1" >&2; exit 1; }
 
+check_configuration() {
+  local item
+  for item in "$@"; do
+    [ ! -L "$item" ] || fail linked_configuration
+    if [ -e "$item" ]; then [ -f "$item" ] && [ -r "$item" ] || fail unreadable_configuration; fi
+  done
+}
+
+check_recovery_copy() {
+  [ -d "$1" ] && [ -f "$1/server.js" ] && [ -s "$1/server.js" ] && [ ! -L "$1/server.js" ] || fail no_recovery_copy
+  check_configuration "$1/config.json" "$1/.previous-service"
+}
+
 check_host() {
   [ -d "$app" ] && [ ! -L "$app" ] || fail missing_app_directory
   cd "$app"
@@ -23,10 +36,8 @@ check_host() {
     [ ! -L "$item" ] || fail data_symlink
     if [ -e "$item" ]; then [ -d "$item" ] || fail unexpected_file; fi
   done
-  for item in "$unit" "$envfile" "$dropin" relay/config.json package.json; do
-    [ ! -L "$item" ] || fail linked_configuration
-    if [ -e "$item" ]; then [ -f "$item" ] && [ -r "$item" ] || fail unreadable_configuration; fi
-  done
+  check_configuration "$unit" "$envfile" "$dropin" relay/config.json package.json
+  if [ -d relay.cur ]; then check_recovery_copy relay.cur; fi
   if [ -f "$unit" ] && grep -Eiq '^[[:space:]]*Environment[[:space:]]*=.*PI_REMOTE_(LOCAL|VIEWER|ADMIN)_TOKEN[[:space:]]*=' "$unit"; then
     fail unit_contains_token
   fi
@@ -41,6 +52,15 @@ install_unit() {
   install -m 644 "$1" "$unit_temp"
   mv -f "$unit_temp" "$unit"
   unit_temp=
+}
+
+# A partial copy must never be installed over the working service during
+# automatic recovery. The staging directory and relay.cur share a volume.
+backup_unit() {
+  if [ -f "$unit" ]; then
+    cp -p "$unit" "$staging/previous-service"
+    mv -fT "$staging/previous-service" relay.cur/.previous-service
+  fi
 }
 
 # Only staged release code is safe to make readable. Unrelated files at
@@ -98,9 +118,12 @@ check_release() {
   prepare_code "$source"
   echo "OK checksum_and_runtime"
   # Preserve local configuration, never a removed executable or API tree.
-  if [ -d relay ]; then
-    local item name
-    for item in relay/* relay/.[!.]*; do
+  # An interrupted swap may have moved the original out of the way
+  # without installing its successor. Do not start on default settings.
+  local item name settings=relay
+  if [ ! -d relay ] && [ -d relay.cur ]; then settings=relay.cur; fi
+  if [ -d "$settings" ]; then
+    for item in "$settings"/* "$settings"/.[!.]*; do
       [ -e "$item" ] || continue
       name=${item##*/}
       case "$name" in *.js|*.cjs|*.mjs|*.mts|protocol.json|api|store|node_modules|.previous-service|.no-service) continue ;; esac
@@ -252,7 +275,7 @@ verify_release() (
 restore_release() {
   local src=relay.prev
   if [ -d relay.cur ]; then src=relay.cur; fi
-  [ -d "$src" ] && [ -f "$src/server.js" ] || fail no_recovery_copy
+  check_recovery_copy "$src"
   local candidate
   candidate=$(mktemp -d "$app/.relay-restore.XXXXXXXX")
   cp -a "$src/." "$candidate/"
@@ -329,6 +352,8 @@ check_release "$3"
 mkdir -p data/accounts data/rooms logs
 if [ -d relay.cur ]; then
   # A previous run did not confirm its restart. Preserve its known good copy.
+  chmod 700 relay.cur
+  if [ ! -d relay ] && [ ! -e relay.cur/.previous-service ]; then backup_unit; fi
   rm -rf relay.failed
   if [ -d relay ]; then mv relay relay.failed; chmod 700 relay.failed; fi
   restore_on_failure=1
@@ -336,9 +361,7 @@ elif [ -d relay ]; then
   mv relay relay.cur
   restore_on_failure=1
   chmod 700 relay.cur
-  if [ -f "$unit" ]; then
-    cp -p "$unit" relay.cur/.previous-service
-  fi
+  backup_unit
 fi
 mv "$staging/relay" relay
 install_unit "$staging/pi-remote.service"
