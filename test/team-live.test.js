@@ -649,6 +649,7 @@ test("one member reset refreshes each eligible home and project subscription onc
   const contact = await f.login(user.key);
   const reader = await participant(f, b, "Reader", 1);
   const reviewer = await participant(f, c, "Reviewer", 35);
+  const readOnly = await participant(f, c, "Read without reviews", 1);
   const hidden = await f.member("No grants");
   for (const project of [a, b, c]) {
     if (project !== c) await f.owner.call("admin/projects/" + project.id, {
@@ -667,14 +668,30 @@ test("one member reset refreshes each eligible home and project subscription onc
     };
   };
   const home = await watch(f.owner), details = await watch(f.owner, a.id);
-  const ownerOnly = await watch(reader), reviewsOnly = await watch(reviewer), none = await watch(hidden);
+  const ownerOnly = await watch(reader), reviewsOnly = await watch(reviewer);
+  const noApproval = await watch(readOnly), none = await watch(hidden);
+  const revoked = await f.connect(contact.session);
+  await revoked.watch();
+  let homeChecks = 0;
+  const deliver = TeamLive.prototype.deliver;
+  t.mock.method(TeamLive.prototype, "deliver", function (project, interested, publish) {
+    return deliver.call(this, project, peer => {
+      const selected = interested(peer);
+      if (selected && project && !peer.project) homeChecks++;
+      return selected;
+    }, publish);
+  });
   await f.owner.call("admin/members/" + id + "/invitations", await f.owner.guard(id));
 
+  assert.equal(homeChecks, 3);
   assert.deepEqual(await home(), ["projects"]);
   assert.deepEqual(await details(), ["project", "tasks"]);
   assert.deepEqual(await ownerOnly(), ["projects"]);
   assert.deepEqual(await reviewsOnly(), ["projects"]);
+  assert.deepEqual(await noApproval(), []);
   assert.deepEqual(await none(), []);
+  assert.equal(await revoked.closed, 4001);
+  assert.deepEqual(revoked.frames, []);
   const after = await f.owner.call("projects/" + a.id);
   assert.equal(after.project.owner, null);
   assert.equal(after.project.reviewerAvailable, false);

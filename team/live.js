@@ -2,7 +2,7 @@
 
 const { WebSocket, WebSocketServer } = require("ws");
 const { check, TeamError, permits } = require("./access");
-const { hasTeamCredential, limits, VERSION } = require("./protocol/models.mjs");
+const { hasTeamCredential, limits, required, VERSION } = require("./protocol/models.mjs");
 const {
   viewerHello, workerHello, viewerAuth, workerAuth, viewerReady, workerReady, subscribe,
   viewerEvent, workerEvent, workerProgress, progressData, progressRecipient, claim, result,
@@ -296,15 +296,46 @@ class TeamLive {
     }
   }
 
+  // A member change can withdraw approvals or contacts across many
+  // projects. For each home screen pick one potentially relevant grant.
+  // The normal delivery path still rechecks the login and exact grant.
+  // Mark all examined homes handled, even those without a matching grant.
+  memberHomes(owners, affected) {
+    const homes = new Set();
+    if (!this.viewers.size || owners.size + affected.length < 2) return homes;
+    const changed = new Set(owners);
+    for (const job of affected) if (job.state === "approval") changed.add(job.project);
+    if (changed.size < 2) return homes;
+    const members = new Set();
+    for (const peer of this.viewers) {
+      if (!peer.watchId || peer.project || peer.administration || peer.socket.readyState !== WebSocket.OPEN) continue;
+      homes.add(peer);
+      members.add(peer.member);
+    }
+    if (!homes.size) return homes;
+    const rows = this.store.db.all(`SELECT ids.value AS member, (
+        SELECT g.project FROM grants g WHERE g.member=ids.value AND g.project IN (SELECT value FROM json_each(?))
+          AND ((g.bits&${required.approve})=${required.approve} OR g.project IN (SELECT value FROM json_each(?))) LIMIT 1
+      ) AS project FROM json_each(?) ids`, JSON.stringify([...changed]), JSON.stringify([...owners]), JSON.stringify([...members]));
+    const targets = new Map(rows.map(row => [row.member, row.project]));
+    for (const project of new Set(targets.values())) {
+      if (!project) continue;
+      const right = owners.has(project) ? "view" : "approve";
+      this.deliver(project, peer => homes.has(peer) && targets.get(peer.member) === project, (peer, actor) => {
+        if (permits(actor.bits, right)) event(peer, { type: "change", resource: "projects" });
+      });
+    }
+    return homes;
+  }
+
   memberChanged(member, { affected, clearedOwners, reviewCoverage }) {
     this.deliver(null, peer => peer.member === member, () => {});
     this.admin("directory");
-    // A single edit can clear many contacts and pending reviews. Each
-    // eligible home screen needs one refresh of the whole project list.
-    const refreshedHomes = new Set();
-    for (const project of clearedOwners) this.metadata(project, { admin: false, refreshedHomes });
+    const owners = new Set(clearedOwners);
+    const refreshedHomes = this.memberHomes(owners, affected);
+    for (const project of owners) this.metadata(project, { admin: false, refreshedHomes });
     // Project metadata already includes the current reviewer availability.
-    this.coverageChanged(member, clearedOwners.length ? reviewCoverage.difference(new Set(clearedOwners)) : reviewCoverage);
+    this.coverageChanged(member, owners.size ? reviewCoverage.difference(owners) : reviewCoverage);
     this.affected(affected, refreshedHomes);
     for (const project of new Set(affected.map(job => job.project))) this.pump(project);
   }
