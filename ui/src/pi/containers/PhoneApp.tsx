@@ -2,7 +2,7 @@ import { useContext, useEffect, useMemo, useRef, useState, type CSSProperties } 
 import type { PiTheme } from "@/components/pi/shared/viewport"
 import { MenuItem, MenuSurface } from "@/components/kit"
 import { File, GitCompareArrows, SquareTerminal, Terminal } from "@/components/kit/icons"
-import { changesOfSessionCached, createChangesCache } from "@/components/pi/composer/sessionChanges"
+import { changeTotalsOf, createChangesCache } from "@/components/pi/composer/sessionChanges"
 import { MobileInboxPage, MobileNavShell, PI_MOBILE_METRICS, useMobileSidebarData, type MobileInboxGroup } from "@/pi/mobile"
 import { PI_SIDEBAR_COPY, type PiSidebarActions, type PiSidebarSession } from "@/pi/sidebar"
 import { useNow } from "@/pi/hooks/useNow"
@@ -136,7 +136,7 @@ function PhonePaneSwitcherSheet({ relay, ui, act }: PiContainerProps) {
   // the transcript and rebuilding file rows on every streamed update.
   const [changesCache] = useState(createChangesCache)
   const items = visible && relay.roomId ? relay.transcript.items : null
-  const changes = useMemo(() => items && changesOfSessionCached(items, changesCache), [items, changesCache])
+  const changes = useMemo(() => items && changeTotalsOf(items, changesCache), [items, changesCache])
   if (!visible) return null
   const showShell = shellAccessOf(relay).available
   const runningTerminals = relay.terminalItems.filter((t) => t.state === "running").length

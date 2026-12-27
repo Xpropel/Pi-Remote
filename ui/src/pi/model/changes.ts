@@ -2,7 +2,7 @@
  * Data for the Changes view (design §3.4 changes-pane, §1.7 changes pill, §10). Pure functions, directly loadable with node --test.
  * Derived solely from this session edit / write tool records, not git status (header copy explains this). Tool calls without derivable diffs are omitted.
  */
-import type { Item } from "../../relay/transcript.ts"
+import type { Block, Item } from "../../relay/transcript.ts"
 import { diffRowsFromEdit, type PiDiffLine } from "./diffRows.ts"
 
 /** truncated: at least one edit patch was truncated (G5, 200k-char cap), so counts are lower bounds */
@@ -11,9 +11,25 @@ export type PiSessionChanges = { files: PiChangedFile[]; added: number; removed:
 
 const EDIT_TOOLS = new Set(["edit", "write", "multi_edit"])
 
-function pathOf(input: Record<string, unknown> | undefined): string | null {
-  const p = input?.path ?? input?.file_path
-  return typeof p === "string" && p ? p : null
+export type EditTool = Extract<Block, { kind: "tool" }>
+export type VisitEdit = (path: string, tool: EditTool) => void
+
+/** Summary counters and the detail pane must agree on which edits count.
+ * Only the detail pane needs first-touch information, including reads or
+ * attempts that did not ultimately produce a patch. */
+export function visitSessionEdits(item: Item, visit: VisitEdit, firstWrite?: Map<string, boolean>) {
+  if (item.kind !== "assistant") return
+  for (const block of item.blocks) {
+    if (block.kind !== "tool") continue
+    const path = block.input?.path ?? block.input?.file_path
+    if (typeof path !== "string" || !path) continue
+    const name = block.name.trim().toLowerCase()
+    const edit = EDIT_TOOLS.has(name)
+    if (firstWrite && (edit || name === "read" || name === "read_file") && !firstWrite.has(path)) {
+      firstWrite.set(path, name === "write")
+    }
+    if (edit && block.state === "output-available") visit(path, block)
+  }
 }
 
 /**
@@ -24,24 +40,18 @@ function pathOf(input: Record<string, unknown> | undefined): string | null {
 export function changesOfSession(items: readonly Item[] | null | undefined): PiSessionChanges | null {
   if (!items) return null
   const byPath = new Map<string, PiChangedFile>()
-  for (const item of items) {
-    if (item.kind !== "assistant") continue
-    for (const block of item.blocks) {
-      if (block.kind !== "tool" || block.state !== "output-available") continue
-      if (!EDIT_TOOLS.has(block.name.trim().toLowerCase())) continue
-      const path = pathOf(block.input)
-      if (!path) continue
-      const diff = diffRowsFromEdit(block.input, block)
-      if (!diff) continue
-      const file = byPath.get(path) ?? { path, added: 0, removed: 0, rows: [], edits: 0 }
-      file.added += diff.added
-      file.removed += diff.removed
-      for (const row of diff.rows) file.rows.push(row)
-      file.edits++
-      if (diff.truncated) file.truncated = true
-      byPath.set(path, file)
-    }
+  const append: VisitEdit = (path, block) => {
+    const diff = diffRowsFromEdit(block.input, block)
+    if (!diff) return
+    const file = byPath.get(path) ?? { path, added: 0, removed: 0, rows: [], edits: 0 }
+    file.added += diff.added
+    file.removed += diff.removed
+    for (const row of diff.rows) file.rows.push(row)
+    file.edits++
+    if (diff.truncated) file.truncated = true
+    byPath.set(path, file)
   }
+  for (const item of items) visitSessionEdits(item, append)
   if (byPath.size === 0) return null
   const files = [...byPath.values()]
   return { files, added: files.reduce((s, f) => s + f.added, 0), removed: files.reduce((s, f) => s + f.removed, 0) }

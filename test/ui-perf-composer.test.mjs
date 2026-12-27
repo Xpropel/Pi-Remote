@@ -6,7 +6,7 @@ import assert from "node:assert/strict"
 import fs from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
-import { changesOfSessionCached, createChangesCache, PI_CHANGES_CACHE_MAX } from "../ui/src/components/pi/composer/sessionChanges.ts"
+import { changeTotalsOf, createChangesCache } from "../ui/src/components/pi/composer/sessionChanges.ts"
 import { createSendNowLock, queueEditInvalidationOf } from "../ui/src/components/pi/composer/queueGuard.ts"
 import { changesOfSession } from "../ui/src/pi/model/changes.ts"
 import { changesViewOf } from "../ui/src/pi/model/changesView.ts"
@@ -63,29 +63,37 @@ const CORPUS = [
   ],
 ]
 
-const call = (items) => changesOfSessionCached(items, createChangesCache())
+const call = (items) => changeTotalsOf(items, createChangesCache())
+const totalsOf = items => {
+  const full = changesOfSession(items)
+  return full && { added: full.added, removed: full.removed }
+}
 
 describe("M-2: change counts match changesOfSession (incremental cache preserves results)", () => {
   for (const [index, items] of CORPUS.entries()) {
-    test(`corpus #${index}: changesOfSessionCached === changesOfSession`, () => {
-      assert.deepEqual(call(items), changesOfSession(items))
+    test(`corpus #${index}: rail counts match the full change list and the pane`, () => {
+      const totals = totalsOf(items)
+      const view = changesViewOf(items)
+      assert.deepEqual(call(items), totals)
+      assert.deepEqual(view && { added: view.added, removed: view.removed }, totals)
     })
   }
 
-  test("returns null when there are no changes (tray changes pill hidden)", () => {
+  test("returns null only for no changes, including an empty history", () => {
     assert.equal(call([user("u1")]), null)
     assert.equal(call([]), null)
     assert.equal(call(null), null)
+    assert.deepEqual(call([assistant("zero", [tool("write", { path: "empty", content: "" })])]), { added: 0, removed: 0 })
   })
 
   test("recomputing identical items hits cache without re-running diff", () => {
     const items = [assistant("a1", [tool("edit", { path: "src/a.ts" }, { patch: PATCH })])]
     const cache = createChangesCache()
-    const first = changesOfSessionCached(items, cache)
+    const first = changeTotalsOf(items, cache)
     const computes = cache.computes
     const hits = cache.hits
     assert.ok(computes >= 1)
-    const second = changesOfSessionCached(items, cache)
+    const second = changeTotalsOf(items, cache)
     assert.deepEqual(second, first)
     assert.equal(cache.computes, computes, "diff was not recomputed")
     assert.ok(cache.hits > hits)
@@ -99,28 +107,30 @@ describe("M-2: change counts match changesOfSession (incremental cache preserves
     for (let frame = 0; frame < 20; frame += 1) {
       const live = assistant("a2", [{ kind: "text", text: "x".repeat(100 + frame) }])
       const items = [settled, live]
-      changesOfSessionCached(items, cache)
+      changeTotalsOf(items, cache)
       if (frame === 0) computes = cache.computes
       else assert.equal(cache.computes, computes, `frame ${frame} must not recompute settled edit diff`)
     }
     // Matches full derivation (trailing message has no edit blocks)
     assert.deepEqual(
-      changesOfSessionCached([settled, assistant("a2", [{ kind: "text", text: "x" }])], cache),
-      changesOfSession([settled, assistant("a2", [{ kind: "text", text: "x" }])]),
+      changeTotalsOf([settled, assistant("a2", [{ kind: "text", text: "x" }])], cache),
+      totalsOf([settled, assistant("a2", [{ kind: "text", text: "x" }])]),
     )
   })
 
   test("late-arriving patch (same tool id, args first then patch) changes signature and replaces result", () => {
     const cache = createChangesCache()
     const input = { path: "src/a.ts", oldText: "a", newText: "b" }
-    const before = [assistant("a1", [tool("edit", input)])]
-    const argsDiff = changesOfSessionCached(before, cache)
-    assert.deepEqual(argsDiff, changesOfSession(before))
-    assert.equal(argsDiff.files[0].rows[0].n, null, "args-derived diff has no file line numbers")
-    const after = [assistant("a1", [tool("edit", input, { patch: PATCH })])]
-    const patchDiff = changesOfSessionCached(after, cache)
-    assert.deepEqual(patchDiff, changesOfSession(after))
-    assert.notDeepEqual(patchDiff, argsDiff, "switches to patch result once patch arrives")
+    const block = tool("edit", input)
+    const before = [assistant("a1", [block])]
+    const argsDiff = changeTotalsOf(before, cache)
+    assert.deepEqual(argsDiff, totalsOf(before))
+    assert.equal(changesOfSession(before).files[0].rows[0].n, null, "args-derived diff has no file line numbers")
+    const after = [assistant("a1", [{ ...block, patch: PATCH }])]
+    const patchDiff = changeTotalsOf(after, cache)
+    assert.deepEqual(patchDiff, totalsOf(after))
+    assert.equal(cache.computes, 2)
+    assert.equal(changesOfSession(after).files[0].rows[0].n, 1, "patch restores real file line numbers")
   })
 
   test("a corrected patch with the same length and tool identity replaces prior counts", () => {
@@ -129,8 +139,8 @@ describe("M-2: change counts match changesOfSession (incremental cache preserves
     const block = tool("edit", input, { patch: "@@ -1 +1 @@\n-a\n+b" })
     const corrected = { ...block, patch: "@@ -1 +1 @@\n a\n b" }
     assert.equal(block.patch.length, corrected.patch.length)
-    const before = changesOfSessionCached([assistant("r", [block])], cache)
-    const after = changesOfSessionCached([assistant("r", [corrected])], cache)
+    const before = changeTotalsOf([assistant("r", [block])], cache)
+    const after = changeTotalsOf([assistant("r", [corrected])], cache)
     assert.equal(before.added, 1)
     assert.equal(before.removed, 1)
     assert.equal(after.added, 0)
@@ -152,13 +162,29 @@ describe("M-2: change counts match changesOfSession (incremental cache preserves
     assert.equal(deletion.rows.at(-1).kind, "del")
   })
 
-  test("cache cap: exceeding PI_CHANGES_CACHE_MAX clears cache without changing results", () => {
-    assert.ok(PI_CHANGES_CACHE_MAX > 0)
-    const items = [assistant("a1", [tool("edit", { path: "src/a.ts" }, { patch: PATCH })])]
+  test("a long history keeps settled edits warm while the latest assistant is rebuilt", () => {
     const cache = createChangesCache()
-    for (let i = 0; i < PI_CHANGES_CACHE_MAX - 1; i += 1) cache.blocks.set(`filler-${i}`, { sig: "x", diff: null })
-    changesOfSessionCached(items, cache)
-    assert.deepEqual(changesOfSessionCached(items, cache), changesOfSession(items))
+    const history = Array.from({ length: 2200 }, (_, i) =>
+      assistant("row" + i, [tool("write", { path: "file" + i % 28, content: "A\nB" })]))
+    for (let i = 0; i < 3; i++) {
+      const latest = assistant("end", [...history.at(-1).blocks, { kind: "text", text: "answer".repeat(i) }])
+      const view = changeTotalsOf([...history.slice(0, -1), latest], cache)
+      assert.equal(view.added, 4400)
+      assert.equal(cache.computes, history.length)
+    }
+  })
+
+  test("cached counters retain neither private rows nor tool IDs from a different session", () => {
+    const cache = createChangesCache()
+    const block = tool("write", { path: "private", content: "One line" })
+    const row = assistant("a1", [block])
+    assert.deepEqual(changeTotalsOf([row], cache), { added: 1, removed: 0 })
+    assert.ok(cache.items instanceof WeakMap)
+    assert.ok(cache.blocks instanceof WeakMap)
+    assert.deepEqual(cache.items.get(row), { added: 1, removed: 0 })
+    assert.deepEqual(cache.blocks.get(block), { added: 1, removed: 0 })
+    const other = { ...block, input: { path: "replacement", content: "New\nContent" } }
+    assert.deepEqual(changeTotalsOf([assistant("a1", [other])], cache), { added: 2, removed: 0 })
   })
 })
 
@@ -216,9 +242,9 @@ describe("source contract: M-2 wiring and M-6 row behavior", () => {
   test("only the visible change counters derive edits, never the message composer", () => {
     const pane = code(read("ui/src/pi/containers/PaneContainer.tsx"))
     const phone = code(read("ui/src/pi/containers/PhoneApp.tsx"))
-    assert.doesNotMatch(composer, /changesOfSession|createChangesCache/)
-    assert.match(pane, /changesOfSessionCached\(items, changesCache\)/)
-    assert.match(phone, /items && changesOfSessionCached\(items, changesCache\)/)
+    assert.doesNotMatch(composer, /changeTotalsOf|changesOfSession|createChangesCache/)
+    assert.match(pane, /changeTotalsOf\(items, changesCache\)/)
+    assert.match(phone, /items && changeTotalsOf\(items, changesCache\)/)
   })
 
   test("@ candidates scan history only when draft contains @ (no full scan per streaming frame)", () => {

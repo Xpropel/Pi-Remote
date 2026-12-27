@@ -4,7 +4,7 @@ import { fileKindOf } from "@/components/kit/diff/shared"
 import { InlineLink } from "@/components/kit"
 import { cn } from "@/lib/utils"
 import { piCopyText } from "@/components/pi/conversation/clipboard"
-import { changesOfSessionCached, createChangesCache } from "@/components/pi/composer/sessionChanges"
+import { changeTotalsOf, createChangesCache } from "@/components/pi/composer/sessionChanges"
 import { PiChangesPane, type PiChangedFile } from "@/components/pi/conversation/PiChangesPane"
 import { PiFileLoading, PiFileOpenRow, PiFilePane, PiFileToolbar } from "@/components/pi/conversation/PiFilePane"
 import { PiPaneRail, PiPaneTabs, PiPaneTitle, type PiPaneKind } from "@/components/pi/conversation/PiPaneTabs"
@@ -53,12 +53,16 @@ export function PaneContainer(props: PiContainerProps) {
   const mountedShellKey = view === "shell" || openedShell === shellKey ? shellKey : null
   if (openedShell !== mountedShellKey) setOpenedShell(mountedShellKey)
 
-  const changes = useMemo(() => changesViewOf(items), [items])
+  // The inactive Changes tab needs only its count. Defer file rows,
+  // hunk separators and line folding until that tab is actually visible.
+  const [counts] = useState(createChangesCache)
+  const changes = useMemo(() => view === "changes" ? changesViewOf(items) : null, [view, items])
+  const summary = useMemo(() => view === "changes" ? changes : changeTotalsOf(items, counts), [view, changes, items, counts])
   const files = useMemo<PiChangedFile[]>(
     () => (changes?.files ?? []).map((f) => ({ path: f.path, added: f.added, removed: f.removed, isNew: f.isNew, edits: f.edits, rows: f.rows.map(kitRow), truncated: f.truncated })),
     [changes],
   )
-  const total = { added: changes?.added ?? 0, removed: changes?.removed ?? 0 }
+  const total = { added: summary?.added ?? 0, removed: summary?.removed ?? 0 }
 
   // Terminal view = commands run in this session: transcript command cards in order, using live entries when present (not evicted by retention, unlike tray "Terminal N")
   const busy = relay.busy
@@ -254,8 +258,8 @@ export function PaneRailContainer(props: PiContainerProps) {
   const { relay, ui, act } = props
   const items: Item[] = relay.roomId ? relay.transcript.items : EMPTY_ITEMS
   const [changesCache] = useState(createChangesCache)
-  const changes = useMemo(() => changesOfSessionCached(items, changesCache), [items, changesCache])
-  const hasChanges = changes != null && changes.files.length > 0
+  const changes = useMemo(() => changeTotalsOf(items, changesCache), [items, changesCache])
+  const hasChanges = changes !== null
   const showShell = shellAccessOf(relay).available
   const terminalRunning =
     relay.authed &&
@@ -266,7 +270,7 @@ export function PaneRailContainer(props: PiContainerProps) {
   return (
     <PiPaneRail
       hasChanges={hasChanges}
-      changesStat={hasChanges ? { added: changes.added, removed: changes.removed } : undefined}
+      changesStat={changes ?? undefined}
       terminalRunning={terminalRunning}
       showShell={showShell}
       fileName={railFilePath ? piBaseName(railFilePath) : undefined}
