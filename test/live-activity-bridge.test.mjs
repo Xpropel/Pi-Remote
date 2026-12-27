@@ -14,6 +14,7 @@ import {
 const sent = []
 let permission
 let update
+let previewResult
 let requests = 0
 const original = { androidBridge: globalThis.androidBridge, Capacitor: globalThis.Capacitor }
 before(() => {
@@ -31,6 +32,7 @@ before(() => {
       }
       sent.push([method, args])
       if (method === "update" && update) return update
+      if (method === "runDemo" && previewResult) return previewResult
       return { ok: true }
     },
   }
@@ -38,7 +40,7 @@ before(() => {
 afterEach(async () => {
   await clear()
   sent.length = requests = 0
-  permission = update = undefined
+  permission = update = previewResult = undefined
 })
 after(() => {
   for (const [key, value] of Object.entries(original)) {
@@ -149,4 +151,32 @@ test("a listener reacting to a clear cannot reorder it after its replacement", a
   } finally {
     stop()
   }
+})
+
+test("an unavailable Android service closes the synthetic preview immediately", async () => {
+  previewResult = { ok: false, reason: "service_unavailable" }
+  assert.deepEqual(await demo(), previewResult)
+  assert.equal(snapshot().phase, "idle")
+  assert.equal(snapshot().demo, undefined)
+})
+
+test("a failed preview response cannot dismiss a replacement task", async () => {
+  const gate = Promise.withResolvers()
+  previewResult = gate.promise
+  await push({ phase: "thinking" })
+  const preview = demo("asking")
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(snapshot().phase, "thinking")
+  await push({ phase: "running" })
+  gate.resolve({ ok: false, reason: "service_unavailable" })
+  assert.equal((await preview).reason, "superseded")
+  assert.equal(snapshot().phase, "running")
+})
+
+test("a rejected preview keeps a running Android card visible", async () => {
+  await push({ phase: "running", roomId: "active" })
+  const running = snapshot()
+  previewResult = { ok: false, reason: "service_unavailable" }
+  assert.deepEqual(await demo(), previewResult)
+  assert.equal(snapshot(), running)
 })

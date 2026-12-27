@@ -1269,18 +1269,24 @@ export async function androidLiveUpdateRunDemo(
   const requestedAt = liveRevision
   const permission = await androidLiveUpdateRequestPermission()
   if (requestedAt !== liveRevision) return { ok: false, reason: "superseded" }
-  if (isAndroidNative() && !permission?.granted) {
+  const android = isAndroidNative()
+  if (android && !permission?.granted) {
     return { ok: false, reason: permission ? "notification_permission_denied" : "plugin_error" }
   }
   const revision = ++liveRevision
-  startInAppLiveDemo(focusPhase)
+  // Android can reject both service launch paths. Keep the real task
+  // until the service accepts its replacement. iOS supports local preview.
+  if (!android) startInAppLiveDemo(focusPhase)
   const plugin = await getPlugin()
   if (revision !== liveRevision) return { ok: false, reason: "superseded" }
   if (!plugin) return { ok: false, reason: "not_native" }
+  let response: Awaited<ReturnType<PiLiveUpdateNative["runDemo"]>>
   try {
-    const response = await (focusPhase ? plugin.runDemo({ phase: focusPhase }) : plugin.runDemo())
-    return revision === liveRevision ? response : { ok: false, reason: "superseded" }
+    response = await (focusPhase ? plugin.runDemo({ phase: focusPhase }) : plugin.runDemo())
   } catch {
-    return { ok: false, reason: "plugin_error" }
+    response = { ok: false, reason: "plugin_error" }
   }
+  if (revision !== liveRevision) return { ok: false, reason: "superseded" }
+  if (response?.ok && android) startInAppLiveDemo(focusPhase)
+  return response ?? { ok: false, reason: "plugin_error" }
 }

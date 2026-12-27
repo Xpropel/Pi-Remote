@@ -29,9 +29,12 @@ async function connect(page: Page, surface: Surface, privacyMode: boolean) {
     const cards: Card[] = []
     Object.assign(window, { cards, Capacitor: {
       PluginHeaders: [{ name: "PiLiveUpdate", methods:
-        ["requestPermission", "update", "clear", "getStatus"].map(name => ({ name, rtype: "promise" })) }],
+        ["requestPermission", "update", "clear", "getStatus", "runDemo"].map(name => ({ name, rtype: "promise" })) }],
       async nativePromise(plugin: string, method: string, input: Record<string, unknown> = {}) {
         if (plugin !== "PiLiveUpdate") return {}
+        if (method === "runDemo" && (window as Window & { rejectPreview?: boolean }).rejectPreview) {
+          return { ok: false, reason: "service_unavailable" }
+        }
         if (method === "update" || method === "clear") {
           cards.push({
             phase: method === "clear" ? "clear" : String(input.phase),
@@ -213,6 +216,24 @@ async function detailsControl(page: Page) {
   await page.getByRole("button", { name: "Notifications", exact: true }).click()
   return page.getByRole("switch", { name: "Show details on the lock screen" })
 }
+
+test("an Android preview recovers after rejection and releases the button when real work resumes", async ({ page }) => {
+  const host = await begin(page, "android")
+  await detailsControl(page)
+  const start = page.getByRole("button", { name: "Test Live Capsule", exact: true })
+  await page.evaluate(() => { Object.assign(window, { rejectPreview: true }) })
+  await start.click()
+  await expect(page.getByText(/Android could not start the preview/).first()).toBeVisible()
+  await expect(start).toBeEnabled()
+  expect((await host.cards()).at(-1)?.phase).toBe("thinking")
+  await page.evaluate(() => { Object.assign(window, { rejectPreview: false }) })
+  await start.click()
+  await expect(page.getByRole("button", { name: "Running demo…" })).toBeDisabled()
+  host.event({ type: "tool_execution_start", toolName: "bash", toolCallId: "preview", args: { command: "Private script" } })
+  await expect.poll(async () => (await host.cards()).at(-1)?.phase).toBe("running")
+  await expect(start).toBeEnabled()
+  expect((await host.cards()).some(card => card.sensitive || card.roomId)).toBe(false)
+})
 
 test("only an explicit opt-in for the current verified plaintext session survives switching apps", async ({ page }) => {
   await page.clock.install()

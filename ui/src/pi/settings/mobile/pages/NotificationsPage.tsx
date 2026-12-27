@@ -35,6 +35,7 @@ import {
   MobileRow,
   MobileStatusLine,
   MobileSwitch,
+  MobileValue,
 } from "../atoms.tsx"
 import { t } from "../../../../i18n/index.ts"
 
@@ -43,6 +44,11 @@ const CONDITION_OPTIONS = [
   { value: "always", title: t("Always remind me") },
 ] as const
 
+function previewState() {
+  const capsule = getLiveCapsuleSnapshot()
+  return capsule.phase === "idle" ? "idle" : capsule.demo ? "demo" : "task"
+}
+
 export function NotificationsPage() {
   const { prefs, act } = useSettings()
   const details = useContext(LiveDetailContext)
@@ -50,10 +56,11 @@ export function NotificationsPage() {
   const ios = isIosNative()
   const nativeMobile = android || ios
   const [liveEnabled, setLiveEnabled] = useState(() => (nativeMobile ? readAndroidLiveUpdateEnabled() : false))
-  const showPreview = useSyncExternalStore(subscribeLiveCapsule, () => getLiveCapsuleSnapshot().phase !== "idle", () => false)
+  const preview = useSyncExternalStore(subscribeLiveCapsule, previewState, () => "idle")
   useEffect(() => nativeMobile ? watchLiveUpdates(setLiveEnabled) : undefined, [nativeMobile])
   const [liveStatus, setLiveStatus] = useState<LiveUpdateStatus | null>(null)
-  const [demoRunning, setDemoRunning] = useState(false)
+  const [startingDemo, setStartingDemo] = useState(false)
+  const demoRunning = startingDemo || preview === "demo"
 
   const refreshLiveStatus = useCallback(() => {
     if (!nativeMobile) return
@@ -87,7 +94,9 @@ export function NotificationsPage() {
   const handleOpenLiveSettings = () => {
     void (async () => {
       await androidLiveUpdateRequestPermission()
-      await androidLiveUpdateOpenSettings()
+      if (!await androidLiveUpdateOpenSettings()) {
+        act.notify(t("Open Android settings and select Pi-Remote to change this setting."), "warn")
+      }
     })()
   }
 
@@ -96,25 +105,24 @@ export function NotificationsPage() {
       const res = await androidLiveUpdateRequestBatteryOptimization()
       refreshLiveStatus()
       if (res.alreadyIgnoring) {
-        act.notify(t("Background keep-alive is already enabled"))
+        act.notify(t("Battery optimization is already off for this app."))
+      } else if (!res.opened) {
+        act.notify(t("Open Android settings and select Pi-Remote to change this setting."), "warn")
       }
     })()
   }
 
   const handleTestLiveUpdate = () => {
     if (demoRunning) return
-    setDemoRunning(true)
+    setStartingDemo(true)
     void (async () => {
       const res = await androidLiveUpdateRunDemo()
+      setStartingDemo(false)
       if (res.reason === "notification_permission_denied") {
-        setDemoRunning(false)
         act.notify(t("Enable notification permission in system settings first"), "warn")
         return
       }
-      if (res.reason === "superseded") {
-        setDemoRunning(false)
-        return
-      }
+      if (res.reason === "superseded") return
       refreshLiveStatus()
       if (ios) {
         if (res.ok) {
@@ -126,12 +134,11 @@ export function NotificationsPage() {
         act.notify(
           res.canPostPromoted
             ? t("Fluid Cloud 5-stage preview started (Working → Thinking → Running → Asking → Worked)")
-            : t("Live notification sent; tap \"Enable Live Updates\" if not shown in capsule"),
+            : t("Android accepted the preview. If it does not appear, check Live Updates in system settings."),
         )
       } else {
-        act.notify(t("Could not start live preview; check notification permission"), "warn")
+        act.notify(t("Android could not start the preview. Check notification and background activity settings."), "warn")
       }
-      window.setTimeout(() => setDemoRunning(false), 12500)
     })()
   }
 
@@ -191,7 +198,7 @@ export function NotificationsPage() {
     <MobilePageBody page="notifications">
       {nativeMobile ? (
         <MobileGroup label={ios ? t("Dynamic Island / Live Activities") : t("Fluid Cloud / Live Updates")}>
-          {showPreview && <PiLiveIslandPreview platform={ios ? "ios" : "android"} />}
+          {preview !== "idle" && <PiLiveIslandPreview platform={ios ? "ios" : "android"} />}
           <MobileRow
             title={ios ? t("Dynamic Island & Lock Screen") : t("Live status capsule")}
             description={t("By default, live updates show task status and progress only.")}
@@ -224,12 +231,10 @@ export function NotificationsPage() {
           </MobileRow>
           {android && liveStatus ? (
             <MobileRow
-              title={t("Background keep-alive")}
-              tooltip={t("Allowing background activity prevents ColorOS from pausing live animations after 5s in background")}
+              title={t("Battery optimization")}
+              description={t("An exemption may help updates arrive in the background. It can increase battery use.")}
             >
-              <MobileStatusLine tone={liveStatus.ignoringBatteryOptimizations ? "online" : "offline"}>
-                {liveStatus.ignoringBatteryOptimizations ? t("Enabled · Animates smoothly in background") : t("Recommended · Prevents background freeze")}
-              </MobileStatusLine>
+              <MobileValue>{liveStatus.ignoringBatteryOptimizations ? t("Exempt for this app") : t("System default")}</MobileValue>
             </MobileRow>
           ) : null}
           <MobileActionBar>
@@ -240,8 +245,8 @@ export function NotificationsPage() {
             />
             {android && liveStatus && !liveStatus.ignoringBatteryOptimizations ? (
               <MobileActionButton
-                title={t("Allow Background")}
-                label={t("Allow Background")}
+                title={t("Request exemption")}
+                label={t("Request exemption")}
                 onClick={handleRequestBatteryKeepAlive}
               />
             ) : null}
