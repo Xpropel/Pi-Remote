@@ -1650,6 +1650,89 @@ for (const saved of [false, true]) {
   });
 }
 
+for (const phase of ["reserve", "release"]) {
+  test("a caller can retry a known rejection after send journal directory sync fails on " + phase, async t => {
+    const relay = await boot();
+    t.after(async () => { await relay.close(); fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true }); });
+    const host = await localRoom(relay);
+    const client = await authedViewer(relay);
+    const record = relay.rooms.receipts.bound.get(relay.rooms.peek(ROOM));
+    const ledger = require("../relay/sendLedger").fileOf(record.file);
+    const request = { type: "command", room: ROOM, command: "prompt", args: { message: "check", cid: "try-this" } };
+    const original = fs.openSync;
+    const blockParent = () => t.mock.method(fs, "openSync", (target, flags, ...options) => {
+      if (target === path.dirname(ledger) && flags === "r" && fs.existsSync(ledger)) {
+        throw Object.assign(new Error("directory unavailable"), { code: "EIO" });
+      }
+      return original(target, flags, ...options);
+    });
+    let fault = phase === "reserve" ? blockParent() : null;
+    client.send({ ...request, id: "first" });
+    if (phase === "release") {
+      const sent = await host.type("command");
+      fault = blockParent();
+      host.send({ type: "command_result", room: ROOM, id: sent.id, ok: false, code: "room_offline" });
+    }
+    const rejected = await client.type("ack", f => f.id === "first");
+    assert.equal(rejected.code, phase === "reserve" ? "busy" : "room_offline");
+    assert.equal(host.frames.filter(f => f.type === "command").length, phase === "reserve" ? 0 : 1);
+    fault.mock.restore();
+    client.send({ ...request, id: "again" });
+    assert.equal((await client.wait(f => f.id === "again")).type, "command_accepted");
+    const accepted = await host.type("command");
+    host.send({ type: "command_result", room: ROOM, id: accepted.id, ok: true, data: { disposition: "queued" } });
+    assert.equal((await client.type("ack", f => f.id === "again")).ok, true);
+    client.send({ ...request, id: "repeat" });
+    assert.equal((await client.wait(f => f.id === "repeat")).code, "result_unknown");
+  });
+}
+
+for (const fault of ["late rejection", "release", "sync claim", "async claim"]) {
+  test("SendLedger recovers only a proven unsent ID after a storage fault: " + fault, async t => {
+    const { SendLedger } = require("../relay/sendLedger");
+    const dir = tmpDir("pi-ledger-");
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, "room.jsonl");
+    const open = () => new SendLedger(file, 600000);
+    const ledger = open();
+    const now = Date.now();
+    const fail = () => Object.assign(new Error("storage fault"), { code: "EIO" });
+    const rejected = { ok: false, code: "room_offline" };
+    assert.equal(ledger.claim("other", now).state, "reserved");
+    const prior = fault.endsWith("claim") ? null : ledger.claim("retry", now + 1);
+    if (fault === "late rejection") {
+      const flush = t.mock.method(fs, "fsync", (fd, callback) => callback(fail()));
+      assert.equal(await ledger.claim("unsaved", now + 2, true).ready, false);
+      flush.mock.restore();
+      prior.onResult(rejected);
+    } else {
+      // The replacement is already visible but its directory entry
+      // has not been flushed. A subsequent read must verify all IDs.
+      const original = fs.openSync;
+      const parent = t.mock.method(fs, "openSync", (target, flags, ...options) => {
+        if (target === dir && flags === "r") throw fail();
+        return original(target, flags, ...options);
+      });
+      if (fault === "release") prior.onResult(rejected);
+      if (fault === "sync claim") assert.equal(ledger.claim("retry", now + 1).state, "failed");
+      if (fault === "async claim") assert.equal(await ledger.claim("retry", now + 1, true).ready, false);
+      parent.mock.restore();
+    }
+    const saved = fs.readFileSync(ledger.file);
+    fs.writeFileSync(ledger.file, "");
+    assert.equal(ledger.claim("fresh", now + 3).state, "unknown", "an unrelated handoff is missing");
+    assert.equal(fs.statSync(ledger.file).size, 0);
+    fs.writeFileSync(ledger.file, saved);
+    assert.equal(ledger.claim("fresh", now + 4).state, "reserved");
+    const retry = ledger.claim("retry", now + 5, true);
+    assert.equal(retry.state, "reserved");
+    assert.equal(await retry.ready, true);
+    prior?.onResult(rejected);
+    const restored = open();
+    for (const cid of ["other", "fresh", "retry"]) assert.equal(restored.claim(cid, now + 6).state, "duplicate");
+  });
+}
+
 test("SendLedger retains deferred releases across failed async flush and syncs parent dir on every rename", async t => {
   const { SendLedger } = require("../relay/sendLedger");
   const dir = tmpDir("pi-ledger-");

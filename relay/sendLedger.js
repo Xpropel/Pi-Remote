@@ -78,7 +78,11 @@ class SendLedger {
     // original object so an outstanding, explicit rejection can release it.
     for (const [digest, prior] of this.current) {
       if (now - prior.at >= this.ttl) continue;
-      if (current.get(digest)?.at !== prior.at) throw new Error("recent handoffs missing");
+      const saved = current.get(digest);
+      // A release can be visible after rename even when its directory
+      // sync failed. Only that exact rejection may already be absent.
+      const released = !saved && this._deferredReleases.get(digest) === prior;
+      if (!released && saved?.at !== prior.at) throw new Error("recent handoffs missing");
       current.set(digest, prior);
     }
     const appliedDeferred = [];
@@ -167,6 +171,7 @@ class SendLedger {
       if (size) fs.appendFileSync(fd, body);
       const staged = fs.fstatSync(fd);
       if (staged.size !== size) throw new Error("short ledger append");
+      const update = { size, rowCount, digest, claim };
       if (!defer) {
         const open = fd;
         fd = null;
@@ -174,16 +179,12 @@ class SendLedger {
         this._verifyRevision(priorRevision);
         fs.renameSync(tmp, this.file);
         tmp = null;
-        this.revision = this._stat();
-        syncParent(this.file);
-        this.bytes = size;
-        this.rows = rowCount;
-        this.warning = false;
+        this._installed(update);
         return true;
       }
       this.syncing = true;
       keepTmp = true;
-      return this._flush(fd, tmp, priorRevision, size, rowCount);
+      return this._flush(fd, tmp, priorRevision, update);
     } catch (error) {
       if (fd != null) try { fs.closeSync(fd); } catch {}
       if (tmp && !keepTmp && error.code !== "EEXIST") {
@@ -197,6 +198,25 @@ class SendLedger {
   _verifyRevision(expected) {
     const now = this._stat();
     if (!sameRevision(now, expected)) throw new Error("ledger replaced during flush");
+  }
+
+  _installed({ size, rowCount, digest, claim }) {
+    try {
+      this.revision = this._stat();
+      syncParent(this.file);
+    } catch (error) {
+      // The rename succeeded. This request was either never dispatched
+      // or explicitly rejected. Reconcile only this claim when the
+      // ledger can next be verified.
+      if (claim) {
+        this.current.set(digest, claim);
+        this._deferredReleases.set(digest, claim);
+      }
+      throw error;
+    }
+    this.bytes = size;
+    this.rows = rowCount;
+    this.warning = false;
   }
 
   _flushDeferredReleases() {
@@ -217,7 +237,7 @@ class SendLedger {
     }
   }
 
-  async _flush(fd, tmp, priorRevision, size, rowCount) {
+  async _flush(fd, tmp, priorRevision, update) {
     let committed = false;
     try {
       try {
@@ -227,11 +247,7 @@ class SendLedger {
       this._verifyRevision(priorRevision);
       fs.renameSync(tmp, this.file);
       committed = true;
-      this.revision = this._stat();
-      syncParent(this.file);
-      this.bytes = size;
-      this.rows = rowCount;
-      this.warning = false;
+      this._installed(update);
       return true;
     } catch (error) {
       this._failed(error);
@@ -266,23 +282,31 @@ class SendLedger {
     if (previous && now - previous.at < this.ttl) return { state: "duplicate" };
     if (this.current.size >= MAX_CLAIMS) this._prune(now);
     if (this.current.size >= MAX_CLAIMS) return { state: "full" };
-    const saved = this._append(digest, now, defer);
-    if (!saved) return { state: "failed" };
     const claim = { at: now };
+    const saved = this._append(digest, now, defer, claim);
+    if (!saved) return { state: "failed" };
     this.current.set(digest, claim);
     return {
       state: "reserved",
       // Failed durability prevents dispatch. Keep the old handoffs, but
       // don't require a restored file to include the never-sent write.
       ...(defer ? { ready: saved.then(ok => {
-        if (!ok && this.current.get(digest) === claim) this.current.delete(digest);
+        if (!ok && this.current.get(digest) === claim && this._deferredReleases.get(digest) !== claim) {
+          this.current.delete(digest);
+        }
         return ok;
       }) } : {}),
       onResult: result => {
         // A late rejection from an earlier attempt cannot release a new
         // claim or recreate a ledger that a deletion has invalidated.
         if (result.ok || result.code === "result_unknown" || result.code === "timeout") return;
-        if (!this.loaded || this.current.get(digest) !== claim) return;
+        if (this.current.get(digest) !== claim) return;
+        if (!this.loaded) {
+          // Another write may have failed before this rejection arrived.
+          this._deferredReleases.set(digest, claim);
+          try { this._load(now); } catch (error) { this._failed(error); }
+          return;
+        }
         const ok = this._append(digest, -now, false, claim);
         if (!ok) this._deferredReleases.set(digest, claim);
         else if (this._deferredReleases.get(digest) !== claim) this.current.delete(digest);
