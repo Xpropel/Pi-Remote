@@ -545,8 +545,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
   const roomRef = useRef(roomId)
   /** Last viewed room: auto-reopened when device returns online after attach expiry/disconnect cleared active room */
   const lastRoomRef = useRef("")
-  const backoffRef = useRef(1000)
-  /** Timestamp of latest frame received from relay: sole input for liveness checks */
+  /** Per-connection frame counter used by the heartbeat. */
   const receivedRef = useRef(0)
   const stopRef = useRef(false)
   const genRef = useRef(0)
@@ -814,7 +813,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
     settleAction,
     rejectActions,
     sendAction: submitAction,
-    reconnect, bindDisconnect, clearConnectionHandlers, suspendConnection,
+    connection, reconnect, bindDisconnect, suspendConnection,
     reconnectNow,
     checkSwitchedRoom,
     enableViewerIdentity,
@@ -826,7 +825,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
     authedRef,
     tokenRef,
     stopRef,
-    backoffRef, genRef, setTrying, setStatus, setRetryAt, setRetryCount,
+    genRef, setTrying, setStatus, setRetryAt, setRetryCount,
     roomRef,
     roomsRef,
     devicesRef,
@@ -1568,16 +1567,13 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
       setStatus(t("Not connected"))
       return
     }
-    clearConnectionHandlers()
-    // Generation guard: StrictMode double mount and manual reconnect can delay old socket's onclose.
-    // Without guard, old onclose schedules another reconnect, leaving two sockets subscribed to
-    // the same room -> duplicate room_events -> doubled streaming text.
+    // Invalidate stale callbacks before retiring the previous transport.
+    const gen = ++genRef.current
+    connection.retire()
+    wsRef.current = null
+    authedRef.current = false
     traffic.reset()
     navSync.disconnect()
-    const gen = ++genRef.current
-    if (wsRef.current && wsRef.current.readyState <= WebSocket.OPEN) {
-      try { wsRef.current.close(); } catch {}
-    }
     setStatus(t("Connecting"))
     setRetryAt(null)
     setTrying(true)
@@ -1637,11 +1633,8 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
       })
     }
     // OPEN only permits a handshake. Commands become routable after auth_result.
-    authedRef.current = false
     channel.attach(null)
     const authenticate = (requireKey = false) => {
-      // Reset backoff only after **auth success** (auth_result.ok): open socket does not prove link health;
-      // resetting on immediate close / auth failure degrades into unbounded ~1s retry loops (UI relay M-1).
       if (genRef.current !== gen || wsRef.current !== ws || stopRef.current) return
       receivedRef.current = 0
       setStatus(t("Authenticating"))
@@ -2358,7 +2351,6 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
       const [removedOk, restoredOk] = await Promise.all([deleted, retired])
       return removedOk && restoredOk
     }
-    ws.addEventListener("close", syncRoster.dispose, { once: true })
     ws.onmessage = (ev) => {
       // Generation guard must run before parsing/dispatch: late frames from an old socket (especially room_event)
       // entering the reducer would replay on the active connection (doubled streaming, cross-room leaks). Mirrors onclose guard.
@@ -2455,6 +2447,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
             connectRef.current()
             return
           }
+          if (!connection.confirm(ws)) return
           bindNewSessionDraft(relayId, info.accountId)
           authedRef.current = true
           signedIn = true
@@ -2465,8 +2458,6 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
           setAuthError("")
           setStatus(t("Connected"))
           setRetryCount(0)
-          // Reset backoff only once link is truly usable (socket onopen does not count; see UI relay M-1)
-          backoffRef.current = 1000
           setTrying(false)
           // Offline command rejection notices ("Connection unavailable", etc.) are stale once reconnected: clear
           retractNoticeStack(NOTICE_LINK_DOWN_SCOPE)
@@ -3036,7 +3027,9 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
       ws.close()
     }
     bindDisconnect(ws, gen, () => {
+      if (rosterRef.current === syncRoster) rosterRef.current = null
       syncRoster.dispose()
+    }, () => {
       dataClient.disconnect()
       profiles.disconnect()
       models.disconnect()
@@ -3056,7 +3049,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
       setExtStatus(null)
     })
   }, [
-    tokenRef, setAuthError, dataClient, profiles, models, mcp, library, checks, clearPendingFiles, clearPendingImages, profileStore, phoneEntry, outboxRef, navSync, traffic, bindDisconnect, clearConnectionHandlers, scheduleOffline, cancelOffline, onOffline, takePendingRooms, completeRoomSwitch, resync, sendResync, channel, dispatch, finishTurn, resetTurn, purgeOutbox, targetUrl, commandTarget, relayId, acceptLogin, forgetLogin, loginSession, roomCommandKey, setToken, setAdminToken, keyAuthBlockedFpRef, identityCoreRef, resetLoginCrypto,
+    tokenRef, setAuthError, dataClient, profiles, models, mcp, library, checks, clearPendingFiles, clearPendingImages, profileStore, phoneEntry, outboxRef, navSync, traffic, bindDisconnect, connection, scheduleOffline, cancelOffline, onOffline, takePendingRooms, completeRoomSwitch, resync, sendResync, channel, dispatch, finishTurn, resetTurn, purgeOutbox, targetUrl, commandTarget, relayId, acceptLogin, forgetLogin, loginSession, roomCommandKey, setToken, setAdminToken, keyAuthBlockedFpRef, identityCoreRef, resetLoginCrypto,
     commitFlight, draftHydratedRef, draftOwnerRef, setDraft, setNotice, startTurn, retractNoticeStack,
     resetHistoryRead, clearLazyTimers, applySnapshotModel, applySchedulesSnapshot, settleAction, clearRoom, resetRoomSwitch, wakeRoomKeyWaiters, deferEncSnapshot,
     preview, noteCleanup, captureDraft, ensureIdentityReady, noteRoomsCrypto, retireRoomCrypto, retireSwitches, syncIdentityState, roomCryptoEntryOf, deferEncRoomEvent,
@@ -3260,6 +3253,16 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
     clearRoom()
   }, [selectedDeviceId, clearRoom])
 
+  // Logout and unmount share the same synchronous retirement boundary.
+  // Invalidate asynchronous work before releasing the old connection.
+  const stopConnection = useCallback(() => {
+    ++genRef.current
+    stopRef.current = true
+    authedRef.current = false
+    wsRef.current = null
+    connection.stop()
+  }, [connection])
+
   useEffect(() => {
     if (!token) return
     stopRef.current = false
@@ -3270,8 +3273,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
     return () => {
       traffic.reset()
       navSync.disconnect()
-      stopRef.current = true
-      clearConnectionHandlers()
+      stopConnection()
       stopHeartbeat()
       if (resyncTimerRef.current) window.clearTimeout(resyncTimerRef.current)
       resyncTimerRef.current = null
@@ -3290,20 +3292,15 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
       cancelOffline()
       channel.dispose(t("Connection closed"))
       rejectActions()
-      authedRef.current = false
-      wsRef.current?.close()
-      wsRef.current = null
     }
-  }, [dataClient, profiles, models, mcp, library, checks, navSync, traffic, token, relayUrl, cancelOffline, channel, reconnect, suspendConnection, clearConnectionHandlers, clearLazyTimers, clearSendAckTimer, rejectActions])
+  }, [dataClient, profiles, models, mcp, library, checks, navSync, traffic, token, relayUrl, cancelOffline, channel, reconnect, suspendConnection, stopConnection, clearLazyTimers, clearSendAckTimer, rejectActions])
 
   /** Clear transient state on logout, server switch or a matching sign-out in another tab. */
   const resetLogin = useCallback(() => {
     navSync.reset()
     setSyncedMobileNav(null)
     traffic.reset()
-    clearConnectionHandlers()
-    ++genRef.current
-    stopRef.current = true
+    stopConnection()
     ++endpointProbeRef.current
     endpointRotation.current = new RelayEndpointRotation()
     setTransport(null)
@@ -3330,7 +3327,6 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
     setSchedulesByRoom(EMPTY_SCHEDULES)
     setAdminToken("")
     tokenRef.current = ""
-    authedRef.current = false
     setToken("")
     setAuthed(false)
     setEverConnected(false)
@@ -3375,7 +3371,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
     // outbox belongs to this login: clear on logout so switching tokens never sends prior account's queued messages
     bindNewSessionDraft("", "")
     clearLoginOutbox()
-  }, [tokenRef, setAuthError, dataClient, profiles, models, mcp, library, checks, clearConnectionHandlers, navSync, traffic, clearPendingFiles, clearPendingImages, dispatch, setToken, setAdminToken, resetLoginCrypto, clearLoginOutbox, setDraft, resetDraftBaseline, setNotice, clearRoom, clearLazyTimers, resetModelState])
+  }, [tokenRef, setAuthError, dataClient, profiles, models, mcp, library, checks, stopConnection, navSync, traffic, clearPendingFiles, clearPendingImages, dispatch, setToken, setAdminToken, resetLoginCrypto, clearLoginOutbox, setDraft, resetDraftBaseline, setNotice, clearRoom, clearLazyTimers, resetModelState])
 
   const logout = useCallback(() => {
     forgetLogin(tokenRef.current, true)

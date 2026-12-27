@@ -7,6 +7,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import { emptySync, eventStep, snapshotStep } from "../ui/src/relay/sync.ts"
+import { ConnectionCycle } from "../ui/src/relay/connectionCycle.ts"
 import { QueryClient } from "../ui/src/relay/data/queryClient.ts"
 import { accessUpdate, managementAccess, authorizeWrites } from "../ui/src/relay/adminAccess.ts"
 import { emptyRoomTurnTracker, roomTurnEndsOf, seedRoomTurnEnds } from "../ui/src/relay/attention.ts"
@@ -140,21 +141,113 @@ test("a pending viewer signature cannot send after its grant is withdrawn", asyn
   assert.deepEqual(sent, [])
 })
 
-test("reconnect backoff: not reset on ws.onopen, reset only on auth_result.ok", () => {
-  const relay = relaySource()
-  const onopenAt = relay.indexOf("ws.onopen = () => {")
-  assert.ok(onopenAt > 0, "onopen must exist")
-  const onopen = relay.slice(onopenAt, relay.indexOf("function leaveRoster()", onopenAt))
-  assert.doesNotMatch(onopen, /backoffRef\.current\s*=\s*1000/, "resetting on open degenerates post-open failures into 1s loop")
+function cycleFixture(t) {
+  const previous = globalThis.window
+  const cycle = new ConnectionCycle()
+  const events = [], timers = new Map()
+  globalThis.window = {
+    navigator: { onLine: true },
+    // Force timer ID reuse so stale callbacks cannot rely on the handle.
+    setTimeout(fn, ms) {
+      assert.equal(timers.size, 0)
+      timers.set(1, { ms, run() { if (timers.get(1) === this) timers.delete(1); fn() } })
+      return 1
+    },
+    clearTimeout(id) { timers.delete(id) },
+  }
+  t.after(() => {
+    cycle.stop()
+    if (previous === undefined) delete globalThis.window
+    else globalThis.window = previous
+  })
+  t.mock.method(Date, "now", () => 1234)
+  const start = () => {
+    const socket = {
+      onopen() {}, onmessage() {}, readyState: WebSocket.CONNECTING,
+      close() {
+        events.push("closed")
+        this.readyState = WebSocket.CLOSED
+        this.onclose?.()
+      },
+    }
+    cycle.bind(socket, () => false, () => events.push("release"), offline => events.push(offline ? "offline" : "retry"))
+    return socket
+  }
+  return { cycle, events, timers, start }
+}
 
-  const authAt = relay.indexOf('if (type === "auth_result") {')
-  const authOk = relay.slice(authAt, relay.indexOf("const pendingResync", authAt))
-  assert.match(authOk, /backoffRef\.current = 1000/, "reset backoff only on auth_result.ok")
-  const ops = readFileSync(new URL("../ui/src/relay/useRelayConnectionOps.ts", import.meta.url), "utf8")
-  assert.match(relay, /bindDisconnect\(ws, gen,/)
-  assert.match(ops, /watchRelaySocket\(ws, \(\) => authedRef\.current, disconnected\)/)
-  const close = ops.slice(ops.indexOf("const disconnected = (suspended: boolean)"), ops.indexOf("socketWatchRef.current = watchRelaySocket"))
-  assert.match(close, /backoffRef\.current = Math\.min\(wait \* 2, 20000\)/, "close doubles backoff up to 20s")
+test("foreground changes preserve backoff until the current socket completes authentication", t => {
+  const { cycle, start, events, timers } = cycleFixture(t)
+  let dialed = 0
+  for (const [index, delay] of [1000, 2000, 4000, 8000, 16000, 20000, 20000].entries()) {
+    const socket = start()
+    assert.equal(cycle.mayReconnect(true, true), false)
+    assert.equal(cycle.schedule(() => assert.fail()), undefined)
+    const lateTimeout = timers.get(1)
+    socket.readyState = WebSocket.OPEN
+    assert.equal(cycle.mayReconnect(false, true), false)
+    assert.equal(cycle.mayReconnect(true, false), true)
+    const closed = socket.onclose
+    socket.close()
+    closed()
+    assert.equal(socket.onmessage, null)
+    assert.equal(socket.onopen, null)
+    assert.deepEqual(events.splice(0), ["closed", "release", "retry"])
+    assert.deepEqual(cycle.schedule(() => dialed++), { at: 1234 + delay, attempt: index + 1 })
+    assert.equal(cycle.schedule(() => assert.fail()), undefined)
+    assert.equal(cycle.mayReconnect(false, false), false)
+    assert.equal(cycle.mayReconnect(false, true), true)
+    assert.equal(cycle.confirm(socket), false)
+    lateTimeout.run()
+    assert.equal(timers.get(1).ms, delay)
+    timers.get(1).run()
+    assert.equal(dialed, index + 1)
+  }
+  const current = start()
+  const staleWatch = timers.get(1)
+  current.readyState = WebSocket.OPEN
+  assert(cycle.confirm(current))
+  assert.equal(timers.size, 0)
+  staleWatch.run()
+  assert.equal(current.readyState, WebSocket.OPEN)
+  current.close()
+  assert.deepEqual(cycle.schedule(() => dialed++), { at: 2234, attempt: 1 })
+})
+
+test("manual retry, offline suspension and logout permanently retire pending callbacks", t => {
+  const { cycle, start, events, timers } = cycleFixture(t)
+  const failed = () => assert.fail("superseded attempt dialed")
+  cycle.schedule(failed)
+  const replaced = timers.get(1)
+  const first = start()
+  replaced.run()
+  const oldClose = first.onclose
+  cycle.suspend()
+  assert.equal(first.onmessage, null)
+  assert.deepEqual(events.splice(0), ["release", "offline", "closed"])
+  assert.equal(timers.size, 0)
+  assert.equal(cycle.mayReconnect(false, false), true)
+  const current = start()
+  oldClose()
+  assert.equal(cycle.confirm(first), false)
+  assert.equal(timers.get(1).ms, 12000)
+  assert.equal(current.readyState, WebSocket.CONNECTING)
+  cycle.retire()
+  assert.deepEqual(events.splice(0), ["release", "closed"])
+  assert.equal(cycle.schedule(failed).attempt, 2)
+  const offline = timers.get(1)
+  cycle.suspend()
+  offline.run()
+  assert.equal(timers.size, 0)
+  assert.equal(cycle.schedule(failed).attempt, 3)
+  const signedOut = timers.get(1)
+  cycle.stop()
+  const next = start()
+  signedOut.run()
+  next.close()
+  assert.deepEqual(cycle.schedule(failed), { at: 2234, attempt: 1 })
+  cycle.stop()
+  assert.equal(timers.size, 0)
 })
 
 test("stale full snapshot does not set snapshotPending: ignore decision runs before pending flag", () => {

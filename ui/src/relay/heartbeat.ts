@@ -11,13 +11,24 @@ export function watchRelaySocket(
   // A failed manual attempt must not start a background retry loop.
   const startedOffline = window.navigator?.onLine === false
   let active = true
+  let handshake = true
   const timer = window.setTimeout(() => {
-    if (!authenticated()) finish("timeout")
+    if (active && handshake && !authenticated()) finish("timeout")
   }, CONNECT_TIMEOUT_MS)
 
-  function dispose() {
-    active = false
+  function confirm() {
+    if (!handshake) return
+    handshake = false
     window.clearTimeout(timer)
+  }
+  function dispose() {
+    if (!active) return
+    active = false
+    confirm()
+    // A closing transport may be retained by the browser long after a
+    // replacement signs in. Detach application closures immediately.
+    socket.onopen = null
+    socket.onmessage = null
     socket.onclose = null
   }
   function finish(reason: "closed" | "timeout" | "offline") {
@@ -29,7 +40,7 @@ export function watchRelaySocket(
     }
   }
   socket.onclose = () => finish("closed")
-  return { dispose, suspend: () => finish("offline") }
+  return { confirm, dispose, suspend: () => finish("offline") }
 }
 
 type Sample = { socket: WebSocket; received: number }

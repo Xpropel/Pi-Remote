@@ -2,8 +2,8 @@
  * Connection control, query settlement, room-switch verification, and viewer
  * identity action callbacks extracted from `useRelay.ts`.
  */
-import { useCallback, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from "react"
-import { watchRelaySocket } from "./heartbeat.ts"
+import { useCallback, useState, type Dispatch, type MutableRefObject, type SetStateAction } from "react"
+import { ConnectionCycle } from "./connectionCycle.ts"
 import type { RelayActions, SendRelayAction } from "./relayActions.ts"
 import type { CommandChannel } from "./commands.ts"
 import {
@@ -27,7 +27,6 @@ export interface UseRelayConnectionOpsArgs {
   setStatus: Dispatch<SetStateAction<string>>
   setRetryAt: Dispatch<SetStateAction<number | null>>
   setRetryCount: Dispatch<SetStateAction<number>>
-  backoffRef: MutableRefObject<number>
   roomRef: MutableRefObject<string>
   roomsRef: MutableRefObject<RoomInfo[]>
   devicesRef: MutableRefObject<Device[]>
@@ -51,7 +50,6 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
     tokenRef,
     stopRef,
     genRef, setTrying, setStatus, setRetryAt, setRetryCount,
-    backoffRef,
     roomsRef,
     devicesRef,
     roomRef,
@@ -81,26 +79,19 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
     [authedRef, channel, actionsRef, wsRef],
   )
 
-  const socketWatchRef = useRef<ReturnType<typeof watchRelaySocket> | null>(null)
-  const reconnectRef = useRef<number | null>(null)
-  const clearConnectionHandlers = useCallback(() => {
-    if (reconnectRef.current !== null) window.clearTimeout(reconnectRef.current)
-    reconnectRef.current = null
-    socketWatchRef.current?.dispose()
-    socketWatchRef.current = null
-  }, [])
+  const [connection] = useState(() => new ConnectionCycle())
   const suspendConnection = useCallback(() => {
-    socketWatchRef.current?.suspend()
-    clearConnectionHandlers()
+    connection.suspend()
     setRetryAt(null)
-  }, [clearConnectionHandlers, setRetryAt])
+  }, [connection, setRetryAt])
 
   /** A network outage waits for recovery. A server disconnect or a
    * handshake timeout uses normal backoff while the network is up. */
-  const bindDisconnect = useCallback((ws: WebSocket, gen: number, clearLiveState: () => void) => {
+  const bindDisconnect = useCallback((
+    ws: WebSocket, gen: number, release: () => void, clearLiveState: () => void,
+  ) => {
     const disconnected = (suspended: boolean) => {
       if (gen !== genRef.current || wsRef.current !== ws) return
-      socketWatchRef.current = null
       // Reject late frames immediately, including during the backoff window.
       ++genRef.current
       if (stopRef.current) {
@@ -128,33 +119,30 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
         setRetryAt(null)
         return
       }
-      // Real retry counter: +1 per unexpected disconnect, reset on auth success. Never fabricate attempt 1.
-      setRetryCount((count) => count + 1)
-      const wait = backoffRef.current
-      backoffRef.current = Math.min(wait * 2, 20000)
-      setRetryAt(Date.now() + wait)
-      reconnectRef.current = window.setTimeout(() => connectRef.current(), wait)
+      const retry = connection.schedule(() => {
+        if (!stopRef.current && tokenRef.current && !keyAuthBlockedFpRef.current) connectRef.current()
+      })
+      if (retry) {
+        setRetryCount(retry.attempt)
+        setRetryAt(retry.at)
+      }
     }
-    socketWatchRef.current = watchRelaySocket(ws, () => authedRef.current, disconnected)
-  }, [authedRef, backoffRef, channel, connectRef, genRef, keyAuthBlockedFpRef, rejectActions, setAuthed,
+    connection.bind(ws, () => authedRef.current, release, disconnected)
+  }, [authedRef, connection, channel, connectRef, genRef, keyAuthBlockedFpRef, rejectActions, setAuthed,
     setRetryAt, setRetryCount, setStatus, setTrying, stopRef, tokenRef, wsRef])
 
   const reconnect = useCallback(
-    (force: boolean) => {
-      if (!tokenRef.current || stopRef.current) return
-      const state = wsRef.current ? wsRef.current.readyState : WebSocket.CLOSED
-      if (state === WebSocket.CONNECTING) return
-      if (state === WebSocket.OPEN && !force) return
+    (force: boolean, manual = false) => {
+      if (!tokenRef.current || stopRef.current || !connection.mayReconnect(force, manual)) return
       // A CLOSED socket can still have a queued onclose event. Retire
       // it through the same path as an interruption before replacing it.
       if (wsRef.current) suspendConnection()
-      backoffRef.current = 1000
       connectRef.current()
     },
-    [backoffRef, connectRef, stopRef, suspendConnection, tokenRef, wsRef],
+    [connection, connectRef, stopRef, suspendConnection, tokenRef, wsRef],
   )
 
-  const reconnectNow = useCallback(() => reconnect(false), [reconnect])
+  const reconnectNow = useCallback(() => reconnect(false, true), [reconnect])
 
   const checkSwitchedRoom = useCallback(
     async (roomId: string, sessionFile: string) => {
@@ -216,7 +204,7 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
     settleAction,
     rejectActions,
     sendAction,
-    reconnect, bindDisconnect, clearConnectionHandlers, suspendConnection,
+    connection, reconnect, bindDisconnect, suspendConnection,
     reconnectNow,
     checkSwitchedRoom,
     enableViewerIdentity,

@@ -3,6 +3,7 @@
 // searchModel, deviceStripModel, connectionChip, useLinkState) remain tested here, layout dimensions
 // are read from pi-theme.css, and Cmd+K checks shortcuts.ts and PiSidebar.
 import test from "node:test"
+import { calls, memberName, nodes, sourceFile, ts } from "./helpers/ts-source.mjs"
 import { readFileSync } from "node:fs"
 import assert from "node:assert/strict"
 import { createDisplayClock, watchDisplayClock, watchVisibleClock } from "../ui/src/pi/hooks/displayClock.ts"
@@ -36,8 +37,6 @@ import { devicesFromRoomList } from "../ui/src/relay/devices.ts"
 import { CONNECTION_OFFLINE_AFTER_MS, connectionChip } from "../ui/src/chat/composer/interaction.ts"
 
 const source = (path) => readFileSync(new URL(path, import.meta.url), "utf8")
-const useRelayTs = source("../ui/src/relay/useRelay.ts")
-const useLinkStateTs = source("../ui/src/shell/useLinkState.ts")
 
 test("desktop shell breakpoints: 768 / 1024 / 1280 / 1600 / 1920 boundaries", () => {
   assert.deepEqual([...BREAKPOINTS], [768, 1024, 1280, 1600, 1920])
@@ -588,20 +587,34 @@ test("reply clocks observe only visible times and release their shared observer 
   assert.equal(timers.size, 0)
 })
 
-test("U-5/U-6: retry and link status share a 1s display tick; useRelay exposes real retryCount / trying", () => {
-  const container = source("../ui/src/pi/containers/LinkStatusContainer.tsx")
-  assert.match(container, /useNow\(relay\.authed && relay\.browserOnline \? 0 : 1000\)[\s\S]*?useLinkState\(relay, now\)/)
-  assert.doesNotMatch(useLinkStateTs, /setInterval\(/, "no duplicate reconnect clock")
-  assert.match(useRelayTs, /const \[retryCount, setRetryCount\] = useState\(0\)/)
-  const ops = source("../ui/src/relay/useRelayConnectionOps.ts")
-  assert.match(useRelayTs, /useRelayConnectionOps\(\{[^}]*\bsetRetryCount\b/, "pass the retry count setter to the connection module")
-  assert.match(ops, /if \(suspended\) \{\s*setRetryAt\(null\)\s*return\s*\}/, "wait for a new link before scheduling retries")
-  assert.match(ops, /setRetryCount\(\(count\) => count \+ 1\)/, "increments real retry count on unexpected disconnect")
-  assert.match(useRelayTs, /const \[trying, setTrying\] = useState\(false\)/)
-  assert.match(useRelayTs, /setTrying\(true\)/, "trying=true while dialing/authenticating")
-  assert.match(useRelayTs, /setRetryCount\(0\)[\s\S]{0,40}setTrying\(false\)/, "resets on auth success")
-  assert.match(useRelayTs, /\n    retryCount,\n    \/\*\* Dialing/, "Relay exports real retryCount / trying")
+test("link status uses the shared display clock and exposes the relay attempt and dialing state", () => {
+  const container = sourceFile("ui/src/pi/containers/LinkStatusContainer.tsx")
+  const clocks = calls(container, "useNow")
+  assert.equal(clocks.length, 1)
+  const period = clocks[0].arguments[0]
+  assert(ts.isConditionalExpression(period))
+  assert.equal(period.whenTrue.text, "0")
+  assert.equal(period.whenFalse.text, "1000")
+  assert.deepEqual(nodes(period.condition, ts.isPropertyAccessExpression).map(memberName),
+    ["relay.authed", "relay.browserOnline"])
+  const time = memberName(clocks[0].parent.name)
+  assert.ok(time)
+  for (const hook of ["useLinkState", "pageLinkView"]) {
+    const [read] = calls(container, hook)
+    assert.deepEqual(read.arguments.map(memberName), ["relay", time])
+  }
+  const status = sourceFile("ui/src/shell/useLinkState.ts")
+  assert(!nodes(status, ts.isCallExpression).some(call => ["setInterval", "window.setInterval"].includes(memberName(call.expression))))
+
+  // Backoff, interruptions and reset behavior are exercised with a real
+  // ConnectionCycle in ui-relay-connection.test.mjs.
+  const relay = sourceFile("ui/src/relay/useRelay.ts")
+  const names = ["retryCount", "retryAt", "trying", "reconnectNow"]
+  assert(nodes(relay, ts.isReturnStatement).some(({ expression }) =>
+    expression && ts.isObjectLiteralExpression(expression) &&
+    names.every(name => expression.properties.some(field => field.name?.text === name))))
 })
+
 test("deviceStripModel source: marks selected device without pinning it to slot 1", () => {
   const deviceModelTs = source("../ui/src/shell/deviceStripModel.ts")
   assert.match(deviceModelTs, /selectedId/, "device strip highlights selected device")
