@@ -10,6 +10,10 @@ const { contentGrant } = require("./settings");
 
 function snapshot({ index, rooms, accountId }, device) {
   if (rooms.cleanup?.unavailable) throw new ReadFailure("server_error");
+  // A worker may already have committed a new selection while the
+  // main connection still holds the old revision. Fence both the
+  // handoff and the result until publication catches up.
+  if (rooms.catalogImports?.committing.has(device.id)) throw new ReadFailure("stale_cursor");
   return visibleSessions(index, rooms, accountId, device.id, device.platform);
 }
 
@@ -83,8 +87,7 @@ function searchContent(scope, socket, params, reader) {
       throw new ReadFailure("access_changed");
     }
     if (!sealed && device.requiresSealedContent !== false) throw new ReadFailure("crypto_required");
-    if (scope.rooms.catalogImports?.committing.has(device.id) ||
-        page.revision !== snapshot(scope, device).revision) throw new ReadFailure("stale_cursor");
+    if (page.revision !== snapshot(scope, device).revision) throw new ReadFailure("stale_cursor");
 
     const directories = new Map();
     const files = [];

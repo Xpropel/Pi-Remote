@@ -240,6 +240,46 @@ test("cancel after handoff targets precisely one reader and a late result is ign
   assert.equal(a.messages.some(f => f.id === id), false)
 })
 
+test("an in-flight content result cannot cross the gap between catalog COMMIT and revision publication", async t => {
+  const { a, b, catalog, read, reply, rows, relay } = await fixture(t, range(300))
+  const page = await b.call("sessions.list", { deviceId, limit: 1 })
+  const pending = a.request(op, params)
+  const job = await read()
+  assert.equal(job.files[0].id, rows[0].id)
+
+  // Hold only the worker's completion message. The on-disk change is
+  // real but the relay still has the preceding revision and hot prefix.
+  const imports = relay.rooms.catalogImports
+  const receive = imports.receive
+  const committed = Promise.withResolvers()
+  const hold = t.mock.method(imports, "receive", function (message) {
+    if (message.type === "done") return committed.resolve(message)
+    return receive.call(this, message)
+  })
+  const locked = { ...rows[0], fileRevision: "private", firstMessageEnc: { enc: 1, ct: "sealed" } }
+  const publication = catalog.publish([locked, ...rows.slice(1)], { full: true })
+  const completion = await Promise.race([committed.promise, publication.then(() => null)])
+  assert.ok(completion)
+  let refresh, result
+  try {
+    assert.ok(imports.committing.has(deviceId))
+    assert.equal(relay.index.getSession("admin", deviceId, locked.id).fileRevision, locked.fileRevision)
+    refresh = b.call("sessions.list", { deviceId, limit: 1, ifRevision: page.revision })
+    await barrier(b)
+    reply(job, { results: [hit(rows[0])] })
+    result = await pending
+  } finally {
+    hold.mock.restore()
+    imports.receive(completion)
+    await publication
+  }
+  const current = await refresh
+  assert.notEqual(current.revision, page.revision)
+  assert.equal(current.sessions[0].fileRevision, locked.fileRevision)
+  assert.doesNotMatch(JSON.stringify(result), /needle/)
+  assert.equal(result.error?.code, "stale_cursor")
+})
+
 test("a cold file sealed during a search invalidates the pending reply and the previous cleartext proof", async t => {
   const { a, path, read, reply, rows } = await fixture(t)
   const file = path(0)
