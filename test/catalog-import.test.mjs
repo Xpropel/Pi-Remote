@@ -8,6 +8,7 @@ import { join } from "node:path"
 import { existsSync } from "node:fs"
 import { openDataRelay, sessionRows } from "./helpers/data-relay.mjs"
 import { observation, publisher } from "./helpers/catalog.cjs"
+import { observeRoster } from "./helpers/observe-roster.cjs"
 import { catalogCheck } from "../relay/api/contract.mjs"
 
 const id = () => randomBytes(16).toString("hex")
@@ -48,6 +49,47 @@ async function host(t, options = {}) {
   }
   return { relay, index, close, register, connect, ...await register() }
 }
+
+test("viewers learn about a new file version, order, counts and activation even when titles stay put", async t => {
+  const { write, connect, relay, upload, send } = await host(t)
+  const rows = records()
+  assert.ok((await send(upload(rows))).ok)
+  const viewer = await connect()
+  const decode = observeRoster()
+  const revision = roster => roster.devices.find(d => d.id === "pc").libraryRev
+  let previous = revision(decode(viewer.auth))
+  const params = { deviceId: "pc", limit: 3 }
+  let page = await viewer.call("sessions.list", params)
+  const target = rows[1]
+
+  async function verify(change, publish) {
+    const receipt = await publish()
+    assert.ok(receipt.ok, receipt.code)
+    assert.ok(relay.devices.get("pc").libraryRev > previous, JSON.stringify(change))
+    const roster = decode(await viewer.next(frame => frame.type === "update" && frame.op === "roster"))
+    previous++
+    assert.equal(revision(roster), previous)
+    page = await viewer.call("sessions.list", { ...params, ifRevision: page.revision, loaded: params.limit })
+    assert.equal(page.kind, "changes")
+    assert.equal(page.changes.upsert.length, 1)
+    const [{ index, session }] = page.changes.upsert
+    assert.equal(session.id, target.id)
+    for (const [field, expected] of Object.entries(change)) assert.equal(session[field], expected)
+    return index
+  }
+
+  for (const change of [{ fileRevision: "new-file" }, { messageCount: 97 }, { sizeBytes: 444 }, { active: true }]) {
+    Object.assign(target, change)
+    await verify(change, () => write.publish([target]))
+  }
+  target.updatedAt = 25000
+  assert.equal(await verify({ updatedAt: 25000 }, () => send(upload(rows))), 0)
+  // A listed-only observation may mark a missing row inactive, but it
+  // cannot establish a deletion or change any of the other rows.
+  await verify({ active: false }, () => send(upload(rows.filter(r => r !== target), 1, { coverage: "listed" })))
+  await write.publish([{ ...target, active: false }])
+  assert.equal(revision(await viewer.call("roster.get")), previous, "unchanged observation")
+})
 
 test("a proof requires a durable complete import and cannot consume a failed sequence", async t => {
   const { write, index, upload, probe, send, relay } = await host(t)

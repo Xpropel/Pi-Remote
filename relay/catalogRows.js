@@ -61,8 +61,12 @@ function normalizeSession(input, previous, now, fallbackAt) {
   };
 }
 
+// A viewer refreshes its saved page on libraryRev. An edit can move a
+// file or invalidate its actions while leaving its title and excerpt alone.
 function sameLibrary(a, b) {
-  return !!a && !a.deleted && !b.deleted && a.name === b.name && a.path === b.path && a.cwd === b.cwd &&
+  return !!a && !a.deleted && !b.deleted && a.fileRevision === b.fileRevision && a.updatedAt === b.updatedAt &&
+    a.active === b.active && a.messageCount === b.messageCount && a.sizeBytes === b.sizeBytes &&
+    a.name === b.name && a.path === b.path && a.cwd === b.cwd &&
     a.parentSession === b.parentSession && a.firstMessage === b.firstMessage &&
     a.firstMessageEnc?.ct === b.firstMessageEnc?.ct && a.lastThinkingLevel === b.lastThinkingLevel &&
     JSON.stringify(a.lastModel) === JSON.stringify(b.lastModel);

@@ -390,6 +390,7 @@ class CatalogStore {
           retire(current.id, previous);
         } else if (previous.active && (!manifest.canRemove || manifest.canRemove(current.id))) {
           changed.push({ ...previous, active: false });
+          libraryChanged = true;
         }
       }
     }
