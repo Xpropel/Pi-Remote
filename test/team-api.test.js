@@ -14,6 +14,21 @@ const submit = (member, thread, message) => member.submit(thread.id, { message }
 const ids = rows => rows.map(item => item.id);
 const size = data => Buffer.byteLength(JSON.stringify(data));
 
+test("team JSON responses declare the actual UTF-8 byte length for successful requests and errors", async t => {
+  const f = await service(t);
+  await f.project("工作站 🙂");
+  const headers = { Authorization: "Bearer " + f.owner.session };
+  for (const [path, status] of [["projects", 200], ["missing", 404]]) {
+    const res = await fetch(f.api + path, { headers });
+    const text = await res.text();
+    assert.equal(res.status, status);
+    assert.equal(Number(res.headers.get("content-length")), Buffer.byteLength(text));
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    assert.equal(res.headers.get("x-request-id"), JSON.parse(text).requestId);
+    if (status === 200) assert.match(text, /工作站/);
+  }
+});
+
 // Seed with a fixed clock for ties, without changing the process clock or
 // opening a second writer against a live service. The HTTP tests below then
 // use normal authentication, transactions and grant checks on that database.

@@ -9,6 +9,7 @@ const { sharedFiles, snapshotName, snapshotInfo, snapshotChanges, FILE_LIMIT } =
 const { serverOrigin } = require("./server");
 const { preparePi } = require("./pi");
 const { operations, routePath } = require("./protocol/contract.mjs");
+const { readTeamJson } = require("./protocol/http.mjs");
 const { failure, hasTeamCredential, id, limits, reply, workerUsage } = require("./protocol/models.mjs");
 const { sockets, workerHello, workerAuth, workerReady, workerEvent, workerProgress, claim, result } = require("./protocol/events.mjs");
 
@@ -96,8 +97,9 @@ async function contact(base, operation, body, host) {
     },
     ...(body ? { body: JSON.stringify(body) } : {}),
   });
-  check(/^application\/json(?:\s*;|$)/i.test(res.headers.get("content-type") || ""), "wrong_team");
-  const response = await res.json();
+  let response;
+  try { response = await readTeamJson(res, operation); }
+  catch { throw new TeamError(host ? "invalid_host" : "wrong_team"); }
   if (!res.ok && failure.is(response) && (host || ["bad_invite","slow_down","bad_key"].includes(response.error.code))) {
     throw new TeamError(response.error.code, res.status);
   }

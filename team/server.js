@@ -264,8 +264,11 @@ async function readBody(req, limit) {
 }
 
 function reply(res, status, data) {
-  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
-  res.end(JSON.stringify(data));
+  const body = Buffer.from(JSON.stringify(data));
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Content-Length": body.length,
+  });
+  res.end(body);
 }
 
 async function startTeamServer({ dir, host = "127.0.0.1", port = 8443, tls, publicOrigin, allowedOrigins = [], trustProxy = false, securityHeaders = true, requireAdminProof = true, rateLimitMax = LIMIT_MAX, rateLimitWindowMs = LIMIT_WINDOW_MS }) {

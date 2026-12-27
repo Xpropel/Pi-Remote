@@ -365,6 +365,87 @@ test("a 503 respects retry delay and leaving during backoff cancels the retry", 
   assert.equal(calls, 3)
 })
 
+test("team HTTP reads reject malformed UTF-8 and oversized answers without consuming another request", async t => {
+  let count = 0
+  const data = { team, member, policy }
+  const origin = await endpoint(t, (req, send, res) => {
+    count++
+    if (count === 4) return send(200, data)
+    const requestId = access.opaqueId()
+    const raw = JSON.stringify({ ok: true, requestId, data })
+    const headers = { "Content-Type": "application/json", "X-Request-Id": requestId }
+    if (count === 1) {
+      const offset = raw.indexOf(team.name)
+      res.writeHead(200, headers)
+      return res.end(Buffer.concat([Buffer.from(raw.slice(0, offset)), Buffer.of(0xff), Buffer.from(raw.slice(offset + 1))]))
+    }
+    const padding = " ".repeat(1024 * 1024)
+    if (count === 2) {
+      res.writeHead(200, { ...headers, "Content-Length": Buffer.byteLength(raw) + padding.length })
+    } else res.writeHead(200, headers)
+    res.write(padding)
+    res.end(raw)
+  })
+  const client = clientAt(t, origin)
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    await assert.rejects(client.read("me", {}), { message: "invalid_response" })
+    assert.equal(count, attempt)
+  }
+  assert.deepEqual(await client.read("me", {}), data)
+})
+
+test("the HTTP reader closes rejected streams early and accepts a fully escaped history page", async () => {
+  const { readTeamJson } = await import("../team/protocol/http.mjs")
+  const { readTeamJson: browserRead } = await import("../ui/src/pi/team/generated/http.ts")
+  const { limits } = await import("../team/protocol/models.mjs")
+  for (const read of [readTeamJson, browserRead]) {
+    const json = { "Content-Type": "application/json" }
+    for (const [headers, emit] of [
+      [{ "Content-Type": "text/html" }, false],
+      [{ ...json, "Content-Length": "9000000" }, false],
+      [json, true],
+    ]) {
+      let cancelled = false
+      const res = new Response(new ReadableStream({
+        start(controller) {
+          if (emit) controller.enqueue(new Uint8Array(1024 * 1024 + 1))
+        },
+        cancel() { cancelled = true },
+      }), { headers })
+      await assert.rejects(read(res, "me"))
+      assert.equal(cancelled, true)
+      assert.equal(res.body.locked, false)
+    }
+    const text = JSON.stringify({ value: "\u0001".repeat(limits.historyBytes), label: "界🙂" })
+    const bytes = Buffer.from(text)
+    const response = new Response(new ReadableStream({
+      start(controller) {
+        for (let start = 0; start < bytes.length; start += 32767) controller.enqueue(bytes.subarray(start, start + 32767))
+        controller.close()
+      },
+    }), { headers: json })
+    const value = await read(response, "messages")
+    assert.equal(value.value.length, limits.historyBytes)
+    assert.equal(value.label, "界🙂")
+    assert.equal(response.body.locked, false)
+  }
+})
+
+test("discarding an unauthorized reply releases its streaming connection and expires access once", async t => {
+  const closed = Promise.withResolvers()
+  const origin = await endpoint(t, (_req, _send, res) => {
+    closed.resolve(once(res, "close", { signal: AbortSignal.timeout(2500) }))
+    res.writeHead(401, { "Content-Type": "application/json" })
+    res.write("partial response")
+  })
+  const client = clientAt(t, origin)
+  let expired = 0
+  client.onExpired = () => { expired++ }
+  await assert.rejects(client.read("me", {}), { message: "unauthorized" })
+  assert.equal(expired, 1)
+  await closed.promise
+})
+
 test("HTML, mismatched request IDs and malformed JSON never advance the verified cursor", async t => {
   const seen = []
   const origin = await endpoint(t, (req, send, res) => {

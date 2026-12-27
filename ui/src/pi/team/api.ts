@@ -7,6 +7,7 @@ import {
 } from "./generated/contract.ts"
 import { failure, hasTeamCredential, id, limits, sharedTextFields, type Member, type MessageMatch, type Messages } from "./generated/models.ts"
 import { viewerHello } from "./generated/events.ts"
+import { discardTeamBody, readTeamJson } from "./generated/http.ts"
 
 export { adjust, has, rights, type Right, type Member, type Entry, type Granted, type CurrentProject, type Device,
   type Ticket, type TaskItem as Pending, type TaskStatus, type TaskSummary, type Snapshot,
@@ -161,11 +162,13 @@ async function request<K extends Operation>(
     },
     body: body ? JSON.stringify(body) : undefined,
   })
-  if (token && res.status === 401) throw new TeamError("unauthorized", 401)
+  if (token && res.status === 401) {
+    discardTeamBody(res)
+    throw new TeamError("unauthorized", 401)
+  }
   const invalid = token ? "invalid_response" : "wrong_service"
-  if (!/^application\/json(?:\s*;|$)/i.test(res.headers.get("content-type") || "")) throw new TeamError(invalid)
   let payload: unknown
-  try { payload = await res.json() }
+  try { payload = await readTeamJson(res, operation) }
   catch {
     if (signal.aborted) throw signal.reason
     throw new TeamError(invalid)
