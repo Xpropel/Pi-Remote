@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from "react"
 import { Camera, Image as ImageIcon, X } from "lucide-react"
 import { PiSheet } from "@/components/pi/shared/PiOverlay"
 import { cn } from "@/lib/utils"
-import { createBarcodeDetector, loadJsQr, type JsQrDecodeFn } from "./qrImageDecode"
+import { createBarcodeDetector } from "./qrImageDecode"
+import { LocalQrDecoder } from "./qrLocal"
 import { t } from "../../../i18n/index.ts"
 
 export interface PiQrSourceSheetProps {
@@ -111,11 +112,13 @@ export function PiQrScannerModal({ open, onClose, onDetected, onPickPhoto }: PiQ
     if (!open) return
     let disposed = false
     let stream: MediaStream | null = null
+    const decoder = new LocalQrDecoder()
     let rafId = 0
     let lastScanAt = 0
 
     const stopAll = () => {
       disposed = true
+      decoder.dispose()
       if (rafId) window.cancelAnimationFrame(rafId)
       if (stream) {
         for (const track of stream.getTracks()) {
@@ -164,10 +167,10 @@ export function PiQrScannerModal({ open, onClose, onDetected, onPickPhoto }: PiQ
       } catch {
         /* autoplay policy fallback */
       }
-      if (!disposed) setStarting(false)
+      if (disposed) return
+      setStarting(false)
 
-      const detector = createBarcodeDetector()
-      const jsQrFn: JsQrDecodeFn | null = detector ? null : await loadJsQr()
+      let detector = createBarcodeDetector()
 
       const canvas = document.createElement("canvas")
       const ctx = canvas.getContext("2d", { willReadFrequently: true })
@@ -180,9 +183,16 @@ export function PiQrScannerModal({ open, onClose, onDetected, onPickPhoto }: PiQ
           try {
             let value = ""
             if (detector) {
-              const hits = await detector.detect(video)
-              value = hits.find((h) => h.rawValue)?.rawValue?.trim() || ""
-            } else if (jsQrFn && ctx) {
+              try {
+                const hits = await detector.detect(video)
+                value = hits.find((h) => h.rawValue)?.rawValue?.trim() || ""
+              } catch {
+                // Some embedded browsers expose the constructor but can't
+                // process video. Switch once, without requesting a new stream.
+                detector = null
+              }
+            }
+            if (!disposed && !detector && ctx) {
               const scale = Math.min(1, 640 / Math.max(video.videoWidth, video.videoHeight))
               const w = Math.max(1, Math.round(video.videoWidth * scale))
               const h = Math.max(1, Math.round(video.videoHeight * scale))
@@ -191,9 +201,7 @@ export function PiQrScannerModal({ open, onClose, onDetected, onPickPhoto }: PiQ
                 canvas.height = h
               }
               ctx.drawImage(video, 0, 0, w, h)
-              const img = ctx.getImageData(0, 0, w, h)
-              const res = jsQrFn(img.data, w, h, { inversionAttempts: "attemptBoth" })
-              value = res?.data?.trim() || ""
+              value = await decoder.decode(ctx, { inversionAttempts: "attemptBoth" }) || ""
             }
             if (!disposed && value) {
               stopAll()

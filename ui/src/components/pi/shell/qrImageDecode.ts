@@ -1,19 +1,10 @@
+import { LocalQrDecoder } from "./qrLocal.ts"
+
 export interface BarcodeDetectorLike {
   detect(source: ImageBitmapSource): Promise<Array<{ rawValue?: string }>>
 }
 
 type BarcodeDetectorCtor = new (opts?: { formats?: string[] }) => BarcodeDetectorLike
-
-export interface JsQrOptions {
-  inversionAttempts?: "dontInvert" | "onlyInvert" | "attemptBoth" | "invertFirst"
-}
-
-export type JsQrDecodeFn = (
-  data: Uint8ClampedArray,
-  width: number,
-  height: number,
-  options?: JsQrOptions,
-) => { data?: string } | null
 
 export interface QrCropPass {
   sx: number
@@ -67,27 +58,13 @@ export function createBarcodeDetector(): BarcodeDetectorLike | null {
   }
 }
 
-let cachedJsQr: JsQrDecodeFn | null | undefined
-
-export async function loadJsQr(): Promise<JsQrDecodeFn | null> {
-  if (cachedJsQr !== undefined) return cachedJsQr
-  try {
-    const mod = await import("jsqr")
-    const fn = (mod as unknown as { default?: JsQrDecodeFn }).default ?? (mod as unknown as JsQrDecodeFn)
-    cachedJsQr = typeof fn === "function" ? fn : null
-  } catch {
-    cachedJsQr = null
-  }
-  return cachedJsQr
-}
-
 function drawPassToCanvas(
   canvas: HTMLCanvasElement,
   ctx: CanvasRenderingContext2D,
   source: CanvasImageSource,
   pass: QrCropPass,
   padColor: string,
-): { width: number; height: number } {
+): void {
   const scale = Math.min(1, pass.maxEdge / Math.max(pass.sw, pass.sh))
   const dw = Math.max(1, Math.round(pass.sw * scale))
   const dh = Math.max(1, Math.round(pass.sh * scale))
@@ -101,7 +78,6 @@ function drawPassToCanvas(
   ctx.fillRect(0, 0, totalW, totalH)
   ctx.imageSmoothingEnabled = true
   ctx.drawImage(source, pass.sx, pass.sy, pass.sw, pass.sh, pass.pad, pass.pad, dw, dh)
-  return { width: totalW, height: totalH }
 }
 
 /**
@@ -135,51 +111,44 @@ export async function decodeQrFromImageSource(
   if (!ctx) return null
 
   const passes = planQrScanPasses(width, height)
-  const jsQrFn = await loadJsQr()
-
-  for (let i = 0; i < passes.length; i += 1) {
-    if (signal?.aborted) return null
-    const pass = passes[i]!
-    const { width: cw, height: ch } = drawPassToCanvas(canvas, ctx, source, pass, "#ffffff")
-
-    // First retry native BarcodeDetector on the padded canvas (helps tight-cropped QRs)
-    if (detector && i === 0) {
-      try {
-        const hits = await detector.detect(canvas)
-        if (signal?.aborted) return null
-        const val = hits.find((h) => h.rawValue)?.rawValue?.trim()
-        if (val) return val
-      } catch {
-        /* continue to jsQR */
+  const decoder = new LocalQrDecoder()
+  signal?.addEventListener("abort", decoder.dispose, { once: true })
+  try {
+    for (const pass of passes) {
+      if (signal?.aborted) return null
+      drawPassToCanvas(canvas, ctx, source, pass, "#ffffff")
+      // A native retry with a quiet zone can read tight crops. It doesn't
+      // need to start the worker or fetch the JavaScript decoder.
+      if (detector && pass === passes[0]) {
+        try {
+          const hits = await detector.detect(canvas)
+          if (signal?.aborted) return null
+          const val = hits.find((h) => h.rawValue)?.rawValue?.trim()
+          if (val) return val
+        } catch {
+          /* continue to jsQR */
+        }
       }
-    }
-
-    if (jsQrFn) {
       try {
-        const img = ctx.getImageData(0, 0, cw, ch)
-        const hit = jsQrFn(img.data, cw, ch, { inversionAttempts: "attemptBoth" })
-        const val = hit?.data?.trim()
-        if (val) return val
+        const val = await decoder.decode(ctx, { inversionAttempts: "attemptBoth" })
+        if (val && !signal?.aborted) return val
       } catch {
         /* try next pass */
       }
     }
-  }
 
-  // Final pass with black quiet-zone padding for edge-to-edge inverted dark terminal QR crops
-  if (jsQrFn) {
-    try {
-      const { width: cw, height: ch } = drawPassToCanvas(canvas, ctx, source, passes[0]!, "#000000")
-      const img = ctx.getImageData(0, 0, cw, ch)
-      const hit = jsQrFn(img.data, cw, ch, { inversionAttempts: "onlyInvert" })
-      const val = hit?.data?.trim()
-      if (val) return val
-    } catch {
-      /* ignore */
-    }
+    if (signal?.aborted) return null
+    // In jsQR 1.4, onlyInvert doesn't build an inverted matrix. invertFirst
+    // works for edge-to-edge dark terminal codes with a black quiet zone.
+    drawPassToCanvas(canvas, ctx, source, passes[0]!, "#000000")
+    const result = await decoder.decode(ctx, { inversionAttempts: "invertFirst" })
+    return signal?.aborted ? null : result
+  } catch {
+    return null
+  } finally {
+    signal?.removeEventListener("abort", decoder.dispose)
+    decoder.dispose()
   }
-
-  return null
 }
 
 function loadHtmlImageFromFile(file: File): Promise<{ img: HTMLImageElement; cleanup: () => void }> {
