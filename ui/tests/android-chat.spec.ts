@@ -859,19 +859,16 @@ function historyFixture(count: number, initial: number, options: { largeTools?: 
     }
   }
   let subscriptions = 0
-  let held: (() => void) | undefined
+  const held: (() => void)[] = []
   return {
     calls,
     reply(send: () => void, kind: "read" | "snapshot" = "read") {
       const pause = kind === "read" ? options.hold : options.holdRefresh && subscriptions > 1
-      if (pause) held = send
+      if (pause) held.push(send)
       else send()
     },
-    release() {
-      const send = held
-      held = undefined
-      send?.()
-    },
+    release() { held.shift()?.() },
+    drop() { held.shift() },
     append(item: { role: string; content: unknown }) {
       add(item)
       return entries.at(-1)!.message
@@ -1048,6 +1045,72 @@ test("a fast Load after a delayed refresh keeps its anchor until the older page 
   expect(await measure()).toMatchObject({ first: 0, last: 49, count: 50 })
   expect(Math.abs((await anchor.boundingBox())!.y - top)).toBeLessThan(3)
   await expect(editor).toHaveValue("Keep this for later")
+  expect(host.sends).toEqual([])
+})
+
+test("reversing a pending history read honors the newer direction even if the earlier reply arrives first", async ({ page }) => {
+  const history = historyFixture(400, 25, { hold: true })
+  const { list, measure, load, move, host } = await readHistory(page, history, 399)
+  // Page past the initial snapshot so both directions need a computer read.
+  for (let n = 1; n <= 6; n++) {
+    await move()
+    await load.click()
+    await expect.poll(() => history.calls.length).toBe(n)
+    history.release()
+    await expect(list.getByText("Record " + (375 - n * 60), { exact: true })).toBeAttached()
+  }
+  expect(await measure()).toMatchObject({ first: 15, last: 350, count: 336 })
+  await move()
+  await load.click()
+  await expect.poll(() => history.calls.length).toBe(7)
+  await expect(list.getByText("Loading earlier messages…")).toBeVisible()
+  await move(true)
+  await list.getByText("Load newer messages", { exact: true }).click()
+  await expect.poll(() => history.calls.at(-1)?.view).toBe("newer")
+  expect(history.calls.at(-1)?.afterEntryId).toBe("m350")
+  history.release()
+  host.event({ type: "message_end", message: history.append({ role: "user", content: "Record 400" }) })
+  await expect(list.locator('[data-pi-part="transcript"]')).toHaveAttribute("data-pi-new-count", "1")
+  await expect(list.getByText("Loading newer messages…")).toBeVisible()
+  expect(await measure()).toMatchObject({ first: 15, last: 350, count: 336 })
+  history.release()
+  await expect(list.getByText("Record 366", { exact: true })).toBeAttached()
+  expect(await measure()).toMatchObject({ first: 31, last: 366, count: 336 })
+  expect(history.calls).toHaveLength(8)
+})
+
+test("Refresh gives feedback, ignores duplicate taps and offers another try after a lost snapshot", async ({ page }) => {
+  await page.clock.install()
+  const history = historyFixture(2, 2, { missingOnce: true, holdRefresh: true })
+  const host = await connectToList(page, "light", true, "list", history)
+  await page.locator('[data-pi-row-key="weekly"]').first().click()
+  const list = page.locator(scroller)
+  const refresh = list.getByText("Refresh", { exact: true })
+  await refresh.tap({ trial: true })
+  const box = (await refresh.boundingBox())!
+  const tap = () => page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2)
+  await tap()
+  await expect.poll(history.subscriptions).toBe(2)
+  history.drop()
+  await page.clock.fastForward(2000)
+  // Repeat the tap at the same screen position on a slow connection.
+  await tap()
+  await page.evaluate(() => new Promise(requestAnimationFrame))
+  expect(history.subscriptions()).toBe(2)
+  await expect(list.getByText("Refreshing…", { exact: true })).toBeVisible()
+  await expect(refresh).toHaveCount(0)
+  await page.clock.fastForward(8100)
+  await expect(refresh).toBeVisible()
+  expect(history.subscriptions()).toBe(2)
+  await refresh.click()
+  await expect.poll(history.subscriptions).toBe(3)
+  history.release()
+  await expect(list.getByText("Record 1", { exact: true })).toBeVisible()
+  await page.clock.fastForward(10_100)
+  await expect(refresh).toHaveCount(0)
+  await expect(list.getByText("Refreshing…", { exact: true })).toHaveCount(0)
+  expect(history.subscriptions()).toBe(3)
+  expect(history.calls).toEqual([])
   expect(host.sends).toEqual([])
 })
 

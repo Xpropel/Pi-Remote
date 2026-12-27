@@ -19,34 +19,49 @@ type RequestState = {
   text: string
 }
 
+// A full snapshot changes the session key and completes a refresh.
+// Offer another attempt if the computer stops replying.
+const REFRESH_RETRY_MS = 10_000
+type BranchRequest = { direction: BranchDirection; timer?: number }
+
 /** Only the visible page may accept a reply. A return to the live tail,
  * a second navigation or a new room retires the previous request. */
 export function useBranchRead(
   session: string | undefined, source: BranchSource | undefined, page: ReadingPage | null,
-  window: PositionedPage, show: (page: ReadingPage) => void,
+  position: PositionedPage, show: (page: ReadingPage) => void,
 ) {
   const [notice, setStatus] = useState<RequestState | null>(null)
   const status = notice?.session === session ? notice : null
-  const flight = useRef<object | null>(null)
-  const current = { ...page, visible: window.visible }
-  useLayoutEffect(() => {
-    return () => { flight.current = null }
-  }, [session])
+  const flight = useRef<BranchRequest | null>(null)
+  const current = { ...page, visible: position.visible }
+  const retire = useCallback(() => {
+    if (flight.current?.timer !== undefined) window.clearTimeout(flight.current.timer)
+    flight.current = null
+  }, [])
+  useLayoutEffect(() => retire, [session, retire])
 
   const cancel = useCallback(() => {
-    flight.current = null
+    retire()
     setStatus(null)
-  }, [])
+  }, [retire])
 
   const read = async (direction: BranchDirection, visible: () => boolean) => {
-    if (!source || flight.current) return
+    // The reader can reach the opposite end of a page before a reply.
+    // A request in that direction supersedes the old one and its anchor.
+    if (!source || flight.current?.direction === direction || flight.current?.timer !== undefined) return
+    const ticket: BranchRequest = { direction }
+    flight.current = ticket
     if ((status?.direction === direction && status.stale) ||
-        (direction === "history" && source.history.limit === "empty")) {
+        (direction === "history" && (source.history.limit === "empty" || source.history.limit === "stale"))) {
+      setStatus({ session, direction, pending: true, text: t("Refreshing…") })
+      ticket.timer = window.setTimeout(() => {
+        if (flight.current !== ticket) return
+        flight.current = null
+        setStatus(status)
+      }, REFRESH_RETRY_MS)
       source.refresh()
       return
     }
-    const ticket = {}
-    flight.current = ticket
     setStatus({ session, direction, pending: true, text: direction === "history" ? t("Loading earlier messages…") : t("Loading newer messages…") })
     try {
       const cached = cachedPage(current, direction)
