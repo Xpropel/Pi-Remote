@@ -228,6 +228,100 @@ test("static assets carry security headers (CSP / nosniff / X-Frame-Options / Re
   assert.match(csp, /base-uri 'self'/);
 });
 
+test("a warm page serves assets without synchronously inspecting the entry HTML for every response", async t => {
+  const index = path.join(webRoot, "index.html");
+  const original = fs.statSync;
+  let checks = 0;
+  t.mock.method(fs, "statSync", function (file, ...args) {
+    if (file === index) checks++;
+    return original.call(this, file, ...args);
+  });
+  const html = await request("/");
+  assert.equal(html.status, 200);
+  const policy = html.headers["content-security-policy"];
+  const before = checks;
+  const results = await Promise.all(Array.from({ length: 12 }, () => request("/assets/plain.js", "HEAD")));
+  for (const result of results) {
+    assert.equal(result.status, 200);
+    assert.equal(result.headers["content-security-policy"], policy);
+  }
+  assert.equal(checks - before, 0);
+});
+
+test("one verified page read supplies the browser policy, raw HTML and compressed SPA responses", async t => {
+  const { readInlineScriptHashes } = require("../relay/web");
+  const { gunzipSync, brotliDecompressSync } = require("node:zlib");
+  const index = path.join(webRoot, "index.html");
+  const publish = value => {
+    const html = "<!doctype html><script>window.release=" + value + "</script>" + " ".repeat(4096);
+    write("index.html", html);
+    fs.utimesSync(index, 1_600_000_000, 1_600_000_000);
+    return html;
+  };
+  t.after(() => write("index.html", INDEX));
+  const reference = fs.realpathSync(index);
+  const open = t.mock.method(fs.promises, "open");
+  const first = publish(1);
+  const hash = readInlineScriptHashes(webRoot)[0];
+  const codings = ["identity", "br", "gzip"];
+  const results = await Promise.all(Array.from({ length: 12 }, (_, i) => request(
+    i % 2 ? "/" : "/sessions/selected", "GET", { "Accept-Encoding": codings[i % 3] },
+  )));
+  for (const [i, result] of results.entries()) {
+    const coding = codings[i % 3];
+    assert.equal(result.status, 200);
+    assert.equal(result.headers["content-encoding"] || "identity", coding);
+    const bytes = coding === "identity" ? result.bytes : coding === "br" ? brotliDecompressSync(result.bytes) : gunzipSync(result.bytes);
+    assert.equal(bytes.toString(), first);
+    assert(result.headers["content-security-policy"].includes(hash));
+  }
+  assert.equal(open.mock.calls.filter(c => c.arguments[0] === reference).length, 1);
+  const updated = publish(2);
+  const response = await request("/sessions/selected", "GET", { "If-None-Match": results[0].headers.etag });
+  assert.equal(response.status, 200);
+  assert.equal(response.body, updated);
+  assert(!response.headers["content-security-policy"].includes(hash));
+  assert(response.headers["content-security-policy"].includes(readInlineScriptHashes(webRoot)[0]));
+  assert.equal(open.mock.calls.filter(c => c.arguments[0] === reference).length, 2);
+});
+
+test("entry page publication during a read retries once and never caches a partial page", async t => {
+  const { readInlineScriptHashes } = require("../relay/web");
+  const original = "<script>window.first=1</script>";
+  const changed = "<script>window.second=2</script>" + " ".repeat(2048);
+  const file = fs.realpathSync(write("index.html", original));
+  t.after(() => write("index.html", INDEX));
+  const open = fs.promises.open;
+  let attempts = 0;
+  const churn = t.mock.method(fs.promises, "open", async (target, ...args) => {
+    const handle = await open(target, ...args);
+    if (target === file) {
+      attempts++;
+      const read = handle.readFile.bind(handle);
+      t.mock.method(handle, "readFile", async () => {
+        const bytes = await read();
+        fs.appendFileSync(file, " ");
+        return bytes;
+      });
+    }
+    return handle;
+  });
+  const first = await request("/sessions");
+  assert.equal(first.status, 503);
+  assert.equal(attempts, 2);
+  churn.mock.restore();
+  write("index.html", changed);
+  const expected = readInlineScriptHashes(webRoot)[0];
+  const ready = await request("/sessions");
+  assert.equal(ready.status, 200);
+  assert.equal(ready.body, changed);
+  assert(ready.headers["content-security-policy"].includes(expected));
+  const revalidated = await request("/", "GET", { "If-None-Match": ready.headers.etag });
+  assert.equal(revalidated.status, 304);
+  assert.equal(revalidated.body, "");
+  assert.equal(revalidated.headers["content-security-policy"], ready.headers["content-security-policy"]);
+});
+
 test("GET /healthz: JSON, no-store; HEAD has empty body", async () => {
   const r = await request("/healthz");
   assert.equal(r.status, 200);

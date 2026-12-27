@@ -353,6 +353,43 @@ test("CSP, case-insensitive local host check, and Vary: Origin merging work clea
   assert.doesNotMatch(built, /connect-src[^;]*\s(?:http:|ws:|\*)(?:\s|;|$)/);
 });
 
+test("team assets reuse the entry policy and a same-size page update refreshes the script hashes", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-team-entry-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const index = path.join(dir, "index.html");
+  const publish = version => {
+    fs.writeFileSync(index, "<script>window.version=" + version + "</script>");
+    fs.utimesSync(index, 1_600_000_000, 1_600_000_000);
+  };
+  publish(1);
+  const builder = makeWebCspBuilder(dir, "https://viewer.example", [], undefined);
+  const page = { headers: { host: "127.0.0.1:8443" } };
+  const previous = builder(page);
+  assert.match(previous, /'sha256-/);
+  const f = await service(t);
+  publish(2);
+  const current = builder(page);
+  assert.match(current, /'sha256-/);
+  assert.notEqual(current, previous);
+
+  const response = await fetch(f.base + "/?team=1");
+  assert.equal(response.status, 200);
+  await response.arrayBuffer();
+  const entry = path.resolve(__dirname, "../web/index.html");
+  const original = fs.statSync;
+  let checks = 0;
+  t.mock.method(fs, "statSync", function (file, ...args) {
+    if (file === entry) checks++;
+    return original.call(this, file, ...args);
+  });
+  for (const asset of ["favicon.svg", "icon-192.png", "manifest.webmanifest"]) {
+    const result = await fetch(f.base + "/" + asset, { method: "HEAD" });
+    assert.equal(result.status, 200);
+    assert.equal(result.headers.get("content-security-policy"), response.headers.get("content-security-policy"));
+  }
+  assert.equal(checks, 0);
+});
+
 test("own active jobs survive history pagination, review pages check current grants and never expose history", async t => {
   const f = await service(t);
   const p = await f.project("Pager", true);

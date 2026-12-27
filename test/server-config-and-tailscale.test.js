@@ -393,8 +393,6 @@ test("setup buildLocalRelayConfig defaults to loopback, gates remote exec on --l
 test("tailscale helper detects CGNAT IPs, parses serve status, and separates tailscaleUrls from lanUrls", () => {
   const ts = require("../relay/tailscale.js");
   const controllers = require("../relay/controllers.js");
-  const { readInlineScriptHashes, makeServeWeb } = require("../relay/web.js");
-  const http = require("node:http");
 
   assert.equal(ts.isTailscaleIpv4("100.64.0.1"), true);
   assert.equal(ts.isTailscaleIpv4("100.127.255.254"), true);
@@ -456,8 +454,10 @@ test("tailscale helper detects CGNAT IPs, parses serve status, and separates tai
   assert.equal(access.tailscaleUrl, "https://dev.example.ts.net/");
   assert.deepEqual(access.tailscaleUrls, ["http://100.90.3.4:7002/", "http://100.80.1.2:7002/"]);
   assert.equal(access.lanUrls.some((u) => u.includes("100.90.3.4")), false);
+});
 
-  // Verify web.js SHA-256 script-src hashing and strict cspConnectSrc replacement.
+test("personal web headers honor the selected connect origins and inline scripts", () => {
+  const { readInlineScriptHashes } = require("../relay/web.js");
   const webRoot = tmpDir("pi-web-csp-");
   try {
     fs.writeFileSync(path.join(webRoot, "index.html"), "<!doctype html><html><head><script>window.__ok=1</script></head><body>ok</body></html>");
@@ -467,15 +467,6 @@ test("tailscale helper detects CGNAT IPs, parses serve status, and separates tai
     assert.match(strict["Content-Security-Policy"], new RegExp(`script-src 'self' ${hashes[0].replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
     assert.doesNotMatch(strict["Content-Security-Policy"], /script-src[^;]*unsafe-inline/);
     assert.match(strict["Content-Security-Policy"], /connect-src 'self' https:\/\/dev\.example\.ts\.net;/);
-    const serve = makeServeWeb(webRoot, { cspConnectSrc: ["https://dev.example.ts.net"] });
-    const req = { method: "GET", url: "/", headers: {} };
-    let capturedHeaders = null;
-    const res = new http.ServerResponse(req);
-    res.writeHead = (_code, hdrs) => { capturedHeaders = hdrs; return res; };
-    res.end = () => res;
-    // Wait briefly isn't needed for synchronous check via buildSecurityHeaders; clean up dir directly.
-    void serve;
-    void capturedHeaders;
   } finally {
     fs.rmSync(webRoot, { recursive: true, force: true });
   }

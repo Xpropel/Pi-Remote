@@ -3,11 +3,9 @@
 const http = require("node:http");
 const https = require("node:https");
 const net = require("node:net");
-const crypto = require("node:crypto");
-const fs = require("node:fs");
 const { once } = require("node:events");
 const path = require("node:path");
-const { makeServeWeb } = require("../relay/web");
+const { makeServeWeb, readInlineScriptHashes } = require("../relay/web");
 const { serviceLifetime } = require("./lifecycle");
 const { check, opaqueId, TeamError } = require("./access");
 const { openTeam, privateDir } = require("./database");
@@ -162,33 +160,9 @@ function appendVary(res, token) {
 }
 
 function makeWebCspBuilder(webRoot, canonical, allowedOrigins, tls) {
-  const indexFile = path.join(webRoot, "index.html");
-  let cached = { key: "", hashes: [] };
   const trustedOrigins = allowedOrigins.map(serverOrigin);
-  function inlineScriptHashes() {
-    try {
-      const stat = fs.statSync(indexFile);
-      const key = `${stat.ino}:${stat.mtimeMs}:${stat.size}`;
-      if (cached.key === key) return cached.hashes;
-      const html = fs.readFileSync(indexFile, "utf8");
-      const hashes = [];
-      const re = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
-      let match;
-      while ((match = re.exec(html))) {
-        if (/\bsrc\s*=/i.test(match[1])) continue;
-        const normalized = match[2].replace(/\r\n?/g, "\n");
-        const hash = crypto.createHash("sha256").update(normalized, "utf8").digest("base64");
-        hashes.push(`'sha256-${hash}'`);
-      }
-      cached = { key, hashes };
-      return hashes;
-    } catch {
-      cached = { key: "", hashes: [] };
-      return [];
-    }
-  }
-  return req => {
-    const scripts = ["'self'", ...inlineScriptHashes()].join(" ");
+  return (req, hashes = readInlineScriptHashes(webRoot)) => {
+    const scripts = ["'self'", ...hashes].join(" ");
     const connect = new Set(["'self'"]);
     if (canonical) {
       connect.add(canonical.replace(/^http/, "ws"));
@@ -272,8 +246,10 @@ async function startTeamServer({ dir, host = "127.0.0.1", port = 8443, tls, publ
   const canonical = publicOrigin && serverOrigin(publicOrigin);
   const allowed = originPolicy(tls, publicOrigin, allowedOrigins);
   const webRoot = path.resolve(__dirname, "../web");
-  const serve = makeServeWeb(webRoot, { securityHeaders: false });
-  const webCsp = makeWebCspBuilder(webRoot, canonical, allowedOrigins, tls);
+  const serve = makeServeWeb(webRoot, {
+    securityHeaders: false,
+    contentSecurityPolicy: securityHeaders ? makeWebCspBuilder(webRoot, canonical, allowedOrigins, tls) : undefined,
+  });
   const limiter = authLimit({ trustProxy, max: rateLimitMax, windowMs: rateLimitWindowMs });
   const lifetime = serviceLifetime(privateDir(dir));
   const { close, resources } = lifetime;
@@ -302,7 +278,6 @@ async function startTeamServer({ dir, host = "127.0.0.1", port = 8443, tls, publ
             res.writeHead(302, { Location: "/?team=1", "Cache-Control": "no-store" });
             return res.end();
           }
-          if (securityHeaders !== false) res.setHeader("Content-Security-Policy", webCsp(req));
           return serve(req, res);
         }
         if (securityHeaders !== false) res.setHeader("Content-Security-Policy", API_CSP);

@@ -110,4 +110,6 @@ viewerAuth.js
 viewerFlow.js
 web.js
 webEncoding.js
+webHeaders.js
+webIndex.js
 wire.js
