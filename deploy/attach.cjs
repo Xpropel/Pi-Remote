@@ -426,6 +426,7 @@ class AttachController {
      */
     this.browseRoots = pinDirectories(options.browseRoots, this.platform).slice(0, BROWSE_ROOTS_MAX);
     // Only records confirmed by the relay are eligible for a preview.
+    this.lockedListing = null;
     this.publishedFiles = new Map();
     this.publishedSessions = new Map();
     this.uncertainSessions = new Set();

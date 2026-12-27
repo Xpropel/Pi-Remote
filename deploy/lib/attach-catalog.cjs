@@ -64,13 +64,13 @@ function permitted(ctl, op, committedFull = false) {
   const access = op.access();
   if (access === "current") return true;
   ctl.catalogBaseline = null;
-  // A first grant can cross a successful receipt for a complete,
-  // metadata-only snapshot. The relay consumed the sequence. Keep
-  // the socket, discard those rows and read the entire library again.
-  // Never continue an unfinished upload or reuse its proof.
+  // First activation may occur at the receipt or during a later
+  // yield while installing that snapshot. Already indexed metadata
+  // still carries the locked content tag, so it cannot serve a preview.
+  // Discard the proof and replace the entire observation before reuse.
   if (committedFull && access === "unlocked") {
-    ctl.librarySequence++;
-    op.recheck = true;
+    op.activated = true;
+    op.full = op.recheck = true;
     return false;
   }
   ctl.dropConnection("session access changed");
@@ -154,7 +154,11 @@ async function publish(ctl, op, offer) {
     if (!current(ctl, op)) return false;
     waitForReceipt(false);
     const receipt = await response;
-    if (!receipt || !permitted(ctl, op, receipt.ok && full && !truncated)) return false;
+    if (!receipt || !current(ctl, op)) return false;
+    // Consume the sequence at its sole commit point. Installing local
+    // rows can yield many times, but cannot commit the same batch twice.
+    if (receipt.ok) ctl.librarySequence++;
+    if (!permitted(ctl, op, receipt.ok && full && !truncated)) return false;
     if (!receipt.ok) {
       if (digest && receipt.code === "upload_required") return UPLOAD;
       throw Object.assign(new Error("The relay rejected this observation"), {
@@ -172,7 +176,6 @@ async function publish(ctl, op, offer) {
         total: observed, presence: !!inventory || !!offer.presence, generation: op.generation,
         policy: op.policy, pageBytes: ctl.manifestBatch.pageBytes,
       } : null;
-    ctl.librarySequence++;
     return true;
   } finally {
     pending.finish(null);
@@ -355,7 +358,8 @@ async function acknowledge(ctl, op, records, remember) {
   for (let i = 0; i < records.length; i++) {
     if (i % 1024 === 0 && performance.now() >= until) {
       await yieldTurn();
-      if (!permitted(ctl, op)) return false;
+      // Only complete, successfully committed observations reach here.
+      if (!permitted(ctl, op, true)) return false;
       until = performance.now() + 4;
     }
     remember(records[i]);

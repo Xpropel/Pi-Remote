@@ -335,6 +335,106 @@ test("only a successful, complete first unlock with unchanged scope can keep the
   }
 });
 
+test("an activation rescan explicitly retires a removed project file from the committed locked listing", async t => {
+  const { encodeCwdDir } = require("../deploy/lib/attach-launch.cjs");
+  const { ctl, socket, frames, save, folder, cwd } = fixture(t);
+  ctl.deviceKeys = {};
+  ctl.sessionAccess = "projects";
+  const root = path.join(path.dirname(folder), encodeCwdDir(cwd, ctl.platform));
+  const removed = save("gone", "private", root);
+  const survivor = save("kept", "private", root);
+  socket.acknowledge = false;
+  const initial = ctl.publishLibrary();
+  await waitFor(() => frames.length === 1);
+  assert.equal(frames[0].coverage, "listed");
+  assert.equal(frames[0].sessions.length, 2);
+  fs.unlinkSync(removed);
+  ctl.archiveAckKey = () => Buffer.alloc(32, 7);
+  socket.acknowledge = true;
+  ctl.handleMessage(receipt(frames[0]));
+  await initial;
+  await waitFor(() => settled(ctl));
+  assert.ok(ctl.ws === socket);
+  assert.equal(ctl.publishedSessions.get("kept").file, survivor);
+  assert.equal(ctl.publishedSessions.has("gone"), false);
+  assert.deepEqual(frames.flatMap(frame => frame.removed ?? []), ["gone"]);
+  assert.equal(ctl.lockedListing, null);
+  assert.ok(!JSON.stringify(frames).includes("private"));
+});
+
+test("locked metadata cannot serve previews or retire a session restored under a different filename", async t => {
+  const { encodeCwdDir } = require("../deploy/lib/attach-launch.cjs");
+  const { ctl, socket, frames, save, folder, cwd } = fixture(t);
+  ctl.deviceKeys = {};
+  ctl.sessionAccess = "projects";
+  const root = path.join(path.dirname(folder), encodeCwdDir(cwd, ctl.platform));
+  const file = save("returning", "previous answer", root);
+  socket.acknowledge = false;
+  const initial = ctl.publishLibrary();
+  await waitFor(() => frames.length === 1);
+  const first = frames[0];
+  fs.unlinkSync(file);
+  ctl.onlineRooms = [{ id: "returning" }];
+  ctl.archiveAckKey = () => Buffer.alloc(32, 7);
+  socket.acknowledge = true;
+  ctl.handleMessage(receipt(first));
+  await initial;
+  await waitFor(() => settled(ctl));
+  assert.ok(ctl.lockedListing?.has("returning"));
+  assert.equal(ctl.publishedSessions.size, 0);
+  await preview(ctl, "returning", "previous", first.sessions[0].fileRevision);
+  assert.equal(frames.at(-1).code, "not_found");
+  ctl.onlineRooms = [];
+  const restored = path.join(root, "987_returning.jsonl");
+  fs.renameSync(save("returning", "new answer", root), restored);
+  await ctl.rescanOnce();
+  assert.equal(ctl.publishedSessions.get("returning").file, restored);
+  assert.equal(ctl.lockedListing, null);
+  assert.ok(!frames.some(frame => frame.removed));
+  await preview(ctl, "returning", "current");
+  assert.equal(frames.at(-1).session.enc, 1);
+  assert.ok(!JSON.stringify(frames).includes("answer"));
+});
+
+test("a grant during local indexing rechecks the entire committed catalog without consuming its sequence twice", async t => {
+  const catalog = require("../deploy/lib/attach-catalog.cjs");
+  const { ctl, socket, frames } = fixture(t);
+  const records = Array.from({ length: 2049 }, (_, i) => ({
+    id: "room-" + i, row: { id: "room-" + i, cwd: "/work", name: "Record", firstMessage: null },
+  }));
+  let time = 0, applied = 0, access = "current";
+  t.mock.method(performance, "now", () => time);
+  const op = ctl.libraryScan = {
+    socket, generation: ctl.manifestBatch.generation, access: () => access, full: true,
+    root: "/fixture", coverage: "both", updatedAt: Date.now(),
+  };
+  const accepted = await catalog.upsert(ctl, op, records, () => {
+    if (++applied === 1024) {
+      // Make the first slice yield exactly once, after the commit
+      // receipt and before the rest of the local index is installed.
+      time += 5;
+      setImmediate(() => { access = "unlocked"; });
+    }
+  });
+  assert.equal(accepted, false);
+  assert.equal(applied, 1024);
+  assert.ok(ctl.ws === socket && ctl.authed);
+  assert.equal(ctl.librarySequence, 2);
+  assert.equal(ctl.catalogBaseline, null);
+  assert.equal(op.recheck, true);
+  // The replacement starts a distinct transaction on the same socket.
+  access = "current";
+  frames.length = 0;
+  records[0].row.name = "Updated after activation";
+  applied = 0;
+  const next = ctl.libraryScan = { ...op, recheck: false };
+  assert.ok(await catalog.upsert(ctl, next, records, () => { applied++; }));
+  assert.ok(frames.every(frame => frame.sequence === 2 && frame.generation === op.generation));
+  assert.equal(applied, records.length);
+  assert.equal(ctl.librarySequence, 3);
+  assert.ok(ctl.catalogBaseline?.digest);
+});
+
 test("metadata scans do not reread message bodies for previews and a canceled selection publishes nothing", async t => {
   const { ctl, frames, save } = fixture(t);
   const file = save("big");

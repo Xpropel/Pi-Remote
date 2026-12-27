@@ -52,6 +52,7 @@ function authorized(ctl, scope, id, expected, mode) {
 }
 
 function remember(ctl, record) {
+  ctl.lockedListing?.delete(record.id);
   if (ctl.libraryIndexes && ctl.libraryIndexes.entries.get(record.file)?.stamp !== record.stamp) {
     ctl.libraryIndexes.delete(record.file);
   }
@@ -74,6 +75,7 @@ function removed(ctl, id) {
 }
 
 function forget(ctl, id) {
+  ctl.lockedListing?.delete(id);
   const record = ctl.publishedSessions.get(id);
   if (record && ctl.publishedFiles.get(record.file) === record) {
     ctl.publishedFiles.delete(record.file);
@@ -352,8 +354,18 @@ async function unchanged(ctl, op, scope, refresh = false) {
   } catch { return false; }
 }
 
+// The relay can have committed locked metadata before this computer
+// finished indexing it. Use that listing only to check for removals.
+// It cannot authorize previews, content searches or file commands.
+function* withLockedListing(ctl) {
+  yield* ctl.publishedSessions;
+  for (const entry of ctl.lockedListing) {
+    if (entry[1] && !ctl.publishedSessions.has(entry[0])) yield entry;
+  }
+}
+
 function verifiedMissing(ctl, scope, id) {
-  const prior = ctl.publishedSessions.get(id);
+  const prior = ctl.publishedSessions.get(id) ?? ctl.lockedListing?.get(id);
   if (!prior || !history.covers(scope, prior) || ctl.onlineRooms.some(room => room.id === id)) return false;
   try {
     const version = stamp(prior.file);
@@ -428,7 +440,8 @@ async function scan(ctl, op) {
 
   if (!op.incomplete && ctl.reconcileAfterPartial) op.full = true;
   const missing = [];
-  for (const [id, prior] of ctl.publishedSessions) {
+  const previous = ctl.lockedListing?.size ? withLockedListing(ctl) : ctl.publishedSessions;
+  for (const [id, prior] of previous) {
     if (performance.now() - slice >= 4) {
       await yieldTurn();
       if (!catalog.current(ctl, op)) return;
@@ -479,7 +492,10 @@ async function scan(ctl, op) {
   if (op.moving || op.listed) op.coverage = "listed";
   op.updatedAt = Date.now();
   if (((op.full && !op.moving) || records.length) &&
-      !await catalog.upsert(ctl, op, records, record => remember(ctl, record))) return;
+      !await catalog.upsert(ctl, op, records, record => remember(ctl, record))) {
+    if (op.activated && op.seen.size && catalog.current(ctl, op)) ctl.lockedListing = op.seen;
+    return;
+  }
   if (!catalog.current(ctl, op)) return;
   if (op.full) ctl.reconcileAfterPartial = !!(op.incomplete || op.listed);
   if (!op.incomplete && missing.length) {
@@ -490,6 +506,7 @@ async function scan(ctl, op) {
     }, id => verifiedMissing(ctl, latest, id), id => removed(ctl, id));
   }
   if (!catalog.current(ctl, op)) return;
+  if (ctl.lockedListing && !ctl.lockedListing.size) ctl.lockedListing = null;
   if (op.moving) {
     ctl.libraryRetryDelay = Math.min(1500, Math.max(100, ctl.libraryRetryDelay * 2));
     return;
