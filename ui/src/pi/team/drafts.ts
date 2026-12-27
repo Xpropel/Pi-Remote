@@ -162,6 +162,9 @@ export class TeamDrafts {
     if (accepted) return this.restore(path, item, true)
     const clear = definitive ? { operationId: undefined, submittedDue: undefined } : {}
     const draft = { ...item.draft, busy: false, ...clear }
+    // A rejected send can use a fresh operation ID. Keep its chosen
+    // instant until the user edits the schedule, even after a zone change.
+    if (definitive && item.draft.submittedDue !== undefined) draft.originalDue = item.draft.submittedDue
     if (problem) draft.problem = problem
     else delete draft.problem
     this.save(path, { ...item, draft })

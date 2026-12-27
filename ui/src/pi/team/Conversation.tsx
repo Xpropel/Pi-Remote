@@ -5,6 +5,7 @@ import { PiReply } from "@/components/pi/conversation/PiReply"
 import { t } from "@/i18n/index"
 import { hasTeamCredential, historyStates, prompt, type MessageMatch } from "./generated/models"
 import { localScheduleTimes, toLocalInputValue, utcOffset } from "@/relay/schedule"
+import { useDeviceTimeZone } from "./useDeviceTimeZone"
 import { problemOf, rejectedWrite, TeamError, type TeamProblem, has, type CurrentProject, type History, type TaskStatus, type TeamClient } from "./api"
 import { Dialog, KeyField, Problem } from "./controls"
 import { sharedInput } from "./sharedInput"
@@ -566,9 +567,13 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
 }) {
   const { drafts } = client
   const draft = useSyncExternalStore(drafts.subscribe, () => drafts.get(path))
-  const { message, scheduled, busy, retry, review, originalDue } = draft
-  const due = originalDue === undefined ? draft.due : toLocalInputValue(originalDue)
-  const occurrence = originalDue === undefined ? draft.occurrence : String(originalDue - originalDue % 60_000)
+  const { message, scheduled, busy, retry, review } = draft
+  const zone = useDeviceTimeZone(scheduled)
+  // Existing schedules and unconfirmed sends have a fixed instant. Display
+  // that instant in the device's current zone, including a repeated hour.
+  const fixedDue = draft.submittedDue ?? draft.originalDue
+  const due = fixedDue === undefined ? draft.due : toLocalInputValue(fixedDue)
+  const occurrence = fixedDue === undefined ? draft.occurrence : String(fixedDue - fixedDue % 60_000)
   const ready = channel.connected && channel.threadReady
   // A lost response can leave the source cancelled or dismissed. In that case an
   // unchanged operation ID is the only way to recover its receipt safely.
@@ -582,7 +587,7 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
       : historyStates.some(state => state === row.state))
   const authorized = !retry || (ready && (uncertain || (matched && !status.error && status.generation === channel.tasks)))
   const times = scheduled && due ? localScheduleTimes(due) : []
-  const instant = originalDue ?? (times.length === 1 ? times[0] : times.find(at => String(at) === occurrence))
+  const instant = fixedDue ?? (times.length === 1 ? times[0] : times.find(at => String(at) === occurrence))
   const [issue, report] = useState<{ source?: string; problem: TeamProblem; limit?: boolean }>()
   const local = issue?.source === retry?.taskId ? issue : undefined
   const error = local?.problem ?? draft.problem
@@ -642,8 +647,7 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
       setError({ message: t("Enter a message of up to 32 KB.") })
       return
     }
-    // Never reinterpret an uncertain request if the device changed time zones.
-    const date = scheduled ? draft.submittedDue ?? instant : undefined
+    const date = scheduled ? instant : undefined
     if (scheduled && !draft.operationId) {
       const problem = scheduleError(times, date)
       if (problem) { setError({ message: problem }); return }
@@ -717,7 +721,7 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
               <input type="datetime-local" required value={due} disabled={busy || uncertain}
                 onChange={e => change({ due: e.target.value, occurrence: "", originalDue: undefined })} />
             </label>
-            <small>{Intl.DateTimeFormat().resolvedOptions().timeZone}{times.length === 1 && ` · ${utcOffset(times[0])}`}</small>
+            <small>{zone}{times.length === 1 && ` · ${utcOffset(times[0])}`}</small>
             {times.length > 1 && (
               <select aria-label={t("UTC offset")} value={occurrence} disabled={busy || uncertain}
                 onChange={event => change({ due, occurrence: event.currentTarget.value, originalDue: undefined })}>

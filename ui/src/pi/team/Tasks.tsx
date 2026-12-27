@@ -1,4 +1,4 @@
-import { memo, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react"
+import { createContext, memo, useContext, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react"
 import { Check, X } from "lucide-react"
 import { getLanguage, t } from "@/i18n/index"
 import {
@@ -13,14 +13,18 @@ import { activeStates, hasTeamCredential, historyStates, limits, searchKey } fro
 import { draftLimitMessage, taskIssues, taskNames } from "./labels"
 import { useListReturn, usePager, type ListPlace } from "./Pager"
 import { useTeamData, useViewAction, type Channel } from "./useTeam"
+import { useDeviceTimeZone } from "./useDeviceTimeZone"
 
 type TaskProps = {
   client: TeamClient; channel: Channel; project: Pick<Granted, "id" | "revision" | "bits">
   open: (session: SessionRef) => void
 }
 const active = (item: Pending) => activeStates.some(state => state === item.state)
+const TaskDates = createContext<Intl.DateTimeFormat | null>(null)
 
 export function Tasks({ summary, startReviews, ...props }: TaskProps & { summary: TaskSummary; startReviews: boolean }) {
+  const timeZone = useDeviceTimeZone()
+  const dates = useMemo(() => new Intl.DateTimeFormat(getLanguage(), { dateStyle: "medium", timeStyle: "long", timeZone }), [timeZone])
   const counts = { active: summary.pending.length, reviews: summary.reviews, history: summary.history }
   const sections = (["active", "reviews", "history"] as const).filter(name => counts[name] || (startReviews && name === "reviews"))
   const labels = { active: t("My tasks"), reviews: t("Reviews"), history: t("History") }
@@ -28,7 +32,7 @@ export function Tasks({ summary, startReviews, ...props }: TaskProps & { summary
   const current = sections.includes(selected) ? selected : sections[0]
   if (current !== selected) select(current)
   return (
-    <>
+    <TaskDates.Provider value={dates}>
       {sections.length > 1 && (
         <nav className="pt-tabs pt-task-tabs" aria-label={t("Tasks")}>
           {sections.map(section => (
@@ -42,7 +46,7 @@ export function Tasks({ summary, startReviews, ...props }: TaskProps & { summary
         <TaskSection key={section} {...props} section={section} total={counts[section]} selected={section === current} />
       ) : null)}
       {!counts[current] && <p>{t("No reviews pending")}</p>}
-    </>
+    </TaskDates.Provider>
   )
 }
 
@@ -206,8 +210,8 @@ function TaskDetail({ item, client, channel, project, open, close, explain }: Ta
   )
 }
 
-const taskDate = new Intl.DateTimeFormat(getLanguage(), { dateStyle: "medium", timeStyle: "long" })
 const TaskStamp = memo(function TaskStamp({ state, time }: { state: Pending["state"]; time: number }) {
+  const taskDate = useContext(TaskDates)!
   return <small>{taskNames[state]} · <time dateTime={new Date(time).toISOString()}>{taskDate.format(time)}</time></small>
 })
 
