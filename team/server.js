@@ -260,6 +260,12 @@ function reply(res, status, data) {
   res.end(body);
 }
 
+/**
+ * @typedef {{dir: string, host?: string, port?: number, tls?: {cert: Buffer | string, key: Buffer | string},
+ *   publicOrigin?: string, allowedOrigins?: readonly string[], trustProxy?: boolean, securityHeaders?: boolean,
+ *   requireAdminProof?: boolean, rateLimitMax?: number, rateLimitWindowMs?: number}} ServerOptions
+ * @param {ServerOptions} options
+ */
 async function startTeamServer({ dir, host = "127.0.0.1", port = 8443, tls, publicOrigin, allowedOrigins = [], trustProxy = false, securityHeaders = true, requireAdminProof = true, rateLimitMax = LIMIT_MAX, rateLimitWindowMs = LIMIT_WINDOW_MS }) {
   check(local(host) || tls?.cert && tls?.key, "tls_required");
   check(typeof trustProxy === "boolean" && typeof requireAdminProof === "boolean");

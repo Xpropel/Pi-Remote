@@ -42,6 +42,8 @@ npm run team -- serve
 
 Save the initial administrator's member key when printed in the interactive terminal. For noninteractive initialization, add `--out /private/owner.ptkey` to write a **new** private file. Put secrets and backups outside both the checkout and any served directory. Sign in on the same computer at `http://127.0.0.1:8443`. The default data directory is `~/.pi-remote-team`. Use the same `--data DIR` on each server command if you change it. On Unix, the data directory and database files must be owned by the service account with mode 0700 / 0600 and a single link (`nlink === 1`). On Windows, private file, directory, and database isolation relies on NTFS ACLs.
 
+For `init`, `restore` and `recover` with `--out`, leave the destination in place until the command exits. If it reports `output_changed`, check the directory and choose a new output file. If it reports `output_unconfirmed`, retain both the new file and the previous credentials privately. The database may already have committed. Check the current team's state before repeating the command.
+
 ### Phone or another computer
 
 Loopback addresses on a phone point back to the phone. Use a private network address or a private DNS name reachable from that phone. Choose one of the following.

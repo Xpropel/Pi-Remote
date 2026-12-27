@@ -263,6 +263,46 @@ test("failed private output never publishes an initialization or restoration or 
   } finally { db.close(); }
 });
 
+test("a moved output destination cannot receive a successful initialization or lose the replacement file", t => {
+  const { root } = fixture(t);
+  const dir = path.join(root, "new-team"), file = path.join(root, "destination");
+  const preload = path.join(root, "output-move.cjs");
+  fs.writeFileSync(preload, [
+    'const fs = require("node:fs");',
+    'const original = fs.openSync;',
+    'const out = process.argv.at(-1);',
+    'fs.openSync = function(target, flags, ...args) {',
+    '  const fd = original.call(this, target, flags, ...args);',
+    '  if (target === out && flags === "wx") {',
+    '    fs.renameSync(out, out + ".moved");',
+    '    fs.writeFileSync(out, "different output");',
+    '  }',
+    '  return fd;',
+    '};',
+  ].join("\n"));
+  const args = ["init", "--name", "Lab", "--admin", "Owner", "--data", dir, "--out", file];
+  assert.match(run(root, args, 1, preload), /output_changed/);
+  assert.equal(fs.readFileSync(file, "utf8"), "different output");
+  assert.equal(fs.statSync(file + ".moved").size, 0);
+  assert(!fs.existsSync(path.join(dir, "team.sqlite")));
+});
+
+test("a failed publication after durable output preserves the file and warns the operator", t => {
+  const { root } = fixture(t);
+  const dir = path.join(root, "new-team"), file = path.join(root, "output");
+  const preload = path.join(root, "fail-publish.cjs");
+  fs.writeFileSync(preload, [
+    'const fs = require("node:fs");',
+    'fs.linkSync = () => { throw Object.assign(new Error("publication failure"), { code: "EIO" }); };',
+  ].join("\n"));
+  const args = ["init", "--name", "Lab", "--admin", "Owner", "--data", dir, "--out", file];
+  const message = run(root, args, 1, preload);
+  assert.match(message, /output_unconfirmed/);
+  assert(!message.includes(root));
+  assert(fs.statSync(file).size > 0);
+  assert(!fs.existsSync(path.join(dir, "team.sqlite")));
+});
+
 async function restartable(t, setup, port) {
   const proc = spawn(process.execPath, [cli, "serve", "--data", setup.dir, "--listen", "127.0.0.1", "--port", String(port)], {
     env: { ...process.env, HOME: setup.root, USERPROFILE: setup.root }, stdio: ["ignore", "pipe", "pipe"],

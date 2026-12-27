@@ -42,6 +42,7 @@ function requireOptions(condition) {
   if (!condition) throw new TeamError("usage");
 }
 
+/** @param {string | undefined} out @param {import("../team/private-output").Operation} operation */
 async function oneTimeKey(out, operation) {
   if (!out) {
     check(process.stdout.isTTY, "output_required");
@@ -49,29 +50,20 @@ async function oneTimeKey(out, operation) {
     process.stdout.write("Save this member key now. It will not be displayed again.\n" + key + "\n");
     return;
   }
-  const { outsideWeb, syncFolder } = require("../team/private-paths");
-  const parent = outsideWeb(fs.realpathSync(path.dirname(out)));
-  const fd = fs.openSync(out, "wx", 0o600);
-  let durable = false;
-  try {
-    // The store calls this before publishing a new database or committing
-    // a credential rotation. A failed write leaves the prior state usable.
-    await operation(key => {
-      fs.writeFileSync(fd, key + "\n");
-      fs.fsyncSync(fd);
-      syncFolder(parent);
-      durable = true;
-    });
-    check(durable, "output_required");
-  } finally {
-    fs.closeSync(fd);
-    if (!durable) fs.unlinkSync(out);
-  }
+  await require("../team/private-output").writePrivateOutput(out, operation);
   console.log("Member key written to the requested private file. Keep it offline.");
 }
 
 // Read the single-use code only from a real terminal. Do not accept a
 // command line value or keep a line history, even on errors or cancellation.
+/**
+ * @template T
+ * @param {string} server
+ * @param {string | undefined} code
+ * @param {string | undefined} confirmed
+ * @param {(code: string, confirm: (id: string) => boolean | Promise<boolean>) => Promise<T>} enroll
+ * @returns {Promise<T>}
+ */
 async function enrollmentInput(server, code, confirmed, enroll) {
   const { isatty } = require("node:tty");
   const { stdin, stdout } = process;
@@ -83,13 +75,17 @@ async function enrollmentInput(server, code, confirmed, enroll) {
   check(terminal, "private_code_required");
   const prior = stdin.isRaw;
   const bytes = Buffer.alloc(256);
-  let length = 0, invalid = false, canceled = false, answer;
+  let length = 0, invalid = false, canceled = false;
+  /** @type {((line: string | null) => void) | null} */
+  let answer = null;
   const stop = () => {
     canceled = true;
     answer?.(null);
   };
+  /** @param {string} prompt */
   const ask = async prompt => {
     check(!canceled, "not_confirmed");
+    /** @type {PromiseWithResolvers<string | null>} */
     const { promise, resolve } = Promise.withResolvers();
     answer = resolve;
     stdout.write(prompt);
@@ -101,6 +97,7 @@ async function enrollmentInput(server, code, confirmed, enroll) {
     check(line !== null && !canceled, "not_confirmed");
     return line;
   };
+  /** @param {Buffer} chunk */
   const read = chunk => {
     // Keep the input hidden while inspecting the project. A queued paste
     // must not answer a confirmation the operator has not yet seen.
@@ -142,6 +139,7 @@ async function enrollmentInput(server, code, confirmed, enroll) {
   }
 }
 
+/** @param {{close: () => Promise<void>}} instance */
 function stopOnSignal(instance) {
   const stop = () => {
     process.removeListener("SIGINT", stop);
@@ -164,19 +162,20 @@ async function main([command, ...args]) {
   const o = teamOptions(command, args);
   const dir = o.data || path.join(os.homedir(), ".pi-remote-team");
   if (command === "enroll") {
-    requireOptions(o.server && o["host-dir"] && (!o.share?.length || o.root));
+    const hostDir = o["host-dir"];
+    requireOptions(o.server && hostDir && (!o.share?.length || o.root));
     const { enrollHost, readPrivate, resumeEnrollment } = require("../team/host");
     const server = require("../team/origin").serverOrigin(o.server);
-    check(!require("../team/protocol/models.mjs").hasTeamCredential(path.resolve(o["host-dir"])), "private_content");
+    check(!require("../team/protocol/models.mjs").hasTeamCredential(path.resolve(hostDir)), "private_content");
     if (o.resume) {
       requireOptions(Object.keys(o).every(name => ["server","host-dir","resume"].includes(name)));
-      const result = await resumeEnrollment({ server, dir: o["host-dir"] });
+      const result = await resumeEnrollment({ server, dir: hostDir });
       console.log("Existing enrollment verified for project " + result.project + ". No access or files were changed.");
       return;
     }
     const stored = o["code-file"] ? readPrivate(o["code-file"]) : undefined;
     const details = await enrollmentInput(server, stored, o.confirm, (code, confirm) => enrollHost({
-      server, code, dir: o["host-dir"], root: o.root, share: o.share,
+      server, code, dir: hostDir, root: o.root, share: o.share,
       approval: o["require-approval"], grantOwner: o["grant-owner"],
       async confirm({ team, server, files, project, approval, grantOwner }) {
         console.log(JSON.stringify({
@@ -288,15 +287,16 @@ async function main([command, ...args]) {
     }
     return;
   }
-  requireOptions(o.admin);
+  const { admin, name, from } = o;
+  requireOptions(admin);
   const { createTeam, openTeam, restoreTeam, privateDir } = require("../team/database");
   if (command === "init") {
-    requireOptions(o.name);
-    return oneTimeKey(o.out, save => createTeam(dir, o.name, o.admin, save).key);
+    requireOptions(name);
+    return oneTimeKey(o.out, save => createTeam(dir, name, admin, save).key);
   }
   if (command === "restore") {
-    requireOptions(o.from && o.data);
-    return oneTimeKey(o.out, async save => (await restoreTeam(dir, o.from, o.admin, save)).key);
+    requireOptions(from && o.data);
+    return oneTimeKey(o.out, async save => (await restoreTeam(dir, from, admin, save)).key);
   }
   if (command === "recover") {
     const { acquireDataDirLock, releaseDataDirLock } = require("../relay/dirLock");
@@ -305,7 +305,7 @@ async function main([command, ...args]) {
       const lock = acquireDataDirLock(privateDir(dir));
       try {
         const db = openTeam(dir);
-        try { return new TeamStore(db).recover(o.admin, save); }
+        try { return new TeamStore(db).recover(admin, save); }
         finally { db.close(); }
       } finally { releaseDataDirLock(lock); }
     });
@@ -314,9 +314,13 @@ async function main([command, ...args]) {
 
 if (require.main === module) {
   process.umask(0o077);
-  main(process.argv.slice(2)).catch(error => {
-    const code = error instanceof TeamError || /^(?:E[A-Z]+|LOCK_BUSY)$/.test(error.code) ? error.code : "operation_failed";
+  main(process.argv.slice(2)).catch(/** @param {unknown} error */ error => {
+    const code = error instanceof Error && "code" in error && typeof error.code === "string" &&
+      (error instanceof TeamError || /^(?:E[A-Z]+|LOCK_BUSY)$/.test(error.code)) ? error.code : "operation_failed";
+    /** @type {Record<string, string>} */
     const help = {
+      output_changed: "The new output file moved or changed. Check the destination and retry with a new file.",
+      output_unconfirmed: "Keep the output file private. Check the team database before retrying. The last change may have committed.",
       usage,
       team_config_missing: "Check the --config path or omit it to use the default settings.",
       team_config_unreadable: "Check that the team configuration is a readable file with the correct permissions.",
