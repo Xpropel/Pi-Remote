@@ -313,6 +313,20 @@ describe("windowMetrics bridge (native plugin contract + Web/Node fallback)", ()
     app.flush()
     assert.equal(seen.at(-1).windowMode, "freeform")
     assert.equal(seen.at(-1).width, 390)
+
+    // A keyboard event queued just before suspension belongs to the
+    // cancelled frame. Only an event received while hidden can replace
+    // the fresh metrics read when the WebView resumes.
+    change({ ...initial, keyboardInsetBottom: 216 })
+    app.hide(true)
+    app.hide(false)
+    assert.equal(reads.length, 3)
+    app.flush()
+    assert.equal(seen.at(-1).keyboardInsetBottom, 0)
+    reads[2].resolve({ ...initial, windowMode: "full", keyboardInsetBottom: 0 })
+    await reads[2].promise
+    app.flush()
+    assert.equal(seen.at(-1).windowMode, "full")
     stop()
     reads[0].resolve(initial)
     await reads[0].promise

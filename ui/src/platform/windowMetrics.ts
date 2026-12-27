@@ -485,6 +485,8 @@ export function subscribeWindowMetrics(
     paused = inactive
     if (paused) {
       nativeRead++
+      // Only events received after suspension can replace the resume read.
+      pendingNative = null
       cancelFrame()
       return
     }
