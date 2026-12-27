@@ -29,6 +29,7 @@ export const MANIFEST = [
   "constants.ts",
   "diagnostic-log.ts",
   "diagnostic-text.ts",
+  "provider-failure.ts",
   "read-file.ts",
   "diag.ts",
   "auto-online.ts",
@@ -405,7 +406,11 @@ function main() {
   const promptArgs = fs.readFileSync(path.join(SRC_DIR, "prompt-args.ts"), "utf8").replace(/\r\n/g, "\n");
   const relayPrompt = stripTypeScriptTypes(promptArgs).replace(/[ \t]+$/gm, "")
     .replace("export function validPromptArgs", "function validPromptArgs");
+  const failureBanner = "// Generated from extension/src/provider-failure.ts. Run npm run build:extension.\n";
+  const failures = fs.readFileSync(path.join(SRC_DIR, "provider-failure.ts"), "utf8").replace(/\r\n/g, "\n");
   const copies = [
+    [path.join(ROOT, "ui/src/relay/providerFailure.generated.ts"), failureBanner + failures],
+    [path.join(ROOT, "team/provider-failure.mjs"), failureBanner + stripTypeScriptTypes(failures).replace(/[ \t]+$/gm, "")],
     [path.join(ROOT, "ui/src/relay/promptArgs.generated.ts"), promptBanner + promptArgs],
     [path.join(ROOT, "relay/promptArgs.js"), promptBanner + '"use strict";\n' +
       relayPrompt + "\nmodule.exports = { validPromptArgs };\n"],

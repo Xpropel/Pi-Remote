@@ -450,6 +450,23 @@ Connect to `/team/v2/worker`. Verify `hello` as above with `channel=worker`. Aut
 3. On `abort` stop execution and return a terminal `result`. Send a `done` result with the complete `text` and optional `stopReason` of `length`, an `interrupted` result, or a `failed` result with the documented issue. Never include raw provider errors.
 4. Wait for `settled`. A disposition of `committed` means the supplied terminal state was recorded. `failed` reports a rejected output and `discarded` reports an obsolete result. Never retry a dispatched provider call because its connection failed.
 
+For a `failed` result, send only the task ID and a fixed `issue` alongside `type` and `state`. The worker maps Pi failures locally. Keep provider messages, credentials, request bodies, and endpoint details off this channel.
+
+| Issue | What to check |
+| --- | --- |
+| `provider_proxy` | The worker's proxy denied the connection. Check outbound network policy. |
+| `provider_connection` | Check the worker's connection to the model service, DNS and timeouts. |
+| `provider_access` | Check the worker's model ID and account permissions. |
+| `provider_rate_limit` | The service is limiting requests. Wait before sending again. |
+| `provider_quota` | Check the model account's quota and balance. |
+| `provider_unavailable` | Check model service availability. |
+| `provider_context` | Shorten the message or start a new conversation. |
+| `response_too_large` | Ask for a shorter reply. |
+| `invalid_result` | Check worker output and protocol compatibility. |
+| `worker_failed` | No more specific classification was available. Check the worker locally. |
+
+These codes describe the observed failure. They do not authorize automatic resubmission. A provider can have processed a request even if the worker lost its connection before receiving a reply.
+
 Only a `done` result may contain `usage`. Include all four disjoint nonnegative integer counters and `estimatedUsdMicros`. At least one counter must be positive. Omit `usage` if counters are absent, all zero or inconsistent. If pricing is missing, nonpositive or outside the supported range, set `estimatedUsdMicros` to null. The included worker rounds positive estimates to the nearest millionth of a US dollar. A rounded zero is unpriced. The limits per counter and per reply are `x-limits.tokensPerComponent` and `x-limits.usdMicrosPerReply`. Example usage object
 
 ~~~json

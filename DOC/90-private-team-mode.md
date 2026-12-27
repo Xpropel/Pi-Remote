@@ -129,7 +129,7 @@ Leave the team server and worker running. The worker starts a fresh, text-only P
 
 The worker skips ordinary log lines. It rejects a single Pi event larger than 12 MiB or a text reply larger than 192 KiB. The affected task fails and the worker can accept the next one. These byte limits do not set a time limit on a running model.
 
-The first real prompt may consume model credit. In **Shared projects** check the device and project names, create a session and send a short message. If the project is absent, check the grant and enrollment. If it is offline, check the worker's connection and certificate. If a turn fails, verify the dedicated provider account and exact model, then review the task before sending again.
+The first real prompt may consume model credit. In **Shared projects** check the device and project names, create a session and send a short message. If the project is absent, check the grant and enrollment. If it is offline, check the worker's connection and certificate. If a turn fails, open **Tasks → History** and check the [reported cause](team-api.md#run-a-turn). A connection error can occur after the provider received your message. Review the task and resolve the problem before using **Edit request → Send again**.
 
 ## Invite and manage members
 

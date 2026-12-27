@@ -122,9 +122,15 @@ export const auditEntry = model("AuditEntry", object({
 export const activeStates = ["queued", "approval", "running"] as const
 export const historyStates = ["interrupted", "failed", "rejected", "missed"] as const
 export const taskState = model("TaskState", choice(...activeStates, ...historyStates, "cancelled", "done", "dismissed", "blocked"))
+// A worker can report only these bounded, non-sensitive failure codes.
+// Administrative transitions and interruptions belong to the server.
+const workerIssues = [
+  "response_too_large", "invalid_result", "worker_failed", "provider_proxy", "provider_connection",
+  "provider_access", "provider_quota", "provider_rate_limit", "provider_unavailable", "provider_context",
+] as const
+export const workerIssue = choice(...workerIssues)
 export const taskIssues = [
-  "cancelled", "permissions_changed", "worker_disconnected", "server_restart",
-  "response_too_large", "invalid_result", "worker_failed", "worker_interrupted",
+  "cancelled", "permissions_changed", "worker_disconnected", "server_restart", "worker_interrupted", ...workerIssues,
 ] as const
 export const taskIssue = model("TaskIssue", nullable(choice(...taskIssues)))
 export const taskSection = model("TaskSection", choice("active", "reviews", "history"))

@@ -6,18 +6,42 @@ const { limits } = require("./protocol/models.mjs");
 const { ready } = require("./private-prompt.mjs");
 const { reportedUsage } = require("./usage");
 const { readPiEvents } = require("./pi-events");
+const { turnErrorKindOf } = require("./provider-failure.mjs");
 
 /**
  * @typedef {Extract<import("./protocol/events.mjs").WorkerEvent, {type: "run"}>} Run
  * @typedef {Omit<Extract<import("./protocol/events.mjs").WorkerResult, {state: "done"}>, "taskId" | "type">} Completed
+ * @typedef {Extract<import("./protocol/events.mjs").WorkerResult, {state: "failed"}>["issue"]} Issue
  * @typedef {Completed | {state: "interrupted"} |
- *   {state: "failed", issue?: "response_too_large" | "invalid_result" | "bad_message" | "worker_failed"}} TurnResult
+ *   {state: "failed", issue?: Issue | "bad_message"}} TurnResult
  * @typedef {(job: Run, progress: (text: string) => void, signal: AbortSignal) => TurnResult | Promise<TurnResult>} Execute
  * @typedef {{args: string[], provider: string, model: string}} Invocation
  * @typedef {{env: NodeJS.ProcessEnv, cwd: string, windowsHide: boolean, stdio: ["pipe", "pipe", "ignore"]}} SpawnOptions
  * @typedef {{id: "check", type: "get_state"} | {id: "init", type: "set_auto_retry", enabled: false} |
  *   {id: "turn", type: "prompt", message: string} | {type: "abort"}} Command
  */
+
+// Never return the provider body, URL, account name, or Pi diagnostics.
+/** @param {unknown} raw @returns {Issue} */
+function providerIssue(raw) {
+  const kind = typeof raw === "string" && turnErrorKindOf(raw);
+  switch (kind) {
+    case "proxy_denied": return "provider_proxy";
+    case "network_error":
+    case "connect_error":
+    case "timeout_error": return "provider_connection";
+    case "permission_error":
+    case "authentication_error":
+    case "not_found_error": return "provider_access";
+    case "billing_error": return "provider_quota";
+    case "rate_limit_error": return "provider_rate_limit";
+    case "overloaded_error":
+    case "service_unavailable":
+    case "api_error": return "provider_unavailable";
+    case "context_length_exceeded": return "provider_context";
+    default: return "worker_failed";
+  }
+}
 
 /** @param {Record<string, unknown>} event */
 function promptReady(event) {
@@ -54,6 +78,9 @@ function turnEvents({ provider, model }, job, progress, send, finish) {
         event.id === "turn" ? "prompt" : undefined;
       if (expected && event.command !== undefined && event.command !== expected) return invalid();
       const data = objectValue(event.data) ? event.data : null;
+      if (event.id === "turn" && phase === "turn" && event.success === false) {
+        return finish({ state: "failed", issue: providerIssue(event.error) });
+      }
       if (event.success !== true || data?.disposition === "handled") return failed();
       if (event.id === "check") {
         if (!guarded || !objectValue(data?.model) || data.model.provider !== provider || data.model.id !== model) return failed();
@@ -85,6 +112,7 @@ function turnEvents({ provider, model }, job, progress, send, finish) {
     if (event.type === "message_end" && objectValue(message) && message.role === "assistant") {
       if (phase !== "turn") return invalid();
       const { stopReason, content } = message;
+      if (stopReason === "error") return finish({ state: "failed", issue: providerIssue(message.errorMessage) });
       if (stopReason !== "stop" && stopReason !== "length") return failed();
       if (!Array.isArray(content)) return invalid();
       const parts = [];

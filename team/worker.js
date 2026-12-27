@@ -2,7 +2,7 @@
 
 const { WebSocket } = require("ws");
 const { check, opaqueId } = require("./access");
-const { limits, reply, workerUsage } = require("./protocol/models.mjs");
+const { limits, reply, workerIssue, workerUsage } = require("./protocol/models.mjs");
 const { sockets, workerHello, workerAuth, workerReady, workerEvent, workerProgress, claim, result } = require("./protocol/events.mjs");
 
 /**
@@ -80,9 +80,8 @@ function runTurn(run, job, deliver, settle, log) {
       failed = "bad_message";
     }
     const reason = failed || (output?.state === "failed" && output.issue);
-    const issue = reason === "response_too_large" ? reason :
-      reason === "bad_message" || reason === "invalid_result" ? "invalid_result" : "worker_failed";
-    log(failed ? "turn_failed: " + failed : "turn_failed");
+    const issue = reason === "bad_message" ? "invalid_result" : workerIssue.is(reason) ? reason : "worker_failed";
+    log(issue === "worker_failed" ? "turn_failed" : "turn_failed: " + (failed || issue));
     return { type: "result", taskId, state: "failed", issue };
   }
 

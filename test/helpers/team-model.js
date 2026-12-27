@@ -7,7 +7,7 @@ const path = require("node:path");
 const http = require("node:http");
 const { once } = require("node:events");
 
-async function testModel(dir) {
+async function testModel(dir, { firstFailure } = {}) {
   const requests = [];
   const stream = http.createServer(async (req, res) => {
     let input = "";
@@ -15,6 +15,10 @@ async function testModel(dir) {
     if (req.url !== "/v1/chat/completions") { res.writeHead(404); return res.end(); }
     const data = JSON.parse(input);
     requests.push(data);
+    if (firstFailure && requests.length === 1) {
+      res.writeHead(firstFailure.status, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ error: { message: firstFailure.message, code: firstFailure.code } }));
+    }
     res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
     function part(delta, finish_reason = null) {
       res.write("data: " + JSON.stringify({

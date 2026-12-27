@@ -1,3 +1,4 @@
+import { retryableProviderError } from "./provider-failure";
 import { discardMigration, migrationResponse, resumeMigration, startMigrationPages, watchSingleMigration } from "./room-migration";
 import type { MigrationSource } from "./room-migration";
 import type { HistoryAnchor } from "./room-history";
@@ -494,16 +495,6 @@ export function bridgeTranslateCompactionHook(bridge: any, event: any): boolean 
   return false;
 }
 
-// Mirrors pi-ai's retry classification so extension-only hosts still surface auto_retry_* progress.
-const NON_RETRYABLE_ERROR_RE = /GoUsageLimitError|FreeUsageLimitError|Monthly usage limit reached|available balance|insufficient_quota|out of budget|quota exceeded|billing|subscription_sharing_usage_limit_exceeded|subscription_sharing_workplace_individual_usage_limit_exceeded|"code"\s*:\s*"?1308(?![0-9])|reached (?:your monthly|today's) .*?(?:allowance|limit)|Monthly Google AI Ultra allowance reached|is not available on the Google AI Ultra plan|context.?length|prompt is too long|too many tokens|maximum context/i;
-const RETRYABLE_ERROR_RE = /overloaded|server_busy|servers are currently busy|currently experiencing high demand|model is at capacity|admission ceiling|rate.?limit|too many requests|^throttling error:|rate increased too quickly|(?<![a-z0-9])(?:429|500|502|503|504|520|524|525)(?![a-z0-9])|service.?(?:is.?)?(?:temporarily.?)?unavailable|provider.?(?:is.?)?temporarily.?unavailable|server.?error|internal.?error|provider.?returned.?(?:an.?)?error|"type"\s*:\s*"api_error"|exceeded request buffer limit while retrying upstream|unable to forward upstream|upstream.?request.?failed|upstream_stream_read_error|stream was interrupted|http\/?2 stream failed|upstream.?sse.?stream.?failed|network.?error|connection.?error|connection.?refused|connection.?lost|connection.?closed|other side closed|fetch failed|request to \S+ failed, reason:|getaddrinfo|(?<![a-z0-9_])(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|ETIMEDOUT|EPIPE)(?![a-z0-9_])|connection reset by peer|ENOTFOUND|EAI_AGAIN|upstream.?connect|reset before headers|socket hang up|socket connection was closed|timed? out|timeout|terminated|websocket.?closed|websocket.?error|websocket.?connection.?limit.?reached|stream ended (?:without|before)/i;
-
-function isRetryableErrorMessage(msg: string): boolean {
-  const s = msg.trim();
-  if (!s || NON_RETRYABLE_ERROR_RE.test(s)) return false;
-  return RETRYABLE_ERROR_RE.test(s);
-}
-
 function readPiRetrySettings(cwd: string | null): { enabled: boolean; maxRetries: number; baseDelayMs: number; maxAgentDelayMs: number } {
   const defaults = { enabled: true, maxRetries: 3, baseDelayMs: 2000, maxAgentDelayMs: 60000 };
   const agentDir = settingsAgentDir();
@@ -651,7 +642,7 @@ function bridgeTrackSyntheticRetry(bridge: any, event: any) {
   if (t === "message_end" && event.message && event.message.role === "assistant") {
     const stopReason = event.message.stopReason;
     const errText = typeof event.message.errorMessage === "string" ? event.message.errorMessage : "";
-    if (stopReason === "error" && isRetryableErrorMessage(errText)) {
+    if (stopReason === "error" && retryableProviderError(errText)) {
       bridge.pendingRetryError = errText || "Unknown error";
       bridge.lastRetryError = bridge.pendingRetryError;
     } else if (stopReason === "aborted") {

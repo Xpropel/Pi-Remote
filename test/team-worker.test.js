@@ -64,6 +64,27 @@ function localPi(marker) {
       send({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "after end" } });
       return send({ type: "agent_settled" });
     }
+    if (mode === "rpc") return send({
+      type: "response", id: "turn", command: "prompt", success: false,
+      error: "401 invalid_api_key Private request diagnostics",
+    });
+    const failures = {
+      denied: "fetch failed (Proxy response (403) !== 200 when HTTP Tunneling)",
+      network: "getaddrinfo ENOTFOUND api.example.invalid",
+      access: "401: invalid_api_key",
+      rate: "OpenAI API error (429): too many requests",
+      quota: '429 {"error":{"code":"insufficient_quota"}}',
+      busy: "503 temporarily unavailable",
+      context: "400: maximum context length exceeded",
+      unknown: "Unrecognized backend response",
+    };
+    if (Object.hasOwn(failures, mode)) {
+      send({ type: "message_end", message: {
+        role: "assistant", stopReason: "error", errorMessage: failures[mode] + " Private request diagnostics",
+        content: [text("Partial answer that must not be saved")],
+      } });
+      return send({ type: "agent_settled" });
+    }
     if (mode === "large-log") process.stdout.write("log".repeat(5 * 1024 * 1024) + "\n");
     if (mode === "broken-stream") {
       process.stdout.write('{"type":"message_update","partial":"' + "x".repeat(13 * 1024 * 1024) + '"}\n');
@@ -224,8 +245,22 @@ async function runWorker(t, modes) {
   }
   const replies = (await f.owner.history(thread.id)).items.filter(row => row.role === "assistant").map(row => row.body);
   const calls = fs.readFileSync(path.join(pkg, "calls"), "utf8").trim().split("\n");
-  return { states, calls, replies };
+  return { states, calls, replies, output };
 }
+
+test("Pi provider failures expose only fixed task reasons and the next turn runs once", async t => {
+  const modes = ["denied", "network", "access", "rate", "quota", "busy", "context", "unknown", "rpc", "next"];
+  const result = await runWorker(t, modes);
+  assert.deepEqual(result.calls, modes);
+  assert.deepEqual(result.states, [
+    ["failed", "provider_proxy"], ["failed", "provider_connection"], ["failed", "provider_access"],
+    ["failed", "provider_rate_limit"], ["failed", "provider_quota"], ["failed", "provider_unavailable"],
+    ["failed", "provider_context"], ["failed", "worker_failed"], ["failed", "provider_access"], ["done", null],
+  ]);
+  assert.deepEqual(result.replies, ["Reply next"]);
+  assert.match(result.output, /turn_failed: provider_proxy/);
+  assert.doesNotMatch(result.output, /api\.example|invalid_api_key|Private request|Partial answer|Tunneling/);
+});
 
 test("a repeated Pi initialization acknowledgement sends each authorized prompt once", async t => {
   const result = await runWorker(t, ["duplicate", "next"]);

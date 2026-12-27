@@ -24,6 +24,13 @@ export const taskIssues: Record<NonNullable<Pending["issue"]>, string> = {
   server_restart: t("The server restarted during this request."),
   response_too_large: t("The reply exceeded the team size limit."),
   invalid_result: t("The worker returned invalid data."),
+  provider_proxy: t("The worker’s proxy denied the connection. Check its network policy."),
+  provider_connection: t("Check the connection between the worker and the model service."),
+  provider_access: t("Check the worker’s model ID and account access."),
+  provider_rate_limit: t("The model service is limiting requests. Try again later."),
+  provider_quota: t("Check the remaining quota on the worker’s model account."),
+  provider_unavailable: t("The model service is temporarily unavailable. Try again later."),
+  provider_context: t("The conversation exceeds the model’s context limit. Shorten the message or start a new session."),
   worker_failed: t("The worker could not complete the request."),
   worker_interrupted: t("The worker stopped the request."),
 }

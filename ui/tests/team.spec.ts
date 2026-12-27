@@ -3505,6 +3505,44 @@ test("a history confirmation follows an in-flight edit and preserves an unconfir
   await noCredentials(page)
 })
 
+test("the worker reports a provider access problem without forwarding its response and recovers on deliberate resubmission", async ({ page }) => {
+  const f = await setup()
+  const ticket = await f.owner.call("admin/projects", { ...await f.owner.guard(), name: "Provider check", device: "Box" })
+  const dir = join(f.root, "worker")
+  const { project } = await enrollHost({ dir, server: f.base, code: ticket.code, grantOwner: true, confirm: () => true })
+  const thread = await f.owner.start(project, { title: "Test access" })
+  const marker = "private provider response"
+  const model = process.env.PI_TEAM_TEST_LOCAL_PI === "1" ? await testModel(dir, {
+    firstFailure: { status: 401, code: "invalid_api_key", message: "Invalid API key, " + marker },
+  }) : null
+  if (model) after.push(() => model.close())
+  let calls = 0
+  const host = startHost({
+    dir, execute: model ? undefined : () => ++calls === 1
+      ? { state: "failed", issue: "provider_access" }
+      : { state: "done", text: "Team reply confirmed" },
+  })
+  after.push(() => host.close())
+  const task = await f.owner.submit(thread.id, { message: "Check access" })
+  await expect.poll(async () => (await f.owner.call("tasks/" + task.id)).issue, { timeout: 12000 }).toBe("provider_access")
+  await page.setViewportSize({ width: 360, height: 760 })
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await page.getByRole("button", { name: /Provider check/ }).click()
+  await page.getByRole("button", { name: /Tasks 1/ }).click()
+  await expect(dialog(page)).toContainText("Check the worker’s model ID and account access.")
+  await expect(page.locator("body")).not.toContainText(marker)
+  expect(model?.requests.length ?? calls).toBe(1)
+  await confirm(page, "Edit request")
+  await field(page, "Message").fill("After fixing access")
+  await button(page, "Send again").click()
+  await expect(page.getByText("Team reply confirmed")).toBeVisible({ timeout: 12000 })
+  expect(model?.requests.length ?? calls).toBe(2)
+  expect((await f.owner.history(thread.id)).items.map((row: { body: string }) => row.body))
+    .toEqual(["Check access", "After fixing access", "Team reply confirmed"])
+  await noCredentials(page)
+})
+
 test("a lost revision receipt can only retry the original submission and desktop Enter never resends it", async ({ page }) => {
   const f = await setup()
   const p = await f.project("Studio")

@@ -94,23 +94,7 @@ export type AutoRetryState = {
   synthetic?: boolean
 }
 
-const RETRYABLE_TURN_ERROR_KINDS = new Set([
-  "overloaded_error",
-  "rate_limit_error",
-  "service_unavailable",
-  "timeout_error",
-  "network_error",
-  "connect_error",
-  "api_error",
-])
-
-/** True only for transient provider/network failures where pi automatically retries. */
-export function isRetryableTurnError(errorMessage: unknown): boolean {
-  const raw = typeof errorMessage === "string" ? errorMessage.trim() : ""
-  if (!raw) return false
-  const kind = turnErrorKindOf(raw)
-  return kind != null && RETRYABLE_TURN_ERROR_KINDS.has(kind)
-}
+export { retryableProviderError as isRetryableTurnError } from "../../relay/providerFailure.generated.ts"
 
 /** Extract structured auto-retry state without leaking raw provider error payloads into UI state. */
 export function autoRetryStateOf(event: RetryEvent, now = Date.now()): AutoRetryState {
