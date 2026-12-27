@@ -102,6 +102,33 @@ for (const phone of [false, true]) {
   })
 }
 
+test("a phone Pending item opens the current conversation even after returning to the list", async ({ page }) => {
+  const { app, turn, requests } = await setup(page, true)
+  try {
+    await page.emulateMedia({ reducedMotion: "reduce" })
+    turn(answer)
+    await expect(page.getByText(answer, { exact: true }).first()).toBeVisible()
+    await page.goBack()
+    const pending = page.getByRole("button", { name: /Pending/ }).first()
+    const entry = page.locator(".pm-inbox-open").first()
+    await pending.click()
+    await expect(entry).toBeVisible()
+    await page.goBack()
+    await expect(pending).toBeVisible()
+    await pending.click()
+    await entry.click()
+    await expect(page.locator('[data-pi-phone-nav="chat"]')).toHaveCount(1)
+    await expect(page.getByText(answer, { exact: true }).first()).toBeVisible()
+    await expect.poll(() => new URL(page.url()).searchParams.get("session")).toBe(roomId)
+    await page.goBack()
+    await expect(pending).toBeVisible()
+    expect(requests).toEqual([])
+  } finally {
+    await page.close()
+    await app.close()
+  }
+})
+
 test("manual dismissal in Pending cannot clear a newer alert with the same timestamp", async ({ page }) => {
   const { app, requests, results } = await setup(page, false)
   try {

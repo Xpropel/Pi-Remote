@@ -29,7 +29,7 @@ import { translate as __piT } from "../../i18n/index.ts"
 
 /*
  * Mobile navigation (PLAN 6.2, line a; design §4.1, J08; R2/p6-lanes.md §2.5). Called once by interactive PhoneApp (skipped in static/gallery/#live: no history or transitions).
- * - List <-> conversation: useMobileNavigation (pushState / popstate, overlay sentinels, 350ms transition lock; mobile/*.ts reused verbatim).
+ * - List <-> conversation: useMobileNavigation (pushState / popstate, overlay sentinels). This controller owns the transition lock and retries.
  *   UI state changes (usePiUiState phonePage, relay.roomId) -> openConversation / goIndex; OS back/forward -> update phonePage.
  *   Who changed first is determined by routeRef (re-read from location.search on popstate) using pure rules in model/phoneRoute.ts.
  * - Search, pushed pages (new session, settings, terminal/changes/files), command palette, and sheets each push an overlay sentinel (overlayCount);
@@ -40,10 +40,11 @@ import { translate as __piT } from "../../i18n/index.ts"
  *   if room, current session, and manifest don't change for 5s without finding it -> "Session unavailable" (matches legacy MobileApp).
  * - 240ms transition (usePiMotion().pageTransitionMs, 0 when reduced motion): new page slides in via Web Animations (legacy keyframes);
  *   skipped if OS already played a back gesture animation (PopStateEvent.hasUAVisualTransition, iOS edge swipe).
- * Uses only existing usePiUiState fields/actions (P5B contract unchanged); navigation-local state ("session unavailable" timer, underlying page) lives here.
+ * A list choice can survive a trip to Device Center. Navigation timers,
+ * visits and the page beneath a sheet belong to this mounted shell.
  */
 
-/** Matches useMobileNavigation transition lock: retry once it expires if blocked */
+/** Debounce duplicate list and chat gestures, retrying when the transition finishes. */
 const ROUTE_LOCK_MS = 350
 /** Max wait for popstate triggered by history.back() */
 const POP_WAIT_MS = 600
@@ -56,7 +57,7 @@ type Target = { sessionId: string; deviceId?: string }
 type Visit = {
   epoch: number
   base: PiPhoneBase
-  push?: { page: PiPhonePageKey; room: string; device?: string; draft: string; back?: boolean }
+  push?: { page: PiPhonePageKey; room: string; device?: string; draft: string; back?: boolean; picked?: Target }
   returned?: { action: PiPhonePushClose; room: string; page: PiPhonePageKey; phonePage: string }
 }
 
@@ -76,6 +77,8 @@ export interface PiPhoneNav {
   opening: { sessionId: string; unavailable: boolean } | null
   /** Back arrow and "Back to sessions" on "Opening session" / "Session unavailable" screens */
   back: () => void
+  /** Pending rows can point to the active room or to an unloaded catalog page. */
+  openFromInbox: (sessionId: string, deviceId?: string) => void
   /** Hidden sentinel marker after page (transition animates the page root preceding it, skipping notice portal in between) */
   anchorRef: RefObject<HTMLSpanElement | null>
 }
@@ -111,6 +114,7 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot,
     setVisit({ epoch, base, push: { page: raw, room: roomId, device: deviceId, draft: relay.draft } })
   } else if (!pushed && push) {
     let action: PiPhonePushClose = push.back ? { kind: "none" }
+      : push.picked ? { kind: "forward", sessionId: push.picked.sessionId }
       : phonePushClosed({ base, roomAtOpen: push.room, deviceAtOpen: push.device, roomId, deviceId, phonePage: ui.phonePage })
     // An existing session in the same folder received the new prompt.
     if (action.kind === "list" && push.page === "new" && roomId && relay.draft !== push.draft) {
@@ -349,7 +353,7 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot,
       if (closed.kind === "list") act.setPhonePage("list")
       else if (closed.kind === "forward") {
         const closedSession = closed.sessionId
-        const to: Target = deviceId ? { sessionId: closedSession, deviceId } : { sessionId: closedSession }
+        const to = opening ?? targetOf({ sessionId: closedSession, deviceId })
         if (historyState()?.__piMobileLayer) pushAfterSentinel(to)
         else pushConversation(to)
       }
@@ -411,7 +415,7 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot,
         lockUntilRef.current = Date.now() + ROUTE_LOCK_MS
         later(() => {
           if (!waitBackRef.current) return
-          // popstate never arrived (goIndex locked or already on list): re-read URL and stop chasing
+          // popstate never arrived (already on list): re-read URL and stop chasing
           waitBackRef.current = false
           routeRef.current = parseMobileRoute(window.location.search)
         }, POP_WAIT_MS)
@@ -450,7 +454,7 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot,
     if (!needsLookup || !opening || !address || grant.current !== epoch) return
     const controller = new AbortController()
     const active = () => !controller.signal.aborted && grant.current === epoch &&
-      samePhoneRoute(routeRef.current, routeOfTarget(opening))
+      (waitOpenRef.current === opening || samePhoneRoute(routeRef.current, routeOfTarget(opening)))
     void locateSession(address, opening.sessionId, controller.signal).then(found => {
       if (!active()) return
       if (!found) setFailure(opening)
@@ -476,6 +480,15 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot,
     setPending(null)
     act.setPhonePage("list")
   }, [act])
+
+  const openFromInbox = useCallback((sessionId: string, deviceId?: string) => {
+    const picked = targetOf({ sessionId, deviceId })
+    setVisit(previous => previous.push ? { ...previous, push: { ...previous.push, picked } } : previous)
+    // A resolved row arrives immediately. Otherwise use the same scoped,
+    // cancellable lookup as a deep link, even before the inbox entry pops.
+    setPending({ epoch, target: picked })
+    act.openSession()
+  }, [act, epoch, setVisit])
 
   const top = layers.at(-1)
   const localBack = typeof top === "function" ? top : !top && opening ? back : null
@@ -508,5 +521,5 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot,
     return () => animation.cancel()
   }, [page, pageTransitionMs])
 
-  return { page, opening: opening ? { sessionId: opening.sessionId, unavailable } : null, back, anchorRef }
+  return { page, opening: opening ? { sessionId: opening.sessionId, unavailable } : null, back, openFromInbox, anchorRef }
 }

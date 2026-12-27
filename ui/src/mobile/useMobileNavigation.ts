@@ -55,9 +55,6 @@ export function useMobileNavigation({ overlayCount, closeTopOverlay }: OverlayOp
   const entry = useCallback((screen: MobileRoute["screen"]) => ({
     __piMobile: screen, __piMobileVisit: visit.current,
   }), [])
-  /** Lock second navigation during transition (350ms timeout guard, §3.1.4). */
-  const routeLockRef = useRef(0)
-
   useEffect(() => {
     routeRef.current = route
   }, [route])
@@ -145,10 +142,10 @@ export function useMobileNavigation({ overlayCount, closeTopOverlay }: OverlayOp
 
   const openConversation = useCallback(
     (deviceId: string | undefined, sessionId: string) => {
-      if (Date.now() < routeLockRef.current) return
+      // The phone controller owns the transition lock and any retry.
+      // Silently dropping a request here desynchronizes its route mirror.
       const current = routeRef.current
       if (current.screen === "conversation" && current.sessionId === sessionId && (current.deviceId || undefined) === (deviceId || undefined)) return
-      routeLockRef.current = Date.now() + 350
       const next: MobileRoute = { screen: "conversation", sessionId, ...(deviceId ? { deviceId } : {}) }
       const saved = state()
       if (saved.__piMobile === "conversation" && !saved.__piMobileLayer) {
@@ -166,16 +163,12 @@ export function useMobileNavigation({ overlayCount, closeTopOverlay }: OverlayOp
 
   const goIndex = useCallback(() => {
     if (routeRef.current.screen === "index") return
-    if (Date.now() < routeLockRef.current) return
-    routeLockRef.current = Date.now() + 350
     window.history.back()
   }, [])
 
-  /** A retired grant cannot leave the previous address or transition lock
-   * active when the user explicitly chooses the same session again. */
+  /** Retire the previous address before the user can make a fresh choice. */
   const resetIndex = useCallback(() => {
     visit.current += 1
-    routeLockRef.current = 0
     ignorePopRef.current = 0
     poppedRef.current = false
     const index: MobileRoute = { screen: "index" }

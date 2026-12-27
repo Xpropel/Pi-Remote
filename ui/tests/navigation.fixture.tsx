@@ -24,7 +24,7 @@ export function PhoneNavigation() {
     sessionDirectory: directory,
     selectRoom: id => { visited.push(epoch + ":" + id) },
   }), [epoch, room])
-  const { opening, page, back, anchorRef } = usePiPhoneNav({ ui, act, relay, keyboardOpen: false }, "ready")
+  const { opening, page, back, openFromInbox, anchorRef } = usePiPhoneNav({ ui, act, relay, keyboardOpen: false }, "ready")
   return <>
     <output id="route">{page}-{opening?.sessionId ?? "none"}</output>
     <button onClick={() => { revoke(n => n + 1); act.clearSessionViews() }}>Revoke</button>
@@ -36,6 +36,8 @@ export function PhoneNavigation() {
     <output id="layers">{String(ui.search != null)}-{String(ui.paletteOpen)}-{String(!!ui.sheet)}</output>
     <button onClick={() => enter("second")}>Second</button>
     <button onClick={() => act.setView("settings")}>Settings</button>
+    <button onClick={() => act.openInbox()}>Pending</button>
+    <button onClick={() => openFromInbox("target", "desk")}>Open pending</button>
     <button onClick={() => act.openSession()}>Done</button>
     <button onClick={() => update(n => n + 1)}>Refresh {render}</button>
     <button onClick={back}>List</button>

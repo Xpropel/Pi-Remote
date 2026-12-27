@@ -613,8 +613,17 @@ async function mobileLanding(page: Page, mobileNav: "list" | "drawer" = "list") 
     expect((await peer.next(msg => msg.type === "room_registered" || msg.type === "error")).type).toBe("room_registered")
   }
   const visit = (n: number) => page.goto(url + "?device=desk&session=session-" + String(n).padStart(5, "0"))
+  const openAlert = async (deviceId: string, roomId: string) => {
+    host.relay.inbox.upsertScheduleError({
+      key: "sched:sch_0123456789", accountId: "admin", deviceId, roomId,
+      at: Date.now(), title: "Scheduled report failed",
+    })
+    host.relay.rooms.broadcastRoomList()
+    await page.getByRole("button", { name: /Pending \(1\)/ }).click()
+    await page.locator(".pm-inbox-open", { hasText: "Scheduled report failed" }).click()
+  }
   return {
-    ...host, subscriptions, commands, pages, lookups, previews, live, visit, url,
+    ...host, subscriptions, commands, pages, lookups, previews, live, visit, url, openAlert,
     hold: () => { hold = true }, waiting: () => !!release, release: () => release?.(),
   }
 }
@@ -867,6 +876,47 @@ test("an expanded phone drawer keeps all 259 sessions reachable without mounting
     await expect(scroll.locator('[data-pi-row-key="session-00180"]')).toBeInViewport()
     expect(host.subscriptions).toEqual(["session-00000"])
     expect(host.previews).toEqual([])
+  } finally {
+    await page.close()
+    await host.close()
+  }
+})
+
+test("a phone Pending item opens an older session with one scoped read and no page scan", async ({ page }) => {
+  const host = await mobileLanding(page)
+  try {
+    await host.login()
+    const roomId = "session-00258"
+    await host.openAlert("desk", roomId)
+    await expect.poll(() => host.previews).toEqual([roomId])
+    await expect(page).toHaveURL(host.url + "?device=desk&session=" + roomId)
+    expect(host.lookups).toEqual([roomId])
+    expect(host.pages).toEqual(["first"])
+    expect(host.subscriptions).toEqual([])
+    await page.goBack()
+    await expect(page.locator('[data-pi-phone-nav="list"]')).toHaveCount(1)
+  } finally {
+    await page.close()
+    await host.close()
+  }
+})
+
+test("cancelling a Pending lookup on another computer leaves its list available for a fresh choice", async ({ page }) => {
+  const host = await mobileLanding(page)
+  try {
+    await host.login()
+    await addOffice(host)
+    host.hold()
+    await host.openAlert("office", "office-143")
+    await expect.poll(host.waiting).toBe(true)
+    await expect(page).toHaveURL(host.url + "?device=office&session=office-143")
+    await page.goBack()
+    await expect(page.getByRole("button", { name: /Switch device: current Office/ })).toBeVisible()
+    host.release()
+    await page.locator('[data-pi-row-key="office-0"]').first().click()
+    await expect.poll(() => host.previews).toEqual(["office-0"])
+    expect(host.lookups).toEqual(["office-143"])
+    expect(host.subscriptions).toEqual([])
   } finally {
     await page.close()
     await host.close()

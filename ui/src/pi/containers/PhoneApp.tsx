@@ -443,7 +443,7 @@ function PhoneNoticeOutlet({
  * Mobile layout for the inbox pushed page. Grouping, title, status line, answerable/clearable, and row-click navigation reuse shared inboxView (same as desktop InboxContainer);
  * wires mobile actions only; ‹ matches New Session / Settings: closes pushed page and returns to the prior page.
  */
-function PhoneInboxPage({ p, theme }: { p: PiContainerProps; theme?: PiTheme }) {
+function PhoneInboxPage({ p, theme, openFromInbox }: { p: PiContainerProps; theme?: PiTheme; openFromInbox?: PiPhoneNav["openFromInbox"] }) {
   const { relay, act } = p
   const [answering, setAnswering] = useState<string | null>(null)
   const now = useNow(30_000)
@@ -476,7 +476,8 @@ function PhoneInboxPage({ p, theme }: { p: PiContainerProps; theme?: PiTheme }) 
       timeLabel: row.timeLabel,
       onOpen: () => {
         openInboxEntry(relay, row.entry)
-        act.openSession()
+        if (openFromInbox) openFromInbox(row.entry.roomId, row.entry.deviceId ?? undefined)
+        else act.openSession()
       },
       confirm: row.confirm
         ? { ...row.confirm, busy: answering === row.key, onAllow: () => answer(row, "allow"), onDeny: () => answer(row, "deny") }
@@ -577,7 +578,7 @@ function PhonePage({
   const extras = useDeviceOfflineExtras(p) ?? undefined
   if (page === "new") return <NewSessionContainer {...p} />
   if (page === "settings") return <SettingsRoute p={p} theme={theme} />
-  if (page === "inbox") return <PhoneInboxPage p={p} theme={theme} />
+  if (page === "inbox") return <PhoneInboxPage p={p} theme={theme} openFromInbox={nav?.openFromInbox} />
   if (page === "pane") return <PaneContainer {...p} />
   const sheets = (
     <>
