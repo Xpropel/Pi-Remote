@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import type { PiSidebarActions, PiSidebarData } from "../sidebar/types"
+import { useMobileLayer } from "./layers"
 
 /** Mobile device switcher state and outside/Escape dismissal (returns focus to trigger). */
 export function useMobileDeviceMenu(
@@ -26,6 +27,10 @@ export function useMobileDeviceMenu(
   const closeIfOpen = useCallback(() => {
     if (openRef.current) toggleRef.current(false)
   }, [])
+  useMobileLayer(enabled && open, () => {
+    closeIfOpen()
+    triggerRef.current?.focus({ preventScroll: true })
+  })
   useEffect(() => {
     if (!enabled || !open) return
     const onPointerDown = (event: Event) => {

@@ -647,17 +647,19 @@ test("switching a phone list between computers replaces the address and survives
     await page.goto(host.url + "?keep=1&device=desk#reading")
     const trigger = page.getByRole("button", { name: /Switch device:/ })
     await expect(trigger).toHaveAccessibleName(/My device/)
-    const before = await page.evaluate(() => history.length)
     await trigger.click()
     await page.getByRole("menuitemradio", { name: /Office/ }).click()
     await expect(trigger).toHaveAccessibleName(/Office/)
     await expect(page).toHaveURL(host.url + "?keep=1&device=office#reading")
-    expect(await page.evaluate(() => history.length)).toBe(before)
     await page.reload()
     await expect(trigger).toHaveAccessibleName(/Office/)
     await expect(page.locator("[data-load-older-sessions]:visible").first()).toContainText("100 / 144")
     expect(host.subscriptions).toEqual([])
     expect(host.previews).toEqual([])
+    // A closed menu can leave a forward entry. One Back must reach the
+    // preceding page, without an extra stop at the original Desk list.
+    await page.goBack()
+    await expect(page).toHaveURL(host.url)
   } finally {
     await page.close()
     await host.close()
@@ -721,6 +723,31 @@ test("phone list requests only the chosen live room, then restores it on reload"
     await page.reload()
     await expect.poll(() => host.subscriptions.slice(-2)).toEqual(["session-00001", "session-00001"])
     expect(host.lookups).toEqual([])
+  } finally {
+    await page.close()
+    await host.close()
+  }
+})
+
+test("a drawer session replaces the chat address after its menu closes", async ({ page }) => {
+  const host = await mobileLanding(page, "drawer")
+  try {
+    await page.emulateMedia({ reducedMotion: "reduce" })
+    await host.live("session-00000")
+    await host.live("session-00001")
+    await host.login()
+    await page.locator('[data-pi-row-key="session-00000"]').first().click()
+    await page.getByRole("button", { name: /Open sidebar/ }).click()
+    await page.locator('.pm-drawer [data-pi-row-key="session-00001"]').click()
+    await expect.poll(() => host.subscriptions).toEqual(["session-00000", "session-00001"])
+    const address = host.url + "?device=desk&session=session-00001"
+    await expect(page).toHaveURL(address)
+    await page.goBack()
+    await expect(page.locator('[data-pi-phone-nav="list"]')).toHaveCount(1)
+    await page.goForward()
+    await expect(page).toHaveURL(address)
+    await expect(page.locator('[data-pi-phone-nav="chat"]')).toHaveCount(1)
+    expect(host.subscriptions).toEqual(["session-00000", "session-00001"])
   } finally {
     await page.close()
     await host.close()

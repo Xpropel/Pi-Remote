@@ -27,7 +27,7 @@ export function PhoneNavigation() {
   const { opening, page, back, anchorRef } = usePiPhoneNav({ ui, act, relay, keyboardOpen: false }, "ready")
   return <>
     <output id="route">{page}-{opening?.sessionId ?? "none"}</output>
-    <button onClick={() => revoke(n => n + 1)}>Revoke</button>
+    <button onClick={() => { revoke(n => n + 1); act.clearSessionViews() }}>Revoke</button>
     <button onClick={() => enter("target")}>Arrive</button>
     <button onClick={() => { enter("target"); act.setPhonePage("chat") }}>Select target</button>
     <button onClick={() => act.setSearch("")}>Search</button>

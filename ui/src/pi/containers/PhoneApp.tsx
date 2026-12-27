@@ -25,6 +25,7 @@ import {
   usePiStatic,
 } from "@/components/pi/shared"
 import { usePiPhoneNav, type PiPhoneNav } from "@/pi/hooks/usePiPhoneNav"
+import { MobileLayerContext, useMobileLayers } from "@/pi/mobile/layers"
 import { openBodySearchHit } from "@/pi/hooks/useBodySearch"
 import { bootInputOf, bootViewOf, connectingText, relayHostOf, type PiBootView } from "@/pi/model/boot"
 import { isNativeApp } from "@/relay/relayEndpoint"
@@ -85,7 +86,8 @@ function useBootKind(relay: Relay) {
  * no wrapper element: page root stays a direct child of PiRoot (so lightbox etc. put inert on background siblings at [data-pi-shell]).
  */
 function PhoneNavShell(props: PiAppProps & { theme?: PiTheme }) {
-  const { anchorRef, ...nav } = usePiPhoneNav(props, useBootKind(props.relay))
+  const { layers, register } = useMobileLayers()
+  const { anchorRef, ...nav } = usePiPhoneNav(props, useBootKind(props.relay), layers)
   useEffect(() => {
     if (!props.relay.authed) return
     const timer = window.setTimeout(() => preloadSettingsPage("phone"), 900)
@@ -93,7 +95,9 @@ function PhoneNavShell(props: PiAppProps & { theme?: PiTheme }) {
   }, [props.relay.authed])
   return (
     <>
-      <PhoneShell {...props} nav={nav} />
+      <MobileLayerContext.Provider value={register}>
+        <PhoneShell {...props} nav={nav} />
+      </MobileLayerContext.Provider>
       <span ref={anchorRef} hidden data-pi-phone-nav={nav.page} />
     </>
   )
@@ -620,5 +624,5 @@ function PhonePage({
     )
   }
   // P11 B3: connect list/chat pages to shared mobile framework (sub-components guarantee unconditional hook calls)
-  return <CursorMobileShell p={p} page={page} nav={nav} sheets={sheets} extras={extras} theme={theme} bootReady={boot === "ready"} />
+  return <CursorMobileShell key={p.relay.historyEpoch} p={p} page={page} nav={nav} sheets={sheets} extras={extras} theme={theme} bootReady={boot === "ready"} />
 }

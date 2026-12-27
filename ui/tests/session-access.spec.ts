@@ -111,6 +111,11 @@ for (const phone of [false, true]) {
       const saved = await locationOf(page)
       expect(saved).toContain(initial.accessRevision)
       expect(saved).not.toMatch(/Confidential|Local draft|work|file-0|thinking/i)
+      if (phone) {
+        // Leave an address beneath a sheet when the grant is retired.
+        await page.locator("[data-pi-session-more]").click()
+        await expect(page.getByRole("dialog").first()).toBeVisible()
+      }
       block = true
       const restricted = await publish(true)
       expect(restricted.accessRevision).not.toBe(initial.accessRevision)
@@ -131,6 +136,12 @@ for (const phone of [false, true]) {
       await expect(page.getByText(note, { exact: true })).toHaveCount(0)
       await relaxed.upload.publish(rows, { full: true })
       await expect(page.getByText(phone ? note : "local", { exact: true }).first().or(page.getByText(note, { exact: true }).first()).first()).toBeVisible()
+      if (phone) {
+        await page.goBack()
+        await expect(page.locator('[data-pi-phone-nav="list"]')).toHaveCount(1)
+        expect(page.url()).not.toContain(rows[0].id)
+        expect(operations.filter(item => item.op === "sessions.preview")).toHaveLength(1)
+      }
       await (await findNote(page, phone)).click()
       await expect(editor(page)).toHaveValue(draft)
       await expect(page.getByText(body, { exact: true })).toHaveCount(0)

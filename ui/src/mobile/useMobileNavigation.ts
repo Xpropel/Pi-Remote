@@ -19,6 +19,7 @@ export type MobileNavigation = {
 type HistoryState = {
   __piMobile?: "index" | "conversation"
   __piMobileLayer?: boolean
+  __piMobileVisit?: number
 }
 
 function state(): HistoryState {
@@ -47,6 +48,13 @@ export function useMobileNavigation({ overlayCount, closeTopOverlay }: OverlayOp
   const ignorePopRef = useRef(0)
   const poppedRef = useRef(false)
   const initRef = useRef(false)
+  // Retiring a grant replaces the top entry only. Old conversations may
+  // still exist under a sheet or in the Forward list. A visit number lets
+  // us retire those entries as they are traversed, without storing IDs.
+  const visit = useRef(0)
+  const entry = useCallback((screen: MobileRoute["screen"]) => ({
+    __piMobile: screen, __piMobileVisit: visit.current,
+  }), [])
   /** Lock second navigation during transition (350ms timeout guard, §3.1.4). */
   const routeLockRef = useRef(0)
 
@@ -73,20 +81,28 @@ export function useMobileNavigation({ overlayCount, closeTopOverlay }: OverlayOp
     initRef.current = true
     const initial = parseMobileRoute(location.search)
     const saved = state()
+    visit.current = saved.__piMobileVisit ?? 0
     if (initial.screen === "conversation") {
       if (saved.__piMobile !== "conversation") {
         const indexUrl = currentUrl({ screen: "index", deviceId: initial.deviceId })
-        window.history.replaceState({ __piMobile: "index" }, "", indexUrl)
-        window.history.pushState({ __piMobile: "conversation" }, "", currentUrl(initial))
+        window.history.replaceState(entry("index"), "", indexUrl)
+        window.history.pushState(entry("conversation"), "", currentUrl(initial))
       }
     } else if (saved.__piMobile !== "index") {
-      window.history.replaceState({ __piMobile: "index" }, "", currentUrl(initial))
+      window.history.replaceState(entry("index"), "", currentUrl(initial))
     }
     applyRoute(initial)
-  }, [applyRoute])
+  }, [applyRoute, entry])
 
   useEffect(() => {
     const onPop = () => {
+      const saved = state()
+      if (saved.__piMobile && (saved.__piMobileVisit ?? 0) !== visit.current) {
+        const index: MobileRoute = { screen: "index" }
+        window.history.replaceState(entry("index"), "", currentUrl(index))
+        applyRoute(index)
+        return
+      }
       if (ignorePopRef.current > 0) {
         ignorePopRef.current -= 1
         return
@@ -101,7 +117,7 @@ export function useMobileNavigation({ overlayCount, closeTopOverlay }: OverlayOp
     }
     window.addEventListener("popstate", onPop)
     return () => window.removeEventListener("popstate", onPop)
-  }, [applyRoute])
+  }, [applyRoute, entry])
 
   // One sentinel per overlay; consume it when a close button dismisses a layer so no empty history entry lingers.
   useEffect(() => {
@@ -118,10 +134,11 @@ export function useMobileNavigation({ overlayCount, closeTopOverlay }: OverlayOp
         poppedRef.current = false
         return
       }
-      for (let index = overlayCount; index < prev; index += 1) {
-        if (!state().__piMobileLayer) continue
+      if (state().__piMobileLayer) {
+        // Simultaneous dismissals share one traversal. Consecutive back()
+        // requests can coalesce on a WebView, stranding the lower layer.
         ignorePopRef.current += 1
-        window.history.back()
+        window.history.go(overlayCount - prev)
       }
     }
   }, [overlayCount])
@@ -136,15 +153,15 @@ export function useMobileNavigation({ overlayCount, closeTopOverlay }: OverlayOp
       const saved = state()
       if (saved.__piMobile === "conversation" && !saved.__piMobileLayer) {
         // Switching sessions while already on conversation entry (drawer, command palette, newly started session): replace in place so stack stays [index, conversation].
-        window.history.replaceState({ __piMobile: "conversation" }, "", currentUrl(next))
+        window.history.replaceState(entry("conversation"), "", currentUrl(next))
       } else {
         // Stamp device onto the list entry about to become the lower layer so refresh after back stays on the same device.
-        window.history.replaceState({ __piMobile: "index" }, "", currentUrl({ screen: "index", deviceId }))
-        window.history.pushState({ __piMobile: "conversation" }, "", currentUrl(next))
+        window.history.replaceState(entry("index"), "", currentUrl({ screen: "index", deviceId }))
+        window.history.pushState(entry("conversation"), "", currentUrl(next))
       }
       applyRoute(next)
     },
-    [applyRoute],
+    [applyRoute, entry],
   )
 
   const goIndex = useCallback(() => {
@@ -157,23 +174,24 @@ export function useMobileNavigation({ overlayCount, closeTopOverlay }: OverlayOp
   /** A retired grant cannot leave the previous address or transition lock
    * active when the user explicitly chooses the same session again. */
   const resetIndex = useCallback(() => {
+    visit.current += 1
     routeLockRef.current = 0
     ignorePopRef.current = 0
     poppedRef.current = false
     const index: MobileRoute = { screen: "index" }
-    window.history.replaceState({ __piMobile: "index" }, "", currentUrl(index))
+    window.history.replaceState(entry("index"), "", currentUrl(index))
     applyRoute(index)
-  }, [applyRoute])
+  }, [applyRoute, entry])
 
   const replaceIndexDevice = useCallback(
     (deviceId: string | undefined) => {
       const current = routeRef.current
       if (current.screen !== "index") return
       const next: MobileRoute = { screen: "index", ...(deviceId ? { deviceId } : {}) }
-      window.history.replaceState({ __piMobile: "index" }, "", currentUrl(next))
+      window.history.replaceState(entry("index"), "", currentUrl(next))
       applyRoute(next)
     },
-    [applyRoute],
+    [applyRoute, entry],
   )
 
   return { route, openConversation, goIndex, resetIndex, replaceIndexDevice }

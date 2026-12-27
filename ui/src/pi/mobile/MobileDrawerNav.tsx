@@ -6,6 +6,7 @@ import { usePiMotion } from "../hooks/useReducedMotion.ts"
 import { MOBILE_GROUP_TONE_LABEL, mobileGroupToneOf } from "./groupTone.ts"
 import { IconArchive, IconChevronDown, IconCompose, IconFolder, IconInbox, IconMonitor, IconPin, IconSearch, IconSettings } from "./icons"
 import { LongPressCard } from "./LongPressCard"
+import { useMobileLayer } from "./layers"
 import { MobileDeviceMenu } from "./MobileListHome"
 import { useMobileDeviceMenu } from "./useMobileDeviceMenu"
 import type { PiMobileNavProps } from "./types.ts"
@@ -77,6 +78,7 @@ export function MobileDrawerNav({
     closeTimerRef.current = window.setTimeout(finishClose, DRAWER_CLOSE_MS)
   }, [closeIfOpen, finishClose])
   const beginCloseRef = useRef(beginClose)
+  useMobileLayer(interactive, beginClose)
   useLayoutEffect(() => {
     beginCloseRef.current = beginClose
   })

@@ -3,6 +3,7 @@ import { hapticSelection } from "@/platform/haptics"
 import type { PiSidebarSession } from "../sidebar/types.ts"
 import { IconArchive, IconChevronRight, IconEdit, IconMore, IconPin, IconTrash, IconUnarchive } from "./icons"
 import { t, tpl } from "../../i18n/index.ts"
+import { useMobileLayer } from "./layers"
 
 const VIEWPORT_MARGIN = 16
 const ANCHOR_GAP = 6
@@ -35,6 +36,7 @@ export function LongPressCard({
   const cardRef = useRef<HTMLDivElement>(null)
   const firstRef = useRef<HTMLButtonElement>(null)
   const dismiss = useEffectEvent(onClose)
+  useMobileLayer(true, onClose)
 
   useEffect(() => {
     window.getSelection?.()?.removeAllRanges()

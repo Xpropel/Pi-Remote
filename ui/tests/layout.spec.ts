@@ -408,6 +408,29 @@ test("phone revocation clears the old deep link without attempting it under a ne
   expect(await visited()).toEqual(["1:target"])
 })
 
+test("phone Back cannot reopen a link beneath a sheet after revocation", async ({ page }) => {
+  await page.goto("http://127.0.0.1/?nav&device=desk&session=target#keep")
+  const visited = () => page.evaluate(() => Reflect.get(window, "visited"))
+  const route = page.locator("#route")
+  await expect.poll(visited).toEqual(["1:target"])
+  await page.getByText("Sheet", { exact: true }).click()
+  await expect(page.locator("#layers")).toHaveText("false-false-true")
+  await page.getByText("Revoke").click()
+  await expect(route).toHaveText("list-none")
+  await page.goBack()
+  await expect(route).toHaveText("list-none")
+  expect(new URL(page.url()).searchParams.has("session")).toBe(false)
+  expect(await visited()).toEqual(["1:target"])
+  await page.getByText("Select target").click()
+  await expect(route).toHaveText("chat-none")
+  await expect.poll(() => new URL(page.url()).searchParams.get("session")).toBe("target")
+  await page.goBack()
+  await expect(route).toHaveText("list-none")
+  await page.goForward()
+  await expect(route).toHaveText("chat-none")
+  expect(new URL(page.url()).hash).toBe("#keep")
+})
+
 test("phone drops its history listener if unmounted while a stale overlay is being removed", async ({ page }) => {
   await page.addInitScript(() => {
     history.replaceState({ __piMobileLayer: true }, "", location.href)

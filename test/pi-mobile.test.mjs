@@ -318,7 +318,7 @@ test("S6 r5: DesktopApp mounts usePiAddressSync (no-op in static mode; replaceSt
 test("S6 r5: switching session on conversation page replaces state in place; drains stale layer sentinels on load", async () => {
   const nav = await read("ui/src/mobile/useMobileNavigation.ts")
   const open = nav.slice(nav.indexOf("const openConversation = useCallback("), nav.indexOf("const goIndex = useCallback("))
-  assert.match(open, /if \(saved\.__piMobile === "conversation" && !saved\.__piMobileLayer\) \{\r?\n\s*\/\/[^\n]*\r?\n\s*window\.history\.replaceState\(\{ __piMobile: "conversation" \}, "", currentUrl\(next\)\)/)
+  assert.match(open, /if \(saved\.__piMobile === "conversation" && !saved\.__piMobileLayer\) \{\r?\n\s*\/\/[^\n]*\r?\n\s*window\.history\.replaceState\(entry\("conversation"\), "", currentUrl\(next\)\)/)
   assert.equal(open.split("window.history.pushState(").length - 1, 1, "only pushes when entering from list")
   const phone = await read("ui/src/pi/hooks/usePiPhoneNav.ts")
   assert.equal(phone.includes("if (drainRef.current === null && historyState()?.__piMobileLayer && layers.length === 0) {"), true)

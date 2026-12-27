@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { PiSettingsHost } from "@/pi/hooks/PiSettingsHost"
 import { usePiDevice } from "@/pi/hooks/usePiDevice"
-import { parseMobileRoute } from "@/mobile/model"
+import { MOBILE_BACK_EVENT, parseMobileRoute } from "@/mobile/model"
 import { useFormFactor } from "@/pi/tablet/useFormFactor"
 import { usePiTheme } from "@/pi/hooks/usePiTheme"
 import { usePiUiState } from "@/pi/hooks/usePiUiState"
@@ -273,10 +273,10 @@ function PersonalApp({ formFactorState }: { formFactorState: ReturnType<typeof u
           }
         }
         const cur = androidStateRef.current
-        // Native Back dismisses a phone drawer before leaving the chat.
-        if (cur.isPhone && !cur.ui.dialog && !cur.ui.sheet && !cur.ui.menu && typeof document !== "undefined") {
-          const close = document.querySelector<HTMLButtonElement>("[data-pi-mobile-drawer-close]")
-          if (close) { close.click(); return true }
+        // Phone-local actions, menus and pending links are below native
+        // dialogs and sheets, but above the underlying chat or list.
+        if (cur.isPhone && !cur.pairEntry && !cur.ui.dialog && !cur.ui.sheet && !cur.ui.menu && !cur.ui.paletteOpen) {
+          if (!window.dispatchEvent(new Event(MOBILE_BACK_EVENT, { cancelable: true }))) return true
         }
         const drawer = sidebarDrawerState()
         const action = resolveAndroidBackAction({

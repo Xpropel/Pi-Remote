@@ -23,7 +23,7 @@ import {
   type PiPhonePushClose,
 } from "@/pi/model/phoneRoute"
 import { entryForAddress, openSessionRow } from "@/pi/model/sidebarSource"
-import { mobileRouteUrl, parseMobileRoute, type MobileRoute } from "@/mobile/model"
+import { MOBILE_BACK_EVENT, mobileRouteUrl, parseMobileRoute, type MobileRoute } from "@/mobile/model"
 import { useMobileNavigation } from "@/mobile/useMobileNavigation"
 import { translate as __piT } from "../../i18n/index.ts"
 
@@ -60,7 +60,7 @@ type Visit = {
   returned?: { action: PiPhonePushClose; room: string; page: PiPhonePageKey; phonePage: string }
 }
 
-type NavLayer = PiPhoneLayer | "search"
+type NavLayer = PiPhoneLayer | "search" | (() => void)
 type NavHistoryState = { __piMobile?: "index" | "conversation"; __piMobileLayer?: boolean } | null
 
 const historyState = (): NavHistoryState => (window.history.state ?? null) as NavHistoryState
@@ -80,7 +80,7 @@ export interface PiPhoneNav {
   anchorRef: RefObject<HTMLSpanElement | null>
 }
 
-export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot): PiPhoneNav {
+export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot, local: readonly (() => void)[] = []): PiPhoneNav {
   const roomId = relay.roomId
   const deviceId = relay.lazySession?.deviceId ?? relay.rooms.find((r) => r.id === roomId)?.deviceId ?? relay.selectedDeviceId ?? undefined
   const listDevice = ui.phonePage === "list" && ui.phoneListDevice === relay.selectedDeviceId ? ui.phoneListDevice : undefined
@@ -129,6 +129,8 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
   const overlays = phoneLayersOf({ page, paletteOpen: ui.paletteOpen, sheet: ui.sheet != null })
   // Search covers the whole list/chat screen as the lowest overlay layer: OS back closes higher layers first, search last
   const layers: NavLayer[] = ui.search != null ? ["search", ...overlays] : overlays
+  // Search, a pushed page or an app sheet replaces the local surface.
+  if (!layers.length) layers.push(...local)
 
   const latest = useRef({ layers, page, base })
   useLayoutEffect(() => {
@@ -137,7 +139,8 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
   const closeTopOverlay = useCallback(() => {
     const s = latest.current
     const top = s.layers[s.layers.length - 1]
-    if (top === "sheet") act.closeSheet()
+    if (typeof top === "function") top()
+    else if (top === "sheet") act.closeSheet()
     else if (top === "palette") act.setPaletteOpen(false)
     else if (top === "push") {
       setVisit(previous => previous.push ? { ...previous, push: { ...previous.push, back: true } } : previous)
@@ -224,6 +227,12 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
     const onPop = (event: PopStateEvent) => {
       // Still unwinding stale sentinels left over from reload: ignore those popstates as OS back
       if (!startedRef.current) return
+      // Forward can return to the same-URL entry of a dismissed menu.
+      // There is no longer a surface to restore or close on the next Back.
+      if (historyState()?.__piMobileLayer && !latest.current.layers.length) {
+        window.history.back()
+        return
+      }
       const next = parseMobileRoute(window.location.search)
       const changed = !samePhoneRoute(next, routeRef.current)
       routeRef.current = next
@@ -394,6 +403,9 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
         if (historyState()?.__piMobileLayer) pushAfterSentinel(targetOf(step))
         else pushConversation(targetOf(step))
       } else {
+        // A device switch can close the drawer and its menu together.
+        // Wait for their entries to unwind before popping the chat itself.
+        if (layers.length || historyState()?.__piMobileLayer) return
         waitBackRef.current = true
         goIndex()
         lockUntilRef.current = Date.now() + ROUTE_LOCK_MS
@@ -464,6 +476,18 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
     setPending(null)
     act.setPhonePage("list")
   }, [act])
+
+  const top = layers.at(-1)
+  const localBack = typeof top === "function" ? top : !top && opening ? back : null
+  useLayoutEffect(() => {
+    if (!localBack) return
+    const handle = (event: Event) => {
+      event.preventDefault()
+      localBack()
+    }
+    window.addEventListener(MOBILE_BACK_EVENT, handle)
+    return () => window.removeEventListener(MOBILE_BACK_EVENT, handle)
+  }, [localBack])
 
   // 240ms transition: animate only the incoming page (previous page is already unmounted)
   const { pageTransitionMs } = usePiMotion()
