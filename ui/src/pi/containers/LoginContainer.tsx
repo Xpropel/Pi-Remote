@@ -3,7 +3,6 @@ import { ModePicker } from "../team/ModeGate"
 import { useFromTeam } from "../team/mode"
 import { LanguagePicker } from "./LanguagePicker.tsx"
 import { PiLoginCard } from "@/components/pi/shell/PiLoginCard"
-import { decodeQrFromImageFile } from "@/components/pi/shell/qrImageDecode"
 import { PiPhonePage } from "@/components/pi/shared/PiShell"
 import { PiUndoToast } from "@/components/pi/shared/PiFeedback"
 import { usePiFrame } from "@/components/pi/shared/frame"
@@ -49,9 +48,14 @@ function decodeLoginPhoto(file: File, signal: AbortSignal) {
       }
       const current = new AbortController()
       attempt = current
-      void decodeQrFromImageFile(file, current.signal).catch(() => null).then(value => {
-        if (!current.signal.aborted) finish(value)
-      })
+      // Opening the QR chooser already loads this module. Manual login
+      // remains independent of the optional image decoder.
+      void import("@/components/pi/shell/qrImageDecode")
+        .then(({ decodeQrFromImageFile }) => decodeQrFromImageFile(file, current.signal))
+        .catch(() => null)
+        .then(value => {
+          if (!current.signal.aborted) finish(value)
+        })
     })
     if (signal.aborted) cancel()
     else signal.addEventListener("abort", cancel, { once: true })

@@ -204,6 +204,32 @@ async function mockAndroidActivity(page: Page) {
 const setActive = (page: Page, isActive: boolean) =>
   page.evaluate(isActive => Reflect.get(window, "appActivity")({ isActive }), isActive)
 
+test("Android manual login stays available when the QR image decoder cannot load", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await mockAndroidActivity(page)
+  // A failed modulepreload can be retried by the module import itself.
+  const decoders = new Set<string>()
+  await page.route(/\/assets\/qrImageDecode-.*\.js$/, route => {
+    decoders.add(route.request().url())
+    return route.abort()
+  })
+  const { sockets, errors } = await openForm(page, true)
+  const address = page.getByLabel("Relay server address", { exact: true })
+  const token = page.getByLabel("Viewer token", { exact: true })
+  await address.fill("127.0.0.1:7799")
+  await token.fill("local-viewer-fixture")
+  expect(decoders.size).toBe(0)
+  await page.getByRole("button", { name: "Scan QR", exact: true }).click()
+  await expect(page.getByRole("alert")).toContainText("paste a link")
+  expect(decoders.size).toBe(1)
+  expect(sockets).toEqual([])
+  await expect(address).toHaveValue("127.0.0.1:7799")
+  await expect(token).toHaveValue("local-viewer-fixture")
+  await token.press("Enter")
+  await expect.poll(() => sockets).toEqual(["ws://127.0.0.1:7799/"])
+  expect(errors).toEqual([])
+})
+
 for (const source of ["Android", "pagehide"]) {
   test(source + " suspends a QR scan before a late detection can start a connection", async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 })
