@@ -121,7 +121,7 @@ export const operations = {
   })),
   devices: read("admin/projects", "admin", object({ version: revision, ...collection(device) }), deviceQuery),
   device: read("admin/projects/{projectId}", "admin", object({
-    version: revision, enrollmentVersion: nullable(revision), memberId: id, bits, project: device,
+    version: revision, asOf: timestamp, enrollmentVersion: nullable(revision), memberId: id, bits, project: device,
   })),
   projectMembers: read("admin/projects/{projectId}/members", "admin", object({
     projectId: id, projectRevision: revision, version: revision, owner, ...collection(projectMember),

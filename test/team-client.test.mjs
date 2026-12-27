@@ -1108,10 +1108,11 @@ test("registration replies and single-device views are bound to the authenticate
   assert.equal((await app.write("replaceHost", params, guard)).projectRevision, 2)
   const project = { id: projectId, name, device, revision: 1, enrolled: false, expires: ticket.expires, approval: false,
     online: false, owner: null, reviewers: null }
-  const view = { project, version: 9, enrollmentVersion: 9, memberId: member.id, bits: 0 }
+  const view = { project, asOf: Date.now(), version: 9, enrollmentVersion: 9, memberId: member.id, bits: 0 }
   payload = view
   assert.deepEqual(await app.read("device", params), view)
   for (const change of [
+    { asOf: undefined }, { asOf: ticket.expires }, { asOf: ticket.expires + 1 },
     { enrollmentVersion: 12 }, { memberId: access.opaqueId() }, { bits: 1 }, { code }, { project: { ...project, online: true } },
     { project: { ...project, id: access.opaqueId() } }, { project: { ...project, enrolled: true } },
     { project: { ...project, enrolled: true, expires: null }, bits: 4 },

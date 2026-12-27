@@ -197,9 +197,10 @@ const checks: Partial<{ [K in Operation]: Validate<K> }> = {
     grant(data.project, true) && (data.member.active || data.project.bits === 0),
   devices: (data, c) => pageValid(data, c) && unique(data.items) &&
     data.items.every(row => (!c.query.enrolled || row.enrolled) && (row.reviewers !== null) === (row.approval && row.enrolled)),
-  device: ({ memberId, project, bits, version, enrollmentVersion }, c) =>
+  device: ({ memberId, project, bits, version, enrollmentVersion, asOf }, c) =>
     c.account?.role === "admin" && memberId === c.account.id && project.id === c.params.projectId &&
     (enrollmentVersion === null || enrollmentVersion <= version) && grant({ bits }, true) &&
+    (project.expires === null || project.expires > asOf) &&
     (project.reviewers !== null) === (project.approval && project.enrolled) &&
     (project.enrolled ? project.expires === null : !bits && !project.online && !project.owner),
   projectMembers: (data, c) => data.projectId === c.params.projectId &&

@@ -176,6 +176,7 @@ test("an independently routed HTTP client completes every team operation using t
   const initial = await call("device", admin, p)
   assert.equal(initial.memberId, member.id)
   assert.equal(initial.enrollmentVersion, project.version)
+  assert.ok(Number.isSafeInteger(initial.asOf) && initial.asOf < project.expires)
   assert.equal(initial.project.revision, project.projectRevision)
   assert.equal(initial.project.expires, project.expires)
   assert.equal(initial.bits, 0)

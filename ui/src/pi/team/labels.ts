@@ -9,7 +9,7 @@ export function roleLabel(role: Member["role"]) {
 }
 export function memberStatus(m: Entry) {
   if (!m.active) return t("Disabled")
-  if (!m.activated) return m.expires && m.expires > Date.now() ? t("Invited") : t("Invitation expired")
+  if (!m.activated) return m.expires ? t("Invited") : t("Invitation expired")
   return roleLabel(m.role)
 }
 

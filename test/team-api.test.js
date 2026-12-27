@@ -1340,10 +1340,13 @@ test("one administrator registration tracks renewals, enrollment, replacement an
   assert.equal(fresh.project.revision, first.projectRevision);
   assert.equal(fresh.project.enrolled, false);
   assert.equal(fresh.project.expires, first.expires);
+  assert(Number.isSafeInteger(fresh.asOf) && fresh.asOf > 0 && fresh.asOf < first.expires);
   assert.equal(fresh.memberId, f.owner.member.id);
   assert.equal(fresh.bits, 0);
   assert.equal((await f.owner.call("admin/projects", body, 409)).code, "conflict");
-  assert.deepEqual(await status(), fresh);
+  const checkedAgain = await status();
+  assert(checkedAgain.asOf >= fresh.asOf);
+  assert.deepEqual(checkedAgain, { ...fresh, asOf: checkedAgain.asOf });
   await f.member("Unrelated");
   const newer = await status(admin);
   assert(newer.version > first.version);
@@ -1404,12 +1407,19 @@ test("current registration status remains readable after server restart but an e
     const store = new TeamStore(db);
     const actor = store.session(store.login({ key: setup.first.key }).session);
     original = store.propose(actor, { version: db.team().version, proof: setup.first.key, device: "Desk", name: "Docs" });
-    db.run("UPDATE invitations SET expires=1 WHERE kind='enrollment' AND subject=?", original.id);
+    const invited = store.invite(actor, { name: "Pending", proof: setup.first.key, operationId: randomUUID() });
+    db.run("UPDATE invitations SET expires=1 WHERE subject IN (?,?)", original.id, invited.id);
+    // Even with the maintenance tick stopped, no directory or detail
+    // read can present a past deadline as a pending credential.
+    assert.equal(store.devices(actor).items.find(row => row.id === original.id).expires, null);
+    assert.equal(store.members(actor).items.find(row => row.id === invited.id).expires, null);
+    assert.equal(store.memberStatus(actor, invited.id).member.expires, null);
   } finally { db.close(); }
   const f = await service(t, setup);
   const path = "admin/projects/" + original.id;
   const expired = await f.owner.call(path);
   assert.equal(expired.enrollmentVersion, original.version);
+  assert(Number.isSafeInteger(expired.asOf) && expired.asOf > 1);
   assert.equal(expired.project.expires, null);
   assert.equal(expired.project.enrolled, false);
   await f.anonymous("hosts/inspections", { code: original.code }, 401);

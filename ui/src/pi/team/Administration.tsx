@@ -10,6 +10,7 @@ import { sharedInput } from "./sharedInput"
 import { memberStatus, permissionLabels, permissionList, roleLabel } from "./labels"
 import { AdminSubmit, ProjectAccess } from "./ProjectAccess"
 import { Invitation } from "./Invitation"
+import { timedStatus, useTicketExpiry } from "./ticketExpiry"
 import { DeviceEnrollment } from "./DeviceEnrollment"
 import { PermissionTemplate } from "./PermissionTemplate"
 import { useTeamData, useViewAction, type Channel } from "./useTeam"
@@ -27,7 +28,7 @@ const titles = {
   invite: t("Invite member"), register: t("Register project"), replace: t("Replace device"),
 }
 function projectStatus(project: Device) {
-  if (!project.enrolled) return project.expires && project.expires > Date.now() ? t("Awaiting enrollment") : t("Needs enrollment")
+  if (!project.enrolled) return project.expires ? t("Awaiting enrollment") : t("Needs enrollment")
   return project.online ? t("Online") : t("Offline")
 }
 
@@ -200,26 +201,18 @@ function MemberInvitation({ client, channel, self, ticket, close, completed, for
 }) {
   const [renewal, renew] = useState<Draft>()
   const [ended, end] = useState(false)
-  const [expired, expire] = useState(false)
-  const status = useTeamData(client, verified && !ended ? client.resource("member", { memberId: ticket.id }) : undefined,
+  const { expired, check } = useTicketExpiry(forget)
+  const status = useTeamData(client, verified && !ended ? timedStatus(client.resource("member", { memberId: ticket.id })) : undefined,
     channel.directory, {
       connection: channel.connection,
       onMissing: () => { forget(); end(true) },
       onData: value => {
         if (invitationStatus(value, ticket) !== "pending") forget()
+        else check(value, value.member.expires)
       },
     })
   const current = verified && !status.error && status.generation === channel.directory ? status.data : undefined
   const state = current && invitationStatus(current, ticket)
-  // The absolute expiry is server time. Expire the display on that
-  // countdown even on a quiet directory or a phone with a skewed clock.
-  useEffect(() => {
-    const until = current?.member.expires
-    if (!current || !until || state !== "pending") return
-    const timer = window.setTimeout(() => expire(true), until - current.asOf)
-    return () => window.clearTimeout(timer)
-  }, [current, state])
-  useEffect(() => { if (expired && ticket.code) forget() }, [expired, ticket.code, forget])
   const error = status.error || (channel.disconnected && t("Connection lost. Reconnecting to your team…"))
   const replay = ticket.code === null
   if (renewal) return <Editor client={client} draft={renewal} self={self} version={current?.version}

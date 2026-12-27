@@ -5,6 +5,7 @@ import { nativeCopyText } from "@/platform/android"
 import { has, hostSetupCommand, type Device, type TeamClient } from "./api"
 import { Dialog, KeyField } from "./controls"
 import type { Result } from "./generated/contract"
+import { timedStatus, useTicketExpiry } from "./ticketExpiry"
 import { useTeamData, type Channel } from "./useTeam"
 
 type Ticket = Result<"registerProject">
@@ -25,7 +26,8 @@ export function DeviceEnrollment({ client, channel, ticket, forget, close, open 
   const [instructions, show] = useState(false)
   const [copied, setCopied] = useState<boolean>()
   const text = useRef<HTMLElement>(null)
-  const status = useTeamData(client, channel.connected && !ended ? client.resource("device", { projectId: ticket.id }) : undefined,
+  const { expired, check } = useTicketExpiry(forget)
+  const status = useTeamData(client, channel.connected && !ended ? timedStatus(client.resource("device", { projectId: ticket.id })) : undefined,
     channel.directory, {
       connection: channel.connection, restart: channel.directory,
       onMissing: () => { forget(); end(true) },
@@ -34,11 +36,12 @@ export function DeviceEnrollment({ client, channel, ticket, forget, close, open 
           forget()
           end(true)
         } else if (value.project.enrolled) forget()
+        else check(value, value.project.expires)
       },
     })
   const current = channel.connected && !status.error && status.generation === channel.directory ? status.data : undefined
   const ready = current && matches(current, ticket) && current.project.enrolled ? current.project : undefined
-  const pending = current && !ready && matches(current, ticket) && current.project.expires === ticket.expires && !!ticket.code
+  const pending = !expired && current && !ready && matches(current, ticket) && current.project.expires === ticket.expires && !!ticket.code
   const error = status.error || (channel.disconnected && t("Connection lost. Reconnecting to your team…"))
   const allowed = current && ready && has(current.bits, "view") ? ready : undefined
   const command = pending ? hostSetupCommand(client.origin, ticket.id, ticket.version) : ""
@@ -62,7 +65,7 @@ export function DeviceEnrollment({ client, channel, ticket, forget, close, open 
         <strong><bdi>{ticket.device}</bdi> · <bdi>{ticket.name}</bdi></strong>
         <small>{client.origin}</small>
         <small>{t("Requested by")} · <bdi>{client.account.name}</bdi></small>
-        {ended ? <p role="status">{t("This enrollment code is no longer valid. Check the project before issuing another one.")}</p>
+        {ended || (expired && !ready) ? <p role="status">{t("This enrollment code is no longer valid. Check the project before issuing another one.")}</p>
           : error ? (
             <div className="pt-stack compact">
               <p role="alert">{error}</p>

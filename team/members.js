@@ -24,8 +24,12 @@ const deviceFields = projectFields + `,p.host_hash IS NOT NULL AS enrolled,i.exp
   CASE WHEN p.approval=1 AND p.host_hash IS NOT NULL THEN
     (SELECT count(*) ${reviewerSource} AND g.project=p.id) END AS reviewers`;
 const deviceSource = "FROM projects p LEFT JOIN invitations i ON i.subject=p.id AND i.kind='enrollment'";
-const deviceEntry = row => ({
-  ...projectInfo(row), enrolled: !!row.enrolled, expires: row.expires, owner: projectOwner(row), reviewers: row.reviewers,
+// Directory reads and approval dialogs use the same server clock. A
+// delayed maintenance sweep must not make an expired code look usable.
+const liveExpiry = (expires, asOf) => expires > asOf ? expires : null;
+const deviceEntry = (row, asOf) => ({
+  ...projectInfo(row), enrolled: !!row.enrolled, expires: liveExpiry(row.expires, asOf),
+  owner: projectOwner(row), reviewers: row.reviewers,
 });
 const reviewing = `p.approval=1 AND ${approveGrant}`;
 const pendingReviews = `FROM jobs j WHERE j.project=p.id AND j.project_rev=p.revision
@@ -69,8 +73,8 @@ const workCounts = `(SELECT count(*) FROM jobs WHERE member=m.id AND state='runn
 const memberFields = `m.id,m.name,m.role,m.revision,m.created,m.active,m.key_hash IS NOT NULL AS activated,
   i.expires,(SELECT count(*) FROM grants WHERE member=m.id) AS grantCount,` + workCounts;
 const memberSource = "FROM members m LEFT JOIN invitations i ON i.subject=m.id AND i.kind='invite'";
-const memberEntry = row => ({
-  ...memberInfo(row), active: !!row.active, activated: !!row.activated, expires: row.expires,
+const memberEntry = (row, asOf = Date.now()) => ({
+  ...memberInfo(row), active: !!row.active, activated: !!row.activated, expires: liveExpiry(row.expires, asOf),
   grantCount: row.active ? row.grantCount : 0,
   impact: { queued: row.queued, running: row.running, revision: row.work_revision },
 });
@@ -225,7 +229,8 @@ class Membership {
       kind: "members", fields: memberFields, source: memberSource + " WHERE 1" + filter.sql, args: filter.args,
     });
     const administrators = this.db.one("SELECT count(*) AS n FROM members WHERE role='admin' AND active=1 AND key_hash IS NOT NULL").n;
-    return { ...result, version: this.db.team().version, administrators, items: result.items.map(memberEntry) };
+    const asOf = Date.now();
+    return { ...result, version: this.db.team().version, administrators, items: result.items.map(row => memberEntry(row, asOf)) };
   }
 
   memberRow(actor, id) {
@@ -236,10 +241,9 @@ class Membership {
   }
 
   memberStatus(actor, id) {
-    const member = memberEntry(this.memberRow(actor, id));
+    const row = this.memberRow(actor, id);
     const asOf = Date.now();
-    if (member.expires && member.expires <= asOf) member.expires = null;
-    return { version: this.db.team().version, asOf, member };
+    return { version: this.db.team().version, asOf, member: memberEntry(row, asOf) };
   }
 
   // The project editor reads exactly one grant and the very same member
@@ -282,7 +286,8 @@ class Membership {
       source: deviceSource + " WHERE p.active=1" + (enrolled ? " AND p.host_hash IS NOT NULL" : "") + filter.sql,
       args: filter.args,
     });
-    return { ...result, version: this.db.team().version, items: result.items.map(deviceEntry) };
+    const asOf = Date.now();
+    return { ...result, version: this.db.team().version, items: result.items.map(row => deviceEntry(row, asOf)) };
   }
 
   device(actor, projectId) {
@@ -295,9 +300,9 @@ class Membership {
       ${deviceSource} LEFT JOIN grants mine ON mine.project=p.id AND mine.member=?
       WHERE p.id=? AND p.active=1`, actor.id, projectId);
     check(row, "missing", 404);
-    const project = deviceEntry(row);
-    if (project.expires && project.expires <= Date.now()) project.expires = null;
-    return { version: this.db.team().version, enrollmentVersion: row.issued, memberId: actor.id,
+    const asOf = Date.now();
+    const project = deviceEntry(row, asOf);
+    return { version: this.db.team().version, asOf, enrollmentVersion: row.issued, memberId: actor.id,
       bits: project.enrolled ? row.bits : 0, project };
   }
 

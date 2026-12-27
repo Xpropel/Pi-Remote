@@ -5868,3 +5868,85 @@ test("closing a stale member review never disables a second click after the user
     expect(requests).toEqual([])
   } finally { holds.resolve() }
 })
+
+for (const view of ["enrollment", "setup command", "invitation", "stale on arrival"] as const) {
+  test(view + " expires on the server clock even after a delayed status read with no live update", async ({ page }) => {
+    const f = await setup()
+    const member = view === "invitation"
+    const path = member ? "members" : "projects"
+    // The client clock is a week slow. Simulate a server ten seconds from
+    // expiry and a six-second return trip without changing the real ticket.
+    await page.clock.install({ time: Date.now() - 7 * 86400000 })
+    let delayed = false
+    await page.route(f.api + "admin/" + path + "/*", async route => {
+      const response = await route.fetch()
+      const body = await response.json()
+      const { data } = body
+      const expiry = member ? data?.member?.expires : data?.project?.expires
+      if (!expiry) return route.fulfill({ response })
+      if (typeof data.asOf === "number") data.asOf = expiry - (view === "stale on arrival" ? 5000 : delayed ? 4000 : 10000)
+      if (!delayed) {
+        delayed = true
+        await page.clock.fastForward(6000)
+      }
+      return route.fulfill({ response, json: body })
+    })
+    await page.goto(f.base)
+    await login(page, f.owner.key)
+    if (member) {
+      await button(page, "Manage members").click()
+      await button(page, "Invite member").click()
+      await field(page, "Invited name").fill("Reader")
+    } else {
+      await button(page, "Set up projects").click()
+      await field(page, "Device name").fill("Desk")
+      await field(page, "Project name").fill("Studio")
+    }
+    await field(page, "Your member key").fill(f.owner.key)
+    if (view === "stale on arrival") {
+      await page.evaluate(() => {
+        new MutationObserver(records => {
+          for (const record of records) for (const added of record.addedNodes) {
+            if (added instanceof Element && (added.matches(".pt-credential") || added.querySelector(".pt-credential"))) {
+              document.documentElement.dataset.exposed = "true"
+            }
+          }
+        }).observe(document.body, { childList: true, subtree: true })
+      })
+    }
+    await confirm(page, member ? "Invite member" : "Register project")
+    const code = field(page, member ? "Invitation code" : "Enrollment code")
+    if (view === "stale on arrival") {
+      await expect(dialog(page)).toContainText("This enrollment code is no longer valid")
+      await expect(code).toHaveCount(0)
+      await expect(page.locator("html")).not.toHaveAttribute("data-exposed", "true")
+      await noCredentials(page)
+      return
+    }
+    await expect(code).toBeVisible()
+    expect(delayed).toBe(true)
+    if (view === "setup command") {
+      await confirm(page, "Device setup command")
+      await expect(button(page, "Copy command")).toBeVisible()
+    }
+    await page.clock.fastForward(5000)
+    await expect(dialog(page)).toContainText(member ? "Invitation expired" : "This enrollment code is no longer valid", { timeout: 1500 })
+    await expect(code).toHaveCount(0)
+    await expect(button(page, "Copy command")).toHaveCount(0)
+    await expect(button(page, "Device setup command")).toHaveCount(0)
+    await noCredentials(page)
+  })
+}
+
+test("a fast phone clock cannot mark current server invitations or projects as expired", async ({ page }) => {
+  const f = await setup()
+  await f.owner.invite("Pending reader")
+  await f.owner.call("admin/projects", { ...await f.owner.guard(), name: "In review", device: "Desk" })
+  await page.clock.setFixedTime(Date.now() + 7 * 86400000)
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await button(page, "Manage members").click()
+  await expect(page.locator(".pt-admin-item").filter({ hasText: "Pending reader" })).toContainText("Invited")
+  await button(page, "Projects").click()
+  await expect(page.locator(".pt-admin-item").filter({ hasText: "In review" })).toContainText("Awaiting enrollment")
+})
