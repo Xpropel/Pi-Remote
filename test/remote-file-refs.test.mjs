@@ -4,6 +4,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { createRequire } from "node:module"
+import { once } from "node:events"
 import { fileURLToPath } from "node:url"
 import WebSocket from "ws"
 
@@ -842,11 +843,13 @@ describe("relay 5-minute ephemeral file cache and auto-prefetch (relay/fileCache
       localToken: LOCAL_TOK,
       viewerToken: VIEWER_TOK,
       dataDir,
-      fileCacheTtlMs: 90,
+      fileCacheTtlMs: DEFAULT_FILE_CACHE_TTL_MS,
       quiet: true,
       exitOnListenError: false,
     })
     t.after(() => relay.close())
+    let now = 1000
+    t.mock.method(relay.fileCache, "now", () => now)
 
     function makeClient(port) {
       const ws = new WebSocket(`ws://127.0.0.1:${port}`)
@@ -865,6 +868,13 @@ describe("relay 5-minute ephemeral file cache and auto-prefetch (relay/fileCache
       return {
         opened: new Promise((res, rej) => { ws.once("open", res); ws.once("error", rej) }),
         send: (f) => ws.send(JSON.stringify(f)),
+        async flush() {
+          // A pong follows the earlier data frames on this connection.
+          // Cache writes are synchronous and have no application receipt.
+          const reply = once(ws, "pong", { signal: AbortSignal.timeout(4000) })
+          ws.ping()
+          await reply
+        },
         wait: (pred, timeoutMs = 4000) => {
           const idx = queue.findIndex(pred)
           if (idx >= 0) return Promise.resolve(queue.splice(idx, 1)[0])
@@ -905,17 +915,19 @@ describe("relay 5-minute ephemeral file cache and auto-prefetch (relay/fileCache
       path: "AGENTS.md",
       file: { name: "AGENTS.md", mimeType: "text/markdown", size: 8, encoding: "utf8", data: "# cached", truncated: false },
     })
-    await new Promise((r) => setTimeout(r, 20))
+    await localConn.flush()
 
-    // 2. Hit within TTL -> served from relay cache without querying host
+    assert.equal(relay.fileCache.stats().count, 1)
+    now += DEFAULT_FILE_CACHE_TTL_MS - 1
+    // The last millisecond is still served without querying the host.
     viewerConn.send({ type: "command", id: "c-hit-1", room: "room-cache", command: "get_file", args: { path: "AGENTS.md" } })
     const ackHit = await viewerConn.wait((f) => f.type === "ack" && f.id === "c-hit-1")
     assert.equal(ackHit.ok, true)
     assert.equal(ackHit.data.data, "# cached")
     assert.equal(localConn.popMatching((f) => f.type === "command" && f.command === "get_file"), null, "cache hit must not forward get_file to host")
 
-    // 3. Past TTL -> pulls live from host and backfills cache
-    await new Promise((r) => setTimeout(r, 110))
+    // At expiry, refetch from the host and refill the cache.
+    now++
     viewerConn.send({ type: "command", id: "c-miss-2", room: "room-cache", command: "get_file", args: { path: "AGENTS.md" } })
     const pullFwd = await localConn.wait((f) => f.type === "command" && f.command === "get_file")
     localConn.send({
@@ -949,7 +961,7 @@ describe("relay 5-minute ephemeral file cache and auto-prefetch (relay/fileCache
 
     // 5. file_cache_invalidate immediately clears cache
     localConn.send({ type: "file_cache_invalidate", room: "room-cache", cwd: "/work/demo", paths: ["AGENTS.md"] })
-    await new Promise((r) => setTimeout(r, 20))
+    await localConn.flush()
     assert.equal(relay.fileCache.stats().count, 0)
   })
 

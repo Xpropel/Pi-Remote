@@ -82,8 +82,10 @@ function fakePi(file, seenDir) {
     file,
     [
       "#!/bin/bash",
+      // Publish only complete records. Bash creates an empty file before
+      // writing the first argument, while the test polls this directory.
       `out=${attach.shellQuote(seenDir)}/pi-$$.txt`,
-      'printf \'%s\\n\' "$PWD" "DEV=$PI_REMOTE_DEVICE_ID" "TOK=${PI_REMOTE_DEVICE_TOKEN:+set}" "KEY=${PI_REMOTE_DEVICE_KEY_FILE:+set}" "RELAY=$PI_REMOTE_RELAY" "ARGS" "$@" > "$out"',
+      'printf \'%s\\n\' "$PWD" "DEV=$PI_REMOTE_DEVICE_ID" "TOK=${PI_REMOTE_DEVICE_TOKEN:+set}" "KEY=${PI_REMOTE_DEVICE_KEY_FILE:+set}" "RELAY=$PI_REMOTE_RELAY" "ARGS" "$@" > "$out.tmp" && mv -- "$out.tmp" "$out" || exit 1',
       "exec sleep 600",
       "",
     ].join("\n"),
@@ -183,7 +185,10 @@ test("attach (Linux rules) + real tmux: harness_start launches start-pi in detac
   const seenDir = path.join(root, "seen");
   fs.mkdirSync(seenDir);
   const startPi = path.join(root, "fake start-pi.sh");
-  fs.writeFileSync(startPi, `printf '%s\\n' "$PWD" "$@" > ${attach.shellQuote(seenDir)}/start-$$.txt\nexec sleep 600\n`);
+  fs.writeFileSync(startPi, `out=${attach.shellQuote(seenDir)}/start-$$.txt
+printf '%s\\n' "$PWD" "$@" > "$out.tmp" && mv -- "$out.tmp" "$out" || exit 1
+exec sleep 600
+`);
   const sessionPath = path.join(root, "sess 'q' $(id).jsonl");
   const frames = [];
   const ctl = new attach.AttachController({
@@ -205,7 +210,7 @@ test("attach (Linux rules) + real tmux: harness_start launches start-pi in detac
   await ctl.onHarness({ id: "h2", command: "harness_start", args: { sessionId: "s1" } });
   assert.deepEqual(frames.map((f) => [f.id, f.ok, f.status]), [["h1", true, "started"], ["h2", true, "started"]]);
   const files = await until(() => {
-    const names = fs.readdirSync(seenDir);
+    const names = fs.readdirSync(seenDir).filter(name => name.endsWith(".txt"));
     return names.length === 2 ? names.map((n) => fs.readFileSync(path.join(seenDir, n), "utf8").trim().split("\n")) : null;
   }, 5000, "both start-pi instances running");
   const byCwd = Object.fromEntries(files.map((lines) => [lines[0], lines.slice(1)]));
@@ -252,7 +257,7 @@ test("device.sh full flow (real tmux + in-process relay): init -> pair -> up -> 
   const ack = await take((f) => f.type === "ack" && f.id === "h1", "harness_start ack");
   assert.equal(ack.ok, true, JSON.stringify(ack));
   assert.equal(ack.data.status, "started");
-  const [pi] = await until(() => (seen(box.seenDir).length ? seen(box.seenDir) : null), 5000, "pi started");
+  const pi = await until(() => seen(box.seenDir)[0], 5000, "pi started");
   assert.equal(pi[0], weird, "starts in directory picked from web UI");
   assert.deepEqual(pi.slice(1, 5), [`DEV=${env.PI_REMOTE_DEVICE_ID}`, "TOK=", "KEY=set", `RELAY=${relayUrl}`], "start-pi.sh forwards device id, key file path, and relay (device token is empty per design §3.4)");
 
@@ -286,7 +291,7 @@ test("failed pi launch keeps tmux pane (>=3.2): sessions reports exit code, clea
 
   const ok = await box.device(["start", semi]);
   assert.equal(ok.code, 0, ok.stdout + ok.stderr);
-  const [pi] = await until(() => (seen(box.seenDir).length ? seen(box.seenDir) : null), 5000, "pi started");
+  const pi = await until(() => seen(box.seenDir)[0], 5000, "pi started");
   assert.equal(pi[0], semi, "trailing ; is not treated as a tmux command separator");
 
   fs.writeFileSync(path.join(box.kit, ".env"), `PI_REMOTE_PI_BIN=${path.join(box.bin, "no-such-pi")}\n`, { mode: 0o600 });
@@ -322,7 +327,10 @@ test("attach (real tmux): trailing semicolon works; immediate pi exit returns sp
   fs.mkdirSync(dir);
   const out = path.join(root, "seen.txt");
   const startPi = path.join(root, "start-pi.sh");
-  const good = `printf '%s\\n' "$PWD" > ${attach.shellQuote(out)}\nexec sleep 600\n`;
+  const good = `out=${attach.shellQuote(out)}
+printf '%s\\n' "$PWD" > "$out.tmp" && mv -- "$out.tmp" "$out" || exit 1
+exec sleep 600
+`;
   fs.writeFileSync(startPi, "echo '[error] pi not found: install it (npm i -g) or set PI_REMOTE_PI_BIN in .env' >&2\nmkdir -p \"${PI_REMOTE_EXIT_FILE%/*}\"\necho 127 > \"$PI_REMOTE_EXIT_FILE\"\nexit 127\n");
   const frames = [];
   const ctl = new attach.AttachController({ platform: "linux", launcher: "tmux", relay: "ws://127.0.0.1:9", deviceId: "d", projects: [dir], attachFile: path.join(root, "s.json"), startPi, status: false, writeOut: () => {}, exit: () => {}, tmuxSettleMs: 400 });
