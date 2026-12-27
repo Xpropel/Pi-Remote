@@ -254,6 +254,26 @@ test("clientAddress parsing and authLimit eviction preserve active blocks", () =
   assert.equal(limiter.blocked("admin", "admin-attacker"), true);
 });
 
+test("retry windows share one clock sample and disappear exactly at expiry", () => {
+  let now = 100, calls = 0;
+  const limiter = authLimit({ max: 1, windowMs: 50, now: () => { calls++; return now; } });
+  limiter.fail("login", "first");
+  now = 120;
+  limiter.fail("login", "second");
+  const start = calls;
+  assert.equal(limiter.remaining("login", "first"), 30);
+  assert.equal(calls - start, 1);
+  now = 150;
+  assert.equal(limiter.blocked("login", "first"), false);
+  assert.equal(limiter.size("login"), 1);
+  assert.equal(limiter.remaining("login", "second"), 20);
+  assert.equal(limiter.remaining("admin", "second"), 0);
+  assert.equal(limiter.size("admin"), 0);
+  now = 170;
+  assert.equal(limiter.remaining("login", "second"), 0);
+  assert.equal(limiter.size("login"), 0);
+});
+
 test("oversized delta and invalid finish fail only that turn without closing the worker socket", async t => {
   const f = await service(t);
   const p = await f.project("RobustHost");
@@ -323,6 +343,9 @@ test("CSP, case-insensitive local host check, and Vary: Origin merging work clea
   appendVary(mockRes, "Origin");
   appendVary(mockRes, "origin");
   assert.equal(headers.get("vary"), "Accept-Encoding, Origin");
+  headers.set("vary", "*");
+  appendVary(mockRes, "Origin");
+  assert.equal(headers.get("vary"), "*");
 
   const f = await service(t, undefined, { allowedOrigins: ["https://viewer.example"] });
   const apiRes = await fetch(f.api + "service", { headers: { Origin: "https://viewer.example" } });
@@ -388,6 +411,14 @@ test("team assets reuse the entry policy and a same-size page update refreshes t
     assert.equal(result.headers.get("content-security-policy"), response.headers.get("content-security-policy"));
   }
   assert.equal(checks, 0);
+
+  const separate = makeWebCspBuilder(dir, undefined, [], undefined);
+  const hashes = require("../relay/web").readInlineScriptHashes(dir);
+  const first = separate({ headers: { host: "127.0.0.1:7001" } }, hashes);
+  const second = separate({ headers: { host: "127.0.0.1:7002" } }, hashes);
+  assert(first.includes("ws://127.0.0.1:7001"));
+  assert(!second.includes("ws://127.0.0.1:7001"));
+  assert(second.includes("ws://127.0.0.1:7002"));
 });
 
 test("own active jobs survive history pagination, review pages check current grants and never expose history", async t => {

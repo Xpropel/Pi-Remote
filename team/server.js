@@ -2,16 +2,17 @@
 
 const http = require("node:http");
 const https = require("node:https");
-const net = require("node:net");
 const { once } = require("node:events");
 const path = require("node:path");
-const { makeServeWeb, readInlineScriptHashes } = require("../relay/web");
+const { makeServeWeb } = require("../relay/web");
 const { serviceLifetime } = require("./lifecycle");
+const { authLimit, clientAddress, LIMIT_MAX, LIMIT_WINDOW_MS } = require("./rate-limit");
 const { check, opaqueId, TeamError } = require("./access");
 const { openTeam, privateDir } = require("./database");
 const { TeamStore } = require("./jobs");
 const { BASE, failure } = require("./protocol/models.mjs");
-const { local, originOK, serverOrigin } = require("./origin");
+const { local, serverOrigin } = require("./origin");
+const { originPolicy, appendVary, makeWebCspBuilder } = require("./http-policy");
 const { sockets } = require("./protocol/events.mjs");
 const { openapi } = require("./protocol/openapi.cjs");
 const { resolve, execute } = require("./routes");
@@ -19,195 +20,7 @@ const { TeamLive } = require("./live");
 
 const apiDescription = JSON.stringify(openapi);
 const API_CSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'";
-const LIMIT_MAX = 20;
-const LIMIT_WINDOW_MS = 60_000;
-const LIMIT_MAP_MAX = 4096;
-// http://localhost is Capacitor's Android WebView origin (capacitor://localhost is iOS).
-// Trusting it carries no CSRF risk because auth uses explicit bearer tokens, never cookies.
-const apps = ["http://localhost", "capacitor://localhost"];
-
-function originPolicy(tls, publicOrigin, allowedOrigins) {
-  const canonical = publicOrigin && serverOrigin(publicOrigin);
-  // apps includes http://localhost (Capacitor Android WebView origin); safe with bearer-token auth.
-  const trusted = new Set([...apps, ...allowedOrigins.map(serverOrigin)]);
-  return req => {
-    try {
-      const origin = req.headers.origin;
-      const direct = new URL((tls ? "https://" : "http://") + req.headers.host);
-      // Explicit reverse proxy configuration supersedes the upstream Host.
-      const own = canonical || (originOK(direct) && direct.origin);
-      return !!own && (origin === undefined || origin === own || trusted.has(origin));
-    } catch { return false; }
-  };
-}
-
-function ipv6Prefix64(ip) {
-  const lower = ip.toLowerCase();
-  const groupWidth = groups => groups.reduce((total, g) => total + (g.includes(".") ? 2 : 1), 0);
-  const [head, tail] = lower.split("::");
-  const headGroups = head ? head.split(":") : [];
-  const tailGroups = tail ? tail.split(":") : [];
-  const groups = tail === undefined
-    ? headGroups
-    : [...headGroups, ...Array(8 - groupWidth(headGroups) - groupWidth(tailGroups)).fill("0"), ...tailGroups];
-  return groups.slice(0, 4).map(g => parseInt(g, 16).toString(16)).join(":") + "::/64";
-}
-
-function parseIpCandidate(raw) {
-  if (typeof raw !== "string") return "";
-  let value = raw.trim();
-  if (!value) return "";
-  if (value.startsWith("[")) {
-    const end = value.indexOf("]");
-    if (end === -1) return "";
-    const after = value.slice(end + 1);
-    if (after && !/^:\d{1,5}$/.test(after)) return "";
-    value = value.slice(1, end);
-  } else if (net.isIP(value) === 0) {
-    const v4Port = /^(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})$/.exec(value);
-    if (!v4Port || Number(v4Port[2]) > 65535) return "";
-    value = v4Port[1];
-  }
-  const family = net.isIP(value);
-  if (family === 0) return "";
-  if (family === 6) {
-    const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(value);
-    if (mapped && net.isIPv4(mapped[1])) return mapped[1];
-    return value === "::1" ? "::1" : ipv6Prefix64(value);
-  }
-  return value;
-}
-
-function clientAddress(req, trustProxy = false) {
-  const peer = parseIpCandidate(req?.socket?.remoteAddress) || "unknown";
-  if (!trustProxy) return peer;
-  const xff = req?.headers?.["x-forwarded-for"];
-  const rawXff = Array.isArray(xff) ? xff.join(",") : (typeof xff === "string" ? xff : "");
-  if (rawXff.trim()) {
-    const hops = rawXff.split(",").map(h => h.trim()).filter(Boolean);
-    const rightmost = hops.length ? parseIpCandidate(hops[hops.length - 1]) : "";
-    return rightmost || peer;
-  }
-  const xri = req?.headers?.["x-real-ip"];
-  const rawXri = Array.isArray(xri) ? xri[0] : xri;
-  if (typeof rawXri === "string" && rawXri.trim()) {
-    return parseIpCandidate(rawXri) || peer;
-  }
-  return peer;
-}
-
-function makeBucketStore(nowFn, maxAttempts = LIMIT_MAX, windowMs = LIMIT_WINDOW_MS) {
-  const attempts = new Map();
-  function evictExpired(now) {
-    for (const [key, entry] of attempts) {
-      if (entry.end <= now) attempts.delete(key);
-    }
-  }
-  function get(key, create) {
-    const now = nowFn();
-    const current = attempts.get(key);
-    if (current && current.end > now) return current;
-    if (current) attempts.delete(key);
-    if (!create) return null;
-    if (attempts.size >= LIMIT_MAP_MAX) evictExpired(now);
-    if (attempts.size >= LIMIT_MAP_MAX) {
-      let victim;
-      for (const [candidate, entry] of attempts) {
-        if (entry.count < maxAttempts) { victim = candidate; break; }
-      }
-      attempts.delete(victim ?? attempts.keys().next().value);
-    }
-    const entry = { count: 0, end: now + windowMs };
-    attempts.set(key, entry);
-    return entry;
-  }
-  return {
-    blocked: key => (get(key, false)?.count || 0) >= maxAttempts,
-    remaining: key => Math.max(0, (get(key, false)?.end || 0) - nowFn()),
-    fail: key => { get(key, true).count++; },
-    size: () => attempts.size,
-  };
-}
-
-function authLimit({ trustProxy = false, now = Date.now, max = LIMIT_MAX, windowMs = LIMIT_WINDOW_MS } = {}) {
-  const surfaces = {
-    login: makeBucketStore(now, max, windowMs),
-    admin: makeBucketStore(now, max, windowMs),
-    ws: makeBucketStore(now, max, windowMs),
-  };
-  const bucket = surface => surfaces[surface] || surfaces.login;
-  return {
-    address: req => clientAddress(req, trustProxy),
-    blocked: (surface, key) => bucket(surface).blocked(key),
-    remaining: (surface, key) => bucket(surface).remaining(key),
-    fail: (surface, key) => { bucket(surface).fail(key); },
-    size: surface => bucket(surface).size(),
-  };
-}
-
 const hasProof = body => typeof body?.proof === "string" && body.proof.trim().length > 0;
-
-function appendVary(res, token) {
-  const existing = res.getHeader("Vary");
-  const values = (Array.isArray(existing) ? existing.join(",") : String(existing || ""))
-    .split(",")
-    .map(v => v.trim())
-    .filter(Boolean);
-  if (!values.some(v => v.toLowerCase() === token.toLowerCase())) {
-    values.push(token);
-    res.setHeader("Vary", values.join(", "));
-  }
-}
-
-function makeWebCspBuilder(webRoot, canonical, allowedOrigins, tls) {
-  const trustedOrigins = allowedOrigins.map(serverOrigin);
-  return (req, hashes = readInlineScriptHashes(webRoot)) => {
-    const scripts = ["'self'", ...hashes].join(" ");
-    const connect = new Set(["'self'"]);
-    if (canonical) {
-      connect.add(canonical.replace(/^http/, "ws"));
-    } else if (typeof req?.headers?.host === "string") {
-      try {
-        const direct = new URL((tls ? "https://" : "http://") + req.headers.host);
-        if (originOK(direct)) connect.add(direct.origin.replace(/^http/, "ws"));
-      } catch { /* ignore invalid Host */ }
-    }
-    for (const origin of trustedOrigins) {
-      connect.add(origin);
-      connect.add(origin.replace(/^http/, "ws"));
-    }
-    // The hosted web shell lets users enter any valid separate team origin (https/wss, or loopback http/ws
-    // matching teamOrigin()). Each target team server still enforces its own Origin allowlist and bearer auth;
-    // API responses keep strict API_CSP and remote cleartext http:/ws: remain blocked.
-    for (const source of [
-      "https:",
-      "wss:",
-      "http://localhost:*",
-      "http://127.0.0.1:*",
-      "http://[::1]:*",
-      "ws://localhost:*",
-      "ws://127.0.0.1:*",
-      "ws://[::1]:*",
-    ]) {
-      connect.add(source);
-    }
-    return [
-      "default-src 'self'",
-      `script-src ${scripts}`,
-      "style-src 'self' 'unsafe-inline'",
-      "img-src 'self' data: blob:",
-      "font-src 'self' data:",
-      "media-src 'self' blob:",
-      "manifest-src 'self'",
-      "worker-src 'self' blob:",
-      `connect-src ${[...connect].join(" ")}`,
-      "object-src 'none'",
-      "base-uri 'none'",
-      "frame-ancestors 'none'",
-      "form-action 'self'",
-    ].join("; ");
-  };
-}
 
 async function readBody(req, limit) {
   check(/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(req.headers["content-type"] || ""), "json_required", 415);
@@ -244,7 +57,7 @@ async function startTeamServer({ dir, host = "127.0.0.1", port = 8443, tls, publ
   check(local(host) || tls?.cert && tls?.key, "tls_required");
   check(typeof trustProxy === "boolean" && typeof requireAdminProof === "boolean");
   const canonical = publicOrigin && serverOrigin(publicOrigin);
-  const allowed = originPolicy(tls, publicOrigin, allowedOrigins);
+  const allowed = originPolicy(tls, canonical, allowedOrigins);
   const webRoot = path.resolve(__dirname, "../web");
   const serve = makeServeWeb(webRoot, {
     securityHeaders: false,
