@@ -42,6 +42,23 @@ function reference(rows, omit) {
     .sort((a, b) => b.updatedAt - a.updatedAt || (a.id < b.id ? -1 : 1))
 }
 
+test("deep pages skip records on the compact ordering index before loading their bodies", t => {
+  const { index } = fixture(t)
+  const rows = Array.from({ length: 1100 }, (_, i) => indexed(i, 0))
+  assert.ok(index.applyManifest(account, device, { sessions: rows }).ok)
+  const store = index.sessionCatalog(account, device)
+  const ordered = reference(rows)
+  const reads = t.mock.method(store, "sql")
+  for (const omit of [[], [ordered[2].id, ordered[1002].id]]) {
+    const hidden = omit.length ? JSON.stringify(omit) : null
+    const page = store.page(1000, 8, hidden)
+    assert.deepEqual(page.map(projection), reference(rows, omit).slice(1000, 1008).map(projection))
+    const [query] = reads.mock.calls.at(-1).arguments
+    const plan = store.db.prepare("EXPLAIN QUERY PLAN " + query).all(...(hidden ? [hidden] : []), 8, 1000)
+    assert.ok(plan.some(row => row.detail.includes("COVERING INDEX recent")), JSON.stringify(plan))
+  }
+})
+
 test("every hot-prefix read and filtered search agrees with a separate reference across edits, deletions, restorations and clock changes", t => {
   const { index } = fixture(t)
   const rows = new Map()

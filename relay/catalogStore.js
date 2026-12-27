@@ -170,7 +170,11 @@ class CatalogStore {
       while (start < end && start < this.head.length) yield this.head[start++].row;
     }
     if (start >= end) return;
-    for (const record of this._span("body", start, end - start, hidden)) {
+    // Reading body directly makes SQLite probe the primary table even
+    // for skipped rows. Keep OFFSET on the covering recent index and
+    // fetch the JSON only for the rows that reach this page.
+    const body = "(SELECT data.body FROM entries data WHERE data.id=entries.id) AS body";
+    for (const record of this._span(body, start, end - start, hidden)) {
       const row = JSON.parse(record.body);
       if (!hidden && start === this.head.length && start < HEAD_ROWS) {
         const item = packed(row, record.body.length);
