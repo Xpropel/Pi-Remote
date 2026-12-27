@@ -1,6 +1,7 @@
 import { RemoteError, remoteErrorCode } from "./constants";
 import { canShareSession, checkSessionBinding } from "./session-files";
 import { log } from "./diag";
+import { redactDiagnosticText } from "./diagnostic-text";
 
 type TokenCount = { input: number; output: number; cacheRead: number; cacheWrite: number; total: number };
 type SessionTotals = {
@@ -65,7 +66,8 @@ const usageTokens = (): TokenCount => ({ input: 0, output: 0, cacheRead: 0, cach
 
 function liveLabel(value: unknown, max: number, fallback = "?"): string {
   if (!value || typeof value !== "string" || value.length > max || value.includes("://") ||
-      Object.hasOwn(Object.prototype, value) || !/^[A-Za-z0-9_.:+/@~-]+$/.test(value)) return fallback;
+      Object.hasOwn(Object.prototype, value) || !/^[A-Za-z0-9_.:+/@~-]+$/.test(value) ||
+      /^(?:(?:[a-z]:|~|\.{1,2})?[\\/]|file:)/i.test(value) || redactDiagnosticText(value) !== value) return fallback;
   return value;
 }
 
@@ -96,6 +98,15 @@ function foldLiveEntries(entries: any[], prior?: Accounting): SessionTotals {
   const { counts, usage } = totals;
   const kinds = usage.usageByKind, models = usage.costByModel;
   let kindCount = Object.keys(kinds).length, modelCount = Object.keys(models).length;
+  let lastProvider: string, lastModel: string, lastKey: string;
+  const costModel = (provider: unknown, model: unknown) => {
+    if (!lastKey || provider !== lastProvider || model !== lastModel) {
+      lastProvider = liveLabel(provider, 200);
+      lastModel = liveLabel(model, 512);
+      lastKey = lastProvider + "/" + lastModel;
+    }
+    return lastKey;
+  };
   for (let i = prior?.count ?? 0; i < entries.length; i++) {
     const e = entries[i];
     // On a single unbranched history the active count is already
@@ -112,7 +123,7 @@ function foldLiveEntries(entries: any[], prior?: Accounting): SessionTotals {
         counts.assistantMessages++;
         if (Array.isArray(m.content)) for (const block of m.content) if (block?.type === "toolCall") counts.toolCalls++;
         item = m.usage;
-        if (item) model = liveLabel(m.provider || e.provider, 200) + "/" + liveLabel(m.responseModel || m.model || m.modelId, 512);
+        if (item) model = costModel(m.provider || e.provider, m.responseModel || m.model || m.modelId);
       } else if (m.role === "toolResult") {
         counts.toolResults++;
         item = m.usage;
@@ -120,7 +131,7 @@ function foldLiveEntries(entries: any[], prior?: Accounting): SessionTotals {
     } else if (e.type === "usage") {
       item = e.usage;
       kind = liveLabel(e.kind, 80, "unknown");
-      model = liveLabel(e.provider, 200) + "/" + liveLabel(e.model || e.modelId, 512);
+      model = costModel(e.provider, e.model || e.modelId);
     } else if (e.type === "compaction" || e.type === "branch_summary") {
       item = e.usage;
       kind = e.type;

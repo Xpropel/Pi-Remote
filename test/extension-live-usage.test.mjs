@@ -170,6 +170,19 @@ test("kind and model labels are bounded and malformed counters cannot poison sub
   assert.equal(Object.values(data.usageByKind).reduce((n, x) => n + x.count, 0), 301)
 })
 
+test("live cost breakdowns omit local model paths and credential-shaped labels", t => {
+  const { bridge, rows } = fixture(t)
+  const labels = ["/private-fixture/model", "C:/private-fixture/model", "~/private-fixture/model", "apiKey:private-fixture"]
+  for (const name of labels) {
+    rows.push(sent("a" + rows.length, rows.at(-1).id, "assistant", { model: name, provider: name, usage: usage() }))
+  }
+  rows.push(sent("safe", rows.at(-1).id, "assistant", { model: "vendor/demo:latest", provider: "local", usage: usage() }))
+  const report = bridge.buildUsage()
+  assert.equal(JSON.stringify(report).includes("private-fixture"), false)
+  assert.deepEqual(report.costByModel, { "?/?": labels.length, "local/vendor/demo:latest": 1 })
+  assert.equal(report.tokens.total, 10 * (labels.length + 1))
+})
+
 test("first synchronization reads the branch once and sends the transcript before calculating context usage", async t => {
   const { bridge, rows, reads, frames, updates } = fixture(t)
   rows.push({ type: "custom", id: "plan", parentId: "initial", customType: "plan-mode",

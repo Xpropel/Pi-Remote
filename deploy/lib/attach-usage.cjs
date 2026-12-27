@@ -10,6 +10,7 @@ const { createHash, randomUUID } = require("node:crypto");
 const { setImmediate: yieldTurn } = require("node:timers/promises");
 const { DATA_LIMITS, requestId, usageSnapshot, usageRefresh, usageCancel } = require("./contract.generated.mjs");
 const { PROTOCOL } = require("./attach-env.cjs");
+const { redactDiagnosticText } = require("./diagnostic-text.cjs");
 const history = require("./session-folders.cjs");
 const { version, stamp, scanRows } = require("./attach-rows.cjs");
 
@@ -69,9 +70,13 @@ function bucket(days, day) {
 }
 
 function modelLabel(value, max) {
-  if (typeof value !== "string" || !value.trim() || value.length > max ||
+  if (typeof value !== "string" || value.length > max ||
       /[\u0000-\u001f\u007f]|:\/\/|[?&](?:token|key|auth)=/i.test(value)) return "unknown";
-  return value.trim();
+  const name = value.trim();
+  // Local runtimes sometimes identify a model by its full filesystem
+  // path. Keep ordinary provider/model names, including names with '/'.
+  if (!name || /^(?:(?:[a-z]:|~|\.{1,2})?[\\/]|file:)/i.test(name) || redactDiagnosticText(name) !== name) return "unknown";
+  return name;
 }
 
 // Pi stores role, usage and model information on each completed message.
@@ -80,6 +85,7 @@ function modelLabel(value, max) {
 async function contribution(item, today, signal, deadline, workerRead = false) {
   const days = {}, models = {};
   const modelNames = new Set();
+  let lastPair, lastKey;
   let sessionDay = "", errors = 0;
   const run = await scanRows(item, { signal, deadline, workerRead, maxLineBytes: MAX_LINE_BYTES, skipImageData: true }, row => {
     if (!object(row)) { errors++; return; }
@@ -114,8 +120,12 @@ async function contribution(item, today, signal, deadline, workerRead = false) {
     const total = units("totalTokens") || subtotals;
     activity.tokens.total = sum(activity.tokens.total, total);
     if (!total) return;
-    const pair = [modelLabel(message.provider, 200), modelLabel(message.model, 512)];
-    const key = JSON.stringify(pair);
+    // Reuse only the sanitized pair during consecutive turns of a log.
+    if (!lastPair || lastPair[0] !== message.provider || lastPair[1] !== message.model) {
+      lastPair = [modelLabel(message.provider, 200), modelLabel(message.model, 512)];
+      lastKey = JSON.stringify(lastPair);
+    }
+    const key = lastKey;
     if (modelNames.size >= MAX_MODELS_PER_FILE && !modelNames.has(key)) { errors++; return; }
     modelNames.add(key);
     const byModel = models[day] ??= {};

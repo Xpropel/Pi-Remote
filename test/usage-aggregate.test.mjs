@@ -87,6 +87,38 @@ test("basic counting: user counts role=user only; assistant usage counts tokens/
   } finally { fs.rmSync(root, { recursive: true, force: true }) }
 })
 
+test("usage labels keep model identifiers without copying credentials or local model paths into reports or cache", async t => {
+  const root = mkTemp(), cachePath = path.join(root, "cache.json")
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const labels = [
+    "/private-fixture/models/local.gguf", "C:\\private-fixture\\models\\demo", "~/private-fixture/local",
+    "Authorization: Bearer private-fixture", "route?access_token=private-fixture", "api_key=private-fixture",
+  ]
+  const rows = labels.map(label => msg("assistant", SESSION_DAY, { provider: label, model: label, usage: usageOf(3) }))
+  rows.push(msg("assistant", SESSION_DAY, { provider: "local", model: "vendor/demo:latest", usage: usageOf(5) }))
+  writeSession(root, "models", [sessionRow(), ...rows])
+  const options = { sessionRoot: root, now: SESSION_DAY, cachePath }
+  for (const warm of [false, true]) {
+    const { snapshot } = await scanUsage(options)
+    assert.equal(JSON.stringify(snapshot).includes("private-fixture"), false)
+    assert.equal(fs.readFileSync(cachePath, "utf8").includes("private-fixture"), false)
+    assert.equal(snapshot.cache.hit, warm)
+    assert.deepEqual(snapshot.summary.models, [
+      { provider: "unknown", model: "unknown", tokens: labels.length * 3 },
+      { provider: "local", model: "vendor/demo:latest", tokens: 5 },
+    ])
+    assert.equal(snapshot.summary.totals.tokens, labels.length * 3 + 5)
+  }
+  const cache = JSON.parse(fs.readFileSync(cachePath, "utf8"))
+  const byModel = Object.values(Object.values(cache.files)[0].models)[0]
+  byModel[JSON.stringify([labels[0], labels[3]])] = 1
+  fs.writeFileSync(cachePath, JSON.stringify(cache))
+  const repaired = await scanUsage(options)
+  assert.equal(repaired.diagnostics.parsedFiles, 1)
+  assert.ok(!JSON.stringify(repaired.snapshot).includes("private-fixture"))
+  assert.ok(!fs.readFileSync(cachePath, "utf8").includes("private-fixture"))
+})
+
 test("day boundary uses local timezone: same UTC instant lands on different days in Shanghai vs New York; TZ change invalidates cache", async () => {
   const root = mkTemp()
   const oldTz = process.env.TZ
