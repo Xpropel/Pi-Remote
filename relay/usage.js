@@ -15,16 +15,32 @@ const USAGE_REQUEST_TIMEOUT_MS = limits.usageRequestTimeoutMs;
 const USAGE_SNAPSHOT_MAX_BYTES = limits.usageSnapshotMaxBytes;
 const DAY_MS = 86400000;
 const MAX_MEMORY = 16;
+/**
+ * @import { UsageSnapshot, UsageData, QueryMap } from "./api/contract.mjs"
+ * @import { ReplyBatch } from "./api/replies"
+ * @import { Reader } from "./api/queries"
+ * @typedef {{ok: true, snapshot: UsageSnapshot} | {ok: false, errors: string[]}} Validation
+ * @typedef {Extract<UsageData, {available: false}>["reason"]} Unavailable
+ * @typedef {{snapshotId: string, receivedAt: number, snapshot: UsageSnapshot, owner?: string | null, accessRevision: string}} Entry
+ * @typedef {{readers: Map<Reader, string | undefined>, owner: string, accessRevision: string,
+ *   cancel: () => void, fail: (code: string) => void, reply: (snapshot: UsageSnapshot) => void}} Scan
+ */
+
+/** @param {string} account @param {string} device */
 const keyOf = (account, device) => hash("sha256", JSON.stringify([account, device]));
+/** @param {string} error @returns {Validation} */
 const reject = error => ({ ok: false, errors: [error] });
+/** @param {number} ms */
 const dayKey = ms => new Date(ms).toISOString().slice(0, 10);
 
+/** @param {unknown} raw @param {string} [deviceId] @returns {Validation} */
 function validateUsageSnapshot(raw, deviceId) {
   // Structural validation is closed and depth-bounded. Unknown keys
   // cannot reach the cache or be reflected in an error or log.
   if (!usageSnapshot.is(raw)) {
-    const offset = raw?.timezone?.offsetMinutes;
-    if (!Number.isInteger(offset) || offset < -840 || offset > 840) return reject("invalid timezone");
+    const zone = raw && typeof raw === "object" && "timezone" in raw ? raw.timezone : undefined;
+    const offset = zone && typeof zone === "object" && "offsetMinutes" in zone ? zone.offsetMinutes : undefined;
+    if (typeof offset !== "number" || !Number.isInteger(offset) || offset < -840 || offset > 840) return reject("invalid timezone");
     return reject("invalid usage snapshot");
   }
   return validateTotals(raw, deviceId);
@@ -32,6 +48,7 @@ function validateUsageSnapshot(raw, deviceId) {
 
 // Invoked only after the standalone or host envelope codec has checked
 // the report shape. Avoid another walk of the same daily counters.
+/** @param {UsageSnapshot} raw @param {string} [deviceId] @returns {Validation} */
 function validateTotals(raw, deviceId) {
   if (deviceId !== undefined && raw.deviceId !== deviceId) return reject("invalid deviceId");
   if (Buffer.byteLength(JSON.stringify(raw)) > USAGE_SNAPSHOT_MAX_BYTES) return reject("snapshot exceeds limit");
@@ -45,7 +62,9 @@ function validateTotals(raw, deviceId) {
   const start = dayKey(receivedDay - 29 * DAY_MS);
   const totals = { tokens: 0, messagesUser: 0, messagesAssistant: 0, sessions: 0, activeDays: 0 };
   const peaks = { tokens: 0, messages: 0 };
+  /** @type {Map<string, UsageSnapshot["days"][number]>} */
   const byDate = new Map();
+  /** @type {Set<string>} */
   const active = new Set();
   let prior = -Infinity, lastActive = -Infinity, longest = 0, run = 0;
   for (const day of days) {
@@ -69,7 +88,7 @@ function validateTotals(raw, deviceId) {
     totals.sessions += day.sessions;
     if (hasActivity) totals.activeDays++;
   }
-  for (const field of Object.keys(totals)) {
+  for (const field of /** @type {const} */ (["tokens", "messagesUser", "messagesAssistant", "sessions", "activeDays"])) {
     if (summary.totals[field] !== totals[field]) return reject("summary.totals." + field + " inconsistent with days");
   }
   let current = 0;
@@ -79,10 +98,11 @@ function validateTotals(raw, deviceId) {
     cursor -= DAY_MS;
   }
   if (summary.streaks.current !== current || summary.streaks.longest !== longest) return reject("invalid summary.streaks");
-  for (const key of Object.keys(peaks)) {
+  for (const key of /** @type {const} */ (["tokens", "messages"])) {
     const peak = summary.peaks[key];
     if (!days.length && !peak) continue;
-    const day = byDate.get(peak?.date);
+    if (!peak) return reject("peak date not in days");
+    const day = byDate.get(peak.date);
     if (!day) return reject("peak date not in days");
     const actual = key === "tokens" ? day.tokens.total : day.messages.user;
     if (actual !== peak.value || peak.value !== peaks[key]) return reject("peak inconsistent with days");
@@ -95,35 +115,56 @@ function validateTotals(raw, deviceId) {
 // Never restore an old client validator from disk or a timestamp.
 const reportId = () => randomBytes(16).toString("hex");
 
+/**
+ * @param {string} deviceId @param {Entry | null} cached @param {Unavailable | null} reason
+ * @param {string} [ifSnapshotId] @returns {UsageData}
+ */
 function response(deviceId, cached, reason, ifSnapshotId) {
-  if (!cached) return { deviceId, available: false, reason };
+  if (!cached) return { deviceId, available: false, reason: reason ?? "no_data" };
   const { receivedAt, snapshotId } = cached;
-  const data = { deviceId, available: true, receivedAt, snapshotId, stale: !!reason };
+  const data = /** @type {const} */ ({ deviceId, available: true, receivedAt, snapshotId, stale: !!reason });
   if (snapshotId === ifSnapshotId) return { ...data, unchanged: true };
   return { ...data, snapshot: cached.snapshot };
 }
 
+/** @param {UsageSnapshot} snapshot */
+function completeCoverage({ coverage }) {
+  return !coverage.skippedFiles && !coverage.errors && !coverage.truncated;
+}
+
 class UsageBroker {
+  /**
+   * @param {{index: import("./index").AccountIndex, devices: import("./api/host").Devices,
+   *   host: import("./api/host").HostRequests}} services
+   */
   constructor({ index, devices, host }) {
     this.index = index;
     this.devices = devices;
     this.host = host;
     this.cacheDir = path.join(index.dir, "usage");
+    /** @type {Map<string, Scan>} */
     this.pending = new Map();
+    /** @type {Map<string, Entry>} */
     this.cache = new Map();
   }
 
+  /** @param {string} accountId @param {string} deviceId */
   cacheFile(accountId, deviceId) {
     return path.join(this.cacheDir, keyOf(accountId, deviceId) + ".json");
   }
 
+  /** @param {string} key @param {Entry} value */
   remember(key, value) {
     this.cache.delete(key);
     this.cache.set(key, value);
-    if (this.cache.size > MAX_MEMORY) this.cache.delete(this.cache.keys().next().value);
+    if (this.cache.size > MAX_MEMORY) {
+      const oldest = this.cache.keys().next();
+      if (!oldest.done) this.cache.delete(oldest.value);
+    }
     return value;
   }
 
+  /** @param {string} accountId @param {string} deviceId */
   withdraw(accountId, deviceId) {
     const key = keyOf(accountId, deviceId);
     this.cache.delete(key);
@@ -133,6 +174,7 @@ class UsageBroker {
     job.fail("access_changed");
   }
 
+  /** @param {string} accountId @param {string} deviceId @param {string} accessRevision */
   readCache(accountId, deviceId, accessRevision) {
     const key = keyOf(accountId, deviceId);
     const hit = this.cache.get(key);
@@ -144,18 +186,23 @@ class UsageBroker {
       if (!stat?.isFile() || stat.nlink !== 1 || stat.size > USAGE_SNAPSHOT_MAX_BYTES + 4096) return null;
       const row = JSON.parse(fs.readFileSync(file, "utf8"));
       if (row.v !== 3 || !accessRevision || row.accessRevision !== accessRevision || row.accountId !== accountId || row.deviceId !== deviceId ||
-          !Number.isSafeInteger(row.receivedAt) || row.receivedAt <= 0 ||
-          !validateUsageSnapshot(row.snapshot, deviceId).ok) return null;
-      return this.remember(key, { snapshotId: reportId(), receivedAt: row.receivedAt, snapshot: row.snapshot, accessRevision });
+          !Number.isSafeInteger(row.receivedAt) || row.receivedAt <= 0) return null;
+      const checked = validateUsageSnapshot(row.snapshot, deviceId);
+      if (!checked.ok || !completeCoverage(checked.snapshot)) return null;
+      return this.remember(key, { snapshotId: reportId(), receivedAt: row.receivedAt, snapshot: checked.snapshot, accessRevision });
     } catch { return null; }
   }
 
+  /**
+   * @param {string} accountId @param {string} deviceId @param {UsageSnapshot} snapshot
+   * @param {string} owner @param {string} accessRevision
+   */
   writeCache(accountId, deviceId, snapshot, owner, accessRevision) {
     const receivedAt = Date.now();
     const entry = { snapshotId: reportId(), receivedAt, snapshot, owner, accessRevision };
     // A short scan is useful now, but cannot replace the last verified
     // offline report or satisfy a later request as fresh.
-    if (snapshot.coverage.skippedFiles || snapshot.coverage.errors || snapshot.coverage.truncated) {
+    if (!completeCoverage(snapshot)) {
       const cached = this.cache.get(keyOf(accountId, deviceId));
       if (cached) cached.owner = null;
       return entry;
@@ -164,15 +211,48 @@ class UsageBroker {
     try {
       writeMetadata(this.cacheFile(accountId, deviceId), { v: 3, accountId, deviceId, accessRevision, receivedAt, snapshot });
     } catch (error) {
-      log("usage cache write failed", error.code || "io");
+      const code = error instanceof Error && "code" in error ? error.code : undefined;
+      log("usage cache write failed", typeof code === "string" ? code : "io");
     }
     return entry;
   }
 
   /**
-   * @param {string} accountId @param {import("./api/contract.mjs").QueryMap["usage.get"]["params"]} params
-   * @param {import("./api/queries").Reader} reader
+   * @param {string} key @param {string} accountId @param {string} deviceId @param {string} owner
+   * @param {string} accessRevision @param {Entry | null} cached
    */
+  _scan(key, accountId, deviceId, owner, accessRevision, cached) {
+    /** @type {Scan["readers"]} */
+    const readers = new Map();
+    const finish = () => this.pending.get(key) === job && this.pending.delete(key);
+    /** @param {Entry | null} entry @param {Unavailable | null} reason */
+    const complete = (entry, reason) => {
+      if (!finish()) return;
+      // Only the full report can be shared. Resolve each reader's
+      // condition independently, including on an offline fallback.
+      /** @type {ReplyBatch | undefined} */
+      const batch = entry && readers.size > 1 ? { op: "usage.get", value: response(deviceId, entry, reason) } : undefined;
+      for (const [peer, match] of readers) {
+        if (batch && match !== entry?.snapshotId) peer.reply(batch.value, batch);
+        else peer.reply(response(deviceId, entry, reason, match));
+      }
+    };
+    /** @type {Scan} */
+    const job = {
+      readers, owner, accessRevision, cancel() {},
+      fail: code => {
+        if (code === "device_offline" || code === "timeout" || code === "unsupported") return complete(cached, code);
+        if (!finish()) return;
+        for (const peer of readers.keys()) peer.fail(code);
+      },
+      reply: snapshot => {
+        if (this.pending.get(key) === job) complete(this.writeCache(accountId, deviceId, snapshot, owner, accessRevision), null);
+      },
+    };
+    return job;
+  }
+
+  /** @param {string} accountId @param {QueryMap["usage.get"]["params"]} params @param {Reader} reader */
   read(accountId, { deviceId, force, accessRevision, ifSnapshotId }, reader) {
     const condition = force ? undefined : ifSnapshotId;
     const current = this.devices.get(deviceId);
@@ -185,53 +265,43 @@ class UsageBroker {
     catch { return reader.reply(response(deviceId, cached, "device_offline", condition)); }
     const key = keyOf(accountId, deviceId);
     const owner = device.conn._state.connId;
+    let job = this.pending.get(key);
+    if (job && (job.accessRevision !== accessRevision || job.owner !== owner)) {
+      // Connection replacement and grant changes normally cancel the old
+      // scan first. A late observer must never join a different selection.
+      job.cancel();
+      job.fail(job.accessRevision === accessRevision ? "device_offline" : "access_changed");
+      job = undefined;
+    }
     const age = cached ? Date.now() - cached.receivedAt : Infinity;
     if (cached && !force && cached.owner === owner && age >= 0 && age < USAGE_CACHE_TTL_MS) {
       return reader.reply(response(deviceId, cached, null, condition));
     }
-    let job = this.pending.get(key);
-    if (!job) {
-      // A forced read can join an ordinary scan. Preserve each reader's
-      // condition independently, including on an offline fallback.
-      const readers = new Map();
-      const finish = () => this.pending.get(key) === job && this.pending.delete(key);
-      const complete = (entry, reason) => {
-        if (!finish()) return;
-        // Share only the full report of this scan, never an individual
-        // reader's conditional response or bytes across grants.
-        const batch = entry && readers.size > 1
-          ? { op: "usage.get", value: response(deviceId, entry, reason) } : null;
-        for (const [peer, match] of readers) {
-          if (batch && match !== entry.snapshotId) peer.reply(batch.value, batch);
-          else peer.reply(response(deviceId, entry, reason, match));
-        }
-      };
-      job = {
-        readers,
-        fail: code => {
-          if (["device_offline", "timeout", "unsupported"].includes(code)) return complete(cached, code);
-          if (!finish()) return;
-          for (const peer of readers.keys()) peer.fail(code);
-        },
-        reply: snapshot => {
-          if (this.pending.get(key) === job) complete(this.writeCache(accountId, deviceId, snapshot, owner, accessRevision));
-        },
-      };
+    const starting = !job;
+    const scan = job ?? this._scan(key, accountId, deviceId, owner, accessRevision, cached);
+    if (scan.readers.size >= 128) throw new ReadFailure("busy", 500);
+    scan.readers.set(reader, condition);
+    reader.cancel = () => {
+      scan.readers.delete(reader);
+      if (!scan.readers.size && this.pending.get(key) === scan) {
+        this.pending.delete(key);
+        scan.cancel();
+      }
+    };
+    if (!starting) return;
+    this.pending.set(key, scan);
+    try {
       this.host.request({
         device, type: "usage_refresh", result: "usage_snapshot", cancel: "usage_cancel",
         params: {}, timeout: USAGE_REQUEST_TIMEOUT_MS, check: usageRefresh.is,
-      }, job, data => validateTotals(data, deviceId).ok ? data : null);
-      this.pending.set(key, job);
+      }, scan, data => {
+        const checked = validateUsageSnapshot(data, deviceId);
+        return checked.ok ? checked.snapshot : null;
+      });
+    } catch (error) {
+      reader.cancel();
+      throw error;
     }
-    if (job.readers.size >= 128) throw new ReadFailure("busy", 500);
-    job.readers.set(reader, condition);
-    reader.cancel = () => {
-      job.readers.delete(reader);
-      if (!job.readers.size && this.pending.get(key) === job) {
-        this.pending.delete(key);
-        job.cancel();
-      }
-    };
   }
 
   dispose() {

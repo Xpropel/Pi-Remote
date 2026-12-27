@@ -845,3 +845,120 @@ test("usage refresh cannot combine requests from a retired device owner with a d
   assert.equal(first.replies[0].available, false);
   assert.equal(broker.pending.size, 0);
 });
+
+test("usage never promotes a partial disk report to a complete offline copy", t => {
+  const { dir, broker, computer, frames, read, reply } = usageHarness();
+  t.after(() => { broker.dispose(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const first = read(false);
+  reply(frames[0].requestId);
+  assert.ok(first.replies[0].available);
+  const file = broker.cacheFile("admin", "usage");
+  const full = JSON.parse(fs.readFileSync(file, "utf8"));
+  computer.readyState = 3;
+  broker.dispose();
+  for (const change of [{ truncated: true }, { errors: 1 }, { parsedFiles: 0, skippedFiles: 1 }]) {
+    const entry = structuredClone(full);
+    Object.assign(entry.snapshot.coverage, change);
+    fs.writeFileSync(file, JSON.stringify(entry));
+    const [data] = read(false).replies;
+    assert.deepEqual(data, { deviceId: "usage", available: false, reason: "device_offline" });
+    assert.equal(broker.cache.size, 0);
+  }
+  fs.writeFileSync(file, JSON.stringify(full));
+  const [offline] = read(false).replies;
+  assert.equal(offline.stale, true);
+  assert.deepEqual(offline.snapshot, full.snapshot);
+});
+
+test("a pending usage scan never takes ownership of a replacement computer or sharing revision", t => {
+  const { dir, broker, computer, host, frames, read, reply } = usageHarness();
+  t.after(() => { broker.dispose(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const original = read(true);
+  const first = frames[0];
+  computer._state.connId = "replacement";
+  const next = read(true);
+  assert.deepEqual(original.replies, [{ deviceId: "usage", available: false, reason: "device_offline" }]);
+  assert.equal(frames.filter(m => m.type === "usage_refresh").length, 2);
+  const second = frames.at(-1);
+  const fresh = [];
+  broker.read("admin", { deviceId: "usage", force: true, accessRevision: "b".repeat(32) },
+    { reply: data => fresh.push(data), fail: code => fresh.push({ code }) });
+  assert.deepEqual(next.replies, [{ code: "access_changed" }]);
+  assert.equal(frames.filter(m => m.type === "usage_refresh").length, 3);
+  assert.equal(host.pending.size, 1);
+  reply(first.requestId);
+  reply(second.requestId);
+  assert.equal(fresh.length, 0);
+  reply(frames.at(-1).requestId);
+  assert.equal(fresh.length, 1);
+  assert.ok(fresh[0].available);
+  assert.equal(broker.pending.size, 0);
+  assert.equal(host.pending.size, 0);
+});
+
+test("busy and failed host handoffs immediately release the usage reader and the per-host slot", t => {
+  const { dir, broker, host, computer, frames, read, reply } = usageHarness();
+  t.after(() => { broker.dispose(); host.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const device = host.select("admin", "usage");
+  const readers = Array.from({ length: 32 }, () => {
+    const reader = { fail: assert.fail, reply: assert.fail };
+    host.request({ device, type: "profile_read", result: "profile_result", params: {} }, reader, data => data);
+    return reader;
+  });
+  assert.throws(() => read(true), { code: "busy" });
+  assert.equal(broker.pending.size, 0);
+  assert.equal(host.pending.size, 32);
+  readers.pop().cancel();
+  const send = computer.send;
+  computer.send = () => { throw new Error("connection closed"); };
+  assert.throws(() => read(true), { code: "busy" });
+  assert.equal(host.pending.size, 31);
+  assert.equal(host.byHost.get(computer).size, 31);
+  assert.equal(broker.pending.size, 0);
+  computer.send = send;
+  const current = read(true);
+  assert.equal(host.pending.size, 32);
+  reply(frames.at(-1).requestId);
+  assert.ok(current.replies[0].available);
+  for (const reader of readers) reader.cancel();
+  assert.equal(host.pending.size, 0);
+  assert.equal(host.byHost.size, 0);
+});
+
+test("a host completion during dispatch cannot leave an armed timeout or a waiting scan", t => {
+  const { dir, broker, computer, host, read, reply } = usageHarness();
+  t.after(() => { broker.dispose(); host.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const timeouts = t.mock.method(host, "timeout");
+  computer.send = body => reply(JSON.parse(body).requestId);
+  const reader = read(true);
+  assert.equal(reader.replies.length, 1);
+  assert.equal(reader.replies[0].available, true);
+  assert.equal(host.pending.size, 0);
+  assert.equal(host.byHost.size, 0);
+  assert.equal(broker.pending.size, 0);
+  t.mock.timers.tick(60000);
+  assert.equal(timeouts.mock.callCount(), 0);
+});
+
+test("a dispatched write reports an unknown outcome exactly once while a timed out read sends its cancellation", t => {
+  const { dir, broker, computer, host, frames } = usageHarness();
+  t.after(() => { broker.dispose(); host.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const device = host.select("admin", "usage");
+  const results = [];
+  const receipt = { fail: code => results.push(code), reply: assert.fail };
+  host.request({ device, type: "profile_update", result: "profile_result", params: {}, write: true, timeout: 4 },
+    receipt, data => data);
+  host.request({ device, type: "models_request", result: "models_result", params: {}, cancel: "models_cancel", timeout: 5 },
+    { ...receipt }, data => data);
+  t.mock.timers.tick(5);
+  assert.deepEqual(results, ["result_unknown", "timeout"]);
+  assert.equal(frames.length, 3);
+  assert.deepEqual(frames[2], { type: "models_cancel", requestId: frames[1].requestId, deviceId: device.id });
+  host.receive(computer, { type: "profile_result", deviceId: device.id, requestId: frames[0].requestId, ok: true, data: {} });
+  host.disconnect(computer);
+  assert.deepEqual(results, ["result_unknown", "timeout"]);
+  assert.equal(host.pending.size, 0);
+  assert.equal(host.byHost.size, 0);
+});
