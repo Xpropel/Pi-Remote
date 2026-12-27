@@ -7,12 +7,13 @@
  * Note: secrets and env/headers are write-only; the model catalog contains only safe configuration metadata.
  * All styles reuse `.settings-modal-*` classes and tokens.css variables with no literal color values.
  */
-import { useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent, type ReactNode } from "react"
+import { useEffect, useEffectEvent, useId, useMemo, useRef, useState, type FormEvent, type MouseEvent, type ReactNode } from "react"
 import { useCommittedCallback } from "../hooks/useCommittedCallback"
 import { createPortal } from "react-dom"
 import { X } from "lucide-react"
 import { localizeServerMessage } from "../../i18n/serverMessages.ts"
 import { focusBoundary, trapSettingsTab } from "./dialogFocus.ts"
+import { useConfigFeedback } from "./useConfigFeedback.tsx"
 import { buildUpsertProviderPayload } from "./pages/modelData.ts"
 import {
   CUSTOM_TOKEN_SENTINEL,
@@ -90,38 +91,6 @@ function errorMessageOf(error: unknown): string {
   if (error instanceof Error && error.message.trim()) return localizeServerMessage(error.message.trim())
   if (typeof error === "string" && error.trim()) return localizeServerMessage(error.trim())
   return t("Operation failed. Please try again later")
-}
-
-type ConfigField = "id" | "url" | "context" | "output"
-
-/** Save stays visible while the form scrolls. Keep its feedback visible
- * too, and take the user to the field that needs a correction. */
-function useConfigFeedback() {
-  const [issue, setIssue] = useState<{ message: string; field?: ConfigField } | null>(null)
-  const invalid = useRef<HTMLInputElement>(null)
-  const summary = useRef<HTMLDivElement>(null)
-  const id = useId()
-  useLayoutEffect(() => {
-    if (!issue) return
-    const input = invalid.current
-    const target = input ?? summary.current
-    target?.focus({ preventScroll: true })
-    input?.scrollIntoView({ block: "nearest" })
-  }, [issue])
-
-  const setError = (message: string | null, field?: ConfigField) => setIssue(message ? { message, field } : null)
-  const clearField = (field: ConfigField) => {
-    if (issue?.field === field) setIssue(null)
-  }
-  const feedback = issue && (
-    <div ref={summary} id={id} className="settings-modal-error settings-modal-feedback" role="alert" tabIndex={-1}>
-      {issue.message}
-    </div>
-  )
-  const field = (name: ConfigField, hint?: string) => issue?.field === name
-    ? { ref: invalid, "aria-invalid": true, "aria-describedby": id, onInput: () => clearField(name) }
-    : { "aria-describedby": hint }
-  return { setError, feedback, field, clearField }
 }
 
 function isValidHttpUrl(raw: string): boolean {
@@ -339,7 +308,7 @@ function ProviderForm({ initialProvider, canSeal = false, onClose, onSave, onDel
   const [saving, setSaving] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
-  const { setError, feedback, field } = useConfigFeedback()
+  const { setError, feedback, field } = useConfigFeedback<"id" | "url">()
 
   const busy = saving || deleting
   const apiOptions = [...API_TYPE_OPTIONS]
@@ -582,7 +551,7 @@ function ModelForm({
   const [saving, setSaving] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
-  const { setError, feedback, field, clearField } = useConfigFeedback()
+  const { setError, feedback, field, clearField } = useConfigFeedback<"id" | "url" | "context" | "output">()
   const contextId = useId()
   const outputId = useId()
 

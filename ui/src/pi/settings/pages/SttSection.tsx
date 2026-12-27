@@ -24,6 +24,7 @@ import {
 import { useSttConfig } from "@/pi/hooks/useSttConfig"
 import { settingsSessionKey } from "./useSettingsOperationTarget"
 import { SettingsModal } from "../ConfigModals"
+import { useConfigFeedback } from "../useConfigFeedback.tsx"
 import { useSettings } from "../useSettings"
 import {
   SettingsActionBar,
@@ -316,7 +317,7 @@ function SttProviderModal({
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [testing, setTesting] = useState(false)
   const [testFeedback, setTestFeedback] = useState<string | null>(null)
-  const [error, setError] = useState<string | null>(null)
+  const { setError, feedback, field, clearField } = useConfigFeedback<"id" | "url" | "model">()
 
   const busy = saving || deleting || testing
   const effectiveModel =
@@ -329,15 +330,15 @@ function SttProviderModal({
     const trimmedId = id.trim().toLowerCase()
     const trimmedUrl = baseUrl.trim()
     if (!trimmedId || !/^[a-z0-9][a-z0-9_-]{0,47}$/.test(trimmedId)) {
-      setError(t("Provider ID must start with a lowercase letter or digit and use only a-z, 0-9, -, _"))
+      setError(t("Provider ID must start with a lowercase letter or digit and use only a-z, 0-9, -, _"), "id")
       return
     }
     if (!trimmedUrl) {
-      setError(t("Enter the endpoint Base URL"))
+      setError(t("Enter the endpoint Base URL"), "url")
       return
     }
     if (!effectiveModel && protocol !== "deepseek_asr") {
-      setError(t("Enter the speech recognition model name"))
+      setError(t("Enter the speech recognition model name"), "model")
       return
     }
     setError(null)
@@ -418,24 +419,25 @@ function SttProviderModal({
       busy={busy}
       onClose={onClose}
     >
-      <form className="settings-modal-form" noValidate onSubmit={(e) => void submit(e)}>
+      <form
+        className="settings-modal-form"
+        noValidate
+        onSubmit={(e) => void submit(e)}
+        onChange={() => { if (testFeedback) setTestFeedback(null) }}
+      >
+        {feedback ?? (testFeedback && (
+          <div className="settings-modal-feedback settings-modal-hint" role="status">
+            {testFeedback}
+          </div>
+        ))}
         <div className="settings-modal-body">
-          {error ? (
-            <div className="settings-modal-error" role="alert">
-              {error}
-            </div>
-          ) : null}
-          {testFeedback ? (
-            <div className="settings-modal-hint" role="status">
-              {testFeedback}
-            </div>
-          ) : null}
-
           <label className="settings-modal-field">
             <span className="settings-modal-label">{t("Provider ID *")}</span>
             <input
               type="text"
               className="settings-modal-input settings-modal-mono"
+              {...field("id")}
+              required
               value={id}
               onChange={(e) => setId(e.target.value)}
               placeholder={t("e.g. siliconflow, groq, local-whisper")}
@@ -463,7 +465,10 @@ function SttProviderModal({
             <select
               className="settings-modal-select"
               value={protocol}
-              onChange={(e) => setProtocol(e.target.value as SttProtocol)}
+              onChange={(e) => {
+                if (e.target.value === "deepseek_asr") clearField("model")
+                setProtocol(e.target.value as SttProtocol)
+              }}
               disabled={busy || isBuiltin}
             >
               {PROTOCOL_OPTIONS.map((item) => (
@@ -479,6 +484,8 @@ function SttProviderModal({
             <input
               type="url"
               className="settings-modal-input settings-modal-mono"
+              {...field("url")}
+              required
               value={baseUrl}
               onChange={(e) => setBaseUrl(e.target.value)}
               placeholder={protocolMeta.placeholderUrl}
@@ -495,7 +502,7 @@ function SttProviderModal({
                 <select
                   className="settings-modal-select settings-modal-mono"
                   value={modelSelect}
-                  onChange={(e) => setModelSelect(e.target.value)}
+                  onChange={(e) => { clearField("model"); setModelSelect(e.target.value) }}
                   disabled={busy}
                 >
                   {presetModels.map((m) => (
@@ -512,6 +519,8 @@ function SttProviderModal({
                   <input
                     type="text"
                     className="settings-modal-input settings-modal-mono"
+                    {...field("model")}
+                    required={protocol !== "deepseek_asr"}
                     value={customModel}
                     onChange={(e) => setCustomModel(e.target.value)}
                     placeholder={protocolMeta.placeholderModel}
@@ -528,6 +537,8 @@ function SttProviderModal({
               <input
                 type="text"
                 className="settings-modal-input settings-modal-mono"
+                {...field("model")}
+                required={protocol !== "deepseek_asr"}
                 value={customModel}
                 onChange={(e) => setCustomModel(e.target.value)}
                 placeholder={protocolMeta.placeholderModel}

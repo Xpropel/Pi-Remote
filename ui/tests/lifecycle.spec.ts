@@ -325,6 +325,48 @@ for (const step of ["permission", "stop", "same room"]) {
 }
 
 for (const view of ["stt", "stt-phone"]) {
+  test(view + " focuses incomplete speech settings and clears a test result when the endpoint changes", async ({ page }) => {
+    const writes: string[] = []
+    let checks = 0
+    await page.route("**/api/stt/test", route => {
+      checks++
+      return route.fulfill({ json: { ok: true, providerId: "first", model: "standard", latencyMs: 12 } })
+    })
+    await page.route("**/api/stt/config", route => {
+      if (route.request().method() === "GET") return route.fulfill({ json: speechConfig })
+      writes.push(route.request().method())
+      return route.abort()
+    })
+    await page.goto("http://127.0.0.1/?case=" + view)
+    await page.getByTitle("Configure Provider", { exact: true }).click()
+    const dialog = page.getByRole("dialog")
+    const save = dialog.getByRole("button", { name: "Save", exact: true })
+    const name = dialog.getByLabel("Display name", { exact: true })
+    const base = dialog.getByLabel("Base URL *")
+    await name.fill("My draft")
+    await base.clear()
+    await save.click()
+    await expect(base).toBeFocused()
+    await expect(base).toHaveAccessibleDescription("Enter the endpoint Base URL")
+    await base.fill("http://127.0.0.1/")
+    await expect(dialog.getByRole("alert")).toHaveCount(0)
+    await dialog.getByRole("button", { name: "Test endpoint", exact: true }).click()
+    await expect(dialog.getByRole("status")).toContainText("Test passed")
+    await base.fill("http://127.0.0.1:31000/")
+    await expect(dialog.getByRole("status")).toHaveCount(0)
+    const model = dialog.getByRole("combobox", { name: "Speech model", exact: true })
+    await model.selectOption({ label: "Custom model name…" })
+    await save.click()
+    const custom = dialog.getByLabel("Custom model ID *")
+    await expect(custom).toBeFocused()
+    await expect(custom).toHaveAccessibleDescription("Enter the speech recognition model name")
+    await model.selectOption("standard")
+    await expect(dialog.getByRole("alert")).toHaveCount(0)
+    await expect(name).toHaveValue("My draft")
+    expect(checks).toBe(1)
+    expect(writes).toEqual([])
+  })
+
   test(view + " keeps provider drafts across active changes and clears them at logout", async ({ page }) => {
     await page.route("**/api/stt/config", route => route.fulfill({ json: speechConfig }))
     await page.goto("http://127.0.0.1/?case=" + view)
