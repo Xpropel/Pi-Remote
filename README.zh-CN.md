@@ -422,7 +422,8 @@ tailscale serve --bg https / http://127.0.0.1:7002
 - **严格路径监狱与零落盘文件缓存**：`get_file` 严格限制在当前会话 `cwd` 内（拦截 `..` 穿越与符号链接逃逸）；中转端 5 分钟临时缓存仅驻留内存、绝不写盘、到期自动清除，且端到端加密房间（E2EE）绝不缓存明文文件。
 - **连接门控**：设备仅在连接窗口 / 扩展运行期间在线，关闭即立即断开。
 - **仅服务端可改的完整配置文件**：个人中继配置见 [relay/config.example.json](relay/config.example.json)（复制到 `relay/config.json`），私人团队配置见 [team/config.example.json](team/config.example.json)（`<team-data-dir>/config.json` 或 `--config`）。Web / iOS / Android 前端均无法修改这些服务端参数。
-- **可选权限与执行策略（个人默认便利优先）**：个人模式默认免 `adminToken` 即可完成日常操作（`requireAdminForCommands=false`、`requireAdminForStt=false`、`allowRemoteBash=true`、`allowRemoteShell=true`；团队模式 `requireAdminProof=false`）。需要更严格隔离时，可直接在服务端配置或环境变量里一键开启。
+- **个人权限。** `adminToken` 为可选项。`requireAdminForCommands` 和 `requireAdminForStt` 默认为 `false`。远程 Bash 和交互式终端默认开启，可将 `allowRemoteBash` 和 `allowRemoteShell` 设为 `false` 关闭。
+- **团队操作确认。** 默认设置 `requireAdminProof=true`，修改管理设置和删除共享会话时需要输入本人的成员密钥。更换工作设备和退出其他设备始终需要本人密钥。详见[团队权限设置](DOC/90-private-team-mode.zh-CN.md)。
 - **HTTP 安全响应头与 CSP**：静态页面、`/healthz` 和 `/api/stt/*` 统一返回 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`；静态页面为 `index.html` 内联启动脚本自动计算 SHA-256 `script-src` hash（支持 `cspConnectSrc` / `cspExtraConnectSrc` 与 `securityHeaders: false`）。
 - **终端与 `ask_user` 独立开关**：可通过 `PI_REMOTE_ALLOW_BASH=0` 关闭远程 bash、`PI_REMOTE_ALLOW_SHELL=0` 单独关闭交互式 PTY shell，或 `PI_REMOTE_DISABLE_SHELL=1` 同时关闭。设置 `PI_REMOTE_ASK_USER=0` 可跳过注册本扩展的 `ask_user` 以便与宿主 `pi-ask-user` 共存（`ctx.ui.custom()` 回退副作用见 `.env.example`）。
 - **单用户自托管定位**：持有 viewer token 即具备向本机会话发消息的能力，远程访问请务必配合 Tailscale、私网隧道、Cloudflare Tunnel 或 TLS 反向代理使用。
