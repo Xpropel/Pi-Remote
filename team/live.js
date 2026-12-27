@@ -280,22 +280,33 @@ class TeamLive {
   memberChanged(member, { affected, clearedOwners, reviewCoverage }) {
     this.deliver(null, peer => peer.member === member, () => {});
     this.admin("directory");
-    for (const project of clearedOwners) this.metadata(project, false);
-    this.coverageChanged(member, reviewCoverage);
-    this.affected(affected);
+    // A single edit can clear many contacts and pending reviews. Each
+    // eligible home screen needs one refresh of the whole project list.
+    const refreshedHomes = new Set();
+    for (const project of clearedOwners) this.metadata(project, { admin: false, refreshedHomes });
+    // Project metadata already includes the current reviewer availability.
+    this.coverageChanged(member, clearedOwners.length ? reviewCoverage.difference(new Set(clearedOwners)) : reviewCoverage);
+    this.affected(affected, refreshedHomes);
     for (const project of new Set(affected.map(job => job.project))) this.pump(project);
   }
 
-  affected(jobs) {
+  affected(jobs, refreshedHomes) {
+    if (!jobs.length || !this.viewers.size) return;
+    refreshedHomes ??= new Set();
     const byProject = new Map();
     for (const row of jobs) {
       let group = byProject.get(row.project);
       if (!group) {
-        group = { members: new Set(), review: false };
+        group = { members: new Set(), review: false, refreshedHomes };
         byProject.set(row.project, group);
       }
       group.members.add(row.member);
-      if (row.state === "approval") group.review = true;
+      if (row.state === "approval") {
+        // Exclude a sole author from review badge changes. With multiple
+        // authors every reviewer can decide at least one other request.
+        group.member = group.review && group.member !== row.member ? null : row.member;
+        group.review = true;
+      }
       if (row.state === "running") group.thread = row.thread;
     }
     for (const [project, audience] of byProject) {
@@ -328,22 +339,28 @@ class TeamLive {
     this.admin("directory");
   }
 
-  metadata(projectId, admin = true) {
-    this.deliver(projectId, peer => !peer.administration && (!peer.project || peer.project === projectId), (peer, actor) => {
+  metadata(projectId, { admin = true, refreshedHomes } = {}) {
+    this.deliver(projectId, peer => !peer.administration && !refreshedHomes?.has(peer) &&
+      (!peer.project || peer.project === projectId), (peer, actor) => {
       if (!permits(actor.bits, "view")) return;
+      if (!peer.project) refreshedHomes?.add(peer);
       event(peer, peer.project ? { type: "change", resource: "project", projectId } : { type: "change", resource: "projects" });
     });
     if (admin) this.admin("directory");
   }
 
   change(projectId, resource, audience = {}, admin = true) {
-    const home = peer => audience.review && peer.watchId && !peer.project && !peer.administration;
+    const home = peer => audience.review && peer.watchId && !peer.project && !peer.administration &&
+      !audience.refreshedHomes?.has(peer);
     this.deliver(projectId, peer => peer.project === projectId || resource === "removed" || home(peer), (peer, actor) => {
       if (!permits(actor.bits, "view")) return;
       if (home(peer) && resource !== "removed") {
         // A reviewer on the home screen needs only a fresh count. A pending
         // request never notifies its own author as a review candidate.
-        if (actor.id !== audience.member && permits(actor.bits, "approve")) event(peer, { type: "change", resource: "projects" });
+        if (actor.id !== audience.member && permits(actor.bits, "approve")) {
+          audience.refreshedHomes?.add(peer);
+          event(peer, { type: "change", resource: "projects" });
+        }
         return;
       }
       const tasks = audience.member === actor.id || !!audience.members?.has(actor.id) ||

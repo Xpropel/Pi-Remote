@@ -503,6 +503,71 @@ test("a new review refreshes the eligible home page without disclosing a project
   }
 });
 
+test("one member reset refreshes each eligible home and project subscription once", async t => {
+  const f = await service(t);
+  const a = await f.project("First", true), b = await f.project("Second", true), c = await f.project("Third", true);
+  const user = await f.member("Contact");
+  const id = user.member.id;
+  await f.owner.edit(id, { [a.id]: 35, [b.id]: 35, [c.id]: 35 });
+  const contact = await f.login(user.key);
+  const reader = await participant(f, b, "Reader", 1);
+  const reviewer = await participant(f, c, "Reviewer", 35);
+  const hidden = await f.member("No grants");
+  for (const project of [a, b, c]) {
+    if (project !== c) await f.owner.call("admin/projects/" + project.id, {
+      ...await f.owner.guard(), projectRevision: 1, ownerId: id,
+    }, 200, "PATCH");
+    const thread = await f.owner.start(project.id, { title: "Review" });
+    await contact.submit(thread.id, { message: "Pending" });
+  }
+
+  const watch = async (account, projectId) => {
+    const peer = await f.connect(account.session);
+    await peer.watch(projectId);
+    return async () => {
+      await peer.watch(projectId);
+      return peer.frames.map(row => row.resource);
+    };
+  };
+  const home = await watch(f.owner), details = await watch(f.owner, a.id);
+  const ownerOnly = await watch(reader), reviewsOnly = await watch(reviewer), none = await watch(hidden);
+  await f.owner.call("admin/members/" + id + "/invitations", await f.owner.guard(id));
+
+  assert.deepEqual(await home(), ["projects"]);
+  assert.deepEqual(await details(), ["project", "tasks"]);
+  assert.deepEqual(await ownerOnly(), ["projects"]);
+  assert.deepEqual(await reviewsOnly(), ["projects"]);
+  assert.deepEqual(await none(), []);
+  const after = await f.owner.call("projects/" + a.id);
+  assert.equal(after.project.owner, null);
+  assert.equal(after.project.reviewerAvailable, false);
+  assert.equal((await f.owner.call("projects")).reviews, 0);
+});
+
+test("expiring scheduled reviews refreshes only home pages with another author's requests", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const f = await service(t);
+  const project = await f.project("Reviews", true);
+  const thread = await f.owner.start(project.id, { title: "Schedule" });
+  const reviewer = await participant(f, project, "Reviewer", 127);
+  const own = await f.connect(f.owner.session), other = await f.connect(reviewer.session);
+  const expire = async authors => {
+    for (const actor of authors) await actor.submit(thread.id, { message: "Timed", due: now + 1000 });
+    for (const peer of [own, other]) {
+      await peer.watch();
+      peer.frames.length = 0;
+    }
+    now += 16 * 60000;
+    t.mock.timers.tick(1000);
+    for (const peer of [own, other]) await peer.watch();
+    return [own, other].map(peer => peer.frames.map(row => row.resource));
+  };
+  assert.deepEqual(await expire([f.owner, f.owner]), [[], ["projects"]]);
+  assert.deepEqual(await expire([reviewer, f.owner]), [["projects"], ["projects"]]);
+});
+
 test("review availability invalidates only affected authors and follows a replacement key through activation", async t => {
   const f = await service(t);
   const p = await f.project("Team", true);
