@@ -8,6 +8,9 @@ import { AgentPlaneIcon, KitIcon } from "../src/components/kit/icons"
 import { SuggestionPills } from "../src/components/kit/composer/SuggestionPills"
 import { RUN_ON_SUGGESTIONS } from "../src/components/kit/composer/suggestions"
 import { PiPlatformIcon } from "../src/components/pi/shared/PiMark"
+import { SessionInfoContainer } from "../src/pi/containers/SessionInfoContainer"
+import type { PiContainerProps, Relay } from "../src/pi/containers/types"
+import { makeFakeRelay } from "../src/pi/dev/fakeRelay"
 import { UnifiedSidebar } from "../src/pi/sidebar/UnifiedSidebar"
 import type { PiSidebarActions, PiSidebarData } from "../src/pi/sidebar/types"
 import { MobileDrawerNav } from "../src/pi/mobile/MobileDrawerNav"
@@ -19,7 +22,30 @@ import { useFormFactor } from "../src/pi/tablet/useFormFactor"
 const view = location.search.slice(1)
 const widths: number[] = []
 const dismissals: boolean[] = []
-Object.assign(window, { widths, dismissals })
+
+
+const branchQueries: string[] = []
+const queryBranch = async (name: string) => {
+  branchQueries.push(name)
+  return { branch: "stable-" + branchQueries.length, detached: false }
+}
+
+Object.assign(window, { widths, dismissals, branchQueries })
+
+function SessionTitle() {
+  const [seq, complete] = useState(1)
+  const relay = makeFakeRelay({
+    roomId: "active", draftKey: "local", authed: true, online: true,
+    turnEnd: { roomId: "active", seq, at: seq, error: false },
+    rooms: [{ id: "active", name: "Workspace", label: "Workspace", online: true, busy: false, viewers: 1, lastActivity: 10 }] as Relay["rooms"],
+    runCommand: queryBranch as Relay["runCommand"],
+  })
+  const props = { relay, ui: {}, act: {}, variant: "desktop", keyboardOpen: false } as PiContainerProps
+  return <>
+    <button onClick={() => complete(n => n + 1)}>Finish turn {seq}</button>
+    <SessionInfoContainer {...props} />
+  </>
+}
 
 function KitSamples() {
   const [version, update] = useState(0)
@@ -88,6 +114,7 @@ export function Layout() {
     <button id="exit" onClick={() => setOpen(false)}>Leave</button>
     <button id="collapse" onClick={() => collapse(true)}>Collapse</button>
     <output id="metrics">{snapshot.width}-{formFactor}</output>
+    {view === "head" && <SessionTitle />}
     {view === "kit" && <KitSamples />}
     {view === "settings" && <Preferences />}
     {view === "dual" && <DualControls />}

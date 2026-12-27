@@ -41,11 +41,14 @@ import { NewSessionContainer } from "./NewSessionContainer"
 import { resetNewSessionSelection } from "@/relay/newSessionState"
 import { NoticeContainer } from "./NoticeContainer"
 import { PairingContainer } from "./PairingContainer"
-import { PaneContainer, shellAvailable } from "./PaneContainer"
-import { A_SESSION_INFO, SessionInfoSheet, useSessionHead } from "./SessionInfoContainer"
+import { PaneContainer } from "./PaneContainer"
+import { shellAccessOf } from "../model/shellAccess"
+import { A_SESSION_INFO, SessionInfoSheet } from "./SessionInfoContainer"
+import { useSessionHead } from "../hooks/useSessionHead"
 import { selectedRow, sessionIntent } from "../model/sessionActions.ts"
 import { A_SESSION_MENU, SessionMenuContainer } from "./SessionMenuContainer"
-import { preloadSettingsPage, SettingsRoute } from "./SettingsRoute"
+import { SettingsRoute } from "./SettingsRoute"
+import { preloadSettingsPage } from "../settings/load"
 import { TaskPanelContainer } from "./TaskPanelContainer"
 import { TranscriptContainer } from "./TranscriptContainer"
 import { openPiDialog, PI_UI_IDS, type PiAppProps, type PiContainerProps, type PiSessionExtras, type Relay } from "./types"
@@ -123,7 +126,7 @@ function PhonePaneSwitcherSheet({ relay, ui, act }: PiContainerProps) {
   const items = relay.roomId ? relay.transcript.items : EMPTY_ITEMS
   const changes = useMemo(() => changesOfSessionCached(items, changesCache), [items, changesCache])
   if (ui.sheet?.id !== A_PHONE_PANE_SHEET) return null
-  const showShell = shellAvailable(relay)
+  const showShell = shellAccessOf(relay).available
   const runningTerminals = relay.terminalItems.filter((t) => t.state === "running").length
   const selectPane = (kind: "shell" | "terminal" | "changes" | "file") => {
     act.closeSheet()

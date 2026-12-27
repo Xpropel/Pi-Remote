@@ -8,6 +8,7 @@ import { changesOfSessionCached, createChangesCache } from "@/components/pi/comp
 import { PiChangesPane, type PiChangedFile } from "@/components/pi/conversation/PiChangesPane"
 import { PiFileLoading, PiFileOpenRow, PiFilePane, PiFileToolbar } from "@/components/pi/conversation/PiFilePane"
 import { PiPaneRail, PiPaneTabs, PiPaneTitle, type PiPaneKind } from "@/components/pi/conversation/PiPaneTabs"
+import { shellAccessOf } from "../model/shellAccess"
 import { PiShellPane } from "@/components/pi/conversation/PiShellPane"
 import { PiTerminalPane, PiTerminalToolbar, type PiTerminalActions } from "@/components/pi/conversation/PiTerminalPane"
 import { PiCenteredState, PiPhonePage, PiTopBar } from "@/components/pi/shared"
@@ -41,15 +42,16 @@ export function PaneContainer(props: PiContainerProps) {
   const { relay, ui, act, variant } = props
   const phone = variant === "phone"
   const view: PiPaneKind = ui.pane ?? "changes"
-  const roomEncrypted = isRoomEncrypted(relay)
-  const showShell = shellAvailable(relay)
+  const { available: showShell, encrypted: roomEncrypted } = shellAccessOf(relay)
   const items: Item[] = relay.roomId ? relay.transcript.items : EMPTY_ITEMS
   const unloaded = !sessionLoaded(relay)
 
-  const [openedShellRoom, setOpenedShellRoom] = useState<string | null>(null)
-  const nextShellRoom = showShell && relay.roomId && view === "shell" ? relay.roomId : openedShellRoom === relay.roomId && showShell ? openedShellRoom : null
-  if (nextShellRoom !== openedShellRoom) setOpenedShellRoom(nextShellRoom)
-  const shellMounted = showShell && !!relay.roomId && (view === "shell" || openedShellRoom === relay.roomId)
+  const shellKey = useMemo(() => showShell ? JSON.stringify([
+    relay.settingsSession?.id, relay.selectedDeviceId, relay.roomId, relay.draftKey,
+  ]) : null, [showShell, relay.settingsSession?.id, relay.selectedDeviceId, relay.roomId, relay.draftKey])
+  const [openedShell, setOpenedShell] = useState<string | null>(null)
+  const mountedShellKey = view === "shell" || openedShell === shellKey ? shellKey : null
+  if (openedShell !== mountedShellKey) setOpenedShell(mountedShellKey)
 
   const changes = useMemo(() => changesViewOf(items), [items])
   const files = useMemo<PiChangedFile[]>(
@@ -105,7 +107,9 @@ export function PaneContainer(props: PiContainerProps) {
     body = <PiTerminalPane items={terminals} now={now} key={relay.roomId} variant={variant} toolbar={!phone} lineNumbers={numbers} actions={terminalActions} unloaded={unloaded} />
     if (phone && terminals.length > 0) subHeader = <PiTerminalToolbar items={terminals} variant="phone" lineNumbers={numbers} actions={terminalActions} />
   } else if (view === "shell") {
-    if (!showShell) {
+    if (!showShell && (unloaded || !roomEncrypted)) {
+      body = <PaneState title={__piT("Session not loaded")} body={__piT("Send a message or load this session first to open an interactive shell")} />
+    } else if (!showShell) {
       body = <PaneState title={__piT("Encrypted shell waiting for content key")} body={__piT("An end-to-end encrypted interactive shell will be available once this device obtains the room content key")} />
     } else if (!relay.roomId) {
       body = <PaneState title={__piT("No session selected yet")} body={__piT("Open a session before using Shell")} />
@@ -174,9 +178,10 @@ export function PaneContainer(props: PiContainerProps) {
 
   const content = (
     <>
-      {shellMounted && (
+      {mountedShellKey && (
         <div className={cn("min-h-0 flex-1 flex-col", view === "shell" ? "flex" : "hidden")}>
           <PiShellPane
+            key={mountedShellKey}
             roomId={relay.roomId}
             variant={variant}
             online={relay.authed && relay.online && (relay.selectedDevice?.online ?? true)}
@@ -198,7 +203,7 @@ export function PaneContainer(props: PiContainerProps) {
   const tabFile = tabFilePath ? { name: piBaseName(tabFilePath), kind: fileKindOf(tabFilePath) } : undefined
 
   if (phone) {
-    const shellActive = view === "shell" && shellMounted
+    const shellActive = view === "shell" && !!mountedShellKey
     const fillViewport = shellActive || (view === "file" && !!ui.file && file.status === "loading")
     return (
       <PiPhonePage
@@ -244,16 +249,6 @@ export function PaneContainer(props: PiContainerProps) {
 
 const EMPTY_ITEMS: Item[] = []
 
-export function shellAvailable(relay: PiContainerProps["relay"]): boolean {
-  const current = relay.rooms.find(room => room.id === relay.roomId)
-  return !!current && (isRoomEncrypted(relay) ? relay.roomCryptoStatus === "ready" : current.enc === false)
-}
-
-function isRoomEncrypted(relay: PiContainerProps["relay"]): boolean {
-  const room = relay.rooms.find((r) => r.id === relay.roomId)
-  return room?.enc === true || relay.roomCryptoStatus != null
-}
-
 /** Floating quick-action bar at top-right of desktop chat: when right pane is collapsed, offers direct access to Expand / Changes / Terminal / Shell / Files */
 export function PaneRailContainer(props: PiContainerProps) {
   const { relay, ui, act } = props
@@ -261,7 +256,7 @@ export function PaneRailContainer(props: PiContainerProps) {
   const [changesCache] = useState(createChangesCache)
   const changes = useMemo(() => changesOfSessionCached(items, changesCache), [items, changesCache])
   const hasChanges = changes != null && changes.files.length > 0
-  const showShell = shellAvailable(relay)
+  const showShell = shellAccessOf(relay).available
   const terminalRunning =
     relay.authed &&
     relay.browserOnline &&

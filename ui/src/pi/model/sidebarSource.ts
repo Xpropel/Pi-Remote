@@ -64,11 +64,11 @@ export function sidebarRowForKey(
 
 /** A bare session ID can match two computers. Only a unique, scoped
  * address can identify the intended entry. */
-export function entryForAddress(sessions: readonly PiDeviceListedSession[], id: string, deviceId?: string | null) {
+export function entryForAddress<T extends NamedSession>(sessions: readonly T[], id: string, deviceId?: string | null) {
   if (!id) return null
-  let match: PiDeviceListedSession | null = null
+  let match: T | null = null
   for (const row of sessions) {
-    if (row.id !== id || (deviceId && row.deviceId !== deviceId)) continue
+    if (row.id !== id || (deviceId && (row.deviceId || UNREGISTERED_DEVICE_ID) !== deviceId)) continue
     if (match) return null
     match = row
   }

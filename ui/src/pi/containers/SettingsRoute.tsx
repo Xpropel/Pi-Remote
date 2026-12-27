@@ -6,19 +6,10 @@ import type { PiContainerProps } from "./types"
 import { HostDiagContainer } from "./HostDiagContainer"
 import { PairingContainer } from "./PairingContainer"
 import { t } from "../../i18n/index.ts"
-
-const loadDesktopSettings = () => import("@/pi/settings/SettingsPage")
-const loadMobileSettings = () => import("@/pi/settings/mobile/MobileSettingsPage")
+import { loadDesktopSettings, loadMobileSettings } from "../settings/load"
 
 const SettingsPage = lazy(() => loadDesktopSettings().then((m) => ({ default: m.SettingsPage })))
 const MobileSettingsPage = lazy(() => loadMobileSettings().then((m) => ({ default: m.MobileSettingsPage })))
-
-/** Preload the lazy settings chunk ahead of navigation (e.g. from Device Hub) to eliminate cold-start blank frames. */
-export function preloadSettingsPage(variant: "desktop" | "phone") {
-  // A suspended tab may lose the speculative fetch. Actual navigation
-  // still uses Suspense and the normal error boundary.
-  void (variant === "phone" ? loadMobileSettings() : loadDesktopSettings()).catch(() => {})
-}
 
 function SettingsLoadingFallback() {
   return (

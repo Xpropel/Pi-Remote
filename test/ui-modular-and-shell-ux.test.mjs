@@ -531,8 +531,8 @@ describe("Modularization, export parity, E2EE shell wiring, and Vite 8 polish", 
     assert.match(container, /roomEncrypted=\{roomEncrypted\}/)
     assert.match(container, /encryptShellInput=\{relay\.encryptShellInput\}/)
     assert.match(container, /decryptShellText=\{relay\.decryptShellText\}/)
-    assert.match(container, /function shellAvailable/)
-    assert.match(read("ui/src/pi/containers/PhoneApp.tsx"), /showShell = shellAvailable\(relay\)/)
+    assert.match(container, /available: showShell, encrypted: roomEncrypted/)
+    assert.match(read("ui/src/pi/containers/PhoneApp.tsx"), /showShell = shellAccessOf\(relay\)\.available/)
   })
 
   test("Vite 8 config uses import.meta.dirname and codeSplitting, and usePiShortcuts removes ineffective dynamic import", () => {
@@ -556,4 +556,21 @@ test("automatic session replacements must come from the original device even whe
   assert.deepEqual(pickAutoSwitchRoom(input),{kind:"none"})
   const next={id:"new",cwd:"/work",deviceId:"original",online:true}
   assert.deepEqual(pickAutoSwitchRoom({...input,list:[...input.list,next]}),{kind:"switch",room:next})
+})
+
+test("interactive shell visibility follows one unambiguous live copy and its protection status", async () => {
+  const { shellAccessOf } = await import("../ui/src/pi/model/shellAccess.ts")
+  const sealed = { id: "chat", deviceId: "laptop", enc: true }
+  const plain = { id: "chat", deviceId: "desktop", enc: false }
+  const session = { rooms: [plain, sealed], roomId: "chat", selectedDeviceId: "laptop" }
+  assert.deepEqual(shellAccessOf(session), { available: false, encrypted: true })
+  assert.deepEqual(shellAccessOf({ ...session, roomCryptoStatus: "ready" }), { available: true, encrypted: true })
+  assert.equal(shellAccessOf({ ...session, roomCryptoStatus: "waiting" }).available, false)
+  assert.deepEqual(shellAccessOf({ ...session, selectedDeviceId: "desktop" }), { available: true, encrypted: false })
+  for (const selectedDeviceId of ["missing", null]) {
+    assert.equal(shellAccessOf({ ...session, selectedDeviceId }).available, false)
+  }
+  assert.equal(shellAccessOf({ ...session, rooms: [{ ...sealed, enc: undefined }] }).available, false)
+  assert.equal(shellAccessOf({ ...session, rooms: [{ ...sealed, previewOnly: true }], roomCryptoStatus: "ready" }).available, false)
+  assert.equal(shellAccessOf({ ...session, lazySession: plain }).available, false)
 })
