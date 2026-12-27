@@ -204,6 +204,15 @@ class MultiAccountCleanup {
     this._scanUnavailable = failed;
   }
 
+  get storageBacklog() {
+    let reads = Number(this._scanUnavailable), writes = 0;
+    for (const bucket of this.buckets.values()) {
+      if (bucket.unavailable) reads++;
+      if (bucket.dirty) writes++;
+    }
+    return { reads, writes };
+  }
+
   get unavailable() {
     if (this._scanUnavailable) return true;
     for (const bucket of this.buckets.values()) if (bucket.unavailable) return true;

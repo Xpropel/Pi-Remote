@@ -1321,6 +1321,117 @@ test("serialized snapshot budget respects UTF-8, LRU, oversize replies, expiry a
   rooms.dispose();
 });
 
+test("receipt removal failures remain in the backlog until retried, including during shutdown", async t => {
+  const { inspectRelay } = require("../relay/readiness.js");
+  const relay = await boot({ localHost: "127.0.0.1", viewerHost: "127.0.0.1" });
+  const { receipts } = relay.rooms;
+  const file = receipts._file("admin", "pc", ROOM);
+  const cfg = { ...relay.cfg, localPort: relay.localPort, viewerPort: relay.viewerPort };
+  const inspect = () => inspectRelay(cfg, { web: false });
+  const unlink = fs.unlinkSync;
+  let blocked = true;
+  t.after(async () => {
+    blocked = false;
+    await relay.close().catch(error => assert.equal(error.code, "METADATA_UNFLUSHED"));
+    fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true });
+  });
+  t.mock.method(fs, "unlinkSync", name => {
+    if (blocked && name === file) throw Object.assign(new Error("private-marker"), { code: "EROFS" });
+    return unlink(name);
+  });
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, "{}");
+  assert.equal(receipts.remove("admin", "pc", [ROOM]), false);
+  assert.equal(receipts.writePending, true);
+  assert.equal((await inspect()).storage?.writes, 1);
+  blocked = false;
+  receipts.retry();
+  assert.equal(receipts.writePending, false);
+  assert.equal(fs.existsSync(file), false);
+  assert.equal((await inspect()).storage?.state, "cleared");
+  blocked = true;
+  fs.writeFileSync(file, "{}");
+  assert.equal(receipts.remove("admin", "pc", [ROOM]), false);
+  await assert.rejects(relay.close(), { code: "METADATA_UNFLUSHED", stores: ["receipts"] });
+  assert.equal(fs.existsSync(file), true);
+});
+
+test("storage reports count real retries, exclude ordinary buffers and clear when the disk recovers", async t => {
+  const { inspectRelay } = require("../relay/readiness.js");
+  const relay = await boot({ localHost: "127.0.0.1", viewerHost: "127.0.0.1", flushIntervalMs: 60000 });
+  const cfg = { ...relay.cfg, localPort: relay.localPort, viewerPort: relay.viewerPort };
+  const inspect = () => inspectRelay(cfg, { web: false });
+  const { store, inbox } = relay;
+  const append = store._appendBatch;
+  const rename = fs.renameSync;
+  let blocked = false;
+  t.after(async () => {
+    blocked = false;
+    await relay.close();
+    fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true });
+  });
+  t.mock.method(store, "_appendBatch", function (...args) {
+    return blocked ? { ok: false, writtenLines: 0, error: new Error("private-marker") } : append.apply(this, args);
+  });
+  t.mock.method(fs, "renameSync", (from, to) => {
+    if (blocked && to === inbox._file("admin")) throw Object.assign(new Error("private-marker"), { code: "EROFS" });
+    return rename(from, to);
+  });
+  for (const id of ["first", "second"]) store.record(id, { type: "remote_message", text: "private-marker" });
+  assert.equal((await inspect()).storage, undefined);
+  blocked = true;
+  store.flushAll();
+  store.flushAll();
+  inbox.upsertScheduleError({ accountId: "admin", roomId: "first", deviceId: "pc", key: "sched:offline", at: Date.now() });
+  assert.equal(inbox.writePending, true);
+  const failed = await inspect();
+  assert.equal(failed.state, "ready");
+  assert.equal(failed.metadataPending, true);
+  assert.equal(failed.storage?.state, "pending");
+  assert.equal(failed.storage.writes, 1);
+  assert.equal(failed.storage.reads, 0);
+  assert.equal(failed.storage.transcripts, 2);
+  assert.ok(Number.isSafeInteger(failed.storage.observedSeconds));
+  assert.ok(!JSON.stringify(failed).includes("private-marker"));
+  assert.equal((await inspectRelay({ ...cfg, dataDir: cfg.dataDir + "-other" })).storage, undefined);
+  const publicBody = await (await fetch(`http://127.0.0.1:${relay.viewerPort}/healthz`)).json();
+  assert.ok(!("storage" in publicBody) && !("metadataPending" in publicBody));
+  blocked = false;
+  inbox.retryWrites();
+  const writing = await inspect();
+  assert.equal(writing.metadataPending, undefined);
+  assert.equal(writing.storage.writes, 0);
+  assert.equal(writing.storage.transcripts, 2);
+  store.flushAll();
+  const cleared = await inspect();
+  assert.equal(cleared.storage.state, "cleared");
+  for (const id of ["first", "second"]) {
+    assert.equal(fs.readFileSync(store._file(id), "utf8").split("private-marker").length - 1, 1);
+  }
+});
+
+test("storage reports use elapsed time, keep no history of files and forget an old recovery", () => {
+  const { StorageMonitor } = require("../relay/storageStatus.js");
+  let now = 0, reads = 0, writes = 0, transcripts = 0;
+  const monitor = new StorageMonitor(() => ({ reads, writes, transcripts }), () => now);
+  assert.equal(monitor.sample(), undefined);
+  reads = 2;
+  assert.deepEqual(monitor.sample(), { state: "pending", reads: 2, writes: 0, transcripts: 0, observedSeconds: 0 });
+  now = 12500;
+  writes = 1;
+  reads = 0;
+  assert.deepEqual(monitor.sample(), { state: "pending", reads: 0, writes: 1, transcripts: 0, observedSeconds: 12 });
+  now = 21600;
+  writes = 0;
+  assert.deepEqual(monitor.sample(), { state: "cleared", observedSeconds: 21 });
+  now += 299999;
+  assert.deepEqual(monitor.sample(), { state: "cleared", observedSeconds: 21 });
+  now++;
+  assert.equal(monitor.sample(), undefined);
+  transcripts = 1;
+  assert.deepEqual(monitor.sample(), { state: "pending", reads: 0, writes: 0, transcripts: 1, observedSeconds: 0 });
+});
+
 test("local diagnostics distinguish an empty computer list from a read failure and recovery", async t => {
   const { inspectRelay } = require("../relay/readiness.js");
   const relay = await boot({ localHost: "127.0.0.1", viewerHost: "127.0.0.1", persistTranscripts: false });

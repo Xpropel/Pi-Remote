@@ -185,6 +185,7 @@ class CredentialFiles {
     this.devices = new WeakMap();
   }
 
+  get storageBacklog() { return { reads: this.pending.size, writes: 0 }; }
   get readPending() { return this.pending.size > 0; }
 
   pairedDevices(rows) {

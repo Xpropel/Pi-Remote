@@ -439,7 +439,17 @@ class DeliveryReceipts {
     return removeFiles(files, this.deleting);
   }
 
+  get storageBacklog() {
+    let reads = 0, writes = this.deleting.size;
+    for (const record of this.pending.values()) {
+      if (record.unreadable) reads++;
+      if (record.dirty) writes++;
+    }
+    return { reads, writes };
+  }
+
   get writePending() {
+    if (this.deleting.size) return true;
     for (const record of this.pending.values()) if (record.dirty) return true;
     return false;
   }

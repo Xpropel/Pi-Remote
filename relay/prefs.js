@@ -143,6 +143,10 @@ class PrefsStore {
     return { ...record, changed, ...(this._pendingWrites.has(accountId) ? { persisted: false } : {}) };
   }
 
+  get storageBacklog() {
+    return { reads: this._pendingReads.size, writes: this._pendingWrites.size };
+  }
+
   get writePending() { return this._pendingWrites.size > 0; }
   get readPending() { return this._pendingReads.size > 0; }
 

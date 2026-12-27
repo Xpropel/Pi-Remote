@@ -232,8 +232,12 @@ class InboxStore {
   }
 
   // Retry the current bucket, never a stale serialized snapshot or its notifications.
+  get storageBacklog() {
+    return { reads: this._pendingReads.size + Number(this._scanPending === true), writes: this._pendingWrites.size };
+  }
+
   get writePending() { return this._pendingWrites.size > 0; }
-  get readPending() { return this._pendingReads.size > 0; }
+  get readPending() { return this._pendingReads.size > 0 || this._scanPending; }
 
   retryWrites() {
     let recovered = false;

@@ -11,6 +11,7 @@ const ROOT = path.resolve(__dirname, "..");
 const PROTO = require("./protocol.json").proto;
 
 /**
+ * @typedef {import("./storageStatus").StorageStatus} StorageStatus
  * @typedef {"local" | "viewer"} Channel
  * @typedef {{localPort: number, viewerPort: number}} Ports
  * @typedef {Ports & {
@@ -21,11 +22,11 @@ const PROTO = require("./protocol.json").proto;
  * @typedef {Ports & {
  *   instance: string, ready: boolean, lanAddress?: string,
  *   viewerPressure?: () => {stalled: boolean, limited: boolean},
- *   metadataPending?: () => boolean, credentialsPending?: () => boolean,
+ *   storageStatus?: () => StorageStatus | undefined, credentialsPending?: () => boolean,
  *   deviceListUnavailable?: () => boolean, cachePressure?: () => boolean
  * }} ListenerContext
  * @typedef {{
- *   viewerStall?: boolean, viewerLimited?: boolean, metadataPending?: boolean,
+ *   storage?: StorageStatus, viewerStall?: boolean, viewerLimited?: boolean, metadataPending?: boolean,
  *   credentialsPending?: boolean, deviceListUnavailable?: boolean, cachePressure?: boolean
  * }} Diagnostics
  * @typedef {Ports & Diagnostics & {
@@ -130,7 +131,9 @@ function serveReadiness(request, response, channel, config, context) {
   const pressure = context.viewerPressure?.();
   if (pressure?.stalled) info.viewerStall = true;
   if (pressure?.limited) info.viewerLimited = true;
-  if (context.metadataPending?.()) info.metadataPending = true;
+  const storage = context.storageStatus?.();
+  if (storage) info.storage = storage;
+  if (storage?.state === "pending" && (storage.reads || storage.writes)) info.metadataPending = true;
   if (context.credentialsPending?.()) info.credentialsPending = true;
   if (context.cachePressure?.()) info.cachePressure = true;
   response.writeHead(200, headers);
@@ -186,6 +189,25 @@ function requestLocal(port, resource, { nonce, timeout, head = false, max = 4096
 }
 
 /**
+ * Accept only aggregate counters. Do not pass through the listener's raw
+ * object or any extra fields to a diagnostic report.
+ * @param {unknown} value
+ * @returns {StorageStatus | undefined}
+ */
+function readStorage(value) {
+  if (!value || typeof value !== "object") return;
+  /** @type {Partial<Record<"state" | "observedSeconds" | "reads" | "writes" | "transcripts", unknown>>} */
+  const { state, observedSeconds, reads, writes, transcripts } = value;
+  /** @param {unknown} count @returns {count is number} */
+  const valid = count => typeof count === "number" && Number.isSafeInteger(count) && count >= 0;
+  if (!valid(observedSeconds)) return;
+  if (state === "cleared") return { state, observedSeconds };
+  if (state === "pending" && valid(reads) && valid(writes) && valid(transcripts) && (reads || writes || transcripts)) {
+    return { state, observedSeconds, reads, writes, transcripts };
+  }
+}
+
+/**
  * @param {LocalConfig} cfg
  * @param {string} root
  * @param {Channel} channel
@@ -214,7 +236,7 @@ async function channelStatus(cfg, root, channel, timeout) {
     return { state: "different" };
   }
   return { state: "verified", instance: info.instance, lanReady: info.lanReady,
-    deviceListUnavailable: info.deviceListUnavailable === true,
+    storage: readStorage(info.storage), deviceListUnavailable: info.deviceListUnavailable === true,
     metadataPending: info.metadataPending === true, credentialsPending: info.credentialsPending === true,
     cachePressure: info.cachePressure === true, viewerStall: info.viewerStall === true, viewerLimited: info.viewerLimited === true };
 }
@@ -249,6 +271,7 @@ async function inspectRelay(config, { root = ROOT, timeout = 1200, web = true } 
   }
   const webReady = web ? await checkViewerFiles(config.viewerPort, timeout) : undefined;
   return { ...states, state: "ready", webReady, lanReady: viewer.lanReady,
+    ...(viewer.storage && local.storage?.state === viewer.storage.state ? { storage: viewer.storage } : {}),
     ...(local.viewerStall && viewer.viewerStall ? { viewerStall: true } : {}),
     ...(local.viewerLimited && viewer.viewerLimited ? { viewerLimited: true } : {}),
     ...(local.deviceListUnavailable && viewer.deviceListUnavailable ? { deviceListUnavailable: true } : {}),

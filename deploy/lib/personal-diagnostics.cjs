@@ -24,6 +24,7 @@ function version(value) {
 function checkFiles(add, root, agent, inspectPi, env) {
   const sources = ["extension/pi-remote-sync.ts", "deploy/attach.cjs", "relay/server.js", "deploy/setup.cjs",
     "deploy/lib/personal-move.cjs", "deploy/lib/personal-network.cjs", "deploy/lib/local-config.cjs", "deploy/lib/diagnostic-text.cjs",
+    "deploy/lib/storage-diagnostics.cjs", "relay/storageStatus.js",
     "deploy/lib/attach-paths.cjs", "deploy/lib/component-update.cjs", "deploy/lib/launch-values.sh",
     "deploy/lib/session-folders.cjs", "deploy/lib/managed-pi.cjs", "deploy/lib/config-io.cjs", "deploy/lib/config-bridge.cjs", "deploy/lib/personal-folders.cjs"];
   let sourceReady = false;
@@ -286,16 +287,10 @@ async function checkPorts(add, root, pair, window, inspect) {
       add("history", "warn", "viewer_limit", "A reply or session exceeded the viewer connection limit in the past five minutes.",
         "Read the full session in Pi. If you reduced viewerMaxBufferBytes, check its value in relay/config.json.");
     }
-    if (result.state === "ready" && result.deviceListUnavailable && !registrationFailure) {
-      add("device_list", "fail", "device_list_unavailable", "The running relay cannot read the registered computer list.",
-        "Keep the original records. Check access to the data folder and restore any missing files from a verified backup before pairing again.");
-    } else if (result.state === "ready" && result.credentialsPending && !registrationFailure) {
-      add("registration_files", "fail", "registration_pending", "The relay cannot confirm its active registrations.",
-        "Check whether a synchronization tool replaced local data. Restore the last verified files and check again before changing access.");
-    }
-    if (result.state === "ready" && result.metadataPending && !result.credentialsPending) {
-      add("storage", "warn", "metadata_pending", "Some relay settings or delivery records are waiting for storage.",
-        "Keep Pi open. Check free space and access to the relay data folder, then run this check again before restarting.");
+    if (result.state === "ready") {
+      for (const finding of require("./storage-diagnostics.cjs").storageFindings(result, registrationFailure)) {
+        add(finding.id, finding.status, finding.code, finding.message, finding.action);
+      }
     }
     if (result.state === "ready" && result.cachePressure === true) {
       add("memory", "warn", "transcript_cache", "Recent messages exceed the relay cache target.",

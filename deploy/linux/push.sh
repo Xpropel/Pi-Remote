@@ -57,6 +57,7 @@ kit_files=(
   deploy/lib/config-bridge.cjs
   deploy/lib/local-qr.cjs
   deploy/lib/diagnostic-text.cjs
+  deploy/lib/storage-diagnostics.cjs
   deploy/lib/window-control.cjs
   deploy/lib/local-config.cjs
   deploy/lib/sync-profile.cjs

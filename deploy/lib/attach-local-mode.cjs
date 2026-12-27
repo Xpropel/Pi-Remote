@@ -338,6 +338,9 @@ async function doctorMain(args, envPath, options = {}) {
     if (inspected.state === "conflict") add("fail", "Local relay", conflictMessage(modeInfo.config, inspected));
     else if (inspected.state === "ready") {
       add("ok", "Local relay", "Device and viewer listeners verified for this installation");
+      for (const finding of require("./storage-diagnostics.cjs").storageFindings(inspected)) {
+        add(finding.status, "Relay storage", [finding.message, finding.action].filter(Boolean).join(" "));
+      }
       if (inspected.webReady === false) add("fail", "Web app", "The viewer page or its entry script is unavailable. Run npm run personal to repair it.");
       if (modeInfo.config.personalAccess && modeInfo.config.personalAccess !== "local" && !inspected.lanReady) {
         add("warn", "LAN access", "Selected address is unavailable. Use npm run personal -- --status.");

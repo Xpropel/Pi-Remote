@@ -293,6 +293,29 @@ test("simultaneous schedule alerts preserve account boundaries, receipt identiti
   assert.equal(new Set(ids(before)).size, rows.length);
 });
 
+test("an incomplete account directory scan remains visible until the inbox can recover", t => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const initial = store(dir);
+  initial.upsertScheduleError({ key: "sched:scan", accountId: ACCT, roomId: "room", at: Date.now() });
+  const saved = initial.snapshot();
+  assert.ok(saved.length);
+  const read = fs.readdirSync;
+  const fault = t.mock.method(fs, "readdirSync", (file, ...args) => {
+    if (file === dir) throw Object.assign(new Error("not ready"), { code: "EIO" });
+    return read(file, ...args);
+  });
+  const next = store(dir);
+  next.primeAll();
+  assert.equal(next.readPending, true);
+  assert.deepEqual(next.storageBacklog, { reads: 1, writes: 0 });
+  fault.mock.restore();
+  next.retryWrites();
+  assert.equal(next.readPending, false);
+  assert.deepEqual(next.storageBacklog, { reads: 0, writes: 0 });
+  assert.deepEqual(next.snapshot().map(row => row.receiptId), saved.map(row => row.receiptId));
+});
+
 test("an unavailable inbox write retries the complete alert group without issuing new receipts", t => {
   const dir = tmpDir();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

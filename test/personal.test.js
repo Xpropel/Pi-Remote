@@ -692,6 +692,38 @@ test("port change updates the device URL and viewer hint atomically without chan
   assert.deepEqual(JSON.parse(fs.readFileSync(cfg)), { ...initial, localPort: 8701, viewerPort: 8702 });
 });
 
+test("personal diagnostics distinguish a storage backlog, a read delay and a recent recovery", async t => {
+  const { root, env, setup } = fixture(t);
+  setup();
+  const { diagnose } = require("../deploy/lib/personal-diagnostics.cjs");
+  const check = async (storage, other = {}) => {
+    const report = await diagnose({
+      root, env, nodeReady: true, inspectPi, probeTailscale: () => null,
+      inspect: async () => ({ state: "ready", webReady: true, storage, ...other }),
+    });
+    return report.checks.filter(item => item.id === "storage");
+  };
+  const waiting = { state: "pending", reads: 1, writes: 0, transcripts: 0, observedSeconds: 9 };
+  const [delay] = await check(waiting, { metadataPending: true });
+  assert.equal(delay.status, "warn");
+  assert.match(delay.message, /1 read/);
+  assert.match(delay.message, /9 s/);
+  const [unsaved] = await check({ ...waiting, writes: 2, transcripts: 3 });
+  assert.equal(unsaved.code, "storage_writes_pending");
+  assert.equal(unsaved.status, "fail");
+  assert.match(unsaved.message, /2 metadata writes/);
+  assert.match(unsaved.message, /3 transcripts/);
+  assert.match(unsaved.action, /before restarting/);
+  const [recovered] = await check({ state: "cleared", observedSeconds: 70 });
+  assert.equal(recovered.status, "info");
+  assert.equal(recovered.code, "storage_cleared");
+  assert.match(recovered.message, /70 s/);
+  assert.deepEqual(await check(undefined), []);
+  const [old] = await check(undefined, { metadataPending: true });
+  assert.equal(old.code, "metadata_pending");
+  assert.deepEqual(await check(waiting, { state: "conflict" }), []);
+});
+
 test("personal diagnostics identify a temporary computer directory failure even when the service is running", async t => {
   const { root, env, setup } = fixture(t);
   setup();

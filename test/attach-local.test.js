@@ -626,7 +626,8 @@ test("doctor reports serverless mode and flags tunnel targeting the local channe
       assert.equal(options.root, root);
       assert.equal(config.localPort, 7001);
       assert.equal(config.viewerPort, 7002);
-      return { local: "verified", viewer: "verified", state: "ready", webReady: true, lanReady: false };
+      return { local: "verified", viewer: "verified", state: "ready", webReady: true, lanReady: false,
+        storage: { state: "pending", reads: 0, writes: 2, transcripts: 1, observedSeconds: 10 } };
     },
     resolveCloudflared: async () => {
       throw new Error("not installed");
@@ -637,6 +638,7 @@ test("doctor reports serverless mode and flags tunnel targeting the local channe
   const text = rows.join("\n");
   assert.match(text, /Serverless mode/);
   assert.match(text, /Local relay.*Device and viewer listeners verified/);
+  assert.match(text, /Relay storage.*2 metadata writes, 1 transcript\..*before restarting/);
   assert.match(text, /cloudflared/);
   assert.match(text, /Tunnel target anomaly/);
 });
