@@ -248,6 +248,58 @@ test("delivery failure: failed command ack marks entry failed and writes inbox e
   assert.equal(errEntry.subkind, "schedule");
 });
 
+for (const code of ["timeout", "result_unknown"]) {
+  test("an uncertain host reply keeps a scheduled run eligible for its exact receipt: " + code, async t => {
+    const relay = await boot({ scheduleTickMs: 60000 });
+    t.after(async () => {
+      await relay.close();
+      fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true });
+    });
+    const ext = await extensionRoom(relay, R1);
+    const { v } = await viewer(relay, CAPS);
+    const { data: entry } = await query(v, {
+      op: "schedules.create", roomId: R1, text: "check", segment: "steer", kind: "every", intervalMs: 60000,
+    });
+    relay.schedule.tick(entry.nextAt);
+    const cmd = await ext.type("command", f => f.args?.cid === entry.id + "_1");
+    ext.send({ type: "command_result", room: R1, id: cmd.id, ok: false, error: "Still processing", code });
+    const failure = await v.schedules(data => data.schedules.some(row => row.id === entry.id && row.state === "failed"));
+    assert.equal(failure.schedules[0].deliveryUnknown, true);
+    assert.equal(failure.schedules[0].firedCount, 0);
+    ext.send({ type: "event", room: R1, event: { type: "remote_message_delivered", cid: cmd.args.cid } });
+    await v.schedules(data => data.schedules.some(row => row.id === entry.id && row.retireReason === "confirmed_late"));
+    relay.schedule.tick(entry.nextAt + 120000);
+    assert.equal(relay.inbox.snapshot().length, 0);
+    assert.equal(relay.schedule.store.get(entry.accountId, entry.id).firedCount, 1);
+    assert.equal(relay.rooms.commandWaiters.size, 0);
+  });
+}
+
+test("an acknowledgement without a delivery verdict cannot unblock the next scheduled run", async t => {
+  const relay = await boot({ scheduleTickMs: 60000 });
+  t.after(async () => {
+    await relay.close();
+    fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true });
+  });
+  const ext = await extensionRoom(relay, R1);
+  const { v } = await viewer(relay, CAPS);
+  const { data: entry } = await query(v, {
+    op: "schedules.create", roomId: R1, text: "check", segment: "steer", kind: "every", intervalMs: 60000,
+  });
+  relay.schedule.tick(entry.nextAt);
+  const cmd = await ext.type("command", f => f.args?.cid === entry.id + "_1");
+  ext.send({ type: "command_result", room: R1, id: cmd.id, ok: true });
+  const update = await v.schedules(data => data.schedules.some(row => row.id === entry.id && row.firedCount === 1));
+  assert.equal(update.schedules[0].deliveryPending, true);
+  relay.schedule.tick(entry.nextAt + 60000);
+  assert.equal(relay.rooms.commandWaiters.size, 0);
+  ext.send({ type: "event", room: R1, event: { type: "remote_message_delivered", cid: cmd.args.cid } });
+  await v.schedules(data => data.schedules.some(row => row.id === entry.id && row.lastDelivery === "delivered"));
+  relay.schedule.tick(entry.nextAt + 120000);
+  const next = await ext.type("command", f => f.args?.cid === entry.id + "_2");
+  assert.equal(next.args.message, cmd.args.message);
+});
+
 test("delivery confirmation failure: remote_message_failed stops recurring schedule by cid", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());

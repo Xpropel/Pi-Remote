@@ -1467,9 +1467,17 @@ class Rooms {
     const commandEntry = {
       wireId, room, command: "prompt", local, timeoutMs,
       waiters: [], done: false, result: null, at: Date.now(), key: null,
-      onResult: (commandResult) => finish(commandResult && commandResult.ok
-        ? { ok: true, pending: ["queued", "started"].includes(commandResult.data?.disposition), confirmed: commandResult.data?.disposition === "delivered" }
-        : { ok: false, error: (commandResult && typeof commandResult.error === "string" && commandResult.error) || "Local execution failed" }),
+      onResult: result => {
+        // A host timeout can leave the handler running. A bare positive
+        // acknowledgement also says nothing about injection into Pi.
+        if (result?.ok) {
+          const confirmed = result.data?.disposition === "delivered";
+          finish({ ok: true, pending: !confirmed, confirmed });
+        } else {
+          const unknown = result?.code === "timeout" || result?.code === "result_unknown";
+          finish({ ok: false, unknown, error: result?.error || "Local execution failed" });
+        }
+      },
       onSettle: () => finish({ ok: false, unknown: true, error: "Delivery not confirmed (host did not acknowledge or connection closed)" }),
     };
     const placeholderWaiter = { ws: null, origId: null, timer: null };
