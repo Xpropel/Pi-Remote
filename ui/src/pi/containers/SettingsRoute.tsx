@@ -14,7 +14,10 @@ import { loadDesktopSettings, loadMobileSettings } from "../settings/load"
 function SettingsFallback({ p, failed }: { p: PiContainerProps; failed?: boolean }) {
   const leave = p.act.closeSettings ?? p.act.openSession
   return (
-    <section aria-label={t("Settings")} className="grid h-full place-items-center overflow-auto">
+    <section
+      aria-label={t("Settings")}
+      className="fixed inset-0 z-(--cw-pi-z-sheet) grid place-items-center overflow-auto bg-(--cw-bg)"
+    >
       {failed ? <LoadFailure onLeave={leave} /> : (
         <div className="flex flex-col items-center gap-4">
           <PiSpinner live size={20} label={t("Loading…")} className="text-(--cw-text-3)" />
