@@ -84,6 +84,7 @@ store/codec.js
 store/cold-open.js
 store/indexing.js
 store/layout.js
+store/methods.js
 store/migration.js
 store/pressure.js
 store/recovery.js

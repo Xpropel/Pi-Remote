@@ -12,6 +12,7 @@ const { forRoom } = require("./roomDirectory");
 const { prewarmCandidates } = require("./startup");
 const { boundManifest, MAX_MANIFEST_READ } = require("./recovery");
 const fs = require("node:fs");
+const { defineMethods } = require("./methods");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { StringDecoder } = require("node:string_decoder");
@@ -128,7 +129,7 @@ function matchesKeyProbe(store, probe, saved) {
     probe.sidecars.every((version, i) => version ? sameVersion(version, saved.sidecars[i]) : !saved.sidecars[i]);
 }
 
-const layoutMethods = {
+const layoutMethods = defineMethods({
   _file(roomId) {
     return path.join(this._roomDir(roomId), `${roomId}.jsonl`);
   },
@@ -208,7 +209,7 @@ const layoutMethods = {
     if (previous) {
       if (!replace || !this.persist || previous._indexing) return false;
       this._flush(previous, { sync: true });
-      if (this.hasPendingWrites(roomId) || previous._unsynced ||
+      if (this.hasPendingWrites(roomId) ||
           (previous.recentBytes && !this._layoutIn(roomId, previous.dir).exists)) return false;
       if (previous.timer) clearTimeout(previous.timer);
       this.rooms.delete(roomId);
@@ -779,7 +780,11 @@ const layoutMethods = {
    *  otherwise the active segment's on-disk mtime (the last time the transcript
    *  file was written). Returns null when the store holds nothing for the id.
    *  Callers must not use info() for this: info() goes through _room(), which
-   *  counts as activity and would pin every room it is asked about. */
+   *  counts as activity and would pin every room it is asked about.
+   *  @param {string} roomId
+   *  @param {{memoryOnly?: boolean}} [options]
+   *  @returns {number | null}
+   */
   lastActivityOf(roomId, { memoryOnly = false } = {}) {
     const room = this.rooms.get(roomId);
     if (room) return room.lastActivity || null;
@@ -787,6 +792,6 @@ const layoutMethods = {
     const layout = this._layoutIn(roomId, this._roomDir(roomId));
     return layout.active.mtimeMs || null;
   },
-};
+});
 
 module.exports = layoutMethods;

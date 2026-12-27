@@ -8,6 +8,7 @@ const { entryJson, savedBytes, fileStamp } = require("./pressure");
  * Methods exported here are installed onto `RoomStore.prototype` by `relay/store.js`.
  */
 const fs = require("node:fs");
+const { defineMethods } = require("./methods");
 const { setImmediate: yieldTurn } = require("node:timers/promises");
 const path = require("node:path");
 const crypto = require("node:crypto");
@@ -73,8 +74,8 @@ function fullScan(layout) {
   return { kind: "none", end: 0, checkpoint: null, entries: layout.sealed.map(() => null) };
 }
 
-const indexingMethods = {
-  /** Wait until startup cleanup and optional prewarming complete (for tests/ops; read APIs remain synchronous). */
+const indexingMethods = defineMethods({
+  /** Wait for startup cleanup and prewarming to settle. @returns {Promise<void>} */
   prewarmReady() {
     if (!this._prewarmScheduled && this._prewarmPending === 0) return Promise.resolve();
     return new Promise((resolve) => this._prewarmWaiters.push(resolve));
@@ -1284,8 +1285,14 @@ const indexingMethods = {
     return this._now() - room._ckptReject.at < this.ckptRejectCooldownMs;
   },
 
-  /** Write a checkpoint when file size >= minBytes and growth since the previous checkpoint >= ckptIntervalBytes. */
-  _needsCheckpoint(room, { minBytes = this.ckptMinBytes } = {}) {
+  /**
+   * Write a checkpoint only after enough growth since the previous checkpoint.
+   * @param {{rev: string | null, _writeFailures: number, _isolated?: boolean, _ckptWriting?: boolean, _indexFailed: boolean,
+   *   fileCapped: boolean, seq: number, msgCount: number, sealedBytes: number, file: string, ckpt?: {end: number} | null}} room
+   * @param {{minBytes?: number}} [options]
+   */
+  _needsCheckpoint(room, options = {}) {
+    const { minBytes = this.ckptMinBytes } = options;
     if (!room.rev || this._closing || room._writeFailures || room._isolated || !this.persist || room._ckptWriting || room._indexFailed || room.fileCapped) return false;
     if (this._ckptCooling(room)) return false;
     if (!room.seq && !room.msgCount) return false;
@@ -1448,6 +1455,6 @@ const indexingMethods = {
       this._notifyPrewarm();
     }
   },
-};
+});
 
 module.exports = indexingMethods;

@@ -13,6 +13,7 @@ const { sourceProblem } = require("./migration");
 const { visitReverse, snapshotReadLimit } = require("./reverse");
 const { noteHash } = require("./recovery");
 const fs = require("node:fs");
+const { defineMethods } = require("./methods");
 const path = require("node:path");
 const {
   FLUSH_BUF_MAX_BYTES,
@@ -81,7 +82,13 @@ function echoField(room, message, index) {
   return `"echoRef":${index < 0 ? 0 : room.pendingRemotes[index].seq},`;
 }
 
-const writeMethods = {
+/**
+ * @typedef {{
+ *   id: string, _writeFailures: number, _writeConflict?: boolean, _retryCharge: number,
+ *   _syncPending: boolean, timer: NodeJS.Timeout | null, buf: string[], bufBytes: number
+ * }} RetryRoom
+ */
+const writeMethods = defineMethods({
   // ---------- Tool-end metadata ----------
 
   /** Merge one ended-tool metadata entry: keep one record per toolCallId.
@@ -288,8 +295,12 @@ const writeMethods = {
 
   /** fsync the data directory for entry durability: file fsync covers data blocks only, not new/renamed/deleted entries.
    *  Best effort: Windows and some filesystems disallow directory fsync, so warn once and degrade without blocking writes
-   *  (checkpoint pointers have sha1/rev checks and fall back to full scan if lost). */
-  _fsyncDir(dir = this.dir, { strict = false, room = null } = {}) {
+   *  (checkpoint pointers have sha1/rev checks and fall back to full scan if lost).
+   *  @param {string} [dir]
+   *  @param {{strict?: boolean, room?: {_dirSyncUnsupported?: boolean} | null}} [options]
+   */
+  _fsyncDir(dir, { strict = false, room = null } = {}) {
+    if (dir === undefined) dir = this.dir;
     let fd;
     try {
       fd = fs.openSync(dir, "r");
@@ -604,12 +615,17 @@ const writeMethods = {
     this._retryBytes += room._retryCharge;
   },
 
-  // One timer per room. Neither a tool completion nor a snapshot read
-  // may restart the full write loop while a failed batch is waiting.
+  /**
+   * One timer per room. Neither a tool completion nor a snapshot read
+   * may restart the full write loop while a failed batch is waiting.
+   * @param {RetryRoom} room
+   * @returns {void}
+   */
   _retryLater(room, conflict = false) {
     if (this._budgetRetry(room) === false) return;
     const changed = !!room._writeConflict !== conflict;
     room._writeConflict = conflict;
+    this._retrying.add(room.id);
     room._writeFailures++;
     if (room._writeFailures === 1 || changed) this._notifyCapState(room);
     if (this._closing) return;
@@ -617,13 +633,15 @@ const writeMethods = {
     scheduleRetry(this, room, delay);
   },
 
+  /** @param {RetryRoom} room */
   _clearRetry(room) {
     this._retryBytes -= room._retryCharge;
     room._retryCharge = 0;
     room._syncPending = false;
-    clearTimeout(room.timer);
+    if (room.timer) clearTimeout(room.timer);
     room.timer = null;
     if (room._writeFailures) {
+      this._retrying.delete(room.id);
       room._writeFailures = 0;
       room._writeConflict = false;
       this._notifyCapState(room);
@@ -697,6 +715,9 @@ const writeMethods = {
     }
     // Retrying fsync must never append a second copy of page-cached data.
     if (room._syncPending || (sync && room._unsynced)) {
+      // A replay can leave an empty buffer awaiting its first fsync.
+      // Keep that obligation visible if a file check or fsync fails.
+      room._syncPending = true;
       try { prepareAppend(room, false); }
       catch (error) { return this._retryLater(room, error.code === "TRANSCRIPT_CHANGED"); }
       if (!this._fsyncFile(room.file, room._fileStamp)) return this._retryLater(room);
@@ -1453,16 +1474,23 @@ const writeMethods = {
     return removal.discover(this, new Set([roomId]), deviceId).has(roomId);
   },
 
+  /** @param {string} roomId */
   hasPendingWrites(roomId) {
     const room = this.rooms.get(roomId);
-    return !!(room && (room.buf.length || room._syncPending || room._indexing || room._journal?.length || room._writeFailures));
+    return !!(room && (room.buf.length || room._syncPending || room._unsynced || room._pendingPublish ||
+      room._indexing || room._journal?.length || room._writeFailures));
   },
 
   flushAll({ sync = true } = {}) {
     for (const room of this.rooms.values()) this._flush(room, { sync, force: true });
   },
 
-  /** Memory eviction: flush and drop rooms idle beyond maxIdleMs when keep(id) is false (files remain on disk). */
+  /**
+   * Flush and drop idle rooms from memory. Their files remain on disk.
+   * @param {number} maxIdleMs
+   * @param {(id: string) => boolean} [keep]
+   * @returns {number}
+   */
   evictIdle(maxIdleMs, keep = () => false) {
     const cutoff = Date.now() - maxIdleMs;
     let evicted = 0;
@@ -1621,6 +1649,6 @@ const writeMethods = {
     if (!snapshot) return { messages: [], truncated: false };
     return { messages: JSON.parse("[" + snapshot.items.join(",") + "]"), truncated: snapshot.truncated };
   },
-};
+});
 
 module.exports = writeMethods;

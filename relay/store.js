@@ -45,6 +45,7 @@ const {
   encodeCwdSegment,
   deviceSegment,
 } = require("./store/codec");
+const { installMethods } = require("./store/methods");
 const layoutMethods = require("./store/layout");
 const directories = require("./store/roomDirectory");
 const indexingMethods = require("./store/indexing");
@@ -52,23 +53,6 @@ const { StoreRooms, TranscriptBudget } = require("./store/pressure");
 const writeMethods = require("./store/writes");
 const { MigrationPages } = require("./store/migration");
 const { SourceChecks } = require("./store/sourceChecks");
-
-/** Install method maps onto a class prototype with ES-class-equivalent descriptors. */
-function installMethods(proto, ...methodMaps) {
-  for (const methods of methodMaps) {
-    for (const [name, fn] of Object.entries(methods)) {
-      if (Object.prototype.hasOwnProperty.call(proto, name)) {
-        throw new Error(`Duplicate RoomStore method: ${name}`);
-      }
-      Object.defineProperty(proto, name, {
-        value: fn,
-        writable: true,
-        enumerable: false,
-        configurable: true,
-      });
-    }
-  }
-}
 
 class RoomStore {
   /**
@@ -116,6 +100,7 @@ class RoomStore {
       : SEGMENT_MAX_BYTES;
     // Room locator: id -> {deviceId, cwd} | null, wired by Rooms.bindStore via setLocator;
     // when unset (unit tests / direct tool use), no grouping or migration occurs and files stay flat in this.dir.
+    /** @type {((id: string) => {deviceId?: string | null, cwd?: string | null} | null) | null} */
     this._locator = null;
     // room id -> pinned room directory (grouped dir or this.dir). Pinned for the process lifetime:
     // once a room's directory is chosen, a later cwd change does not move an active file (resolved fresh on restart).
@@ -146,14 +131,19 @@ class RoomStore {
     this.onCapState = typeof opts.onCapState === "function" ? opts.onCapState : null;
     // Shared budget for retry batches on a failed volume. A room's
     // pinned metadata is always retained so its generation remains valid.
-    this._retryMaxBytes = Number.isSafeInteger(opts.retryMaxBytes) && opts.retryMaxBytes > 0
+    this._retryMaxBytes = opts.retryMaxBytes !== undefined && Number.isSafeInteger(opts.retryMaxBytes) && opts.retryMaxBytes > 0
       ? opts.retryMaxBytes : 128 * 1024 * 1024;
     this._retryBytes = 0;
+    // A failed fsync can require a retry with zero bytes in memory.
+    /** @type {Set<string>} */
+    this._retrying = new Set();
     this._closing = false;
     this._closed = false;
+    /** @type {Promise<void> | null} */
     this._closePromise = null;
     this._prewarmScheduled = false;
     this._prewarmPending = 0;
+    /** @type {Array<() => void>} */
     this._prewarmWaiters = [];
     fs.mkdirSync(this.dir, { recursive: true });
     // Persisted stores perform one asynchronous startup walk for both
@@ -161,18 +151,21 @@ class RoomStore {
     if (this.persist) {
       this._prewarmScheduled = true;
       // Keep the constructor free of O(file) work: defer directory listing and chunked scanning to the event loop.
-      setImmediate(() => {
-        this._prewarmScheduled = false;
-        if (this._closing) return this._notifyPrewarm();
+      setImmediate(async () => {
+        const store = mounted(this);
+        store._prewarmScheduled = false;
+        if (store._closing) return store._notifyPrewarm();
         try {
-          this._prewarmAll();
+          await store._prewarmAll();
         } catch (prewarmError) {
-          console.warn("[store] failed to start constructor prewarm:", prewarmError.message);
-          this._notifyPrewarm();
+          console.warn("[store] failed to start constructor prewarm:", prewarmError instanceof Error ? prewarmError.message : "unknown error");
+          store._notifyPrewarm();
         }
       });
     }
   }
+
+  get retryingRooms() { return this._retrying.size; }
 
   // Only report sustained pressure once the current collection pass
   // completes. The personal diagnostics command needs a boolean only.
@@ -188,12 +181,13 @@ class RoomStore {
     return this._budget.settle();
   }
 
-  /** Reconsider an unsaved or active room when the writer or viewer leaves. */
+  /** Reconsider an unsaved or active room when the writer or viewer leaves. @param {string} id */
   releaseCache(id) {
     const room = this.rooms.get(id);
     if (room) this._budget.update(room);
   }
 
+  /** @param {string} id */
   releaseHints(id) {
     if (this.rooms.has(id) || this._prewarmed.has(id) || this._indexJobs.has(id)) return;
     this._roomDirs.delete(id);
@@ -212,27 +206,29 @@ class RoomStore {
   }
 
   async _drain() {
+    const store = mounted(this);
     const jobs = [...this._retiringIndexes];
     for (const [id, job] of this._indexJobs) {
       if (this.rooms.get(id)?._indexJob !== job) job.cancelled = true;
       jobs.push(job.promise);
     }
-    await Promise.all([...jobs, this.prewarmReady(), this.settleCache(), this.sources.close()]);
-    for (const id of this._prewarmed.keys()) this._dropPrewarmed(id);
+    await Promise.all([...jobs, store.prewarmReady(), this.settleCache(), this.sources.close()]);
+    for (const id of this._prewarmed.keys()) store._dropPrewarmed(id);
     let failed = 0;
     for (const room of this.rooms.values()) {
       clearTimeout(room.timer);
       room.timer = null;
       try {
-        this._flush(room, { sync: true, allowCheckpoint: false, force: true });
-        if (room.buf.length || room._syncPending || room._journal?.length || room._indexing) failed++;
+        store._flush(room, { sync: true, allowCheckpoint: false, force: true });
+        if (store.hasPendingWrites(room.id)) failed++;
       } catch { failed++; }
     }
     this._closed = true;
     if (failed) {
-      const error = new Error("Could not flush pending transcript data for " + failed + " room(s) before shutdown");
-      error.code = "STORE_UNFLUSHED";
-      throw error;
+      throw Object.assign(
+        new Error("Could not flush pending transcript data for " + failed + " room(s) before shutdown"),
+        { code: "STORE_UNFLUSHED" },
+      );
     }
     // Release heavy in-memory copies even when the caller keeps the
     // closed server object for metrics. Preserve failed writes on error.
@@ -248,8 +244,20 @@ class RoomStore {
 
 installMethods(RoomStore.prototype, layoutMethods, indexingMethods, writeMethods);
 
+// installMethods binds all three disjoint maps to each instance. Keep the
+// public constructor type in sync with those exact method definitions.
+/** @typedef {RoomStore} StoreState */
+/** @typedef {RoomStore & typeof layoutMethods & typeof indexingMethods & typeof writeMethods} Store */
+
+/** @param {RoomStore} instance */
+function mounted(instance) {
+  return /** @type {Store} */ (instance);
+}
+
+const BoundRoomStore = /** @type {new (...args: ConstructorParameters<typeof RoomStore>) => Store} */ (RoomStore);
+
 module.exports = {
-  RoomStore,
+  RoomStore: BoundRoomStore,
   hashOf,
   contentText,
   remoteEchoMatches,

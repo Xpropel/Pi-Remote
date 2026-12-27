@@ -1189,11 +1189,13 @@ test("return checks stay bounded when an entire volume disappears", async t => {
   }
   t.mock.timers.tick(2000);
   assert.equal(store._returnChecks, 8);
+  assert.equal(store.retryingRooms, items.length);
   for (const room of store.rooms.values()) fs.renameSync(room.file + ".held", room.file);
   await store.close();
   suspended.reject(Object.assign(new Error("unmounted"), { code: "ENOENT" }));
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(store._returnChecks, 0);
+  assert.equal(store.retryingRooms, 0);
   assert.equal(store._retryBytes, 0);
   const reader = open({ segmentMaxBytes: 0 });
   for (const key of items) assert.deepEqual(reader.recent(key).messages, [msg(1), msg(2)]);

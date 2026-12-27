@@ -539,6 +539,50 @@ test("UTF-8: failed append trim reserves the pinned metadata line and all JSONL 
   assert.equal(room.dropped, 1);
 });
 
+test("a rejected prewarm releases waiters and leaves on-demand storage usable", async t => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new RoomStore(dir, FAST);
+  t.after(() => store.close());
+  const attempt = t.mock.method(store, "_prewarmAll", async () => { throw new Error("volume unavailable"); });
+  await Promise.all([store.prewarmReady(), store.prewarmReady()]);
+  assert.equal(attempt.mock.callCount(), 1);
+  store.record("opened", end(user("hello")));
+  store.flushAll();
+  assert.equal(store.hasPendingWrites("opened"), false);
+  assertCleanJsonl(store._file("opened"), [1]);
+});
+
+test("storage outage: shutdown cannot confirm an unsynced replay when only fsync fails", async t => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new RoomStore(dir, FAST);
+  store.record("pending", end(user("write before close")));
+  store.flushAll({ sync: false });
+  const room = store.rooms.get("pending");
+  assert.equal(room.buf.length, 0);
+  assert.equal(room._unsynced, true);
+  assert.equal(store.hasPendingWrites("pending"), true);
+  const before = fs.readFileSync(room.file);
+  const failure = t.mock.method(store, "_fsyncFile", () => false);
+  await assert.rejects(store.close(), { code: "STORE_UNFLUSHED" });
+  assert.equal(failure.mock.callCount(), 1);
+  assert.equal(store.retryingRooms, 1);
+  assert.equal(room.timer, null);
+  assert.equal(store.rooms.get("pending"), room);
+  assert.deepEqual(fs.readFileSync(room.file), before);
+});
+
+test("storage outage: retry budget accepts only positive safe integer byte limits", async t => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  for (const value of [undefined, null, 0, -1, 12.5, "16", Number.MAX_SAFE_INTEGER + 1, Infinity, NaN, 4096]) {
+    const store = new RoomStore(dir, { ...FAST, retryMaxBytes: value });
+    assert.equal(store._retryMaxBytes, value === 4096 ? 4096 : 128 * 1024 * 1024);
+    await store.close();
+  }
+});
+
 test("storage outage: an fsync retry runs without another message and never appends the batch twice", async t => {
   const dir = tmpDir();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -550,12 +594,14 @@ test("storage outage: an fsync retry runs without another message and never appe
   store.flushAll();
   const room = store.rooms.get("r1");
   const before = store.capInfo("r1");
+  assert.equal(store.retryingRooms, 1);
   room.lastActivity = 0;
   const evicted = store.evictIdle(10);
   for (let i = 0; i < 80 && syncs < 2; i++) await new Promise(resolve => setTimeout(resolve, 40));
   assert.equal(evicted, 0);
   assert.equal(before?.writePending, true);
   assert.equal(syncs, 2);
+  assert.equal(store.retryingRooms, 0);
   assert.equal(store.capInfo("r1"), null);
   assertCleanJsonl(room.file, [1]);
   await store.close();
@@ -589,7 +635,9 @@ test("storage outage: reads and new writes obey backoff, explicit flush and rese
   store._appendBatch = () => ({ ok: false, writtenLines: 0 });
   store.record("r1", end(user("discard on reset")));
   store.flushAll();
+  assert.equal(store.retryingRooms, 1);
   assert.equal(store.reset("r1"), true);
+  assert.equal(store.retryingRooms, 0);
   assert.equal(room.timer, null);
   assert.equal(store.capInfo("r1"), null);
   assert.equal(store._retryBytes, 0);
