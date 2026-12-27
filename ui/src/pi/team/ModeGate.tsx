@@ -42,10 +42,16 @@ export function ModeGate({ initial, entry }: { initial: Mode; entry: ComponentTy
       } catch { /* the in-memory selection remains available */ }
     }
     setFromTeam(value === "personal")
-    show({ mode: value })
+    // The first login is already present. Returning to it should work
+    // even if the other module is blocked or still in flight.
+    if (value === initial) return show({ mode: value, entry })
+    const pending = { mode: value }
+    show(pending)
     const chunk = value === "personal" ? import("../PiApp") : import("./TeamApp")
-    void chunk.then(module => show(current => current.mode === value ? { mode: value, entry: module.default } : current))
-      .catch(() => show(current => current.mode === value ? { mode: value, failed: true } : current))
+    void chunk.then(
+      module => show(current => current === pending ? { mode: value, entry: module.default } : current),
+      () => show(current => current === pending ? { mode: value, failed: true } : current),
+    )
   }
   // Only one adapter mounts. Team mode cannot restore a remembered personal
   // login, subscribe to personal traffic or flush a personal outbox.
@@ -54,7 +60,10 @@ export function ModeGate({ initial, entry }: { initial: Mode; entry: ComponentTy
       <PiVariantBoundary key={mode}>
         {Active ? <Active /> : (
           <div className="pi-mode-loading">
-            {failed ? <LoadFailure /> : <span role="status">{t("Connecting…")}</span>}
+            <div className="pi-mode-switch">
+              <ModePicker />
+              {failed ? <LoadFailure /> : <span role="status">{t("Connecting…")}</span>}
+            </div>
           </div>
         )}
       </PiVariantBoundary>

@@ -78,6 +78,57 @@ test("a failure to fetch the conversation renderer leaves the login form and Tea
   expect(scripts.filter(path => /\/vendor-markdown-/.test(path))).toEqual([])
 })
 
+for (const teamFirst of [false, true]) {
+  const target = teamFirst ? "Personal" : "Team"
+  test("an unavailable " + target + " module leaves the original login reachable", async ({ page }) => {
+    const { connections } = watchEntries(page)
+    const chunk = teamFirst ? /\/assets\/PiApp-.*\.js$/ : /\/assets\/TeamApp-.*\.js$/
+    await page.route(chunk, route => route.abort("internetdisconnected"))
+    await page.goto(teamFirst ? "/?team=1" : "/")
+    const label = teamFirst ? "Member login key" : "Viewer token"
+    const field = page.getByLabel(label, { exact: true })
+    await expect(field).toBeVisible()
+    await page.getByRole("button", { name: target, exact: true }).click()
+    await expect(page.getByRole("alert")).toContainText("This view couldn’t load")
+    await expect(field).toHaveCount(0)
+    const previous = page.getByRole("button", { name: teamFirst ? "Team" : "Personal", exact: true })
+    await expect(previous).toBeVisible()
+    await previous.click()
+    await expect(field).toBeEnabled()
+    expect(new URL(page.url()).searchParams.get("team")).toBe(teamFirst ? "1" : null)
+    expect(connections).toEqual([])
+  })
+}
+
+test("a late Team module cannot take over a later personal login", async ({ page }) => {
+  const chunk = /\/assets\/TeamApp-.*\.js$/
+  const hold = Promise.withResolvers<void>()
+  await page.route(chunk, async route => {
+    await hold.promise
+    await route.continue()
+  })
+  await page.goto("/")
+  const download = page.waitForRequest(chunk)
+  await page.getByRole("button", { name: "Team", exact: true }).click()
+  const request = await download
+  const field = page.getByLabel("Viewer token", { exact: true })
+  try {
+    await expect(field).toHaveCount(0)
+    const personal = page.getByRole("button", { name: "Personal", exact: true })
+    await expect(personal).toBeVisible()
+    await personal.click()
+    await field.fill("current-entry")
+  } finally {
+    hold.resolve()
+  }
+  await (await request.response())?.finished()
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  await expect(field).toHaveValue("current-entry")
+  await expect(page.getByLabel("Member login key", { exact: true })).toHaveCount(0)
+  await page.getByRole("button", { name: "Team", exact: true }).click()
+  await expect(page.getByLabel("Member login key", { exact: true })).toBeVisible()
+})
+
 test("an unavailable scanner leaves typed credentials and manual sign-in intact", async ({ page }) => {
   const { scripts } = watchEntries(page)
   const attempts: string[] = []

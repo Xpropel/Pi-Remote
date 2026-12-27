@@ -29,6 +29,8 @@
 }
 .pi-mode-picker button:hover { color: var(--cw-text); }
 .pi-mode-loading { display: grid; height: 100dvh; place-content: center; }
+.pi-mode-switch { width: min(360px, 100vw); padding: 16px; overflow: auto; text-align: center; }
+.pi-mode-switch .pi-mode-picker { margin: 0 0 16px; }
 @media (max-width: 767px) {
   .pi-mode-picker button { min-height: 44px; }
 }
