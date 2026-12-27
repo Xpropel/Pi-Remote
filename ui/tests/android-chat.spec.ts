@@ -73,9 +73,9 @@ async function connectToList(
   return {
     sends,
     close: () => { closed = true; return connection.close() },
-    replaceHistory: (content: string) => connection.send(JSON.stringify({
+    replaceHistory: (content: string | object[]) => connection.send(JSON.stringify({
       type: "snapshot", room: "weekly", rev: "replacement", seq: 0, busy: false,
-      messages: [{ role: "assistant", content, timestamp: Date.now() }],
+      messages: Array.isArray(content) ? content : [{ role: "assistant", content, timestamp: Date.now() }],
     })),
     event: (event: object) => connection.send(JSON.stringify({ type: "room_event", room: "weekly", rev: "initial", seq: ++seq, event })),
   }
@@ -179,6 +179,37 @@ test("a fresh running turn and reconnect countdown start at the actual time afte
   await page.clock.setFixedTime(timestamp + 631_000)
   await expect(status).toHaveAttribute("data-pi-status-line", "offline")
   await expect(status.getByRole("link", { name: "Reconnect now" })).toBeVisible()
+})
+
+test("a replacement history cannot inherit the last live thinking duration from the same slot", async ({ page }) => {
+  const stamp = Date.now()
+  await page.clock.setFixedTime(stamp)
+  const host = await connectToList(page, "light", true, "list", historyFixture(1, 1))
+  await page.locator('[data-pi-row-key="weekly"]').first().click()
+  await expect(page.getByText("Record 0", { exact: true })).toBeVisible()
+  host.event({ type: "agent_start" })
+  host.event({ type: "message_start", message: { role: "assistant", timestamp: stamp, content: [] } })
+  host.event({ type: "message_update", assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } })
+  host.event({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "Current progress" } })
+  const thought = page.locator(scroller + ' [data-pi-part="thinking"]')
+  await expect(thought).toBeVisible()
+  await page.clock.setFixedTime(stamp + 5000)
+  await expect(thought.locator(".pi-tabular")).toHaveText("5s")
+  const answer = (text: string, timestamp: number) => ({
+    role: "assistant", timestamp, stopReason: "stop",
+    content: [{ type: "thinking", thinking: text + " progress" }, { type: "text", text }],
+  })
+  host.event({ type: "message_end", message: answer("Current", stamp) })
+  host.event({ type: "agent_end" })
+  await expect(thought).toContainText("5s")
+  await expect(page.getByText("Current", { exact: true })).toBeVisible()
+  host.replaceHistory([
+    { role: "user", content: "Another branch", timestamp: stamp - 31000 },
+    answer("Restored", stamp - 30000),
+  ])
+  await expect(page.getByText("Restored", { exact: true })).toBeVisible()
+  await expect(thought).toContainText("Thought")
+  await expect(thought).not.toContainText("5s")
 })
 
 test("returning to the command log catches up a running timer and a finished result stays fixed", async ({ page }) => {

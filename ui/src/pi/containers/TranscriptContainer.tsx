@@ -107,17 +107,20 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
   // Live thinking duration tracking: after snapshot settles, inspect the active trailing thinking block on transcript changes (adjust state during render per React docs;
   // reads 1s clock from useNow, error <= 1s, matching whole-second "Thought Ns" display)
   const snapshotPending = relay.snapshotPending
-  const [clock, setClock] = useState<{ room: string; items: readonly Item[] | null; clock: PiThinkingClock }>(() => ({
-    room: owner,
-    items: null,
-    clock: EMPTY_THINKING_CLOCK,
-  }))
-  if (!snapshotPending && (clock.items !== liveItems || clock.room !== owner)) {
-    const base = clock.room === owner ? clock.clock : EMPTY_THINKING_CLOCK
-    setClock({ room: owner, items: liveItems, clock: observeThinking(base, liveItems, now) })
+  // A full snapshot can replace every entry while retaining the room.
+  // Its item keys start over, so timings belong to the reading generation.
+  const sessionKey = JSON.stringify([owner, relay.history.generation, relay.historyEpoch])
+  const evicted = historyDroppedOf(relay.transcript)
+  const [clock, setClock] = useState<{ session: string; items: readonly Item[] | null; evicted: number; value: PiThinkingClock }>(
+    () => ({ session: sessionKey, items: null, evicted, value: EMPTY_THINKING_CLOCK }),
+  )
+  const timing = clock.session === sessionKey ? clock.value : EMPTY_THINKING_CLOCK
+  if (!snapshotPending && (clock.items !== liveItems || clock.session !== sessionKey)) {
+    setClock({ session: sessionKey, items: liveItems, evicted,
+      value: observeThinking(timing, liveItems, now, evicted !== clock.evicted) })
   }
-  const observed = clock.room === owner ? clock.clock.done : EMPTY_THINKING_CLOCK.done
-  const thinkingSince = clock.room === owner ? clock.clock.open : EMPTY_THINKING_CLOCK.open
+  const observed = timing.done
+  const thinkingSince = timing.open
   // Append unsent messages from page outbox at stream tail (P5.6, §1.12: gray "Waiting to reconnect" under card; replaced by same-cid bubble on replay)
   const outbox = relay.outbox
   const outboxItems = useMemo(() => outboxItemsOf(outbox, liveItems), [outbox, liveItems])
@@ -377,7 +380,6 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
     ui.view === "session" && !ui.deviceHub && !ui.paletteOpen && !ui.dialog && !ui.sheet && !ui.menu && !ui.blockedBy &&
     (!storage?.deviceId || !relay.inbox.some(row => row.roomId === roomId && row.subkind === "turn" &&
       row.deviceId && row.deviceId !== storage.deviceId)))
-  const evicted = historyDroppedOf(relay.transcript)
   const history = lazy || !roomId || relay.history.room !== roomId ? undefined : {
     history: evicted && relay.history.status === "done"
       ? { ...relay.history, status: "more" as const, truncated: true } : relay.history,
@@ -455,7 +457,7 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
         variant={variant}
         density={ui.prefs.density}
         now={now}
-        sessionKey={JSON.stringify([owner, relay.history.generation, relay.historyEpoch])}
+        sessionKey={sessionKey}
         evicted={evicted}
         onDetached={showPinned}
         topLine={topLine}

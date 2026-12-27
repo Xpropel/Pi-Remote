@@ -195,6 +195,20 @@ describe("model/transcriptView.ts: transcript -> PiTranscript", () => {
     const quick = observeThinking(observeThinking(base, items1, 20_000), thinking(true, [{ kind: "text", text: "answer" }]), 20_000)
     assert.equal(quick.done.get("a1:0"), 1)
   })
+  test("evicting old history forgets only its thinking observations", () => {
+    const clock = {
+      started: true, open: new Map([["current:0", 1000]]), done: new Map([["past:0", 70], ["kept:0", 80]]),
+      skip: new Set(["past:1"]),
+    }
+    const rows = ["kept", "current"].map(key => ({
+      kind: "assistant", key, live: key === "current", blocks: [{ kind: "thinking", text: key }],
+    }))
+    const next = observeThinking(clock, rows, 2000, true)
+    assert.deepEqual([...next.done], [["kept:0", 80]])
+    assert.equal(next.skip.size, 0)
+    assert.equal(next.open.get("current:0"), 1000)
+    assert.equal(clock.done.size, 2)
+  })
   test("historyTopLineOf handles more / loading / error / done for matching room only", () => {
     const h = (status, truncated = true) => ({ room: "r-s6", status, error: "", truncated })
     assert.deepEqual(historyTopLineOf(h("error"), "r-s6"), { text: "Failed to load earlier messages", action: "load-earlier", actionText: "Retry" })

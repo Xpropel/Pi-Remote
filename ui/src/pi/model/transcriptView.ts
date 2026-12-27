@@ -267,11 +267,30 @@ function liveThinkingKeys(items: readonly Item[]): Set<string> {
   return live
 }
 
+/** Once the bounded history drops old messages, release their timers too. */
+function retainThinking(clock: PiThinkingClock, items: readonly Item[]): PiThinkingClock {
+  if (!clock.open.size && !clock.done.size && !clock.skip.size) return clock
+  const kept = new Set<string>()
+  for (const item of items) {
+    if (item.kind !== "assistant") continue
+    item.blocks.forEach((block, index) => {
+      if (block.kind === "thinking") kept.add(thinkingKey(item.key, index))
+    })
+  }
+  return {
+    started: clock.started,
+    open: new Map([...clock.open].filter(([key]) => kept.has(key))),
+    done: new Map([...clock.done].filter(([key]) => kept.has(key))),
+    skip: new Set([...clock.skip].filter(key => kept.has(key))),
+  }
+}
+
 /**
  * Call on every transcript change (after initial snapshot lands): an active tail thinking block appearing marks start, leaving marks end,
  * and duration = delta between calls. Returns the same reference when unchanged.
  */
-export function observeThinking(clock: PiThinkingClock, items: readonly Item[], now: number): PiThinkingClock {
+export function observeThinking(clock: PiThinkingClock, items: readonly Item[], now: number, historyTrimmed = false): PiThinkingClock {
+  if (historyTrimmed) clock = retainThinking(clock, items)
   const live = liveThinkingKeys(items)
   if (!clock.started) return { open: new Map(), done: new Map(), skip: live, started: true }
   let open: Map<string, number> | null = null
