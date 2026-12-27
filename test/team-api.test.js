@@ -1506,6 +1506,46 @@ test("message search reads short rows together and never loads a body beyond the
   } finally { db.close(); }
 });
 
+test("refreshing a full page of older activity checks its continuation without rescanning newer noise", t => {
+  const setup = seed(t, 1);
+  const db = openTeam(setup.dir);
+  try {
+    const store = new TeamStore(db);
+    const actor = store.session(store.login({ key: setup.first.key }).session);
+    const query = { q: "Notes" };
+    const read = (options = {}) => store.auditPage(actor, { ...query, ...options });
+    const publish = () => db.audit(null, "publish_files", setup.projectId);
+    const other = count => {
+      for (let n = 0; n < count; n++) db.audit(actor.id, "dispatch", setup.thread(n + 1));
+    };
+    db.write(() => {
+      for (let n = 0; n < 42; n++) publish();
+      other(1000);
+    });
+    const first = read();
+    assert.equal(first.items.length, 40);
+    assert(first.page.next);
+    const reads = t.mock.method(db, "all");
+    assert.deepEqual(read(), first);
+    const [sql, ...args] = reads.mock.calls.at(-1).arguments;
+    const plan = db.db.prepare("EXPLAIN QUERY PLAN " + sql).all(...args);
+    assert(plan.some(row => row.detail.includes("SEARCH a USING INTEGER PRIMARY KEY")));
+    assert(!JSON.stringify([...store.auditWindows]).includes(query.q));
+
+    // The old boundary must survive a refresh, then move by one when a
+    // matching event arrives. Paging still reads the full filtered set.
+    db.write(() => { other(3); publish(); });
+    const latest = read();
+    assert.deepEqual(latest.items.slice(1), first.items.slice(0, -1));
+    assert.deepEqual(read(), latest);
+    const earlier = read({ before: latest.page.next });
+    assert.deepEqual(earlier.items[0], first.items.at(-1));
+    assert.deepEqual(read({ after: earlier.page.previous }), latest);
+    db.write(() => other(550));
+    assert.deepEqual(read(), latest);
+  } finally { db.close(); }
+});
+
 test("sparse activity filters belong to a live administrator and the current directory, never the database file", t => {
   const { cleanupTeam } = require("../team/cleanup");
   const { readFileSync } = require("node:fs");

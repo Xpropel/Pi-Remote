@@ -328,7 +328,7 @@ class Membership {
     // numbers and new entries under the same filter and current authority.
     // The key binds the filter to a login and directory version. Keep no
     // names, search terms or display rows. Ignore uncommitted snapshots.
-    let key, head, narrow = "";
+    let key, head, extra, narrow = "";
     if (!query.before && !query.after && filter.sql && !filter.exact && !this.db.db.isTransaction) {
       const { version, latest } = this.db.one(
         "SELECT version,(SELECT coalesce(max(seq),0) FROM audit) AS latest FROM team WHERE singleton=1");
@@ -342,6 +342,7 @@ class Membership {
     }
     const result = page(this.db, actor, query, {
       kind: "audit", target: query.labels, prefix: filter.prefix,
+      onExtra: row => { extra = row.seq; },
       fields: `a.seq,a.created,a.action,a.target,a.version,m.name AS actor,
         coalesce(person.name,p.name) AS targetName,related.name AS relatedMember,a.request_id AS requestId`,
       source: `FROM audit a LEFT JOIN members m ON a.actor=m.id LEFT JOIN members person ON person.id=a.target
@@ -350,9 +351,13 @@ class Membership {
     });
     if (key) {
       this.auditWindows.delete(key);
-      if (!result.page.next) {
+      // Keep one lookahead sequence to prove there is another page even
+      // when no new event matches. Dense pages are cheap to read directly.
+      if (!extra || head - extra > AUDIT_DELTA) {
+        const rows = result.items.map(row => row.seq);
+        if (extra) rows.push(extra);
         if (this.auditWindows.size >= AUDIT_WINDOWS) this.auditWindows.delete(this.auditWindows.keys().next().value);
-        this.auditWindows.set(key, { head, rows: JSON.stringify(result.items.map(row => row.seq)) });
+        this.auditWindows.set(key, { head, rows: JSON.stringify(rows) });
       }
     }
     return result;

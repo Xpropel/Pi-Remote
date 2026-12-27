@@ -32,7 +32,7 @@ function decode(token, scope, keys) {
 
 // All SQL fragments are defined by the repository. Cursors and search text
 // are bound parameters. The boundary row may have moved or been deleted.
-function page(db, actor, query, { kind, target, fields, source, args, prefix = "" }) {
+function page(db, actor, query, { kind, target, fields, source, args, prefix = "", onExtra }) {
   const { before, after, q } = query;
   const keys = order[kind];
   const scope = digest(JSON.stringify([kind, actor.id, actor.revision, target, q])).slice(0, 24);
@@ -52,7 +52,10 @@ function page(db, actor, query, { kind, target, fields, source, args, prefix = "
     (boundary ? predicate(!!after) : "") + " ORDER BY " + sort + " LIMIT ?",
     ...args, ...pivot, limits.page + 1);
   const more = rows.length > limits.page;
-  if (more) rows.pop();
+  if (more) {
+    const extra = rows.pop();
+    onExtra?.(extra);
+  }
   if (after) rows.reverse();
   const first = rows[0], last = rows.at(-1);
   const exists = (row, newer) => row && db.one(prefix + "SELECT 1 " + source + predicate(newer) + " LIMIT 1",
