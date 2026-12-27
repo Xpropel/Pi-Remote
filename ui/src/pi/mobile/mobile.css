@@ -1327,7 +1327,10 @@
   text-overflow: ellipsis;
   font-size: calc(15px + var(--pm-fs));
 }
-.pm-drawer-session {
+.pm-drawer-sessions {
+  display: flex;
+  flex-direction: column;
+  row-gap: 1px;
   margin-top: 1px;
 }
 .pm-drawer-session-btn {

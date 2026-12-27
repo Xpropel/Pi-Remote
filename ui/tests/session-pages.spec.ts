@@ -727,6 +727,38 @@ test("phone list requests only the chosen live room, then restores it on reload"
   }
 })
 
+test("an expanded phone drawer keeps all 259 sessions reachable without mounting the full catalog", async ({ page }) => {
+  const host = await mobileLanding(page, "drawer")
+  try {
+    await page.emulateMedia({ reducedMotion: "reduce" })
+    await host.live("session-00000")
+    await host.login()
+    await page.locator('[data-pi-row-key="session-00000"]').first().click()
+    await page.getByRole("button", { name: /Open sidebar/ }).click()
+    const scroll = page.locator(".pm-drawer-scroll")
+    const more = scroll.locator("[data-load-older-sessions]")
+    await more.click()
+    await expect(more).toContainText("200 / 259")
+    await more.click()
+    await expect(more).toHaveCount(0)
+    await scroll.evaluate(el => { el.scrollTop = 0 })
+    const row = scroll.locator('[data-pi-row-key="session-00005"]')
+    await row.focus()
+    expect(await scroll.locator("[data-pi-row-key]").count()).toBeLessThan(90)
+    await scroll.evaluate(el => { el.scrollTop = el.scrollHeight })
+    await expect(scroll.locator('[data-pi-row-key="session-00250"]')).toBeInViewport()
+    await expect(row).toBeFocused()
+    await page.setViewportSize({ width: 425, height: 712 })
+    await visitRows(page, ".pm-drawer-scroll", 259)
+    await expect(row).toBeFocused()
+    expect(host.subscriptions).toEqual(["session-00000"])
+    expect(host.previews).toEqual([])
+  } finally {
+    await page.close()
+    await host.close()
+  }
+})
+
 test("a phone link to a later history page performs one scoped lookup", async ({ page }) => {
   const host = await mobileLanding(page)
   try {

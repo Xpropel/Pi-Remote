@@ -1,4 +1,5 @@
 import { OlderSessions } from "../sidebar/components/OlderSessions"
+import { SessionRows, type RowPosition } from "../sidebar/components/SessionRows"
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { PI_SIDEBAR_COPY, type PiSidebarSession } from "../sidebar/types.ts"
 import { usePiMotion } from "../hooks/useReducedMotion.ts"
@@ -137,6 +138,7 @@ export function MobileDrawerNav({
       previous?.focus?.()
     }
   }, [interactive])
+  if (phase === "closed") return null
   const pinnedGroup = data.groups.find((group) => group.kind === "pinned")
   const workspaceGroups = data.groups.filter((group) => group.kind !== "pinned" && group.kind !== "archive")
   const showInbox = typeof data.inboxCount === "number" && !!actions.openInbox
@@ -145,7 +147,10 @@ export function MobileDrawerNav({
     onOpenSession(sessionKey)
     beginClose()
   }
-  if (phase === "closed") return null
+  const renderRow = (session: PiSidebarSession, position?: RowPosition) => (
+    <DrawerSessionRow key={session.key} session={session} position={position}
+      menuOpen={preview?.session.key === session.key} onOpen={pick} onLongPress={openPreview} />
+  )
   return (
     <div className="pm-drawer-layer" data-pi-mobile-mode={mode} data-pi-mobile-surface="P11-MOB-02" data-closing={phase === "closing" ? "" : undefined}>
       <button type="button" className="pm-drawer-mask" data-pi-mobile-drawer-close="" aria-label={t("Close sidebar")} onClick={beginClose} />
@@ -238,9 +243,7 @@ export function MobileDrawerNav({
                 <IconPin size={14} />
                 <span>{pinnedGroup.label}</span>
               </div>
-              {pinnedGroup.sessions.map((session) => (
-                <DrawerSessionRow key={session.key} session={session} selected={session.selected} onOpen={pick} onLongPress={openPreview} />
-              ))}
+              <SessionRows className="pm-drawer-sessions" sessions={pinnedGroup.sessions} render={renderRow} />
             </section>
           ) : null}
           <section className="pm-drawer-section" aria-label={archiveView ? t("Archived") : t("Workspace")}>
@@ -267,11 +270,9 @@ export function MobileDrawerNav({
                     <span className="pm-workspace-name">{group.label}</span>
                     {tone !== "idle" ? <span className="pm-group-tone" data-tone={tone} role="img" aria-label={MOBILE_GROUP_TONE_LABEL[tone]} /> : null}
                   </button>
-                  {!group.collapsed
-                    ? group.sessions.map((session) => (
-                        <DrawerSessionRow key={session.key} session={session} selected={session.selected} onOpen={pick} onLongPress={openPreview} />
-                      ))
-                    : null}
+                  {!group.collapsed && group.sessions.length > 0 ? (
+                    <SessionRows className="pm-drawer-sessions" sessions={group.sessions} render={renderRow} />
+                  ) : null}
                   {/* D-3: rows past the per-group cap need a visible way in. */}
                   {!group.collapsed && actions.toggleExpanded && group.more != null && group.more > 0 ? (
                     <button type="button" className="pm-group-more" onClick={() => actions.toggleExpanded?.(group.id)}>{t("More ")}{group.more}
@@ -345,12 +346,14 @@ const DRAWER_LONG_PRESS_SLOP = 10
 
 function DrawerSessionRow({
   session,
-  selected,
+  position,
+  menuOpen,
   onOpen,
   onLongPress,
 }: {
   session: PiSidebarSession
-  selected: boolean
+  position?: RowPosition
+  menuOpen: boolean
   onOpen: (sessionKey: string) => void
   onLongPress: (session: PiSidebarSession, rect?: DOMRect) => void
 }) {
@@ -373,12 +376,13 @@ function DrawerSessionRow({
   }
   useEffect(() => clearTimer, [])
   return (
-    <div className="pm-drawer-session">
+    <div {...position} className="pm-drawer-session">
       <button
         type="button"
         className="pm-drawer-session-btn"
         data-pi-row-key={session.id}
-        data-selected={selected ? "" : undefined}
+        data-selected={session.selected ? "" : undefined}
+        data-menu-open={menuOpen ? "" : undefined}
         aria-haspopup="dialog"
         aria-label={tpl`${session.title}${session.dateTimeLabel ? ` · ${session.dateTimeLabel}` : ""} (long-press or press Shift+F10 to open the action card)`}
         onClick={() => onOpen(session.key)}

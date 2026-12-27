@@ -30,7 +30,7 @@ export function SessionRows({ className, sessions, render, children }: Props) {
   useLayoutEffect(() => {
     if (!windowed) return
     const root = host.current
-    const scroll = root?.closest<HTMLElement>(".sb-scroll,.pm-home-scroll")
+    const scroll = root?.closest<HTMLElement>(".sb-scroll,.pm-home-scroll,.pm-drawer-scroll")
     const first = root?.querySelector<HTMLElement>("[data-session-index]")
     if (!root || !first || !scroll) return
 
@@ -71,7 +71,7 @@ export function SessionRows({ className, sessions, render, children }: Props) {
     const observer = typeof ResizeObserver === "function" ? new ResizeObserver(measure) : null
     observer?.observe(scroll)
     observer?.observe(first)
-    const layout = root.closest(".sb-sections,.pm-home-folders")
+    const layout = root.closest(".sb-sections,.pm-home-folders,.pm-drawer-section")
     if (layout) observer?.observe(layout)
     if (!observer) window.addEventListener("resize", measure)
     return () => {
