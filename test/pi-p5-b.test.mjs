@@ -126,6 +126,29 @@ describe("model/transcriptView.ts: transcript -> PiTranscript", () => {
     assert.equal(items[1].blocks[0].observedMs, 6 * S)
     assert.equal(piItemsOf(CONVO_DONE)[1].blocks[0].observedMs, undefined)
   })
+  test("a live tail leaves earlier patch and thinking cards stable without reusing another reading", () => {
+    const patch = { kind: "tool", name: "edit", id: "e", patch: "@@ -1 +1 @@\n-before\n+after" }
+    const item = { kind: "assistant", key: "a1", blocks: [{ kind: "thinking", text: "working" }, patch] }
+    const key = thinkingKey(item.key, 0)
+    const observed = new Map([[key, 1500]])
+    const [first] = piItemsOf([item], observed)
+    const [again] = piItemsOf([item, { kind: "assistant", key: "a2", live: true, blocks: [] }],
+      new Map([[key, 1500], ["a2:0", 5]]))
+    assert.equal(again, first)
+    assert.equal(again.blocks[1].details.patch, patch.patch)
+    observed.set(key, 2300)
+    const [changed] = piItemsOf([item], observed)
+    assert.notEqual(changed, first)
+    assert.equal(changed.blocks[0].observedMs, 2300)
+    assert.equal(first.blocks[0].observedMs, 1500)
+    const [restored] = piItemsOf([item])
+    assert.equal(restored.blocks[0].observedMs, undefined)
+    assert.equal(piItemsOf([item])[0], restored)
+    const [other] = piItemsOf([{ ...item, blocks: [{ ...patch, patch: "other file" }] }])
+    assert.equal(other.blocks[0].details.patch, "other file")
+    assert.equal(item.blocks[1].details, undefined)
+    assert.equal(item.blocks[0].observedMs, undefined)
+  })
   test("runningOf starts at last user message; hides line while waiting for user approval", () => {
     assert.equal(turnStartOf(R1_STREAMING_ITEMS), MOCK_NOW - 42 * S)
     assert.deepEqual(runningOf(R1_STREAMING_ITEMS, true, false), { since: MOCK_NOW - 42 * S, line: true })

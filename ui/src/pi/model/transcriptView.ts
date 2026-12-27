@@ -13,7 +13,7 @@ import { turnErrorOf } from "./turnError.ts"
 import { agentIsActive, type AgentEntry } from "../../chat/capsules/workingModel.ts"
 import { abortedToolResult } from "../../chat/capsules/terminalModel.ts"
 import { assistantMarkdown } from "../../conversation/messageActionsModel.ts"
-import type { PiItem, PiSubagent, PiUserItem } from "../../components/pi/shared/types.ts"
+import type { PiAssistantItem, PiBlock, PiItem, PiSubagent, PiUserItem } from "../../components/pi/shared/types.ts"
 import type { OutboxEntry } from "./outbox.ts"
 import { translate as __piT, tpl } from "../../i18n/index.ts"
 
@@ -30,6 +30,15 @@ export function thinkingKey(itemKey: string, index: number): string {
   return `${itemKey}:${index}`
 }
 
+// An immutable relay item can outlive thousands of tail updates. Reuse
+// its UI row without retaining the room or any previous timing maps.
+const projected = new WeakMap<Item, PiAssistantItem>()
+
+function observedDuration(observed: ReadonlyMap<string, number> | null | undefined, key: string, index: number) {
+  const ms = observed?.get(thinkingKey(key, index))
+  return typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? ms : undefined
+}
+
 /**
  * relay items -> PiTranscript items: copy tool patch into details.patch; attach observed thinking duration.
  * Unchanged items keep their original reference for cheap equality checks.
@@ -39,22 +48,29 @@ export function piItemsOf(items: readonly Item[], observedMs?: ReadonlyMap<strin
     // Compaction summary receipt uses design D19 "Context compacted" (relay transcript keeps legacy "Earlier conversation collapsed"; branch summaries unchanged)
     if (item.kind === "summary") return item.title === __piT("Earlier conversation collapsed") ? { ...item, title: __piT("Context compacted") } : item
     if (item.kind !== "assistant") return item
-    let changed = false
-    const blocks = item.blocks.map((block, index) => {
+    const previous = projected.get(item)
+    if (previous && previous.blocks.every((block, index) =>
+      block.kind !== "thinking" || block.observedMs === observedDuration(observedMs, item.key, index)
+    )) return previous
+
+    let blocks: PiBlock[] | undefined
+    for (let i = 0; i < item.blocks.length; i++) {
+      const block = item.blocks[i]
       if (block.kind === "tool" && typeof block.patch === "string" && block.patch) {
-        changed = true
-        return { ...block, details: { patch: block.patch } }
-      }
-      if (block.kind === "thinking") {
-        const ms = observedMs?.get(thinkingKey(item.key, index))
-        if (typeof ms === "number" && Number.isFinite(ms) && ms > 0) {
-          changed = true
-          return { ...block, observedMs: ms }
+        blocks ??= item.blocks.slice()
+        blocks[i] = { ...block, details: { patch: block.patch } }
+      } else if (block.kind === "thinking") {
+        const ms = observedDuration(observedMs, item.key, i)
+        if (ms !== undefined) {
+          blocks ??= item.blocks.slice()
+          blocks[i] = { ...block, observedMs: ms }
         }
       }
-      return block
-    })
-    return changed ? { ...item, blocks } : item
+    }
+    if (!blocks) return item
+    const view = { ...item, blocks }
+    projected.set(item, view)
+    return view
   })
 }
 
