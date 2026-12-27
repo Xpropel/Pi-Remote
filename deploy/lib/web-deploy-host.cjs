@@ -236,11 +236,12 @@ function receipts(file) {
     if (!info.isFile() || info.nlink !== 1n || info.size > 1024) return null;
     const bytes = fs.readFileSync(file);
     const data = JSON.parse(bytes);
-    if (data?.format === receiptFormat && Object.keys(data).length === 2 && Array.isArray(data.sites) && data.sites.length <= 2 &&
+    if (data?.format === receiptFormat && Object.keys(data).length === 2 && Array.isArray(data.sites) &&
+        data.sites.length >= 1 && data.sites.length <= 2 &&
         data.sites.every(pair => Array.isArray(pair) && pair.length === 2 && pair.every(item => typeof item === "string") &&
           /^\d+:\d+$/.test(pair[0]) && /^[a-f0-9]{64}$/.test(pair[1]))) {
       const known = new Map(data.sites);
-      if (known.size === data.sites.length) return { bytes, known };
+      if (known.size === data.sites.length) return { bytes, known, previousHash: data.sites[1]?.[1] };
     }
   } catch {}
   return null;
@@ -385,7 +386,9 @@ async function publish(app, work, action, verifyLive) {
     // Only an absent file is a legacy installation. An unreadable
     // receipt cannot establish whether the saved build was modified.
     if (!history) fail("Cannot verify the viewer receipt. Restore .pi-remote-web.json before rollback.");
-    const known = history.known.get(previous);
+    // A restored copy can have a new directory identity. The second
+    // entry still records the expected bytes and modes of web.prev.
+    const known = history.known.get(previous) ?? history.previousHash;
     if (known && fingerprint(loc.previous) !== known) {
       fail("The previous viewer was modified or damaged. Both copies were kept. Check web.prev before retrying.");
     }

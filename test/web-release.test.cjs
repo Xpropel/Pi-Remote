@@ -405,11 +405,25 @@ test("rollback declines a changed lazy chunk even if the previous site still has
   const previous = path.join(app, "web.prev/assets/lazy-123456.js");
   const original = fs.readFileSync(previous);
   fs.writeFileSync(previous, "X".repeat(original.length));
-  const failed = localRelease(box, "rollback");
-  assert.notEqual(failed.status, 0);
-  assert.match(failed.stderr, /modified or damaged/);
-  assert.equal(read("web/verify.html"), "Check 654321");
-  assert.equal(read("web.prev/assets/lazy-123456.js"), "X".repeat(original.length));
+  function rejectDamagedBuild() {
+    const failed = localRelease(box, "rollback");
+    assert.notEqual(failed.status, 0);
+    assert.match(failed.stderr, /modified or damaged/);
+    assert.equal(read("web/verify.html"), "Check 654321");
+    assert.equal(read("web.prev/assets/lazy-123456.js"), "X".repeat(original.length));
+  }
+  rejectDamagedBuild();
+  // Restoring the backup from a copy changes its directory identity.
+  // The recorded build must still match before the site can go live.
+  const prior = path.join(app, "web.prev");
+  const saved = path.join(app, "saved");
+  fs.renameSync(prior, saved);
+  fs.cpSync(saved, prior, { recursive: true, preserveTimestamps: true });
+  // Node 22 can create copied directories with a more restrictive mode.
+  for (const name of ["", "assets"]) {
+    fs.chmodSync(path.join(prior, name), fs.statSync(path.join(saved, name)).mode & 0o777);
+  }
+  rejectDamagedBuild();
   fs.unlinkSync(previous);
   fs.writeFileSync(previous, original, { mode: 0o644 });
   fs.chmodSync(previous, 0o644);
@@ -433,7 +447,8 @@ test("an unreadable deployment receipt cannot silently turn a recorded rollback 
   const partial = saved.subarray(0, saved.length - 1);
   const duplicate = JSON.parse(saved);
   duplicate.sites[1] = duplicate.sites[0];
-  for (const damaged of [partial, Buffer.from(JSON.stringify(duplicate))]) {
+  const empty = { ...JSON.parse(saved), sites: [] };
+  for (const damaged of [partial, Buffer.from(JSON.stringify(duplicate)), Buffer.from(JSON.stringify(empty))]) {
     fs.writeFileSync(receipt, damaged);
     const result = localRelease(box, "rollback");
     assert.notEqual(result.status, 0);
