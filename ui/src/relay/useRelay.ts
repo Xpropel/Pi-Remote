@@ -11,7 +11,8 @@ import type { ContentRequest } from "./data/contentSearch.ts"
 import { incompleteHistoryText, rosterLimitText } from "./flowNotice"
 import { createRoomTraffic } from "./roomTraffic"
 import { CommandChannel, payloadLimitMessage, type CodedError } from "./commands"
-import { clearHidden, readDeletedSessions, withoutDeletedRooms } from "./deletedSessions"
+import { createRosterProjection } from "./rosterProjection"
+import { clearHidden, readDeletedSessions } from "./deletedSessions"
 import { composerFactsOf } from "./composerFacts"
 import { roomTitle } from "./titleText"
 import { archiveView, rememberSessionArchive, selectedArchiveSession, touchSessionArchive, type ArchiveSession } from "./sessionArchive"
@@ -27,12 +28,10 @@ import {
   deviceErrorText,
   devicePlatformOf,
   errorCode,
-  devicesFromRoomList,
   findStartedRoom,
   folderAllowed,
   mergeDeviceSessions,
   parseDirList,
-  parseRooms,
   pickDefaultDevice,
   pickLoginRoom,
   reportedStartState,
@@ -86,7 +85,7 @@ import {
   type RoomTurnEvent,
   type RoomTurnTracker,
 } from "@/relay/attention"
-import { inboxTurnSeedsOf, parseInboxEntries, type InboxEntry } from "@/relay/inbox"
+import { inboxTurnSeedsOf, type InboxEntry } from "@/relay/inbox"
 import { EMPTY_SCHEDULES, updateScheduleMap, type ScheduleEntry } from "@/relay/schedule"
 import type { PiSettingsPrefs } from "@/pi/model/settingsView"
 import { switchSyncAfterPush, switchSyncEntryInit, switchSyncShouldPush } from "@/pi/model/switchSync"
@@ -2039,27 +2038,16 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
       return true
     }
 
+    const projectRoster = createRosterProjection()
+    const removedSession = (device: string, room: string) => library.isRemoved(device, room)
     /** Publish all three collections from one verified roster revision.
      * Only currently online rooms may be used without a history policy. */
     function publishRoster(roster: RosterData) {
       const hidden = readDeletedSessions(deletedStorage(), Date.now())
       const owner = { relayId, accountId: serverRef.current.accountId }
-      const parsed = parseRooms(roster.rooms)
-      const nextDevices = devicesFromRoomList(roster.devices, parsed)
-      const allowed = new Map<string, string>()
-      for (const device of nextDevices) {
-        device.accountId = owner.accountId
-        const revision = historyRevision(device)
-        if (revision) allowed.set(device.id, revision)
-      }
-      const list = withoutDeletedRooms(parsed, hidden, roomRef.current || null, owner)
-        .filter(room => room.online || (allowed.has(roomDeviceId(room)) && !library.isRemoved(roomDeviceId(room), room.id)))
-      const visible = new Map<string, string>()
-      for (const room of list) {
-        room.accessRevision = allowed.get(roomDeviceId(room))
-        visible.set(room.id, roomDeviceId(room))
-      }
-      const rawRooms = list.length === roster.rooms.length ? roster.rooms : roster.rooms.filter(room => visible.has(room.id))
+      const { list, nextDevices, rawRooms, entries } = projectRoster(
+        roster, owner, hidden, roomRef.current || null, removedSession,
+      )
       const previous = roomsRef.current.find(room => room.id === roomRef.current)
       const withdrawn = retireAccess(list, nextDevices, !!roster.transportLimited)
       roomsRef.current = list
@@ -2067,11 +2055,6 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
       noteRoomsCrypto(list)
       const openCapped = list.find(room => room.id === roomRef.current)
       if (openCapped) noteFileCapped(openCapped.id, openCapped.fileCapped === true)
-      const entries = parseInboxEntries(roster.inbox).filter(entry => {
-        const roomDevice = visible.get(entry.roomId)
-        if (entry.accountId !== owner.accountId) return false
-        return roomDevice ? !entry.deviceId || entry.deviceId === roomDevice : !!entry.deviceId && allowed.has(entry.deviceId)
-      })
       const keys = new Set(entries.map(item => item.key))
       const removed = inboxRef.current.map(item => item.key).filter(key => !keys.has(key))
       inboxRef.current = entries

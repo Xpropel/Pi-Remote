@@ -728,21 +728,30 @@ export function devicesFromRoomList(raw: unknown, rooms: RoomInfo[]): Device[] {
     const device = parseDevice(item)
     return device ? [device] : []
   }) : []
-  const known = new Set(devices.map((device) => device.id))
-  const live = new Set(rooms.filter(room => room.online).map(roomDeviceId))
+  return withRoomDevices(devices, rooms)
+}
+
+/** A standalone extension can chat, but has no attach history authority.
+ * Multiple rooms on that computer share a single live status. */
+export function withRoomDevices(
+  devices: Device[],
+  rooms: readonly Pick<RoomInfo, "deviceId" | "accountId" | "online">[],
+) {
+  const known = new Set(devices.map(device => device.id))
+  const extra = new Map<string, Device>()
   for (const room of rooms) {
     const id = roomDeviceId(room)
     if (known.has(id)) continue
-    // A standalone extension is a usable live chat, but cannot answer
-    // attach-only commands such as enumerating the device's sessions.
-    const device = placeholderDevice(id, room.accountId)
-    device.roomOnly = true
-    device.online = live.has(id)
-    device.bridgeOnline = device.online
-    devices.push(device)
-    known.add(id)
+    let device = extra.get(id)
+    if (!device) {
+      device = placeholderDevice(id, room.accountId)
+      device.roomOnly = true
+      device.bridgeOnline = false
+      extra.set(id, device)
+    }
+    if (room.online) device.online = device.bridgeOnline = true
   }
-  return devices
+  return extra.size ? devices.concat([...extra.values()]) : devices
 }
 
 export function parseSessionList(raw: unknown): SessionEntry[] {
@@ -1032,7 +1041,7 @@ function sessionGeneration(value: unknown): { clearedAt?: number } {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? { clearedAt: value } : {}
 }
 
-function parseRoom(raw: unknown): RoomInfo {
+export function parseRoom(raw: unknown): RoomInfo {
   const rec = isRecord(raw) ? raw : {}
   const waiting = parseRoomWaiting(rec.waiting)
   const waitingPrompt = parseRoomWaitingPrompt(rec.waitingPrompt)
@@ -1135,7 +1144,7 @@ function parseRoomWaitingPrompt(raw: unknown): RoomWaitingPrompt | null | undefi
 }
 
 
-function parseDevice(raw: unknown): Device | null {
+export function parseDevice(raw: unknown): Device | null {
   if (!isRecord(raw) || typeof raw.id !== "string" || !raw.id) return null
   const projects = Array.isArray(raw.projects) ? raw.projects.filter((item): item is string => typeof item === "string" && !!item) : []
   // P9 B: features sent by relay only while device is online (attach capability intersection); default [] when offline / old relay.

@@ -39,7 +39,7 @@ export type InboxEntry = {
 const KINDS: ReadonlySet<string> = new Set(["waiting", "error", "done"])
 const SUBKINDS: ReadonlySet<string> = new Set(["dialog", "prompt", "ask", "turn", "schedule"])
 
-function cleanEntry(raw: unknown): InboxEntry | null {
+export function parseInboxEntry(raw: unknown): InboxEntry | null {
   if (!raw || typeof raw !== "object") return null
   const r = raw as Record<string, unknown>
   if (typeof r.key !== "string" || !r.key || typeof r.roomId !== "string" || !r.roomId) return null
@@ -80,7 +80,7 @@ export function parseInboxEntries(raw: unknown): InboxEntry[] {
   if (!Array.isArray(raw)) return []
   const out: InboxEntry[] = []
   for (const item of raw) {
-    const entry = cleanEntry(item)
+    const entry = parseInboxEntry(item)
     if (entry) out.push(entry)
   }
   return out

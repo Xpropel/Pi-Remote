@@ -1,3 +1,5 @@
+import { createRosterProjection } from "../ui/src/relay/rosterProjection.ts"
+import { hiddenKey } from "../ui/src/relay/deletedSessions.ts"
 import test from "node:test"
 import assert from "node:assert/strict"
 import { setImmediate as nextTurn } from "node:timers/promises"
@@ -344,4 +346,132 @@ test("a queued repair timer from an earlier login cannot run against a replaceme
   await nextTurn()
   assert.equal(requests.length, 3)
   assert.deepEqual(applied, [9])
+})
+
+function exampleView() {
+  const owner = { relayId: "a".repeat(32), accountId: "private" }
+  const device = Object.freeze({
+    id: "alpha", name: "Laptop", online: true, sessionAccess: "projects", accessRevision: "b".repeat(32),
+  })
+  const room = (id, online) => Object.freeze({ id, accountId: owner.accountId, deviceId: device.id, online, busy: false, cwd: "/demo" })
+  const live = room("live", true), past = room("past", false)
+  const notice = Object.freeze({ key: "notice", roomId: past.id, accountId: owner.accountId, deviceId: device.id,
+    kind: "done", subkind: "turn", at: 1, title: "Reply" })
+  const wire = { rooms: [live, past], devices: [device], inbox: [notice], rosterRev: 1, cleanupPending: false }
+  assert(validRoster(wire, owner.accountId))
+  return { owner, device, live, past, notice, wire }
+}
+
+test("a one-room update preserves all untouched projections, without modifying the wire or the previous view", () => {
+  const { wire, device, live, past, owner } = exampleView()
+  const project = createRosterProjection()
+  const present = data => project(data, owner, new Set(), null, () => false)
+  const before = present(wire)
+  const change = { ...live, busy: true }
+  const update = applyRosterUpdate(wire, { kind: "changes", baseRev: 1, rosterRev: 2, rooms: { upsert: [change], removed: [] } })
+  const next = present(update)
+  assert.notEqual(next.list, before.list)
+  assert.notEqual(next.list[0], before.list[0])
+  assert.equal(next.list[1], before.list[1])
+  assert.equal(next.nextDevices, before.nextDevices)
+  assert.equal(next.entries, before.entries)
+  assert.equal(next.list[0].busy, true)
+  assert.equal(before.list[0].busy, false)
+  assert.equal(next.nextDevices[0].accountId, owner.accountId)
+  assert.equal(next.list[0].accessRevision, device.accessRevision)
+  assert.equal(device.accountId, undefined)
+  assert.equal(past.accessRevision, undefined)
+  const metadata = present({ ...update, cleanupPending: true })
+  assert.equal(metadata.list, next.list)
+  assert.equal(metadata.entries, next.entries)
+  assert.equal(metadata.nextDevices, next.nextDevices)
+  assert.equal(next.rawRooms, update.rooms)
+})
+
+test("reusing wire rows respects grant changes, hidden and purged sessions, online exceptions and the open room", () => {
+  const { wire, device, past, owner } = exampleView()
+  const project = createRosterProjection()
+  const hidden = new Set()
+  let removed = false
+  const present = (row, open = null) => project({ ...wire, devices: [row] }, owner, hidden, open, () => removed)
+  const first = present(device)
+  hidden.add(hiddenKey(past.id, { ...owner, deviceId: device.id }))
+  hidden.add("live")
+  assert.deepEqual(present(device).rawRooms.map(row => row.id), ["live"])
+  assert.equal(present(device, past.id).list.length, 2)
+  removed = true
+  assert.equal(present(device, past.id).list.length, 1)
+  hidden.clear()
+  removed = false
+  const blocked = present({ id: device.id, online: true })
+  assert.equal(blocked.list.length, 1)
+  assert.equal(blocked.entries.length, 0)
+  assert.equal(blocked.list[0].accessRevision, undefined)
+  const granted = present({ ...device, accessRevision: "c".repeat(32) })
+  assert.equal(granted.list.length, 2)
+  assert.equal(granted.entries.length, 1)
+  assert.notEqual(granted.list[0], first.list[0])
+  assert.notEqual(granted.list[1], first.list[1])
+  assert.equal(first.list[0].accessRevision, device.accessRevision)
+  assert.equal(granted.list[0].accessRevision, "c".repeat(32))
+  assert.equal(blocked.list[0].accessRevision, undefined)
+})
+
+test("a placeholder never authorizes history and a fresh connection cannot reuse another view's rows", () => {
+  const { wire, device, owner, live, past, notice } = exampleView()
+  const view = createRosterProjection()
+  const read = (project, value, scope = owner) => project(value, scope, new Set(), null, () => false)
+  const initial = read(view, wire)
+  const restricted = read(view, { ...wire, devices: [] })
+  assert(restricted.nextDevices[0].roomOnly)
+  assert(restricted.nextDevices[0].online)
+  assert.equal(restricted.nextDevices[0].accountId, owner.accountId)
+  assert.deepEqual(restricted.rawRooms, [live])
+  assert.equal(restricted.entries.length, 0)
+  const inactive = read(view, { ...wire, devices: [], rooms: [past] })
+  assert.equal(inactive.nextDevices[0].online, false)
+  assert.equal(inactive.list.length, 0)
+  const mismatch = read(view, { ...wire, inbox: [
+    { ...notice, accountId: "other" }, { ...notice, deviceId: "wrong" }, { ...notice, roomId: "elsewhere", deviceId: null },
+  ] })
+  assert.equal(mismatch.entries.length, 0)
+  const fresh = read(createRosterProjection(), wire)
+  const other = read(view, wire, { ...owner, relayId: "another" })
+  for (const next of [fresh, other]) {
+    assert.deepEqual(next, initial)
+    assert.notEqual(next.list[0], initial.list[0])
+    assert.notEqual(next.nextDevices[0], initial.nextDevices[0])
+    assert.notEqual(next.entries[0], initial.entries[0])
+  }
+  const alternate = read(view, { ...wire, rooms: [], inbox: [] }, { ...owner, accountId: "alt" })
+  assert.equal(alternate.nextDevices[0].accountId, "alt")
+  assert.equal(initial.nextDevices[0].accountId, owner.accountId)
+  assert.equal(device.accountId, undefined)
+})
+
+test("projected rows follow the wire order after a removal, a reinsert and a same-ID replacement", () => {
+  const { wire, owner, live, past, notice } = exampleView()
+  const render = createRosterProjection()
+  const read = (rooms, inbox = wire.inbox) => render({ ...wire, rooms, inbox }, owner, new Set(), null, () => false)
+  const third = { ...live, id: "third", name: "Other" }
+  const initial = read([live, past, third])
+  const swapped = read([third, live, past])
+  for (const [index, prior] of [2, 0, 1].entries()) assert.equal(swapped.list[index], initial.list[prior])
+  const fewer = read([third, past])
+  assert.equal(fewer.list[1], initial.list[1])
+  const replaced = read([third, past, { ...live, deviceId: "other", name: "Replaced" }], [
+    { ...notice, roomId: live.id }, { ...notice, roomId: live.id, key: "other", deviceId: "other" },
+  ])
+  assert.equal(replaced.list[2].accessRevision, undefined)
+  assert.equal(replaced.list[2].name, "Replaced")
+  assert.deepEqual(replaced.entries.map(row => row.key), ["other"])
+  const back = read([third, past, live])
+  assert.notEqual(back.list[2], replaced.list[2])
+  assert.equal(back.list[2].deviceId, "alpha")
+  assert.equal(replaced.list[2].deviceId, "other")
+  const shorter = read([third])
+  assert.equal(shorter.list[0], initial.list[2])
+  assert.equal(shorter.entries.length, 1, "an authorized archived room may retain an inbox reminder")
+  const gone = read([], [])
+  assert.equal(gone.list.length + gone.rawRooms.length + gone.entries.length, 0)
 })
