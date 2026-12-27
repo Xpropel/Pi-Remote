@@ -58,6 +58,10 @@ jobs:
       - name: Check JS/CJS/MJS references and syntax
         run: npm run check:js
 
+      - name: Lint UI sources and browser tests
+        working-directory: ui
+        run: npm run lint
+
       - name: Typecheck and build UI
         working-directory: ui
         run: npm run build

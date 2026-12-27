@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
-    "lint": "oxlint",
+    "lint": "oxlint --deny-warnings --report-unused-disable-directives",
     "preview": "vite preview",
     "test:team": "npm run build && playwright test -c playwright.team.config.ts",
     "test:queue": "playwright test -c playwright.queue.config.ts",
