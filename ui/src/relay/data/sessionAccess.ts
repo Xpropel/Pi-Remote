@@ -18,28 +18,40 @@ export function historyRevision(device?: HistoryDevice | null) {
     ? device.accessRevision : undefined
 }
 
-export function retiredHistory(previous: readonly HistoryDevice[], next: readonly HistoryDevice[]) {
-  const devices = new Map(next.map(device => [device.id, device]))
-  const retired = new Set<string>()
-  for (const before of previous) {
-    const after = devices.get(before.id)
-    if (!after || before.accountId !== after.accountId || before.sessionAccess !== after.sessionAccess ||
-        historyRevision(before) !== historyRevision(after)) retired.add(before.id)
+// Most roster patches preserve ordering and the identity of every
+// untouched row. Only index a reordered list when no projection exists.
+function changedIds<T extends { id: string }>(
+  previous: readonly T[], next: readonly T[], differs: (before: T, after: T) => boolean,
+  positions?: ReadonlyMap<string, number>,
+) {
+  const changed = new Set<string>()
+  if (previous === next) return changed
+  for (let i = 0; i < previous.length; i++) {
+    const before = previous[i]
+    let after: T | undefined = next[i]
+    if (before === after) continue
+    if (after?.id !== before.id) {
+      positions ??= new Map(next.map((row, index) => [row.id, index]))
+      const slot = positions.get(before.id)
+      after = slot === undefined ? undefined : next[slot]
+    }
+    if (!after || after.id !== before.id || (before !== after && differs(before, after))) changed.add(before.id)
   }
-  return retired
+  return changed
+}
+
+export function retiredHistory(previous: readonly HistoryDevice[], next: readonly HistoryDevice[]) {
+  return changedIds(previous, next, (before, after) =>
+    before.accountId !== after.accountId || before.sessionAccess !== after.sessionAccess ||
+    historyRevision(before) !== historyRevision(after))
 }
 
 type RoomOwner = { id: string; deviceId?: string | null; accountId?: string | null; clearedAt?: number }
 
 /** A room address is unique only for the lifetime of its current owner.
  * Retire keys and pending work on replacement even in a background room. */
-export function replacedRoomIds(previous: readonly RoomOwner[], next: readonly RoomOwner[]) {
-  const owners = new Map(next.map(room => [room.id, room]))
-  const replaced = new Set<string>()
-  for (const room of previous) {
-    const after = owners.get(room.id)
-    if (!after || room.accountId !== after.accountId || room.deviceId !== after.deviceId ||
-        (room.clearedAt ?? 0) !== (after.clearedAt ?? 0)) replaced.add(room.id)
-  }
-  return replaced
+export function replacedRoomIds(previous: readonly RoomOwner[], next: readonly RoomOwner[], positions?: ReadonlyMap<string, number>) {
+  return changedIds(previous, next, (before, after) =>
+    before.accountId !== after.accountId || before.deviceId !== after.deviceId ||
+    (before.clearedAt ?? 0) !== (after.clearedAt ?? 0), positions)
 }

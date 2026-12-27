@@ -172,6 +172,7 @@ async function fake(page: Page, active = true) {
   let id = deviceId
   let revision = 0
   let live = active
+  let clearedAt = 0
   let label = note
   let current: WebSocketRoute
   const subscriptions: string[] = []
@@ -204,8 +205,8 @@ async function fake(page: Page, active = true) {
       } else if (frame.type === "subscribe") {
         frames.push(frame)
         subscriptions.push(frame.room)
-        send({ type: "subscribed", id, room: roomId, online: true, busy: false })
-        send({ type: "snapshot", room: roomId, rev: "current", seq: 0, busy: false, messages: [], truncated: false })
+        send({ type: "subscribed", id, room: frame.room, online: true, busy: false })
+        send({ type: "snapshot", room: frame.room, rev: "current", seq: 0, busy: false, messages: [], truncated: false })
       } else if (frame.type === "dialog_answer" || frame.type.endsWith("_switch")) {
         frames.push(frame)
         send({ type: "ack", id, room: roomId, ok: true })
@@ -223,7 +224,8 @@ async function fake(page: Page, active = true) {
         queries.push({ op, params })
         const ok = (data: object) => send({ type: "result", id, op, ok: true, data })
         if (op === "sessions.list") {
-          const sessions = !active && !restoring ? [row(label)] : []
+          const sessions = !active && !restoring
+            ? [{ ...row(label), ...(clearedAt ? { clearedAt, fileRevision: "fresh" } : {}) }] : []
           ok({ deviceId: params.deviceId, kind: "page", revision: "a".repeat(16), sessions, total: sessions.length, truncated: false, nextCursor: null })
         } else if (op === "sessions.get") {
           const saved = row("Fresh after verification")
@@ -257,11 +259,19 @@ async function fake(page: Page, active = true) {
   return {
     subscriptions, frames, queries, sends, update, release: () => reply?.(),
     beforeReload: () => { restoring = true; reply = undefined },
+    showNewCopy() {
+      const next = roster()
+      label = "Revived session"
+      clearedAt = 200
+      const liveRoom = { id: "session-00000", name: label, label,
+        online: true, busy: false, accountId: "admin", deviceId: id, cwd: privateFolder, clearedAt }
+      current.send(JSON.stringify({ type: "update", op: "roster", data: { kind: "snapshot", ...next, rooms: [liveRoom] } }))
+    },
     push: (data: object) => current.send(JSON.stringify(data)),
   }
 }
 
-test("an unloaded selection stays empty until its login, computer, access revision and generation are verified", async ({ page }) => {
+async function selectArchivedCopy(page: Page) {
   const host = await fake(page, false)
   const desktop = page.locator('.sb-wsrow-main[aria-expanded="false"]').first()
   await expect(page.locator('.sb-wsrow-main:visible, [data-pi-row-key="session-00000"]:visible').first()).toBeVisible()
@@ -270,6 +280,33 @@ test("an unloaded selection stays empty until its login, computer, access revisi
   await expect(page.getByText(body, { exact: true })).toBeVisible()
   await editor(page).fill(draft)
   await expect.poll(() => storedDrafts(page)).toContain(draft)
+  return host
+}
+
+test("a newer live generation retires the old preview before the file change notice arrives", async ({ page }) => {
+  const host = await selectArchivedCopy(page)
+  await expect.poll(() => locationOf(page)).not.toBeNull()
+  host.showNewCopy()
+  await expect.poll(() => locationOf(page)).toBeNull()
+  await expect(page.getByText(body, { exact: true })).toHaveCount(0)
+  expect(await editor(page).evaluateAll(nodes => nodes.map(n => (n as HTMLTextAreaElement).value))).not.toContain(draft)
+  expect(await storedDrafts(page)).toContain(draft)
+  expect(host.sends).toEqual([])
+  expect(host.subscriptions).toEqual([])
+  const revived = await findNote(page, false)
+  await expect(revived).toContainText("Revived session")
+  await revived.click()
+  await expect(editor(page)).toHaveValue("")
+  await expect.poll(() => host.subscriptions).toEqual(["session-00000"])
+  expect(host.frames.find(frame => frame.type === "subscribe")).toMatchObject({
+    expectedDeviceId: deviceId, expectedClearedAt: 200, expectedAccessRevision: historyGrant.accessRevision,
+  })
+  expect(host.sends).toEqual([])
+  expect(await storedDrafts(page)).toContain(draft)
+})
+
+test("an unloaded selection stays empty until its login, computer, access revision and generation are verified", async ({ page }) => {
+  const host = await selectArchivedCopy(page)
   host.beforeReload()
   await page.reload()
   await expect.poll(() => host.queries.some(q => q.op === "sessions.get")).toBeTruthy()

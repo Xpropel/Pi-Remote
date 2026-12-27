@@ -91,6 +91,9 @@ export function createRosterProjection() {
       entries.push(item)
     }
     view.entries = retain(view.entries, entries)
-    return { list: view.list, nextDevices: view.nextDevices, rawRooms: view.rawRooms, entries: view.entries }
+    return {
+      list: view.list, nextDevices: view.nextDevices, rawRooms: view.rawRooms, entries: view.entries,
+      positions: view.positions as ReadonlyMap<string, number>,
+    }
   }
 }

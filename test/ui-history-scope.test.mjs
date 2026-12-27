@@ -1,6 +1,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { setImmediate as turn } from "node:timers/promises"
+import { rosterAccess, pruneRosterArchives, retiredCiphertexts } from "../ui/src/relay/rosterAccess.ts"
 import { historyRevision, replacedRoomIds, retiredHistory } from "../ui/src/relay/data/sessionAccess.ts"
 import { isQueryFrame, isRosterData } from "../ui/src/relay/data/contract.generated.ts"
 import { SessionChecks } from "../ui/src/relay/data/sessionChecks.ts"
@@ -397,4 +398,73 @@ test("retiring several device searches in one step never starts the next withdra
   success(sent[4], { available: false, reason: "no_data", deviceId: "other" })
   assert.equal((await other).reason, "no_data")
   assert.equal(client.size, 0)
+})
+
+test("roster changes preserve archived and live copies on independent computers and retire only an obsolete generation", () => {
+  const live = { id: "copy", deviceId: desk.id, accountId: owner.accountId, online: true, clearedAt: 20 }
+  const lazy = { id: "copy", deviceId: laptop.id, clearedAt: 10, firstMessageEnc: "old-title" }
+  const selected = { roomId: "", selectedDeviceId: desk.id, lazy, draft: null }
+  const devices = [desk, laptop]
+  const next = list => ({ list, nextDevices: devices, positions: new Map(list.map((room, at) => [room.id, at])) })
+  const entries = new Map([
+    ["desk\ncopy", { id: "copy", clearedAt: 20 }],
+    ["laptop\ncopy", { id: "copy", clearedAt: 10 }],
+    ["laptop\nother", { id: "other", clearedAt: 5 }],
+  ])
+  for (const list of [[], [live], [{ ...live, deviceId: laptop.id, clearedAt: 10 }], [{ ...live, deviceId: laptop.id, clearedAt: 9 }]]) {
+    const change = rosterAccess([], devices, next(list), selected, false)
+    assert.equal(change.withdrawn, false)
+    assert.equal(change.replaced, null)
+    assert.equal(pruneRosterArchives(entries, next(list), change.retired), false)
+    assert.equal(entries.size, 3)
+  }
+  const replacement = next([{ ...live, deviceId: laptop.id }])
+  const changed = rosterAccess([], devices, replacement, selected, false)
+  assert.equal(changed.withdrawn, true)
+  assert.deepEqual(changed.expired, new Set(["copy"]))
+  assert.deepEqual(changed.replaced, lazy)
+  assert.deepEqual(retiredCiphertexts(changed, [], {}, []), new Set(["old-title"]))
+  assert.equal(pruneRosterArchives(entries, replacement, changed.retired), true)
+  assert.deepEqual([...entries.keys()], ["desk\ncopy", "laptop\nother"])
+  assert.equal(pruneRosterArchives(entries, next([]), new Set(["laptop"])), true)
+  assert.deepEqual([...entries.keys()], ["desk\ncopy"])
+})
+
+test("a partial roster cannot confirm missing live ownership, while an authoritative history can", () => {
+  const { devices, rooms } = roster(1)
+  const [first, second] = rooms
+  const selected = { roomId: first.id, selectedDeviceId: laptop.id, lazy: null, draft: target }
+  const change = (list, limited = false, nextDevices = devices) =>
+    rosterAccess(rooms, devices, { list, nextDevices }, selected, limited)
+  assert.equal(change([second]).withdrawn, false)
+  assert.equal(change([second], true).withdrawn, true)
+  assert.equal(change([second], false, [laptop]).withdrawn, true)
+  assert.equal(change([{ ...first, clearedAt: 25 }, second]).withdrawn, true)
+  assert.equal(change([{ ...first, deviceId: laptop.id }, second]).withdrawn, true)
+  assert.equal(change([second, first]).withdrawn, false)
+  assert.equal(change([second, first]).current, first)
+  assert.deepEqual(change([second, first]).expired, new Set())
+  assert.deepEqual(change([{ ...first, online: false }, second]).expired, new Set())
+})
+
+test("removing a grant releases only titles and previews owned by the withdrawn device or room", () => {
+  const { rooms, devices } = roster(1)
+  rooms[0].firstMessageEnc = "old-room"
+  rooms[0].waiting = [{ titleEnc: "old-waiting" }]
+  rooms[0].waitingPrompt = { titleEnc: "old-prompt" }
+  rooms[1].firstMessageEnc = "keep"
+  const next = { list: rooms, nextDevices: [limited, laptop] }
+  const selected = { roomId: rooms[1].id, selectedDeviceId: laptop.id, draft: null, lazy: null }
+  const revoked = rosterAccess(rooms, devices, next, selected, false)
+  assert.deepEqual(revoked.retired, new Set(["desk"]))
+  assert.deepEqual(revoked.expired, new Set([rooms[0].id]))
+  assert.equal(revoked.withdrawn, false)
+  const texts = retiredCiphertexts(revoked, rooms, {
+    desk: [{ firstMessageEnc: "old-list" }], laptop: [{ firstMessageEnc: "keep-list" }],
+  }, [
+    { deviceId: "desk", roomId: "inactive", titleEnc: "old-inbox" },
+    { roomId: rooms[0].id, titleEnc: "old-note" },
+    { roomId: rooms[1].id, titleEnc: "keep-note" },
+  ])
+  assert.deepEqual(texts, new Set(["old-room", "old-waiting", "old-prompt", "old-list", "old-inbox", "old-note"]))
 })

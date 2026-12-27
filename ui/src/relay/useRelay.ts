@@ -4,7 +4,8 @@ import { ComputerProfiles, profileOwner } from "./data/computerProfiles.ts"
 import { viewerEndpoints, isUpdateFrame, type RosterData, type SessionCheck } from "./data/contract.generated.ts"
 import { useRelayFilePreview } from "./useRelayFilePreview.ts"
 import { QueryClient } from "./data/queryClient.ts"
-import { historyRevision, replacedRoomIds, retiredHistory } from "./data/sessionAccess.ts"
+import { historyRevision } from "./data/sessionAccess.ts"
+import { pruneRosterArchives, retiredCiphertexts, rosterAccess, type RosterView } from "./rosterAccess.ts"
 import { toEntry } from "./sessionPages.ts"
 import { SessionLibrary } from "./data/sessionLibrary.ts"
 import type { ContentRequest } from "./data/contentSearch.ts"
@@ -1960,54 +1961,32 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
     /** End all use of a withdrawn scope before publishing its replacement.
      * Missing rows can represent an unavailable device or a capped roster.
      * Neither event authorizes deleting user input. */
-    function retireAccess(list: RoomInfo[], devices: Device[], limited: boolean) {
-      const retired = retiredHistory(devicesRef.current, devices)
+    function retireAccess(next: RosterView, limited: boolean) {
       const id = roomRef.current
-      const before = roomsRef.current.find(room => room.id === id)
-      const after = list.find(room => room.id === id)
-      const lazy = lazySessionRef.current
-      const editor = id && sessionDraftOwner(draftOwnerRef.current, id, relayId, serverRef.current.accountId)
-      const activeDevice = lazy?.deviceId || (editor && editor.deviceId) || before?.deviceId || selectedDeviceRef.current
-      const old = editor || before
-      const ownerChanged = !!(old && after && (old.deviceId !== after.deviceId ||
-        (old.clearedAt || 0) !== (after.clearedAt || 0)))
-      const unverified = !!(id && !after && (limited || !historyRevision(devices.find(d => d.id === activeDevice))))
-      const withdraw = ownerChanged || unverified || !!(activeDevice && retired.has(activeDevice))
-      const expired = replacedRoomIds(roomsRef.current, list)
-      if (expired.size || retired.size || ownerChanged || unverified) {
-        for (const room of roomsRef.current) if (retired.has(roomDeviceId(room))) expired.add(room.id)
-        if (withdraw && id) expired.add(id)
+      const change = rosterAccess(roomsRef.current, devicesRef.current, next, {
+        roomId: id, selectedDeviceId: selectedDeviceRef.current, lazy: lazySessionRef.current,
+        draft: id ? sessionDraftOwner(draftOwnerRef.current, id, relayId, serverRef.current.accountId) : null,
+      }, limited)
+      const { expired, retired, replaced } = change
+      if (pruneRosterArchives(archivesRef.current, next, retired)) setArchiveIndex(new Map(archivesRef.current))
+      if (expired.size || retired.size) {
+        const ciphertexts = retiredCiphertexts(change, roomsRef.current, library.snapshot().sessionsByDevice, inboxRef.current)
         dataClient.retireHistories(retired)
         channel.retireAccess(retired, expired)
         for (const deviceId of retired) {
           preview.forget(deviceId)
           clearPendingRef.current(deviceId)
         }
-        for (const key of archivesRef.current.keys()) {
-          if (retired.has(key.slice(0, key.indexOf("\n")))) archivesRef.current.delete(key)
-        }
-        setArchiveIndex(new Map(archivesRef.current))
-        const ciphertexts = new Set<string>()
-        for (const room of roomsRef.current) {
-          if (!expired.has(room.id)) continue
-          if (room.firstMessageEnc) ciphertexts.add(room.firstMessageEnc)
-          if (room.waitingPrompt?.titleEnc) ciphertexts.add(room.waitingPrompt.titleEnc)
-          for (const item of room.waiting ?? []) if (item.titleEnc) ciphertexts.add(item.titleEnc)
-        }
-        for (const id of retired) {
-          for (const row of library.snapshot().sessionsByDevice[id] ?? []) {
-            if (row.firstMessageEnc) ciphertexts.add(row.firstMessageEnc)
-          }
-        }
-        for (const item of inboxRef.current) {
-          if (item.titleEnc && (expired.has(item.roomId) || (item.deviceId && retired.has(item.deviceId)))) ciphertexts.add(item.titleEnc)
+        if (replaced && !retired.has(replaced.deviceId)) {
+          preview.forget(replaced.deviceId, [replaced.id])
+          library.invalidate({ deviceId: replaced.deviceId, ids: [replaced.id] }, true)
         }
         retireRoomCrypto(expired, ciphertexts)
         retireSwitches(expired)
         retireRoomNotices(expired)
         commitRoomTurnTracker(forgetRoomTurnEnds(roomTurnTrackerRef.current, expired))
       }
-      if (!withdraw) return false
+      if (!change.withdrawn) return change
       if (id) {
         try { ws.send(JSON.stringify({ type: "unsubscribe" })) } catch {}
       }
@@ -2032,8 +2011,10 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
       dispatch({ type: "reset" })
       setSelectionNonce(n => n + 1)
       setHistoryEpoch(n => n + 1)
-      setNotice({ text: t("Session access changed. Review the list and try again."), tone: "warn" })
-      return true
+      const text = replaced ? t("This session was replaced. Open it again to see the latest copy.")
+        : t("Session access changed. Review the list and try again.")
+      setNotice({ text, tone: "warn" })
+      return change
     }
 
     const projectRoster = createRosterProjection()
@@ -2043,15 +2024,13 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
     function publishRoster(roster: RosterData) {
       const hidden = readDeletedSessions(deletedStorage(), Date.now())
       const owner = { relayId, accountId: serverRef.current.accountId }
-      const { list, nextDevices, rawRooms, entries } = projectRoster(
-        roster, owner, hidden, roomRef.current || null, removedSession,
-      )
-      const previous = roomsRef.current.find(room => room.id === roomRef.current)
-      const withdrawn = retireAccess(list, nextDevices, !!roster.transportLimited)
+      const next = projectRoster(roster, owner, hidden, roomRef.current || null, removedSession)
+      const { list, nextDevices, rawRooms, entries } = next
+      const { previous, current, withdrawn } = retireAccess(next, !!roster.transportLimited)
       roomsRef.current = list
       setRooms(list)
       noteRoomsCrypto(list)
-      const openCapped = list.find(room => room.id === roomRef.current)
+      const openCapped = withdrawn ? undefined : current
       if (openCapped) noteFileCapped(openCapped.id, openCapped.fileCapped === true)
       const keys = new Set(entries.map(item => item.key))
       const removed = inboxRef.current.map(item => item.key).filter(key => !keys.has(key))
@@ -2807,7 +2786,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
         if (!offlineRoom) return
         if (!offlineRoom.accessRevision) {
           const visible = roomsRef.current.filter(room => room.id !== offlineId)
-          retireAccess(visible, devicesRef.current, false)
+          retireAccess({ list: visible, nextDevices: devicesRef.current }, false)
           roomsRef.current = visible
           setRooms(visible)
           return
