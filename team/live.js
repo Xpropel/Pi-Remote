@@ -99,10 +99,12 @@ class TeamLive {
       }
       try {
         reportExpiry(!expired);
-        if (expired) {
-          if (expired.invitations) this.admin("directory");
-          else if (expired.missed) this.admin("workload");
-          this.affected(expired.affected);
+        if (expired && (expired.invitations || expired.missed)) {
+          this.notifyViewers(() => {
+            if (expired.invitations) this.admin("directory");
+            else this.admin("workload");
+            this.affected(expired.affected);
+          });
         }
         for (const project of this.interruptions.keys()) this.recoverTurn(project);
         reportDisconnects(this.interruptions.size > 0);
@@ -137,7 +139,8 @@ class TeamLive {
         if ("host" in peer) this.detach(peer);
         else {
           this.viewers.delete(peer);
-          try { this.presenceChanged(peer); } catch { this.disconnectAll(); }
+          const departed = peer;
+          this.notifyViewers(() => this.presenceChanged(departed));
         }
       });
       ws.on("message", (raw, binary) => {
@@ -150,12 +153,13 @@ class TeamLive {
             check(!this.limiter.blocked("ws", addr));
             peer = worker ? this.attachWorker(ws, frame) : this.attachViewer(ws, frame);
             clearTimeout(timer);
-            if (peer && "host" in peer) {
+            const joined = peer;
+            if (joined && "host" in joined) {
               // Register the authenticated peer with the close handler
               // before a presence or queue read can fail.
-              this.workerPresence(peer.host.id);
-              this.pump(peer.host.id);
-            } else if (peer) this.presenceChanged(peer);
+              this.notifyViewers(() => this.workerPresence(joined.host.id));
+              this.pump(joined.host.id);
+            } else if (joined) this.notifyViewers(() => this.presenceChanged(joined));
           } else if ("host" in peer) this.receive(peer, frame);
           else this.watch(peer, frame);
         } catch (err) {
@@ -506,7 +510,7 @@ class TeamLive {
         state: "failed", issue: error === "invalid_progress" ? "invalid_result" : error,
       });
       this.abort(peer, error);
-      if (failed) this.change(peer.host.id, "messages", turn);
+      if (failed) this.notifyViewers(() => this.change(peer.host.id, "messages", turn));
       return;
     }
     turn.timer ??= setTimeout(() => {
@@ -522,7 +526,7 @@ class TeamLive {
     if (this.closed || peer.turn !== turn || turn.stopping !== undefined ||
       peer.socket.readyState !== WebSocket.OPEN || this.hosts.get(peer.host.id) !== peer) return;
     if (!this.store.running(peer.host, turn.taskId)) return this.abort(peer, "stopped");
-    this.publishPreview(peer, turn);
+    this.notifyViewers(() => this.publishPreview(peer, turn));
   }
 
   /** @param {Worker} peer @param {Turn} turn */
@@ -548,15 +552,17 @@ class TeamLive {
       const payload = this.store.dispatch(host, frame.taskId, outcome);
       if (payload) {
         check(outcome.member, "unavailable", 503);
-        peer.turn = { taskId: frame.taskId, thread: payload.threadId, member: outcome.member, bytes: 0 };
+        const started = { taskId: frame.taskId, thread: payload.threadId, member: outcome.member, bytes: 0 };
+        peer.turn = started;
         send(socket, workerEvent, { type: "run", ...payload });
-        this.change(host.id, "messages", peer.turn);
+        this.notifyViewers(() => this.change(host.id, "messages", started));
         // This synchronous dispatch has already authorized the current turn.
         // The worker cannot accept another offer until its result settles.
         return;
       }
       send(socket, workerEvent, { type: "skip", taskId: frame.taskId });
-      if (outcome.changedJob) this.change(host.id, "tasks", outcome.changedJob);
+      const { changedJob } = outcome;
+      if (changedJob) this.notifyViewers(() => this.change(host.id, "tasks", changedJob));
       return this.pump(host.id);
     }
     check(turn && frame.taskId === turn.taskId);
@@ -577,9 +583,11 @@ class TeamLive {
       if (changed) {
         // An accepted result has just passed the full transactional check.
         // Do not publish the last buffered fragment if that commit failed.
-        if (pending && !error && frame.state === "done") this.publishPreview(peer, turn);
         disposition = error ? "failed" : "committed";
-        this.change(host.id, "messages", turn);
+        this.notifyViewers(() => {
+          if (pending && !error && frame.state === "done") this.publishPreview(peer, turn);
+          this.change(host.id, "messages", turn);
+        });
       }
     } else if (error) disposition = "failed";
     retire(turn);
@@ -644,14 +652,12 @@ class TeamLive {
     retire(peer.turn);
     if (this.closed || this.hosts.get(peer.host.id) !== peer) return;
     this.hosts.delete(peer.host.id);
-    try {
-      if (peer.turn) {
-        const { taskId, thread, member } = peer.turn;
-        this.interruptions.set(peer.host.id, { host: peer.host, taskId, thread, member });
-        this.recoverTurn(peer.host.id);
-      }
-      this.workerPresence(peer.host.id);
-    } catch { this.disconnectAll(); }
+    if (peer.turn) {
+      const { taskId, thread, member } = peer.turn;
+      this.interruptions.set(peer.host.id, { host: peer.host, taskId, thread, member });
+      this.recoverTurn(peer.host.id);
+    }
+    this.notifyViewers(() => this.workerPresence(peer.host.id));
   }
 
   // A temporary SQLite or audit failure can roll back both the worker's
@@ -667,8 +673,10 @@ class TeamLive {
       changed = this.store.finish(item.host, item.taskId, { state: "interrupted", issue: "worker_disconnected" });
     } catch { return; }
     this.interruptions.delete(project);
-    if (changed) this.change(project, "messages", item);
-    if (this.online(project)) this.workerPresence(project);
+    this.notifyViewers(() => {
+      if (changed) this.change(project, "messages", item);
+      if (this.online(project)) this.workerPresence(project);
+    });
   }
 
   *connections() {
@@ -679,8 +687,7 @@ class TeamLive {
   ping() {
     // A failed login lookup invalidates the viewer snapshot only. Worker
     // dispatch and results independently recheck their current authority.
-    try { this.deliver(null, () => true, peer => event(peer, { type: "pulse" })); }
-    catch { this.disconnectViewers(); }
+    this.notifyViewers(() => this.deliver(null, () => true, peer => event(peer, { type: "pulse" })));
 
     for (const socket of this.connections()) {
       if (this.awaitingPong.has(socket)) socket.terminate();
@@ -690,6 +697,17 @@ class TeamLive {
         catch { socket.terminate(); }
       }
     }
+  }
+
+  /**
+   * Use only for read-only fanout. Failure requires fresh subscriptions,
+   * never a retry of the work itself. Keep authorization, writes, worker
+   * replies and queue decisions outside this boundary.
+   * @param {() => void} notify
+   */
+  notifyViewers(notify) {
+    try { notify(); }
+    catch { this.disconnectViewers(); }
   }
 
   disconnectViewers() {

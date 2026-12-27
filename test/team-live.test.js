@@ -1281,3 +1281,57 @@ test("large preview fragments share a body but budget and commit the full messag
   assert.deepEqual(next.cursor, { taskId, offset: buffer.length });
   assert.equal(next.socket.readyState, WebSocket.OPEN);
 });
+
+for (const step of ["dispatch", "preview", "commit", "worker departure", "viewer departure", "expiry"]) {
+  test(`a failed viewer notification during ${step} preserves the worker and settles the task exactly once`, async t => {
+    const capture = t.mock.method(TeamLive.prototype, "attachViewer");
+    const clock = Date.now();
+    t.mock.timers.enable({ apis: ["setInterval"] });
+    const f = await service(t);
+    const active = await f.project("Active"), other = await f.project("Separate");
+    const worker = await f.connect(active.key, true);
+    const viewer = await f.connect(f.owner.session);
+    const thread = await f.owner.start(active.id, { title: "Current" });
+    await viewer.watch(active.id, thread.id);
+    const live = capture.mock.calls[0].this;
+    const task = await f.owner.submit(thread.id, { message: "Continue processing" });
+    const fault = method => t.mock.method(live, method,
+      () => { throw new Error("synthetic notification failure"); }, { times: 1 });
+    if (step === "dispatch") fault("change");
+    const run = await claim(worker, task.id);
+    assert.equal(run.message, "Continue processing");
+    if (step === "preview") {
+      fault("publishPreview");
+      worker.send({ type: "progress", taskId: task.id, offset: 0, text: "Working" });
+    }
+    if (step === "worker departure" || step === "viewer departure") {
+      const device = step === "worker departure";
+      const peer = device ? await f.connect(other.key, true) : await f.connect(f.owner.session);
+      fault(device ? "workerPresence" : "presenceChanged");
+      peer.ws.close();
+      await peer.closed;
+    }
+    if (step === "expiry") {
+      const scheduled = await f.owner.start(other.id, { title: "Later" });
+      const delayed = await f.owner.submit(scheduled.id, { message: "Pending", due: clock + 120_000 });
+      t.mock.method(Date, "now", () => clock + 20 * 60_000);
+      fault("affected");
+      t.mock.timers.tick(1000);
+      assert.equal((await f.owner.call("tasks/" + delayed.id)).state, "missed");
+    }
+    if (step === "commit") fault("change");
+    else {
+      await Promise.race([viewer.closed, worker.closed]);
+      assert.equal(live.online(active.id), true);
+    }
+    const done = await Promise.race([worker.closed, finish(worker, task.id, "Finished")]);
+    assert.equal(done.disposition, "committed");
+    assert.equal(await viewer.closed, 1006);
+    assert.equal(live.online(active.id), true);
+    const original = await f.owner.history(thread.id);
+    assert.deepEqual(original.items.map(row => row.body), ["Continue processing", "Finished"]);
+    const next = await f.owner.submit(thread.id, { message: "Next" });
+    await claim(worker, next.id);
+    assert.equal((await finish(worker, next.id, "Done")).disposition, "committed");
+  });
+}
