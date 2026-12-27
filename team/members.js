@@ -557,18 +557,20 @@ class Membership {
   }
   edit(actor, id, body, outcome = {}) {
     check(memberEdit.is(body));
+    const account = "account" in body ? body.account : undefined;
+    const grants = "grants" in body ? body.grants : undefined;
     return this.db.write(() => {
       // Account changes affect the whole directory, including the last
       // administrator. Grant-only writes target one observed membership.
-      if (body.account) this.guard(actor, { version: body.account.version, proof: body.proof });
+      if (account) this.guard(actor, { version: account.version, proof: body.proof });
       else this.authorizeAdmin(actor, body.proof);
       const old = this.db.one("SELECT * FROM members WHERE id=?", id);
       check(old, "missing", 404);
-      check(old.revision === body.memberRevision && (old.active || body.account), "conflict", 409);
-      check(actor.id !== id || !body.grants, "self_grant", 403);
+      check(old.revision === body.memberRevision && (old.active || account), "conflict", 409);
+      check(actor.id !== id || !grants, "self_grant", 403);
       this.checkImpact(id, body.impact, outcome);
-      const enabled = body.account ? Number(body.account.active) : old.active;
-      const role = enabled ? body.account?.role ?? old.role : "member";
+      const enabled = account ? Number(account.active) : old.active;
+      const role = enabled ? account?.role ?? old.role : "member";
       const previous = this.reviewerProjects(id);
       let grantUpdates = 0;
       if (!enabled || !old.active) {
@@ -576,7 +578,7 @@ class Membership {
         // must never revive a grant left over from an earlier installation.
         grantUpdates += this.db.run("DELETE FROM grants WHERE member=?", id).changes;
       }
-      if (body.grants) grantUpdates += this.updateGrants(id, body.grants);
+      if (grants) grantUpdates += this.updateGrants(id, grants);
       // A form or an API client may submit the current grants unchanged.
       // Do not interrupt an in-flight model turn or end logins in that case.
       if (!grantUpdates && enabled === old.active && role === old.role) {

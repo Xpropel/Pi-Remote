@@ -352,6 +352,7 @@ async function startTeamServer({ dir, host = "127.0.0.1", port = 8443, tls, publ
         if (!res.headersSent && !res.destroyed) {
           const limited = error.status === 429;
           const retryable = limited || (error.status === 503 && (req.method === "GET" || req.method === "PUT" || !!context.spec?.durable));
+          /** @type {{code: string, retryable: boolean, retryAfterMs?: number}} */
           const problem = { code: error.code, retryable };
           if (limited) {
             problem.retryAfterMs = context.actor ? limiter.remaining("admin", context.actor.id) : limiter.remaining("login", address);

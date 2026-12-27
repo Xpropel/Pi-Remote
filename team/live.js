@@ -184,7 +184,7 @@ class TeamLive {
             check(!this.limiter.blocked("ws", addr));
             peer = worker ? this.attachWorker(ws, frame) : this.attachViewer(ws, frame);
             clearTimeout(timer);
-            if (peer && worker) {
+            if (peer && "host" in peer) {
               // Register the authenticated peer with the close handler
               // before a presence or queue read can fail.
               this.workerPresence(peer.host.id);
