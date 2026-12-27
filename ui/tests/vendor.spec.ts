@@ -9,7 +9,7 @@ const events = (page: Page) => page.evaluate(() => Reflect.get(window, "eventsSe
 const act = (page: Page, name: string) => page.getByText(name, { exact: true }).evaluate((el: HTMLElement) => el.click())
 
 test("component registry entries match their reviewed source", async () => {
-  for (const file of ["beautifului/stream-text", "beautifului/tool-chips", "more/pk-file", "more/pk-image"]) {
+  for (const file of ["beautifului/streaming-text", "beautifului/stream-text", "beautifului/tool-chips", "more/pk-file", "more/pk-image"]) {
     const root = join(import.meta.dirname, "../vendor")
     const registry = JSON.parse(await readFile(join(root, file + ".json"), "utf8"))
     const entry = registry.files[0]
@@ -114,4 +114,29 @@ test("the chat title bar still displays the title, sidebar action and unread cou
   await expect(page.getByText("Session", { exact: true })).toBeVisible()
   await expect(page.getByRole("button", { name: "Toggle sidebar" })).toBeVisible()
   await expect(page.locator("[data-slot=titlebar-badge]")).toHaveText("2")
+})
+
+test("streaming words expose actions only when ready and finish once per run", async ({ page }) => {
+  await page.clock.install({ time: new Date("2026-11-01T00:00:00Z") })
+  await page.clock.pauseAt(new Date("2026-11-01T00:01:00Z"))
+  await page.goto("http://127.0.0.1/?words")
+  const words = page.locator("#words")
+  const text = words.locator("p").first()
+  await expect(text).toHaveText("")
+  await expect.poll(() => events(page)).toEqual(["done first"])
+  await act(page, "Start")
+  await page.clock.runFor(55)
+  await expect(text).toHaveText("One")
+  await expect(words.getByRole("button")).toHaveCount(0)
+  await words.locator("button").first().evaluate(el => el.focus())
+  await expect(words.locator("button").first()).not.toBeFocused()
+  await act(page, "Change")
+  await page.clock.runFor(55)
+  await expect(text).toHaveText("One Two")
+  await expect(words.getByRole("button", { name: "10 sources" })).toBeVisible()
+  expect(await events(page)).toEqual(["done first", "done last"])
+  await act(page, "More")
+  await page.clock.runFor(55)
+  await expect(text).toHaveText("One Two Three")
+  expect(await events(page)).toEqual(["done first", "done last", "done last"])
 })

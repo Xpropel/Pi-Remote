@@ -1,6 +1,7 @@
 import { StrictMode, useLayoutEffect, useState } from "react"
 import { createRoot } from "react-dom/client"
 import ToolChips from "../vendor/beautifului/ToolChips"
+import StreamingText from "../vendor/beautifului/StreamingText"
 import { StreamText } from "../vendor/beautifului/StreamText"
 import { Image } from "../vendor/more/image"
 import { FileUpload, FileUploadContent, FileUploadTrigger } from "../vendor/more/file-upload"
@@ -28,6 +29,18 @@ function Stream() {
     <button onClick={() => rename("after")}>Change handler</button>
     <div id="text"><StreamText text={text} tickMs={100} charsPerTick={1} blurTail={1}
       onProgress={() => history.push("tick " + name)} onDone={() => history.push("done " + name)} /></div>
+  </>
+}
+
+function Words() {
+  const [words, setWords] = useState<string[]>([])
+  const [label, change] = useState("first")
+  return <>
+    <button onClick={() => setWords(["One", "Two"])}>Start</button>
+    <button onClick={() => change("last")}>Change</button>
+    <button onClick={() => setWords(items => [...items, "Three"])}>More</button>
+    <div id="words"><StreamingText loop={false} content={words.map(text => ({ text }))}
+      onDone={() => history.push("done " + label)} /></div>
   </>
 }
 
@@ -61,6 +74,7 @@ function Preview() {
 
 export function Samples() {
   switch (location.search.slice(1)) {
+    case "words": return <Words />
     case "stream": return <Stream />
     case "upload": return <Upload />
     case "image": return <Preview />
