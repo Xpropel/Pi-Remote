@@ -787,24 +787,35 @@ function stringBytes(value: unknown): number {
   return typeof value === "string" ? value.length * 2 : 0
 }
 
-/** Cache tool input size estimates per object to avoid re-walking unchanged args across streaming deltas */
-const inputByteEstimates = new WeakMap<object, number>()
+// Tool inputs and promoted lists are immutable. Only the root estimate is
+// cached so its value never depends on how deeply the input was nested.
+const structuredBytes = new WeakMap<object, number>()
 
-function estimateInputBytes(value: unknown, depth = 0): number {
-  if (typeof value === "string") return value.length * 2
-  if (typeof value === "number") return 8
-  if (typeof value === "boolean") return 4
-  if (!value || typeof value !== "object") return 0
-  const cached = inputByteEstimates.get(value)
+function estimateDataBytes(root: object): number {
+  const cached = structuredBytes.get(root)
   if (cached !== undefined) return cached
-  if (depth > 6) return BLOCK_OVERHEAD_BYTES
-  let bytes = BLOCK_OVERHEAD_BYTES
-  if (Array.isArray(value)) {
-    for (const item of value) bytes += estimateInputBytes(item, depth + 1)
-  } else {
-    for (const [key, item] of Object.entries(value)) bytes += key.length * 2 + estimateInputBytes(item, depth + 1)
+  let bytes = 0
+  const objects = new Set([root])
+  function count(value: unknown) {
+    if (typeof value === "string") bytes += value.length * 2
+    else if (typeof value === "number") bytes += 8
+    else if (typeof value === "boolean") bytes += 4
+    else if (value && typeof value === "object") objects.add(value)
   }
-  inputByteEstimates.set(value, bytes)
+  // Set iteration also visits newly discovered children, with no stack
+  // recursion or arbitrary depth limit for structured tool arguments.
+  for (const value of objects) {
+    bytes += BLOCK_OVERHEAD_BYTES
+    if (Array.isArray(value)) {
+      for (const item of value) count(item)
+    } else {
+      for (const [key, item] of Object.entries(value)) {
+        bytes += key.length * 2
+        count(item)
+      }
+    }
+  }
+  structuredBytes.set(root, bytes)
   return bytes
 }
 
@@ -813,7 +824,8 @@ export function estimateItemBytes(item: Item): number {
   let bytes = ITEM_OVERHEAD_BYTES
   if (item.kind === "user") {
     bytes += stringBytes(item.key) + stringBytes(item.text) + stringBytes(item.echo) + stringBytes(item.failed) + stringBytes(item.cid)
-    for (const image of item.images || []) bytes += BLOCK_OVERHEAD_BYTES + stringBytes(image.data) + stringBytes(image.mimeType)
+    if (item.expectedSelection) bytes += estimateDataBytes(item.expectedSelection)
+    for (const image of item.images || []) bytes += BLOCK_OVERHEAD_BYTES + stringBytes(image.data) + stringBytes(image.mimeType) + stringBytes(image.entryId)
     return bytes
   }
   if (item.kind === "assistant") {
@@ -830,9 +842,12 @@ export function estimateItemBytes(item: Item): number {
         stringBytes(block.argsText) +
         stringBytes(block.outputText) +
         stringBytes(block.errorText) +
+        stringBytes(block.stderr) +
         stringBytes(block.patch)
-      if (block.input) bytes += estimateInputBytes(block.input)
-      for (const image of block.images || []) bytes += BLOCK_OVERHEAD_BYTES + stringBytes(image.data) + stringBytes(image.mimeType)
+      if (block.input) bytes += estimateDataBytes(block.input)
+      if (block.tasks) bytes += estimateDataBytes(block.tasks)
+      if (block.detailEntries) bytes += estimateDataBytes(block.detailEntries)
+      for (const image of block.images || []) bytes += BLOCK_OVERHEAD_BYTES + stringBytes(image.data) + stringBytes(image.mimeType) + stringBytes(image.entryId)
     }
     return bytes
   }

@@ -981,10 +981,10 @@ type HistoryRequest = {
   head?: { kind: string; timestamp?: number; text: string }[]
 }
 
-function historyFixture(count: number, initial: number, options: { largeTools?: boolean; staleOnce?: boolean; missingOnce?: boolean; hold?: boolean; holdRefresh?: boolean } = {}) {
+function historyFixture(count: number, initial: number, options: { largeTools?: "output" | "stderr"; staleOnce?: boolean; missingOnce?: boolean; hold?: boolean; holdRefresh?: boolean } = {}) {
   const calls: HistoryRequest[] = []
   const entries: { type: "message"; id: string; parentId: string | null; message: { timestamp: number; role: string; content: unknown } }[] = []
-  const add = (item: { role: string; content: unknown; toolName?: string; toolCallId?: string }) => {
+  const add = (item: { role: string; content: unknown; toolName?: string; toolCallId?: string; details?: { stderr: string } }) => {
     const index = entries.length
     entries.push({
       id: "m" + index, parentId: entries.at(-1)?.id ?? null, type: "message",
@@ -994,11 +994,16 @@ function historyFixture(count: number, initial: number, options: { largeTools?: 
   for (let i = 0; i < count; i++) {
     add({ role: "user", content: "Record " + i })
     if (options.largeTools) {
+      const stderr = options.largeTools === "stderr"
+      const toolName = stderr ? "bash" : "read"
+      const toolCallId = toolName + "-" + i
+      const payload = "a".repeat(130 * 1024)
       add({ role: "assistant", content: [
         { type: "text", text: "Note " + i },
-        { type: "toolCall", name: "read", id: "read-" + i, arguments: { path: "note-" + i + ".md" } },
+        { type: "toolCall", name: toolName, id: toolCallId, arguments: { path: "note-" + i + ".md" } },
       ] })
-      add({ role: "toolResult", toolName: "read", toolCallId: "read-" + i, content: "a".repeat(130 * 1024) })
+      add({ role: "toolResult", toolName, toolCallId, content: stderr ? "ok" : payload,
+        ...(stderr && { details: { stderr: payload } }) })
     }
   }
   let subscriptions = 0
@@ -1114,23 +1119,25 @@ test("earlier history keeps the reading position, uses local rows first, and onl
   expect(history.calls).toHaveLength(2)
 })
 
-test("earlier history is recoverable after a complete snapshot evicts large tool results locally", async ({ page }) => {
-  const history = historyFixture(36, 36, { largeTools: true })
-  const { list, measure, load, move } = await readHistory(page, history, 35)
-  const collected = new Set<number>()
-  for (let i = 0; i < 12; i++) {
-    const position = await measure()
-    for (let row = position.first; row <= position.last; row++) collected.add(row)
-    if (position.first === 0) break
-    await move()
-    const earlier = list.getByText(/^Show \d+ earlier/)
-    if (await earlier.count()) await earlier.click()
-    else await load.click()
-  }
-  await expect(list.getByText("Reached the beginning of the session")).toBeVisible()
-  expect(collected.size).toBe(36)
-  expect(history.calls.length).toBeGreaterThan(0)
-})
+for (const largeTools of ["output", "stderr"] as const) {
+  test("earlier history is recoverable after a complete snapshot evicts large tool " + largeTools + " locally", async ({ page }) => {
+    const history = historyFixture(36, 36, { largeTools })
+    const { list, measure, load, move } = await readHistory(page, history, 35)
+    const collected = new Set<number>()
+    for (let i = 0; i < 12; i++) {
+      const position = await measure()
+      for (let row = position.first; row <= position.last; row++) collected.add(row)
+      if (position.first === 0) break
+      await move()
+      const earlier = list.getByText(/^Show \d+ earlier/)
+      if (await earlier.count()) await earlier.click()
+      else await load.click()
+    }
+    await expect(list.getByText("Reached the beginning of the session")).toBeVisible()
+    expect(collected.size).toBe(36)
+    expect(history.calls.length).toBeGreaterThan(0)
+  })
+}
 
 test("a mismatched history page is discarded and a refresh requests a new snapshot without sending the draft", async ({ page }) => {
   const history = historyFixture(50, 25, { staleOnce: true })

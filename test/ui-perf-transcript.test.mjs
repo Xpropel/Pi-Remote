@@ -184,6 +184,36 @@ describe("a bounded reading page while the hot buffer keeps receiving", () => {
     assert.deepEqual([...forward], items)
   })
 
+  for (const source of ["stderr", "tasks", "details", "nested input"]) {
+    test("tool " + source + " counts toward both the live buffer and the reading page", () => {
+      const messages = Array.from({ length: 60 }, (_, i) => {
+        const id = "run-" + i
+        const text = "评".repeat(100_000) + i
+        if (source === "nested input") {
+          let input = { text }
+          for (let n = 0; n < 12; n++) input = { child: input }
+          return { role: "assistant", content: [{ type: "toolCall", id, name: "report", arguments: input }] }
+        }
+        const details = source === "stderr" ? { stderr: text }
+          : source === "tasks" ? { tasks: [{ id, content: text, status: "pending" }] } : { [text]: "ok" }
+        return { role: "toolResult", toolName: source === "tasks" ? "todo" : "bash", toolCallId: id,
+          content: [{ type: "text", text: "ok" }], details }
+      })
+      let state = reduceTranscript(emptyTranscript(), { type: "snapshot", messages: messages.slice(0, 45) })
+      for (const message of messages.slice(45)) state = reduceTranscript(state, { type: "append", messages: [message] })
+      const bytes = totalBytes(state)
+      assert.ok(bytes >= state.items.length * 200_000, "count the retained strings even with a short display message")
+      assert.ok(bytes <= TRANSCRIPT_MAX_BYTES)
+      assert.equal(state.items.at(-1).blocks[0].id, "run-59")
+      assert.equal(historyDroppedOf(state), messages.length - state.items.length)
+      const latest = positionedPage(state.items, null)
+      assert.ok(latest.hidden > 0 && latest.visible.length > 1)
+      const earlier = earlierPage(state.items, latest)
+      assert.ok(earlier.visible.includes(latest.visible[0]))
+      assert.equal(Object.keys(state.pendingTools).length, 0)
+    })
+  }
+
   test("the active byte estimate evicts old entries without displacing a pinned reader", () => {
     const chunk = "A".repeat(600_000)
     const initial = Array.from({ length: 9 }, () => user(chunk))
