@@ -104,6 +104,10 @@ Use a trusted SSH alias with the deployment privileges required by the server. T
 
 Check the dependencies and the matching client builds first. The relay scripts use the manifest in `deploy/relay-files.txt` and verify a SHA-256 checksum before installing the staged service and code under a deployment lock. They require an existing working Node.js installation and production dependencies. They do not refresh the maintenance tools, so keep a full matching release available separately.
 
+Keep credential assignments out of the service file, including comments. If a relay upload fails,
+the installer tries to remove that transfer’s partial archive over SSH. If the connection is down,
+check the exact filename reported in the warning in the deployment account’s home directory.
+
 Both installers check the server’s loopback viewer. They use `PI_REMOTE_VIEWER_PORT` in the remote
 environment first, then the same setting in `/etc/pi-remote.env`, then the numeric `viewerPort` in
 `relay/config.json`. The default is 7002. Keep the port consistent with the running service.

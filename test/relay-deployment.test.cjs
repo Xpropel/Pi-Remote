@@ -65,6 +65,10 @@ archive=\${@: -2:1}
 dest=\${!#}
 [ "\${dest%%:*}" = relaybox ]
 echo scp >>"$CALLS"
+if [ "$FAULT" = interrupted ]; then
+  printf 'partial' >"$REMOTE_HOME/\${dest#*:}"
+  exit 1
+fi
 cp "$archive" "$REMOTE_HOME/\${dest#*:}"
 if [ "\${FAULT:-}" = upload ]; then printf bad >>"$REMOTE_HOME/\${dest#*:}"; fi`);
   tool("id", 'case "\${1:-}" in -u|-g) echo 1000;; *) echo pi-remote;; esac');
@@ -117,6 +121,8 @@ const { startRelay } = require(join(process.cwd(), "relay/server.js"));
 })().catch(error => { console.error(error); process.exitCode = 1; });`);
   const run = (ps, opts = {}) => {
     const script = join(source, "deploy/deploy-relay." + (ps ? "ps1" : "sh"));
+    const archives = () => fs.readdirSync(home).filter(x => x.endsWith(".tgz")).sort();
+    const before = archives();
     const result = spawnSync(ps ? "pwsh" : "/bin/bash", ps ?
       ["-NoProfile", "-NonInteractive", "-File", script, "-Server", "relaybox", ...(opts.rollback ? ["-Rollback"] : [])] :
       [script, "--server", "relaybox", ...(opts.rollback ? ["--rollback"] : [])], {
@@ -134,7 +140,7 @@ const { startRelay } = require(join(process.cwd(), "relay/server.js"));
     assert.ok(!output.includes(canary), "service credentials or an unlisted source leaked into diagnostics");
     assert.equal(read(join(app, "data/accounts/sentinel")), "unrelated");
     assert.equal(read(join(app, "logs/sentinel")), "log");
-    assert.equal(fs.readdirSync(home).filter(x => x.endsWith(".tgz")).length, 0, output);
+    assert.deepEqual(archives(), before, output);
     assert.deepEqual(fs.readdirSync(dir).filter(x => /^pi-relay[.-]/.test(x)), [], "local staging files left behind");
     return { status: result.status, output };
   };
@@ -231,7 +237,37 @@ for (const ps of [false, true]) {
     fs.symlinkSync(dir + "-copy", dir, "dir");
     rejected();
   });
+
+  test(name + " removes only its own partial upload after a transfer failure", { skip: ps ? !powershell : !linux }, t => {
+    const h = lab(t);
+    const other = join(h.home, ".pi-remote-another123.tgz");
+    fs.writeFileSync(other, "unrelated");
+    const result = h.run(ps, { fault: "interrupted" });
+    assert.notEqual(result.status, 0);
+    assert.match(result.output, /Upload failed/);
+    assert.doesNotMatch(result.output, /DONE/);
+    assert.doesNotMatch(h.read(h.calls), /-- install|systemctl/);
+    assert.equal(h.read(other), "unrelated");
+    h.original();
+  });
 }
+
+test("upload cleanup refuses unrecognized names and linked files", { skip: !linux }, t => {
+  const h = lab(t);
+  const target = join(h.home, "operator");
+  fs.writeFileSync(target, "unchanged");
+  const name = ".pi-remote-abcd1234.tgz";
+  fs.symlinkSync(target, join(h.home, name));
+  for (const file of ["operator", "../operator", name]) {
+    const result = spawnSync("/bin/bash", [join(h.source, "deploy/lib/relay-release.sh"), "discard", file], {
+      env: { HOME: h.home, PATH: process.env.PATH, PI_REMOTE_APP_DIR: h.app }, encoding: "utf8",
+    });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /invalid_package|unexpected_upload/);
+  }
+  assert.equal(h.read(target), "unchanged");
+  assert.ok(fs.lstatSync(join(h.home, name)).isSymbolicLink());
+});
 
 test("incomplete, mispackaged and corrupted releases leave the current service untouched", { skip: !linux }, t => {
   const h = lab(t);

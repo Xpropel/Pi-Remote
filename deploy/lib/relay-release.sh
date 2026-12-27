@@ -371,9 +371,19 @@ finish() {
 case "$action" in
   preflight) check_host; echo "OK staging_ready"; exit 0 ;;
   rollback) ;;
-  install)
-    [[ "${2:-}" =~ ^\.pi-remote-[A-Za-z0-9]{8,64}\.tgz$ && "${3:-}" =~ ^[a-f0-9]{64}$ ]] || fail invalid_package
+  install|discard)
+    [[ "${HOME:-}" = /* && "${2:-}" =~ ^\.pi-remote-[A-Za-z0-9]{8,64}\.tgz$ ]] || fail invalid_package
     upload=$HOME/$2
+    if [ "$action" = discard ]; then
+      # SCP may exit after creating a partial file, before install starts.
+      # Only the requesting client's exact generated name is eligible.
+      if [ -e "$upload" ] || [ -L "$upload" ]; then
+        [ -f "$upload" ] && [ ! -L "$upload" ] || fail unexpected_upload
+        rm -f -- "$upload"
+      fi
+      exit 0
+    fi
+    [[ "${3:-}" =~ ^[a-f0-9]{64}$ ]] || fail invalid_package
     [ -f "$upload" ] && [ ! -L "$upload" ] || fail missing_upload
     ;;
   *) fail invalid_action ;;

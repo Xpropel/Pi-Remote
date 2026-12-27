@@ -109,7 +109,10 @@ name=".pi-remote-${tmp##*.}.tgz"
 [[ "$name" =~ ^\.pi-remote-[a-zA-Z0-9]+\.tgz$ ]] || die "Invalid temporary file name"
 remote_phase preflight
 echo "Uploading $count relay files and the service definition in one archive"
-(cd "$here" && scp -q "${ssh_opts[@]}" "$archive" "$server:$name") || die "Upload failed. The installation is unchanged."
+if ! (cd "$here" && scp -q "${ssh_opts[@]}" "$archive" "$server:$name"); then
+  remote_phase discard "$name" || printf 'Check for a partial upload named %s in the remote home directory.\n' "$name" >&2
+  die "Upload failed. The installation is unchanged."
+fi
 remote_phase install "$name" "$digest"
 echo "DONE. Relay updated and verified."
 echo "Rollback with deploy/deploy-relay.sh --server $server --rollback"

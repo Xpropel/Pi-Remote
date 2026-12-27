@@ -84,7 +84,14 @@ try {
   Push-Location -LiteralPath $PSScriptRoot
   try {
     & scp -q @sshOptions $archive "${Server}:$upload"
-    if ($LASTEXITCODE -ne 0) { throw "Upload failed. The installation is unchanged." }
+    if ($LASTEXITCODE -ne 0) { throw "Transfer failed." }
+  } catch {
+    try {
+      Invoke-RelayPhase "discard $upload"
+    } catch {
+      Write-Warning "Check for a partial upload named $upload in the remote home directory."
+    }
+    throw "Upload failed. The installation is unchanged."
   } finally {
     Pop-Location
   }
