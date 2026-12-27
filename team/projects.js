@@ -108,7 +108,7 @@ class Projects extends Membership {
     outcome.revoked = new Set(this.db.all("SELECT member FROM grants WHERE project=?", id).map(g => g.member));
     check(this.db.run("UPDATE projects SET host_hash=NULL,owner=NULL,active=?,revision=revision+1 WHERE id=? AND active=1",
       revoke ? 0 : 1, id).changes, "missing", 404);
-    this.db.run("DELETE FROM invitations WHERE subject=?", id);
+    this.db.run("DELETE FROM invitations WHERE kind=? AND subject=?", "enrollment", id);
     this.db.run("DELETE FROM grants WHERE project=?", id);
     this.db.run("DELETE FROM files WHERE project=?", id);
     this.db.run("UPDATE jobs SET rejection_reason=NULL WHERE project=? AND state='rejected' AND rejection_reason IS NOT NULL", id);

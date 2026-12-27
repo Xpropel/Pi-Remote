@@ -372,7 +372,7 @@ class Membership {
   issueCode(issuer, subject, kind) {
     const code = issue(kind, this.id);
     const expires = Date.now() + INVITE_LIFETIME;
-    this.db.run("DELETE FROM invitations WHERE subject=?", subject);
+    this.db.run("DELETE FROM invitations WHERE kind=? AND subject=?", kind, subject);
     this.db.run("INSERT INTO invitations VALUES(?,?,?,?,?)", digest(code), subject, issuer, kind, expires);
     if (kind !== "invite") return { code, expires };
     const row = this.db.one(`SELECT revision,(SELECT count(*) FROM grants WHERE member=m.id) AS n

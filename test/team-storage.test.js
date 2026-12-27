@@ -419,6 +419,31 @@ test("concurrent backups publish exactly one fully verified copy and never attac
   assert.equal(fs.readFileSync(another + "-wal", "utf8"), "leftover journal");
 });
 
+test("issuing and retiring one team code use the kind and subject index and preserve pending claims", t => {
+  const profile = fixture(t);
+  const db = openTeam(profile.dir);
+  cleanup(t, () => db.close());
+  const store = new TeamStore(db);
+  const owner = store.session(store.login({ key: profile.first.key }).session);
+  const guard = () => ({ version: db.team().version, proof: profile.first.key });
+  const writes = t.mock.method(db, "run");
+  const invite = store.invite(owner, { name: "Pending", operationId: randomUUID(), proof: profile.first.key });
+  const pending = store.join({ name: invite.name, code: invite.code });
+  const initial = store.propose(owner, { ...guard(), device: "Desk", name: "Lab" });
+  const renewed = store.renewProject(owner, initial.id, { ...guard(), projectRevision: 1 });
+  assert.throws(() => store.findRegistration(initial.code), { code: "bad_invite" });
+  assert.equal(store.findRegistration(renewed.code).project.id, initial.id);
+  store.removeProject(owner, initial.id, { ...guard(), projectRevision: 1 });
+  assert.throws(() => store.findRegistration(renewed.code), { code: "bad_invite" });
+  const retired = writes.mock.calls.filter(call => call.arguments[0].startsWith("DELETE FROM invitations"));
+  assert.equal(retired.length, 4);
+  for (const { arguments: [sql, ...args] } of retired) {
+    const plan = db.all("EXPLAIN QUERY PLAN " + sql, ...args);
+    assert(plan.some(row => /SEARCH invitations .*kind=\? AND subject=\?/.test(row.detail)));
+  }
+  assert.equal(store.login({ key: pending.key }).member.id, invite.id);
+});
+
 test("expired and interrupted first sign-ins never leave a half-activated member or consume a reusable invitation", t => {
   const setup = fixture(t);
   const db = openTeam(setup.dir);
