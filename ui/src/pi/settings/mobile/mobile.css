@@ -2776,6 +2776,12 @@
     overflow-y: auto;
   }
   [data-pi-settings-mobile] .settings-modal-body { padding-block: 8px }
+  [data-pi-settings-mobile] .settings-modal-feedback {
+    max-height: 25cqh;
+    padding: 5px 8px;
+    font-size: 12.5px;
+    line-height: 1.3;
+  }
   [data-pi-settings-mobile] .settings-modal-foot { padding-block: 6px }
 }
 

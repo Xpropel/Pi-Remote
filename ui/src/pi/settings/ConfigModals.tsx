@@ -7,7 +7,7 @@
  * Note: secrets and env/headers are write-only; the model catalog contains only safe configuration metadata.
  * All styles reuse `.settings-modal-*` classes and tokens.css variables with no literal color values.
  */
-import { useEffect, useEffectEvent, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react"
+import { useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react"
 import { useCommittedCallback } from "../hooks/useCommittedCallback"
 import { createPortal } from "react-dom"
 import { X } from "lucide-react"
@@ -111,6 +111,38 @@ function errorMessageOf(error: unknown): string {
   if (error instanceof Error && error.message.trim()) return localizeServerMessage(error.message.trim())
   if (typeof error === "string" && error.trim()) return localizeServerMessage(error.trim())
   return t("Operation failed. Please try again later")
+}
+
+type ConfigField = "id" | "url" | "context" | "output"
+
+/** Save stays visible while the form scrolls. Keep its feedback visible
+ * too, and take the user to the field that needs a correction. */
+function useConfigFeedback() {
+  const [issue, setIssue] = useState<{ message: string; field?: ConfigField } | null>(null)
+  const invalid = useRef<HTMLInputElement>(null)
+  const summary = useRef<HTMLDivElement>(null)
+  const id = useId()
+  useLayoutEffect(() => {
+    if (!issue) return
+    const input = invalid.current
+    const target = input ?? summary.current
+    target?.focus({ preventScroll: true })
+    input?.scrollIntoView({ block: "nearest" })
+  }, [issue])
+
+  const setError = (message: string | null, field?: ConfigField) => setIssue(message ? { message, field } : null)
+  const clearField = (field: ConfigField) => {
+    if (issue?.field === field) setIssue(null)
+  }
+  const feedback = issue && (
+    <div ref={summary} id={id} className="settings-modal-error settings-modal-feedback" role="alert" tabIndex={-1}>
+      {issue.message}
+    </div>
+  )
+  const field = (name: ConfigField, hint?: string) => issue?.field === name
+    ? { ref: invalid, "aria-invalid": true, "aria-describedby": id, onInput: () => clearField(name) }
+    : { "aria-describedby": hint }
+  return { setError, feedback, field, clearField }
 }
 
 function isValidHttpUrl(raw: string): boolean {
@@ -333,7 +365,7 @@ function ProviderForm({ initialProvider, canSeal = false, onClose, onSave, onDel
   const [saving, setSaving] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const { setError, feedback, field } = useConfigFeedback()
 
   const busy = saving || deleting
   const apiOptions = [...API_TYPE_OPTIONS]
@@ -353,15 +385,15 @@ function ProviderForm({ initialProvider, canSeal = false, onClose, onSave, onDel
     const trimmedKey = canSeal && !managedSignIn ? String(form.get("apiKey") ?? "").trim() : ""
     const clearApiKey = !managedSignIn && form.has("clearApiKey")
     if (!trimmedId) {
-      setError(t("Please enter a provider ID (e.g. openai, deepseek, or a custom identifier)"))
+      setError(t("Please enter a provider ID (e.g. openai, deepseek, or a custom identifier)"), "id")
       return
     }
     if (/[\s/\\]/.test(trimmedId)) {
-      setError(t("Provider ID cannot contain spaces or slashes"))
+      setError(t("Provider ID cannot contain spaces or slashes"), "id")
       return
     }
     if (trimmedBaseUrl && (!isValidHttpUrl(trimmedBaseUrl) || /[?#@]/.test(trimmedBaseUrl))) {
-      setError(t("Endpoint URL must start with http:// or https://"))
+      setError(t("Endpoint URL must start with http:// or https://"), "url")
       return
     }
     setError(null)
@@ -382,6 +414,11 @@ function ProviderForm({ initialProvider, canSeal = false, onClose, onSave, onDel
         clearApiKey,
       })
       if (Object.keys(payload).length > 1) await onSave(payload)
+      else if (!isEdit) {
+        // A provider ID on its own creates no entry on the computer.
+        setError(canSeal ? t("Please provide a Base URL or API Key") : t("Enter the endpoint Base URL"), "url")
+        return
+      }
       closeAfterWrite()
     } catch (err) {
       setError(errorMessageOf(err))
@@ -418,18 +455,15 @@ function ProviderForm({ initialProvider, canSeal = false, onClose, onSave, onDel
       onClose={onClose}
     >
       <form className="settings-modal-form" noValidate onSubmit={(e) => void submit(e)}>
+        {feedback}
         <div className="settings-modal-body">
-          {error ? (
-            <div className="settings-modal-error" role="alert">
-              {error}
-            </div>
-          ) : null}
-
           <label className="settings-modal-field">
             <span className="settings-modal-label">{t("Provider ID *")}</span>
             <input
               type="text"
               className="settings-modal-input settings-modal-mono"
+              {...field("id")}
+              required
               value={id}
               onChange={(e) => setId(e.target.value)}
               placeholder={t("e.g. deepseek, my-relay")}
@@ -478,6 +512,7 @@ function ProviderForm({ initialProvider, canSeal = false, onClose, onSave, onDel
             <input
               type="url"
               className="settings-modal-input settings-modal-mono"
+              {...field("url")}
               value={baseUrl}
               onChange={(e) => setBaseUrl(e.target.value)}
               placeholder={initialProvider?.baseUrlHidden ? t("Saved address hidden") : "https://api.example.com/v1"}
@@ -573,7 +608,9 @@ function ModelForm({
   const [saving, setSaving] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const { setError, feedback, field, clearField } = useConfigFeedback()
+  const contextId = useId()
+  const outputId = useId()
 
   const contextPlan = useMemo(
     () =>
@@ -624,23 +661,23 @@ function ModelForm({
     if (busy) return
     const trimmedId = id.trim()
     if (!trimmedId) {
-      setError(t("Please enter a model ID"))
+      setError(t("Please enter a model ID"), "id")
       return
     }
     if (/\s/.test(trimmedId)) {
-      setError(t("Model ID cannot contain spaces"))
+      setError(t("Model ID cannot contain spaces"), "id")
       return
     }
     const trimmedBaseUrl = baseUrl.trim()
     if (trimmedBaseUrl && (!isValidHttpUrl(trimmedBaseUrl) || /[?#@]/.test(trimmedBaseUrl))) {
-      setError(t("Endpoint URL must be a complete http:// or https:// URL"))
+      setError(t("Endpoint URL must be a complete http:// or https:// URL"), "url")
       return
     }
     let parsedCw: number | undefined
     if (contextWindow.trim()) {
       const n = Number(contextWindow.trim())
       if (!Number.isSafeInteger(n) || n <= 0 || n > 10_000_000) {
-        setError(t("Context window must be a positive integer (1 - 10,000,000)"))
+        setError(t("Context window must be a positive integer (1 - 10,000,000)"), "context")
         return
       }
       parsedCw = n
@@ -649,7 +686,7 @@ function ModelForm({
     if (maxTokens.trim()) {
       const n = Number(maxTokens.trim())
       if (!Number.isSafeInteger(n) || n <= 0 || n > 2_000_000) {
-        setError(t("Maximum output tokens must be a positive integer (1 - 2,000,000)"))
+        setError(t("Maximum output tokens must be a positive integer (1 - 2,000,000)"), "output")
         return
       }
       parsedMt = n
@@ -707,18 +744,15 @@ function ModelForm({
       onClose={onClose}
     >
       <form className="settings-modal-form" noValidate onSubmit={(e) => void submit(e)}>
+        {feedback}
         <div className="settings-modal-body">
-          {error ? (
-            <div className="settings-modal-error" role="alert">
-              {error}
-            </div>
-          ) : null}
-
           <label className="settings-modal-field">
             <span className="settings-modal-label">{t("Model ID *")}</span>
             <input
               type="text"
               className="settings-modal-input settings-modal-mono"
+              {...field("id")}
+              required
               value={id}
               onChange={(e) => setId(e.target.value)}
               placeholder={t("e.g. deepseek-chat, gpt-4o")}
@@ -764,6 +798,7 @@ function ModelForm({
             <input
               type="url"
               className="settings-modal-input settings-modal-mono"
+              {...field("url")}
               value={baseUrl}
               onChange={(e) => setBaseUrl(e.target.value)}
               placeholder={initialModel?.baseUrlHidden ? t("Saved address hidden") : t("Leave blank to inherit the provider URL, e.g. https://39api.cn")}
@@ -774,13 +809,16 @@ function ModelForm({
           </label>
 
           <div className="settings-modal-row2">
-            <label className="settings-modal-field">
-              <span className="settings-modal-label">{t("Context window (optional)")}</span>
+            <div className="settings-modal-field">
+              <label className="settings-modal-label" htmlFor={contextId}>{t("Context window (optional)")}</label>
               <select
+                id={contextId}
+                aria-describedby={contextId + "-hint"}
                 className="settings-modal-select"
                 data-settings-model-context-select=""
                 value={contextField.value}
                 onChange={(e) => {
+                  clearField("context")
                   const next = e.target.value
                   if (next === CUSTOM_TOKEN_SENTINEL) {
                     setContextCustomMode(true)
@@ -800,6 +838,8 @@ function ModelForm({
               {contextField.value === CUSTOM_TOKEN_SENTINEL ? (
                 <input
                   type="number"
+                  aria-label={t("Context window (optional)")}
+                  {...field("context", contextId + "-hint")}
                   min={1}
                   step={1}
                   data-settings-model-context-custom=""
@@ -810,18 +850,21 @@ function ModelForm({
                   disabled={busy}
                 />
               ) : null}
-              <span className="settings-modal-hint" data-settings-model-context-hint="">
+              <span id={contextId + "-hint"} className="settings-modal-hint" data-settings-model-context-hint="">
                 {contextHint}
                 {contextField.aboveReference ? " " + aboveReference : null}
               </span>
-            </label>
-            <label className="settings-modal-field">
-              <span className="settings-modal-label">{t("Maximum output tokens (optional)")}</span>
+            </div>
+            <div className="settings-modal-field">
+              <label className="settings-modal-label" htmlFor={outputId}>{t("Maximum output tokens (optional)")}</label>
               <select
+                id={outputId}
+                aria-describedby={outputId + "-hint"}
                 className="settings-modal-select"
                 data-settings-model-output-select=""
                 value={outputField.value}
                 onChange={(e) => {
+                  clearField("output")
                   const next = e.target.value
                   if (next === CUSTOM_TOKEN_SENTINEL) {
                     setOutputCustomMode(true)
@@ -841,6 +884,8 @@ function ModelForm({
               {outputField.value === CUSTOM_TOKEN_SENTINEL ? (
                 <input
                   type="number"
+                  aria-label={t("Maximum output tokens (optional)")}
+                  {...field("output", outputId + "-hint")}
                   min={1}
                   step={1}
                   data-settings-model-output-custom=""
@@ -851,11 +896,11 @@ function ModelForm({
                   disabled={busy}
                 />
               ) : null}
-              <span className="settings-modal-hint" data-settings-model-output-hint="">
+              <span id={outputId + "-hint"} className="settings-modal-hint" data-settings-model-output-hint="">
                 {outputHint}
                 {outputField.aboveReference ? " " + aboveReference : null}
               </span>
-            </label>
+            </div>
           </div>
 
           <label className="settings-modal-check">
