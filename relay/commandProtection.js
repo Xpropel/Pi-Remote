@@ -3,6 +3,7 @@
 const { sealedRoomCommands, limits, errors } = require("./protocol.json");
 const { cleanCid } = require("./store");
 const { MESSAGE_COMMANDS } = require("./commands");
+const { acceptsReceipt } = require("./receipts");
 const { sameEncMeta } = require("./store/codec");
 const { validCiphertext, validBinding } = require("./protectedPayload");
 const { hasCap } = require("./wire");
@@ -37,12 +38,15 @@ function commandProtection(keys, viewer, room, frame, meta) {
       if ((meta && !canSend(keys, viewer, room)) || (!meta && room.contentKeyHost)) return { code: "crypto_required" };
       return terminalRequest(viewer, room, command, args, !!meta);
     }
-    if (meta && command === "queue_cancel") {
-      if (!canSend(keys, viewer, room)) return { code: "crypto_required" };
-      if (typeof args?.id !== "string" || !/^rq_[a-f0-9]{12}$/.test(args.id) || Object.keys(args).length !== 1) {
+    if (command === "queue_cancel") {
+      if (meta && !canSend(keys, viewer, room)) return { code: "crypto_required" };
+      if (typeof args?.id !== "string" || !args.id ||
+          (meta && (!/^rq_[a-f0-9]{12}$/.test(args.id) || Object.keys(args).length !== 1))) {
         return { code: "bad_args" };
       }
-      return { cancelId: args.id };
+      const { accountId, deviceId, instance, epoch, generation } = room;
+      const cancelCid = room.remoteQueue?.items?.find(item => item.id === args.id && item.status === "pending")?.cid;
+      return { cancelId: args.id, cancelCid, accountId, deviceId, instance, epoch, generation };
     }
     return undefined;
   }
@@ -82,6 +86,32 @@ function safeFailure(code) {
   return { ok: false, code: safe, error: errors[safe].message };
 }
 
+// A legacy host may acknowledge a cancellation after publishing an
+// empty queue. The acknowledgement can settle its original pending
+// message, never a different session copy or a recycled queue item.
+function cancelReply(entry, frame, grant) {
+  const { room, local, encrypted } = entry;
+  if (frame.id !== entry.wireId || typeof frame.ok !== "boolean" ||
+      ((encrypted || frame.room !== undefined) && frame.room !== room.id)) return safeFailure("invalid_response");
+  if (room.local !== local || grant.accountId !== room.accountId || grant.deviceId !== room.deviceId ||
+      grant.instance !== room.instance || grant.epoch !== room.epoch || grant.generation !== room.generation) {
+    return safeFailure("result_unknown");
+  }
+  if (!frame.ok) return encrypted ? safeFailure(frame.code) : null;
+  if (frame.data?.ok !== true || frame.data.id !== grant.cancelId) return safeFailure("invalid_response");
+  const cid = grant.cancelCid;
+  if (cid) {
+    const current = room.remoteQueue?.items?.find(item => item.id === grant.cancelId);
+    if (current && (current.cid !== cid || current.status !== "pending")) return safeFailure("result_unknown");
+    if (room.finalFrames?.get(cid)?.disposition !== "canceled" && !acceptsReceipt(room, cid, "canceled")) {
+      return safeFailure("result_unknown");
+    }
+  }
+  const data = { ok: true, id: grant.cancelId };
+  if (!encrypted && Number.isSafeInteger(frame.data.rev) && frame.data.rev >= 0) data.rev = frame.data.rev;
+  return { ok: true, data };
+}
+
 // Each reply is bound to the original request, including late replies.
 // Never cache a copied plaintext body or raw exception in the dedupe map.
 function commandReply(entry, frame, store, config) {
@@ -101,6 +131,7 @@ function commandReply(entry, frame, store, config) {
 function protectedReply(entry, frame, store, config) {
   const grant = entry.protection;
   if (grant?.terminal) return terminalReply(entry, frame, store);
+  if (grant?.cancelId) return cancelReply(entry, frame, grant);
   if (grant?.plain) {
     if (entry.room.contentKeyHost || entry.room.sealing || store.encInfo(entry.room.id)) return safeFailure("crypto_required");
     if (entry.command === "get_approval_policy" || entry.command === "set_approval_policy") {
@@ -122,11 +153,6 @@ function protectedReply(entry, frame, store, config) {
   if (frame.room !== entry.room.id || typeof frame.ok !== "boolean") return safeFailure("invalid_response");
   if (!frame.ok) return safeFailure(frame.code);
   const data = frame.data;
-  if (grant.cancelId) {
-    return data?.ok === true && data.id === grant.cancelId
-      ? { ok: true, data: { ok: true, id: grant.cancelId } }
-      : safeFailure("invalid_response");
-  }
   if (data?.enc !== 1 || data.binding !== grant.binding || Object.keys(data).length !== 3 ||
       !validCiphertext(data.ct, limits.roomCommandCtMax)) return safeFailure("invalid_response");
   if (data.ct.length + 512 > config.viewerMaxBufferBytes) return safeFailure("payload_too_large");

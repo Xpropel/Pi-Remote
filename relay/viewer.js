@@ -1251,11 +1251,9 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
               // A matching positive response from the same computer can
               // arrive before the separate event. A missing item alone
               // cannot confirm cancellation.
-              const id = frame.args?.id;
-              const cid = room.remoteQueue?.items?.find(item => item.id === id && item.status === "pending")?.cid;
-              const owner = room.local;
+              const cid = extra.protection.cancelCid;
               if (cid) extra.onResult = result => {
-                if (!result.ok || !result.data?.ok || result.data.id !== id || room.local !== owner || !acceptsReceipt(room, cid, "canceled")) return;
+                if (!result.ok || !acceptsReceipt(room, cid, "canceled")) return;
                 const at = Date.now();
                 store.settleRemote(room.id, cid);
                 rooms.rememberFinal(room, cid, "canceled", at);

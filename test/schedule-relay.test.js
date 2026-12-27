@@ -633,6 +633,43 @@ test("legacy queue cancellation replies settle a scheduled message without an ex
   v.close();
 });
 
+for (const problem of ["status", "item", "room", "copy", "epoch", "reused", "delivered"]) {
+  test("a stale or malformed queue reply cannot confirm cancellation: " + problem, async t => {
+    const relay = await boot({ scheduleTickMs: 60000 });
+    t.after(async () => {
+      await relay.close();
+      fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true });
+    });
+    const host = await extensionRoom(relay, R1, "desktop");
+    const { v } = await viewer(relay, CAPS);
+    const item = { id: "pending", segment: "steer", text: "queued", status: "pending", cid: "original" };
+    const event = value => host.send({ type: "event", room: R1, event: value });
+    event({ type: "remote_queue_state", rev: 1, items: [item] });
+    host.send({ type: "sync", room: R1 });
+    await host.type("room_registered");
+    v.send({ type: "command", id: "cancel", room: R1, command: "queue_cancel", args: { id: item.id } });
+    const cancel = await host.type("command", f => f.command === "queue_cancel");
+    if (problem === "copy" || problem === "epoch") {
+      host.send({ type: "room_register", room: {
+        id: R1, deviceId: problem === "copy" ? "laptop" : "desktop", cwd: "/tmp",
+        epoch: problem === "epoch" ? 2 : 1, instance: "inst-desktop",
+      } });
+      await host.type("room_registered");
+    }
+    if (problem === "reused") event({ type: "remote_queue_state", rev: 2, items: [{ ...item, cid: "another" }] });
+    if (problem === "delivered") event({ type: "remote_message_delivered", cid: item.cid });
+    host.send({
+      type: "command_result", room: problem === "room" ? "elsewhere" : R1, id: cancel.id, ok: true,
+      data: { ok: problem === "status" ? "false" : true, id: problem === "item" ? "other" : item.id },
+    });
+    const ack = await v.type("ack", f => f.id === "cancel");
+    assert.equal(relay.rooms.peek(R1).finalFrames?.get(item.cid)?.disposition, problem === "delivered" ? "delivered" : undefined);
+    assert.equal(ack.ok, false);
+    assert.equal(ack.data, undefined);
+    assert.ok(["invalid_response", "result_unknown"].includes(ack.code));
+  });
+}
+
 test("host disconnect before command ack becomes unconfirmed and a later delivery corrects it without another dispatch", async t => {
   const relay = await boot({ scheduleTickMs: 60000 });
   t.after(() => relay.close());
