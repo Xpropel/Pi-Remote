@@ -790,30 +790,18 @@ function sessionIdFromFileName(file) {
   return /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,128}$/.test(id) ? id : "";
 }
 
-// Directory timestamps cache *names* only. Session content revisions
-// still come from the file on every pass. A second independent enumeration
-// is required before a scan may infer that an existing ID disappeared.
-function filesInFolder(dir, onIncomplete, cache) {
-  const readStamp = () => {
-    const stat = fs.lstatSync(dir, { bigint: true });
-    if (!stat.isDirectory()) throw diskError("bad_args", "Invalid history folder");
-    return [stat.dev, stat.ino, stat.mtimeNs, stat.ctimeNs].join("/");
-  };
-  const previous = cache?.previous?.get(dir);
-  const version = cache && readStamp();
-  if (previous && previous.version === version) {
-    cache.next.set(dir, previous);
-    return previous.files;
-  }
+// Additions and replacements can share a directory timestamp. Every
+// discovery pass must observe names again. Known-file hints bypass this
+// walk, and unchanged file contents still reuse their verified rows.
+function filesInFolder(dir, onIncomplete) {
+  if (!fs.lstatSync(dir).isDirectory()) throw diskError("bad_args", "Invalid history folder");
   const files = [];
   const prefix = path.join(dir, path.sep);
-  let valid = true;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (!entry.name.endsWith(".jsonl")) continue;
-    if (!entry.isFile()) { valid = false; onIncomplete?.(); continue; }
+    if (!entry.isFile()) { onIncomplete?.(); continue; }
     files.push(prefix === "." + path.sep ? entry.name : prefix + entry.name);
   }
-  if (cache && valid && readStamp() === version) cache.next.set(dir, { version, files });
   return files;
 }
 

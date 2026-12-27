@@ -333,6 +333,31 @@ test("the byte budget includes UTF-8 titles, explicit removals and sealed previe
   assert.ok(frames.every(frame => Buffer.byteLength(JSON.stringify(frame)) <= 1900));
 });
 
+test("a directory timestamp shared by consecutive edits cannot hide additions or replacements", async t => {
+  const { profile, save, ctl, frames } = setup(t);
+  const folder = path.join(profile, "sessions", "--shared-tick--");
+  const old = save(folder, "before");
+  // Two updates can land in a single filesystem timestamp tick. Freeze
+  // only the directory observation, leaving real file revisions intact.
+  const stat = fs.lstatSync;
+  const fixed = stat(folder), precise = stat(folder, { bigint: true });
+  t.mock.method(fs, "lstatSync", (file, options) =>
+    file === folder ? (options?.bigint ? precise : fixed) : stat(file, options));
+  await ctl.publishLibrary();
+  frames.length = 0;
+  fs.unlinkSync(old);
+  save(folder, "newone");
+  await ctl.rescanOnce();
+  assert.deepEqual([...ctl.publishedSessions.keys()], ["newone"]);
+  assert.deepEqual(frames.flatMap(frame => frame.removed || []), ["before"]);
+  assert.equal(ctl.libraryIncomplete, false);
+  save(folder, "another");
+  frames.length = 0;
+  await ctl.rescanOnce();
+  assert.deepEqual(frames.flatMap(frame => frame.sessions.map(row => row.id)), ["another"]);
+  assert.equal(ctl.publishedSessions.size, 2);
+});
+
 test("an in-place Pi file replacement retires only its prior ID and keeps scanning other folders", async t => {
   const { ctl, cwd, profile, save, frames } = setup(t);
   const first = path.join(profile, "sessions", "--one--");

@@ -261,14 +261,14 @@ function treeDirectory(scope, dir) {
   return scope.directories.has(scope.platform === "win32" ? name.toLowerCase() : name);
 }
 
-function* files(scope, incomplete, cache) {
+function* files(scope, incomplete) {
   function* selectedDirectory(dir) {
     try {
       if (scope.allowed && !samePinnedDir(dir, fs.realpathSync.native(dir), scope.platform)) {
         incomplete();
         return;
       }
-      yield* filesInFolder(dir, incomplete, cache);
+      yield* filesInFolder(dir, incomplete);
     } catch { incomplete(); }
   }
   if (scope.incomplete) incomplete();

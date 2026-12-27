@@ -394,8 +394,7 @@ async function scan(ctl, op) {
   op.versions = new Map();
   if (op.commit) return confirmFile(ctl, op, scope);
   if (op.hints) return scanHints(ctl, op, scope);
-  const dirs = { previous: op.full ? null : ctl.libraryDirs, next: new Map() };
-  const files = history.files(scope, () => { op.incomplete = true; }, dirs);
+  const files = history.files(scope, () => { op.incomplete = true; });
   let slice = performance.now();
   for (const file of files) {
     if (performance.now() - slice >= 4) {
@@ -422,7 +421,6 @@ async function scan(ctl, op) {
   if (!catalog.current(ctl, op)) return;
   if (contentMode(ctl).tag !== op.content.tag) { op.recheck = true; return; }
 
-  ctl.libraryDirs = dirs.next;
   if (!op.incomplete && ctl.reconcileAfterPartial) op.full = true;
   const missing = [];
   for (const [id, prior] of ctl.publishedSessions) {
