@@ -64,6 +64,18 @@ function fixture(t) {
   return { ctl, root, cwd, folder, custom, write, frames, candidates, request, search };
 }
 
+test("a session with a UTF-8 BOM is searchable under the same validated header as its catalog row", async t => {
+  const { ctl, write, search } = fixture(t);
+  const file = write("unicode", [message("hello", "田园 notes")]);
+  fs.writeFileSync(file, "\uFEFF" + fs.readFileSync(file, "utf8").replace(/\n/g, "\r\n"));
+  await ctl.publishLibrary();
+  assert.equal(ctl.publishedSessions.get("unicode")?.row.messageCount, 1);
+  const { data } = await search("田园");
+  assert.equal(data.skippedFiles + data.partialFiles, 0);
+  assert.deepEqual(data.results.map(row => row.id), ["unicode"]);
+  assert.deepEqual(data.results[0].snippets, [{ entryId: "hello", text: "田园 notes" }]);
+});
+
 test("one device search finds messages without an online room and ignores titles, tools, attachments and private fields", async t => {
   const { ctl, write, cwd, search } = fixture(t);
   const file = write("session", [

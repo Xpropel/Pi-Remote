@@ -130,7 +130,7 @@ async function contribution(item, today, signal, deadline, workerRead = false) {
   return {
     revision: item.stamp, size: item.size, days, models,
     errors: totalErrors,
-    ...(item.size > MAX_LINE_BYTES && totalErrors && { discarded: run.discarded }),
+    ...(totalErrors && { invalid: run.invalid, discarded: run.discarded }),
     // A future-dated log can become valid tomorrow without another write.
     ...(errors && { checkedDay: today }),
   };
@@ -205,9 +205,11 @@ function validEntry(item, entry, today, checked) {
   if (!object(entry) || entry.revision !== item.stamp || entry.size !== item.size ||
       !count(entry.errors) || !object(entry.days) || !object(entry.models) ||
       (entry.checkedDay && entry.checkedDay !== today)) return false;
-  // Older readers could discard an entire image-bearing message when
-  // the data field crossed chunks. Recheck only potentially stale rows.
-  if (item.size > MAX_LINE_BYTES && entry.errors && !count(entry.discarded)) return false;
+  // Earlier readers could miss a BOM-prefixed header or discard an
+  // image-bearing message across chunks. Recheck old partial records
+  // once, keeping the healthy counters even for a large installation.
+  if (entry.errors && (!count(entry.invalid) || !count(entry.discarded) ||
+      entry.invalid + entry.discarded > entry.errors)) return false;
   for (const [date, stats] of Object.entries(entry.days)) {
     if (!checked.dates.has(date)) {
       if (!/^\d{4}-\d\d-\d\d$/.test(date) || date > today || shiftDay(date, 0) !== date) return false;

@@ -389,6 +389,39 @@ test("a damaged cache entry is recalculated without discarding healthy files", a
   } finally { fs.rmSync(root, { recursive: true, force: true }) }
 })
 
+test("a UTF-8 BOM on the first line preserves the session start day, even after a cached parse error", async t => {
+  const root = mkTemp(), cachePath = path.join(root, "cache.json")
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const now = SESSION_DAY + 86_400_000
+  const options = { sessionRoot: root, cachePath, now }
+  const file = writeSession(root, "bom", [
+    "\uFEFF" + JSON.stringify(sessionRow(SESSION_DAY)), msg("user", now),
+  ])
+  const verify = ({ snapshot }) => {
+    assert.equal(snapshot.coverage.errors, 0)
+    assert.equal(snapshot.coverage.truncated, false)
+    assert.deepEqual(snapshot.days.map(d => [d.sessions, d.messages.user]), [[1, 0], [0, 1]])
+  }
+  verify(await scanUsage(options))
+  const cached = JSON.parse(fs.readFileSync(cachePath, "utf8"))
+  const entry = Object.values(cached.files)[0]
+  // A previous host missed the header and counted the session on the
+  // day of the first message. No filesystem change fixes that cache.
+  entry.errors = 1
+  delete entry.days[localDayKey(SESSION_DAY)]
+  entry.days[localDayKey(now)].sessions = 1
+  fs.writeFileSync(cachePath, JSON.stringify(cached))
+  const fresh = await scanUsage(options)
+  assert.equal(fresh.diagnostics.parsedFiles, 1)
+  verify(fresh)
+  assert.equal((await scanUsage(options)).diagnostics.cacheHitFiles, 1)
+  fs.appendFileSync(file, "\uFEFF" + JSON.stringify(msg("user", now)) + "\n")
+  const invalid = await scanUsage(options)
+  assert.equal(invalid.diagnostics.errors, 1, "a marker inside the stream is still malformed JSON")
+  assert.equal(invalid.snapshot.summary.totals.messagesUser, 1)
+  assert.equal((await scanUsage(options)).diagnostics.cacheHitFiles, 1)
+})
+
 test("streaming preserves usage after long text, binary data, escapes and split Unicode characters", async () => {
   const root = mkTemp()
   try {

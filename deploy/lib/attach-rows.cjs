@@ -35,7 +35,7 @@ async function scanRows(record, options, visit) {
     const end = Math.min(size, maxBytes);
     const parts = [];
     let bytes = 0, length = 0, invalid = 0, discarded = 0, span = 0;
-    let tooLong = false, image = false, imagePrefix = "", stop = false;
+    let firstLine = true, tooLong = false, image = false, imagePrefix = "", stop = false;
     let slice = performance.now() + 5;
     function feed(part, final) {
       // Search still treats the original on-disk length as the line
@@ -63,7 +63,10 @@ async function scanRows(record, options, visit) {
       if (!final) return;
       if (tooLong) discarded++;
       else if (length) {
-        const raw = (parts.length === 1 ? parts[0] : Buffer.concat(parts, length)).toString("utf8");
+        const line = (parts.length === 1 ? parts[0] : Buffer.concat(parts, length)).toString("utf8");
+        // Match the catalog and Pi header readers. The BOM is valid
+        // only at the start of the file and still counts on disk.
+        const raw = firstLine && line.charCodeAt(0) === 0xfeff ? line.slice(1) : line;
         if (raw.trim()) {
           let row;
           try { row = JSON.parse(raw); } catch { invalid++; }
@@ -72,6 +75,7 @@ async function scanRows(record, options, visit) {
       }
       length = 0;
       parts.length = 0;
+      firstLine = false;
       tooLong = image = false;
       imagePrefix = "";
     }
