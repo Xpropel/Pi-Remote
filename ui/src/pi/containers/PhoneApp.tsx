@@ -52,7 +52,7 @@ import { A_SESSION_MENU, SessionMenuContainer } from "./SessionMenuContainer"
 import { SettingsRoute } from "./SettingsRoute"
 import { preloadSettingsPage } from "../settings/load"
 import { TaskPanelContainer } from "./TaskPanelContainer"
-import { TranscriptContainer } from "./TranscriptContainer"
+import { ConversationView } from "./ConversationView"
 import { openPiDialog, PI_UI_IDS, type PiAppProps, type PiContainerProps, type PiSessionExtras, type Relay } from "./types"
 import { translate as __piT, tpl } from "../../i18n/index.ts"
 
@@ -312,7 +312,7 @@ function CursorMobileShell({
         keyboardOpen={p.keyboardOpen}
         scrollTop={isStatic ? "bottom" : undefined}
       >
-        <TranscriptContainer key={p.relay.historyEpoch} {...p} extras={extras} />
+        <ConversationView key={p.relay.historyEpoch} {...p} extras={extras} />
       </PiPhonePage>
     ) : null
   return (

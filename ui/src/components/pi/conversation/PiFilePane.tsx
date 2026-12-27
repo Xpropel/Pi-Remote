@@ -1,9 +1,10 @@
-import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { Fragment, lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { GhostIconButton, MenuSearch, SyntaxTokens, tokenizeLines } from "@/components/kit"
 import { Check, ChevronRight, ClipboardCopy, Code2, Copy, Download, Eye, FileText, FolderOpen, RefreshCw } from "@/components/kit/icons"
 import { cn } from "@/lib/utils"
 import { piBaseName, piBytes } from "@/components/pi/shared/format"
 import { PiSegmentedControl } from "@/components/pi/shared/PiSegmentedControl"
+import { LoadFailure } from "@/components/pi/shared/LoadFailure"
 import { PiSpinner } from "@/components/pi/shared/PiSpinner"
 import { hapticSelection, hapticSuccess } from "@/platform/haptics"
 import { canHighlightSource, fileLangLabelOf, highlightLangOfPath, highlightRouteOf } from "@/pi/model/highlight"
@@ -11,11 +12,15 @@ import { resolveRelativeFilePath } from "@/shell/filePreview"
 import { PiTranscriptActionsContext, type PiTranscriptActions } from "./actions"
 import { piCopyText, PI_COPIED_MS } from "./clipboard"
 import { PiHighlightTokens } from "./PiCodeBlock"
-import { PiProse } from "./PiProse"
 import { useCachedHighlightLines, useCodeColors } from "./useCachedHighlightLines"
 import { T_SECONDARY, TOUCH_44 } from "./styles"
 import type { PiFileResult } from "@/components/pi/shared/types"
 import { t } from "../../../i18n/index.ts"
+
+const PiProse = lazy(() => import("./PiProse").then(
+  module => ({ default: module.PiProse }),
+  () => ({ default: LoadFailure }),
+))
 
 export interface PiCodeHighlightRange {
   /** 1-based start line (inclusive) */
@@ -650,7 +655,9 @@ export function PiFilePane({
         ) : markdownPreview ? (
           <div data-pi-part="file-markdown" className={phone ? "px-4 py-3" : "px-5 py-4"}>
             <PiTranscriptActionsContext.Provider value={previewActions}>
-              <PiProse markdown={file.text} />
+              <Suspense fallback={<PiSpinner live size={18} />}>
+                <PiProse markdown={file.text} />
+              </Suspense>
             </PiTranscriptActionsContext.Provider>
           </div>
         ) : (

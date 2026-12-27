@@ -1,5 +1,5 @@
 import { createElement } from "react"
-import { PiStreamTopLine } from "@/components/pi/conversation/PiStreamLines"
+import { PiStreamTopLine } from "@/components/pi/conversation/PiReceipt"
 import { PiCopyField } from "@/components/pi/shared"
 import { attachCommand } from "@/relay/devices"
 import type { PiContainerProps, PiSessionExtras } from "./types"

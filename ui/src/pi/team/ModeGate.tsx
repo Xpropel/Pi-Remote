@@ -3,7 +3,10 @@ import { UserRound, UsersRound } from "lucide-react"
 import { t } from "@/i18n/index"
 import { PiVariantBoundary } from "../PiVariantBoundary"
 import { type Mode, ModeContext, tabPreference, landingMode, preloadAllowed } from "./mode"
+import { LoadFailure } from "@/components/pi/shared/LoadFailure"
 import "./mode.css"
+
+export { LoadFailure }
 
 type Screen = { mode: Mode; entry?: ComponentType; failed?: boolean }
 
@@ -20,15 +23,6 @@ function preparePersonal() {
   link.crossOrigin = "anonymous"
   link.fetchPriority = "low"
   document.head.append(link)
-}
-
-export function LoadFailure() {
-  return (
-    <div className="pi-mode-issue" role="alert">
-      <p>{t("This view couldn’t load. Check your connection and reload.")}</p>
-      <button type="button" onClick={() => location.reload()}>{t("Reload")}</button>
-    </div>
-  )
 }
 
 export function ModeGate({ initial, entry }: { initial: Mode; entry: ComponentType }) {

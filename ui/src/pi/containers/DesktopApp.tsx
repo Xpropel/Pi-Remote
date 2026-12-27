@@ -34,7 +34,7 @@ import { SessionInfoContainer } from "./SessionInfoContainer"
 import { SessionMenuContainer } from "./SessionMenuContainer"
 import { SettingsRoute } from "./SettingsRoute"
 import { SidebarContainer } from "./SidebarContainer"
-import { TranscriptContainer } from "./TranscriptContainer"
+import { ConversationView } from "./ConversationView"
 import type { PiAppProps, PiContainerProps } from "./types"
 
 /**
@@ -195,7 +195,7 @@ export function DesktopApp(props: PiAppProps & { theme?: PiTheme }) {
     ) : boot === "connecting" || (session && !ready) ? (
       <BootContainer {...p} />
     ) : session ? (
-      <TranscriptContainer key={p.relay.historyEpoch} {...p} extras={extras} />
+      <ConversationView key={p.relay.historyEpoch} {...p} extras={extras} />
     ) : ui.view === "new" ? (
       <NewSessionContainer {...p} />
     ) : (

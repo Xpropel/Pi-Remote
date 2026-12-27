@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test"
-import { viewerHello } from "./personalFrames"
+import { emptyData, historyGrant, viewerHello } from "./personalFrames"
 
 /** The first credential screen must work before any workspace is selected.
  * A cached returning login or a direct session link can take the fast path. */
@@ -53,7 +53,8 @@ for (const width of [390, 1440]) {
     await expect(page.getByRole("button", { name: "Settings", exact: true })).toBeVisible()
     expect(attempts).toEqual(["synthetic-credential"])
     expect(premature).toEqual([])
-    expect(scripts.filter(url => /\/vendor-markdown-/.test(url))).toHaveLength(1)
+    // Neither an empty workspace nor the phone list renders a transcript.
+    expect(scripts.filter(url => /\/(vendor-markdown|vendor-marked|PiReply|TranscriptContainer)-/.test(url))).toEqual([])
   })
 }
 
@@ -280,3 +281,66 @@ for (const saveData of [false, true]) {
     expect(await page.evaluate(() => JSON.stringify(localStorage).includes("keep-this-token-local"))).toBe(false)
   })
 }
+
+async function phoneList(page: Page) {
+  const { scripts } = watchEntries(page)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.routeWebSocket(/.*/, socket => {
+    const send = (frame: object) => socket.send(JSON.stringify(frame))
+    socket.onMessage(raw => {
+      const frame = JSON.parse(String(raw))
+      const { type, id, room } = frame
+      if (type === "auth") {
+        send({
+          ...viewerHello,
+          devices: [{ ...historyGrant, id: "desk", name: "Desk", platform: "linux", online: true }],
+          rooms: [{ enc: 0, id: "today", name: "Today", deviceId: "desk", accountId: "admin", label: "Today",
+            online: true, busy: false, cwd: "/work" }],
+        })
+      } else if (type === "query") send(emptyData(frame))
+      else if (type === "subscribe") {
+        send({ type: "subscribed", id, room, online: true, busy: false })
+        send({ type: "snapshot", room, rev: "start", seq: 0, busy: false,
+          messages: [{ role: "assistant", content: "Current conversation", timestamp: Date.now() }] })
+      } else if (type === "command") {
+        send({ type: "ack", id, room, ok: true, data: { settings: {}, available: [] } })
+      }
+    })
+  })
+  await page.goto("/#t=local-viewer")
+  const row = page.locator('[data-pi-row-key="today"]').first()
+  await expect(row).toBeVisible()
+  return { row, scripts }
+}
+
+test("a phone can return to the list if the first transcript download fails", async ({ page }) => {
+  await page.route(/\/assets\/vendor-markdown-.*\.js$/, route => route.abort())
+  const { row, scripts } = await phoneList(page)
+  expect(scripts.some(path => path.includes("/vendor-markdown-"))).toBe(false)
+  await row.click()
+  await expect(page.getByRole("alert")).toContainText("This view couldn’t load")
+  await expect(page.locator("[data-pi-variant-error]")).toHaveCount(0)
+  await page.goBack()
+  await expect(row).toBeVisible()
+  await expect(page.getByRole("button", { name: "Settings", exact: true })).toBeEnabled()
+})
+
+test("data saving skips idle phone settings and conversation loads but allows explicit navigation", async ({ page }) => {
+  await page.clock.install()
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "connection", { value: { effectiveType: "4g", saveData: true }, configurable: true })
+  })
+  const { row, scripts } = await phoneList(page)
+  await page.clock.fastForward(3000)
+  const settings = page.getByRole("button", { name: "Settings", exact: true })
+  await expect(settings).toBeVisible()
+  expect(scripts.filter(path => /\/(vendor-markdown|MobileSettingsPage|TranscriptContainer)-/.test(path))).toEqual([])
+  await row.click()
+  await expect(page.getByText("Current conversation", { exact: true })).toBeVisible()
+  expect(scripts.filter(path => path.includes("/vendor-markdown-"))).toHaveLength(1)
+  await page.goBack()
+  await expect(row).toBeVisible()
+  await settings.click()
+  await expect(page.locator('[data-pi-settings-mobile]')).toBeVisible()
+  expect(scripts.filter(path => path.includes("/MobileSettingsPage-"))).toHaveLength(1)
+})
