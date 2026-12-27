@@ -587,6 +587,14 @@ test("lost enrollment verification binds the exact local record, target server, 
   await assert.rejects(resume(), { code: "wrong_team" });
   assert.equal(checks, 1);
   mode = "ready";
+  // Recovery must not promote a partially corrupted staging record.
+  const record = JSON.parse(contents);
+  for (const field of ["ticket", "fingerprint", "project", "team"]) {
+    fs.writeFileSync(stage, JSON.stringify({ ...record, [field]: [record[field]] }));
+    await assert.rejects(resume(), { code: "invalid_host" });
+    assert(!fs.existsSync(config));
+  }
+  assert.equal(checks, 1);
   const another = await f.project("Different host");
   fs.writeFileSync(stage, JSON.stringify({ ...JSON.parse(contents), project: another.id }));
   await assert.rejects(resume(), { code: "enrollment_not_accepted" });

@@ -5,126 +5,58 @@ const path = require("node:path");
 const { WebSocket } = require("ws");
 const { check, TeamError, secretHash, opaqueId, issue, digest } = require("./access");
 const { privateDir, syncFolder } = require("./private-paths");
-const { sharedFiles, snapshotName, snapshotInfo, snapshotChanges, FILE_LIMIT } = require("./shared-files");
+const { snapshotInfo, snapshotChanges } = require("./shared-files");
+const { readPrivate, collect, samePath, verifySelection } = require("./host-files");
 const { serverOrigin } = require("./origin");
 const { preparePi } = require("./pi");
-const { operations, routePath } = require("./protocol/contract.mjs");
-const { readTeamJson } = require("./protocol/http.mjs");
-const { failure, hasTeamCredential, id, limits, reply, workerUsage } = require("./protocol/models.mjs");
+const { contact } = require("./host-api");
+const { hasTeamCredential, id, limits, reply, workerUsage } = require("./protocol/models.mjs");
 const { sockets, workerHello, workerAuth, workerReady, workerEvent, workerProgress, claim, result } = require("./protocol/events.mjs");
+const { objectValue } = require("./protocol/schema.mjs");
 
-function samePath(a, b, platform = process.platform) {
-  return platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+/**
+ * @typedef {{dir: string, server: string}} EnrollmentTarget
+ * @typedef {import("./protocol/contract.mjs").Result<"inspectHost">} Inspection
+ * @typedef {{team: string, server: string, project: Inspection["project"] & {operator: string},
+ *   files: string[], approval: boolean, grantOwner: boolean}} EnrollmentPlan
+ * @typedef {{dir: string, root?: string, share?: readonly string[]}} Selection
+ * @typedef {ReturnType<typeof enrollmentState>} Enrollment
+ * @typedef {import("./protocol/contract.mjs").Result<"hostSnapshots">} Inventory
+ * @typedef {{name: string, bytes: number}} ListedFile
+ * @typedef {{status: string, server: string, team: string, project: string, device: string, id: string,
+ *   projectRevision: number, snapshotRevision: string, files: ListedFile[]}} Summary
+ * @typedef {Summary & Omit<ReturnType<typeof snapshotChanges>, "changed"> & {confirmation: string}} SnapshotPlan
+ */
+
+/** @param {string} content */
+function parseRecord(content) {
+  /** @type {unknown} */
+  let record;
+  try { record = JSON.parse(content); }
+  catch { throw new TeamError("invalid_host"); }
+  check(objectValue(record), "invalid_host");
+  return record;
 }
 
-// Open the selected regular file once. Refuse a changed path, growth after
-// the size check or an edit during the read. Never stream an unbounded file.
-function readSelected(file, limit, secret = false) {
-  const options = { bigint: true };
-  const stat = fs.lstatSync(file, options);
-  check(stat.isFile() && stat.nlink === 1n && stat.size <= limit, secret ? "private_file_required" : "file_type");
-  if (secret) check(process.platform === "win32" || (stat.uid === BigInt(process.getuid()) && !(stat.mode & 0o077n)), "private_file_required");
-  const same = next => next.isFile() && next.dev === stat.dev && next.ino === stat.ino && next.nlink === 1n &&
-    next.size === stat.size && next.ctimeNs === stat.ctimeNs && next.mtimeNs === stat.mtimeNs;
-  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
-  try {
-    check(same(fs.fstatSync(fd, options)), "file_changed");
-    const data = Buffer.allocUnsafe(Number(stat.size) + 1);
-    let used = 0;
-    while (used < data.length) {
-      const read = fs.readSync(fd, data, used, data.length - used);
-      if (!read) break;
-      used += read;
-    }
-    check(used === Number(stat.size) && same(fs.fstatSync(fd, options)) && same(fs.lstatSync(file, options)), "file_changed");
-    return data.subarray(0, used);
-  } finally { fs.closeSync(fd); }
+/** @param {Record<string, unknown>} record */
+function hostIdentity({ team, project, key }) {
+  check(id.is(team) && id.is(project) && typeof key === "string" && secretHash("host", team, key), "invalid_host");
+  return { team, project, key };
 }
 
-function readPrivate(file, limit = 8192) {
-  return readSelected(file, limit, true).toString("utf8").trim();
-}
-
-function collect(root, selections, privateRoot) {
-  check(fs.lstatSync(root).isDirectory(), "invalid_root");
-  const folder = fs.realpathSync(root);
-  check(selections.length <= limits.files, "file_limit");
-  return sharedFiles(selections.map(file => {
-    check(!path.isAbsolute(file) && !file.includes(":"), "file_name");
-    const parts = file.split(/[\\/]/);
-    let current = folder;
-    for (const part of parts) {
-      check(part && !part.startsWith("."), "file_name");
-      current = path.join(current, part);
-      check(!fs.lstatSync(current).isSymbolicLink(), "file_name");
-    }
-    const name = snapshotName(parts.at(-1));
-    if (privateRoot) {
-      const relative = path.relative(privateRoot, current);
-      check(relative.startsWith(".." + path.sep) || path.isAbsolute(relative), "private_content");
-    }
-    check(samePath(fs.realpathSync(current), current), "file_type");
-    const bytes = readSelected(current, FILE_LIMIT);
-    check(samePath(fs.realpathSync(current), current), "file_changed");
-    let content;
-    try { content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); }
-    catch { throw new TeamError("file_type"); }
-    return { name, content };
-  }));
-}
-
-// The operator can edit or withdraw a file while reviewing its name.
-// Check the full selection again before staging enrollment or publishing.
-function verifySelection(files, read) {
-  let current;
-  try { current = read(); }
-  catch (error) {
-    if (error.code === "ENOENT" || error.code === "ENOTDIR") throw new TeamError("file_changed");
-    throw error;
-  }
-  check(!snapshotChanges(files, current).changed, "file_changed");
-}
-
-async function contact(base, operation, body, host) {
-  const spec = operations[operation];
-  check((spec.surface === "host") === !!host && spec.body.is(body ?? null), "invalid_host");
-  const params = host ? { projectId: host.project } : {};
-  const res = await fetch(base + routePath(operation, params), {
-    method: spec.method, redirect: "error", signal: AbortSignal.timeout(15000),
-    headers: {
-      ...(host ? { Authorization: "Bearer " + host.key } : {}),
-      ...(body ? { "Content-Type": "application/json" } : {}),
-    },
-    ...(body ? { body: JSON.stringify(body) } : {}),
-  });
-  let response;
-  try { response = await readTeamJson(res, operation); }
-  catch { throw new TeamError(host ? "invalid_host" : "wrong_team"); }
-  if (!res.ok && failure.is(response) && (host || ["bad_invite","slow_down","bad_key"].includes(response.error.code))) {
-    throw new TeamError(response.error.code, res.status);
-  }
-  check(res.ok && spec.success.is(response), host ? "invalid_host" : "registration_failed");
-  if (host) {
-    const { project, files } = response.data;
-    check(project.id === host.project && response.requestId === res.headers.get("x-request-id") &&
-      new Set(files.map(file => file.name)).size === files.length &&
-      new Set(files.map(file => file.id)).size === files.length &&
-      files.reduce((sum, file) => sum + file.bytes, 0) <= limits.snapshotBytes, "invalid_host");
-  }
-  return response.data;
-}
-
+/** @param {string} file @param {object} value */
 function writePrivate(file, value) {
   fs.writeFileSync(file, JSON.stringify(value) + "\n", { flag: "wx", mode: 0o600, flush: true });
   syncFolder(path.dirname(file));
 }
 
+/** @param {string} base @param {ReturnType<typeof hostIdentity>} pending */
 async function confirmed(base, pending) {
   try {
     const result = await contact(base, "confirmHost", { projectId: pending.project, key: pending.key });
     return result.projectId === pending.project;
   } catch (error) {
-    if (error.code === "bad_key") return false;
+    if (error instanceof TeamError && error.code === "bad_key") return false;
     throw new TeamError("enrollment_pending");
   }
 }
@@ -132,14 +64,16 @@ async function confirmed(base, pending) {
 // Only the private staging record can recover a committed key. Check both
 // the directory and the credential file again after asynchronous calls.
 // A receipt may arrive after the local operator moved or replaced a folder.
+/** @param {string} dir @param {string} base @param {boolean} [allowActive] */
 function enrollmentState(dir, base, allowActive = false) {
+  /** @param {string} file */
   const stat = file => fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
   const home = stat(dir);
-  check(home?.isDirectory(), "unsafe_directory");
+  check(home && home.isDirectory(), "unsafe_directory");
   const folder = privateDir(dir);
   const agent = path.join(folder, "pi");
   const profile = stat(agent);
-  check(profile?.isDirectory() && samePath(privateDir(agent), agent), "unsafe_directory");
+  check(profile && profile.isDirectory() && samePath(privateDir(agent), agent), "unsafe_directory");
   const stage = path.join(folder, "host.pending.json");
   const config = path.join(folder, "host.json");
   const pending = stat(stage), active = stat(config);
@@ -147,22 +81,23 @@ function enrollmentState(dir, base, allowActive = false) {
   const file = pending || active;
   check(file, "invalid_host");
   const content = readPrivate(pending ? stage : config);
-  let record;
-  try { record = JSON.parse(content); }
-  catch { throw new TeamError("invalid_host"); }
-  check(record && record.server === base, "host_dir_in_use");
-  check(/^[a-f0-9]{32}$/.test(record.team) && /^[a-f0-9]{32}$/.test(record.project) &&
-    /^[a-f0-9]{64}$/.test(record.ticket) && /^[a-f0-9]{64}$/.test(record.fingerprint) &&
-    secretHash("host", record.team, record.key), "invalid_host");
+  const data = parseRecord(content);
+  check(data.server === base, "host_dir_in_use");
+  const { ticket, fingerprint } = data;
+  check(typeof ticket === "string" && /^[a-f0-9]{64}$/.test(ticket) &&
+    typeof fingerprint === "string" && /^[a-f0-9]{64}$/.test(fingerprint), "invalid_host");
+  const record = { ...hostIdentity(data), ticket, fingerprint };
   const identity = [home.dev, home.ino, profile.dev, profile.ino, file.dev, file.ino, digest(content)].join("/");
   return { dir, base, record, identity, folder, agent, stage, config, active: !!active };
 }
 
+/** @param {Enrollment} saved */
 function verifyEnrollment(saved) {
   const actual = enrollmentState(saved.dir, saved.base, saved.active);
   check(samePath(actual.folder, saved.folder) && actual.active === saved.active && actual.identity === saved.identity, "enrollment_changed");
 }
 
+/** @param {Enrollment} saved */
 function activateEnrollment(saved) {
   verifyEnrollment(saved);
   if (!saved.active) fs.renameSync(saved.stage, saved.config);
@@ -172,19 +107,24 @@ function activateEnrollment(saved) {
 
 // No enrollment code, files, permissions or second registration are sent.
 // A previously completed activation can be checked again after a lost exit.
+/** @param {EnrollmentTarget} target */
 async function resumeEnrollment({ server, dir }) {
   const base = serverOrigin(server);
   const saved = enrollmentState(dir, base, true);
-  const { team } = await contact(base, "service");
+  const { team } = await contact(base, "service", null);
   check(team.id === saved.record.team, "wrong_team");
   verifyEnrollment(saved);
   check(await confirmed(base, saved.record), "enrollment_not_accepted");
   return activateEnrollment(saved);
 }
 
+/**
+ * @param {EnrollmentTarget & Selection & {code: string, approval?: boolean, grantOwner?: boolean,
+ *   confirm: (plan: EnrollmentPlan) => boolean | Promise<boolean>}} options
+ */
 async function enrollHost({ server, dir, code, root, share = [], approval = false, grantOwner = false, confirm }) {
   const base = serverOrigin(server);
-  const { team: info } = await contact(base, "service");
+  const { team: info } = await contact(base, "service", null);
   const ticket = secretHash("enrollment", info.id, code);
   check(ticket, "wrong_team");
   // Nothing is published until the operator confirms. Only the matching
@@ -195,10 +135,10 @@ async function enrollHost({ server, dir, code, root, share = [], approval = fals
   const agent = path.join(folder, "pi");
   const settings = path.join(agent, "settings.json");
   check(!fs.lstatSync(config, { throwIfNoEntry: false }), "host_dir_in_use");
-  let pending, saved;
+  let saved;
   if (fs.lstatSync(stage, { throwIfNoEntry: false })) {
     saved = enrollmentState(dir, base);
-    pending = saved.record;
+    const pending = saved.record;
     check(pending.team === info.id && pending.ticket === ticket, "host_dir_in_use");
     if (await confirmed(base, pending)) return activateEnrollment(saved);
   }
@@ -211,7 +151,7 @@ async function enrollHost({ server, dir, code, root, share = [], approval = fals
   const grant = grantOwner ? { name: project.operator, bits: 127 } : undefined;
   // The private staging-file fingerprint stays stable across software upgrades.
   const fingerprint = digest(JSON.stringify({ project: project.id, code, approval, files, grant }));
-  if (pending) check(pending.project === project.id && pending.fingerprint === fingerprint, "host_dir_in_use");
+  if (saved) check(saved.record.project === project.id && saved.record.fingerprint === fingerprint, "host_dir_in_use");
   check(await confirm({ team: info.name, server: base, project, files: files.map(f => f.name), approval, grantOwner }), "not_confirmed");
   if (files.length) verifySelection(files, read);
   privateDir(folder);
@@ -220,12 +160,13 @@ async function enrollHost({ server, dir, code, root, share = [], approval = fals
     check(!fs.readdirSync(folder).length, "host_dir_in_use");
     privateDir(agent);
     writePrivate(settings, { cacheWarming: "off", retry: { enabled: false } });
-    pending = { server: base, team: info.id, project: project.id, key: issue("host", info.id), ticket, fingerprint };
+    const pending = { server: base, team: info.id, project: project.id, key: issue("host", info.id), ticket, fingerprint };
     writePrivate(stage, pending);
     saved = enrollmentState(dir, base);
     check(saved.record.key === pending.key && saved.record.fingerprint === fingerprint &&
       saved.record.team === info.id && saved.record.project === project.id && saved.record.ticket === ticket, "enrollment_changed");
   }
+  const pending = saved.record;
   try {
     const result = await contact(base, "enrollHost", { projectId: project.id, code, approval, files, grantOwner, hostKey: pending.key });
     check(result.project.id === pending.project, "wrong_team");
@@ -295,20 +236,20 @@ function runTurn(run, job, send, settle, log) {
   return { controller, work };
 }
 
+/** @param {string} dir */
 function readHost(dir) {
   check(fs.existsSync(dir), "invalid_host");
   const folder = privateDir(dir);
   const content = readPrivate(path.join(folder, "host.json"));
-  let config;
-  try { config = JSON.parse(content); }
-  catch { throw new TeamError("invalid_host"); }
-  check(id.is(config?.team) && id.is(config.project) && secretHash("host", config.team, config.key), "invalid_host");
-  const base = serverOrigin(config.server);
+  const record = parseRecord(content);
+  const config = hostIdentity(record);
+  const base = serverOrigin(record.server);
   return { folder, config, base };
 }
 
 // Validate the same private identity as startup. This check stays offline
 // and does not claim that the server still accepts the local enrollment.
+/** @param {{dir: string, model?: string}} options */
 function checkHost({ dir, model }) {
   const { folder } = readHost(dir);
   preparePi(folder, model);
@@ -316,22 +257,28 @@ function checkHost({ dir, model }) {
 
 // The host chooses every path. No server field is ever used as a local
 // filename. Previews and console output contain metadata only.
+/**
+ * @param {Selection & {clear?: boolean, checkOnly?: boolean,
+ *   confirm?: (plan: SnapshotPlan) => boolean | Promise<boolean>}} options
+ */
 async function updateSnapshots({ dir, root, share = [], clear = false, checkOnly = false, confirm }) {
   check(dir && (clear ? !root && !share.length : !!root === !!share.length), "usage");
   const { folder, config, base } = readHost(dir);
-  const { team } = await contact(base, "service");
+  const { team } = await contact(base, "service", null);
   check(team.id === config.team, "wrong_team");
-  const inspect = () => contact(base, "hostSnapshots", undefined, config);
+  const inspect = () => contact(base, "hostSnapshots", null, config);
   const current = await inspect();
   const { project, snapshotRevision } = current;
+  /** @param {string} name */
   const label = name => hasTeamCredential(name) ? "[redacted]" : name;
+  /** @param {string} status @param {{snapshotRevision: string, files: ListedFile[]}} inventory @returns {Summary} */
   const summary = (status, inventory) => ({
     status, server: base, team: label(team.name), project: label(project.name), device: label(project.device),
     id: project.id, projectRevision: project.revision, snapshotRevision: inventory.snapshotRevision,
     files: inventory.files.map(({ name, bytes }) => ({ name: label(name), bytes })),
   });
   if (!clear && !share.length) return summary("listed", current);
-  const read = () => clear ? [] : collect(root, share, folder);
+  const read = () => root ? collect(root, share, folder) : [];
   const files = read();
   const desired = files.map(snapshotInfo);
   const changes = snapshotChanges(current.files, desired);
@@ -351,6 +298,7 @@ async function updateSnapshots({ dir, root, share = [], clear = false, checkOnly
   const latest = readHost(folder);
   check(latest.base === base && latest.config.key === config.key && latest.config.project === config.project, "invalid_host");
   verifySelection(files, read);
+  /** @param {Inventory} result */
   const matches = result => result.project.revision === project.revision && !snapshotChanges(result.files, desired).changed;
   try {
     const result = await contact(base, "publishSnapshots", { projectRevision: project.revision, snapshotRevision, files }, config);
