@@ -64,6 +64,39 @@ test("incomplete and incompatible auth results cannot register a device", t => {
   }
 });
 
+test("an invalid workspace in one log cannot block the whole catalog or prove a removal", async t => {
+  const { ctl, frames, save, cwd } = fixture(t);
+  const healthy = save("healthy");
+  const corrupt = () => {
+    const file = save("damaged");
+    const [, ...entries] = fs.readFileSync(file, "utf8").split("\n");
+    const header = { type: "session", version: 3, id: "damaged", cwd: cwd + "\0invalid" };
+    fs.writeFileSync(file, [JSON.stringify(header), ...entries].join("\n"));
+  };
+  corrupt();
+  await ctl.publishLibrary();
+  assert.equal(ctl.libraryIncomplete, true);
+  assert.deepEqual(frames.flatMap(frame => frame.sessions.map(row => row.id)), ["healthy"]);
+  assert.ok(frames.every(frame => frame.truncated && !frame.removed));
+  assert.equal(ctl.publishedSessions.size, 1);
+  save("damaged");
+  await ctl.rescanOnce();
+  assert.equal(ctl.libraryIncomplete, false);
+  assert.equal(ctl.publishedSessions.size, 2);
+  const known = ctl.publishedSessions.get("damaged");
+  corrupt();
+  fs.unlinkSync(healthy);
+  frames.length = 0;
+  await ctl.publishLibrary();
+  assert.equal(ctl.libraryIncomplete, true);
+  assert.equal(ctl.publishedSessions.get("damaged"), known);
+  assert.ok(ctl.uncertainSessions.has("damaged"));
+  assert.ok(ctl.publishedSessions.has("healthy"));
+  assert.ok(frames.every(frame => !frame.removed && frame.truncated));
+  await preview(ctl, "damaged", "unavailable");
+  assert.equal(frames.at(-1).code, "session_switched");
+});
+
 test("a single page, a live edit and a removal become visible only at their own receipt", async t => {
   const { ctl, frames, save, socket } = fixture(t);
   const file = save("live");

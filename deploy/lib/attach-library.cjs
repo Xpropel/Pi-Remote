@@ -216,6 +216,10 @@ async function observe(ctl, op, scope, file, refresh) {
       if (currentStamp !== stamp(file)) throw new Error("Session changed while reading");
       return false;
     }
+    // The relay rejects a whole transaction containing a NUL in a
+    // workspace path. Isolate the damaged file like an unreadable log
+    // and never let this partial observation establish absence.
+    if (archive.cwd.includes("\0")) throw new Error("Invalid session workspace");
     // New records on the cold tree walk are still private until the
     // independent membership check below verifies every path and stamp.
     const defer = !prior && !refresh && op.full && op.coverage !== "listed";
