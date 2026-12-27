@@ -1025,7 +1025,8 @@ test("Android native v2.3 optimizations: PiSpeech voice input, PiHaptics linear-
     "utf8",
   );
   assert.match(liveServiceJava, /ellipsizeMiddlePath/);
-  assert.match(liveServiceJava, /head \+ "…" \+ tail/);
+  // Unicode boundaries and suffixes are exercised by LiveUpdateTextTest on the JVM.
+  assert.match(liveServiceJava, /compactModelId\(rawModel,/);
   assert.match(liveServiceJava, /raw\.trim\(\)\.toLowerCase\(Locale\.ROOT\)/);
 
   const brandJava = fs.readFileSync(

@@ -1,5 +1,11 @@
 package com.piremote.app;
 
+import static com.piremote.app.LiveUpdateText.compactModelId;
+import static com.piremote.app.LiveUpdateText.ellipsizeMiddlePath;
+import static com.piremote.app.LiveUpdateText.ellipsizeVisual;
+import static com.piremote.app.LiveUpdateText.sanitizeCardLine;
+import static com.piremote.app.LiveUpdateText.sanitizeCardMultiline;
+
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -844,66 +850,6 @@ public class LiveUpdateService extends Service {
         return s;
     }
 
-    static String compactModelId(String s, int maxLen) {
-        // Trim trailing date stamp (e.g. "-20250514" or "-1017"), then middle-truncate so
-        // critical version or speed suffixes (e.g. "-4-6", "-flash", "-fast") stay visible.
-        String cleaned = s.replaceFirst("-\\d{4,8}$", "");
-        if (cleaned.length() <= maxLen) return cleaned;
-        if (maxLen <= 5) {
-            return cleaned.substring(0, Math.max(1, maxLen - 1)).trim() + "…";
-        }
-        int tailLen = Math.max(4, Math.min(7, (maxLen - 1) / 2));
-        int headLen = Math.max(2, maxLen - 1 - tailLen);
-        String head = cleaned.substring(0, headLen).replaceAll("[-_.\\s]+$", "");
-        String tail = cleaned.substring(cleaned.length() - tailLen).replaceAll("^[-_.\\s]+", "");
-        if (head.isEmpty() || tail.isEmpty()) {
-            return cleaned.substring(0, Math.max(1, maxLen - 1)).trim() + "…";
-        }
-        return head + "…" + tail;
-    }
-
-    /**
-     * Middle-truncate path-like activity snippets (e.g. "read · ui/src/.../PiModelMenu.tsx")
-     * so filenames stay visible on narrow Fluid Cloud rows; falls back to normal visual ellipsize.
-     */
-    private static String ellipsizeMiddlePath(@Nullable String raw, float maxUnits) {
-        if (raw == null) return "";
-        String cleaned = raw.replaceAll("[\\p{Cntrl}]+", " ").replaceAll("\\s+", " ").trim();
-        if (cleaned.isEmpty()) return "";
-        float total = 0f;
-        for (int i = 0; i < cleaned.length(); i++) {
-            total += charVisualUnits(cleaned.charAt(i));
-        }
-        if (total <= maxUnits) return cleaned;
-        int lastSlash = cleaned.lastIndexOf('/');
-        if (lastSlash > 3 && lastSlash < cleaned.length() - 2) {
-            String tail = cleaned.substring(lastSlash + 1);
-            float tailUnits = 0f;
-            for (int i = 0; i < tail.length(); i++) {
-                tailUnits += charVisualUnits(tail.charAt(i));
-            }
-            if (tailUnits + 6f <= maxUnits) {
-                float headBudget = maxUnits - tailUnits - 2.6f;
-                float acc = 0f;
-                int cut = 0;
-                for (int i = 0; i < lastSlash; i++) {
-                    float w = charVisualUnits(cleaned.charAt(i));
-                    if (acc + w > headBudget) break;
-                    acc += w;
-                    cut = i + 1;
-                }
-                String head = cleaned.substring(0, Math.max(1, cut)).trim();
-                while (head.endsWith("/") || head.endsWith("·") || head.endsWith("-")) {
-                    head = head.substring(0, head.length() - 1).trim();
-                }
-                if (!head.isEmpty()) {
-                    return head + "/…/" + tail;
-                }
-            }
-        }
-        return ellipsizeVisual(cleaned, maxUnits);
-    }
-
     private static String contextRingGlyph(int pct) {
         if (pct <= 0) return "○";
         if (pct <= 35) return "◔";
@@ -1009,71 +955,6 @@ public class LiveUpdateService extends Service {
         String cleaned = sb.toString().replaceAll("\\s+", " ").trim();
         if (cleaned.isEmpty()) return fallback;
         return cleaned.length() > maxLen ? cleaned.substring(0, maxLen).trim() : cleaned;
-    }
-
-    /**
-     * Strict visual-width single-line truncation with "..." so ColorOS 17 Fluid Cloud rows
-     * never wrap onto a second line (CJK / full-width chars count as 2.0 units, Latin ~1.0).
-     */
-    private static String ellipsizeVisual(@Nullable String raw, float maxUnits) {
-        if (raw == null) return "";
-        String cleaned = raw.replaceAll("[\\p{Cntrl}]+", " ").replaceAll("\\s+", " ").trim();
-        if (cleaned.isEmpty()) return "";
-        float total = 0f;
-        for (int i = 0; i < cleaned.length(); i++) {
-            total += charVisualUnits(cleaned.charAt(i));
-        }
-        if (total <= maxUnits) return cleaned;
-        float budget = Math.max(4f, maxUnits - 2.1f);
-        float acc = 0f;
-        int cut = 0;
-        for (int i = 0; i < cleaned.length(); i++) {
-            float w = charVisualUnits(cleaned.charAt(i));
-            if (acc + w > budget) break;
-            acc += w;
-            cut = i + 1;
-        }
-        String prefix = cleaned.substring(0, Math.max(1, cut)).trim();
-        while (prefix.endsWith(".") || prefix.endsWith("·") || prefix.endsWith("-")) {
-            prefix = prefix.substring(0, prefix.length() - 1).trim();
-        }
-        return prefix + "...";
-    }
-
-    private static float charVisualUnits(char c) {
-        if (c >= 0x2E80 && c <= 0x9FFF) return 1.95f;
-        if (c >= 0xAC00 && c <= 0xD7AF) return 1.95f;
-        if (c >= 0xF900 && c <= 0xFAFF) return 1.95f;
-        if (c >= 0xFF00 && c <= 0xFFEF) return 1.95f;
-        if (c == 'i' || c == 'l' || c == 'I' || c == '1' || c == '.' || c == ',' || c == ':' || c == ';' || c == ' ' || c == '·' || c == '|') {
-            return 0.55f;
-        }
-        if (c == 'W' || c == 'M' || c == 'm' || c == 'w' || c == '%' || c == '@') {
-            return 1.3f;
-        }
-        if (c >= 'A' && c <= 'Z') return 1.15f;
-        return 1.0f;
-    }
-
-    /** Clean single-line readable Unicode text for conversation titles, task names, and model IDs. */
-    private static String sanitizeCardLine(@Nullable String raw, String fallback, int maxLen) {
-        if (raw == null) return fallback;
-        String cleaned = raw.replaceAll("[\\p{Cntrl}]+", " ").replaceAll("\\s+", " ").trim();
-        if (cleaned.isEmpty()) return fallback;
-        return cleaned.length() > maxLen ? cleaned.substring(0, Math.max(1, maxLen - 1)).trim() + "…" : cleaned;
-    }
-
-    /** Clean multiline readable Unicode text for expanded card body. */
-    private static String sanitizeCardMultiline(@Nullable String raw, String fallback, int maxLen) {
-        if (raw == null) return fallback;
-        String cleaned = raw
-            .replace("\r\n", "\n")
-            .replace('\r', '\n')
-            .replaceAll("[\\x00-\\x09\\x0B-\\x1F\\x7F]+", " ")
-            .replaceAll("[ \\t]+", " ")
-            .trim();
-        if (cleaned.isEmpty()) return fallback;
-        return cleaned.length() > maxLen ? cleaned.substring(0, Math.max(1, maxLen - 1)).trim() + "…" : cleaned;
     }
 
     @Nullable
