@@ -140,17 +140,21 @@ test("forking from a user message restores the complete original including inden
   const host = await open(page, true, "fork")
   await editor(page).fill("New draft")
   await host.menu("fork")
-  // A phone can finish closing the sheet before history.back() emits
-  // popstate. Force that ordering, then let the actual browser navigate.
+  // Hold exactly one backward step as the sheet closes. Browsers implement
+  // it through back() or go(-1). Any other distance must still fail.
   await page.evaluate(() => {
     const back = history.back.bind(history)
-    history.back = () => {
+    const go = history.go.bind(history)
+    const hold = () => {
       history.back = back
+      history.go = go
       document.documentElement.dataset.waitingForBack = "true"
       window.addEventListener("popstate", () => {
         document.documentElement.dataset.waitingForBack = "false"
       }, { once: true })
     }
+    history.back = hold
+    history.go = delta => delta === -1 ? hold() : go(delta)
   })
   const dialog = page.locator('[data-slot="pi-fork-dialog"]')
   await expect(dialog.getByRole("listitem")).toHaveCount(60)
