@@ -1475,7 +1475,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
           if (state.keyAuth && frame.type !== "auth") {
             if (!state.preAuthDropLogged) {
               state.preAuthDropLogged = true;
-              log("dropped business frame sent during pending key challenge:", frame.type, "conn=" + state.connId);
+              log("dropped business frame sent during pending key challenge:", "conn=" + state.connId);
             }
             return;
           }
