@@ -221,13 +221,17 @@ class TeamStore extends Projects {
     // Search only metadata already visible in this section. Keep prompts
     // and private rejection reasons out of both filtering and counting.
     const { prefix, args, where } = taskSearch(filter, section, query);
-    const source = `FROM jobs j${index} JOIN members m ON j.member=m.id JOIN threads t ON t.id=j.thread
+    // Keep jobs first in SQLite's join order and fetch author names only
+    // for displayed rows. After ANALYZE, a small directory can otherwise
+    // cause a sort of the whole history, including every prompt preview.
+    const source = `FROM jobs j${index} CROSS JOIN threads t ON t.id=j.thread
       WHERE t.deleted IS NULL AND ${where}`;
     const result = page(this.db, actor, query, {
       kind: "tasks", target, args, source, prefix,
       fields: `j.seq,j.id,j.member AS memberId,j.thread AS threadId,j.state,j.revision,j.due,j.created,j.updated,j.issue,
         substr(j.prompt,1,${limits.taskPreviewBytes}) AS preview,length(CAST(j.prompt AS BLOB)) AS promptBytes,
-        m.name AS author,t.title,j.rejection_reason` + (prefix ? ",(SELECT count(*) FROM matching) AS matchTotal" : ""),
+        (SELECT name FROM members WHERE id=j.member) AS author,t.title,j.rejection_reason` +
+        (prefix ? ",(SELECT count(*) FROM matching) AS matchTotal" : ""),
     });
     let total = result.items.length;
     if (query.before || query.after || result.page.next) {

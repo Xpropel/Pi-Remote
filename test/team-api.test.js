@@ -1877,32 +1877,41 @@ test("review search checks each eligible name and title once for the first page 
   } finally { db.close(); }
 });
 
-test("filtered history reads and counts use the current project and membership revisions after ANALYZE", t => {
-  const setup = seed(t, 1);
+test("history reads stay within the current revisions and preview only one page after ANALYZE", t => {
+  const setup = seed(t, 32);
   const db = openTeam(setup.dir);
   try {
     const store = new TeamStore(db);
     const owner = store.session(store.login({ key: setup.first.key }).session);
-    // A replacement retains old history. Only the latest 45 requests belong
+    // A replacement retains old history. Only the latest 256 requests belong
     // to the current grant, even if thousands of earlier jobs share its state.
     db.write(() => {
       db.run("UPDATE projects SET revision=2 WHERE id=?", setup.projectId);
-      db.run(`WITH RECURSIVE rows(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM rows WHERE i<2045)
+      db.run(`WITH RECURSIVE rows(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM rows WHERE i<2256)
         INSERT INTO jobs(id,request,fingerprint,member,member_rev,project,project_rev,thread,prompt,created,state,due)
         SELECT printf('%032x',i),printf('%032x',i),'sample',?,1,?,CASE WHEN i>2000 THEN 2 ELSE 1 END,
-          ?,'Request',1700000000000+i,'missed',1700000000000+i FROM rows`,
-      owner.id, setup.projectId, setup.thread(1));
+          printf('%032x',1+i%32),'Request',1700000000000+i,'missed',1700000000000+i FROM rows`,
+      owner.id, setup.projectId);
     });
     db.db.exec("ANALYZE");
+    // Instrument the SQL projection so a sort that reads every prompt is
+    // visible even when the response is limited to the right number of rows.
+    let previews = 0;
+    db.db.function("substr", { deterministic: true, directOnly: true }, (value, start, size) => {
+      previews++;
+      return value.slice(start - 1, start - 1 + size);
+    });
     const pages = t.mock.method(db, "all"), counts = t.mock.method(db, "one");
-    for (const query of [{ state: "missed" }, { state: "missed", q: "session" }]) {
+    for (const query of [{}, { state: "missed" }, { state: "missed", q: "session" }]) {
+      previews = 0;
       const result = store.taskPage(owner, setup.projectId, "history", query);
-      assert.equal(result.total, 45);
+      assert.equal(result.total, 256);
       assert.equal(result.items.length, 40);
-      assert(result.items.every(item => item.seq > 2000));
+      assert(result.items.every((item, i) => item.seq === 2256 - i && item.preview === "Request" && item.author === owner.name));
+      assert.equal(previews, 41); // One page plus the lookahead.
     }
     const reads = [...pages.mock.calls, ...counts.mock.calls].filter(call => call.arguments[0].includes("FROM jobs j"));
-    assert.equal(reads.length, 4);
+    assert.equal(reads.length, 6);
     for (const call of reads) {
       const [sql, ...args] = call.arguments;
       const plan = db.db.prepare("EXPLAIN QUERY PLAN " + sql).all(...args);
