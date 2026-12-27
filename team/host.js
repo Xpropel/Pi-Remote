@@ -2,16 +2,13 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
-const { WebSocket } = require("ws");
-const { check, TeamError, secretHash, opaqueId, issue, digest } = require("./access");
+const { check, TeamError, secretHash, issue, digest } = require("./access");
 const { privateDir, syncFolder } = require("./private-paths");
 const { snapshotInfo, snapshotChanges } = require("./shared-files");
 const { readPrivate, collect, samePath, verifySelection } = require("./host-files");
 const { serverOrigin } = require("./origin");
-const { preparePi } = require("./pi");
 const { contact } = require("./host-api");
-const { hasTeamCredential, id, limits, reply, workerUsage } = require("./protocol/models.mjs");
-const { sockets, workerHello, workerAuth, workerReady, workerEvent, workerProgress, claim, result } = require("./protocol/events.mjs");
+const { hasTeamCredential, id } = require("./protocol/models.mjs");
 const { objectValue } = require("./protocol/schema.mjs");
 
 /**
@@ -181,61 +178,6 @@ async function enrollHost({ server, dir, code, root, share = [], approval = fals
   return activateEnrollment(saved);
 }
 
-// Bound the number of transport frames even when a model emits one token
-// per callback. Offsets count UTF-8 bytes, independent of string length.
-function runTurn(run, job, send, settle, log) {
-  const controller = new AbortController();
-  const { signal } = controller;
-  let timer, finished = false, failed, pending = "", bytes = 0, sent = 0;
-  function flush() {
-    clearTimeout(timer);
-    timer = null;
-    if (!pending || signal.aborted) return;
-    send(workerProgress, { type: "progress", taskId: job.taskId, offset: sent, text: pending });
-    sent = bytes;
-    pending = "";
-  }
-  function progress(text) {
-    if (finished || signal.aborted || typeof text !== "string" || !text) return;
-    bytes += Buffer.byteLength(text);
-    if (bytes > limits.responseBytes || !reply.is(text)) {
-      failed = bytes > limits.responseBytes ? "response_too_large" : "bad_message";
-      controller.abort();
-      return;
-    }
-    pending += text;
-    // Deliver the first usable fragment promptly. Later callbacks share
-    // the same 20 ms or 8 KiB batch even on a very fast model.
-    if (!sent || bytes - sent >= 8192) flush();
-    else timer ??= setTimeout(flush, 20);
-  }
-  const work = Promise.resolve().then(() => run(job, progress, signal)).catch(() => ({ state: "failed" })).then(output => {
-    finished = true;
-    clearTimeout(timer);
-    const frame = { type: "result", taskId: job.taskId, state: "failed" };
-    if (signal.aborted && !failed) frame.state = "interrupted";
-    else if (!failed && output?.state === "done") {
-      if (!reply.is(output.text) || !output.text.trim()) failed = "bad_message";
-      else {
-        flush();
-        frame.state = "done";
-        frame.text = output.text;
-        if (output.stopReason === "length") frame.stopReason = "length";
-        if (workerUsage.is(output.usage)) frame.usage = output.usage;
-      }
-    } else if (!failed && output?.state === "interrupted") frame.state = "interrupted";
-    if (frame.state === "failed") {
-      const reason = failed || output?.issue;
-      frame.issue = reason === "response_too_large" ? reason :
-        reason === "bad_message" || reason === "invalid_result" ? "invalid_result" : "worker_failed";
-      log(failed ? "turn_failed: " + failed : "turn_failed");
-    }
-    pending = "";
-    settle(frame);
-  });
-  return { controller, work };
-}
-
 /** @param {string} dir */
 function readHost(dir) {
   check(fs.existsSync(dir), "invalid_host");
@@ -252,7 +194,7 @@ function readHost(dir) {
 /** @param {{dir: string, model?: string}} options */
 function checkHost({ dir, model }) {
   const { folder } = readHost(dir);
-  preparePi(folder, model);
+  require("./pi").preparePi(folder, model);
 }
 
 // The host chooses every path. No server field is ever used as a local
@@ -316,108 +258,13 @@ async function updateSnapshots({ dir, root, share = [], clear = false, checkOnly
   }
 }
 
-function startHost({ dir, model, log = () => {}, execute, onStop = () => {} }) {
+/**
+ * @param {import("./worker").Hooks & {dir: string, model?: string, execute?: import("./pi-turn").Execute}} options
+ */
+function startHost({ dir, model, log, execute, onStop }) {
   const { folder, config, base } = readHost(dir);
-  const run = execute || preparePi(folder, model);
-  // A second worker process must never displace an existing claimant.
-  const instanceId = opaqueId();
-  let closed = false, timer, connection, turn, backoff = 500;
-  function connect() {
-    const socket = connection = new WebSocket(base.replace(/^http/, "ws") + sockets.worker, {
-      handshakeTimeout: 10_000, perMessageDeflate: false, maxPayload: 1024 * 1024, followRedirects: false,
-    });
-    let phase, revision, offered, handshake, lastPing = Date.now();
-    const transition = next => {
-      phase = next;
-      clearTimeout(handshake);
-      if (next !== "idle" && next !== "running") handshake = setTimeout(() => socket.terminate(), 15_000);
-    };
-    transition("hello");
-    const heartbeat = setInterval(() => {
-      if (Date.now() - lastPing > 70_000) socket.terminate();
-    }, 20_000);
-    socket.on("ping", () => { lastPing = Date.now(); });
-    socket.on("error", () => socket.terminate());
-    const send = (schema, frame) => {
-      if (socket.readyState !== WebSocket.OPEN || closed) return;
-      if (!schema.is(frame)) return socket.close(4002);
-      const json = JSON.stringify(frame);
-      if (socket.bufferedAmount + Buffer.byteLength(json) > 3 * 1024 * 1024) return socket.terminate();
-      socket.send(json);
-    };
-    socket.on("message", (raw, binary) => {
-      if (closed || socket.readyState !== WebSocket.OPEN) return;
-      try {
-        check(!binary);
-        const frame = JSON.parse(raw.toString());
-        if (phase === "hello") {
-          if (!workerHello.is(frame) || frame.teamId !== config.team) return socket.close(4001);
-          transition("auth");
-          return send(workerAuth, { type: "authenticate", token: config.key, instanceId });
-        }
-        if (phase === "auth") {
-          check(workerReady.is(frame) && frame.projectId === config.project);
-          revision = frame.projectRevision;
-          transition("idle");
-          backoff = 500;
-          log("online");
-          return;
-        }
-        check(workerEvent.is(frame));
-        if (phase === "idle") {
-          check(frame.type === "offer" && frame.projectRevision === revision);
-          offered = frame.taskId;
-          transition("claim");
-          return send(claim, { type: "claim", taskId: offered });
-        }
-        check(frame.taskId === offered);
-        if (phase === "claim") {
-          if (frame.type === "skip") return transition("idle");
-          check(frame.type === "run" && frame.projectRevision === revision);
-          transition("running");
-          turn = runTurn(run, frame, send, terminal => {
-            if (closed || socket.readyState !== WebSocket.OPEN) return;
-            transition("settling");
-            send(result, terminal);
-          }, log);
-        } else if (frame.type === "abort") {
-          if (frame.reason !== "stopped") log("turn_failed: " + frame.reason);
-          turn.controller.abort();
-        } else {
-          // Only a post-transaction receipt releases the worker for new work.
-          check(phase === "settling" && frame.type === "settled");
-          if (frame.error) log("turn_failed: " + frame.error);
-          turn = null;
-          transition("idle");
-        }
-      } catch { socket.close(4002); }
-    });
-    socket.on("close", async code => {
-      clearInterval(heartbeat);
-      clearTimeout(handshake);
-      turn?.controller.abort();
-      await turn?.work;
-      turn = null;
-      if (closed) return;
-      if ([4001,4002,4009].includes(code)) {
-        closed = true;
-        return onStop(code === 4009 ? "host_in_use" : "host_rejected");
-      }
-      log("reconnecting");
-      timer = setTimeout(connect, backoff + Math.floor(Math.random() * 250));
-      backoff = Math.min(backoff * 2, 20_000);
-    });
-  }
-  connect();
-  return {
-    async close() {
-      closed = true;
-      clearTimeout(timer);
-      turn?.controller.abort();
-      connection.terminate();
-      await turn?.work;
-    },
-  };
+  const run = execute || require("./pi").preparePi(folder, model);
+  return require("./worker").startWorker(base, config, run, { log, onStop });
 }
 
 module.exports = { startHost, checkHost, enrollHost, resumeEnrollment, updateSnapshots, readPrivate, collect, samePath };

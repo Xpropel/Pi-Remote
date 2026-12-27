@@ -16,9 +16,11 @@ test("loading the device worker does not initialize the team server or its datab
     "-e", [
       "const worker = require(process.argv[1]);",
       "if (typeof worker.startHost !== 'function' || typeof worker.enrollHost !== 'function') process.exit(1);",
-      "const unnecessary = process.argv.slice(2).filter(name => require.cache[name]);",
+      "if (require.cache[process.argv[2]] || require.cache[process.argv[3]]) process.exit(2);",
+      "require(process.argv[2]); require(process.argv[3]);",
+      "const unnecessary = process.argv.slice(4).filter(name => require.cache[name]);",
       "console.log(JSON.stringify(unnecessary.map(name => require('node:path').basename(name))));",
-    ].join("\n"), require.resolve("../team/host"),
+    ].join("\n"), require.resolve("../team/host"), require.resolve("../team/worker"), require.resolve("../team/pi"),
     ...["../team/server", "../team/database", "../team/jobs", "../team/protocol/openapi.cjs", "../relay/web"].map(name => require.resolve(name)),
   ], { encoding: "utf8" });
   assert.equal(result.status, 0);
@@ -409,6 +411,101 @@ test("startHost keeps running when a turn exceeds 192 KiB or returns invalid out
   assert.equal(stopped, false);
   assert(logs.some(line => line.includes("turn_failed: response_too_large")));
   assert(logs.some(line => line.includes("turn_failed: bad_message")));
+});
+
+async function lifecycleHost(t, options = {}) {
+  const f = await service(t);
+  const ticket = await f.owner.call("admin/projects", { ...await f.owner.guard(), name: "Project", device: "Laptop" });
+  const dir = path.join(f.root, "worker");
+  await enrollHost({ dir, server: f.base, code: ticket.code, confirm: () => true, grantOwner: true });
+  const ready = Promise.withResolvers();
+  const host = startHost({
+    dir, execute: options.execute ?? (() => ({ state: "failed" })),
+    log(state) {
+      if (state === "online") ready.resolve();
+      options.log?.(state, host);
+    },
+  });
+  cleanup(t, () => host.close());
+  return { f, host, online: ready.promise, project: ticket.id };
+}
+
+test("stopping a worker during startup leaves no partial connection or retry", async t => {
+  const notifications = [];
+  const { host } = await lifecycleHost(t, { log: state => notifications.push(state) });
+  const first = host.close();
+  const second = host.close();
+  await Promise.all([first, second]);
+  assert.deepEqual(notifications, []);
+});
+
+test("close drains the actual client socket and is safe to call twice", async t => {
+  const { WebSocket } = require("ws");
+  const { host, online } = await lifecycleHost(t);
+  await online;
+  const original = WebSocket.prototype.terminate;
+  const sockets = [];
+  t.mock.method(WebSocket.prototype, "terminate", function () {
+    if (this.url) sockets.push(this);
+    return original.call(this);
+  });
+  const closing = host.close();
+  await closing;
+  assert.equal(sockets.length, 1);
+  assert.equal(sockets[0].readyState, WebSocket.CLOSED);
+  await host.close();
+  assert.equal(sockets.length, 1);
+});
+
+test("closing a worker drains its interrupted model before returning to the installer", async t => {
+  const running = Promise.withResolvers(), finish = Promise.withResolvers();
+  const { f, host, online, project } = await lifecycleHost(t, {
+    execute(job, progress, signal) {
+      running.resolve(signal);
+      return finish.promise;
+    },
+  });
+  cleanup(t, () => finish.resolve({ state: "interrupted" }));
+  await online;
+  const thread = await f.owner.start(project, { title: "Stop" });
+  const task = await f.owner.submit(thread.id, { message: "In progress" });
+  const signal = await running.promise;
+  let closed = false;
+  const first = host.close().then(() => { closed = true; });
+  const second = host.close();
+  assert.equal(signal.aborted, true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(closed, false);
+  finish.resolve({ state: "done", text: "Late answer" });
+  await Promise.all([first, second]);
+  await until(async () => (await f.owner.call("projects/" + project + "/tasks/history")).items
+    .some(item => item.id === task.id && item.state === "interrupted"));
+  assert.deepEqual((await f.owner.history(thread.id)).items.map(row => row.body), ["In progress"]);
+});
+
+test("a stop requested by a reconnect notification cannot schedule another connection", async t => {
+  const closing = Promise.withResolvers();
+  let scheduled = 0;
+  const { f, online } = await lifecycleHost(t, {
+    log(state, host) {
+      if (state !== "reconnecting") return;
+      closing.resolve(host.close());
+      // Observe only the synchronous remainder of this notification. Avoid
+      // racing the randomized retry interval or changing the service clock.
+      const original = setTimeout;
+      const probe = t.mock.method(globalThis, "setTimeout", (...args) => {
+        scheduled++;
+        const timer = original(...args);
+        clearTimeout(timer);
+        return timer;
+      });
+      queueMicrotask(() => probe.mock.restore());
+    },
+  });
+  await online;
+  await f.app.close();
+  await closing.promise;
+  assert.equal(scheduled, 0);
 });
 
 test("one-sided TCP loss lets the same process resume but never admits a second worker", async t => {
