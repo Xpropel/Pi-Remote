@@ -12,9 +12,13 @@ export function landingMode(): Mode | undefined {
 export function isTeamPage() {
   return landingMode() === "team"
 }
+export function personalLink() {
+  return /(?:^#|&)(?:t|token|pair)=/.test(location.hash)
+}
+
 export function initialMode(): Mode {
   // Existing personal QR and pairing links have their own fragment scrubber.
-  if (/(?:^#|&)(?:t|token|pair)=/.test(location.hash)) return "personal"
+  if (personalLink()) return "personal"
   const choice = landingMode()
   if (choice) return choice
   try { if (sessionStorage.getItem(tabPreference) === "team") return "team" } catch { /* private tab */ }

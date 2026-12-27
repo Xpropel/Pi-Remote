@@ -523,7 +523,7 @@ test("iOS native optimizations: Taptic selectionStart priming, edge swipe-back, 
   // 3. JS bridge wires pi:ios-edge-back & nested mobile subpage peel-back (ModelSheet + MobileSettings)
   const androidBridge = fs.readFileSync(path.join(ROOT, "ui", "src", "platform", "android.ts"), "utf8");
   assert.match(androidBridge, /window\.addEventListener\("pi:ios-edge-back"/);
-  const piApp = fs.readFileSync(path.join(ROOT, "ui", "src", "pi", "PiApp.tsx"), "utf8");
+  const piApp = fs.readFileSync(path.join(ROOT, "ui", "src", "pi", "PersonalRelay.tsx"), "utf8");
   assert.match(piApp, /data-cw-id="pi-model-sheet-back"/);
   assert.match(piApp, /\[data-pi-settings-mobile\]:not\(\[data-pi-settings-page="index"\]\) \.sm-back/);
 
@@ -887,5 +887,6 @@ test("iPadOS & iPad mini upgrade: PiWindowMetricsPlugin, UIKeyCommand HUD, scope
 
   const piApp = fs.readFileSync(path.join(ROOT, "ui", "src", "pi", "PiApp.tsx"), "utf8");
   assert.match(piApp, /useFormFactor\(\)/);
-  assert.match(piApp, /pi:native-shortcut/);
+  const connected = fs.readFileSync(path.join(ROOT, "ui", "src", "pi", "PersonalRelay.tsx"), "utf8");
+  assert.match(connected, /pi:native-shortcut/);
 });

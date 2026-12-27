@@ -83,3 +83,8 @@ function workspaceNameOf(cwd: string | null | undefined): string {
   const parts = cwd.split(/[/\\]/).filter(Boolean)
   return parts[parts.length - 1] || cwd
 }
+
+/** Page titles can also render while the transport is still loading. */
+export function roomTitle(room: SessionTitleSource | null) {
+  return room ? sessionTitleOf(room) : t("Select a session")
+}

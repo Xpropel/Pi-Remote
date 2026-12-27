@@ -3,15 +3,16 @@
  * never be used to determine which server authenticated an in-flight socket.
  * The remembered credentials and their endpoint are one storage write.
  */
-import { ADMIN_TOKEN_STORAGE_KEY } from "./devices.ts"
-import { newCid } from "./protocol.ts"
+import { newCid } from "./correlation.ts"
 import {
-  RELAY_ACTIVE_URL_KEY,
+  ADMIN_TOKEN_STORAGE_KEY, RELAY_ACTIVE_URL_KEY,
   hasTeamCredential, forgetServerToken, loadSavedServers, readActiveRelayUrl, saveServerProfile, writeActiveRelayUrl,
   type StorageLike,
 } from "./relayEndpoint.ts"
 
-export const LOGIN_KEY = "pi_remote_login_v2"
+import { LOGIN_KEY } from "./credentials.ts"
+
+export { LOGIN_KEY }
 export const SIGN_OUT_KEY = "pi_remote_sign_out_v2"
 const LEGACY_VIEWER_KEY = "pi_remote_viewer_token"
 

@@ -13,7 +13,7 @@ import {
 } from "../chat/composerTools.ts"
 import type { StorageLike } from "../pi/model/outbox.ts"
 import { hiddenFor, withoutDeletedSessions, type DeletedSessionsStorage, type SessionOwner } from "./deletedSessions.ts"
-import { resolveRelayWsUrl } from "./relayEndpoint.ts"
+export { wsUrl } from "./targetUrl.ts"
 import {
   COPY,
   rosterActive,
@@ -82,16 +82,6 @@ export function capGrowingSet(set: Set<string>, max: number): void {
     if (typeof oldest !== "string") break
     set.delete(oldest)
   }
-}
-
-/** Relay URL: custom multi-server config > build-time VITE_RELAY_URL > same-origin > local fallback. Ignores URL query overrides to avoid leaking viewer tokens. */
-export function wsUrl(active?: string): string {
-  const env = (import.meta as { env?: { VITE_RELAY_URL?: unknown } }).env?.VITE_RELAY_URL
-  const envStr = env ? String(env) : ""
-  const loc = typeof location !== "undefined" ? { host: location.host, protocol: location.protocol } : null
-  // A different tab can change the saved server. A reconnect must stay
-  // on the endpoint chosen by this tab, with its own credentials and drafts.
-  return active === undefined ? resolveRelayWsUrl(envStr, loc) : active || resolveRelayWsUrl(envStr, loc, null)
 }
 
 export function cwdLabel(cwd: string): string {

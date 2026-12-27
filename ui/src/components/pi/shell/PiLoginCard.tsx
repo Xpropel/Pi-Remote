@@ -25,6 +25,7 @@ export interface PiLoginCardProps {
   onValueChange?: (value: string) => void
   /** P5: click "Connect" / press Enter (called only when trimmed token is non-empty) */
   onSubmit?: () => void
+  onConnectIntent?: () => void
   /** P5: red text under input (humanized relay.authError); defaults to generic copy in error state */
   errorText?: string
   /** Multi-relay server input (expanded by default in Android App; toggleable from footnote on Web) */
@@ -62,6 +63,7 @@ export function PiLoginCard({
   value = "",
   onValueChange,
   onSubmit,
+  onConnectIntent,
   errorText,
   serverEditable = false,
   serverValue = "",
@@ -303,6 +305,8 @@ export function PiLoginCard({
       )}
       <APrimaryButton
         type="submit"
+        onFocus={disabled ? undefined : onConnectIntent}
+        onPointerEnter={disabled ? undefined : onConnectIntent}
         scale={scale}
         disabled={disabled}
         className={cn(

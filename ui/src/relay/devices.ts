@@ -43,8 +43,7 @@ export const COPY = {
   pairDone: t("Restart pi on that computer, then run deploy/attach.sh in the Pi-Remote directory (Windows: deploy\\attach.cmd) to open the connection window and bring the device online."),
 } as const
 
-/** Obsolete storage location, used only to remove a previously saved credential. */
-export const ADMIN_TOKEN_STORAGE_KEY = "pi_remote_admin_token"
+export { ADMIN_TOKEN_STORAGE_KEY, TUNNEL_COPY, isViaTunnelHostname } from "./relayEndpoint.ts"
 
 export const ADMIN_TOKEN_COPY = {
   label: t("Admin token"),
@@ -52,20 +51,6 @@ export const ADMIN_TOKEN_COPY = {
   required: t("An admin token is required to generate pairing codes or revoke devices"),
   invalid: t("Admin token is incorrect/not configured"),
 } as const
-
-/** Banner copy when opened over a Cloudflare tunnel (serverless mode §4.3). */
-export const TUNNEL_COPY = {
-  badge: t("Connected through a Cloudflare tunnel"),
-} as const
-
-/**
- * Whether the current page is loaded via a Cloudflare quick tunnel: quick tunnel URLs are always
- * https://<random>.trycloudflare.com, so hostname ending in .trycloudflare.com matches.
- * Pure frontend check, zero backend change; excludes bare trycloudflare.com and spoofed suffixes.
- */
-export function isViaTunnelHostname(hostname: string): boolean {
-  return typeof hostname === "string" && hostname.toLowerCase().endsWith(".trycloudflare.com")
-}
 
 /** Enable admin actions when input is non-empty; local check only -- relay admin_required is authoritative. */
 export function adminTokenReady(token: string): boolean {

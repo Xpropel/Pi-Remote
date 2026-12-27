@@ -8,12 +8,29 @@ import type { ViewerEndpoints } from "./data/contract.generated.ts"
  * directly. Used by both Web (optional custom server) and the Capacitor Android
  * app (where there is no same-origin relay host).
  */
-import { normalizePairCodeInput } from "./pairLink.ts"
+import { normalizePairCodeInput } from "./pairEntry.ts"
 import { t } from "../i18n/index.ts"
 
 import { hasTeamCredential } from "./credentials.ts"
 export { hasTeamCredential }
 export const teamCredentialHint = () => t("Choose Team to use a member key or invitation.")
+
+/** Obsolete storage location, used only to remove a previously saved credential. */
+export const ADMIN_TOKEN_STORAGE_KEY = "pi_remote_admin_token"
+
+/** Banner copy when opened over a Cloudflare tunnel (serverless mode §4.3). */
+export const TUNNEL_COPY = {
+  badge: t("Connected through a Cloudflare tunnel"),
+} as const
+
+/**
+ * Whether the current page is loaded via a Cloudflare quick tunnel: quick tunnel URLs are always
+ * https://<random>.trycloudflare.com, so hostname ending in .trycloudflare.com matches.
+ * Pure frontend check, zero backend change; excludes bare trycloudflare.com and spoofed suffixes.
+ */
+export function isViaTunnelHostname(hostname: string): boolean {
+  return typeof hostname === "string" && hostname.toLowerCase().endsWith(".trycloudflare.com")
+}
 
 export const RELAY_SERVERS_STORAGE_KEY = "pi_remote_relay_servers_v1"
 export const RELAY_ACTIVE_URL_KEY = "pi_remote_relay_active_url_v1"

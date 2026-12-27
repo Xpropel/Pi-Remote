@@ -19,28 +19,53 @@ for (const width of [390, 1440]) {
     await page.setViewportSize({ width, height: 844 })
     const { scripts, connections } = watchEntries(page)
     const attempts: string[] = []
+    const premature: string[] = []
+    const hold = Promise.withResolvers<void>()
+    let accepted = false
     await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1/, socket => {
-      socket.onMessage(data => {
+      socket.onMessage(async data => {
         const message = JSON.parse(String(data))
         if (message.type === "auth") {
           attempts.push(message.token)
+          await hold.promise
+          accepted = true
           socket.send(JSON.stringify({ ...viewerHello, devices: [], rooms: [], serverName: "Local" }))
-        }
+        } else if (!accepted) premature.push(message.type)
       })
     })
     await page.goto("/")
     const input = page.getByLabel("Viewer token", { exact: true })
     await expect(input).toBeVisible()
     await input.fill("synthetic-credential")
-    expect(scripts.filter(path => /\/(vendor-markdown|vendor-radix|PiQrScannerModal|PiReply|TeamApp|SessionSurface)-/.test(path))).toEqual([])
+    expect(scripts.filter(path => /\/(vendor-markdown|vendor-radix|pi-relay|PersonalRelay|PiQrScannerModal|PiReply|TeamApp|SessionSurface)-/.test(path))).toEqual([])
     expect(connections).toEqual([])
     expect(attempts).toEqual([])
+    const saved = () => page.evaluate(() => JSON.parse(localStorage.getItem("pi_remote_login_v2") || "{}").viewer)
     await input.press("Enter")
+    try {
+      await expect.poll(() => attempts).toEqual(["synthetic-credential"])
+      expect(await saved()).toBeUndefined()
+      expect(premature).toEqual([])
+    } finally {
+      hold.resolve()
+    }
+    await expect.poll(saved).toBe("synthetic-credential")
     await expect(page.getByRole("button", { name: "Settings", exact: true })).toBeVisible()
     expect(attempts).toEqual(["synthetic-credential"])
+    expect(premature).toEqual([])
     expect(scripts.filter(url => /\/vendor-markdown-/.test(url))).toHaveLength(1)
   })
 }
+
+test("a first visit can choose Team while the personal transport is offline", async ({ page }) => {
+  const { scripts } = watchEntries(page)
+  await page.route(/\/assets\/(?:pi-relay|PersonalRelay)-.*\.js$/, route => route.abort())
+  await page.goto("/")
+  await expect(page.getByLabel("Viewer token", { exact: true })).toBeEnabled()
+  await page.getByRole("button", { name: "Team", exact: true }).click()
+  await expect(page.getByLabel("Member login key", { exact: true })).toBeVisible()
+  expect(scripts.some(path => /\/(pi-relay|PersonalRelay)-/.test(path))).toBe(false)
+})
 
 test("a failure to fetch the conversation renderer leaves the login form and Team switch usable", async ({ page }) => {
   const { scripts } = watchEntries(page)
@@ -199,3 +224,59 @@ test("the selected album result connects once and failed older reads cannot repl
   await finish("decoded", oldLink)
   expect(sockets).toEqual(["ws://127.0.0.1:7799/"])
 })
+
+for (const method of ["saved", "link"] as const) {
+  test(method + " personal credentials bypass the form and authenticate exactly once", async ({ page }) => {
+    const { scripts } = watchEntries(page)
+    const attempts: string[] = []
+    await page.addInitScript(method => {
+      const url = "ws://" + location.host + "/"
+      localStorage.setItem("pi_remote_login_v2", JSON.stringify({ id: "fixture-id", url,
+        viewer: method === "saved" ? "selected-credential" : "previous-credential" }))
+      new MutationObserver(records => {
+        for (const event of records) for (const node of event.addedNodes) {
+          if (node instanceof Element && (node.matches("[data-pi-login-card]") || node.querySelector("[data-pi-login-card]"))) {
+            document.documentElement.dataset.loginFlashed = "true"
+          }
+        }
+      }).observe(document, { childList: true, subtree: true })
+    }, method)
+    await page.routeWebSocket(/.*/, socket => {
+      socket.onMessage(data => {
+        const message = JSON.parse(String(data))
+        if (message.type !== "auth") return
+        attempts.push(message.token)
+        socket.send(JSON.stringify({ ...viewerHello, devices: [], rooms: [], serverName: "Local" }))
+      })
+    })
+    await page.goto(method === "link" ? "/#t=selected-credential" : "/")
+    await expect.poll(() => attempts).toEqual(["selected-credential"])
+    await expect(page.getByRole("button", { name: "Settings", exact: true })).toBeVisible()
+    expect(await page.evaluate(() => location.hash)).toBe("")
+    await expect(page.locator("html")).not.toHaveAttribute("data-login-flashed", "true")
+    expect(scripts.filter(path => /\/PersonalRelay-/.test(path))).toHaveLength(1)
+    expect(attempts).toEqual(["selected-credential"])
+  })
+}
+
+for (const saveData of [false, true]) {
+  test("Connect intent respects data saving " + saveData + " and opens no socket before submission", async ({ page }) => {
+    const { scripts, connections } = watchEntries(page)
+    await page.addInitScript(saveData => {
+      Object.defineProperty(navigator, "connection", { value: { effectiveType: "4g", saveData }, configurable: true })
+    }, saveData)
+    await page.goto("/")
+    const input = page.getByLabel("Viewer token", { exact: true })
+    await input.fill("keep-this-token-local")
+    const submit = page.getByRole("button", { name: "Connect", exact: true })
+    await submit.focus()
+    await submit.hover()
+    if (!saveData) await expect.poll(() => scripts.filter(path => /\/PersonalRelay-/.test(path)).length).toBe(1)
+    await page.getByRole("button", { name: "Team", exact: true }).click()
+    await expect(page.getByLabel("Member login key", { exact: true })).toBeVisible()
+    expect(scripts.filter(path => /\/PersonalRelay-/.test(path))).toHaveLength(saveData ? 0 : 1)
+    expect(scripts.filter(path => /\/(SessionSurface|vendor-markdown)-/.test(path))).toEqual([])
+    expect(connections).toEqual([])
+    expect(await page.evaluate(() => JSON.stringify(localStorage).includes("keep-this-token-local"))).toBe(false)
+  })
+}

@@ -13,7 +13,7 @@ import { createRoomTraffic } from "./roomTraffic"
 import { CommandChannel, payloadLimitMessage, type CodedError } from "./commands"
 import { clearHidden, readDeletedSessions, withoutDeletedRooms } from "./deletedSessions"
 import { composerFactsOf } from "./composerFacts"
-import { sessionTitleOf } from "./titleText"
+import { roomTitle } from "./titleText"
 import { archiveView, rememberSessionArchive, selectedArchiveSession, touchSessionArchive, type ArchiveSession } from "./sessionArchive"
 import { archiveKeysOf, removalTargetOf, withoutRemovedRooms, type SessionRemoved } from "./sessionRemoved"
 import {
@@ -30,7 +30,6 @@ import {
   devicesFromRoomList,
   findStartedRoom,
   folderAllowed,
-  isViaTunnelHostname,
   mergeDeviceSessions,
   parseDirList,
   parseRooms,
@@ -253,17 +252,13 @@ import { t, tpl } from "../i18n/index.ts"
 
 export type { Device, ListedSession, PendingStart, RoomInfo, SessionEntry } from "./devices"
 export type { RoomCryptoStatus, SessionRecordInput, UsageState }
-export { composerGate, cwdLabel, headerLine, roomGroups, rosterActive }
+export { composerGate, cwdLabel, headerLine, roomGroups, roomTitle, rosterActive }
 
 type Notice = { text: string; tone: "warn" | "bad"; codes?: NoticeCode[]; scope?: string; context?: string } | null
 /** Assistant turn completion signal: monotonic seq consumed once by UI; error distinguishes success/error badge. */
 export type TurnEnd = { seq: number; at: number; roomId: string; error: boolean }
 
 const TERMINAL_HISTORY_IDS_MAX = TOOL_END_META_MAX
-
-export function roomTitle(room: RoomInfo | null) {
-  return room ? sessionTitleOf(room) : t("Select a session")
-}
 
 /** Whether the last assistant message at turn end failed: true if error or errorMessage is present. */
 export function lastAssistantFailed(items: Transcript["items"]): boolean {
@@ -299,9 +294,8 @@ export function lastAssistantMessageStopped(messages: readonly AgentMessage[]): 
 export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: string; sessionId?: string }) {
   const {
     session: loginSession, token, setToken, adminToken, setAdminToken, relayUrl, savedServers, beginLogin,
-    acceptLogin, forgetLogin, removeSavedServer, restoreSavedServer, targetUrl, tokenRef, authError, setAuthError,
+    acceptLogin, forgetLogin, removeSavedServer, restoreSavedServer, targetUrl, tokenRef, authError, setAuthError, isViaTunnel,
   } = account
-  const isViaTunnel = isViaTunnelHostname(location.hostname) || isViaTunnelHostname(relayDisplayHostFromUrl(targetUrl).replace(/:\d+$/, ""))
   const loginId = loginSession.id
   const { viewerIdentity, identityCoreRef, syncIdentityState, ensureIdentityReady, keyAuthBlockedFpRef } =
     useViewerIdentityBinding(targetUrl, loginSession.legacyIdentityUrl)

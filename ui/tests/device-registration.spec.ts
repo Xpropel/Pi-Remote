@@ -458,3 +458,37 @@ for (const action of ["cancel", "change the relay", "paste another link"] as con
     }
   })
 }
+
+test("a rejected first sign-in can retry without reconnecting the failed credential", async ({ page }) => {
+  const { openDataRelay } = await import("../../test/helpers/data-relay.mjs")
+  const { relay, close } = await openDataRelay()
+  const attempts: string[] = []
+  try {
+    const endpoint = "http://127.0.0.1:" + relay.viewerPort + "/"
+    await page.routeWebSocket(endpoint.replace("http:", "ws:"), socket => {
+      const server = socket.connectToServer()
+      socket.onMessage(raw => {
+        const frame = JSON.parse(String(raw))
+        if (frame.type === "auth") attempts.push(frame.token === relay.cfg.viewerToken ? "correct" : "incorrect")
+        server.send(raw)
+      })
+    })
+    await page.goto("/")
+    await page.getByRole("button", { name: "Switch server", exact: true }).click()
+    await page.getByLabel("Relay server address", { exact: true }).fill(endpoint)
+    const input = page.getByLabel("Viewer token", { exact: true })
+    await input.fill("rejected-credential")
+    await input.press("Enter")
+    await expect(page.getByRole("alert")).toContainText("Incorrect token")
+    await expect(input).toHaveValue("")
+    expect(await page.evaluate(() => JSON.stringify(localStorage).includes("rejected-credential"))).toBe(false)
+    await input.fill(relay.cfg.viewerToken)
+    await input.press("Enter")
+    await expect.poll(() => page.evaluate(expected =>
+      JSON.parse(localStorage.getItem("pi_remote_login_v2") || "{}").viewer === expected, relay.cfg.viewerToken)).toBe(true)
+    expect(attempts).toEqual(["incorrect", "correct"])
+  } finally {
+    await page.close()
+    await close()
+  }
+})

@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { LoginSession, SIGN_OUT_KEY } from "./loginSession"
 import {
-  hasTeamCredential, parseRelayInput, teamCredentialHint, RELAY_SERVERS_STORAGE_KEY, loadSavedServers, removeServerProfile, saveServerProfile, type RelayServerProfile,
+  hasTeamCredential, isViaTunnelHostname, parseRelayInput, relayDisplayHostFromUrl, teamCredentialHint,
+  RELAY_SERVERS_STORAGE_KEY, loadSavedServers, removeServerProfile, saveServerProfile, type RelayServerProfile,
 } from "./relayEndpoint"
-import { wsUrl } from "./relayHelpers"
 import { t } from "../i18n/index.ts"
+import { wsUrl } from "./targetUrl.ts"
 
 export type RelayLanding = { url: string; join: boolean }
 
@@ -18,9 +19,14 @@ export function useRelayLogin(landing?: RelayLanding) {
   })
   const [relayUrl, setRelayUrl] = useState(session.custom)
   const [token, setToken] = useState(session.viewer)
+  const [started, setStarted] = useState(() => !!session.viewer || !!landing)
   const tokenRef = useRef(token)
   const [authError, setAuthError] = useState("")
   const targetUrl = useMemo(() => wsUrl(relayUrl), [relayUrl])
+  const isViaTunnel = useMemo(() => {
+    const host = relayDisplayHostFromUrl(targetUrl).replace(/:\d+$/, "")
+    return isViaTunnelHostname(location.hostname) || isViaTunnelHostname(host)
+  }, [targetUrl])
   const [adminToken, setAdminTokenValue] = useState(session.admin)
   const [savedServers, setSavedServers] = useState(() => loadSavedServers())
   const loginId = session.id
@@ -32,6 +38,7 @@ export function useRelayLogin(landing?: RelayLanding) {
 
   const beginLogin = useCallback((custom: string, next: string, name?: string) => {
     session.begin(custom, wsUrl(custom))
+    setStarted(true)
     setRelayUrl(custom)
     setAdminTokenValue("")
     setToken(next)
@@ -64,8 +71,8 @@ export function useRelayLogin(landing?: RelayLanding) {
   }, [])
 
   return {
-    session, token, setToken, adminToken, setAdminToken, relayUrl, savedServers, beginLogin,
-    acceptLogin, forgetLogin, removeSavedServer, restoreSavedServer, targetUrl, tokenRef, authError, setAuthError,
+    session, started, token, setToken, adminToken, setAdminToken, relayUrl, savedServers, beginLogin,
+    acceptLogin, forgetLogin, removeSavedServer, restoreSavedServer, targetUrl, tokenRef, authError, setAuthError, isViaTunnel,
   }
 }
 

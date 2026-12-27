@@ -379,7 +379,8 @@ test("Web #t= hash extraction & takeViewerTokenFromLocation scrub address bar wh
 test("PiApp, LoginContainer, relay/server.js, and Docker deployment files wire local QR & tunnel support cleanly", () => {
   const piApp = fs.readFileSync(path.join(REPO, "ui", "src", "pi", "PiApp.tsx"), "utf8");
   assert.match(piApp, /takeViewerTokenFromLocation/);
-  assert.match(piApp, /relay\.login\(hashJoinToken\)/);
+  const connected = fs.readFileSync(path.join(REPO, "ui", "src", "pi", "PersonalRelay.tsx"), "utf8");
+  assert.match(connected, /relay\.login\(hashJoinToken\)/);
 
   const loginContainer = fs.readFileSync(path.join(REPO, "ui", "src", "pi", "containers", "LoginContainer.tsx"), "utf8");
   assert.match(loginContainer, /autoSubmit:\s*true/);

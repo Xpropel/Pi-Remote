@@ -13,7 +13,7 @@ const read = (rel) => fs.readFileSync(path.join(ROOT, rel), "utf8")
 const UI = "ui/src"
 
 test("error boundary: PiApp wraps UI tree in PiVariantBoundary with reload recovery", () => {
-  const app = read(`${UI}/pi/PiApp.tsx`)
+  const app = read(`${UI}/pi/PersonalRelay.tsx`)
   assert.match(app, /<PiVariantBoundary>\s*<CursorApp \{\.\.\.app\} \/>\s*<\/PiVariantBoundary>/)
   const boundary = read(`${UI}/pi/PiVariantBoundary.tsx`)
   for (const needle of ['role="alert"', 'aria-live="assertive"', "data-pi-variant-error", "window.location.reload()", "getDerivedStateFromError", "componentDidCatch"]) {
@@ -54,7 +54,7 @@ test("focus-visible: buttons/links share token ring; text inputs use neutral bor
 })
 
 test("a11y baseline: error state is keyboard-accessible without mouse", () => {
-  const app = read(`${UI}/pi/PiApp.tsx`)
+  const app = read(`${UI}/pi/PersonalRelay.tsx`)
   assert.match(app, /PiVariantBoundary/)
   // Marked with data-pi attribute and autofocused recovery button.
   const boundary = read(`${UI}/pi/PiVariantBoundary.tsx`)

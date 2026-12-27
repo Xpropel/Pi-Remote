@@ -9,9 +9,9 @@ import { PiUndoToast } from "@/components/pi/shared/PiFeedback"
 import { usePiFrame } from "@/components/pi/shared/frame"
 import { usePiStatic } from "@/components/pi/shared/layers"
 import { addressKey, changeRelayAddress, looksLikeViewerToken, type RelayLoginFields } from "@/relay/loginForm"
+import { wsUrl } from "@/relay/targetUrl"
 import { rosterLimitText } from "@/relay/flowNotice"
-import { wsUrl } from "@/relay/relayHelpers"
-import { shouldAutoOpenDeviceHub, writeDeviceHubPicked } from "@/pi/model/deviceHub"
+import { shouldAutoOpenDeviceHub, writeDeviceHubPicked } from "@/pi/model/initialView"
 import { readPiSettingsPrefs } from "@/pi/model/settingsHost"
 import {
   hasTeamCredential,
@@ -23,7 +23,7 @@ import {
   type RelayServerProfile,
 } from "@/relay/relayEndpoint"
 import { dismissNativeLaunchLink, nativeHapticConfirm, nativeHapticTap, nativeHapticWarn, nativePickAndScanQrPhoto, nativeReadClipboardText } from "@/platform/android"
-import type { PiContainerProps } from "./types"
+import type { PiContainerProps, Relay } from "./types"
 import { t, tpl } from "../../i18n/index.ts"
 
 /**
@@ -32,7 +32,11 @@ import { t, tpl } from "../../i18n/index.ts"
  * Footnote relay URL precedence matches useRelay wsUrl (custom server > VITE_RELAY_URL > same origin > 127.0.0.1:7002).
  * Native Android app expands server picker and paste/QR actions by default; web stays minimal and expands on "Switch server".
  */
-export function LoginContainer(props: PiContainerProps) {
+export function LoginContainer(props: Pick<PiContainerProps, "act" | "variant" | "onReviewPair"> & {
+  prepare?: () => void
+  relay: Pick<Relay, "customRelayUrl" | "relayUrl" | "savedServers" | "removeSavedServer" |
+    "restoreSavedServer" | "login" | "switchServer" | "authError">
+}) {
   const { relay, act, variant } = props
   const frame = usePiFrame()
   const isStatic = usePiStatic()
@@ -374,6 +378,7 @@ export function LoginContainer(props: PiContainerProps) {
       scanningQr={qrDecoding}
       onToggleServerEdit={native || (fromTeam && !activeUrl) ? undefined : toggleEditor}
       onSubmit={handleSubmit}
+      onConnectIntent={props.prepare}
       errorText={!serverEditable && serverError ? serverError : relay.authError === rosterLimitText() ? relay.authError : relay.authError ? tpl`${relay.authError} ${t("Check the server address and enter its viewer token again.")}` : undefined}
     />
   )

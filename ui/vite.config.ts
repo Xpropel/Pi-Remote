@@ -30,13 +30,9 @@ const VENDOR_GROUPS = [
   },
   { name: "vendor-lucide", test: /node_modules[\\/]lucide-react[\\/]/ },
   { name: "vendor-marked", test: /node_modules[\\/]marked[\\/]/ },
-  // Shared endpoint helpers and appearance preferences must stay separate
-  // from the personal connection lifecycle. The transcript is only needed
-  // when a conversation can actually open.
-  { name: "mode-shared", test: /[\\/]src[\\/](?:relay[\\/](?:credentials|relayEndpoint|schedule)|pi[\\/]model[\\/]prefs|platform[\\/]mediaQuery)\.ts$/ },
-  { name: "shared-transcript", test: /[\\/]src[\\/]conversation[\\/]remoteImage\.ts$/ },
-  // Separate relay protocol / crypto / transcript layer into a stable chunk so UI edits don't bust protocol cache and PiApp entry stays < 900KB
-  { name: "pi-relay", test: /[\\/]src[\\/]relay[\\/]/ },
+  // Group only the connection hook. Pulling in all its dependencies
+  // makes either login form download the session reader too.
+  { name: "pi-relay", test: /[\\/]src[\\/]relay[\\/]useRelay\.ts$/, includeDependenciesRecursively: false },
   // Note: do NOT add a `/node_modules[\\/]/` catch-all -- dynamic-import shiki grammars also live in node_modules,
   // and a catch-all pulls them into the initial load (measured vendor-misc 9.9MB). Unmatched small deps stay in entry.
 ]

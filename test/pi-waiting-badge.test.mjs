@@ -139,7 +139,7 @@ describe("attentionWaitingCountOf: count source", () => {
 
 describe("wiring (source checks): PiApp computes waiting; faviconBadge skips title while waiting", () => {
   test("PiSettingsHost computes waiting via attentionItemsOf + attentionWaitingCountOf and passes it to hooks", () => {
-    const app = read("ui/src/pi/PiApp.tsx")
+    const app = read("ui/src/pi/PersonalRelay.tsx")
     assert.match(app, /<PiSettingsHost\b/)
     assert.doesNotMatch(app, /useCompletionBadge\(|usePageTitle\(/, "PiApp delegates notification hooks to PiSettingsHost")
     const host = read("ui/src/pi/hooks/PiSettingsHost.tsx")

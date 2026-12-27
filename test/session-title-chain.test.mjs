@@ -11,7 +11,7 @@ import os from "node:os"
 import path from "node:path"
 import { createRequire } from "node:module"
 import { createJiti } from "jiti"
-import { UNTITLED_SESSION_TITLE, sessionTitleOf } from "../ui/src/relay/titleText.ts"
+import { UNTITLED_SESSION_TITLE, roomTitle, sessionTitleOf } from "../ui/src/relay/titleText.ts"
 import { mergeDeviceSessions } from "../ui/src/relay/devices.ts"
 import { attentionRoomTitle } from "../ui/src/relay/attention.ts"
 import { lazyRoomFromRow } from "../ui/src/relay/lazySession.ts"
@@ -133,9 +133,13 @@ test("attentionTitledBySessions: leaves device-offline, mismatched device, and r
   assert.deepEqual(attentionTitledBySessions(items, sessions).map((i) => i.title), ["Mac", "Row title a", "Other device", "No row"])
 })
 
-test("useRelay.roomTitle delegates to sessionTitleOf", () => {
-  const src = fs.readFileSync(new URL("../ui/src/relay/useRelay.ts", import.meta.url), "utf8")
-  assert.match(src, /export function roomTitle\(room: RoomInfo \| null\) \{\s*return room \? sessionTitleOf\(room\) : t\("Select a session"\)/)
+test("the page and the connected session use the same fallback chain", () => {
+  assert.equal(roomTitle(null), "Select a session")
+  for (const room of [{ name: "Personal", firstMessage: "Example" }, { firstMessage: "Line 1\\nLine 2" }, { cwd: "/work" }]) {
+    assert.equal(roomTitle(room), sessionTitleOf(room))
+  }
+  const hooks = fs.readFileSync(new URL("../ui/src/chat/hooks.ts", import.meta.url), "utf8")
+  assert.match(hooks, /import \{ roomTitle \} from "@\/relay\/titleText"/)
 })
 
 /* ---------------- Extension: label excludes device label; sessionName sent separately ---------------- */

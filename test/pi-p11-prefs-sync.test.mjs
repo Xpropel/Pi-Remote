@@ -162,7 +162,7 @@ test("serverName additive: auth_result sends only when non-empty; healthz includ
 test("mobileNav adoption logic: only adopts on server value change so local toggles never revert to stale server state", () => {
   const fs = require("node:fs")
   const path = require("node:path")
-  const src = fs.readFileSync(path.join(process.cwd(), "ui/src/pi/PiApp.tsx"), "utf8")
+  const src = fs.readFileSync(path.join(process.cwd(), "ui/src/pi/PersonalRelay.tsx"), "utf8")
   assert.match(src, /lastAdoptedNav/, "tracks last adopted server value to avoid reverting local clicks")
   assert.match(src, /localNavRef\.current = ui\.prefs\.mobileNav/, "reads current local value via ref instead of adding mobileNav to deps")
   assert.match(src, /if \(!syncedNav \|\| syncedNav === lastAdoptedNav\.current\) return/, "does not re-adopt unchanged server value")

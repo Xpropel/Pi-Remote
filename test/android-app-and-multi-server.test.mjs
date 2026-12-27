@@ -910,7 +910,7 @@ test("Android 16 Live Updates / Fluid Cloud produces 4-state English capsules, 3
   assert.match(loginContainerSrc, /decodeQrFromImageFile/);
 
   const piAppSrc = fs.readFileSync(
-    path.join(ROOT, "ui", "src", "pi", "PiApp.tsx"),
+    path.join(ROOT, "ui", "src", "pi", "PersonalRelay.tsx"),
     "utf8",
   );
   assert.match(piAppSrc, /pi-qr-scanner-close/);
@@ -1193,7 +1193,7 @@ test("Android native v2.3 optimizations: PiSpeech voice input, PiHaptics linear-
   assert.match(composerContainerSrc, /onContextMenu=\{/);
 
   const piAppSrc = fs.readFileSync(
-    path.join(ROOT, "ui", "src", "pi", "PiApp.tsx"),
+    path.join(ROOT, "ui", "src", "pi", "PersonalRelay.tsx"),
     "utf8",
   );
   assert.match(piAppSrc, /\.settings-modal-close/);

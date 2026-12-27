@@ -18,6 +18,7 @@ const stripComments = (source) =>
 
 const FILES = {
   piApp: "ui/src/pi/PiApp.tsx",
+  connected: "ui/src/pi/PersonalRelay.tsx",
   liveRoute: "ui/src/pi/dev/LiveRoute.tsx",
   host: "ui/src/pi/hooks/PiSettingsHost.tsx",
   prefsHook: "ui/src/pi/hooks/usePiSettingsPrefs.ts",
@@ -47,10 +48,12 @@ const shortcutsLogic = await import("../ui/src/pi/settings/pages/shortcutsLogic.
 /* ------------------------------------------------------------------ entry wiring */
 
 test("product entry PiApp mounts PiSettingsHost without legacy notification hooks", () => {
-  assert.match(code.piApp, /from "@\/pi\/hooks\/PiSettingsHost"/)
-  assert.match(code.piApp, /<PiSettingsHost\b[^>]*relay=\{relay\}[^>]*ui=\{ui\}[^>]*act=\{act\}/, "PiSettingsHost must receive relay / ui / act")
-  assert.match(code.piApp, /<CursorApp \{\.\.\.app\} \/>/, "UI tree remains inside PiSettingsHost")
-  assert.doesNotMatch(code.piApp, /useCompletionBadge\(|useCompletionSound\(|usePageTitle\(/, "PiApp must not wire notification hooks separately")
+  assert.match(code.piApp, /<PersonalRelay formFactorState=\{formFactorState\} entry=\{entry\}/)
+  assert.match(code.connected, /const relay = useRelay\(entry\.account, entry\.phoneEntry\)/)
+  assert.match(code.connected, /from "@\/pi\/hooks\/PiSettingsHost"/)
+  assert.match(code.connected, /<PiSettingsHost\b[^>]*relay=\{relay\}[^>]*ui=\{ui\}[^>]*act=\{act\}/, "PiSettingsHost must receive relay / ui / act")
+  assert.match(code.connected, /<CursorApp \{\.\.\.app\} \/>/, "UI tree remains inside PiSettingsHost")
+  assert.doesNotMatch(code.piApp + code.connected, /useCompletionBadge\(|useCompletionSound\(|usePageTitle\(/, "PiApp must not wire notification hooks separately")
   assert.match(code.piApp, /import "@\/pi\/styles\/privacy\.css"/, "product entry must load privacy styles")
 })
 

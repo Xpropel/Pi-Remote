@@ -311,10 +311,11 @@ test("tunnel detection: true only for hostnames ending with .trycloudflare.com (
 
 test("wiring: useRelay exposes isViaTunnel and PiApp renders TUNNEL_COPY.badge (serverless mode §4.3)", () => {
   const relay = relaySource()
-  assert.match(relay, /const isViaTunnel = isViaTunnelHostname\(location\.hostname\)/, "useRelay checks location.hostname")
+  const account = readFileSync(new URL("../ui/src/relay/useRelayLogin.ts", import.meta.url), "utf8")
+  assert.match(account, /isViaTunnelHostname\(location\.hostname\)/, "login checks location.hostname")
   assert.match(relay, /\n    isViaTunnel,\n/, "isViaTunnel included in useRelay return")
   const app = readFileSync(new URL("../ui/src/pi/PiApp.tsx", import.meta.url), "utf8")
-  assert.match(app, /relay\.isViaTunnel/, "PiApp reads relay.isViaTunnel")
+  assert.match(app, /entry\.account\.isViaTunnel/, "the tunnel badge is present before and after connecting")
   assert.match(app, /TUNNEL_COPY\.badge/, "badge text comes from TUNNEL_COPY")
   assert.equal(TUNNEL_COPY.badge, "Connected through a Cloudflare tunnel")
   const fake = readFileSync(new URL("../ui/src/pi/dev/fakeRelay.ts", import.meta.url), "utf8")
