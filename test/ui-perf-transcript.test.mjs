@@ -76,6 +76,50 @@ for (const slots of [1, 80]) {
   })
 }
 
+test("batched updates keep intermediate trimming, slot order and immutable earlier blocks", () => {
+  const state = reduceTranscript(emptyTranscript(), { type: "message-start", message: {
+    role: "assistant", content: [
+      { type: "text", text: "prefix" },
+      { type: "thinking", thinking: "🙂".repeat(LIVE_TEXT_MAX_CHARS / 2 - 30) },
+      { type: "toolCall", name: "read", id: "known", arguments: { path: "example.md" } },
+    ],
+  } })
+  const original = state.items[0].blocks
+  for (const block of original) Object.freeze(block)
+  Object.freeze(original)
+  const events = [
+    { type: "text_delta", contentIndex: 0, delta: "a".repeat(400) },
+    { type: "text_end", contentIndex: 0, content: "done" },
+    { type: "toolcall_delta", contentIndex: 1830, id: "absent", delta: "ignore" },
+    { type: "toolcall_delta", id: "known", delta: "{" },
+    { type: "thinking_delta", contentIndex: 1, delta: "still thinking" },
+    { type: "text_delta", contentIndex: 5, delta: "last" },
+    { type: "toolcall_start", contentIndex: 1, id: "next", toolName: "ls" },
+  ]
+  const sequential = events.reduce((s, event) => reduceTranscript(s, { type: "message-update", event }), state)
+  const batch = reduceTranscript(state, { type: "message-update-batch", events })
+  assert.deepEqual(batch, sequential)
+  assert.equal(batch.items[0].truncated, true)
+  assert.equal(batch.items[0].blocks.length, 6)
+  assert.equal(batch.items[0].blocks[2].argsText, "{")
+  assert.equal(batch.items[0].blocks[3].text, "")
+  assert.equal(original[2].argsText, "")
+})
+
+test("a burst of text leaves completed tool cards alone until the batch commits", () => {
+  const state = reduceTranscript(emptyTranscript(), { type: "message-start", message: {
+    role: "assistant", content: [{ type: "toolCall", name: "read", id: "one", arguments: {} }],
+  } })
+  let reads = 0
+  const tool = state.items[0].blocks[0]
+  Object.defineProperty(tool, "name", { get: () => { reads++; return "read" } })
+  const events = Array.from({ length: 512 }, () => ({ type: "text_delta", contentIndex: 1, delta: "x" }))
+  const next = reduceTranscript(state, { type: "message-update-batch", events })
+  assert.equal(next.items[0].blocks[1].text.length, events.length)
+  assert.equal(next.items[0].blocks[0], tool)
+  assert.ok(reads <= 4, "unchanged tool metadata was read " + reads + " times")
+})
+
 test("a large pending snapshot and a late content index keep the visible timeline aligned", () => {
   const pending = { role: "assistant", timestamp: stamp(), stopReason: "pending", content: "a".repeat(5 * 1024 * 1024) }
   const before = reduceTranscript(emptyTranscript(), { type: "snapshot", messages: [user("Earlier"), pending] })

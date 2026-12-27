@@ -887,9 +887,16 @@ function textBoundary(text: string, index: number, direction: 1 | -1) {
 /** Preserve each slot, including empty ones, for later contentIndex updates.
  * Trim across the whole draft so many medium blocks cannot evade the cap. */
 function boundDraft(item: Item): Item {
-  if (item.kind !== "assistant" || !item.live) return item
+  return item.kind === "assistant" && item.live ? boundLive(item) : item
+}
+
+function liveChars(blocks: Block[]): number {
   let size = 0
-  for (const block of item.blocks) if (block.kind !== "tool") size += block.text.length
+  for (const block of blocks) if (block.kind !== "tool") size += block.text.length
+  return size
+}
+
+function boundLive(item: Extract<Item, { kind: "assistant" }>, size = liveChars(item.blocks)) {
   if (size <= LIVE_TEXT_MAX_CHARS) return item
   const tail = size - LIVE_TAIL
   let offset = 0
@@ -903,7 +910,7 @@ function boundDraft(item: Item): Item {
     const marker = start <= LIVE_HEAD ? "\n…\n" : ""
     return { ...block, text: block.text.slice(0, first) + marker + block.text.slice(last) }
   })
-  return { ...item, blocks, truncated: true }
+  return { ...item, blocks, truncated: true as const }
 }
 
 function addItem(d: Draft, item: Item): void {
@@ -1364,23 +1371,18 @@ function toolBlockIndex(blocks: Block[], event: AssistantEvent): number {
   return -1
 }
 
-/** Apply one streaming event to the live item in draft; returns false if the frame should be safely ignored. */
-function applyLiveEvent(d: Draft, event: AssistantEvent): boolean {
-  if (!d.liveKey || !event.type) return false
-  const at = indexOfKey(d.items, d.liveKey)
-  const item = at >= 0 ? d.items[at] : undefined
-  if (!item || item.kind !== "assistant") return false
+/** Replace blocks only in the batch-owned array. Return the change in live
+ * text size, or undefined when an unrelated frame should be ignored. */
+function applyLiveEvent(blocks: Block[], pending: Transcript["pendingTools"], event: AssistantEvent): number | undefined {
+  if (!event.type) return
   const idx = typeof event.contentIndex === "number" ? event.contentIndex : 0
-  if (!Number.isSafeInteger(idx) || idx < 0 || idx >= SNAPSHOT_CONTENT_BLOCKS_MAX) return false
-  const blocks = item.blocks.slice()
-  // A viewer may join after an earlier block was emitted. Never create a
-  // sparse array of missing blocks that the renderer cannot traverse.
-  while (blocks.length < idx) blocks.push({ kind: "text", text: "" })
+  if (!Number.isSafeInteger(idx) || idx < 0 || idx >= SNAPSHOT_CONTENT_BLOCKS_MAX) return
+  let replacement: Block | undefined
   const current = blocks[idx]
   if (event.type === "text_start" || event.type === "text_delta" || event.type === "text_end") {
     const prev = current?.kind === "text" ? current.text : ""
     const text = event.type === "text_end" && typeof event.content === "string" ? event.content : event.type === "text_delta" ? prev + (event.delta || "") : prev
-    blocks[idx] = { kind: "text", text }
+    replacement = { kind: "text", text }
   } else if (event.type === "thinking_start" || event.type === "thinking_delta" || event.type === "thinking_end") {
     const prev = current?.kind === "thinking" ? current.text : ""
     const text =
@@ -1389,11 +1391,11 @@ function applyLiveEvent(d: Draft, event: AssistantEvent): boolean {
         : event.type === "thinking_delta"
           ? prev + (event.delta || "")
           : ""
-    blocks[idx] = { kind: "thinking", text }
+    replacement = { kind: "thinking", text }
   } else if (event.type === "toolcall_start") {
     const id = event.id || ""
-    const saved = id ? d.pendingTools[id] : undefined
-    blocks[idx] = {
+    const saved = id ? pending[id] : undefined
+    replacement = {
       kind: "tool",
       ...(saved?.truncated && { truncated: true }),
       id,
@@ -1417,8 +1419,8 @@ function applyLiveEvent(d: Draft, event: AssistantEvent): boolean {
     const index = toolBlockIndex(blocks, event)
     const tool = index >= 0 ? blocks[index] : undefined
     // No match (start not arrived / contentIndex mismatch / block finalized): drop this frame
-    if (!tool || tool.kind !== "tool") return false
-    if (tool.truncated) return false
+    if (!tool || tool.kind !== "tool") return
+    if (tool.truncated) return
     const argsText = tool.argsText + (event.delta || "")
     blocks[index] = argsText.length > LIVE_TEXT_MAX_CHARS
       ? { ...tool, truncated: true, argsText: "", input: undefined }
@@ -1439,27 +1441,39 @@ function applyLiveEvent(d: Draft, event: AssistantEvent): boolean {
       }
     }
   } else {
-    return false
+    return
   }
-  setItem(d, at, { ...item, blocks })
-  return true
+  // Only accepted frames may add empty slots when a viewer joins late.
+  while (blocks.length < idx) blocks.push({ kind: "text", text: "" })
+  if (!replacement) return 0 // tool argument updates never replace text
+  blocks[idx] = replacement
+  const before = current && current.kind !== "tool" ? current.text.length : 0
+  return (replacement.kind === "tool" ? 0 : replacement.text.length) - before
 }
 
-function updateLive(state: Transcript, event: AssistantEvent): Transcript {
-  if (!state.liveKey || !event.type) return state
-  const d = draftOf(state)
-  if (!applyLiveEvent(d, event)) return state
-  trimTranscript(d)
-  return d
-}
-
-/** Create one draft and copy items once per streaming batch (items remain immutable for memoization). */
+/** One copy and one byte estimate per batch. Preserve intermediate text
+ * limits: a later event can overwrite a slot clipped by an earlier one. */
 function updateLiveBatch(state: Transcript, events: AssistantEvent[]): Transcript {
   if (!state.liveKey || !events.length) return state
-  const d = draftOf(state)
+  const at = indexOfKey(state.items, state.liveKey)
+  const item = state.items[at]
+  if (item?.kind !== "assistant") return state
+  let next = { ...item, blocks: item.blocks.slice() }
   let changed = false
-  for (const event of events) if (applyLiveEvent(d, event)) changed = true
+  let size = liveChars(item.blocks)
+  for (const event of events) {
+    const delta = applyLiveEvent(next.blocks, state.pendingTools, event)
+    if (delta === undefined) continue
+    changed = true
+    size += delta
+    if (next.live && size > LIVE_TEXT_MAX_CHARS) {
+      next = boundLive(next, size)
+      size = liveChars(next.blocks)
+    }
+  }
   if (!changed) return state
+  const d = draftOf(state)
+  setItem(d, at, next)
   trimTranscript(d)
   return d
 }
@@ -1606,7 +1620,7 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
       return d
     }
     case "message-update":
-      return updateLive(state, action.event)
+      return updateLiveBatch(state, [action.event])
     case "message-update-batch":
       return updateLiveBatch(state, action.events)
     case "message-end": {
