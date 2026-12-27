@@ -59,6 +59,35 @@ test("deep pages skip records on the compact ordering index before loading their
   }
 })
 
+test("long identity scans stop at a small first batch, bound later batches and respect cleanup filters", t => {
+  const { index } = fixture(t)
+  const rows = Array.from({ length: 2700 }, (_, i) => indexed(i, 0))
+  assert.ok(index.applyManifest(account, device, { sessions: rows }).ok)
+  const store = index.sessionCatalog(account, device)
+  const ordered = reference(rows)
+  const statement = Object.getPrototypeOf(store.sql("SELECT 1"))
+  const reads = t.mock.method(statement, "all")
+  const first = []
+  for (const { id } of store.tags(37, 2500)) {
+    first.push(id)
+    if (first.length === 101) break
+  }
+  assert.deepEqual(first, ordered.slice(37, 138).map(row => row.id))
+  if (statement.setReturnArrays) {
+    assert.equal(reads.mock.callCount(), 1)
+    assert.ok(reads.mock.calls[0].arguments[0] <= 200)
+  }
+  reads.mock.resetCalls()
+  const ids = hidden => [...store.tags(37, 2500, hidden)].map(row => row.id)
+  assert.deepEqual(ids(null), ordered.slice(37, 2537).map(row => row.id))
+  if (statement.setReturnArrays) {
+    assert.ok(reads.mock.callCount() >= 3)
+    assert.ok(reads.mock.calls.every(call => call.arguments[0] <= 1024))
+  }
+  const omit = [ordered[28].id, ordered[260].id, ordered[900].id]
+  assert.deepEqual(ids(JSON.stringify(omit)), reference(rows, omit).slice(37, 2537).map(row => row.id))
+})
+
 test("a transient read failure after narrowing access retries the committed scope", t => {
   const { index } = fixture(t)
   const target = { id: device, platform: "linux" }

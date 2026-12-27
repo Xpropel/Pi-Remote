@@ -11,6 +11,7 @@ const { openDatabase, transaction, revision, putRows, unpack, prepareWriter, fil
 const MAX_OPEN = 16;
 const HEAD_ROWS = 200;
 const HEAD_BYTES = 384 * 1024;
+const TAG_BATCH = 1024;
 
 // Match SQLite's binary id ordering (ids are restricted to ASCII).
 function compare(a, b) {
@@ -143,14 +144,15 @@ class CatalogStore {
 
   // Read contiguous spans directly from the ordering index. A pending
   // cleanup is hidden in every view, including search and change sets.
-  _span(columns, start, limit, hidden, extra = []) {
-    if (hidden) {
-      return this.sql(`SELECT ${columns} FROM entries
-        WHERE visible=1 AND gone=0 AND id NOT IN (SELECT value FROM json_each(?))
-        ORDER BY modified DESC,id LIMIT ? OFFSET ?`).iterate(...extra, hidden, limit, start);
-    }
-    return this.sql(`SELECT ${columns} FROM entries WHERE visible=1 AND gone=0
-      ORDER BY modified DESC,id LIMIT ? OFFSET ?`).iterate(...extra, limit, start);
+  _ordered(columns, hidden) {
+    const exclude = hidden ? " AND id NOT IN (SELECT value FROM json_each(?))" : "";
+    return this.sql(`SELECT ${columns} FROM entries WHERE visible=1 AND gone=0${exclude}
+      ORDER BY modified DESC,id LIMIT ? OFFSET ?`);
+  }
+
+  _span(columns, start, limit, hidden) {
+    const query = this._ordered(columns, hidden);
+    return hidden ? query.iterate(hidden, limit, start) : query.iterate(limit, start);
   }
 
   page(start, limit, hidden) {
@@ -206,8 +208,25 @@ class CatalogStore {
     }
   }
 
-  tags(start, limit, hidden) {
-    return this._span("id, tag", start, limit, hidden);
+  *tags(start, limit, hidden) {
+    const query = this._ordered("id, tag", hidden);
+    // Filter a pending cleanup once. Older SQLite bindings may only
+    // expose object rows, in which case the iterator stays bounded too.
+    if (hidden) return yield* query.iterate(hidden, limit, start);
+    if (!query.setReturnArrays) return yield* query.iterate(limit, start);
+    // A wide change can abandon the comparison after one small page.
+    // For sparse edits, amortize native calls without buffering the
+    // entire window or any session body.
+    query.setReturnArrays(true);
+    let count = Math.min(limit, HEAD_ROWS);
+    while (count > 0) {
+      const batch = query.all(count, start);
+      for (const [id, tag] of batch) yield { id, tag };
+      if (batch.length < count) return;
+      start += count;
+      limit -= count;
+      count = Math.min(limit, TAG_BATCH);
+    }
   }
 
   // Find the largest affordable window on the compact ordering index.
