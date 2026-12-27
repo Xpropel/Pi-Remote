@@ -41,13 +41,15 @@ async function connectToList(
         send(emptyData(frame))
       } else if (type === "subscribe") {
         send({ type: "subscribed", id, room, online: true, busy: false })
-        send({
+        const snapshot = {
           type: "snapshot", room, rev: "initial", seq: 0, busy: false,
           truncated: history?.truncated,
           messages: history?.snapshot() ?? Array.from({ length: 30 }, (_, n) => ({
             role: n % 2 ? "assistant" : "user", content: "Message " + n, timestamp: Date.now() - 60000 + n * 1000,
           })),
-        })
+        }
+        if (history) history.reply(() => send(snapshot), "snapshot")
+        else send(snapshot)
       } else if (type === "command") {
         if (["prompt", "follow_up", "steer"].includes(frame.command)) {
           sends.push({ message: frame.args.message, cid: frame.args.cid })
@@ -836,7 +838,7 @@ type HistoryRequest = {
   head?: { kind: string; timestamp?: number; text: string }[]
 }
 
-function historyFixture(count: number, initial: number, options: { largeTools?: boolean; staleOnce?: boolean; missingOnce?: boolean; hold?: boolean } = {}) {
+function historyFixture(count: number, initial: number, options: { largeTools?: boolean; staleOnce?: boolean; missingOnce?: boolean; hold?: boolean; holdRefresh?: boolean } = {}) {
   const calls: HistoryRequest[] = []
   const entries: { type: "message"; id: string; parentId: string | null; message: { timestamp: number; role: string; content: unknown } }[] = []
   const add = (item: { role: string; content: unknown; toolName?: string; toolCallId?: string }) => {
@@ -860,11 +862,16 @@ function historyFixture(count: number, initial: number, options: { largeTools?: 
   let held: (() => void) | undefined
   return {
     calls,
-    reply(send: () => void) {
-      if (options.hold) held = send
+    reply(send: () => void, kind: "read" | "snapshot" = "read") {
+      const pause = kind === "read" ? options.hold : options.holdRefresh && subscriptions > 1
+      if (pause) held = send
       else send()
     },
-    release: () => held?.(),
+    release() {
+      const send = held
+      held = undefined
+      send?.()
+    },
     append(item: { role: string; content: unknown }) {
       add(item)
       return entries.at(-1)!.message
@@ -1006,6 +1013,44 @@ test("a mismatched history page is discarded and a refresh requests a new snapsh
   expect(history.calls).toHaveLength(2)
 })
 
+test("a fast Load after a delayed refresh keeps its anchor until the older page arrives", async ({ page }) => {
+  const history = historyFixture(50, 25, { staleOnce: true, hold: true, holdRefresh: true })
+  const { list, load, host, measure } = await readHistory(page, history, 49)
+  const transcript = list.locator('[data-pi-part="transcript"]')
+  const editor = page.locator('textarea[data-cw-id="pi-composer-input"]:visible')
+  await editor.fill("Keep this for later")
+  await expect(transcript).toHaveAttribute("data-pi-stick", "free")
+  await load.click()
+  await expect.poll(() => history.calls.length).toBe(1)
+  history.release()
+  await list.getByText("Refresh", { exact: true }).click()
+  await expect.poll(history.subscriptions).toBe(2)
+  await expect(load).toHaveCount(0)
+  history.release()
+  await expect(load).toBeAttached()
+  await expect(transcript).toHaveAttribute("data-pi-stick", "bottom")
+  const anchor = list.locator('[data-pi-part="user-turn"]').filter({ hasText: "Record 25" })
+  // Scroll and activate in one task before the queued scroll event reports
+  // leaving the tail. Hold the reply until that report has committed.
+  const top = await load.evaluate(link => {
+    const action = link as HTMLElement
+    const scroller = action.closest<HTMLElement>("[data-pi-scroller]")!
+    scroller.scrollTop = 0
+    const y = scroller.querySelector('[data-pi-part="user-turn"]')!.getBoundingClientRect().top
+    action.click()
+    return y
+  })
+  await expect.poll(() => history.calls.length).toBe(2)
+  await expect(transcript).toHaveAttribute("data-pi-stick", "free")
+  await expect(list.getByText("Loading earlier messages…")).toBeVisible()
+  history.release()
+  await expect(list.getByText("Record 0", { exact: true })).toBeAttached()
+  expect(await measure()).toMatchObject({ first: 0, last: 49, count: 50 })
+  expect(Math.abs((await anchor.boundingBox())!.y - top)).toBeLessThan(3)
+  await expect(editor).toHaveValue("Keep this for later")
+  expect(host.sends).toEqual([])
+})
+
 test("a send from an older page returns to the live turn while remote arrivals leave the reader in place", async ({ page }) => {
   const history = historyFixture(650, 650)
   const { list, measure, host } = await readHistory(page, history, 649)
@@ -1141,6 +1186,28 @@ test("a final reply remains final and can be copied when a reader outlives the l
   await move(true)
   await list.locator('[data-cw-id="pi-reply-copy"]').last().click()
   await expect(page.locator("html")).toHaveAttribute("data-copied", "final")
+})
+
+test("scrolling away from a pending Load keeps the chosen turn and allows a new read", async ({ page }) => {
+  const history = historyFixture(100, 40, { hold: true })
+  const { list, measure, load, move } = await readHistory(page, history, 99)
+  await load.click()
+  await expect.poll(() => history.calls.length).toBe(1)
+  await expect(list.getByText("Loading earlier messages…")).toBeVisible()
+  const chosen = list.getByText("Record 75", { exact: true })
+  await chosen.evaluate(turn => turn.scrollIntoView({ block: "center" }))
+  await expect(chosen).toBeInViewport()
+  const top = (await chosen.boundingBox())!.y
+  history.release()
+  await expect(load).toBeAttached()
+  expect(await measure()).toMatchObject({ first: 60, last: 99, count: 40 })
+  expect(Math.abs((await chosen.boundingBox())!.y - top)).toBeLessThan(3)
+  await move()
+  await load.click()
+  await expect.poll(() => history.calls.length).toBe(2)
+  history.release()
+  await expect(list.getByText("Record 0", { exact: true })).toBeAttached()
+  expect(await measure()).toMatchObject({ first: 0, last: 99, count: 100 })
 })
 
 test("returning to the tail retires a page that is still loading", async ({ page }) => {

@@ -337,8 +337,11 @@ function PiTranscriptLive(props: PiTranscriptProps) {
     remember("remote")
     void read("history", stayedAtEdge)
   }
-  const firstKey = page?.visible[0]?.key
-  const finalKey = page?.visible.at(-1)?.key
+  // A Load click can beat the scroll event that freezes the live tail.
+  // Freezing keeps the same rows on screen, so retain the request's
+  // anchor until the displayed range actually changes.
+  const firstKey = win.visible[0]?.key
+  const finalKey = win.visible.at(-1)?.key
   useLayoutEffect(() => {
     const s = scrollerRef.current
     const old = restore.current
