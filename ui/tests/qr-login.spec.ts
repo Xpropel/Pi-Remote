@@ -19,17 +19,17 @@ async function openForm(page: Page) {
 
 // Render a real QR image locally. The camera reads a synthetic stream from
 // that same canvas and never needs permission to access a physical camera.
-async function image(page: Page, inverted = false, camera = false) {
-  const png = await page.evaluate(({ modules, inverted, camera }) => {
+async function image(page: Page, inverted = false, camera = false, margin = 4) {
+  const png = await page.evaluate(({ modules, inverted, camera, margin }) => {
     const canvas = document.createElement("canvas")
-    canvas.width = canvas.height = (modules.length + 8) * 8
+    canvas.width = canvas.height = (modules.length + 2 * margin) * 8
     const ctx = canvas.getContext("2d")!
     const draw = () => {
       ctx.fillStyle = inverted ? "#000" : "#fff"
       ctx.fillRect(0, 0, canvas.width, canvas.height)
       ctx.fillStyle = inverted ? "#fff" : "#000"
       modules.forEach((row, y) => row.forEach((dark, x) => {
-        if (dark) ctx.fillRect((x + 4) * 8, (y + 4) * 8, 8, 8)
+        if (dark) ctx.fillRect((x + margin) * 8, (y + margin) * 8, 8, 8)
       }))
     }
     draw()
@@ -44,11 +44,11 @@ async function image(page: Page, inverted = false, camera = false) {
       } })
     }
     return canvas.toDataURL().split(",")[1]!
-  }, { modules: qr, inverted, camera })
+  }, { modules: qr, inverted, camera, margin })
   return { name: "connection.png", mimeType: "image/png", buffer: Buffer.from(png, "base64") }
 }
 
-for (const mode of ["normal", "inverted", "no worker", "blocked worker"] as const) {
+for (const mode of ["normal", "inverted", "tight inverted", "no worker", "blocked worker"] as const) {
   test(`album decodes a local connection QR with ${mode}`, async ({ page }) => {
     await page.addInitScript(mode => {
       Reflect.deleteProperty(window, "BarcodeDetector")
@@ -65,7 +65,7 @@ for (const mode of ["normal", "inverted", "no worker", "blocked worker"] as cons
     await page.locator('[data-cw-id="pi-login-scan-qr"]').click()
     const choosing = page.waitForEvent("filechooser")
     await page.locator('[data-cw-id="pi-qr-source-album"]').click()
-    await (await choosing).setFiles(await image(page, mode !== "normal"))
+    await (await choosing).setFiles(await image(page, mode !== "normal", false, mode === "tight inverted" ? 0 : 4))
     await expect.poll(() => sockets).toEqual(["ws://127.0.0.1:7799/"])
     expect(workers.length).toBe(mode === "no worker" ? 0 : 1)
     expect(errors).toEqual([])

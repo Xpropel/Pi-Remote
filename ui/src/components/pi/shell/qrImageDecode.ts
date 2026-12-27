@@ -80,6 +80,24 @@ function drawPassToCanvas(
   ctx.drawImage(source, pass.sx, pass.sy, pass.sw, pass.sh, pass.pad, pass.pad, dw, dh)
 }
 
+// Black padding only helps an inverted QR that touches an edge. An
+// unbroken light margin separates the content from any added quiet zone.
+function hasLightMargin(ctx: CanvasRenderingContext2D, pad: number) {
+  const w = ctx.canvas.width - 2 * pad
+  const h = ctx.canvas.height - 2 * pad
+  const edge = 8
+  if (w <= 2 * edge || h <= 2 * edge) return false
+  function light(x: number, y: number, width: number, height: number) {
+    const { data } = ctx.getImageData(x, y, width, height)
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i]! < 224 || data[i + 1]! < 224 || data[i + 2]! < 224) return false
+    }
+    return true
+  }
+  return light(pad, pad, w, edge) && light(pad, pad + h - edge, w, edge) &&
+    light(pad, pad, edge, h) && light(pad + w - edge, pad, edge, h)
+}
+
 /**
  * Decode a QR code from an image source using native BarcodeDetector first,
  * then multi-pass offline `jsqr` with quiet-zone padding and both normal & inverted polarity
@@ -111,6 +129,15 @@ export async function decodeQrFromImageSource(
   if (!ctx) return null
 
   const passes = planQrScanPasses(width, height)
+  const full = passes[0]!
+  // Start with the smaller full-frame pass for software detection. Keep
+  // the original resolution for the native retry and small or distant codes.
+  const smaller = passes[1]
+  if (!detector && smaller && smaller.sw === full.sw && smaller.sh === full.sh) {
+    passes[0] = smaller
+    passes[1] = full
+  }
+  let retryBlack = true
   const decoder = new LocalQrDecoder()
   signal?.addEventListener("abort", decoder.dispose, { once: true })
   try {
@@ -119,7 +146,7 @@ export async function decodeQrFromImageSource(
       drawPassToCanvas(canvas, ctx, source, pass, "#ffffff")
       // A native retry with a quiet zone can read tight crops. It doesn't
       // need to start the worker or fetch the JavaScript decoder.
-      if (detector && pass === passes[0]) {
+      if (detector && pass === full) {
         try {
           const hits = await detector.detect(canvas)
           if (signal?.aborted) return null
@@ -131,16 +158,18 @@ export async function decodeQrFromImageSource(
       }
       try {
         const val = await decoder.decode(ctx, { inversionAttempts: "attemptBoth" })
-        if (val && !signal?.aborted) return val
+        if (signal?.aborted) return null
+        if (val) return val
+        if (pass === full) retryBlack = !hasLightMargin(ctx, full.pad)
       } catch {
         /* try next pass */
       }
     }
 
-    if (signal?.aborted) return null
+    if (signal?.aborted || !retryBlack) return null
     // In jsQR 1.4, onlyInvert doesn't build an inverted matrix. invertFirst
     // works for edge-to-edge dark terminal codes with a black quiet zone.
-    drawPassToCanvas(canvas, ctx, source, passes[0]!, "#000000")
+    drawPassToCanvas(canvas, ctx, source, full, "#000000")
     const result = await decoder.decode(ctx, { inversionAttempts: "invertFirst" })
     return signal?.aborted ? null : result
   } catch {
