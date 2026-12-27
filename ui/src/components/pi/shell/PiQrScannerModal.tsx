@@ -6,6 +6,8 @@ import { createBarcodeDetector } from "./qrImageDecode"
 import { LocalQrDecoder } from "./qrLocal"
 import { t } from "../../../i18n/index.ts"
 
+const scanButton = () => document.querySelector<HTMLButtonElement>('[data-cw-id="pi-login-scan-qr"]')
+
 export interface PiQrSourceSheetProps {
   open: boolean
   onOpenChange: (open: boolean) => void
@@ -31,6 +33,7 @@ export function PiQrSourceSheet({
       open={open}
       onOpenChange={onOpenChange}
       title={t("Choose QR scan method")}
+      returnFocus={scanButton}
       className="sm:mx-auto sm:w-full sm:max-w-[440px]"
       bodyClassName="px-4 pt-1 pb-2"
     >
@@ -102,7 +105,7 @@ export function PiQrScannerModal({ open, onClose, ...props }: PiQrScannerModalPr
     <PiOverlay
       label={t("Scan QR code")}
       onOpenChange={(next) => { if (!next) onClose() }}
-      returnFocus={() => document.querySelector('[data-cw-id="pi-login-scan-qr"]')}
+      returnFocus={scanButton}
       backdrop={false}
       contentData={{ "data-cw-id": "pi-qr-scanner-modal" }}
       className="absolute inset-0 flex flex-col bg-(--cw-pi-scanner-bg) text-white"

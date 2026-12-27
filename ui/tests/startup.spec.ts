@@ -32,7 +32,7 @@ for (const width of [390, 1440]) {
     const input = page.getByLabel("Viewer token", { exact: true })
     await expect(input).toBeVisible()
     await input.fill("synthetic-credential")
-    expect(scripts.filter(path => /\/(vendor-markdown|PiReply|TeamApp|SessionSurface)-/.test(path))).toEqual([])
+    expect(scripts.filter(path => /\/(vendor-markdown|vendor-radix|PiQrScannerModal|PiReply|TeamApp|SessionSurface)-/.test(path))).toEqual([])
     expect(connections).toEqual([])
     expect(attempts).toEqual([])
     await input.press("Enter")
@@ -50,6 +50,55 @@ test("a failure to fetch the conversation renderer leaves the login form and Tea
   await page.getByRole("button", { name: "Team", exact: true }).click()
   await expect(page.getByLabel("Member login key", { exact: true })).toBeVisible()
   expect(scripts.filter(path => /\/vendor-markdown-/.test(path))).toEqual([])
+})
+
+test("an unavailable scanner leaves typed credentials and manual sign-in intact", async ({ page }) => {
+  const { scripts } = watchEntries(page)
+  const attempts: string[] = []
+  await page.routeWebSocket(/.*/, socket => { attempts.push(socket.url()) })
+  await page.route(/\/assets\/PiQrScannerModal-.*\.js$/, route => route.abort())
+  await page.goto("/")
+  await page.getByRole("button", { name: "Switch server", exact: true }).click()
+  const address = page.getByLabel("Relay server address", { exact: true })
+  const token = page.getByLabel("Viewer token", { exact: true })
+  await address.fill("127.0.0.1:7799")
+  await token.fill("manual-login")
+  expect(scripts.some(path => path.includes("/PiQrScannerModal-"))).toBe(false)
+  await page.getByRole("button", { name: "Scan QR", exact: true }).click()
+  await expect(page.getByRole("alert")).toContainText("paste a link")
+  expect(scripts.filter(path => path.includes("/PiQrScannerModal-"))).toHaveLength(1)
+  await expect(address).toHaveValue("127.0.0.1:7799")
+  await expect(token).toHaveValue("manual-login")
+  await token.press("Enter")
+  await expect.poll(() => attempts).toEqual(["ws://127.0.0.1:7799/"])
+})
+
+test("a late scanner panel cannot cover an edited login", async ({ page }) => {
+  let resume!: () => void
+  const hold = new Promise<void>(resolve => { resume = resolve })
+  await page.route(/\/assets\/PiQrScannerModal-.*\.js$/, async route => {
+    await hold
+    await route.continue()
+  })
+  await page.goto("/")
+  await page.getByRole("button", { name: "Switch server", exact: true }).click()
+  const request = page.waitForRequest(/\/assets\/PiQrScannerModal-.*\.js$/)
+  const scan = page.locator('[data-cw-id="pi-login-scan-qr"]')
+  await scan.click()
+  const asset = await request
+  await expect(scan).toBeDisabled()
+  const input = page.getByLabel("Viewer token", { exact: true })
+  await input.fill("keep-this-edit")
+  await expect(scan).toBeEnabled()
+  resume()
+  await (await asset.response())?.finished()
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  await expect(page.getByRole("dialog")).toHaveCount(0)
+  await expect(input).toBeFocused()
+  await expect(input).toHaveValue("keep-this-edit")
+  await scan.click()
+  await page.locator('[data-cw-id="pi-qr-source-cancel"]').click()
+  await expect(scan).toBeFocused()
 })
 
 async function delayedInput(page: Page) {

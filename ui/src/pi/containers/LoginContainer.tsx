@@ -3,7 +3,6 @@ import { ModePicker } from "../team/ModeGate"
 import { useFromTeam } from "../team/mode"
 import { LanguagePicker } from "./LanguagePicker.tsx"
 import { PiLoginCard } from "@/components/pi/shell/PiLoginCard"
-import { PiQrScannerModal, PiQrSourceSheet } from "@/components/pi/shell/PiQrScannerModal"
 import { decodeQrFromImageFile } from "@/components/pi/shell/qrImageDecode"
 import { PiPhonePage } from "@/components/pi/shared/PiShell"
 import { PiUndoToast } from "@/components/pi/shared/PiFeedback"
@@ -47,6 +46,8 @@ export function LoginContainer(props: PiContainerProps) {
   const host = selected ? relayDisplayHostFromUrl(selected) : ""
   const [serverError, setServerError] = useState("")
   const [value, setValue] = useState("")
+  const [qrControls, setQrControls] = useState<typeof import("@/components/pi/shell/PiQrScannerModal")>()
+  const { PiQrScannerModal, PiQrSourceSheet } = qrControls ?? {}
   const [qrChoiceOpen, setQrChoiceOpen] = useState(false)
   const [qrOpen, setQrOpen] = useState(false)
   const [qrDecoding, setQrDecoding] = useState(false)
@@ -110,6 +111,25 @@ export function LoginContainer(props: PiContainerProps) {
     setServerValue(restore.url)
     setServerError("")
     setValue("")
+  }
+
+  const showScanOptions = async () => {
+    if (qrControls) {
+      cancelRead()
+      setQrChoiceOpen(true)
+      return
+    }
+    const signal = beginRead(true)
+    try {
+      const controls = await import("@/components/pi/shell/PiQrScannerModal")
+      if (signal.aborted) return
+      setQrControls(controls)
+      setQrChoiceOpen(true)
+    } catch {
+      if (!signal.aborted) setServerError(t("Camera QR scanning is unavailable here; paste a link instead."))
+    } finally {
+      if (!signal.aborted) setQrDecoding(false)
+    }
   }
 
   const handleChooseCamera = () => {
@@ -332,17 +352,14 @@ export function LoginContainer(props: PiContainerProps) {
       onPickServer={handlePickServer}
       onDeleteServer={relay.removeSavedServer ? handleDeleteServer : undefined}
       onPasteLink={handlePasteLink}
-      onScanQr={() => {
-        cancelRead()
-        setQrChoiceOpen(true)
-      }}
+      onScanQr={showScanOptions}
       scanningQr={qrDecoding}
       onToggleServerEdit={native || (fromTeam && !activeUrl) ? undefined : toggleEditor}
       onSubmit={handleSubmit}
       errorText={!serverEditable && serverError ? serverError : relay.authError === rosterLimitText() ? relay.authError : relay.authError ? tpl`${relay.authError} ${t("Check the server address and enter its viewer token again.")}` : undefined}
     />
   )
-  const qrChoiceSheet = (
+  const qrChoiceSheet = PiQrSourceSheet && !qrOpen && (
     <PiQrSourceSheet
       open={qrChoiceOpen}
       onOpenChange={setQrChoiceOpen}
@@ -361,15 +378,17 @@ export function LoginContainer(props: PiContainerProps) {
         data-cw-id="pi-qr-album-input"
         onChange={handleQrImageChange}
       />
-      <PiQrScannerModal
-        open={qrOpen}
-        onClose={() => setQrOpen(false)}
-        onDetected={(decoded) => {
-          void nativeHapticTap()
-          applyScannedOrPasted(decoded, { autoSubmit: true })
-        }}
-        onPickPhoto={handleChooseAlbum}
-      />
+      {PiQrScannerModal && (
+        <PiQrScannerModal
+          open={qrOpen}
+          onClose={() => setQrOpen(false)}
+          onDetected={(decoded) => {
+            void nativeHapticTap()
+            applyScannedOrPasted(decoded, { autoSubmit: true })
+          }}
+          onPickPhoto={handleChooseAlbum}
+        />
+      )}
       {deletedServer && (
         <PiUndoToast
           message={tpl`Removed ${deletedServer.name || deletedServer.host}`}
