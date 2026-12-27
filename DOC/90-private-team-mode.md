@@ -219,6 +219,21 @@ Restore a trusted backup into a fresh directory, naming an activated administrat
 
 If the administrator loses the key, stop the team service and run `npm run team -- recover --admin Lin` with the original data directory. Restart the same service. To return to personal use, stop the worker and team service, and choose **Personal** in the existing app.
 
+### Check the impact of a rollback
+
+Keep a backup from just before the upgrade. Before any rollback, also save the current state to a second file. Inspect the completed backups locally, with the earlier one first.
+
+```sh
+npm --silent run team -- inspect --from /private/before.sqlite
+npm --silent run team -- inspect --from /private/before.sqlite --compare /private/current.sqlite
+```
+
+The JSON report contains counts and usage totals. It omits names, paths, IDs, keys, prompts and replies. It checks SQLite integrity and foreign keys, then matches records by identity inside SQLite. Large histories can take time to compare. The comparison does not start workers or migrate either file.
+
+- `changes` shows additions, removals and edits since the first snapshot. It compares member and project settings, grant bits, session labels and deletion state, message bodies and task states. File contents and private prompts are excluded. Token and price fields are `null` when unreported.
+- `rollback.missingNewMessages` counts messages absent from the earlier backup. `pendingNowClosed` counts former pending tasks that have since left the queue, including `pendingNowCancelled`. `pendingNowMissing` counts those no longer present. `oldGrantsWithExtraRights` counts grants that were removed or reduced. Replacing the live database with the older file can bring these tasks and withdrawn access back.
+- Use `restore` with a fresh directory. The report estimates how many tasks will be blocked and grants cleared. A restored installation has a new team identity, so it cannot be compared as a later snapshot of the old team. Keep the current backup for any work that needs to be reconciled manually.
+
 ### Inspect or clear inaccessible task copies
 
 Old private requests can remain in the database after a member’s authority changes or a device is replaced. No automatic cleanup runs. On a server with schema v5, stop the team service cleanly and make a private backup. Run the following preview with the same data directory you use for the service.

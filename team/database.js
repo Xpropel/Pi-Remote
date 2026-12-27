@@ -6,6 +6,7 @@ const { snapshotFile, openSnapshot, verifySnapshot } = require("./snapshot");
 const { check, text, identity, issue, digest, opaqueId } = require("./access");
 const { limits, required, searchKey, taskIssues } = require("./protocol/models.mjs");
 
+const SCHEMA_VERSION = 5;
 const schema = `
   CREATE TABLE team(
     singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT UNIQUE NOT NULL,
@@ -184,7 +185,7 @@ function upgradeToFive(db) {
       FROM jobs j JOIN messages m ON m.job=j.id AND m.role='assistant' WHERE j.state='done'
       GROUP BY j.project,j.project_rev,j.member,j.member_rev,day;
     CREATE INDEX usage_window ON usage_days(project,project_rev,day);
-    PRAGMA user_version=5;
+    PRAGMA user_version=${SCHEMA_VERSION};
   `);
 }
 
@@ -289,9 +290,11 @@ function publish(file, target, code) {
   syncFolder(path.dirname(target));
 }
 
-function verifyDatabase(db) {
-  check(db.prepare("PRAGMA integrity_check").get().integrity_check === "ok" &&
-    !db.prepare("PRAGMA foreign_key_check").get(), "unsafe_database");
+/** @param {DatabaseSync} db @param {"main" | "later"} [schemaName] */
+function verifyDatabase(db, schemaName = "main") {
+  const prefix = schemaName === "later" ? "later." : "main.";
+  check(db.prepare("PRAGMA " + prefix + "integrity_check").get()?.integrity_check === "ok" &&
+    !db.prepare("PRAGMA " + prefix + "foreign_key_check").get(), "unsafe_database");
 }
 
 function createTeam(dir, name, adminName, saveKey) {
@@ -329,13 +332,14 @@ function openTeam(dir, { migrate = true } = {}) {
   const db = new TeamDatabase(file);
   try {
     const version = () => db.one("PRAGMA user_version").user_version;
-    check([1, 2, 3, 4, 5].includes(version()) && db.team(), "unsupported_database");
-    if (migrate && version() < 5) db.write(() => {
+    const current = version();
+    check(current >= 1 && current <= SCHEMA_VERSION && db.team(), "unsupported_database");
+    if (migrate && current < SCHEMA_VERSION) db.write(() => {
       if (version() === 1) db.db.exec(version2);
       if (version() === 2) db.db.exec(version3);
       if (version() === 3) db.db.exec(version4);
       if (version() === 4) upgradeToFive(db);
-      check(version() === 5, "unsupported_database");
+      check(version() === SCHEMA_VERSION, "unsupported_database");
     });
     return db;
   } catch (error) {
@@ -410,4 +414,4 @@ async function restoreTeam(dir, src, adminName, saveKey) {
   } finally { fs.rmSync(stage, { recursive: true, force: true }); }
 }
 
-module.exports = { createTeam, openTeam, backupTeam, privateDir, databaseFile, outsideWeb, restoreTeam, syncFolder };
+module.exports = { SCHEMA_VERSION, verifyDatabase, createTeam, openTeam, backupTeam, privateDir, databaseFile, outsideWeb, restoreTeam, syncFolder };

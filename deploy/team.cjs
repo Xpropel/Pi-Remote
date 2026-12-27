@@ -15,6 +15,7 @@ const usage = `Pi Remote · private team
                           [--public-origin URL] [--allow-origin URL ...] [--trust-proxy]
   npm run team -- recover --admin NAME [--out NEW_FILE]
   npm run team -- backup  --out NEW_FILE
+  npm --silent run team -- inspect --from BACKUP [--compare LATER_BACKUP]
   npm run team -- restore --from BACKUP --admin NAME --data NEW_DIR [--out NEW_FILE]
   npm run team -- cleanup [--state rejected|missed|failed|interrupted ...] [--before YYYY-MM-DD]
                           [--check | --confirm PLAN]
@@ -40,6 +41,7 @@ const allowed = {
   serve: "data config listen port cert key public-origin allow-origin trust-proxy",
   recover: "data admin out",
   backup: "data out",
+  inspect: "from compare",
   restore: "data admin out from",
   cleanup: "data state before check confirm",
   enroll: "server code-file root host-dir share require-approval grant-owner confirm resume",
@@ -247,6 +249,12 @@ async function main([command, ...args]) {
     }));
     return;
   }
+  if (command === "inspect") {
+    check(o.from, "usage");
+    const { inspectTeamBackup } = require("../team/backup-report");
+    console.log(JSON.stringify(inspectTeamBackup(o.from, o.compare), null, 2));
+    return;
+  }
   if (command === "backup") {
     check(o.out, "usage");
     await backupTeam(dir, o.out);
@@ -339,6 +347,10 @@ if (require.main === module) {
       stale_cleanup: "The selection changed or the plan does not match. Check again before clearing any text.",
       pending_journal: "Keep the SQLite journal intact. Use team backup on the original service or stop it cleanly before offline maintenance.",
       backup_missing: "Choose a completed team backup file.",
+      invalid_backup: "Check the backup file and take a fresh snapshot from the original service.",
+      unsafe_database: "Use a private, complete SQLite file owned by this account and check its integrity and permissions.",
+      different_backup_team: "Compare two backups from the same team. A restored copy has a new team identity.",
+      backup_counts_too_large: "A total is too large to represent accurately. No estimate was made.",
       backup_changed: "The backup changed during the operation. Keep the original and use a fresh, completed backup.",
       unsupported_database: "Use the matching service version and take a backup before upgrading. Cleanup requires schema v5.",
       not_initialized: "Run npm run team -- init with your team and administrator names.",

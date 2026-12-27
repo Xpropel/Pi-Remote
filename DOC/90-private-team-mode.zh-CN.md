@@ -223,6 +223,21 @@ npm run team -- serve --data /private/restored
 
 管理员丢失密钥时，请先停止团队服务，再在原服务器上执行 `npm run team -- recover --admin 小林`，保存新密钥后重启原服务。若需退回个人模式，停止团队工作进程和团队服务，在原 App 的登录页选择「个人」即可。
 
+### 检查回退的影响
+
+保留升级前的备份。准备回退时，先把当前状态另存为第二份备份。按时间顺序提供已完成的备份，旧文件放在前面。
+
+```sh
+npm --silent run team -- inspect --from /private/before.sqlite
+npm --silent run team -- inspect --from /private/before.sqlite --compare /private/current.sqlite
+```
+
+JSON 报告只显示汇总数字和用量，省略名称、路径、标识符、密钥、提示词和回复。命令先核对 SQLite 完整性与外键，再在数据库内部逐项比较。历史较多时比较可能耗时，期间不会启动工作进程或迁移备份。
+
+- `changes` 显示相对旧备份新增、移除和修改的数量。核对范围包括成员和项目设置、授权位、会话标题及删除状态、消息正文和任务状态。不比较文件内容和私有提示词。未上报的令牌数和费用显示为 `null`。
+- `rollback.missingNewMessages` 表示旧备份缺少的后续消息数。`pendingNowClosed` 表示旧备份中仍待处理、现在已结束的任务数，其中已取消的数量是 `pendingNowCancelled`。`pendingNowMissing` 表示后来已经移除的待处理任务数。`oldGrantsWithExtraRights` 表示后来被移除或缩减的授权数。直接换回旧数据库可能让这些任务重新排队，也可能重新启用已撤销的授权。
+- 请用 `restore` 恢复到全新目录。报告会给出将被阻止的任务数和将被清除的授权数。正式恢复后团队标识会改变，不能把恢复后的备份当成原团队的新快照来比较。请保留回退前的最新备份，以便人工核对差异。
+
 ### 检查或清理不再可访问的任务副本
 
 成员授权变化或设备更换后，一些旧的私密请求可能仍保存在数据库中。系统不会自动清理。在使用 v5 数据库的服务器上，先正常停止团队服务，保留私有备份，再指定实际服务数据目录预览。

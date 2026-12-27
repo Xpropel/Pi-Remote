@@ -22,6 +22,34 @@ function run(home, args, expected = 0, preload) {
   return output;
 }
 
+test("team inspect compares completed backups without initializing a server, starting a host or printing personal fields", t => {
+  const { root, dir, first } = fixture(t);
+  const before = path.join(root, "one.sqlite"), after = path.join(root, "two.sqlite");
+  for (const file of [before, after]) run(root, ["backup", "--data", dir, "--out", file]);
+  const original = fs.readdirSync(root);
+  const invoke = (...args) => {
+    const result = spawnSync(process.execPath, [cli, "inspect", ...args], {
+      encoding: "utf8", timeout: 12000, env: { ...process.env, HOME: root, USERPROFILE: root },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    for (const hidden of [root, first.id, first.member, first.key, "Owner", "Lab"]) {
+      assert.equal((result.stdout + result.stderr).includes(hidden), false);
+    }
+    return JSON.parse(result.stdout);
+  };
+  const single = invoke("--from", before);
+  assert.equal(single.format, "pi-remote-team-backup.v1");
+  assert.equal(single.backup.restore.eligibleAdmins, 1);
+  const both = invoke("--from", before, "--compare", after);
+  assert.deepEqual(both.backup, both.comparison);
+  assert.equal(both.rollback.pendingNowClosed, 0);
+  assert.deepEqual(both.changes.grants, { added: 0, removed: 0, changed: 0 });
+  assert.match(run(root, ["inspect"], 1), /usage/);
+  assert.match(run(root, ["inspect", "--from", before, "--data", dir], 1), /usage/);
+  assert.match(run(root, ["inspect", "--from", path.join(root, "missing.sqlite")], 1), /backup_missing/);
+  assert.deepEqual(fs.readdirSync(root), original);
+});
+
 test("init and recovery require private output, never overwrite files and never mutate a live service", async t => {
   const { root } = fixture(t);
   const dir = path.join(root, "separate");

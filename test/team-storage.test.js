@@ -8,6 +8,7 @@ const { randomUUID } = require("node:crypto");
 const { fixture, service, cleanup } = require("./helpers/team");
 const { createTeam, openTeam, backupTeam, restoreTeam } = require("../team/database");
 const { cleanupTeam } = require("../team/cleanup");
+const { inspectTeamBackup } = require("../team/backup-report");
 const { TeamStore, CONTEXT_BYTES } = require("../team/jobs");
 const { startTeamServer } = require("../team/server");
 const { permits, checkedMask, issue, opaqueId } = require("../team/access");
@@ -78,6 +79,91 @@ test("the live writer is exclusive and a second initialization never replaces th
   if (process.platform !== "win32") {
     for (const file of fs.readdirSync(dir)) assert.equal(fs.statSync(join(dir, file)).mode & 0o077, 0);
   }
+});
+
+test("team backup inspection finds a cancelled task, changed permissions and new messages without exposing their contents", async t => {
+  const f = await service(t);
+  const p = await f.project("Private workstation");
+  const thread = await f.owner.start(p.id, { title: "Private title" });
+  const left = await f.member("Private colleague");
+  const right = await f.member("Other colleague");
+  await f.owner.edit(left.member.id, { [p.id]: 3 });
+  const later = await f.owner.submit(thread.id, { message: "Private reminder", due: Date.now() + 3600000 });
+  const before = join(f.root, "before #1.sqlite");
+  const after = join(f.root, "after #2.sqlite");
+  await backupTeam(f.dir, before);
+  await f.owner.decide(later.id, { action: "cancel" });
+  await f.owner.edit(left.member.id, { [p.id]: 0 });
+  await f.owner.edit(right.member.id, { [p.id]: 1 });
+  const worker = await f.connect(p.key, true);
+  const job = await f.owner.submit(thread.id, { message: "Private prompt" });
+  await worker.wait("offer");
+  worker.send({ type: "claim", taskId: job.id });
+  await worker.wait("run");
+  const usage = { input: 12, output: 3, cacheRead: 4, cacheWrite: 0, estimatedUsdMicros: 25 };
+  worker.send({ type: "result", taskId: job.id, state: "done", text: "Private reply", usage });
+  await worker.wait("settled");
+  await backupTeam(f.dir, after);
+  const names = fs.readdirSync(f.root);
+  const bytes = [before, after].map(file => fs.readFileSync(file));
+  const single = inspectTeamBackup(before);
+  assert.equal(single.targetSchema, 5);
+  assert.equal(single.backup.schema, 5);
+  assert.equal(single.backup.tasks.queued, 1);
+  assert.equal(single.backup.restore.blockedTasks, 1);
+  assert.equal(single.backup.restore.eligibleAdmins, 1);
+  assert.equal(single.comparison, undefined);
+  const report = inspectTeamBackup(before, after);
+  assert.deepEqual(report.backup, single.backup);
+  assert.equal(report.backup.grants, report.comparison.grants);
+  assert.deepEqual(report.changes.grants, { added: 1, removed: 1, changed: 0 });
+  assert.deepEqual(report.changes.messages, { added: 2, removed: 0, changed: 0 });
+  assert.deepEqual(report.changes.tasks, { added: 1, removed: 0, changed: 1 });
+  assert.equal(report.rollback.pendingNowClosed, 1);
+  assert.equal(report.rollback.pendingNowCancelled, 1);
+  assert.equal(report.rollback.oldGrantsWithExtraRights, 1);
+  assert.equal(report.rollback.missingNewMessages, 2);
+  assert.equal(report.comparison.restore.blockedTasks, 0);
+  assert.deepEqual(report.comparison.usage, { replies: 1, reported: 1, priced: 1, ...usage });
+  for (const text of ["Private", "Other colleague", p.id, thread.id, job.id, left.member.id, f.first.id, f.root, f.first.key]) {
+    assert.equal(JSON.stringify(report).includes(text), false);
+  }
+  assert.deepEqual(fs.readdirSync(f.root), names);
+  assert.deepEqual([before, after].map(file => fs.readFileSync(file)), bytes);
+  const reverse = inspectTeamBackup(after, before);
+  assert.deepEqual(reverse.changes.messages, { added: 0, removed: 2, changed: 0 });
+  assert.equal(reverse.rollback.pendingNowClosed, 0);
+  await f.owner.edit(right.member.id, { [p.id]: 3 });
+  await f.app.close();
+  const writer = openTeam(f.dir);
+  try {
+    writer.run("UPDATE messages SET body=? WHERE job=? AND role='assistant'", "Changed text", job.id);
+    writer.run("UPDATE threads SET title=? WHERE id=?", "Changed title", thread.id);
+  } finally { writer.close(); }
+  const edited = join(f.root, "edited.sqlite");
+  await backupTeam(f.dir, edited);
+  const changed = inspectTeamBackup(after, edited);
+  for (const key of ["messages", "grants", "sessions"]) {
+    assert.deepEqual(changed.changes[key], { added: 0, removed: 0, changed: 1 });
+  }
+  assert.equal(changed.rollback.oldGrantsWithExtraRights, 0);
+  assert.equal(inspectTeamBackup(edited, after).rollback.oldGrantsWithExtraRights, 1);
+  assert.equal(JSON.stringify(changed).includes("Changed"), false);
+});
+
+test("team backup comparison checks the database identity and never accepts missing or inconsistent snapshots", async t => {
+  const a = fixture(t), b = fixture(t);
+  const first = join(a.root, "before.sqlite"), second = join(b.root, "after.sqlite");
+  await backupTeam(a.dir, first);
+  await backupTeam(b.dir, second);
+  assert.throws(() => inspectTeamBackup(first, second), { code: "different_backup_team" });
+  assert.throws(() => inspectTeamBackup(join(a.root, "absent.sqlite")), { code: "backup_missing" });
+  fs.writeFileSync(second + "-wal", "pending", { mode: 0o600 });
+  assert.throws(() => inspectTeamBackup(first, second), { code: "pending_journal" });
+  fs.unlinkSync(second + "-wal");
+  fs.truncateSync(second, 250);
+  assert.throws(() => inspectTeamBackup(second), { code: "invalid_backup" });
+  assert.equal(fs.statSync(second).size, 250);
 });
 
 test("restore keeps completed team snapshots byte-identical and leaves no SQLite sidecars", async t => {
@@ -272,6 +358,17 @@ test("migrating v1 preserves messages and a backup does not silently upgrade its
     const req = {title:"After",projectRevision:1,operationId: randomUUID()};
     assert.equal(store.start(owner,p.id,req).id,store.start(owner,p.id,req).id);
   } finally { upgraded.close(); }
+  const current = join(f.root, "after-upgrade.sqlite");
+  await backupTeam(dir, current);
+  const report = inspectTeamBackup(dest, current);
+  assert.equal(report.backup.schema, 1);
+  assert.equal(report.comparison.schema, 5);
+  assert.deepEqual(report.changes.sessions, { added: 1, removed: 0, changed: 0 });
+  assert.deepEqual(report.changes.messages, { added: 0, removed: 0, changed: 0 });
+  assert.deepEqual(report.backup.usage, report.comparison.usage);
+  assert.equal(report.backup.usage.replies, 1);
+  assert.equal(report.backup.usage.input, null);
+  assert.equal(report.backup.usage.estimatedUsdMicros, null);
   const restoredDir = join(f.root,"restore-legacy");
   await restoreTeam(restoredDir,dest,"Owner");
   const restored = openTeam(restoredDir);
@@ -306,6 +403,10 @@ test("v2 backups remain unchanged while v3 receipts and pagination indexes migra
   } finally { original.close(); }
   const backup = join(f.root, "v2.sqlite");
   await backupTeam(f.dir, backup);
+  const inspected = inspectTeamBackup(backup).backup;
+  assert.equal(inspected.schema, 2);
+  assert.equal(inspected.usage.replies, 0);
+  assert.equal(inspected.usage.output, null);
   const source = openTeam(f.dir, { migrate: false });
   try {
     assert.equal(source.one("PRAGMA user_version").user_version, 2);
@@ -356,6 +457,12 @@ test("a failed v3 upgrade changes no table, then v5 preserves grants, credential
   } finally { db.close(); }
   const copy = join(setup.root, "v3.sqlite");
   await backupTeam(setup.dir, copy);
+  const inspected = inspectTeamBackup(copy).backup;
+  assert.equal(inspected.schema, 3);
+  assert.equal(inspected.usage.replies, 1);
+  assert.equal(inspected.restore.grantsCleared, 1);
+  assert.equal(inspected.restore.blockedTasks, 1);
+  assert.equal(inspected.restore.snapshotsCleared, 1);
   const original = openTeam(setup.dir, { migrate: false });
   try {
     assert.equal(original.one("PRAGMA user_version").user_version, 3);
@@ -600,6 +707,10 @@ for (const feedback of [false, true]) {
     try { asVersion4(old, feedback); } finally { old.close(); }
     const backup = join(setup.root, "v4.sqlite");
     await backupTeam(setup.dir, backup);
+    const inspected = inspectTeamBackup(backup).backup;
+    assert.equal(inspected.schema, 4);
+    assert.equal(inspected.usage.replies, 1);
+    assert.equal(inspected.usage.estimatedUsdMicros, null);
     const source = openTeam(setup.dir, { migrate: false });
     try {
       assert.equal(source.one("PRAGMA user_version").user_version, 4);
