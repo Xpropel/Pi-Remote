@@ -91,6 +91,7 @@
     "test/linux-attach.test.cjs",
     "test/linux-device.test.cjs",
     "test/linux-tmux.test.cjs",
+    "test/live-activity-bridge.test.mjs",
     "test/local-device.test.mjs",
     "test/local-qr-join.test.mjs",
     "test/manifest-batch.test.mjs",

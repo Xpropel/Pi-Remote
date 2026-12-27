@@ -693,10 +693,6 @@ test("Android 16 Live Updates / Fluid Cloud produces 4-state English capsules, 3
   assert.match(manifest, /android\.permission\.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS/);
   assert.match(manifest, /android:name="\.LiveUpdateService"/);
 
-  const liveActivityTs = fs.readFileSync(path.join(ROOT, "ui", "src", "platform", "liveActivity.ts"), "utf8");
-  assert.match(liveActivityTs, /function wrapNativePlugin\(/);
-  assert.match(liveActivityTs, /cachedPlugin\s*=\s*wrapNativePlugin\(raw\)/);
-
   const serviceJava = fs.readFileSync(
     path.join(ROOT, "android", "app", "src", "main", "java", "com", "piremote", "app", "LiveUpdateService.java"),
     "utf8",

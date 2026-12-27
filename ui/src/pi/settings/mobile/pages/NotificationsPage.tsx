@@ -105,13 +105,16 @@ export function NotificationsPage() {
     if (demoRunning) return
     setDemoRunning(true)
     void (async () => {
-      const perm = await androidLiveUpdateRequestPermission()
-      if (android && perm && !perm.granted) {
+      const res = await androidLiveUpdateRunDemo()
+      if (res.reason === "notification_permission_denied") {
         setDemoRunning(false)
         act.notify(t("Enable notification permission in system settings first"), "warn")
         return
       }
-      const res = await androidLiveUpdateRunDemo()
+      if (res.reason === "superseded") {
+        setDemoRunning(false)
+        return
+      }
       refreshLiveStatus()
       if (ios) {
         if (res.ok) {

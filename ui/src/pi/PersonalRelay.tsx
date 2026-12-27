@@ -15,7 +15,7 @@ import { PairLinkLanding } from "@/pi/PairLinkLanding"
 import { PiVariantBoundary } from "@/pi/PiVariantBoundary"
 import type { VariantAppProps } from "@/pi/variants/types"
 import { attachAndroidAppListeners, resolveAndroidBackAction, resolveDeXShortcut } from "@/platform/android"
-import { androidLiveUpdateRequestPermission, androidLiveUpdateRunDemo } from "@/platform/liveActivity"
+import { androidLiveUpdateRunDemo } from "@/platform/liveActivity"
 
 /** The transport, native events and authenticated UI share a single
  * controller. Keep it mounted while reconnecting and on sign-out. */
@@ -299,10 +299,7 @@ export default function PersonalRelay({ formFactorState, entry }: {
         if (/^pi-remote:\/\/live-demo\b/i.test(trimmedUrl)) {
           const phaseMatch = /[?&]phase=([a-z]+)/i.exec(trimmedUrl)
           const demoPhase = phaseMatch?.[1]?.toLowerCase() === "asking" ? "asking" : undefined
-          void (async () => {
-            await androidLiveUpdateRequestPermission()
-            await androidLiveUpdateRunDemo(demoPhase)
-          })()
+          void androidLiveUpdateRunDemo(demoPhase)
           return
         }
         const parsed = parseRelayInput(url)
