@@ -475,3 +475,119 @@ test("projected rows follow the wire order after a removal, a reinsert and a sam
   const gone = read([], [])
   assert.equal(gone.list.length + gone.rawRooms.length + gone.entries.length, 0)
 })
+
+test("roster updates encode untouched rows only once across viewers and bases", () => {
+  const publisher = new RosterPublisher({ viewerMaxBufferBytes: 65536 })
+  const clients = [socket(), socket(), socket()]
+  const frame = initial()
+  let reads = 0
+  const title = "Обзор · 📄 · 复盘"
+  frame.rooms[2] = { ...frame.rooms[2], get label() { reads++; return title } }
+  publisher.publish(clients.slice(0, 2), frame)
+  publisher.publish(clients.slice(2), frame)
+  const bases = clients.map(peer => peer.frames.shift().data)
+  reads = 0
+  publisher.publish(clients, frame)
+  assert(clients.every(peer => !peer.frames.length))
+  assert.equal(reads, 1)
+  reads = 0
+  frame.rooms[0].busy = true
+  publisher.publish(clients, frame)
+  assert.equal(reads, 1)
+  for (const [i, client] of clients.entries()) {
+    const update = client.frames.shift().data
+    assert.equal(update.kind, "changes")
+    assert.equal(update.baseRev, bases[i].rosterRev)
+    const next = applyRosterUpdate(bases[i], update)
+    assert.equal(next.rooms[0].busy, true)
+    assert.equal(next.rooms[2].label, title)
+  }
+})
+
+test("a transport-limited roster never becomes the basis for a later patch", () => {
+  const publisher = new RosterPublisher({ viewerMaxBufferBytes: 65536 })
+  const client = socket()
+  const frame = initial()
+  publisher.publish([client], { ...frame, transportLimited: true })
+  assert.equal(client.frames.shift().data.transportLimited, true)
+  assert.equal(publisher.bytes, 0)
+  frame.rooms[0].busy = true
+  publisher.publish([client], frame)
+  assert.equal(client.frames.shift().data.kind, "snapshot")
+  assert(publisher.bytes > 0)
+})
+
+test("a one-row delta may not conceal a full roster above the exact UTF-8 transport boundary", () => {
+  for (const difference of [0, -1, 1]) {
+    const frame = initial()
+    const nextRoom = { ...frame.rooms[4], label: '预览\\路径 "文件" 🎸\n'.repeat(120) }
+    const target = { ...frame, rooms: frame.rooms.map((row, index) => index === 4 ? nextRoom : row) }
+    const full = JSON.stringify({ type: "update", op: "roster", data: { kind: "snapshot", ...target, rosterRev: 2 } })
+    const bytes = Buffer.byteLength(full)
+    const client = socket()
+    const seen = []
+    client._viewerFlow = { deliver(data, size) { seen.push({ data, size }); return true } }
+    const publisher = new RosterPublisher({ viewerMaxBufferBytes: bytes + difference })
+    publisher.publish([client], frame)
+    frame.rooms[4] = nextRoom
+    publisher.publish([client], frame)
+    assert.equal(seen.length, 2)
+    if (difference < 0) {
+      assert.deepEqual(seen[1], { data: full, size: bytes })
+      assert.equal(publisher.bytes, 0)
+    } else {
+      assert.equal(JSON.parse(seen[1].data).data.kind, "changes")
+      assert(publisher.bytes > 0)
+    }
+  }
+})
+
+test("a fresh viewer, a delayed viewer and an explicit reader converge without rebasing a silent peer", () => {
+  const publisher = new RosterPublisher({ viewerMaxBufferBytes: 65536 })
+  const [late, current, fresh] = [socket(), socket(), socket()]
+  const frame = initial()
+  publisher.publish([late], frame)
+  let left = late.frames.shift().data
+  const sent = left.rosterRev
+  frame.rooms.reverse()
+  frame.devices[0].online = false
+  publisher.publish([current], frame, { op: "roster.get", id: "list" })
+  let middle = current.frames.shift().data
+  publisher.publish([current, fresh, late], frame)
+  assert.equal(current.frames.length, 0)
+  assert.equal(current._rosterRev, middle.rosterRev)
+  const part = late.frames.shift().data
+  assert.equal(part.baseRev, sent)
+  left = applyRosterUpdate(left, part)
+  let right = fresh.frames.shift().data
+  assert.equal(right.kind, "snapshot")
+  right = applyRosterUpdate(null, right)
+  assert.deepEqual(left, right)
+  assert.deepEqual(left, { ...middle, rosterRev: right.rosterRev })
+  const peers = [late, current, fresh]
+  for (let i = 1; i <= 100; i++) {
+    frame.rooms.splice(i % frame.rooms.length, 1)
+    frame.rooms.splice((i * 7) % frame.rooms.length, 0, { ...room("alias-" + i), label: "新名字 " + i + " 🎨" })
+    if (i % 5 === 0) frame.inbox.push({ key: "alert-" + i, title: "Check" })
+    if (i % 9 === 0) {
+      publisher.forget(late)
+      left = undefined
+    }
+    if (i % 4 === 0) {
+      publisher.publish([current], frame, { op: "roster.get", id: "list-" + i })
+      middle = current.frames.shift().data
+    }
+    publisher.publish(peers, frame)
+    const next = [left, middle, right].map((base, index) => {
+      const client = peers[index]
+      const message = client.frames.shift()
+      if (message) assert(isUpdateFrame(message))
+      const merged = message ? applyRosterUpdate(base, message.data) : base
+      assert.deepEqual(merged, { ...frame, rosterRev: client._rosterRev })
+      return merged
+    })
+    ;[left, middle, right] = next
+  }
+  for (const client of peers) publisher.forget(client)
+  assert.equal(publisher.bytes, 0)
+})

@@ -3,83 +3,129 @@
 const { send } = require("./wire");
 const { success } = require("./api/replies");
 
-// These are *already pruned* viewer projections. Never compare raw rooms,
+// These are already pruned viewer projections. Never compare raw rooms,
 // cache auth metadata, or derive one capability group's patch from another.
 const KEYS = { rooms: "id", devices: "id", inbox: "key" };
 const BUDGET = 16 * 1024 * 1024;
+/**
+ * @typedef {keyof typeof KEYS} Collection
+ * @typedef {Record<string, unknown>} Row
+ * @typedef {{rooms?: Row[], devices?: Row[], inbox?: Row[], cleanupPending?: boolean, type?: string, transportLimited?: boolean}} Projection
+ * @typedef {{id: string, op: string}} Request
+ * @typedef {{_rosterRev?: number}} Viewer
+ * @typedef {Map<string, string>} Rows
+ * @typedef {{users: number, rev: number, bytes: number, contentBytes: number, cleanupPending?: boolean,
+ *   rooms?: Rows, devices?: Rows, inbox?: Rows}} Baseline
+ * @typedef {{upsert: Row[], removed: string[], order?: string[]}} Change
+ */
+const collections = /** @type {Collection[]} */ (Object.keys(KEYS));
 
-function project(frame, available) {
-  const snapshot = { cleanupPending: frame.cleanupPending, users: 0, bytes: 0 };
-  for (const [name, key] of Object.entries(KEYS)) {
-    if (frame[name] === undefined && name === "inbox") continue;
-    if (!Array.isArray(frame[name])) return null;
+/**
+ * @param {Projection} frame @param {number} rev @param {number} available
+ * @param {boolean} measure Whether the caller can skip encoding the full snapshot.
+ */
+function project(frame, rev, available, measure) {
+  if (frame.transportLimited) return null;
+  /** @type {Baseline} */
+  const snapshot = { cleanupPending: frame.cleanupPending, rev, users: 0, bytes: 0, contentBytes: 0 };
+  for (const name of collections) {
+    const key = KEYS[name];
+    const input = frame[name];
+    if (input === undefined && name === "inbox") continue;
+    if (!Array.isArray(input)) return null;
     const rows = snapshot[name] = new Map();
-    for (const row of frame[name]) {
+    for (const row of input) {
       const id = row?.[key];
       if (typeof id !== "string" || !id || rows.has(id)) return null;
-      // Serialized rows don't change if the live nested data is mutated.
+      // Preserve nested values at this revision even when the host edits
+      // them in place. Cache cost and UTF-8 wire length are different.
       const value = JSON.stringify(row);
+      if (typeof value !== "string") return null;
       snapshot.bytes += 96 + 2 * (value.length + id.length);
       if (snapshot.bytes > available) return null;
+      if (measure) snapshot.contentBytes += Buffer.byteLength(value) + (rows.size ? 1 : 0);
       rows.set(id, value);
     }
   }
   return snapshot;
 }
 
+/** @param {Rows} before @param {Rows} after @param {Row[]} rows @returns {Change | undefined} */
 function changes(before, after, rows) {
+  /** @type {string[]} */
   const removed = [];
   const upsert = [];
-  // Map.set retains existing positions. Only send the full key order
-  // when applying removes and appending new rows would get it wrong.
-  const natural = [];
-  for (const key of before.keys()) {
-    if (after.has(key)) natural.push(key);
-    else removed.push(key);
+  // A patch preserves the order of retained IDs, then appends new IDs.
+  // Walk that order once without allocating it on every heartbeat.
+  const keys = before.keys();
+  function retained() {
+    for (const id of keys) {
+      if (after.has(id)) return id;
+      removed.push(id);
+    }
   }
+  let expected = retained();
+  let reordered = false;
   let i = 0;
-  for (const [key, value] of after) {
-    if (!before.has(key)) natural.push(key);
-    if (before.get(key) !== value) upsert.push(rows[i]);
+  for (const [id, value] of after) {
+    const prior = before.get(id);
+    if (prior === undefined) {
+      if (expected !== undefined) reordered = true;
+    } else {
+      if (expected !== id) reordered = true;
+      expected = retained();
+    }
+    if (prior !== value) upsert.push(rows[i]);
     i++;
   }
-  i = 0;
-  for (const key of after.keys()) {
-    if (natural[i++] !== key) return { upsert, removed, order: [...after.keys()] };
-  }
-  return upsert.length || removed.length ? { upsert, removed } : null;
+  if (reordered) return { upsert, removed, order: [...after.keys()] };
+  if (upsert.length || removed.length) return { upsert, removed };
 }
 
-function delta(before, after, frame, full, bytes) {
+/**
+ * Return null for an unchanged projection, undefined for a full snapshot.
+ * @param {Baseline} before @param {Baseline} after @param {Projection} frame @param {number} bytes
+ */
+function delta(before, after, frame, bytes) {
+  /** @type {Partial<Record<Collection, Change>> & {kind: "changes", baseRev: number, rosterRev: number, cleanupPending?: boolean}} */
   const patch = { kind: "changes", baseRev: before.rev, rosterRev: after.rev };
   let changed = false;
-  for (const name of Object.keys(KEYS)) {
-    if (!!before[name] !== !!after[name]) return full;
-    if (!after[name]) continue;
-    const change = changes(before[name], after[name], frame[name]);
+  for (const name of collections) {
+    const prior = before[name], next = after[name], rows = frame[name];
+    if (!prior && !next) continue;
+    if (!prior || !next || !rows) return;
+    const change = changes(prior, next, rows);
     if (!change) continue;
     changed = true;
     patch[name] = change;
   }
   if (before.cleanupPending !== after.cleanupPending) {
-    if (after.cleanupPending === undefined) return full;
+    if (after.cleanupPending === undefined) return;
     patch.cleanupPending = after.cleanupPending;
     changed = true;
   }
   if (!changed) return null;
   const data = JSON.stringify({ type: "update", op: "roster", data: patch });
-  return Buffer.byteLength(data) < bytes ? data : full;
+  return Buffer.byteLength(data) < bytes ? data : undefined;
+}
+
+/** @param {Projection} frame @param {number} rosterRev */
+function update(frame, rosterRev) {
+  return { type: "update", op: "roster", data: { kind: "snapshot", ...frame, rosterRev } };
 }
 
 class RosterPublisher {
+  /** @param {{viewerMaxBufferBytes: number}} config @param {number} [budget] */
   constructor(config, budget = BUDGET) {
     this.config = config;
     this.budget = budget;
     this.bytes = 0;
     this.sequence = 0;
+    /** @type {WeakMap<Viewer, Baseline>} */
     this.baselines = new WeakMap();
   }
 
+  /** @param {Viewer} socket */
   forget(socket) {
     const view = this.baselines.get(socket);
     if (!view) return;
@@ -87,32 +133,50 @@ class RosterPublisher {
     if (!--view.users) this.bytes -= view.bytes;
   }
 
-  // Only authenticated, already filtered projections reach this point.
-  // Seed a complete base on login or an explicit read. A later broadcast
-  // shares a version and one serialized change set per distinct base.
+  /**
+   * Seed a complete base on login or an explicit read. Subsequent
+   * broadcasts share one serialized change set per distinct base.
+   * @param {Viewer[]} connections @param {Projection} frame @param {Request} [request]
+   */
   publish(connections, frame, request) {
     if (!connections.length) return;
     const rosterRev = ++this.sequence;
     const login = frame.type === "auth_result";
-    const snapshot = { ...frame, rosterRev };
-    const full = JSON.stringify(login ? snapshot : request ? success(request, snapshot)
-      : { type: "update", op: "roster", data: { kind: "snapshot", ...snapshot } });
-    const bytes = Buffer.byteLength(full);
-    // A transport-limited snapshot cannot become a base. If memory is
-    // tight use self-contained snapshots until space is available.
-    const next = bytes > this.config.viewerMaxBufferBytes ? null : project(frame, this.budget - this.bytes);
-    if (next) next.rev = rosterRev;
+    const incremental = !login && !request && connections.some(socket => this.baselines.has(socket));
+    /** @type {string | undefined} */
+    let full;
+    function snapshot() {
+      if (full === undefined) {
+        full = JSON.stringify(login ? { ...frame, rosterRev } : request ? success(request, { ...frame, rosterRev })
+          : update(frame, rosterRev));
+      }
+      return full;
+    }
+
+    const limit = this.config.viewerMaxBufferBytes;
+    let next = !incremental && Buffer.byteLength(snapshot()) > limit
+      ? null : project(frame, rosterRev, this.budget - this.bytes, incremental);
+    let bytes = 0;
+    if (next && incremental) {
+      // Only serialize the empty envelope. contentBytes already accounts
+      // for the encoded rows and commas inside the arrays. Oversized
+      // projections must go through the transport's normal reduction.
+      const empty = { ...frame, rooms: [], devices: [], inbox: frame.inbox && [] };
+      bytes = Buffer.byteLength(JSON.stringify(update(empty, rosterRev))) + next.contentBytes;
+      if (bytes > limit) next = null;
+    }
+    /** @type {Map<Baseline, string | null | undefined>} */
     const patches = new Map();
     for (const socket of connections) {
       const previous = this.baselines.get(socket);
-      let payload = full;
-      if (previous && next && !login && !request) {
-        if (!patches.has(previous)) patches.set(previous, delta(previous, next, frame, full, bytes));
+      let payload;
+      if (previous && next && incremental) {
+        if (!patches.has(previous)) patches.set(previous, delta(previous, next, frame, bytes));
         payload = patches.get(previous);
         if (payload === null) continue;
       }
       this.forget(socket);
-      if (!send(socket, payload, this.config)) continue;
+      if (!send(socket, payload ?? snapshot(), this.config)) continue;
       socket._rosterRev = rosterRev;
       if (next) {
         if (!next.users++) this.bytes += next.bytes;
