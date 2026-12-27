@@ -128,12 +128,16 @@ function CameraView({ onClose, onDetected, onPickPhoto }: Omit<PiQrScannerModalP
     let stream: MediaStream | null = null
     const decoder = new LocalQrDecoder()
     let nextScan: number | undefined
+    let nextFrame: number | undefined
+    let camera: MediaStreamTrack | undefined
     const video = videoRef.current
 
     const stopAll = () => {
       disposed = true
       decoder.dispose()
       window.clearTimeout(nextScan)
+      if (nextFrame !== undefined) video?.cancelVideoFrameCallback?.(nextFrame)
+      camera?.removeEventListener("ended", cameraUnavailable)
       if (video) video.srcObject = null
       if (stream) {
         for (const track of stream.getTracks()) {
@@ -147,13 +151,16 @@ function CameraView({ onClose, onDetected, onPickPhoto }: Omit<PiQrScannerModalP
       }
     }
 
+    const cameraUnavailable = () => {
+      if (disposed) return
+      stopAll()
+      setStarting(false)
+      setError(t("Camera QR scanning is unavailable here; paste a link instead."))
+    }
+
     const start = async () => {
       if (disposed) return
-      if (!video || typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
-        setStarting(false)
-        setError(t("Camera QR scanning is unavailable here; paste a link instead."))
-        return
-      }
+      if (!video || typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) return cameraUnavailable()
       try {
         stream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: { ideal: "environment" } },
@@ -171,15 +178,14 @@ function CameraView({ onClose, onDetected, onPickPhoto }: Omit<PiQrScannerModalP
         stopAll()
         return
       }
+      camera = stream.getVideoTracks()[0]
+      if (!camera || camera.readyState === "ended") return cameraUnavailable()
+      camera.addEventListener("ended", cameraUnavailable)
       video.srcObject = stream
       try {
         await video.play()
       } catch {
-        if (!disposed) {
-          stopAll()
-          setError(t("Camera QR scanning is unavailable here; paste a link instead."))
-        }
-        return
+        return cameraUnavailable()
       }
       if (disposed) return
       setStarting(false)
@@ -188,11 +194,32 @@ function CameraView({ onClose, onDetected, onPickPhoto }: Omit<PiQrScannerModalP
 
       const canvas = document.createElement("canvas")
       const ctx = canvas.getContext("2d", { willReadFrequently: true })
+      let lastFrame = 0
+      let observeFrames = typeof video.requestVideoFrameCallback === "function" && typeof video.getVideoPlaybackQuality === "function"
 
       const tick = async () => {
         if (disposed) return
         const now = performance.now()
         if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+          // A stalled camera can leave a frozen frame readable. If the
+          // usual interval produced no new pixels, wait for the next frame.
+          if (observeFrames) {
+            try {
+              const frame = video.getVideoPlaybackQuality().totalVideoFrames
+              if (frame && frame === lastFrame) {
+                nextFrame = video.requestVideoFrameCallback(() => {
+                  nextFrame = undefined
+                  lastFrame = 0
+                  void tick()
+                })
+                return
+              }
+              lastFrame = frame
+            } catch {
+              // Some WebViews expose incomplete playback APIs.
+              observeFrames = false
+            }
+          }
           try {
             let value = ""
             if (detector) {
@@ -216,6 +243,7 @@ function CameraView({ onClose, onDetected, onPickPhoto }: Omit<PiQrScannerModalP
               ctx.drawImage(video, 0, 0, w, h)
               value = await decoder.decode(ctx, { inversionAttempts: "attemptBoth" }) || ""
             }
+            if (camera?.readyState === "ended") return cameraUnavailable()
             if (!disposed && value) {
               stopAll()
               report(value)

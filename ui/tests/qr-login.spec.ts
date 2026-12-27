@@ -204,6 +204,60 @@ async function mockAndroidActivity(page: Page) {
 const setActive = (page: Page, isActive: boolean) =>
   page.evaluate(isActive => Reflect.get(window, "appActivity")({ isActive }), isActive)
 
+test("a disconnected Android camera discards a late result and offers manual entry", async ({ page }) => {
+  await mockAndroidActivity(page)
+  const { sockets, errors } = await openForm(page, true)
+  const { scan } = await pendingCamera(page)
+  await page.evaluate(() => {
+    const camera: MediaStreamTrack = Reflect.get(window, "testCamera")
+    // stop() alone does not fire the event a device disconnection sends.
+    camera.stop()
+    camera.dispatchEvent(new Event("ended"))
+    Reflect.get(window, "deliverLate")()
+  })
+  await expect(page.getByText("Camera QR scanning is unavailable here", { exact: false })).toBeVisible()
+  await expect(page.locator('[data-cw-id="pi-qr-scanner-pick-photo"]')).toBeEnabled()
+  await page.getByRole("button", { name: "Enter manually" }).click()
+  await expect(scan).toBeFocused()
+  expect(sockets).toEqual([])
+  expect(errors).toEqual([])
+})
+
+test("the scanner waits for a fresh camera frame before decoding again", async ({ page }) => {
+  await page.clock.install()
+  const { sockets, errors } = await openForm(page)
+  await image(page, false, true)
+  await page.evaluate(() => {
+    const frames: number[] = []
+    Reflect.set(window, "detectedFrames", frames)
+    Reflect.set(window, "BarcodeDetector", class {
+      async detect(video: HTMLVideoElement) {
+        frames.push(video.getVideoPlaybackQuality().totalVideoFrames)
+        return []
+      }
+    })
+  })
+  const frames = () => page.evaluate(() => Reflect.get(window, "detectedFrames") as number[])
+  await page.locator('[data-cw-id="pi-login-scan-qr"]').click()
+  await page.locator('[data-cw-id="pi-qr-source-camera"]').click()
+  await expect.poll(frames).toHaveLength(1)
+  await page.clock.runFor(1800)
+  expect(await frames()).toHaveLength(1)
+  await page.evaluate(() => {
+    const camera: CanvasCaptureMediaStreamTrack = Reflect.get(window, "testCamera")
+    camera.canvas.getContext("2d")!.fillRect(0, 0, 2, 2)
+    camera.requestFrame()
+  })
+  await expect.poll(frames).toHaveLength(2)
+  await page.clock.runFor(1000)
+  const seen = await frames()
+  expect(seen).toHaveLength(2)
+  expect(seen[1]).toBeGreaterThan(seen[0]!)
+  await page.locator('[data-cw-id="pi-qr-scanner-close"]').click()
+  expect(sockets).toEqual([])
+  expect(errors).toEqual([])
+})
+
 test("Android manual login stays available when the QR image decoder cannot load", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
   await mockAndroidActivity(page)
