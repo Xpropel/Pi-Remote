@@ -9,7 +9,7 @@
 set -euo pipefail
 umask 077
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-root=$(cd "$here/.." && pwd)
+root=$(cd "$here/.." && pwd -P)
 release="$here/lib/relay-release.sh"
 server=""
 rollback=0
@@ -52,6 +52,16 @@ tmp=$(cd "$tmp" && pwd -P)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/relay"
 count=0
+batch_count=0
+batch_parent=
+sources=()
+copy_release_files() {
+  if [ "$batch_count" -gt 0 ]; then
+    cp "${sources[@]}" "$batch_parent/"
+    sources=()
+    batch_count=0
+  fi
+}
 while IFS= read -r item || [ -n "$item" ]; do
   item=${item%$'\r'}
   [[ "$item" =~ ^([a-zA-Z0-9_-]+/)*[a-zA-Z0-9_][-a-zA-Z0-9._]*\.(js|mjs|cjs)$ || "$item" = protocol.json ]] ||
@@ -59,12 +69,25 @@ while IFS= read -r item || [ -n "$item" ]; do
   src="$root/relay/$item"
   dst="$tmp/relay/$item"
   [ -f "$src" ] && [ -s "$src" ] && [ ! -L "$src" ] && [ ! -e "$dst" ] || die "Missing, duplicated or linked file: relay/$item"
-  physical=$(cd "$(dirname "$src")" && pwd -P)
-  case "$physical/" in "$(cd "$root" && pwd -P)/relay/"*) ;; *) die "Source outside the release tree" ;; esac
-  mkdir -p "$(dirname "$dst")"
-  cp "$src" "$dst"
+  # The grammar above excludes dot segments. Check every directory
+  # between the file and the physical root, including links within relay/.
+  parent=${src%/*}
+  while [ "$parent" != "$root" ]; do
+    [ -d "$parent" ] && [ ! -L "$parent" ] || die "Linked or missing directory in the release"
+    parent=${parent%/*}
+  done
+  if [ "$batch_parent" != "${dst%/*}" ] || [ "$batch_count" -ge 32 ]; then
+    copy_release_files
+    batch_parent=${dst%/*}
+    [ -d "$batch_parent" ] || mkdir -p "$batch_parent"
+  fi
+  # Reserve the destination now so duplicates in this batch fail too.
+  : >"$dst"
+  sources[$batch_count]=$src
+  batch_count=$((batch_count + 1))
   count=$((count + 1))
 done <"$manifest"
+copy_release_files
 for file in server.js store.js index.js protocol.json api/contract.mjs catalogWorker.js store/codec.js; do
   [ -s "$tmp/relay/$file" ] || die "Incomplete release. Missing relay/$file"
 done

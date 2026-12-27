@@ -189,31 +189,34 @@ for (const ps of [false, true]) {
     assert.equal(previous.status, 0, previous.output);
     h.original();
   });
+
+  test(name + " rejects empty or linked release sources before contacting the server", { skip: ps ? !powershell : !linux }, t => {
+    const h = lab(t);
+    const dir = join(h.source, "relay/api");
+    const file = join(dir, "models.js");
+    const original = h.read(file);
+    const rejected = () => {
+      const result = h.run(ps);
+      assert.notEqual(result.status, 0);
+      assert.equal(h.read(h.calls), "");
+      h.original();
+    };
+    const list = join(h.source, "deploy/relay-files.txt");
+    fs.writeFileSync(list, [manifest[0], ...manifest].join("\n") + "\n");
+    rejected();
+    fs.writeFileSync(list, manifest.join("\n") + "\n");
+    fs.writeFileSync(file, "");
+    rejected();
+    fs.unlinkSync(file);
+    fs.symlinkSync(join(h.source, "relay/extra.js"), file);
+    rejected();
+    fs.unlinkSync(file);
+    fs.writeFileSync(file, original);
+    fs.renameSync(dir, dir + "-copy");
+    fs.symlinkSync(dir + "-copy", dir, "dir");
+    rejected();
+  });
 }
-
-test("PowerShell rejects empty or linked release sources before contacting the server", { skip: !powershell }, t => {
-  const h = lab(t);
-  const dir = join(h.source, "relay/api");
-  const file = join(dir, "models.js");
-  const original = h.read(file);
-  const rejected = () => {
-    const result = h.run(true);
-    assert.notEqual(result.status, 0);
-    assert.equal(h.read(h.calls), "");
-    h.original();
-  };
-  fs.writeFileSync(file, "");
-  rejected();
-  fs.unlinkSync(file);
-  fs.symlinkSync(join(h.source, "relay/extra.js"), file);
-  rejected();
-  fs.unlinkSync(file);
-  fs.writeFileSync(file, original);
-  fs.renameSync(dir, dir + "-copy");
-  fs.symlinkSync(dir + "-copy", dir, "dir");
-  rejected();
-});
-
 
 test("incomplete, mispackaged and corrupted releases leave the current service untouched", { skip: !linux }, t => {
   const h = lab(t);
