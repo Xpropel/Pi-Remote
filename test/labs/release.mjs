@@ -33,7 +33,7 @@ async function delivery(port, expected) {
   assert.match(js.headers.get("cache-control") || "", /immutable/)
 }
 
-async function serverSmoke(root, scratch) {
+async function serverSmoke(root, scratch, teamCheck) {
   const from = createRequire(path.join(root, "package.json"))
   const page = fs.readFileSync(path.join(root, "web/index.html"), "utf8")
   const relay = await from("./relay/server.js").startRelay({
@@ -75,6 +75,7 @@ async function serverSmoke(root, scratch) {
     assert.equal(members.headers.get("cache-control"), "no-store")
     assert.equal(members.headers.get("content-encoding"), null)
     assert.equal((await members.json()).ok, true)
+    if (teamCheck) await teamCheck("http://127.0.0.1:" + app.port, url, user.key)
   } finally { await app.close() }
   const schema = execFileSync(process.execPath, ["deploy/team.cjs", "schema"], { cwd: root, encoding: "utf8" })
   assert.ok(JSON.parse(schema).openapi)
@@ -85,8 +86,8 @@ async function verify() {
   try {
     const linux = digest(archive("device-linux"))
     for (const platform of ["macos", "windows"]) assert.equal(digest(archive("device-" + platform)), linux)
-    const unpack = kind => {
-      const dir = path.join(temp, kind)
+    const unpack = (kind, folder = kind) => {
+      const dir = path.join(temp, folder)
       fs.mkdirSync(dir)
       const file = archive(kind)
       const names = execFileSync("unzip", ["-Z1", file], { encoding: "utf8" }).trim().split(/\r?\n/)
@@ -112,8 +113,17 @@ async function verify() {
     from("./deploy/lib/component-update.cjs").validatePackage(device, device)
     execFileSync("npm", ["ci", "--omit=dev", "--ignore-scripts", "--prefer-offline", "--no-audit", "--no-fund"],
       { cwd: relay, stdio: "pipe" })
-    await serverSmoke(relay, temp)
-    console.log(JSON.stringify({ tag, assets: bundled.files.length, personal: true, backup: true, team: true, device: true }))
+    const withPi = process.argv.includes("--with-pi")
+    let teamCheck
+    if (withPi) {
+      const { installedPi, installedTeam } = await import("./installed-pi.mjs")
+      const kit = unpack("device-linux", "Pi Remote 一")
+      await installedPi(kit, path.join(temp, "Private home"))
+      teamCheck = (...args) => installedTeam(kit, path.join(temp, "Team home"), ...args)
+    }
+    await serverSmoke(relay, temp, teamCheck)
+    console.log(JSON.stringify({ tag, assets: bundled.files.length, personal: true, backup: true, team: true, device: true,
+      ...(withPi && { automaticPi: true, teamWorker: true }) }))
   } finally { fs.rmSync(temp, { recursive: true, force: true }) }
 }
 
