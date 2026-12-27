@@ -234,7 +234,8 @@ class ScheduleStore {
       entry._firing = { fireNo, cid: scheduleCid(entry, fireNo), at: now };
       if (handoff) entry._firing.handoff = handoff.tickets[index];
     }
-    const saved = this._persist(accountId);
+    const commit = {};
+    const saved = this._persist(accountId, commit);
     for (const { entry } of group) {
       if (!saved) {
         entry._firing = null;
@@ -243,6 +244,10 @@ class ScheduleStore {
       }
       this._noteDirty(entry);
     }
+    // The directory sync can fail after installing the in-flight
+    // markers. No command was sent. Restore the armed state now, or
+    // retain it for a durable retry before shutdown or the next batch.
+    if (!saved && commit.installed) this.saveUpdate(accountId);
     return saved;
   }
 
@@ -260,7 +265,12 @@ class ScheduleStore {
         if (this._pendingWrites.has(accountId) && !this.saveUpdate(accountId)) return;
         handoff = prepareHandoff(file, group.length);
       }
-      if (!this.beginFires(group, now, handoff)) return;
+      if (!this.beginFires(group, now, handoff)) {
+        // A crash before rollback must not lose the only evidence that
+        // none of these prepared commands crossed the socket boundary.
+        keep = this._pendingWrites.has(accountId);
+        return;
+      }
       for (; index < group.length; index++) {
         const run = group[index];
         if (!run.entry._firing) continue;

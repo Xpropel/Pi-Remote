@@ -1163,6 +1163,54 @@ test("a failed handoff barrier leaves only the sent prefix uncertain, and the un
   assert.ok(jobs.every(job => next.get(ACCT, job.id)._confirmedFire === 1));
 });
 
+for (const [mode, count, blocked] of [
+  ["one timer", 1, false],
+  ["several timers", 3, false],
+  ["blocked group rollback", 3, true],
+  ["clean shutdown after blocked rollback", 1, true],
+]) {
+  test("a failed dispatch marker directory sync does not strand known unsent work: " + mode, t => {
+    const w = makeWorld();
+    t.after(() => fs.rmSync(path.dirname(w.accountsDir), { recursive: true, force: true }));
+    w.addRoom("room");
+    const jobs = Array.from({ length: count }, () => createOnce(w, "room", T0 + 1000));
+    const table = w.store._file(ACCT);
+    const open = fs.openSync, rename = fs.renameSync;
+    let installed = false, failed = false;
+    const directory = t.mock.method(fs, "openSync", (target, flags, ...args) => {
+      if (installed && !failed && target === path.dirname(table) && flags === "r") {
+        failed = true;
+        throw Object.assign(Error("unable to sync directory"), { code: "EIO" });
+      }
+      return open(target, flags, ...args);
+    });
+    const restore = t.mock.method(fs, "renameSync", (from, to) => {
+      if (installed && to === table && blocked) throw Object.assign(Error("temporarily read-only"), { code: "EROFS" });
+      rename(from, to);
+      if (to === table) installed = true;
+    });
+    w.advance(1000);
+    w.engine.tick();
+    directory.mock.restore();
+    restore.mock.restore();
+    assert.equal(failed, true);
+    assert.equal(w.deliveries.length, 0);
+    assert.equal(w.store.writePending, blocked);
+    if (blocked && count === 1) w.engine.stop();
+    // For a group, simulate an abrupt exit before the failed rollback
+    // could retry. Only exact, unspent tickets can authorize those runs.
+    const store = new ScheduleStore(w.accountsDir, { now: w.now });
+    store.primeAll();
+    assert.equal(store.armedCount(ACCT), count);
+    const engine = new ScheduleEngine({ store, inbox: w.inbox, now: w.now });
+    engine.bindHost(w.engine.host);
+    engine.tick();
+    engine.tick();
+    assert.deepEqual(w.deliveries.map(delivery => delivery.entry.id), jobs.map(job => job.id));
+    assert.equal(w.inboxEntries().length, 0);
+  });
+}
+
 test("a torn, missing or stale handoff record never authorizes another send", t => {
   const { prepareHandoff } = require("../relay/scheduleHandoff");
   for (const mode of ["short", "missing", "stale"]) {
