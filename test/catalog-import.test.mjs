@@ -236,6 +236,7 @@ test("the worker validates every row and never exposes part of a failed import",
   const initial = store.revision
   for (const bad of [
     { path: "" }, { cwd: "\0" }, { extra: true }, { fileRevision: "bad revision" },
+    { firstMessage: null, firstMessageEnc: { enc: 1, ct: "A".repeat(8196) } },
     { firstMessage: "leak", firstMessageEnc: { enc: 1, ct: "x" } }, { id: records()[0].id },
   ]) {
     const data = records()
@@ -276,6 +277,7 @@ test("a certified patch replaces only existing rows and atomically promotes its 
     [patch([replacement, observation("unknown")]), "upload_required"],
     [patch([replacement], "b".repeat(64)), "upload_required"],
     [patch([{ ...replacement, path: "\0" }]), "bad_args"],
+    [patch([{ ...replacement, firstMessage: null, firstMessageEnc: { enc: 1, ct: "A".repeat(8196) } }]), "bad_args"],
     [patch([{ ...replacement, name: "q".repeat(100000) }]), "payload_too_large"],
     [{ ...patch([replacement]), removed: [rows[2].id] }, "bad_args"],
     [{ ...patch([replacement]), root: "/alternate" }, "upload_required"],

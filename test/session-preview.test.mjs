@@ -175,6 +175,21 @@ test("a sealed file never sends plaintext or an unsolicited body to viewers", as
   assert.ok(!JSON.stringify(plain.messages).includes("sealed message"))
 })
 
+test("an oversized sealed excerpt cannot turn a blocked preview into a plaintext read", async t => {
+  const { host, write, connect } = await setup(t)
+  const item = length => ({ id: "entry", firstMessageEnc: { enc: 1, ct: "A".repeat(length) } })
+  const saved = item(8192)
+  await write.publish([saved])
+  const viewer = await connect()
+  assert.equal((await watch(viewer, "blocked")).code, "crypto_required")
+  const receipt = await write.submit(write.make([item(8196)]))
+  await barrier(host)
+  assert.equal(host.messages.some(preview), false)
+  assert.equal(receipt.code, "bad_args")
+  assert.deepEqual((await viewer.call("sessions.get", target)).session.firstMessage, saved.firstMessageEnc)
+  assert.equal((await watch(viewer, "recheck")).code, "crypto_required")
+})
+
 test("a replacement computer cannot inherit cached data, reads or the previous socket's response channel", async t => {
   const { host, connect, register, device, relay } = await setup(t)
   const viewer = await connect()

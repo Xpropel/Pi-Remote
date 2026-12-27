@@ -1,9 +1,15 @@
 "use strict";
 const { safeId } = require("./util");
 
+function validEnvelope(value) {
+  return value?.enc === 1 && typeof value.ct === "string" && value.ct.length > 0 && value.ct.length <= 8192;
+}
+
 function validObservation(row) {
-  return !(row.firstMessageEnc && row.firstMessage !== null) && !!row.path.trim() &&
-    !row.path.includes("\0") && !row.cwd.includes("\0");
+  // Never acknowledge a live observation if normalization would drop
+  // the sealed marker that governs later previews and file reads.
+  if (row.firstMessageEnc && (row.firstMessage !== null || !validEnvelope(row.firstMessageEnc))) return false;
+  return !!row.path.trim() && !row.path.includes("\0") && !row.cwd.includes("\0");
 }
 
 function count(value, fallback = 0) {
@@ -21,7 +27,7 @@ function cleanModel(raw) {
 }
 
 function cleanEnvelope(value) {
-  if (value?.enc !== 1 || typeof value.ct !== "string" || !value.ct || value.ct.length > 8192) return;
+  if (!validEnvelope(value)) return;
   return { enc: 1, ct: value.ct };
 }
 
