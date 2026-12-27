@@ -622,7 +622,12 @@ test("doctor reports serverless mode and flags tunnel targeting the local channe
     root,
     platform: "linux",
     writeOut: (l) => rows.push(l),
-    healthProbe: async () => true,
+    inspectRelay: async (config, options) => {
+      assert.equal(options.root, root);
+      assert.equal(config.localPort, 7001);
+      assert.equal(config.viewerPort, 7002);
+      return { local: "verified", viewer: "verified", state: "ready", webReady: true, lanReady: false };
+    },
     resolveCloudflared: async () => {
       throw new Error("not installed");
     },

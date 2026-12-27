@@ -306,6 +306,15 @@ async function checkPorts(add, root, pair, window, inspect) {
   }
 }
 
+/**
+ * @param {{
+ *   root: string, env: NodeJS.ProcessEnv, nodeReady: boolean,
+ *   inspectPi?: (env: NodeJS.ProcessEnv) => string,
+ *   inspect?: typeof inspectRelay, getInterfaces?: typeof import("node:os").networkInterfaces,
+ *   probeTailscale?: (args: {port: number}) => {running?: boolean, funnelEnabled?: boolean, serveUrl?: string, ips?: string[]} | null,
+ *   probeFirewall?: () => {hasPublicProfile: boolean} | null
+ * }} options
+ */
 async function diagnose({ root, env, inspectPi, inspect = inspectRelay, getInterfaces, probeTailscale, probeFirewall, nodeReady }) {
   const checks = [];
   const add = (id, status, code, message, action) => checks.push({ id, status, code, message, ...(action ? { action } : {}) });

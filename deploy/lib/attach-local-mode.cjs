@@ -93,15 +93,27 @@ const {
 
 /**
  * Local diagnostics: turns common connection/launch failures into actionable findings.
- * Read-only: does not authenticate against the relay, modify .env, or touch state files.
+ * The local probe verifies the running installation without opening a session
+ * or changing files. A remote relay only gets a reachability check.
+ * @param {{allowRemote?: boolean}} args
+ * @param {string} envPath
+ * @param {{
+ *   writeOut?: (line: string) => void, env?: NodeJS.ProcessEnv, platform?: NodeJS.Platform,
+ *   root?: string, spawnSyncImpl?: typeof spawnSync, probe?: typeof tcpProbe,
+ *   inspectRelay?: typeof import("../../relay/readiness").inspectRelay,
+ *   resolveCloudflared?: (options: {allowDownload: false, env: NodeJS.ProcessEnv}) => Promise<{bin: string, source: string}>
+ * }} [options]
  */
 async function doctorMain(args, envPath, options = {}) {
   const out = options.writeOut || ((line) => console.log(line));
   const platform = options.platform || HOST_PLATFORM;
   const spawnSyncImpl = options.spawnSyncImpl || spawnSync;
   const probe = options.probe || tcpProbe;
+  /** @typedef {"ok" | "warn" | "info" | "fail"} Level */
+  /** @type {Array<{level: Level, name: string, detail: string}>} */
   const rows = [];
   let fails = 0;
+  /** @param {Level} level @param {string} name @param {string} [detail] */
   const add = (level, name, detail = "") => {
     if (level === "fail") fails++;
     rows.push({ level, name, detail });
@@ -135,14 +147,14 @@ async function doctorMain(args, envPath, options = {}) {
   const keyState = deviceKeyState(envPath, { env: options.env || process.env, deviceId: config.deviceId });
   const keyFile = keyState.file;
   const devKeys = keyState.state === "ok" || keyState.state === "unregistered" ? keyState.keys : null;
-  const keyErr = keyState.state === "corrupt" ? keyState.error : null;
   if (config.deviceToken) add("ok", "Device token", "Paired (not printed)");
   else if (config.token) add("warn", "Shared token only", "Generate a pairing code in the web UI (\"Add or manage devices\") and run " + pairHint(platform) + ", or run " + linkHint(platform) + " to link via QR code");
   else if (keyState.state === "ok") add("ok", "Device token", "None (this device uses identity-key pairing; see next line)");
   else add("fail", "No token or key configured", "Pair first: " + pairHint(platform) + ", or QR link: " + linkHint(platform));
 
   // Identity key row: shows presence, fingerprint, and ACK count only; private key and ACK are never printed.
-  if (keyErr) add("fail", "Device identity key corrupted", keyErr && keyErr.message ? keyErr.message : String(keyErr));
+  if (keyState.state === "corrupt") add("fail", "Device identity key corrupted",
+    keyState.error instanceof Error ? keyState.error.message : "Keep the file and check its format and read permissions.");
   else if (keyState.state === "mismatch") add("warn", "Device identity key", `Key file belongs to another device (ID ${keyState.keys.deviceId}) and cannot be used here: ${keyFile}`);
   else if (devKeys) {
     add("ok", "Device identity key", `Fingerprint ${formatFingerprint(keyFingerprint(devKeys.sign.pub))} · ${keyFile}`);
@@ -210,7 +222,7 @@ async function doctorMain(args, envPath, options = {}) {
   else {
     let state;
     try { state = require("./sync-profile.cjs").extensionStatus(repoExt, extFile); } catch {}
-    if (state?.problem) add("warn", "Local extension edits were kept",
+    if (state && "problem" in state && state.problem) add("warn", "Local extension edits were kept",
       "Review the files before running node deploy/lib/sync-profile.cjs --replace-extension to back up and replace them.");
     else if (!state) add("warn", "Cannot verify the Pi extension", "Check PI_CODING_AGENT_DIR, file permissions and links.");
     else if (!state.current) add("warn", "Extension differs from repo", "Run node deploy/lib/sync-profile.cjs before restarting pi");
@@ -320,8 +332,9 @@ async function doctorMain(args, envPath, options = {}) {
     if (modeInfo.local) add("ok", "Serverless mode", "Local relay config present (" + modeInfo.configPath + "); attach manages the local relay");
     else add("warn", "Local relay config mismatch", "relay/config.json exists, but PI_REMOTE_RELAY in .env does not point to its loopback port; attach will not manage it");
     const { inspectRelay, conflictMessage } = require("../../relay/readiness");
-    const inspected = options.healthProbe ? { state: await options.healthProbe(modeInfo.viewerPort) ? "ready" : "offline" }
-      : await inspectRelay(modeInfo.config, { root: options.root || ROOT });
+    /** @type {typeof inspectRelay} */
+    const inspect = options.inspectRelay || inspectRelay;
+    const inspected = await inspect(modeInfo.config, { root: options.root || ROOT });
     if (inspected.state === "conflict") add("fail", "Local relay", conflictMessage(modeInfo.config, inspected));
     else if (inspected.state === "ready") {
       add("ok", "Local relay", "Device and viewer listeners verified for this installation");

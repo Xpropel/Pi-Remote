@@ -2329,6 +2329,14 @@ test("--doctor: shows identity key fingerprint without printing private key or A
   assert.ok(text.includes("Account content key"), text);
   assert.ok(!text.includes(keysNow.sign.priv), "private key must not appear in doctor output");
   assert.ok(!text.includes(keysNow.contentKeys.admin), "ACK must not appear in doctor output");
+
+  const partial = '{"v":1,"private":"local-fixture"';
+  fs.writeFileSync(ctx.file, partial);
+  const lines3 = [];
+  assert.equal(await attach.doctorMain({}, envPath, baseOpts(lines3)), 1);
+  assert.match(lines3.join("\n"), /Device identity key corrupted/);
+  assert.ok(!lines3.join("\n").includes("local-fixture"));
+  assert.equal(fs.readFileSync(ctx.file, "utf8"), partial);
 });
 
 test("key-mode auth frame and challenge signature: sets crypto.auth, omits token, matches relay authPayload", () => {

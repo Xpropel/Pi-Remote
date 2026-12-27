@@ -10,9 +10,45 @@ const PRODUCT = "pi-remote";
 const ROOT = path.resolve(__dirname, "..");
 const PROTO = require("./protocol.json").proto;
 
+/**
+ * @typedef {"local" | "viewer"} Channel
+ * @typedef {{localPort: number, viewerPort: number}} Ports
+ * @typedef {Ports & {
+ *   localToken?: string, viewerToken?: string, adminToken?: string,
+ *   localHost?: string, viewerHost?: string, accountId?: string,
+ *   accountsDir?: string, webRoot?: string, dataDir?: string
+ * }} LocalConfig
+ * @typedef {Ports & {
+ *   instance: string, ready: boolean, lanAddress?: string,
+ *   viewerPressure?: () => {stalled: boolean, limited: boolean},
+ *   metadataPending?: () => boolean, credentialsPending?: () => boolean,
+ *   deviceListUnavailable?: () => boolean, cachePressure?: () => boolean
+ * }} ListenerContext
+ * @typedef {{
+ *   viewerStall?: boolean, viewerLimited?: boolean, metadataPending?: boolean,
+ *   credentialsPending?: boolean, deviceListUnavailable?: boolean, cachePressure?: boolean
+ * }} Diagnostics
+ * @typedef {Ports & Diagnostics & {
+ *   product: string, proto: number, channel: Channel, instance: string, lanReady: boolean
+ * }} ListenerInfo
+ * @typedef {"absent" | "connection" | "timeout" | "oversize" | "incomplete" | "upgrade" | "invalid"} RequestFailure
+ * @typedef {{reason: RequestFailure} | {status?: number, headers: http.IncomingHttpHeaders, text: string}} LocalReply
+ * @typedef {RequestFailure | "unrecognized" | "protocol" | "ports" | "different"} CheckFailure
+ * @typedef {{state: CheckFailure} | ({state: "verified", instance: string, lanReady: boolean} & Diagnostics)} ListenerCheck
+ * @typedef {{local: ListenerCheck["state"], viewer: ListenerCheck["state"]}} States
+ * @typedef {States & ({state: "offline"} | {state: "conflict"} | ({state: "ready", webReady?: boolean, lanReady: boolean} & Diagnostics))} Inspection
+ */
+
 const fresh = () => crypto.randomBytes(20).toString("hex");
+/** @param {string | undefined} addr */
 const loopback = addr => typeof addr === "string" && (addr === "::1" || /^(?:::ffff:)?127\./.test(addr));
 
+/**
+ * @param {LocalConfig} cfg
+ * @param {ListenerInfo} info
+ * @param {string} nonce
+ * @param {string} root
+ */
 function proof(cfg, info, nonce, root) {
   const data = path.resolve(root, cfg.dataDir || "data/rooms");
   const accounts = path.resolve(root, cfg.accountsDir || (path.basename(data) === "rooms" ?
@@ -30,19 +66,22 @@ function proof(cfg, info, nonce, root) {
 // Recheck the actual socket on every reconnect. A different process can
 // bind a port between the HTTP probes and the next WebSocket handshake.
 // The random challenge is public. No credential is placed in a URL.
+/** @param {Channel} channel @param {string} token @param {string} nonce */
 function socketProof(channel, token, nonce) {
   return crypto.createHmac("sha256", String(token || "").trim())
     .update("pi-remote/ws/v1/" + channel + "/" + nonce).digest("hex");
 }
 
+/** @param {http.IncomingMessage} request @param {Channel} channel @param {LocalConfig} config */
 function socketGreeting(request, channel, config) {
-  const match = /[?&]pi_check=([a-f0-9]{40})(?:&|$)/.exec(request.url);
+  const match = /[?&]pi_check=([a-f0-9]{40})(?:&|$)/.exec(request.url || "");
   if (!match || !loopback(request.socket.localAddress) || !loopback(request.socket.remoteAddress)) return null;
-  const token = config[channel + "Token"];
+  const token = channel === "local" ? config.localToken : config.viewerToken;
   if (!token) return null;
   return { type: "local_ready", proof: socketProof(channel, token, match[1]) };
 }
 
+/** @param {string | URL} url @param {string} token */
 function socketCheck(url, token) {
   const target = new URL(url);
   const nonce = fresh();
@@ -50,13 +89,22 @@ function socketCheck(url, token) {
   const expected = Buffer.from(socketProof("local", token, nonce));
   return {
     url: target.href,
+    /** @param {unknown} frame */
     accepts(frame) {
-      return frame?.type === "local_ready" && typeof frame.proof === "string" && /^[a-f0-9]{64}$/.test(frame.proof) &&
+      return typeof frame === "object" && frame !== null && "type" in frame && "proof" in frame &&
+        frame.type === "local_ready" && typeof frame.proof === "string" && /^[a-f0-9]{64}$/.test(frame.proof) &&
         crypto.timingSafeEqual(expected, Buffer.from(frame.proof));
     },
   };
 }
 
+/**
+ * @param {http.IncomingMessage} request
+ * @param {http.ServerResponse} response
+ * @param {Channel} channel
+ * @param {LocalConfig} config
+ * @param {ListenerContext} context
+ */
 function serveReadiness(request, response, channel, config, context) {
   if (request.url !== CHECK) return false;
   const nonce = request.headers["x-pi-remote-check"];
@@ -74,6 +122,7 @@ function serveReadiness(request, response, channel, config, context) {
     response.end("{}");
     return true;
   }
+  /** @type {ListenerInfo} */
   const info = { product: PRODUCT, proto: PROTO, instance: context.instance, channel,
     localPort: context.localPort, viewerPort: context.viewerPort, lanReady: !!context.lanAddress,
     ...(context.deviceListUnavailable?.() ? { deviceListUnavailable: true } : {}) };
@@ -91,9 +140,20 @@ function serveReadiness(request, response, channel, config, context) {
 
 // No redirects, cookies, token headers or network-selected hosts. Limit
 // wall time and bytes, including a peer which never finishes the response.
+/**
+ * @param {number} port
+ * @param {string} resource
+ * @param {{nonce?: string, timeout: number, head?: boolean, max?: number}} options
+ * @returns {Promise<LocalReply>}
+ */
 function requestLocal(port, resource, { nonce, timeout, head = false, max = 4096 }) {
   return new Promise(resolve => {
-    let req, timer, done = false;
+    /** @type {http.ClientRequest | undefined} */
+    let req;
+    /** @type {NodeJS.Timeout | undefined} */
+    let timer;
+    let done = false;
+    /** @param {LocalReply} value */
     function finish(value) {
       if (done) return;
       done = true;
@@ -105,8 +165,10 @@ function requestLocal(port, resource, { nonce, timeout, head = false, max = 4096
       req = http.request({ host: "127.0.0.1", port, path: resource, agent: false, method: head ? "HEAD" : "GET",
         headers: nonce ? { "x-pi-remote-check": nonce } : {} }, response => {
         let total = 0;
+        /** @type {Buffer[]} */
         const chunks = [];
         response.on("data", chunk => {
+          if (done) return;
           total += chunk.length;
           if (total > max) return finish({ reason: "oversize" });
           chunks.push(chunk);
@@ -115,7 +177,7 @@ function requestLocal(port, resource, { nonce, timeout, head = false, max = 4096
         response.on("aborted", () => finish({ reason: "incomplete" }));
         response.on("end", () => finish({ status: response.statusCode, headers: response.headers, text: Buffer.concat(chunks).toString("utf8") }));
       });
-      req.on("error", error => finish({ reason: error.code === "ECONNREFUSED" ? "absent" : "connection" }));
+      req.on("error", error => finish({ reason: "code" in error && error.code === "ECONNREFUSED" ? "absent" : "connection" }));
       req.on("upgrade", (_res, socket) => { socket.destroy(); finish({ reason: "upgrade" }); });
       timer = setTimeout(() => finish({ reason: "timeout" }), timeout);
       req.end();
@@ -123,11 +185,19 @@ function requestLocal(port, resource, { nonce, timeout, head = false, max = 4096
   });
 }
 
+/**
+ * @param {LocalConfig} cfg
+ * @param {string} root
+ * @param {Channel} channel
+ * @param {number} timeout
+ * @returns {Promise<ListenerCheck>}
+ */
 async function channelStatus(cfg, root, channel, timeout) {
   const nonce = fresh();
-  const reply = await requestLocal(cfg[channel + "Port"], CHECK, { nonce, timeout });
-  if (reply.reason) return { state: reply.reason };
-  if (reply.status !== 200 || !/^application\/json\b/i.test(reply.headers["content-type"])) return { state: "unrecognized" };
+  const reply = await requestLocal(channel === "local" ? cfg.localPort : cfg.viewerPort, CHECK, { nonce, timeout });
+  if ("reason" in reply) return { state: reply.reason };
+  if (reply.status !== 200 || !/^application\/json\b/i.test(reply.headers["content-type"] || "")) return { state: "unrecognized" };
+  /** @type {Partial<Record<keyof ListenerInfo | "proof", unknown>> | null} */
   let info;
   try { info = JSON.parse(reply.text); } catch { return { state: "unrecognized" }; }
   if (info?.product !== PRODUCT || info.channel !== channel) return { state: "unrecognized" };
@@ -136,7 +206,11 @@ async function channelStatus(cfg, root, channel, timeout) {
   if (typeof info.instance !== "string" || !/^[a-f0-9-]{36}$/.test(info.instance) ||
       typeof info.lanReady !== "boolean" || !cfg.localToken || !cfg.viewerToken ||
       typeof info.proof !== "string" || !/^[a-f0-9]{64}$/.test(info.proof) ||
-      !crypto.timingSafeEqual(Buffer.from(info.proof), Buffer.from(proof(cfg, info, nonce, root)))) {
+      !crypto.timingSafeEqual(Buffer.from(info.proof), Buffer.from(proof(cfg, {
+        product: info.product, channel, proto: info.proto, instance: info.instance,
+        localPort: info.localPort, viewerPort: info.viewerPort,
+        lanReady: info.lanReady, credentialsPending: info.credentialsPending === true,
+      }, nonce, root)))) {
     return { state: "different" };
   }
   return { state: "verified", instance: info.instance, lanReady: info.lanReady,
@@ -145,20 +219,29 @@ async function channelStatus(cfg, root, channel, timeout) {
     cachePressure: info.cachePressure === true, viewerStall: info.viewerStall === true, viewerLimited: info.viewerLimited === true };
 }
 
+/** @param {number} port @param {number} timeout */
 async function checkViewerFiles(port, timeout) {
   const html = await requestLocal(port, "/", { timeout, max: 256 * 1024 });
-  if (html.status !== 200 || !/^text\/html\b/i.test(html.headers["content-type"])) return false;
+  if ("reason" in html || html.status !== 200 || !/^text\/html\b/i.test(html.headers["content-type"] || "")) return false;
   const scripts = Array.from(html.text.matchAll(/<script\b[^>]*\bsrc=["']([^"']+)["']/gi), match => match[1]);
   const entry = scripts.find(src => /^(?:\.\/|\/)?assets\/[a-zA-Z0-9._-]+\.js$/.test(src));
   if (!entry) return false;
   const resource = "/" + entry.replace(/^\.?\//, "");
   const script = await requestLocal(port, resource, { timeout, head: true });
-  return script.status === 200 && /^(?:application|text)\/javascript\b/i.test(script.headers["content-type"]) &&
+  return !("reason" in script) && script.status === 200 && /^(?:application|text)\/javascript\b/i.test(script.headers["content-type"] || "") &&
     Number(script.headers["content-length"]) > 0;
 }
 
+/**
+ * @param {LocalConfig} config
+ * @param {{root?: string, timeout?: number, web?: boolean}} [options]
+ * @returns {Promise<Inspection>}
+ */
 async function inspectRelay(config, { root = ROOT, timeout = 1200, web = true } = {}) {
-  const [local, viewer] = await Promise.all(["local", "viewer"].map(channel => channelStatus(config, root, channel, timeout)));
+  const [local, viewer] = await Promise.all([
+    channelStatus(config, root, "local", timeout),
+    channelStatus(config, root, "viewer", timeout),
+  ]);
   const states = { local: local.state, viewer: viewer.state };
   if (local.state === "absent" && viewer.state === "absent") return { ...states, state: "offline" };
   if (local.state !== "verified" || viewer.state !== "verified" || local.instance !== viewer.instance) {
@@ -174,7 +257,9 @@ async function inspectRelay(config, { root = ROOT, timeout = 1200, web = true } 
     ...(local.cachePressure && viewer.cachePressure ? { cachePressure: true } : {}) };
 }
 
+/** @param {Ports} config @param {States} result */
 function conflictMessage(config, result) {
+  /** @param {string} label @param {number} n @param {string} state */
   const port = (label, n, state) => label + " " + n + " (" + state + ")";
   return "Cannot verify both ports for this installation. " + port("Device", config.localPort, result.local) +
     " and " + port("viewer", config.viewerPort, result.viewer) + ". Check for an older relay, another installation or a service using a port. " +
