@@ -447,6 +447,8 @@ npm run test:i18n
 npm test
 ```
 
+`npm run check:js` checks syntax and name resolution across the server and tooling. It also applies strict TypeScript checks to handwritten team modules and the [listed relay and installer modules](scripts/check-js-refs.mjs). Edit team protocol sources in `team/protocol/*.mts` and run `npm run sync:protocol` to update the server and browser copies.
+
 For browser workflows, install Playwright Chromium once. Build the production UI first. This writes to `web/` in the checkout. To reuse that build in the Node suite, run `npm test -- --built-web`.
 
 ```bash

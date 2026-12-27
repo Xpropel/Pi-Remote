@@ -447,6 +447,8 @@ npm run test:i18n
 npm test
 ```
 
+`npm run check:js` 检查服务端和工具脚本的语法与名称引用，并对团队模式的手写模块和[清单中的个人服务与安装模块](scripts/check-js-refs.mjs)执行严格类型检查。调整团队协议时，修改 `team/protocol/*.mts` 中的源文件，再运行 `npm run sync:protocol` 更新服务端和浏览器使用的副本。
+
 浏览器测试需要先安装 Playwright Chromium，再构建正式网页。这一步会更新项目下的 `web/`。如果已经构建过，可以运行 `npm test -- --built-web` 复用这份网页。
 
 ```bash

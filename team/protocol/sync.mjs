@@ -7,7 +7,9 @@ import { dirname, join, resolve } from "node:path"
 const source = import.meta.dirname
 const target = resolve(source, "../../ui/src/pi/team/generated")
 const check = process.argv.includes("--check")
+/** @param {string} file */
 const read = file => readFileSync(file, "utf8").replaceAll("\r\n", "\n")
+/** @param {string} file @param {string} expected */
 function sync(file, expected) {
   if (existsSync(file) && read(file) === expected) return
   if (check) {
