@@ -6,8 +6,7 @@ import {
   MOCK_DEVICES,
   MOCK_LINK,
   MOCK_NOW,
-  mockDevice,
-  mockSession,
+  sessionHead,
   piLinkSummary,
   piOtherAttentionCount,
   piSessionGroups,
@@ -25,13 +24,6 @@ import type { CVariant } from "@/components/pi/composer/styles"
  * desktop = sidebar + top bar + body + dock; phone = chat page.
  * Background transcript reuses PiTranscript + CONVO_DONE exported from Section B (last turn of r-s1, design §6.4).
  */
-
-/** Title and device for the active session r-s1 (looked up from shared mock) */
-export function sessionHead(roomId: string): { title: string; platform?: string; device?: string } {
-  const s = mockSession(roomId)
-  const d = mockDevice(s?.deviceId)
-  return { title: s?.title ?? roomId, platform: d?.platform, device: d?.name }
-}
 
 /** Background conversation stream: completed turn of r-s1, pinned to bottom */
 export function CTranscript({ variant }: { variant: CVariant }) {

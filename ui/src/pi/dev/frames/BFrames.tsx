@@ -1,11 +1,10 @@
 import type { ReactNode } from "react"
 import {
-  MOCK_ATTENTION,
   MOCK_DEVICES,
   MOCK_LINK,
   MOCK_NOW,
-  mockDevice,
-  mockSession,
+  sessionHead,
+  piAttentionOnOpen,
   piLinkSummary,
   piOtherAttentionCount,
   piSessionGroups,
@@ -16,13 +15,6 @@ import {
   PiSidebar,
   PiTopBar,
 } from "@/components/pi/shared"
-
-/** Session title and device platform (looked up in shared mock; falls back to roomId) */
-export function sessionHead(roomId: string): { title: string; platform?: string; device?: string } {
-  const s = mockSession(roomId)
-  const d = mockDevice(s?.deviceId)
-  return { title: s?.title ?? roomId, platform: d?.platform, device: d?.name }
-}
 
 export interface BDesktopProps {
   /** Active session (selected in sidebar, titled in top bar) */
@@ -35,17 +27,9 @@ export interface BDesktopProps {
   notice?: ReactNode
 }
 
-/**
- * Opening a session clears its done / error attention (§5); "waiting" stays until answered.
- */
-export function attentionFor(roomId: string) {
-  return MOCK_ATTENTION.filter((a) => !(a.roomId === roomId && a.kind !== "waiting"))
-}
-
-/** 1440: sidebar (all devices, Needs Attention group) + top bar (title + device icon) + body + dock (+ right pane) */
 export function BDesktop({ roomId, children, dock, pane, overlay, statusLine, notice }: BDesktopProps) {
   const head = sessionHead(roomId)
-  const attention = attentionFor(roomId)
+  const attention = piAttentionOnOpen(roomId)
   return (
     <PiDesktopShell
       sidebar={

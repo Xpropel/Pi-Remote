@@ -1,8 +1,9 @@
 import type { PiScreenProps } from "@/pi/dev/registry"
-import { ADesktop, APhoneChat, aHead } from "@/pi/dev/frames/AFrames"
+import { ADesktop, APhoneChat } from "@/pi/dev/frames/AFrames"
 import { ADock, ATranscript } from "@/pi/dev/frames/AConversation"
 import { PiSessionInfoCard } from "@/components/pi/shell"
 import {
+  aHead,
   MOCK_BRANCH,
   MOCK_DEVICES,
   MOCK_MODEL,

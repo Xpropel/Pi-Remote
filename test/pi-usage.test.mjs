@@ -1,6 +1,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { formatTokenCount, formatCount, usageDeltaOf, heatmapScaleOf, localDayKey, dayKeyDiff } from "../ui/src/pi/usage/format.ts"
+import { sizeOfVp, usagePreviewOverridesOf, usagePreviewPageInputOf, usagePreviewParamsOf } from "../ui/src/pi/dev/usage/preview.ts"
 import { piUsageEmptySnapshot, validateUsageSnapshot } from "../ui/src/pi/usage/validate.ts"
 
 test("formatTokenCount: K/M abbreviations (strips trailing zeros)", () => {
@@ -72,26 +73,30 @@ const PRODUCT_USAGE_PAGES = ["../ui/src/pi/settings/pages/UsagePage.tsx", "../ui
 
 test("displayOverrides used only for dev comparison (not passed by production mounts)", async () => {
   const fs = await import("node:fs/promises")
-  const preview = await fs.readFile(new URL("../ui/src/pi/dev/usage/UsagePreview.tsx", import.meta.url), "utf8")
   for (const file of PRODUCT_USAGE_PAGES) {
     const settings = await fs.readFile(new URL(file, import.meta.url), "utf8")
     assert.equal(settings.includes("displayOverrides"), false, file)
     assert.equal(settings.includes("designTargets"), false, file)
   }
-  assert.equal(preview.includes("displayOverrides"), true)
-  assert.equal(preview.includes('params.fixture !== "design"'), true)
+  const design = usagePreviewParamsOf(new URLSearchParams("fixture=design"))
+  assert.ok(usagePreviewPageInputOf(design).displayOverrides)
+  assert.equal(usagePreviewPageInputOf({ ...design, overrides: false }).displayOverrides, undefined)
+  assert.equal(usagePreviewOverridesOf({ ...design, fixture: "realistic" }), undefined)
 })
 
 test("dev three-state props used only by devPreview (not passed by production Settings)", async () => {
   const fs = await import("node:fs/promises")
-  const preview = await fs.readFile(new URL("../ui/src/pi/dev/usage/UsagePreview.tsx", import.meta.url), "utf8")
   for (const file of PRODUCT_USAGE_PAGES) {
     const settings = await fs.readFile(new URL(file, import.meta.url), "utf8")
     assert.equal(settings.includes("previewState"), false, file)
     assert.equal(settings.includes("previewReason"), false, file)
   }
-  assert.equal(preview.includes("previewState"), true)
-  assert.equal(preview.includes("previewReason"), true)
+  const preview = query => usagePreviewPageInputOf(usagePreviewParamsOf(new URLSearchParams(query)))
+  assert.deepEqual(preview("usage=loading"), { previewState: "loading" })
+  assert.deepEqual(preview("usage=unavailable&reason=device_offline"), {
+    previewState: "unavailable", previewReason: "device_offline",
+  })
+  assert.deepEqual(preview("usage=error"), { previewState: "error", previewReason: "timeout" })
 })
 
 test("override affects display only: UsageActivityPage never feeds overrides into calculations", async () => {
@@ -145,10 +150,24 @@ test("tokenDeltaText affects only total Token card (messages card uses real delt
 })
 
 test("design fixture: Token ↑38% override + messages card non-override (real delta)", async () => {
-  const fs = await import("node:fs/promises")
-  const preview = await fs.readFile(new URL("../ui/src/pi/dev/usage/UsagePreview.tsx", import.meta.url), "utf8")
-  const fixtures = await fs.readFile(new URL("../ui/src/pi/dev/usage/fixtures.ts", import.meta.url), "utf8")
-  assert.equal(fixtures.includes('tokenDeltaText: "↑38%"'), true)
-  assert.equal(preview.includes("tokenDeltaText: `${targets.tokenDeltaText} vs prev 30d`"), true)
-  assert.equal(preview.includes("messagesDelta"), false)
+  const preview = usagePreviewOverridesOf(usagePreviewParamsOf(new URLSearchParams("fixture=design")))
+  assert.equal(preview.tokenDeltaText, "↑38% vs prev 30d")
+  assert.equal("messagesDelta" in preview, false)
+  assert.equal("messagesDeltaText" in preview, false)
+})
+
+test("usage route options apply immediately and invalid fixture or viewport names fall back safely", () => {
+  const query = "vp=420x844&theme=light&fixture=realistic&metric=messages&view=weekly&overrides=0"
+  const params = usagePreviewParamsOf(new URLSearchParams(query))
+  assert.deepEqual(params, {
+    fixture: "realistic", mode: "normal", theme: "light", metric: "messages", view: "weekly",
+    vp: "420x844", overrides: false, reason: "unsupported",
+  })
+  assert.deepEqual(sizeOfVp(params.vp), { width: 420, height: 844 })
+  for (const invalid of ["constructor", "__proto__", "toString", "unknown"]) {
+    const parsed = usagePreviewParamsOf(new URLSearchParams({ fixture: invalid, usage: invalid, vp: "000x000" }))
+    assert.equal(parsed.fixture, "design")
+    assert.equal(parsed.mode, "normal")
+    assert.deepEqual(sizeOfVp(parsed.vp), { width: 1440, height: 900 })
+  }
 })

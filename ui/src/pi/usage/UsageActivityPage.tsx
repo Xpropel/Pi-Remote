@@ -75,6 +75,9 @@ export interface UsageActivityPageProps {
   /** Force theme (screenshots/static builds); defaults to <html data-pi-theme> */
   theme?: "light" | "dark"
   className?: string
+  /** Initial selections for a direct link. Later changes belong to the user. */
+  initialMetric?: UsageMetric
+  initialView?: UsageViewMode
   /** Override data source (dev preview / tests inject mock snapshot; omitted in prod) */
   snapshot?: UsageSnapshotV1
   /**
@@ -97,7 +100,7 @@ function errorSummaryOf(error: string | null): string | null {
   return text.length > ERROR_SUMMARY_MAX ? `${text.slice(0, ERROR_SUMMARY_MAX - 1)}…` : text
 }
 
-export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, className, snapshot: provided, displayOverrides, previewState, previewReason }: UsageActivityPageProps) {
+export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, className, snapshot: provided, displayOverrides, previewState, previewReason, initialMetric = "tokens", initialView = "daily" }: UsageActivityPageProps) {
   const domTheme = useDomTheme()
   const theme = forcedTheme ?? domTheme
   // Live pipeline (arch `useUsageActivity(relay,{deviceId})`); overridden by explicit snapshot in dev/tests
@@ -109,8 +112,8 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
   const reason = provided ? null : real.reason
   const stale = !provided && real.stale
   const snapshot = useMemo(() => provided ?? real.snapshot ?? piUsageEmptySnapshot({ deviceId }), [provided, real.snapshot, deviceId])
-  const [metric, setMetric] = useState<UsageMetric>("tokens")
-  const [view, setView] = useState<UsageViewMode>("daily")
+  const [metric, setMetric] = useState<UsageMetric>(initialMetric)
+  const [view, setView] = useState<UsageViewMode>(initialView)
   const days = snapshot.days
   const empty = hasSnapshot && days.length === 0
   const short = !empty && days.length < 30

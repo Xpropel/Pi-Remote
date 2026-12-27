@@ -188,6 +188,19 @@ export function mockSession(id: string): PiMockSession | undefined {
   return MOCK_SESSIONS.find((x) => x.id === id)
 }
 
+/** Shell screens need the complete device. Chat and composer frames
+ * display its name and fall back to the session ID when no title exists. */
+export function aHead(roomId: string | undefined) {
+  const session = roomId ? mockSession(roomId) : undefined
+  const device = mockDevice(session?.deviceId)
+  return { title: session?.title, platform: device?.platform, device }
+}
+
+export function sessionHead(roomId: string) {
+  const { title, platform, device } = aHead(roomId)
+  return { title: title ?? roomId, platform, device: device?.name }
+}
+
 export function piRowMarkerOf(row: Pick<PiListedSession, "id" | "busy" | "openable">, attention: PiAttentionItem[] = MOCK_ATTENTION): PiRowMarkerKind {
   return adapters.piRowMarkerOf(row, attention)
 }

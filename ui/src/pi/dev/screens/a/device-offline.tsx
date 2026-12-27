@@ -1,5 +1,6 @@
 import type { PiScreenProps } from "@/pi/dev/registry"
-import { ADesktop, APhoneChat, aHead } from "@/pi/dev/frames/AFrames"
+import { ADesktop, APhoneChat } from "@/pi/dev/frames/AFrames"
+import { aHead } from "@/pi/dev/fixtures/gallery/shared"
 import { ADock, ATranscript } from "@/pi/dev/frames/AConversation"
 import { aAttachCommand } from "@/components/pi/shell"
 import { CONVO_OFFLINE } from "@/pi/dev/fixtures/gallery/b"

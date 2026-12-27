@@ -112,6 +112,7 @@ During development: run `npm run dev`, then open `http://localhost:<port>/galler
 | `#/pi` | Index: lists links per screen, viewport, and theme grouped by area; dev screens are labeled "dev screen" |
 | `#/pi/<id>?vp=1440x900\|390x844&theme=light\|dark` | A design screen. The stage sits flush at top-left (0,0) at the exact viewport size; static, used for L1 screenshots |
 | `#/play/<id>?vp=...&theme=...` | Interactive version of the same components (Radix, focus, Esc layering), excluded from screenshot diffing. `#/play/overlays` is the overlay-primitive self-test page |
+| `#/pi/usage-activity?vp=420x844&fixture=realistic&metric=messages&view=weekly` | Usage preview in an isolated responsive viewport. Supports `reason` and `overrides=0`. |
 | `#/live/<id>?vp=...&theme=...[&interactive]` | Real container tree + fake relay (`fixtures/live/<id>.ts`), taking the same branch as `PiApp`, used for L2 screenshots. Interactive when `interactive` is set |
 | `vp=device` (`#/play`, `#/live`) | Device mode: no fixed stage is drawn; `PiRoot` runs in product mode filling the window, for Chrome device emulation |
 

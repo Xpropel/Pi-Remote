@@ -4,8 +4,7 @@ import {
   MOCK_DEVICES,
   MOCK_LINK,
   MOCK_NOW,
-  mockDevice,
-  mockSession,
+  aHead,
   piAttentionOnOpen,
   piLinkSummary,
   piOtherAttentionCount,
@@ -22,13 +21,6 @@ import {
   type PiLinkSummary,
   type PiSessionGroup,
 } from "@/components/pi/shared"
-
-/** Session title and device (looked up in shared mock) */
-export function aHead(roomId: string | undefined): { title?: string; platform?: string; device?: PiDevice } {
-  const s = roomId ? mockSession(roomId) : undefined
-  const device = mockDevice(s?.deviceId)
-  return { title: s?.title, platform: device?.platform, device }
-}
 
 /** Shared options for left sidebar / phone list (defaults: all devices, MOCK_ATTENTION, connected) */
 export interface ASidebarOptions {
