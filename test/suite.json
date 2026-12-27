@@ -245,6 +245,7 @@
     "test/team-server.test.js",
     "test/team-storage.test.js",
     "test/team-usage.test.js",
+    "test/team-worker.test.js",
     "test/tool-render-config.test.mjs",
     "test/ui-computer-mcp.test.mjs",
     "test/ui-computer-models.test.mjs",
