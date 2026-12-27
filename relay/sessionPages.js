@@ -88,14 +88,14 @@ function matchPage(view, response, needle, start, limit, budget) {
   let i = window.end;
   for (const hit of window.hits) {
     if (sessions.length >= limit) {
-      i = store.position(hit, hidden);
+      i = store.position(hit, hidden, window.origin);
       break;
     }
-    const entry = publicRow(store.read(hit.id), view);
-    bytes += Buffer.byteLength(JSON.stringify(entry)) + (sessions.length ? 1 : 0);
+    const { entry, bytes: width } = display(store.read(hit.id), view);
+    bytes += width + (sessions.length ? 1 : 0);
     if (bytes > budget) {
       if (!sessions.length) throw new ReadFailure("payload_too_large");
-      i = store.position(hit, hidden);
+      i = store.position(hit, hidden, window.origin);
       break;
     }
     sessions.push(entry);

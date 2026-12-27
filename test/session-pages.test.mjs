@@ -3,6 +3,7 @@ import assert from "node:assert/strict"
 import { openDataRelay, sessionRows } from "./helpers/data-relay.mjs"
 
 import { isResultFrame } from "../protocol/personal.mts"
+import protocol from "../protocol/v5.json" with { type: "json" }
 
 const readIndex = peer => async (params = {}) => {
   const op = Object.hasOwn(params, "query") ? "sessions.search" : "sessions.list"
@@ -434,17 +435,35 @@ test("metadata search respects cleanup, sealed previews, Unicode and transport-s
   assert.ok(relay.rooms.cleanup.finish("pc", [rows[4].id], "admin"))
 })
 
-test("a sparse search advances through a bounded empty page", async t => {
-  const { connect, rows } = await setup(t, 8200)
+test("sparse searches advance across empty pages and deep matches resume at count and byte limits", async t => {
+  const offset = 3 * protocol.limits.sessionScanMax
+  const { connect, rows } = await setup(t, offset + 20, { viewerMaxBufferBytes: 4600 })
   const query = readIndex(await connect(searchCaps))
-  const frame = { query: "Notes for session 8199" }
-  const first = await query(frame)
-  assert.deepEqual(first.sessions, [])
-  assert.equal(first.truncated, true)
-  assert.ok(first.nextCursor)
-  const end = await query({ ...frame, cursor: first.nextCursor })
+  const frame = { query: rows.at(-1).name }
+  let cursor
+  for (let i = 0; i < 3; i++) {
+    const empty = await query({ ...frame, cursor })
+    assert.deepEqual(empty.sessions, [])
+    assert.equal(empty.truncated, true)
+    assert.ok(empty.nextCursor)
+    cursor = empty.nextCursor
+  }
+  const end = await query({ ...frame, cursor })
   assert.equal(end.sessions[0].id, rows.at(-1).id)
   assert.equal(end.nextCursor, null)
+  const dense = await query({ query: "notes", cursor, limit: 3 })
+  assert.equal(dense.sessions.length, 3)
+  const ids = dense.sessions.map(row => row.id)
+  let next = await query({ query: "notes", cursor: dense.nextCursor })
+  assert.ok(next.nextCursor)
+  for (;;) {
+    assert.ok(next.sessions.length > 0)
+    ids.push(...next.sessions.map(row => row.id))
+    assert.ok(ids.length <= 20)
+    if (!next.nextCursor) break
+    next = await query({ query: "notes", cursor: next.nextCursor })
+  }
+  assert.deepEqual(ids, rows.slice(offset).map(row => row.id))
 })
 
 test("the search work limit advances across large unmatched previews without skipping the first hit", async t => {

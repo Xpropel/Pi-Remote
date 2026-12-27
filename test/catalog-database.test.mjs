@@ -88,6 +88,35 @@ test("long identity scans stop at a small first batch, bound later batches and r
   assert.deepEqual(ids(JSON.stringify(omit)), reference(rows, omit).slice(37, 2537).map(row => row.id))
 })
 
+test("deep searches seek into the term index and keep exact positions across tied timestamps", t => {
+  const { index } = fixture(t)
+  const rows = Array.from({ length: 1300 }, (_, i) => ({
+    ...indexed(i, 0), updatedAt: Math.min(900, 1950 - i),
+    name: i % 3 ? "needle" : "other", firstMessage: null,
+  }))
+  assert.ok(index.applyManifest(account, device, { sessions: rows }).ok)
+  const store = index.sessionCatalog(account, device)
+  const reads = t.mock.method(store, "sql")
+  for (const omit of [[], ["x-100", "x-954", "x-1054"]]) {
+    const hidden = omit.length ? JSON.stringify(omit) : null
+    const expected = reference(rows, omit)
+    const start = 1030
+    const page = store.search(start, 150, hidden, "needle", 1024 * 1024, 40)
+    const [query] = reads.mock.calls.at(-1).arguments
+    const plan = store.db.prepare("EXPLAIN QUERY PLAN " + query).all()
+    assert.ok(plan.some(row => row.detail.includes("SEARCH terms USING PRIMARY KEY")), JSON.stringify(plan))
+    assert.deepEqual(page.hits.map(hit => hit.id),
+      expected.slice(start, start + 150).filter(row => row.name === "needle").slice(0, 41).map(row => row.id))
+    for (const hit of page.hits) {
+      assert.equal(store.position(hit, hidden, page.origin), expected.findIndex(row => row.id === hit.id))
+    }
+    const limited = store.search(start, 150, hidden, "needle", 100, 40)
+    assert.ok(limited.end > start && limited.end < page.end)
+    assert.deepEqual(limited.hits.map(hit => hit.id),
+      expected.slice(start, limited.end).filter(row => row.name === "needle").map(row => row.id))
+  }
+})
+
 test("a transient read failure after narrowing access retries the committed scope", t => {
   const { index } = fixture(t)
   const target = { id: device, platform: "linux" }

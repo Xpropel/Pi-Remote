@@ -248,20 +248,41 @@ class CatalogStore {
         size++;
       }
     }
+    // The first few windows are cheaper without an extra lookup. Farther
+    // in, locate the first key on the compact index and avoid walking
+    // every earlier excerpt. Two seeks keep IDs ascending within each
+    // timestamp while moving from newer timestamps to older ones.
+    if (size && start >= 3 * scan) {
+      const first = this._ordered("modified, id", hidden).get(...extra, 1, start);
+      const hits = this.sql(`SELECT id, modified FROM (
+        SELECT id, modified, words FROM terms WHERE modified=? AND id>=? ${exclude}
+        UNION ALL
+        SELECT id, modified, words FROM terms WHERE modified<? ${exclude}
+        ORDER BY modified DESC,id LIMIT ?
+      ) WHERE instr(words, ?) LIMIT ?`)
+        .all(first.modified, first.id, ...extra, first.modified, ...extra, size, needle, limit + 1);
+      return { end: start + size, hits, origin: { start, ...first } };
+    }
     const hits = this.sql(`SELECT id, modified FROM
       (SELECT id, modified, words FROM terms WHERE 1 ${range})
       WHERE instr(words, ?) LIMIT ?`).all(...extra, size, start, needle, limit + 1);
     return { end: start + size, hits };
   }
 
-  position({ modified, id }, hidden) {
+  position({ modified, id }, hidden, origin) {
     const exclude = hidden ? " AND id NOT IN (SELECT value FROM json_each(?))" : "";
     const extra = hidden ? [hidden] : [];
-    const newer = this.sql(`SELECT count(*) AS n FROM entries WHERE visible=1 AND gone=0 AND modified>? ${exclude}`)
-      .get(modified, ...extra).n;
-    const before = this.sql(`SELECT count(*) AS n FROM entries WHERE visible=1 AND gone=0 AND modified=? AND id<? ${exclude}`)
-      .get(modified, id, ...extra).n;
-    return newer + before;
+    const count = (range, ...args) => this.sql(`SELECT count(*) AS n FROM entries
+      WHERE visible=1 AND gone=0 AND ${range} ${exclude}`).get(...args, ...extra).n;
+    // Only count unread positions from the known start to this hit.
+    if (origin && origin.modified === modified) {
+      return origin.start + count("modified=? AND id>=? AND id<?", modified, origin.id, id);
+    }
+    const newer = origin
+      ? origin.start + count("modified=? AND id>=?", origin.modified, origin.id) +
+        count("modified>? AND modified<?", modified, origin.modified)
+      : count("modified>?", modified);
+    return newer + count("modified=? AND id<?", modified, id);
   }
 
   visibleTotal(hidden) {
