@@ -472,3 +472,30 @@ test("a key rotation cancels an earlier sealed read even if the underlying file 
   assert.equal((await update(viewer, "rotation")).session.ct, "current")
   assert.ok(!JSON.stringify(viewer.messages).includes("retired"))
 })
+
+test("a failed initial or live preview retires its reader immediately, even without a client cancel", async t => {
+  const { relay, host, connect, device } = await setup(t)
+  const viewer = await connect()
+  const [peer] = relay.rooms.viewers
+  const original = relay.cfg.viewerMaxBufferBytes
+  relay.cfg.viewerMaxBufferBytes = 4096
+  assert.equal((await watch(viewer, "live")).state, "loading")
+  const read = await host.next(preview)
+  host.send(reply(read, "会话".repeat(2000)))
+  const failed = await viewer.next(m => m.type === "update" && m.id === "live")
+  assert.ok(isUpdateFrame(failed))
+  assert.equal(failed.error.code, "payload_too_large")
+  assert.equal(peer._preview, null)
+  assert.equal(peer._dataQueries.pending.size, 0)
+  assert.equal(device.conn._previewRequests.size, 0)
+
+  const initial = await viewer.request(op, target, "cached")
+  assert.ok(isResultFrame(initial))
+  assert.equal(initial.error.code, "payload_too_large")
+  assert.equal(peer._preview, null)
+  assert.equal(peer._dataQueries.pending.size, 0)
+  relay.cfg.viewerMaxBufferBytes = original
+  assert.equal((await watch(viewer, "fresh")).state, "ready")
+  assert.equal(peer._preview.requestId, "fresh")
+  assert.equal(peer._dataQueries.pending.size, 1)
+})

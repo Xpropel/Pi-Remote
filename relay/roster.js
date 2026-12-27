@@ -11,7 +11,7 @@ const BUDGET = 16 * 1024 * 1024;
  * @typedef {keyof typeof KEYS} Collection
  * @typedef {Record<string, unknown>} Row
  * @typedef {{rooms?: Row[], devices?: Row[], inbox?: Row[], cleanupPending?: boolean, type?: string, transportLimited?: boolean}} Projection
- * @typedef {{id: string, op: string}} Request
+ * @typedef {{id: string, op: "roster.get"}} Request
  * @typedef {import("./wire").Outbound & {_rosterRev?: number}} Viewer
  * @typedef {ReturnType<typeof prepareText>} Payload
  * @typedef {Map<string, string>} Rows

@@ -294,3 +294,69 @@ test("label, absolute workspace and rename validators agree on controls while ke
     }
   }
 })
+
+const { respond, failure, dataBudget } = require("../relay/api/replies.js")
+
+function wireReplies() {
+  const messages = []
+  const socket = { readyState: 1, bufferedAmount: 0, send: body => messages.push(JSON.parse(body)) }
+  return { socket, messages }
+}
+
+test("the relay encodes each operation and accounts for the exact UTF-8 response envelope", () => {
+  for (const [op, , sample] of roundTrips) {
+    const { socket, messages } = wireReplies()
+    const ref = { op, id: "test_01" }
+    const data = op === "sessions.get" ? { ...sample, session: { ...row, name: "会话📄" } } : sample
+    const expected = { type: "result", ...ref, ok: true, data }
+    const bytes = Buffer.byteLength(JSON.stringify(expected))
+    const config = { viewerMaxBufferBytes: bytes }
+    assert.equal(dataBudget(ref, config), Buffer.byteLength(JSON.stringify(data)), op)
+    assert.equal(respond(socket, ref, config, data), true, op)
+    assert.deepEqual(messages, [expected], op)
+  }
+})
+
+test("an invalid or unserializable result produces one correlated failure without suggesting a replay of a write", () => {
+  const { socket, messages } = wireReplies()
+  const write = { id: "apply", op: "inbox.dismiss" }
+  const read = { id: "get", op: "roster.get" }
+  const circular = {}
+  circular.self = circular
+  assert.equal(respond(socket, write, {}, { changed: true }), false)
+  assert.equal(respond(socket, read, {}, { ...roster, devices: [{ id: "pc", online: true, extra: circular }] }), false)
+  assert.equal(messages.length, 2)
+  assert.ok(browser.isMutationResult(messages[0]))
+  assert.deepEqual(messages[0], failure(write, "result_unknown"))
+  assert.equal(messages[0].error.retryable, false)
+  assert.ok(browser.isResultFrame(messages[1]))
+  assert.deepEqual(messages[1], failure(read, "server_error"))
+})
+
+test("oversized replies distinguish saved changes, preview updates and normal reads", () => {
+  const { socket, messages } = wireReplies()
+  const write = { id: "apply", op: "inbox.read" }
+  const read = { id: "get", op: "roster.get" }
+  const preview = { id: "preview", op: "sessions.preview" }
+  const config = { viewerMaxBufferBytes: 300 }
+  const data = { accountId: "admin", roomId: "room", deviceId: "pc", key: "订".repeat(100),
+    at: 1, receiptId: "a".repeat(32), changed: true }
+  assert.equal(respond(socket, write, config, data), false)
+  assert.equal(respond(socket, read, config, { ...roster, devices: [{ id: "pc", online: true, name: "订".repeat(100) }] }), false)
+  const session = { id: "room", messages: [{ id: "m", role: "user", text: "订".repeat(100) }] }
+  assert.equal(respond(socket, preview, config, { deviceId: "pc", sessionId: "room", state: "ready", session }, "update"), false)
+  assert.deepEqual(messages, [failure(write, "already_applied"), failure(read, "payload_too_large"),
+    { ...failure(preview, "payload_too_large"), type: "update" }])
+  assert.equal(messages[0].error.retryable, false)
+  assert.ok(browser.isUpdateFrame(messages[2]))
+})
+
+test("only known string error codes and bounded retry delays reach the viewer", () => {
+  const ref = { id: "get", op: "roster.get" }
+  assert.deepEqual(failure(ref, ["busy"]), failure(ref, "internal"))
+  assert.deepEqual(failure(ref, "unknown_host_code"), failure(ref, "internal"))
+  assert.equal(failure(ref, "busy", 0.3).error.retryAfterMs, 1)
+  assert.equal(failure(ref, "busy", 80000).error.retryAfterMs, 60000)
+  assert.equal(failure(ref, "busy", Infinity).error.retryAfterMs, undefined)
+  assert.equal(failure(ref, "result_unknown", 100).error.retryAfterMs, undefined)
+})

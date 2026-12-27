@@ -2,12 +2,19 @@
 
 const { isQueryOp, isMutationOp, requestId, isResultFrame, isMutationResult, isUpdateFrame } = require("./contract.mjs");
 const { errors } = require("../protocol.json");
-const { errorFrame, send } = require("../wire");
+const { DEFAULT_CONFIG } = require("../config");
+const { errorFrame, prepareText, send, sendPrepared } = require("../wire");
 
-// A valid v5 reference can always receive a correlated failure. For
-// unrecognized operation names or untrusted IDs emit a protocol error
-// without reflecting arbitrary text into the response.
+/**
+ * @import { QueryOp, MutationOp, QueryError } from "./contract.mjs"
+ * @import { Outbound, WireLimits } from "../wire"
+ * @typedef {{ id: string, op: QueryOp | MutationOp }} Reference
+ * @typedef {{ id?: unknown, op?: unknown } | null | undefined} Incoming
+ * @typedef {"result" | "update"} ReplyType
+ */
+
 class ReadFailure extends Error {
+  /** @param {string} code @param {number} [retryAfterMs] */
   constructor(code, retryAfterMs) {
     super(code);
     this.code = code;
@@ -15,42 +22,77 @@ class ReadFailure extends Error {
   }
 }
 
+// For unrecognized operations or untrusted IDs emit a protocol error
+// without reflecting arbitrary text into the response.
+/** @param {Incoming} frame @returns {frame is Reference} */
 function validReference(frame) {
-  return (isQueryOp(frame?.op) || isMutationOp(frame?.op)) && requestId.is(frame.id);
+  return !!frame && (isQueryOp(frame.op) || isMutationOp(frame.op)) && requestId.is(frame.id);
 }
+
+/** @param {Reference} ref @param {string} code @param {number} [retryAfterMs]
+ * @returns {Reference & { type: "result", ok: false, error: QueryError }}
+ */
 function failure({ id, op }, code, retryAfterMs) {
-  const def = Object.hasOwn(errors, code) ? errors[code] : errors.internal;
+  /** @type {Readonly<Record<string, {message: string, retryable: boolean}>>} */
+  const table = errors;
+  const safe = typeof code === "string" && Object.hasOwn(table, code) ? code : "internal";
+  const def = table[safe];
   return {
     type: "result", id, op, ok: false,
     error: {
-      code: Object.hasOwn(errors, code) ? code : "internal", message: def.message, retryable: def.retryable,
-      ...(def.retryable && Number.isFinite(retryAfterMs) && retryAfterMs > 0
+      code: safe, message: def.message, retryable: def.retryable,
+      ...(def.retryable && typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs) && retryAfterMs > 0
         ? { retryAfterMs: Math.min(60000, Math.ceil(retryAfterMs)) } : {}),
     },
   };
 }
+
+/** @param {Outbound} socket @param {Incoming} ref @param {WireLimits} config @param {string} code @param {number} [retryAfterMs] */
 function refuse(socket, ref, config, code, retryAfterMs) {
   const response = validReference(ref) ? failure(ref, code, retryAfterMs) :
-    errorFrame(code, undefined, requestId.is(ref?.id) ? { id: ref.id } : undefined);
+    errorFrame(code, undefined, ref && requestId.is(ref.id) ? { id: ref.id } : undefined);
   return send(socket, response, config);
 }
+
+/** @param {Reference} ref @param {unknown} data @param {ReplyType} [type] */
 function success({ id, op }, data, type = "result") {
   return { type, id, op, ok: true, data };
 }
+
+/** @param {Reference} ref @param {WireLimits} config */
 function dataBudget(ref, config) {
   // Account for the entire envelope including the actual request ID.
   const envelope = Buffer.byteLength(JSON.stringify(success(ref, null))) - 4;
-  return (config.viewerMaxBufferBytes || Infinity) - envelope;
+  return (config.viewerMaxBufferBytes || DEFAULT_CONFIG.viewerMaxBufferBytes) - envelope;
 }
-function respond(socket, ref, config, data, type = "result") {
-  const frame = success(ref, data, type);
-  const valid = type === "result" ? isResultFrame(frame) || isMutationResult(frame) : isUpdateFrame(frame);
-  if (!valid) return send(socket, { ...failure(ref, "server_error"), type }, config);
-  const body = JSON.stringify(frame);
-  if (config.viewerMaxBufferBytes && Buffer.byteLength(body) > config.viewerMaxBufferBytes) {
-    return send(socket, { ...failure(ref, isMutationOp(ref.op) ? "already_applied" : "payload_too_large"), type }, config);
+
+/** @param {ReturnType<typeof success>} frame */
+function encode(frame) {
+  try {
+    const valid = frame.type === "result" ? isResultFrame(frame) || isMutationResult(frame) : isUpdateFrame(frame);
+    return valid ? prepareText(JSON.stringify(frame)) : null;
+  } catch {
+    // Capability-specific row extensions can still fail serialization.
+    return null;
   }
-  return send(socket, body, config);
+}
+
+/**
+ * Only a successful data delivery establishes a live subscription. Sending
+ * a fallback error retires that reader, even when the error itself fits.
+ * @param {Outbound} socket @param {Reference} ref @param {WireLimits} config @param {unknown} data @param {ReplyType} [type]
+ */
+function respond(socket, ref, config, data, type = "result") {
+  const payload = encode(success(ref, data, type));
+  if (payload && payload.bytes <= (config.viewerMaxBufferBytes || DEFAULT_CONFIG.viewerMaxBufferBytes)) {
+    return sendPrepared(socket, payload, config);
+  }
+  // A malformed receipt cannot establish whether a write committed.
+  const code = isMutationOp(ref.op)
+    ? (payload ? "already_applied" : "result_unknown")
+    : (payload ? "payload_too_large" : "server_error");
+  send(socket, { ...failure(ref, code), type }, config);
+  return false;
 }
 
 module.exports = { ReadFailure, validReference, failure, refuse, success, dataBudget, respond };

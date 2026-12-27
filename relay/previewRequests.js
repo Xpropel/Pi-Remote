@@ -28,6 +28,8 @@ function publish(viewer, config, code, session) {
     watch.started = true;
     watch.code = code;
     watch.state = data.state;
+  } else {
+    viewer._dataQueries?.cancel(ref);
   }
 }
 

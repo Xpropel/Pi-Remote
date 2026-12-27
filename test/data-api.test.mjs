@@ -198,3 +198,20 @@ test("scheduled messages bind every read, write and receipt to one copy of a ses
   assert.equal((await phone.mutate("schedules.create", body, options)).data.state, "retired")
   assert.equal(app.relay.schedule.store.armedCount(target.ifAccountId), 0)
 })
+
+test("a failed controller snapshot does not subscribe a reader to later directory updates", async t => {
+  const { relay, connect } = await fixture(t)
+  const viewer = await connect(["viewer.controllers"])
+  const [peer] = relay.rooms.viewers
+  const original = relay.cfg.viewerMaxBufferBytes
+  relay.cfg.viewerMaxBufferBytes = 300
+  const target = { ifAccountId: viewer.auth.accountId }
+  const response = await viewer.request("controllers.watch", target, "directory")
+  assert.equal(response.error.code, "payload_too_large")
+  assert.equal(peer._dataQueries.pending.size, 0)
+  assert.equal(peer._dataQueries.directory, null)
+  relay.cfg.viewerMaxBufferBytes = original
+  const data = await viewer.call("controllers.watch", target, "fresh")
+  assert.equal(data.accountId, target.ifAccountId)
+  assert.equal(peer._dataQueries.pending.size, 1)
+})
