@@ -4072,6 +4072,8 @@ export const KO: Record<string, string> = {
   "Retry key sign-in": "키 로그인 다시 시도",
   "Current permissions": "현재 권한",
   "Proposed permissions": "변경 후 권한",
+  "Project changes · {0}": "프로젝트 변경 · {0}",
+  "Undo": "실행 취소",
   "Set up projects": "프로젝트 설정",
   "Requested by": "요청자",
   "Device setup command": "기기 등록 명령어",

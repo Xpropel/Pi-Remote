@@ -603,7 +603,9 @@
 .pt-retained > * { flex-shrink: 0; }
 .pt-invite-count { flex-wrap: wrap; gap: 4px 8px; }
 .pt-invite-count button { min-height: 44px; }
-.pt-invite-grant { padding: 8px 10px; border-radius: 10px; background: var(--pt-tint); }
+.pt-invite-grant { flex-shrink: 0; padding: 8px 10px; border-radius: 10px; background: var(--pt-tint); }
+.pt-invite-grant .pt-link { flex-shrink: 0; max-width: 42%; min-width: 44px; min-height: 44px; }
+.pt-grant-pages:focus-visible { outline: 2px solid var(--pt-brand); outline-offset: 1px; }
 .pt-owner-list input { accent-color: var(--pt-brand); width: 17px; height: 17px; flex-shrink: 0; }
 .pt-owner-list span { display: grid; gap: 3px; min-width: 0; }
 /* Leave the action row outside the scrollable choices. With a keyboard

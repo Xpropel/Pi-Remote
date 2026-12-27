@@ -4072,6 +4072,8 @@ export const JA: Record<string, string> = {
   "Retry key sign-in": "鍵でのログインを再試行",
   "Current permissions": "現在の権限",
   "Proposed permissions": "変更後の権限",
+  "Project changes · {0}": "変更するプロジェクト · {0}",
+  "Undo": "元に戻す",
   "Set up projects": "プロジェクトを設定",
   "Requested by": "申請者",
   "Device setup command": "端末の登録コマンド",

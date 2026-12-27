@@ -4072,6 +4072,8 @@ export const ES: Record<string, string> = {
   "Retry key sign-in": "Reintentar el acceso con clave",
   "Current permissions": "Permisos actuales",
   "Proposed permissions": "Permisos propuestos",
+  "Project changes · {0}": "Cambios en proyectos · {0}",
+  "Undo": "Deshacer",
   "Set up projects": "Configurar proyectos",
   "Requested by": "Solicitante",
   "Device setup command": "Comando de registro del dispositivo",

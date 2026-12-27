@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type RefObject } from "react"
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type RefObject } from "react"
 import { ArrowUpToLine, ChevronRight, Monitor, Plus, UserRound, UsersRound } from "lucide-react"
 import { t, tpl } from "@/i18n/index"
 import {
@@ -314,6 +314,32 @@ const Grant = memo(function Grant({ project, bits, disabled, change }: {
   )
 })
 
+// Keep the full proposal independent of the current search or page. A
+// change to the administrator's key need not redraw every permission list.
+const GrantReview = memo(function GrantReview({ rows, locked, undo }: {
+  rows: GrantEdit[]; locked: boolean; undo: (project: GrantEdit) => void
+}) {
+  const list = useRef<HTMLDivElement>(null)
+  return (
+    <div className="pt-stack compact pt-grant-pages" ref={list} role="region" aria-label={t("Proposed permissions")} tabIndex={0}>
+      {rows.map(p => (
+        <div key={p.id} className="pt-invite-grant">
+          <div className="pt-row">
+            <strong><bdi>{p.device}</bdi> · <bdi>{p.name}</bdi></strong>
+            <button type="button" className="pt-link" disabled={locked}
+              aria-label={t("Undo") + " " + p.device + " · " + p.name} onClick={() => {
+                list.current?.focus({ preventScroll: true })
+                undo(p)
+              }}>{t("Undo")}</button>
+          </div>
+          <p>{t("Current permissions")} · {permissionList(p.before)}</p>
+          <p className="pt-proposed">{t("Proposed permissions")} · {permissionList(p.bits)}</p>
+        </div>
+      ))}
+    </div>
+  )
+})
+
 function Editor({ client, draft, self, version, entries, channel, scope, close, completed, read }: {
   client: TeamClient; draft: Draft; self: Self; version?: number; entries?: Entry[]; channel: Channel; read: DirectoryRead
   scope?: Granted; close: () => void; completed: (ticket?: Ticket) => void
@@ -370,7 +396,7 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
   const lastAdmin = member?.role === "admin" && member.activated && member.active && draft.administrators === 1
   const unavailable = !read.verified || read.pending || !!read.error ||
     (needsGrants && (grants.generation !== channel.workload || !!grants.error))
-  const changed = Object.values(changes)
+  const changed = useMemo(() => Object.values(changes), [changes])
   const edited = accountChange || !!changed.length
   const registration = action.type === "register"
   const proofRequired = client.requireAdminProof || action.type === "replace"
@@ -385,6 +411,12 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
       return next
     })
   }, [])
+  const undo = useCallback((item: GrantEdit) => {
+    change(item, () => item.before)
+    setProof("")
+    setError(undefined)
+    if (changed.length === 1 && !accountChange) setReviewed(undefined)
+  }, [accountChange, change, changed.length])
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (busy || conflict || unavailable || error?.privateText || (edit && !edited)) return
@@ -472,9 +504,12 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
   }
   return (
     <Dialog title={review ? t("Review changes") : title} close={close} busy={busy}
-      className={edit && !review ? "pt-choice-dialog" : undefined}>
+      className={edit ? "pt-choice-dialog" : undefined}>
       <form className="pt-stack" onSubmit={e => void submit(e)} autoComplete="off">
-        {member && <strong><bdi>{member.name}</bdi> · {memberStatus(member)}</strong>}
+        {member && <div className="pt-row pt-invite-count">
+          <strong><bdi>{member.name}</bdi> · {memberStatus(member)}</strong>
+          {active && !scope && !!changed.length && <small role="status">{tpl`Project changes · ${changed.length}`}</small>}
+        </div>}
         {project && <strong><bdi>{project.device}</bdi> · <bdi>{project.name}</bdi></strong>}
         {project && <small className="pt-request-id">{t("Project ID")} <code>{project.id}</code></small>}
         {registration && <label className="pt-field">{t("Device name")}
@@ -533,13 +568,7 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
           <>
             {accountChange && <p>{active ? roleLabel(role) : t("Disabled")}</p>}
             {!active && <small>{t("Disabling clears the member’s administrator role and project permissions.")}</small>}
-            {active && changed.map(p => (
-              <div key={p.id}>
-                <strong><bdi>{p.device}</bdi> · <bdi>{p.name}</bdi></strong>
-                <p>{t("Current permissions")} · {permissionList(p.before)}</p>
-                <p className="pt-proposed">{t("Proposed permissions")} · {permissionList(p.bits)}</p>
-              </div>
-            ))}
+            {active && !!changed.length && <GrantReview rows={changed} locked={!!(busy || conflict || unavailable)} undo={undo} />}
             {active && <small>{t("Other projects keep their current permissions.")}</small>}
             {(!active || changed.some(p => !p.bits && p.owner?.id === member?.id)) &&
               <small>{t("The member stops being the owner of any project they can no longer access.")}</small>}
@@ -579,7 +608,7 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
           <small>{t("This includes work the member approved for others. A stop request cannot undo work already performed.")}</small>
         </div>}
         {refreshError && <button type="button" className="pt-link" onClick={channel.refresh}>{refreshError} · {t("Retry")}</button>}
-        {proofRequired && !conflict && !refreshError && !grants.error && (!edit || review) && <KeyField label={t("Your member key")} value={proof} onChange={setProof} />}
+        {proofRequired && !conflict && !refreshError && !grants.error && (!edit || review) && <KeyField key={changed.length} label={t("Your member key")} value={proof} onChange={setProof} />}
         {conflict ? <Problem problem={{ message: conflictMessage, requestId: error?.requestId }} />
           : error && <Problem problem={error} />}
         {review && workChanged && !accessChanged && (
