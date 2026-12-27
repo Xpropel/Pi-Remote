@@ -78,7 +78,17 @@ if [ "$FAULT" = unit-copy ] && [ "$1" = -p ] && [ "$2" = "$PI_REMOTE_UNIT_FILE" 
   printf incomplete >"$3"
   exit 1
 fi
+if [ "$FAULT" = restore-copy ] && [ "$1" = -a ] && [ "$2" = relay.cur/. ]; then
+  printf incomplete >"$3/partial"
+  exit 1
+fi
 exec /bin/cp "$@"`);
+  tool("install", `
+if [ "$FAULT" = restore-unit ] && [ "\${3##*/}" = .previous-service ]; then
+  printf incomplete >"$4"
+  exit 1
+fi
+exec /usr/bin/install "$@"`);
   tool("sleep", 'exit 0');
   tool("systemctl", `
 echo "systemctl $*" >>"$CALLS"
@@ -90,7 +100,7 @@ case "$1" in
       elif [ "\${FAULT:-}" = rollback-verify ]; then printf '{"ok":false,"proto":4}' >"$HEALTH"
       else printf '{"ok":true,"proto":4}' >"$HEALTH"
       fi
-    elif [ "\${FAULT:-}" = restart ]; then exit 1
+    elif [ "\${FAULT:-}" = restart ] || [[ "$FAULT" = restore-* ]]; then exit 1
     elif [ "\${FAULT:-}" = verify ]; then printf '{"ok":true,"proto":4}' >"$HEALTH"
     else
       cd "$PI_REMOTE_APP_DIR"
@@ -334,6 +344,23 @@ for (const unitSaved of [false, true]) {
     assert.equal(fs.existsSync(join(h.app, "relay/api/obsolete.js")), false);
     const rollback = h.run(false, { rollback: true });
     assert.equal(rollback.status, 0, rollback.output);
+    h.original();
+  });
+}
+
+for (const fault of ["restore-copy", "restore-unit"]) {
+  test("a failed automatic recovery preserves its source and clears partial staging files: " + fault, { skip: !linux }, t => {
+    const h = lab(t);
+    const result = h.run(false, { fault });
+    assert.notEqual(result.status, 0);
+    assert.match(result.output, /Automatic rollback needs attention/);
+    assert.doesNotMatch(result.output, /DONE/);
+    assert.equal(h.read(join(h.app, "relay.cur/server.js")), "previous");
+    assert.equal(h.read(join(h.app, "relay.cur/.previous-service")), "[Service]\nDescription=previous\n");
+    assert.deepEqual(fs.readdirSync(h.app).filter(name => /^\.relay-(stage|restore)\./.test(name)), []);
+    assert.deepEqual(fs.readdirSync(dirname(h.unit)).filter(name => name.startsWith("pi-remote.service.")), []);
+    const retry = h.run(false, { rollback: true });
+    assert.equal(retry.status, 0, retry.output);
     h.original();
   });
 }

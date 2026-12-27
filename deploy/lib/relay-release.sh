@@ -291,14 +291,11 @@ restore_release() {
   local src=relay.prev manual=0
   if [ -d relay.cur ]; then src=relay.cur; fi
   check_recovery_copy "$src"
-  local candidate
+  staging=$(mktemp -d "$app/.relay-restore.XXXXXXXX")
+  local candidate=$staging/relay
+  mkdir "$candidate"
   if [ "$action" = rollback ] && [ "$src" = relay.prev ] && [ -d relay ]; then
     manual=1
-    staging=$(mktemp -d "$app/.relay-restore.XXXXXXXX")
-    candidate=$staging/relay
-    mkdir "$candidate"
-  else
-    candidate=$(mktemp -d "$app/.relay-restore.XXXXXXXX")
   fi
   cp -a "$src/." "$candidate/"
   if [ "$manual" = 1 ]; then
@@ -341,20 +338,26 @@ restore_release() {
   echo "OK data_accounts_kept"
 }
 
+clear_staging() {
+  if [ -n "$unit_temp" ]; then rm -f "$unit_temp"; unit_temp=; fi
+  if [ -n "$staging" ]; then rm -rf "$staging"; staging=; fi
+}
+
 finish() {
   local status=$?
   trap - EXIT INT TERM HUP
   set +e
-  if [ -n "$unit_temp" ]; then rm -f "$unit_temp"; fi
+  clear_staging
   if [ -n "$upload" ]; then rm -f "$upload"; fi
-  if [ -n "$staging" ]; then rm -rf "$staging"; fi
   if [ "$status" != 0 ] && [ "$restore_on_failure" = 1 ]; then
     if [ "$action" = rollback ]; then
       echo "Rollback failed. Restoring the previously running relay."
     else
       echo "Deploy failed. Automatically rolling back to the previous relay."
     fi
-    ( set -e; restore_release )
+    # The outer EXIT trap is already running. A failed recovery needs
+    # its own cleanup without starting another rollback.
+    ( set -e; trap 'set +e; clear_staging' EXIT; restore_release )
     if [ "$?" = 0 ]; then
       if [ "$action" = rollback ]; then
         echo "Restored the relay that was running before the rollback attempt."
