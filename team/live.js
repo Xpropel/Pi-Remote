@@ -109,8 +109,11 @@ class TeamLive {
       "[team] Pending worker disconnects have been resolved.");
     this.tick = setInterval(() => {
       let expired;
-      try { expired = store.expire({ collectMissed: this.viewers.size > 0 }); }
-      catch (error) {
+      try {
+        // Directory subscribers need only the workload count.
+        const collectAffected = this.viewers.values().some(peer => peer.watchId && !peer.administration);
+        expired = store.expire({ collectAffected });
+      } catch (error) {
         // Retry a rolled-back SQLite sweep next tick. Credentials and
         // dispatch check deadlines independently of this maintenance.
         if (error?.code !== "ERR_SQLITE_ERROR" || store.db.db.isTransaction) return this.disconnectAll();
@@ -119,8 +122,8 @@ class TeamLive {
         reportExpiry(!expired);
         if (expired) {
           if (expired.invitations) this.admin("directory");
-          else if (expired.missed.length) this.admin("workload");
-          this.affected(expired.missed);
+          else if (expired.missed) this.admin("workload");
+          this.affected(expired.affected);
         }
         for (const project of this.interruptions.keys()) this.recoverTurn(project);
         reportDisconnects(this.interruptions.size > 0);

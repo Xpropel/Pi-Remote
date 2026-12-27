@@ -353,27 +353,28 @@ class TeamStore extends Projects {
       this.db.run(`UPDATE jobs INDEXED BY active_page SET state='interrupted',issue='server_restart'
         WHERE state IN ('queued','approval','running') AND state='running'`);
       this.db.run("DELETE FROM logins");
-      this.expire({ collectMissed: false });
+      this.expire({ collectAffected: false });
     });
   }
-  expire({ collectMissed = true } = {}) {
+  expire({ collectAffected = true } = {}) {
     // The timer publishes one notification batch. If an audit write fails,
     // retry every transition together, including directory expirations.
     const apply = () => {
       const now = Date.now(), cutoff = now - MISSED_AFTER;
       const invitations = this.db.run("DELETE FROM invitations WHERE expires<=?", now).changes;
       this.db.run("DELETE FROM member_claims WHERE expires<=?", now);
-      // Only live viewers need the original authors and review states.
-      // A restart can have a large backlog and no recipients. Keep it in
-      // SQLite, recording each target before changing the indexed state.
-      const source = `FROM jobs INDEXED BY due_jobs WHERE ${missedWhere} ORDER BY due,seq`;
-      const missed = collectMissed ? this.db.all("SELECT id,project,member,state " + source, cutoff) : [];
-      if (!collectMissed || missed.length) {
-        const audited = this.db.run(`INSERT INTO audit(created,action,target,version,request_id)
-          SELECT ?,'missed',id,(SELECT version FROM team),? ${source}`, now, this.db.requestId ?? null, cutoff);
-        if (audited.changes) this.db.run(`UPDATE jobs SET state='missed' WHERE ${missedWhere}`, cutoff);
-      }
-      return { invitations, missed };
+      // Notify once per author and review state in each project. Keep task
+      // IDs in SQLite, recording every target before changing its state.
+      const source = `FROM jobs INDEXED BY due_jobs WHERE ${missedWhere}`;
+      const missed = this.db.run(
+        `INSERT INTO audit(created,action,target,version,request_id)
+          SELECT ?,'missed',id,(SELECT version FROM team),? ${source} ORDER BY due,seq`,
+        now, this.db.requestId ?? null, cutoff,
+      ).changes;
+      const affected = missed && collectAffected
+        ? this.db.all("SELECT DISTINCT project,member,state " + source, cutoff) : [];
+      if (missed) this.db.run(`UPDATE jobs SET state='missed' WHERE ${missedWhere}`, cutoff);
+      return { invitations, missed, affected };
     };
     return this.db.db.isTransaction ? apply() : this.db.write(apply);
   }

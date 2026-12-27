@@ -387,13 +387,15 @@ test("scheduler compares indexed immediate and timed queue heads with a stable s
   assert.equal(store.candidate(host).id, immediate.id);
   db.run("UPDATE jobs SET due=? WHERE id=?", time - 15 * 60_000, timed.id);
   const before = store.members(owner).items[0].impact;
-  assert.deepEqual(store.expire().missed.map(row => row.id), [timed.id]);
+  const expired = store.expire();
+  assert.equal(expired.missed, 1);
+  assert.deepEqual(expired.affected.map(row => ({ ...row })), [{ project: p.id, member: owner.id, state: "queued" }]);
   const after = store.members(owner).items[0].impact;
   assert.equal(after.revision, before.revision + 1);
   assert.equal(after.queued, before.queued - 1);
   assert.equal(store.task(owner, timed.id).state, "missed");
-  assert.deepEqual(store.expire().missed, []);
-  assert.equal(store.auditPage(owner).items.filter(row => row.action === "missed").length, 1);
+  assert.deepEqual(store.expire(), { invitations: 0, missed: 0, affected: [] });
+  assert.deepEqual(store.auditPage(owner).items.filter(row => row.action === "missed").map(row => row.target), [timed.id]);
 });
 
 test("restart expires overdue work in SQLite and commits exactly one audit entry per missed request", async t => {
@@ -449,10 +451,16 @@ test("restart expires overdue work in SQLite and commits exactly one audit entry
   const expiry = t.mock.method(TeamStore.prototype, "expire");
   now++;
   t.mock.timers.tick(1000);
-  assert.deepEqual(expiry.mock.calls[0].result.missed, []);
+  assert.deepEqual(expiry.mock.calls[0].result, { invitations: 0, missed: 2, affected: [] });
   for (const [index, job] of waiting.entries()) {
     assert.equal((await f.owner.call("tasks/" + job.id)).state, index % 3 ? job.state : "missed");
   }
+  const admin = await f.connect(f.owner.session);
+  await admin.watch(null, null, { administration: true });
+  now += 120_000;
+  t.mock.timers.tick(1000);
+  assert.deepEqual(expiry.mock.calls.at(-1).result, { invitations: 0, missed: 2, affected: [] });
+  assert.equal((await admin.wait("change")).resource, "workload");
 });
 
 test("concurrent backups publish exactly one fully verified copy and never attach existing journals", async t => {

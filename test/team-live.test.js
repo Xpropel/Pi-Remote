@@ -819,14 +819,23 @@ test("expiring scheduled reviews refreshes only home pages with another author's
   const thread = await f.owner.start(project.id, { title: "Schedule" });
   const reviewer = await participant(f, project, "Reviewer", 127);
   const own = await f.connect(f.owner.session), other = await f.connect(reviewer.session);
+  const changes = t.mock.method(TeamLive.prototype, "affected");
   const expire = async authors => {
-    for (const actor of authors) await actor.submit(thread.id, { message: "Timed", due: now + 1000 });
+    const jobs = [];
+    for (const actor of authors) jobs.push(await actor.submit(thread.id, { message: "Timed", due: now + 1000 }));
     for (const peer of [own, other]) {
       await peer.watch();
       peer.frames.length = 0;
     }
     now += 16 * 60000;
     t.mock.timers.tick(1000);
+    const [affected] = changes.mock.calls.at(-1).arguments;
+    const expected = new Set(authors.map(author => author.member.id));
+    assert.equal(affected.length, expected.size);
+    assert.deepEqual(new Set(affected.map(row => row.member)), expected);
+    assert(affected.every(row => row.project === project.id && row.state === "approval" && !("id" in row)));
+    const audit = await f.owner.call("admin/audit");
+    for (const job of jobs) assert.equal(audit.items.filter(row => row.target === job.id && row.action === "missed").length, 1);
     for (const peer of [own, other]) await peer.watch();
     return [own, other].map(peer => peer.frames.map(row => row.resource));
   };
