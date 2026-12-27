@@ -11,52 +11,69 @@ const room = (id: string, online: boolean) => ({
   id, enc: 0, label: id, name: id, online, busy: false, deviceId, accountId: "admin", cwd: "/same/project",
 })
 
+async function liveRooms(page: Page, initial = [room(active, true)]) {
+  const subscriptions: string[] = []
+  const commands: { room: string; text: string }[] = []
+  const devices = [{ ...historyGrant, id: deviceId, name: "Private computer", online: true, platform: "linux" }]
+  let rooms = initial
+  let current: WebSocketRoute
+  let logins = 0
+  const send = (ws: WebSocketRoute, data: object) => ws.send(JSON.stringify(data))
+  await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, ws => {
+    ws.onMessage(raw => {
+      const msg = JSON.parse(String(raw))
+      const id = msg.id
+      if (msg.type === "auth") {
+        logins++
+        current = ws
+        send(ws, { ...viewerHello, boot: "relay" + logins,
+          caps: ["err.v5", "sync.v3", "device.token"], devices, rooms })
+      } else if (msg.type === "query") {
+        send(ws, emptyData(msg))
+      } else if (msg.type === "subscribe") {
+        const found = rooms.find(r => r.id === msg.room)
+        subscriptions.push(msg.room)
+        if (!found) return send(ws, { type: "error", code: "no_room", room: msg.room, id })
+        send(ws, { type: "subscribed", id, room: msg.room, online: found.online, busy: false })
+        send(ws, { type: "snapshot", room: msg.room, rev: "fresh", seq: 0, busy: false, messages: [], truncated: false })
+      } else if (msg.type === "command") {
+        if (msg.args?.cid) commands.push({ room: msg.room, text: msg.args.message })
+        send(ws, { type: "ack", id, room: msg.room, ok: true, data: { disposition: "queued", settings: {}, available: [] } })
+      } else if (msg.type === "ping") send(ws, { type: "pong" })
+    })
+  })
+  await page.goto("/")
+  await page.getByLabel("Viewer token", { exact: true }).fill("local-viewer")
+  await page.getByRole("button", { name: "Connect", exact: true }).click()
+  await expect.poll(() => subscriptions).toEqual([active])
+  await composer(page).fill(draft)
+  await expect.poll(() => page.evaluate(() => localStorage.getItem("pi_remote_drafts_v1"))).toContain(draft)
+  subscriptions.length = 0
+  let rosterRev = 1
+  return {
+    commands,
+    subscriptions,
+    async reconnect(next: typeof rooms, reload: boolean) {
+      rooms = next
+      if (reload) await page.reload()
+      else await current.close()
+      await expect.poll(() => logins, { timeout: 12_000 }).toBe(2)
+    },
+    update(next: typeof rooms) {
+      rooms = next
+      send(current, { type: "update", op: "roster", data: {
+        kind: "snapshot", rosterRev: ++rosterRev, devices, rooms, inbox: [], cleanupPending: false,
+      } })
+    },
+  }
+}
+
 // The browser may authenticate between the two Pi processes. Hold that
 // order explicitly instead of depending on reconnect timers or machine load.
 for (const action of ["wait", "reload", "offline", "choose another"] as const) {
   test("the selected Pi rejoins last after a relay restart — " + action, async ({ page }) => {
-    const subscriptions: string[] = []
-    const commands: { room: string; text: string }[] = []
-    const devices = [{ ...historyGrant, id: deviceId, name: "Private computer", online: true, platform: "linux" }]
-    const both = [room(peer, true), room(active, true)]
-    let rooms = [room(active, true)]
-    let current: WebSocketRoute
-    let logins = 0
-    const send = (ws: WebSocketRoute, data: object) => ws.send(JSON.stringify(data))
-    await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, ws => {
-      ws.onMessage(raw => {
-        const msg = JSON.parse(String(raw))
-        const id = msg.id
-        if (msg.type === "auth") {
-          logins++
-          current = ws
-          send(ws, { ...viewerHello, boot: "relay" + logins,
-            caps: ["err.v5", "sync.v3", "device.token"], devices, rooms })
-        } else if (msg.type === "query") {
-          send(ws, emptyData(msg))
-        } else if (msg.type === "subscribe") {
-          const found = rooms.find(r => r.id === msg.room)
-          subscriptions.push(msg.room)
-          if (!found) return send(ws, { type: "error", code: "no_room", room: msg.room, id })
-          send(ws, { type: "subscribed", id, room: msg.room, online: found.online, busy: false })
-          send(ws, { type: "snapshot", room: msg.room, rev: "fresh", seq: 0, busy: false, messages: [], truncated: false })
-        } else if (msg.type === "command") {
-          if (msg.args?.cid) commands.push({ room: msg.room, text: msg.args.message })
-          send(ws, { type: "ack", id, room: msg.room, ok: true, data: { disposition: "queued", settings: {}, available: [] } })
-        } else if (msg.type === "ping") send(ws, { type: "pong" })
-      })
-    })
-    await page.goto("/")
-    await page.getByLabel("Viewer token", { exact: true }).fill("local-viewer")
-    await page.getByRole("button", { name: "Connect", exact: true }).click()
-    await expect.poll(() => subscriptions).toEqual([active])
-    await composer(page).fill(draft)
-    await expect.poll(() => page.evaluate(() => localStorage.getItem("pi_remote_drafts_v1"))).toContain(draft)
-    subscriptions.length = 0
-    rooms = action === "offline" ? [room(peer, true), room(active, false)] : [room(peer, true)]
-    if (action === "reload") await page.reload()
-    else await current!.close()
-    await expect.poll(() => logins, { timeout: 12_000 }).toBe(2)
+    const { commands, subscriptions, update, reconnect } = await liveRooms(page)
+    await reconnect(action === "offline" ? [room(peer, true), room(active, false)] : [room(peer, true)], action === "reload")
     const other = page.locator('[data-pi-row-key="' + peer + '"]').first()
     await expect(other).toBeVisible()
     await expect.poll(() => chosen(page)).toBe(active)
@@ -68,10 +85,7 @@ for (const action of ["wait", "reload", "offline", "choose another"] as const) {
       await expect(composer(page)).toHaveValue("")
       await composer(page).fill("A different draft")
     }
-    rooms = both
-    send(current!, { type: "update", op: "roster", data: {
-      kind: "snapshot", rosterRev: 2, devices, rooms, inbox: [], cleanupPending: false,
-    } })
+    update([room(peer, true), room(active, true)])
     const target = action === "choose another" ? peer : active
     const text = target === peer ? "A different draft" : draft
     await expect.poll(() => subscriptions.at(-1)).toBe(target)
@@ -83,6 +97,53 @@ for (const action of ["wait", "reload", "offline", "choose another"] as const) {
     await expect.poll(() => commands).toEqual([{ room: target, text }])
   })
 }
+
+for (const scenario of ["two new", "two new in reverse", "already running"] as const) {
+  test("same-project sessions cannot take over an offline draft — " + scenario, async ({ page }) => {
+    const sameProject = [room(peer, true), room("review", true)]
+    const existing = scenario === "already running"
+    const initial = existing ? [room(active, true), room(peer, true)] : [room(active, true)]
+    const { commands, subscriptions, update } = await liveRooms(page, initial)
+    const marker = { ...room("received", true), cwd: "/received" }
+    const candidates = existing ? [room(peer, true)] : scenario === "two new" ? sameProject : sameProject.reverse()
+    update([room(active, false), ...candidates, marker])
+    await expect(page.getByRole("button", { name: "received", exact: true })).toBeVisible()
+    expect(await chosen(page)).toBe(active)
+    await expect(composer(page)).toHaveValue(draft)
+    expect(subscriptions).toEqual([])
+    const notice = page.getByText(existing ? /This session has ended/ : /Multiple online sessions detected/)
+    await expect(notice.first()).toBeVisible()
+    // A later roster can lose one of the candidates. That still is
+    // not a request to transfer the open draft to the one left.
+    const newer = { ...room("refreshed", true), cwd: "/refreshed" }
+    update([room(active, false), room(peer, true), newer])
+    await expect(page.getByRole("button", { name: "refreshed", exact: true })).toBeVisible()
+    expect(await chosen(page)).toBe(active)
+    expect(subscriptions).toEqual([])
+    await savedRow(page, peer).click()
+    await expect.poll(() => chosen(page)).toBe(peer)
+    await expect(notice).toHaveCount(0)
+    await expect(composer(page)).toHaveValue("")
+    update([room(peer, true), room(active, true)])
+    await savedRow(page, active).click()
+    await expect(composer(page)).toHaveValue(draft)
+    expect(commands).toEqual([])
+  })
+}
+
+test("after an ambiguous switch the original session can return and send its own draft", async ({ page }) => {
+  const { commands, subscriptions, update } = await liveRooms(page)
+  update([room(active, false), room(peer, true), room("review", true)])
+  await expect(savedRow(page, "review")).toBeVisible()
+  expect(await chosen(page)).toBe(active)
+  expect(subscriptions).toEqual([])
+  await expect(page.getByText(/Multiple online sessions detected/).first()).toBeVisible()
+  update([room(active, true), room(peer, true), room("review", true)])
+  await expect(page.getByText(/Multiple online sessions detected/)).toHaveCount(0)
+  await expect(composer(page)).toHaveValue(draft)
+  await composer(page).press("Enter")
+  await expect.poll(() => commands).toEqual([{ room: active, text: draft }])
+})
 
 const primary = "ws://127.0.0.1:7191/"
 const alternate = "ws://127.0.0.1:7192/"

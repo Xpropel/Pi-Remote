@@ -196,9 +196,9 @@ describe("9) outbox replay claim distinguishes owner tabs", () => {
 
 describe("10) grow-only registries are capped (including terminalHistoryIds)", () => {
   const src = read("ui/src/relay/useRelay.ts")
-  test("terminalHistoryIds / knownRoomIds / suppressStartedRooms evict oldest over cap", () => {
+  test("terminalHistoryIds and suppressStartedRooms evict oldest and session switches retain no ID registry", () => {
     assert.match(src, /capGrowingSet\(terminalHistoryIdsRef\.current, TERMINAL_HISTORY_IDS_MAX\)/)
-    assert.match(src, /capGrowingSet\(knownRoomIds\.current, KNOWN_ROOM_IDS_MAX\)/)
+    assert.doesNotMatch(src, /knownRoomIds\.current|KNOWN_ROOM_IDS_MAX/)
     assert.match(src, /capGrowingSet\(suppressStartedRoomsRef\.current, SUPPRESSED_STARTED_ROOMS_MAX\)/)
     const ids = new Set(["earliest", "next", "third", "latest"])
     capGrowingSet(ids, 2)

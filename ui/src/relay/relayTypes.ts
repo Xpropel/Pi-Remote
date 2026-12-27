@@ -119,7 +119,6 @@ export const TRANSCRIPT_DELTA_FLUSH_MS = 50
 /** Background tabs throttle timers: flush immediately past this queue size to prevent unbounded memory growth */
 export const TRANSCRIPT_DELTA_MAX_PENDING = 512
 
-export const KNOWN_ROOM_IDS_MAX = 4096
 export const SUPPRESSED_STARTED_ROOMS_MAX = 512
 export const LOCAL_ECHO_CIDS_MAX = 200
 

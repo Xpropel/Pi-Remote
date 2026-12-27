@@ -281,8 +281,7 @@ describe("relayFrameParsers pure frame normalizers", () => {
       cwd: "/p",
       pendingSwitch: false,
       expectedRoomId: "r2",
-      expectedSessionFile: null,
-      knownRoomIds: new Set(["r1"]),
+      previous: [],
     })
     assert.equal(picked?.room.id, "r2")
 
@@ -551,11 +550,28 @@ test("automatic session replacements must come from the original device even whe
   const input = {
     list: [{id:"other",cwd:"/work",deviceId:"other",online:true}],
     deviceId:"original",devices:[],currentRoomId:"old",cwd:"/work",
-    pendingSwitch:false,expectedRoomId:null,expectedSessionFile:null,knownRoomIds:new Set(["old"]),
+    pendingSwitch:false,expectedRoomId:null,previous:[],
   }
   assert.deepEqual(pickAutoSwitchRoom(input),{kind:"none"})
   const next={id:"new",cwd:"/work",deviceId:"original",online:true}
   assert.deepEqual(pickAutoSwitchRoom({...input,list:[...input.list,next]}),{kind:"switch",room:next})
+})
+
+test("automatic session replacement needs one newly live peer or the precise command result", () => {
+  const host = { cwd: "/work", deviceId: "computer", online: true }
+  const next = { ...host, id: "next" }
+  const second = { ...host, id: "second" }
+  const base = { currentRoomId: "active", cwd: "/work", deviceId: "computer", devices: [],
+    list: [next], pendingSwitch: false, expectedRoomId: null, previous: [] }
+  for (const list of [[next, second], [second, next]]) {
+    assert.deepEqual(pickAutoSwitchRoom({ ...base, list }), { kind: "ambiguous" })
+    assert.deepEqual(pickAutoSwitchRoom({ ...base, list, pendingSwitch: true }), { kind: "wait-offline" })
+    assert.deepEqual(pickAutoSwitchRoom({ ...base, list, pendingSwitch: true, expectedRoomId: "next" }), { kind: "switch", room: next })
+  }
+  assert.deepEqual(pickAutoSwitchRoom({ ...base, previous: [next] }), { kind: "existing" })
+  assert.deepEqual(pickAutoSwitchRoom({ ...base, previous: [{ ...next, online: false }] }), { kind: "switch", room: next })
+  assert.deepEqual(pickAutoSwitchRoom({ ...base, pendingSwitch: true }), { kind: "wait-offline" })
+  assert.deepEqual(pickAutoSwitchRoom({ ...base, expectedRoomId: "other" }), { kind: "wait-offline" })
 })
 
 test("interactive shell visibility follows one unambiguous live copy and its protection status", async () => {

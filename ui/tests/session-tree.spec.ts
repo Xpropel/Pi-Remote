@@ -11,7 +11,7 @@ const messages = Array.from({ length: 6 }, (_, index) => ({
 const editor = (page: Page) => page.locator('textarea[data-cw-id="pi-composer-input"]:visible')
 const forkButtons = (page: Page) => page.locator('[data-cw-id="pi-reply-fork"]:visible')
 
-async function open(page: Page, phone: boolean, operation: "browse" | "fork" | "reply" | "clone") {
+async function open(page: Page, phone: boolean, operation: "browse" | "fork" | "reply" | "clone" | "late") {
   await page.setViewportSize(phone ? { width: 320, height: 700 } : { width: 1280, height: 860 })
   await page.addInitScript(id => {
     sessionStorage.setItem("pi_room", id)
@@ -19,6 +19,7 @@ async function open(page: Page, phone: boolean, operation: "browse" | "fork" | "
   }, sessionId)
   const room = { id: sessionId, busy: false, online: true, deviceId: "pc", accountId: "admin", cwd: "/work", name: "Review", enc: 0 }
   const device = { ...historyGrant, id: "pc", name: "Laptop", online: true, platform: "linux" }
+  const subscriptions: string[] = []
   const queries: Record<string, unknown>[] = []
   const writes: { name: string; args: Record<string, unknown> }[] = []
   let release: (() => void) | undefined
@@ -34,6 +35,7 @@ async function open(page: Page, phone: boolean, operation: "browse" | "fork" | "
       } else if (type === "query") {
         send(emptyData(frame))
       } else if (type === "subscribe") {
+        subscriptions.push(frame.room)
         send({ type: "subscribed", id, room: frame.room, online: true, busy: false })
         send({
           type: "snapshot", room: frame.room, rev: "first", seq: 0, busy: false,
@@ -71,7 +73,21 @@ async function open(page: Page, phone: boolean, operation: "browse" | "fork" | "
             return
           }
           const next = { ...room, id: "copy", name: "New branch" }
-          acknowledge({ ok: true, sessionId: next.id, text: "    const task = line\n\n" })
+          const reply = () => acknowledge({ ok: true, sessionId: next.id, text: "    const task = line\n\n" })
+          if (operation === "late") {
+            const unrelated = { ...room, id: "other", name: "Other work" }
+            const update = (rosterRev: number, rooms: typeof room[]) => send({ type: "update", op: "roster", data: {
+              kind: "snapshot", rosterRev, cleanupPending: false, inbox: [], devices: [device], rooms,
+            } })
+            const offline = { ...room, online: false }
+            update(2, [offline, unrelated])
+            release = () => {
+              update(3, [offline, unrelated, next])
+              reply()
+            }
+            return
+          }
+          reply()
           const publish = () => send({ type: "update", op: "roster", data: {
             kind: "snapshot", rosterRev: 2, cleanupPending: false, inbox: [], devices: [device],
             rooms: [{ ...room, online: false }, next],
@@ -93,7 +109,7 @@ async function open(page: Page, phone: boolean, operation: "browse" | "fork" | "
     else await row.click({ button: "right" })
     await page.locator('[data-pi-menu-item="' + item + '"]:visible').click()
   }
-  return { queries, writes, menu, release: () => release?.() }
+  return { subscriptions, queries, writes, menu, release: () => release?.() }
 }
 
 for (const phone of [false, true]) {
@@ -194,6 +210,35 @@ for (const latest of [false, true]) {
     await expect(editor(page)).toHaveValue("")
   })
 }
+
+test("a late fork reply chooses its own target even if a same-project session came online first", async ({ page }) => {
+  const host = await open(page, false, "late")
+  await forkButtons(page).first().click()
+  const row = (id: string) => page.locator('[data-pi-row-key="' + id + '"]:visible').first()
+  await expect(row("other")).toBeVisible()
+  expect(host.subscriptions).toEqual([sessionId])
+  expect(await page.evaluate(() => sessionStorage.getItem("pi_room"))).toBe(sessionId)
+  host.release()
+  await expect(row("copy")).toBeVisible()
+  await expect.poll(() => host.subscriptions).toEqual([sessionId, "copy"])
+  await expect(forkButtons(page)).toHaveCount(1)
+  expect(host.writes).toHaveLength(1)
+})
+
+test("selecting a different room while a fork is pending retires the late reply", async ({ page }) => {
+  const host = await open(page, false, "late")
+  await forkButtons(page).first().click()
+  await page.locator('[data-pi-row-key="other"]:visible').first().click()
+  await expect.poll(() => host.subscriptions).toEqual([sessionId, "other"])
+  await expect(forkButtons(page)).toHaveCount(1)
+  await editor(page).fill("New work belongs to the chosen session")
+  host.release()
+  await expect(page.locator('[data-pi-row-key="copy"]:visible').first()).toBeVisible()
+  expect(host.subscriptions).toEqual([sessionId, "other"])
+  expect(await page.evaluate(() => sessionStorage.getItem("pi_room"))).toBe("other")
+  await expect(editor(page)).toHaveValue("New work belongs to the chosen session")
+  expect(host.writes).toHaveLength(1)
+})
 
 test("cloning locks the version at dialog open and a changed version cannot be confirmed twice", async ({ page }) => {
   const host = await open(page, false, "clone")

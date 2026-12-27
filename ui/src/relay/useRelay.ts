@@ -161,7 +161,6 @@ import { watchRelayHeartbeat } from "./heartbeat"
 import {
   DELIVERY_CONFIRM_TIMEOUT_COPY,
   FINAL_FRAME_FAILED_COPY,
-  KNOWN_ROOM_IDS_MAX,
   LOCAL_ECHO_CIDS_MAX,
   MESSAGE_START_DEDUPE_MS,
   OUTBOX_REQUEUE_CODES,
@@ -259,6 +258,7 @@ type Notice = { text: string; tone: "warn" | "bad"; codes?: NoticeCode[]; scope?
 export type TurnEnd = { seq: number; at: number; roomId: string; error: boolean }
 
 const TERMINAL_HISTORY_IDS_MAX = TOOL_END_META_MAX
+const ROOM_CHOICE_SCOPE = "room-choice"
 
 /** Whether the last assistant message at turn end failed: true if error or errorMessage is present. */
 export function lastAssistantFailed(items: Transcript["items"]): boolean {
@@ -669,8 +669,6 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
   const resyncAtRef = useRef(0)
   const resyncTimerRef = useRef<number | null>(null)
 
-  /** Room IDs already seen (distinguishes genuinely new rooms when multiple rooms share a cwd) */
-  const knownRoomIds = useRef<Set<string>>(new Set())
   const busyRef = useRef(false)
   /** Local turn completion emitter: fires only on real busy true->false; abort/disconnect do not count. */
   const turnSeqRef = useRef(0)
@@ -892,8 +890,6 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
   const subscribeRef = useRef<(id: string, force?: boolean) => void>(() => {})
   const completeRoomSwitch = useCallback(
     (switched: RoomInfo) => {
-      knownRoomIds.current.add(switched.id)
-      capGrowingSet(knownRoomIds.current, KNOWN_ROOM_IDS_MAX)
       expectedRoomId.current = null
       pendingSwitchRef.current = false
       subscribeRef.current(switched.id)
@@ -2116,6 +2112,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
       if (!currentConnection()) return
       if (msg.transportLimited) setNotice({ text: t("Some session previews were left out to fit the connection."), tone: "warn" })
       noteCleanup(msg.cleanupPending)
+      const previousRooms = roomsRef.current
       const { list, previous, nextDevices, withdrawn } = publishRoster(msg)
       applyRoster(list, nextDevices)
       if (withdrawn) return
@@ -2161,6 +2158,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
         if (roomRef.current === waitingForRoom && !current?.online && !lazySessionRef.current &&
             !pendingSwitchRef.current && !expectedRoomId.current && !expectedSessionFile.current) return
         waitingForRoom = ""
+        retractNoticeStack(ROOM_CHOICE_SCOPE)
       }
       // A second computer can register a copy without changing the room id.
       // Invalidate the socket subscription before accepting the new owner.
@@ -2195,21 +2193,27 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
         cwd: current?.cwd || previous?.cwd,
         pendingSwitch: pendingSwitchRef.current,
         expectedRoomId: expectedRoomId.current,
-        expectedSessionFile: expectedSessionFile.current,
-        knownRoomIds: knownRoomIds.current,
+        previous: previousRooms,
       })
       if (switchDecision.kind === "wait-offline") {
         if (current) scheduleOffline(current.id)
         return
       }
-      if (switchDecision.kind === "ambiguous") {
+      if (switchDecision.kind === "ambiguous" || switchDecision.kind === "existing") {
+        // A shrinking roster is still not a choice. Keep the original
+        // subscription and draft until that Pi returns or the user selects one.
+        waitingForRoom = roomRef.current
         resetRoomSwitch()
-        setNotice({ text: t("Multiple online sessions detected. Select which one to view manually."), tone: "warn" })
+        cancelOffline()
+        onlineRef.current = false
+        onOffline()
+        const text = switchDecision.kind === "ambiguous"
+          ? t("Multiple online sessions detected. Select which one to view manually.")
+          : t("This session has ended. Its history is still available.")
+        setNotice({ text, tone: "warn", scope: ROOM_CHOICE_SCOPE, context: "room:" + waitingForRoom })
         return
       }
       if (switchDecision.kind === "switch") {
-        knownRoomIds.current.add(switchDecision.room.id)
-        capGrowingSet(knownRoomIds.current, KNOWN_ROOM_IDS_MAX)
         completeRoomSwitch(switchDecision.room)
         return
       }
@@ -2461,6 +2465,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
           setTrying(false)
           // Offline command rejection notices ("Connection unavailable", etc.) are stale once reconnected: clear
           retractNoticeStack(NOTICE_LINK_DOWN_SCOPE)
+          retractNoticeStack(ROOM_CHOICE_SCOPE)
           if (msg.metadataReadPending === true) {
             setNotice({ text: t("Some saved settings, reminders or schedules are unavailable. The relay will retry automatically."), tone: "warn" })
           }
@@ -3043,7 +3048,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
       setExtStatus(null)
     })
   }, [
-    tokenRef, setAuthError, dataClient, profiles, models, mcp, library, checks, clearPendingFiles, clearPendingImages, profileStore, phoneEntry, outboxRef, navSync, traffic, bindDisconnect, clearConnectionHandlers, scheduleOffline, cancelOffline, takePendingRooms, completeRoomSwitch, resync, sendResync, channel, dispatch, finishTurn, resetTurn, purgeOutbox, targetUrl, commandTarget, relayId, acceptLogin, forgetLogin, loginSession, roomCommandKey, setToken, setAdminToken, keyAuthBlockedFpRef, identityCoreRef, resetLoginCrypto,
+    tokenRef, setAuthError, dataClient, profiles, models, mcp, library, checks, clearPendingFiles, clearPendingImages, profileStore, phoneEntry, outboxRef, navSync, traffic, bindDisconnect, clearConnectionHandlers, scheduleOffline, cancelOffline, onOffline, takePendingRooms, completeRoomSwitch, resync, sendResync, channel, dispatch, finishTurn, resetTurn, purgeOutbox, targetUrl, commandTarget, relayId, acceptLogin, forgetLogin, loginSession, roomCommandKey, setToken, setAdminToken, keyAuthBlockedFpRef, identityCoreRef, resetLoginCrypto,
     commitFlight, draftHydratedRef, draftOwnerRef, setDraft, setNotice, startTurn, retractNoticeStack,
     resetHistoryRead, clearLazyTimers, applySnapshotModel, applySchedulesSnapshot, settleAction, clearRoom, resetRoomSwitch, wakeRoomKeyWaiters, deferEncSnapshot,
     preview, noteCleanup, captureDraft, ensureIdentityReady, noteRoomsCrypto, retireRoomCrypto, retireSwitches, syncIdentityState, roomCryptoEntryOf, deferEncRoomEvent,

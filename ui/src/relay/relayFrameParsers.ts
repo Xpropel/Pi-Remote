@@ -257,7 +257,7 @@ export function deferEventInEntry(entry: RoomCryptoEntry, msg: Record<string, un
 
 export type AutoSwitchDecision =
   | { kind: "wait-offline" }
-  | { kind: "ambiguous" }
+  | { kind: "ambiguous" | "existing" }
   | { kind: "switch"; room: RoomInfo }
   | { kind: "none" }
 
@@ -274,28 +274,35 @@ export function pickAutoSwitchRoom(input: {
   cwd: string | null | undefined
   pendingSwitch: boolean
   expectedRoomId: string | null
-  expectedSessionFile: string | null
-  knownRoomIds: ReadonlySet<string>
+  previous: readonly RoomInfo[]
 }): AutoSwitchDecision {
-  const { list, devices, currentRoomId, cwd, pendingSwitch, expectedRoomId, expectedSessionFile, knownRoomIds } = input
-  if (pendingSwitch && expectedRoomId) return { kind: "wait-offline" }
-  const candidates = list.filter(
-    (room) =>
-      room.online &&
-      !!cwd &&
-      (!input.deviceId || roomDeviceId(room) === input.deviceId) &&
-      samePath(room.cwd, cwd, devicePlatformOf(devices, roomDeviceId(room))) &&
-      room.id !== currentRoomId,
-  )
-  const allowKnownSole = !pendingSwitch || !!expectedSessionFile
-  const expected = expectedRoomId ? candidates.find((room) => room.id === expectedRoomId) : undefined
-  const sole = allowKnownSole && candidates.length === 1 ? candidates[0] : undefined
-  const fresh = candidates.find((room) => !knownRoomIds.has(room.id))
-  if (pendingSwitch && !expected && !fresh && !sole) return { kind: "wait-offline" }
-  const switched = expected || sole || fresh || (expectedSessionFile ? candidates.find((room) => room.id !== currentRoomId) : undefined)
-  if (!switched) return { kind: "none" }
-  if (candidates.length > 1 && !expected && !fresh && !sole) return { kind: "ambiguous" }
-  return { kind: "switch", room: switched }
+  const { list, devices, currentRoomId, cwd, pendingSwitch, expectedRoomId } = input
+  // A command response identifies the real target. Roster order cannot
+  // resolve it while the host is still switching sessions.
+  if (expectedRoomId) {
+    const target = list.find(room => room.online && room.id === expectedRoomId && room.id !== currentRoomId &&
+      (!input.deviceId || roomDeviceId(room) === input.deviceId))
+    return target ? { kind: "switch", room: target } : { kind: "wait-offline" }
+  }
+  if (pendingSwitch) return { kind: "wait-offline" }
+  if (!cwd || !currentRoomId) return { kind: "none" }
+  let match: RoomInfo | undefined
+  for (const room of list) {
+    if (!room.online || room.id === currentRoomId) continue
+    const device = roomDeviceId(room)
+    if (input.deviceId && input.deviceId !== device) continue
+    if (!samePath(room.cwd, cwd, devicePlatformOf(devices, device))) continue
+    if (match) return { kind: "ambiguous" }
+    match = room
+  }
+  if (!match) return { kind: "none" }
+  // An already running Pi in the same folder is a separate conversation.
+  // Compare with the preceding roster, so switching back to a previously
+  // offline session still follows a real transition.
+  const candidate = match
+  if (input.previous.some(room => room.online && room.id === candidate.id &&
+      roomDeviceId(room) === roomDeviceId(candidate))) return { kind: "existing" }
+  return { kind: "switch", room: candidate }
 }
 
 /** Extract normalized session switch metadata from `new_session` / `switch_session` / `fork` / `clone` replies. */

@@ -103,6 +103,7 @@ An `access_changed` failure requires a fresh review. Never apply an old confirma
 - `sessions.searchContent` explicitly asks the selected computer to inspect file contents. Search terms and results use protected envelopes when required. The relay checks access before dispatch and on return. A page is bounded by file count, byte and result limits. Continue using that search's own cursor.
 - For `stale_cursor`, start a new window. For `access_changed`, discard the affected data, refresh the roster and recheck access before another request. A missing row alone cannot prove deletion. `sessions.check` returns separate `removed`, `restored` and `pending` arrays for at most 200 IDs.
 - `update` with `op:"roster"` carries a full projection or changes relative to `baseRev`. Apply it only to the matching roster. Use `roster.get` with an empty params object to recover a missing base. Reset local baselines after a change in the relay's `boot` value.
+- After a fork, clone or session switch, use the session ID in the command result. A roster can arrive before that reply. For a switch made directly in Pi, the viewer follows a single newly online session in the same directory on the same computer. If several candidates appear or another Pi was already running there, the viewer keeps the original session and draft until the user chooses a session or the original returns.
 
 ## Preview, export and edits
 
