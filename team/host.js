@@ -72,6 +72,18 @@ function collect(root, selections, privateRoot) {
   }));
 }
 
+// The operator can edit or withdraw a file while reviewing its name.
+// Check the full selection again before staging enrollment or publishing.
+function verifySelection(files, read) {
+  let current;
+  try { current = read(); }
+  catch (error) {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") throw new TeamError("file_changed");
+    throw error;
+  }
+  check(!snapshotChanges(files, current, (a, b) => a.content === b.content).changed, "file_changed");
+}
+
 async function contact(base, operation, body, host) {
   const spec = operations[operation];
   check((spec.surface === "host") === !!host && spec.body.is(body ?? null), "invalid_host");
@@ -192,12 +204,14 @@ async function enrollHost({ server, dir, code, root, share = [], approval = fals
   const project = { ...inspected.project, operator: inspected.operator };
   check(![info.name, project.name, project.device, project.operator].some(hasTeamCredential), "private_content");
   check(root || !share.length, "invalid_root");
-  const files = root ? collect(root, share, folder) : [];
+  const read = () => root ? collect(root, share, folder) : [];
+  const files = read();
   const grant = grantOwner ? { name: project.operator, bits: 127 } : undefined;
   // The private staging-file fingerprint stays stable across software upgrades.
   const fingerprint = digest(JSON.stringify({ project: project.id, code, approval, files, grant }));
   if (pending) check(pending.project === project.id && pending.fingerprint === fingerprint, "host_dir_in_use");
   check(await confirm({ team: info.name, server: base, project, files: files.map(f => f.name), approval, grantOwner }), "not_confirmed");
+  if (files.length) verifySelection(files, read);
   privateDir(folder);
   if (saved) verifyEnrollment(saved);
   else {
@@ -334,7 +348,7 @@ async function updateSnapshots({ dir, root, share = [], clear = false, checkOnly
   check(typeof confirm === "function" && await confirm(plan), "not_confirmed");
   const latest = readHost(folder);
   check(latest.base === base && latest.config.key === config.key && latest.config.project === config.project, "invalid_host");
-  check(!snapshotChanges(desired, read().map(snapshotInfo)).changed, "file_changed");
+  verifySelection(files, read);
   const matches = result => result.project.revision === project.revision && !snapshotChanges(result.files, desired).changed;
   try {
     const result = await contact(base, "publishSnapshots", { projectRevision: project.revision, snapshotRevision, files }, config);

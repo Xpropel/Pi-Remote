@@ -63,6 +63,33 @@ test("only individually selected regular UTF-8 snapshots can be shared", t => {
   assert.notEqual(run.cwd, forShare);
 });
 
+test("enrollment rechecks the selected snapshot after confirmation without consuming a changed selection", async t => {
+  const f = await service(t);
+  const dir = path.join(f.root, "worker");
+  const source = path.join(f.root, "Notes.md");
+  const ticket = await f.owner.call("admin/projects", { ...await f.owner.guard(), device: "Desk", name: "Review" });
+  const settings = { dir, server: f.base, code: ticket.code, root: f.root, share: ["Notes.md"], grantOwner: true };
+  fs.writeFileSync(source, "Draft A");
+  for (const change of [() => fs.writeFileSync(source, "Draft B"), () => fs.unlinkSync(source)]) {
+    await assert.rejects(enrollHost({ ...settings, confirm({ files }) {
+      assert.deepEqual(files, ["Notes.md"]);
+      change();
+      return true;
+    } }), { code: "file_changed" });
+    assert(!fs.existsSync(dir));
+    const current = await f.owner.call("admin/projects/" + ticket.id);
+    assert.equal(current.project.enrolled, false);
+    assert.equal(current.version, ticket.version);
+  }
+  fs.writeFileSync(source, "Reviewed version");
+  const result = await enrollHost({ ...settings, confirm: () => true });
+  assert.equal(result.project, ticket.id);
+  const base = "projects/" + ticket.id;
+  const { files } = await f.owner.call(base);
+  assert.deepEqual(files.map(file => file.name), ["Notes.md"]);
+  assert.equal((await f.owner.call(base + "/files/" + files[0].id)).content, "Reviewed version");
+});
+
 test("device approval, enrollment identity, scoped worker and cancellation all travel over live connections", async t => {
   const f = await service(t);
   const dir = path.join(f.root, "host");
