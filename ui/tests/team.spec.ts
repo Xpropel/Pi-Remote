@@ -1,5 +1,6 @@
 import { emptyData, viewerHello } from "./personalFrames"
-import { expect, test, type Page, type Request } from "@playwright/test"
+import { expect, test, type Page, type Request, type Response } from "@playwright/test"
+import type { ReadOperation, Result } from "../src/pi/team/generated/contract"
 import { createRequire } from "node:module"
 import { join } from "node:path"
 import { writeFileSync } from "node:fs"
@@ -15,6 +16,20 @@ const field = (page: Page, name: string) => page.getByLabel(name, { exact: true 
 const dialog = (page: Page) => page.getByRole("dialog")
 const confirm = (page: Page, name: string) => dialog(page).getByRole("button", { name, exact: true }).click()
 type CheckedGrants = Record<string, { projectRevision: number; ownerId: string | null; before: number; bits: number }>
+// A completed, streamed no-store response can disappear from Chromium's
+// network inspector before a test reads its body. Capture the real server
+// response once, forward it unchanged and match it by browser request.
+async function observeRead<K extends ReadOperation>(page: Page, url: string) {
+  const snapshots = new WeakMap<Request, Result<K>>()
+  await page.route(target => target.origin + target.pathname === url, async route => {
+    if (route.request().method() !== "GET") return route.continue()
+    const response = await route.fetch()
+    if (response.ok()) snapshots.set(route.request(), (await response.json()).data)
+    await route.fulfill({ response })
+  })
+  return (response: Response) => snapshots.get(response.request())
+}
+
 async function login(page: Page, key: string) {
   await field(page, "Member login key").fill(key)
   await button(page, "Sign in to team").click()
@@ -4157,6 +4172,7 @@ test("a Chinese administrator can search visible activity labels, matching names
   await button(phone, "登录团队空间").tap()
   await phone.getByRole("button", { name: /管理成员/ }).tap()
   await button(phone, "活动").tap()
+  const observed = await observeRead<"audit">(phone, f.api + "admin/audit")
   const search = field(phone, "搜索活动记录")
   const entries = phone.locator(".pt-admin .pt-card .pt-item")
   async function find(term: string, label: string | null) {
@@ -4167,7 +4183,9 @@ test("a Chinese administrator can search visible activity labels, matching names
     const response = await finished
     expect(response.status()).toBe(200)
     expect(new URL(response.url()).searchParams.get("labels")).toBe(label)
-    const rows = (await response.json()).data.items as { seq: number; actor: string | null; action: string }[]
+    const snapshot = observed(response)
+    if (!snapshot) throw new Error("Missing response for an activity search")
+    const rows = snapshot.items
     expect(rows.length).toBeGreaterThan(0)
     expect(new Set(rows.map(row => row.seq)).size).toEqual(rows.length)
     await expect(entries).toHaveCount(rows.length)
@@ -5088,10 +5106,8 @@ test("an old grant from a filtered page cannot be written to a replacement devic
   })
   // The live update briefly disables submission while re-reading the
   // filtered page. Only the server can validate the other edited grant.
-  const current = page.waitForResponse(async response => {
-    if (!response.url().startsWith(f.api + "admin/members/" + writer.member.id + "/grants") || !response.ok()) return false
-    return (await response.json()).data.version === changed.version + 1
-  })
+  const grantPage = await observeRead<"grants">(page, f.api + "admin/members/" + writer.member.id + "/grants")
+  const current = page.waitForResponse(response => response.ok() && grantPage(response)?.version === changed.version + 1)
   await f.enroll({ projectId: first.id, code: changed.code, grantOwner: true, approval: false })
   await current
   await expect(button(page, "Apply changes")).toBeEnabled()
@@ -5229,8 +5245,8 @@ test("the first phone project goes straight to registration, copies a credential
   expect(await secret.inputValue() === code).toBe(true)
 
   const version = (await f.owner.guard()).version
-  const otherReady = phone.waitForResponse(async response => response.url() === f.api + path &&
-    response.ok() && (await response.json()).data.version >= version + 2)
+  const devicePage = await observeRead<"device">(phone, f.api + path)
+  const otherReady = phone.waitForResponse(response => response.ok() && (devicePage(response)?.version ?? 0) >= version + 2)
   const other = await f.project("Other")
   await otherReady
   const conversation = await f.owner.start(other.id, { title: "Other work" })
