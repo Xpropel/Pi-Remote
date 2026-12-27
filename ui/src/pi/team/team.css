@@ -759,6 +759,7 @@
 .pt-usage-day { display: grid; gap: 3px; padding-block: 10px; border-top: 1px solid var(--pt-border); }
 
 .pt-task-actions { flex-wrap: wrap; }
+.pt-task-actions > small { flex-basis: 100%; }
 .pt-task-actions .pt-link { min-height: 44px; }
 .pt-decision-check .pt-link { min-height: 44px; flex-shrink: 0; max-width: 42%; }
 .pt-revision {

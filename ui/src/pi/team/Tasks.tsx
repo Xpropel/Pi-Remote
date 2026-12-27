@@ -1,4 +1,4 @@
-import { createContext, memo, useContext, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react"
+import { createContext, memo, useContext, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react"
 import { Check, X } from "lucide-react"
 import { getLanguage, t } from "@/i18n/index"
 import {
@@ -7,6 +7,7 @@ import {
 } from "./api"
 import { Problem } from "./controls"
 import { taskMatches } from "./contract"
+import type { TeamDraft } from "./drafts"
 import { sharedInput } from "./sharedInput"
 import type { Body, Result } from "./generated/contract"
 import { activeStates, hasTeamCredential, historyStates, limits, searchKey } from "./generated/models"
@@ -215,6 +216,27 @@ const TaskStamp = memo(function TaskStamp({ state, time }: { state: Pending["sta
   return <small>{taskNames[state]} · <time dateTime={new Date(time).toISOString()}>{taskDate.format(time)}</time></small>
 })
 
+// Only an open confirmation needs to follow a local edit. A send may be
+// settling while Tasks is open. Never show the private draft in the list.
+function DismissChoice({ client, item, locked, disabled, cancel, dismiss }: {
+  client: TeamClient; item: Pending; locked: boolean; disabled: boolean
+  cancel: () => void; dismiss: (edit?: TeamDraft) => void
+}) {
+  const draft = useSyncExternalStore(client.drafts.subscribe, () => client.drafts.get(item.threadId))
+  const edit = draft.retry?.taskId === item.id && !draft.retry.replacePending ? draft : undefined
+  return (
+    <>
+      {edit && <small role="status">{edit.busy ? t("Request in progress") : edit.operationId
+        ? t("This will also discard your unconfirmed edit. A request received by the server can still run.")
+        : t("This will also discard your unsent edits to this request.")}</small>}
+      <button className="pt-link" disabled={locked} onClick={cancel}>{t("Cancel")}</button>
+      <button className="pt-action destructive" disabled={disabled || edit?.busy} onClick={() => dismiss(edit)}>
+        {edit ? t("Discard edits and dismiss") : t("Dismiss")}
+      </button>
+    </>
+  )
+}
+
 const TaskCard = memo(function TaskCard({ item, client, project, current, refresh, open, detail, show, completed }: Omit<TaskProps, "channel"> & {
   item: Pending; current: boolean; refresh: () => void; detail?: Detail; completed?: () => void
   show?: (item: Pending, button: HTMLButtonElement, explain: boolean) => void
@@ -244,8 +266,8 @@ const TaskCard = memo(function TaskCard({ item, client, project, current, refres
   const blocked = (action: Decision) => busy || needsPrompt || !current || problem?.privateText ||
     (!!unconfirmed && action !== unconfirmed.action) || (sensitive && action === "approve") ||
     (reason !== null && (action !== "reject" || !reason.trim()))
-  const decide = async (action: Decision) => {
-    if (blocked(action)) return
+  const decide = async (action: Decision, discard?: TeamDraft) => {
+    if (blocked(action) || (discard && (discard.busy || client.drafts.get(item.threadId) !== discard))) return
     // The receipt binds the reviewer, task revision and private reason.
     // Preserve the exact decision until its outcome is known or this row
     // is replaced by a fresh review.
@@ -260,7 +282,8 @@ const TaskCard = memo(function TaskCard({ item, client, project, current, refres
     try {
       await write("decideTask", { taskId: item.id }, body)
       setUnconfirmed(undefined)
-      if (action === "dismiss" && !client.drafts.get(item.threadId).retry?.replacePending) {
+      // A late receipt cannot authorize discarding a different local edit.
+      if (action === "dismiss" && discard && client.drafts.get(item.threadId) === discard) {
         client.drafts.cancelRevision(item.threadId, item.id)
       }
       refresh()
@@ -354,10 +377,8 @@ const TaskCard = memo(function TaskCard({ item, client, project, current, refres
             {editAction}
           </>
         ) : confirming ? (
-          <>
-            <button className="pt-link" disabled={locked} onClick={() => confirmDismissal(false)}>{t("Cancel")}</button>
-            <button className="pt-action destructive" disabled={blocked("dismiss")} onClick={() => void decide("dismiss")}>{t("Dismiss")}</button>
-          </>
+          <DismissChoice client={client} item={item} locked={locked} disabled={blocked("dismiss")}
+            cancel={() => confirmDismissal(false)} dismiss={edit => void decide("dismiss", edit)} />
         ) : (
           <>
             <button className="pt-link" disabled={busy || !current} onClick={() => confirmDismissal(true)}>{t("Dismiss")}</button>
