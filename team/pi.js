@@ -223,7 +223,7 @@ function preparePi(dir, selected) {
 function runPi({ args, dir, provider, model }, job, onText, signal) {
   return new Promise(resolve => {
     const proc = spawn(process.execPath, args, piOptions(dir));
-    let guarded = false;
+    let guarded = false, phase = "check";
     let answer, result, usage, stopTimer, cutoff = false, size = 0;
     const rpc = body => proc.stdin.write(JSON.stringify(body) + "\n");
     const finish = (state, text, issue) => {
@@ -238,6 +238,7 @@ function runPi({ args, dir, provider, model }, job, onText, signal) {
       stopTimer = setTimeout(() => proc.kill("SIGKILL"), 3000);
     };
     const abort = () => finish("interrupted");
+    const invalid = () => finish("failed", undefined, "invalid_result");
     proc.stdin.on("error", () => finish("failed"));
     proc.on("error", () => finish("failed"));
     proc.on("close", () => {
@@ -252,20 +253,28 @@ function runPi({ args, dir, provider, model }, job, onText, signal) {
       if (result) return;
       let event;
       try { event = JSON.parse(line); } catch { return; }
+      if (!event || typeof event !== "object") return;
       if (promptReady(event)) {
         guarded = true;
         return;
       }
       if (event.type === "response") {
-        if (!event.success || event.data?.disposition === "handled") return finish("failed");
+        if (event.success !== true || event.data?.disposition === "handled") return finish("failed");
         if (event.id === "check") {
           // Check each new process too. A successful offline probe does
           // not guarantee the module is still available when a task starts.
           if (!guarded) return finish("failed");
           if (event.data?.model?.provider !== provider || event.data?.model?.id !== model) return finish("failed");
+          if (phase !== "check") return;
+          phase = "init";
           rpc({ id: "init", type: "set_auto_retry", enabled: false });
         }
         if (event.id === "init") {
+          // Only our outstanding initialization can release a prompt.
+          // Repeated acknowledgements must never send it a second time.
+          if (phase === "turn") return;
+          if (phase !== "init") return invalid();
+          phase = "turn";
           // A constant non-command prefix also protects prompts beginning
           // with slash and bash syntax. Only this code emits RPC commands.
           const message = "Recent conversation (JSON)\n" + JSON.stringify(job.history) + "\n\nLatest message\n" + job.message;
@@ -274,19 +283,35 @@ function runPi({ args, dir, provider, model }, job, onText, signal) {
       }
       if (event.type === "message_update" && event.assistantMessageEvent?.type === "text_delta") {
         const text = event.assistantMessageEvent.delta;
-        if (typeof text !== "string" || !text) return;
+        if (phase !== "turn" || typeof text !== "string") return invalid();
+        if (!text) return;
         size += Buffer.byteLength(text);
         if (size > RESPONSE_BYTES) return finish("failed", undefined, "response_too_large");
         onText(text);
       }
       if (event.type === "message_end" && event.message?.role === "assistant") {
         const { stopReason, content } = event.message;
-        if (!["stop","length"].includes(stopReason) || !Array.isArray(content)) return finish("failed");
+        if (phase !== "turn") return invalid();
+        if (!["stop","length"].includes(stopReason)) return finish("failed");
+        if (!Array.isArray(content)) return invalid();
+        const parts = [];
+        let units = 0;
+        for (const part of content) {
+          if (typeof part?.type !== "string") return invalid();
+          if (part.type !== "text") continue;
+          if (typeof part.text !== "string") return invalid();
+          if (!part.text) continue;
+          // Bound the join before checking its exact UTF-8 size.
+          units += part.text.length;
+          if (units > RESPONSE_BYTES) return finish("failed", undefined, "response_too_large");
+          parts.push(part.text);
+        }
         cutoff = stopReason === "length";
-        answer = content.filter(c => c.type === "text").map(c => c.text).join("");
+        answer = parts.join("");
         usage = reportedUsage(event.message.usage);
       }
       if (event.type === "agent_settled") {
+        if (phase !== "turn") return invalid();
         if (event.aborted || !answer?.trim()) return finish("failed");
         if (Buffer.byteLength(answer) > RESPONSE_BYTES) return finish("failed", undefined, "response_too_large");
         finish("done", answer);
