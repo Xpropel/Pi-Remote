@@ -7,7 +7,7 @@ import fs from "node:fs"
 import { join } from "node:path"
 import { once } from "node:events"
 import { openDataRelay } from "./helpers/data-relay.mjs"
-import { publisher, observation } from "./helpers/catalog.cjs"
+import { publisher, observation, holdCatalogCommit } from "./helpers/catalog.cjs"
 
 const op = "sessions.searchContent"
 const deviceId = "pc"
@@ -247,30 +247,20 @@ test("an in-flight content result cannot cross the gap between catalog COMMIT an
   const job = await read()
   assert.equal(job.files[0].id, rows[0].id)
 
-  // Hold only the worker's completion message. The on-disk change is
-  // real but the relay still has the preceding revision and hot prefix.
-  const imports = relay.rooms.catalogImports
-  const receive = imports.receive
-  const committed = Promise.withResolvers()
-  const hold = t.mock.method(imports, "receive", function (message) {
-    if (message.type === "done") return committed.resolve(message)
-    return receive.call(this, message)
-  })
+  const hold = holdCatalogCommit(t, relay)
   const locked = { ...rows[0], fileRevision: "private", firstMessageEnc: { enc: 1, ct: "sealed" } }
   const publication = catalog.publish([locked, ...rows.slice(1)], { full: true })
-  const completion = await Promise.race([committed.promise, publication.then(() => null)])
-  assert.ok(completion)
   let refresh, result
   try {
-    assert.ok(imports.committing.has(deviceId))
+    await hold.ready(publication)
+    assert.ok(relay.rooms.catalogImports.committing.has(deviceId))
     assert.equal(relay.index.getSession("admin", deviceId, locked.id).fileRevision, locked.fileRevision)
     refresh = b.call("sessions.list", { deviceId, limit: 1, ifRevision: page.revision })
     await barrier(b)
     reply(job, { results: [hit(rows[0])] })
     result = await pending
   } finally {
-    hold.mock.restore()
-    imports.receive(completion)
+    hold.release()
     await publication
   }
   const current = await refresh

@@ -88,10 +88,10 @@ function openCatalog(socket, budget, context) {
     return result;
   }
 
-  function matches(device, total, stamp) {
+  function matches(device, total, stamp, catalog) {
     if (rooms.catalogImports.committing.has(device.id) ||
         rooms.cleanup?.pendingIds(device.accountId, device.id).length) return false;
-    const store = index.sessionCatalog(device.accountId, device.id);
+    const store = catalog ?? index.sessionCatalog(device.accountId, device.id);
     return store.proof === stamp && store.total === total;
   }
 
@@ -116,12 +116,13 @@ function openCatalog(socket, budget, context) {
   }
 
   async function bulk(device, header, parts, base) {
-    const { accountId, id: deviceId, platform, projects, sessionPolicy } = device;
+    const { accountId, id: deviceId, platform, projects, sessionPolicy, requiresSealedContent } = device;
     let group;
-    const current = () => device.conn === socket && socket.readyState === 1 &&
-      devices.get(deviceId) === device && device.projects === projects && device.sessionPolicy === sessionPolicy &&
+    const owner = () => devices.get(deviceId) === device && device.id === deviceId && device.accountId === accountId;
+    const current = () => owner() && device.online && device.conn === socket && socket.readyState === 1 &&
+      device.projects === projects && device.sessionPolicy === sessionPolicy && device.requiresSealedContent === requiresSealedContent &&
       !device.accessFailed && (!group || group.current()) &&
-      device.platform === platform && device.accountId === accountId && !rooms.shuttingDown;
+      device.platform === platform && !rooms.shuttingDown;
     if (!current()) return { ok: false, reason: "device_mismatch" };
     if (base && base !== index.sessionRevision(accountId, deviceId)) return { ok: false, reason: "stale_revision" };
     const store = index.sessionCatalog(accountId, deviceId, true);
@@ -137,13 +138,13 @@ function openCatalog(socket, budget, context) {
       for (const part of parts) hash.update(new Uint8Array(part));
       catalogDigest = hash.digest("hex");
       stamp = proofFor(device, header, catalogDigest);
-      if (matches(device, header.batch.total, stamp)) {
+      if (matches(device, header.batch.total, stamp, store)) {
         return publish(device, { ok: true, written: 0, changed: [], catalogDigest });
       }
     }
     const live = [];
     for (const id of rooms.map.keys()) if (!canRemove(rooms, accountId, deviceId, id)) live.push(id);
-    let confirmed;
+    let confirmed, prepared;
     const outcome = await rooms.catalogImports.submit({
       file: store.file, version, accountId, projects, policy: store.policy, header, parts, stamp, protectedIds: live,
       scope: { platform, root: header.root, coverage: header.coverage }, inventoryAfter: group?.after,
@@ -157,22 +158,36 @@ function openCatalog(socket, budget, context) {
         if (rooms.cleanup && !rooms.cleanup.begin(accountId, deviceId, ids)) return "cleanup_unavailable";
         confirmed = ids;
       }
+      prepared = summary;
       return null;
     });
+    if (!prepared) return outcome; // The worker never received permission to commit.
     // COMMIT can precede a worker exit. Invalidate whichever handle is
     // current before even the policy read, which can fail independently.
     index.catalogs.invalidate(store.file);
-    if (outcome.ok && outcome.written) rooms.archiveCache.drop(device);
     let latest;
-    try { latest = index.sessionCatalog(accountId, deviceId); }
-    catch {
-      // An identical retry can hit the newly stored proof. Notify once
-      // now so viewers still revalidate a committed change in that case.
-      return publish(device, { ok: false, reason: "write_failed", libraryChanged: outcome.libraryChanged }, confirmed);
+    function failed(reason) {
+      rooms.archiveCache.drop(device);
+      if (!owner() || rooms.shuttingDown) return { ok: false, reason };
+      // A later retry may hit the new proof. Notify the original account
+      // of a durable change without starting reads on a replacement host.
+      const committed = outcome.ok || (latest?.revision === prepared.revision && prepared.revision !== version);
+      return publish(device, { ok: false, reason, libraryChanged: committed && prepared.libraryChanged }, confirmed);
     }
-    if (outcome.ok && latest.revision !== outcome.revision) return { ok: false, reason: "stale_revision" };
-    if (group && outcome.ok) group.commit(latest.revision, outcome.lastId);
-    if (outcome.ok && stamp && matches(device, header.inventory?.total ?? header.batch.total, stamp)) {
+    try { latest = index.sessionCatalog(accountId, deviceId); }
+    catch { return failed("write_failed"); }
+    if (!current()) return failed("device_mismatch");
+    if (latest.revision !== prepared.revision) return failed(outcome.reason || "stale_revision");
+    if (!outcome.ok) {
+      // A unique new revision proves the prepared rows reached disk even
+      // if the worker died before replying. Keep the sequence retryable.
+      rooms.archiveCache.drop(device);
+      if (latest.revision !== version) publish(device, { ...prepared, changed: [] }, confirmed);
+      return outcome;
+    }
+    if (outcome.written) rooms.archiveCache.drop(device);
+    if (group) group.commit(latest.revision, outcome.lastId);
+    if (stamp && matches(device, header.inventory?.total ?? header.batch.total, stamp, latest)) {
       outcome.catalogDigest = catalogDigest;
     }
     outcome.changed = [];

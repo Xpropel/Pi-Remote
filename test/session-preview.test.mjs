@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { once } from "node:events"
 import { openDataRelay } from "./helpers/data-relay.mjs"
-import { publisher } from "./helpers/catalog.cjs"
+import { publisher, holdCatalogCommit } from "./helpers/catalog.cjs"
 import { ArchiveCache, ARCHIVE_MAX_BYTES } from "../relay/sessionArchive.js"
 import { fetchPreview, discardPreview } from "../relay/previewRequests.js"
 import { isResultFrame, isUpdateFrame } from "../protocol/personal.mts"
@@ -37,9 +37,9 @@ async function setup(t, sealed = false) {
   const { relay, close, connect } = await openDataRelay()
   t.after(close)
   const host = await connect([], "local")
-  const register = pc => pc.send({ type: "device_register", device: {
+  const register = (pc, overrides) => pc.send({ type: "device_register", device: {
     sessionAccess: "all",
-    id: "pc", platform: "linux", name: "Workstation", requiresSealedContent: sealed,
+    id: "pc", platform: "linux", name: "Workstation", requiresSealedContent: sealed, ...overrides,
   } })
   register(host)
   await host.next()
@@ -193,6 +193,113 @@ test("a replacement computer cannot inherit cached data, reads or the previous s
   next.send(reply(read, "current"))
   assert.deepEqual((await update(viewer, "replace")).session, body("entry", "current"))
   assert.equal(device.archives.size, 1)
+})
+
+async function bulkPreview(t) {
+  const app = await setup(t)
+  const rows = ["entry", "other", ...Array.from({ length: 298 }, (_, i) => "bulk-" + i)]
+  const full = { full: true }
+  assert.ok((await app.write.publish(rows, full)).catalogDigest)
+  const viewer = await app.connect()
+  assert.equal((await watch(viewer, "tracking")).state, "loading")
+  app.host.send(reply(await app.host.next(preview), "cached preview"))
+  await update(viewer, "tracking")
+  assert.ok(app.device.archives.has("entry"))
+  return { ...app, rows, full, viewer }
+}
+
+test("worker exit after COMMIT retires the prior preview and revalidates the durable change", async t => {
+  const { relay, write, host, device, rows, full, viewer } = await bulkPreview(t)
+  const before = device.libraryRev
+  const hold = holdCatalogCommit(t, relay)
+  rows[0] = { id: "entry", fileRevision: "revised" }
+  const frame = write.make(rows, full)
+  const publication = write.submit(frame)
+  try {
+    await hold.ready(publication)
+    await relay.rooms.catalogImports.worker.terminate()
+  } finally { hold.release() }
+  assert.equal((await publication).code, "write_failed")
+  assert.equal(relay.index.getSession("admin", "pc", "entry").fileRevision, "revised")
+  assert.equal(relay.rooms.archiveCache.bytes, 0)
+  assert.ok(device.libraryRev > before)
+  assert.equal((await update(viewer, "tracking")).state, "loading")
+  assert.equal((await host.next(preview)).fileRevision, "revised")
+  assert.ok((await write.submit(frame)).ok, "the unacknowledged sequence remains retryable")
+})
+
+test("worker exit before COMMIT cannot publish a staged file revision", async t => {
+  const { relay, write, host, device, rows, full, viewer } = await bulkPreview(t)
+  const before = device.libraryRev
+  const worker = relay.rooms.catalogImports.worker
+  const post = worker.postMessage
+  t.mock.method(worker, "postMessage", function (message, ...args) {
+    if (message.type === "decide" && message.ok) return void worker.terminate()
+    return post.call(this, message, ...args)
+  })
+  rows[0] = { id: "entry", fileRevision: "uncommitted" }
+  const frame = write.make(rows, full)
+  assert.equal((await write.submit(frame)).code, "write_failed")
+  assert.equal(device.libraryRev, before)
+  assert.equal(relay.rooms.archiveCache.bytes, 0)
+  const current = await viewer.call("sessions.get", target)
+  assert.equal(current.session.fileRevision, "snapshot-10")
+  await barrier(host)
+  assert.equal(host.messages.some(preview), false)
+  assert.ok((await write.submit(frame)).ok)
+  assert.equal((await host.next(preview)).fileRevision, "uncommitted")
+})
+
+for (const change of ["replacement", "narrower grant", "disconnect"]) {
+  test("a previous publisher cannot re-open a preview after " + change, async t => {
+    const { relay, host, write, device, rows, full, viewer, connect, register } = await bulkPreview(t)
+    const replacement = change === "disconnect" ? null : await connect([], "local")
+    const restricted = change === "narrower grant"
+    const hold = holdCatalogCommit(t, relay)
+    rows[1] = { id: "other", fileRevision: "other-change" }
+    const publication = write.submit(write.make(rows, full)).catch(error => {
+      assert.match(error.message, /Closed while awaiting a frame/)
+      return null
+    })
+    try {
+      await hold.ready(publication)
+      if (replacement) {
+        register(replacement, restricted ? { sessionAccess: "projects", projects: ["/different"] } : {})
+        await replacement.next(m => m.type === "room_list")
+      } else host.socket.terminate()
+      const state = await viewer.next(m => m.type === "update" && m.id === "tracking")
+      assert.equal(state.error?.code ?? state.data.code, restricted ? "access_changed" : "device_offline")
+      assert.equal(device.archives.size, 0)
+    } finally { hold.release() }
+    assert.equal(await publication, null)
+    await viewer.call("roster.get")
+    const page = await viewer.call("sessions.list", { deviceId: "pc" })
+    assert.equal(page.total, restricted ? 0 : rows.length)
+    if (!replacement) return assert.equal(device.online, false)
+    await barrier(replacement)
+    assert.equal(replacement.messages.some(preview), false)
+    if (restricted) return
+    await publisher(replacement).publish(["entry"])
+    assert.equal((await replacement.next(preview)).sessionId, "entry")
+    assert.equal((await update(viewer, "tracking")).state, "loading")
+  })
+}
+
+test("an import that loses its account during publication cannot announce or retain that account's previews", async t => {
+  const { relay, write, host, device, rows, full } = await bulkPreview(t)
+  const before = device.libraryRev
+  rows[1] = { id: "other", fileRevision: "changed" }
+  const hold = holdCatalogCommit(t, relay)
+  const publication = write.submit(write.make(rows, full))
+  try {
+    await hold.ready(publication)
+    device.accountId = "other-account"
+  } finally { hold.release() }
+  assert.equal((await publication).code, "device_mismatch")
+  assert.equal(device.libraryRev, before)
+  assert.equal(relay.rooms.archiveCache.bytes, 0)
+  await barrier(host)
+  assert.equal(host.messages.some(preview), false)
 })
 
 test("a stalled file read is retired independently of a replacement read", t => {

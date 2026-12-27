@@ -76,13 +76,14 @@ class CatalogImports {
       return;
     }
     if (message.type !== "prepared") return;
+    const summary = { ...message.summary, revision: message.token };
     let reason = this.closing ? "busy" : null;
     if (!reason) {
-      try { reason = job.approve(message.summary); }
+      try { reason = job.approve(summary); }
       catch { reason = "write_failed"; }
     }
     if (!reason) {
-      job.summary = { ...message.summary, revision: message.token };
+      job.summary = summary;
       const barrier = Promise.withResolvers();
       job.barrier = barrier;
       this.committing.set(job.message.header.deviceId, barrier.promise);

@@ -45,4 +45,28 @@ function publisher(client, deviceId = "pc") {
   return { make, submit, publish, get sequence() { return sequence; } };
 }
 
-module.exports = { observation, page, publisher };
+// Hold only the completion message from a real SQLite worker. The next
+// test action runs after COMMIT but before the relay publishes its revision.
+function holdCatalogCommit(t, relay) {
+  const imports = relay.rooms.catalogImports;
+  const receive = imports.receive;
+  const committed = Promise.withResolvers();
+  let completion;
+  const hold = t.mock.method(imports, "receive", function(message) {
+    if (message.type !== "done") return receive.call(this, message);
+    completion = message;
+    committed.resolve();
+  });
+  return {
+    async ready(publication) {
+      await Promise.race([committed.promise, publication]);
+      assert.ok(completion?.ok);
+    },
+    release() {
+      hold.mock.restore();
+      if (completion && imports.current?.message.id === completion.id) imports.receive(completion);
+    },
+  };
+}
+
+module.exports = { observation, page, publisher, holdCatalogCommit };

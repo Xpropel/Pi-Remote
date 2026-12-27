@@ -205,6 +205,7 @@ test("a failed revision reload cannot serve a superseded page or confirm the pri
   const params = { deviceId: "pc", limit: 2 }
   const original = await viewer.call("sessions.list", params)
   const notified = relay.devices.get("pc").libraryRev
+  assert.ok(relay.rooms.archiveCache.put(relay.devices.get("pc"), { id: rows[1].id, messages: [] }, rows[1].fileRevision))
   const store = index.sessionCatalog("admin", "pc")
   const sql = store.sql
   const failure = t.mock.method(store, "sql", function (text) {
@@ -214,6 +215,7 @@ test("a failed revision reload cannot serve a superseded page or confirm the pri
   const locked = { ...rows[0], fileRevision: "changed", firstMessage: null, firstMessageEnc: { enc: 1, ct: "sealed" } }
   const second = upload([locked, ...rows.slice(1)])
   assert.equal((await send(second)).code, "write_failed")
+  assert.equal(relay.rooms.archiveCache.bytes, 0)
   assert.equal(store.read(locked.id).fileRevision, locked.fileRevision, "the worker committed")
   assert.equal((await viewer.request("sessions.list", params)).error?.code, "server_error")
   failure.mock.restore()
