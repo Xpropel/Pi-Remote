@@ -23,6 +23,7 @@ function packed(row, length) {
   return { row: Object.freeze(row), bytes: length * 2 + 128 };
 }
 const KEEP_DELETIONS_MS = 7 * 24 * 3600 * 1000;
+const CLEANUP_BATCH = 512;
 
 // Retain only a digest of the last verified, exhaustive observation. Never
 // mark an absent file as seen just because the rest of the page matched.
@@ -301,17 +302,26 @@ class CatalogStore {
   }
 
   forget(ids, at) {
+    const unique = [...new Set(ids)];
+    if (!unique.every(safeId)) return false;
+    // A full manifest normally committed all these tombstones already.
+    // Verify them in bounded groups and read only the generation needed
+    // to scrub a remaining observation after interrupted cleanup.
+    const pending = this.sql(`SELECT wanted.value AS id, e.visible,
+      json_extract(e.body,'$.clearedAt') AS clearedAt
+      FROM json_each(?) wanted LEFT JOIN entries e ON e.id=wanted.value
+      WHERE e.gone IS NOT 1`);
     const rows = [];
     let delta = 0;
-    for (const id of new Set(ids)) {
-      if (!safeId(id)) return false;
-      // A prior grant may still have pending cleanup. Scrub its
-      // metadata and preserve the generation without making a withheld
-      // id visible or decrementing the active count a second time.
-      const record = this.stored(id);
-      if (record?.gone || (!record && this.policy?.fenced)) continue;
-      if (record?.visible) delta--;
-      rows.push(tombstone(id, at, unpack(record)));
+    for (let i = 0; i < unique.length; i += CLEANUP_BATCH) {
+      const batch = JSON.stringify(unique.slice(i, i + CLEANUP_BATCH));
+      for (const record of pending.iterate(batch)) {
+        // NULL is missing. Zero is a withheld row from an earlier
+        // grant whose metadata still needs scrubbing without a recount.
+        if (record.visible === null && this.policy?.fenced) continue;
+        if (record.visible) delta--;
+        rows.push(tombstone(record.id, at, record));
+      }
     }
     this.commit(rows, delta, at);
     return true;

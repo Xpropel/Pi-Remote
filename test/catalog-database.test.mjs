@@ -78,6 +78,36 @@ test("a transient read failure after narrowing access retries the committed scop
   assert.equal(current.read(rows[0].id), null)
 })
 
+test("bulk cleanup skips retired rows in bounded reads and preserves replacement generations", t => {
+  const { index } = fixture(t)
+  const rows = Array.from({ length: 1100 }, (_, i) => indexed(i, 0))
+  const ids = rows.map(row => row.id)
+  const now = Date.now()
+  assert.ok(index.applyManifest(account, device, { sessions: rows }).ok)
+  assert.ok(index.applyManifest(account, device, { sessions: [], removed: ids }, now).ok)
+  const store = index.sessionCatalog(account, device)
+  const revision = store.revision
+  const statement = Object.getPrototypeOf(store.sql("SELECT 1"))
+  const reads = t.mock.method(statement, "get")
+  const batches = t.mock.method(statement, "iterate")
+  assert.ok(index.forgetSessions(account, device, [...ids, ...ids], now + 1))
+  assert.equal(store.revision, revision)
+  assert.equal(reads.mock.callCount(), 0)
+  assert.deepEqual(batches.mock.calls.map(call => JSON.parse(call.arguments[0]).length), [512, 512, 76])
+  reads.mock.restore()
+  batches.mock.restore()
+  const restored = [rows[0], rows[512], rows.at(-1)]
+  assert.ok(index.applyManifest(account, device, { sessions: restored }, now + 2).ok)
+  assert.equal(store.total, restored.length)
+  assert.equal(index.forgetSessions(account, device, [...ids, "../bad"], now), false)
+  assert.equal(store.total, restored.length)
+  assert.ok(index.forgetSessions(account, device, [...ids, "new-id"], now - 10))
+  assert.equal(store.total, 0)
+  for (const item of restored) assert.equal(store.read(item.id).updatedAt, now + 1)
+  assert.equal(store.read(ids[2]).updatedAt, now)
+  assert.equal(store.read("new-id").updatedAt, now - 10)
+})
+
 test("every hot-prefix read and filtered search agrees with a separate reference across edits, deletions, restorations and clock changes", t => {
   const { index } = fixture(t)
   const rows = new Map()
