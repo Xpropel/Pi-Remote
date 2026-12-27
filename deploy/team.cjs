@@ -4,7 +4,7 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { parseArgs } = require("node:util");
+const { teamOptions } = require("../team/cli-options");
 const { createInterface } = require("node:readline/promises");
 const { check, TeamError } = require("../team/access");
 
@@ -37,31 +37,9 @@ Paste the enrollment code at the hidden terminal prompt. Automation requires a p
 Snapshots replace the whole shared file list. Review --check before using --confirm.
 Use a separate host directory and Pi profile for every project. See DOC/90-private-team-mode.md.`;
 
-const allowed = {
-  init: "data name admin out",
-  serve: "data config listen port cert key public-origin allow-origin trust-proxy",
-  recover: "data admin out",
-  backup: "data out",
-  inspect: "from compare",
-  upgrade: "data out",
-  restore: "data admin out from",
-  cleanup: "data state before check confirm",
-  enroll: "server code-file root host-dir share require-approval grant-owner confirm resume",
-  host: "host-dir model check",
-  snapshots: "host-dir root share clear check confirm",
-};
-
-function options(command, args) {
-  check(Object.hasOwn(allowed, command), "usage");
-  const names = allowed[command].split(" ");
-  try {
-    const { values } = parseArgs({ args, allowNegative: true, options: Object.fromEntries(names.map(name => [name, {
-      type: ["require-approval","grant-owner","check","trust-proxy","clear","resume"].includes(name) ? "boolean" : "string",
-      multiple: ["share","allow-origin","state"].includes(name),
-    }])) });
-    check(Object.values(values).every(v => v !== ""), "usage");
-    return values;
-  } catch { throw new TeamError("usage"); }
+/** @param {unknown} condition @returns {asserts condition} */
+function requireOptions(condition) {
+  if (!condition) throw new TeamError("usage");
 }
 
 async function oneTimeKey(out, operation) {
@@ -174,24 +152,25 @@ function stopOnSignal(instance) {
   process.once("SIGTERM", stop);
 }
 
+/** @param {string[]} argv */
 async function main([command, ...args]) {
   if (!command || ["help","--help","-h"].includes(command)) return console.log(usage);
   if (command === "schema") {
-    check(args.length === 0, "usage");
+    requireOptions(args.length === 0);
     const { openapi } = require("../team/protocol/openapi.cjs");
     process.stdout.write(JSON.stringify(openapi, null, 2) + "\n");
     return;
   }
-  const o = options(command, args);
+  const o = teamOptions(command, args);
   const dir = o.data || path.join(os.homedir(), ".pi-remote-team");
   const { createTeam, openTeam, backupTeam, restoreTeam, privateDir } = require("../team/database");
   if (command === "enroll") {
-    check(o.server && o["host-dir"] && (!o.share?.length || o.root), "usage");
+    requireOptions(o.server && o["host-dir"] && (!o.share?.length || o.root));
     const { enrollHost, readPrivate, resumeEnrollment } = require("../team/host");
     const server = require("../team/server").serverOrigin(o.server);
     check(!require("../team/protocol/models.mjs").hasTeamCredential(path.resolve(o["host-dir"])), "private_content");
     if (o.resume) {
-      check(Object.keys(o).every(name => ["server","host-dir","resume"].includes(name)), "usage");
+      requireOptions(Object.keys(o).every(name => ["server","host-dir","resume"].includes(name)));
       const result = await resumeEnrollment({ server, dir: o["host-dir"] });
       console.log("Existing enrollment verified for project " + result.project + ". No access or files were changed.");
       return;
@@ -217,7 +196,7 @@ async function main([command, ...args]) {
     return;
   }
   if (command === "snapshots") {
-    check(o["host-dir"] && !(o.confirm && o.check) && (!o.confirm || o.clear || o.share?.length), "usage");
+    requireOptions(o["host-dir"] && !(o.confirm && o.check) && (!o.confirm || o.clear || o.share?.length));
     const { updateSnapshots } = require("../team/host");
     const result = await updateSnapshots({
       dir: o["host-dir"], root: o.root, share: o.share, clear: o.clear, checkOnly: o.check,
@@ -237,7 +216,7 @@ async function main([command, ...args]) {
     return;
   }
   if (command === "host") {
-    check(o["host-dir"], "usage");
+    requireOptions(o["host-dir"]);
     const worker = require("../team/host");
     if (o.check) {
       worker.checkHost({ dir: o["host-dir"], model: o.model });
@@ -252,25 +231,25 @@ async function main([command, ...args]) {
     return;
   }
   if (command === "upgrade") {
-    check(o.out && o.data, "usage");
+    requireOptions(o.out && o.data);
     const { upgradeTeam } = require("../team/upgrade");
     console.log(JSON.stringify(await upgradeTeam(dir, o.out), null, 2));
     return;
   }
   if (command === "inspect") {
-    check(o.from, "usage");
+    requireOptions(o.from);
     const { inspectTeamBackup } = require("../team/backup-report");
     console.log(JSON.stringify(inspectTeamBackup(o.from, o.compare), null, 2));
     return;
   }
   if (command === "backup") {
-    check(o.out, "usage");
+    requireOptions(o.out);
     await backupTeam(dir, o.out);
     console.log("Team database backed up. Keep this file private.");
     return;
   }
   if (command === "cleanup") {
-    check(!(o.check && o.confirm), "usage");
+    requireOptions(!(o.check && o.confirm));
     const { cleanupTeam } = require("../team/cleanup");
     const result = cleanupTeam(dir, { before: o.before, states: o.state, confirm: o.confirm });
     console.log(JSON.stringify(result, null, 2));
@@ -284,7 +263,7 @@ async function main([command, ...args]) {
     const host = o.listen || fileCfg.host;
     const certPath = o.cert || fileCfg.tlsCert;
     const keyPath = o.key || fileCfg.tlsKey;
-    check(Number.isInteger(port) && port >= 1 && port <= 65535 && !!certPath === !!keyPath, "usage");
+    requireOptions(Number.isInteger(port) && port >= 1 && port <= 65535 && !!certPath === !!keyPath);
     const tls = certPath ? { cert: fs.readFileSync(certPath), key: fs.readFileSync(keyPath) } : undefined;
     const publicOrigin = o["public-origin"] || fileCfg.publicOrigin || undefined;
     const allowedOrigins = o["allow-origin"] || fileCfg.allowedOrigins;
@@ -309,13 +288,13 @@ async function main([command, ...args]) {
     }
     return;
   }
-  check(o.admin, "usage");
+  requireOptions(o.admin);
   if (command === "init") {
-    check(o.name, "usage");
+    requireOptions(o.name);
     return oneTimeKey(o.out, save => createTeam(dir, o.name, o.admin, save).key);
   }
   if (command === "restore") {
-    check(o.from && o.data, "usage");
+    requireOptions(o.from && o.data);
     return oneTimeKey(o.out, async save => (await restoreTeam(dir, o.from, o.admin, save)).key);
   }
   if (command === "recover") {
@@ -337,7 +316,12 @@ if (require.main === module) {
   main(process.argv.slice(2)).catch(error => {
     const code = error instanceof TeamError || /^(?:E[A-Z]+|LOCK_BUSY)$/.test(error.code) ? error.code : "operation_failed";
     const help = {
-      usage, output_required: "Use an interactive terminal or --out NEW_FILE.",
+      usage,
+      team_config_missing: "Check the --config path or omit it to use the default settings.",
+      team_config_unreadable: "Check that the team configuration is a readable file with the correct permissions.",
+      team_config_invalid: "Use a valid JSON object in the team configuration file.",
+      duplicate_option: "Choose one value per option. Only --allow-origin, --share and --state accept multiple values.",
+      output_required: "Use an interactive terminal or --out NEW_FILE.",
       private_code_required: "Paste the code at a terminal or provide a private --code-file. Never pass the code as an argument.",
       not_confirmed: "Canceled without applying changes.",
       tls_required: "Use --cert and --key off loopback, or reverse proxy the loopback port with HTTPS.",

@@ -22,6 +22,55 @@ function run(home, args, expected = 0, preload) {
   return output;
 }
 
+test("team command options reject ambiguous destinations before opening either directory", t => {
+  const { root } = fixture(t);
+  const first = path.join(root, "one"), second = path.join(root, "two");
+  const out = path.join(root, "admin-key");
+  const args = ["init", "--name", "Studio", "--admin", "Sam", "--out", out];
+  const result = run(root, [...args, "--data", first, "--data=" + second], 1);
+  assert.match(result, /duplicate_option/);
+  assert.equal(result.includes(root), false);
+  assert.equal(fs.existsSync(first) || fs.existsSync(second) || fs.existsSync(out), false);
+  assert.match(run(root, [...args, "--data", first, "--out", "different"], 1), /duplicate_option/);
+  assert.equal(fs.existsSync(first) || fs.existsSync(out), false);
+});
+
+test("team command options keep repeated lists, reject empty entries and require decimal ports", () => {
+  const { teamOptions } = require("../team/cli-options");
+  const parse = (...args) => teamOptions("serve", args);
+  const origins = ["https://example.org", "https://studio.local"];
+  const result = parse("--no-trust-proxy", "--allow-origin", origins[0], "--allow-origin=" + origins[1], "--port", "8443");
+  assert.equal(result["trust-proxy"], false);
+  assert.deepEqual(result["allow-origin"], origins);
+  assert.equal(result.port, "8443");
+  assert.throws(() => parse("--trust-proxy", "--no-trust-proxy"), { code: "duplicate_option" });
+  for (const bad of ["", "0", "65536", "8e3", "8.0", " 8000", "0x1bb"]) {
+    assert.throws(() => parse("--port=" + bad), { code: "usage" });
+  }
+  assert.throws(() => parse("--allow-origin="), { code: "usage" });
+  assert.throws(() => parse("--allow-origin", origins[0], "--allow-origin", " "), { code: "usage" });
+  assert.throws(() => parse("--from", "backup"), { code: "usage" });
+  assert.throws(() => teamOptions("init", ["--share", "readme"]), { code: "usage" });
+  assert.deepEqual(teamOptions("snapshots", ["--share", "A", "--share", "B"]).share, ["A", "B"]);
+  assert.deepEqual(teamOptions("cleanup", ["--state", "failed", "--state", "missed"]).state, ["failed", "missed"]);
+});
+
+test("team startup distinguishes missing, unreadable and invalid configuration before initializing a data directory", t => {
+  const { root } = fixture(t);
+  const dir = path.join(root, "unused");
+  const cfg = path.join(root, "private-config.json");
+  const serve = file => run(root, ["serve", "--config", file, "--data", dir], 1);
+  assert.match(serve(cfg), /team_config_missing/);
+  assert.match(serve(root), /team_config_unreadable/);
+  for (const body of ['{"private-marker":', "null", "[]"]) {
+    fs.writeFileSync(cfg, body);
+    const message = serve(cfg);
+    assert.match(message, /team_config_invalid/);
+    assert.equal(message.includes(root) || message.includes("private-marker"), false);
+  }
+  assert.equal(fs.existsSync(dir), false);
+});
+
 test("team upgrade is offline, refuses an occupied output and makes an explicit backup on a current installation", async t => {
   const f = await service(t);
   const out = path.join(f.root, "before.sqlite");
