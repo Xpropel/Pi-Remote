@@ -1,4 +1,4 @@
-import { useId, type KeyboardEvent, type ReactNode } from "react"
+import { useId, type ReactNode } from "react"
 import { cn } from "@/lib/utils"
 import { MenuItem, MenuLabel, MenuSeparator, MenuSurface } from "@/components/kit"
 import {
@@ -16,6 +16,7 @@ import {
   Play,
   Trash,
 } from "@/components/kit/icons"
+import { onSheetMenuKeyDown } from "@/components/pi/shared/sheetMenuKeys"
 import { piShortId, usePiMenuSurface, usePiStatic, type PiOverlayControl } from "@/components/pi/shared"
 import { t, tpl } from "../../../i18n/index.ts"
 
@@ -77,28 +78,6 @@ interface Item {
   /** P5: disabled reason (read by screen readers via aria-describedby) */
   reason?: string
   desktopOnly?: boolean
-}
-
-const ENABLED_ITEM = '[role="menuitem"]:not([aria-disabled="true"])'
-
-/**
- * Keyboard handling when interactive inside a sheet (static surface; design §4.7: sheet focus enters first enabled item): ↑↓ / Home / End cycle enabled items (wrapping),
- * Enter / Space activates. Radix menus (inside PiMenu) handle these keys themselves and bypass this.
- */
-function onSheetMenuKeyDown(event: KeyboardEvent<HTMLDivElement>) {
-  const items = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(ENABLED_ITEM))
-  const at = items.indexOf(event.target as HTMLElement)
-  if (at < 0) return
-  if (event.key === "Enter" || event.key === " ") {
-    event.preventDefault()
-    items[at].click()
-    return
-  }
-  const next =
-    event.key === "ArrowDown" ? (at + 1) % items.length : event.key === "ArrowUp" ? (at - 1 + items.length) % items.length : event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 : -1
-  if (next < 0) return
-  event.preventDefault()
-  items[next].focus()
 }
 
 /**

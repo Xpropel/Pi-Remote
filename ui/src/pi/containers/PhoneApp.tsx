@@ -24,6 +24,7 @@ import {
   usePiFrame,
   usePiStatic,
 } from "@/components/pi/shared"
+import { onSheetMenuKeyDown } from "@/components/pi/shared/sheetMenuKeys"
 import { usePiPhoneNav, type PiPhoneNav } from "@/pi/hooks/usePiPhoneNav"
 import { MobileLayerContext, useMobileLayers } from "@/pi/mobile/layers"
 import { MobileListContext, useMobileListVisit } from "@/pi/mobile/listPosition"
@@ -127,13 +128,16 @@ function mobileThemeOf(theme: PiTheme | undefined): "light" | "dark" {
 }
 
 const A_PHONE_PANE_SHEET = "a:phone-pane"
-const EMPTY_ITEMS: PiContainerProps["relay"]["transcript"]["items"] = []
 
 function PhonePaneSwitcherSheet({ relay, ui, act }: PiContainerProps) {
+  const isStatic = usePiStatic()
+  const visible = ui.sheet?.id === A_PHONE_PANE_SHEET
+  // Keep parsed edits for repeat visits. A closed sheet can skip walking
+  // the transcript and rebuilding file rows on every streamed update.
   const [changesCache] = useState(createChangesCache)
-  const items = relay.roomId ? relay.transcript.items : EMPTY_ITEMS
-  const changes = useMemo(() => changesOfSessionCached(items, changesCache), [items, changesCache])
-  if (ui.sheet?.id !== A_PHONE_PANE_SHEET) return null
+  const items = visible && relay.roomId ? relay.transcript.items : null
+  const changes = useMemo(() => items && changesOfSessionCached(items, changesCache), [items, changesCache])
+  if (!visible) return null
   const showShell = shellAccessOf(relay).available
   const runningTerminals = relay.terminalItems.filter((t) => t.state === "running").length
   const selectPane = (kind: "shell" | "terminal" | "changes" | "file") => {
@@ -148,7 +152,12 @@ function PhonePaneSwitcherSheet({ relay, ui, act }: PiContainerProps) {
         if (!open) act.closeSheet()
       }}
     >
-      <MenuSurface kind="static" aria-label={__piT("Panels & tools")} className="w-full bg-transparent p-0 shadow-none">
+      <MenuSurface
+        kind="static"
+        aria-label={__piT("Panels & tools")}
+        onKeyDown={isStatic ? undefined : onSheetMenuKeyDown}
+        className="w-full bg-transparent p-0 shadow-none"
+      >
         {showShell && (
           <MenuItem
             tabIndex={0}

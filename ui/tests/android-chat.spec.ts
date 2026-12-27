@@ -219,6 +219,50 @@ test("returning to the command log catches up a running timer and a finished res
   expect(host.sends).toHaveLength(0)
 })
 
+test("the phone panels menu follows keyboard input and counts changes made while open or closed", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" })
+  const host = await openConversation(page, "light", false)
+  const write = (id: string, content: string) => {
+    const timestamp = Date.now()
+    host.event({ type: "message_end", message: {
+      role: "assistant", timestamp, stopReason: "toolUse",
+      content: [{ type: "toolCall", name: "write", id, arguments: { path: id + ".txt", content } }],
+    } })
+    host.event({ type: "message_end", message: {
+      role: "toolResult", timestamp: timestamp + 1, toolName: "write", toolCallId: id, content: "Saved",
+    } })
+  }
+  const trigger = page.locator('[data-cw-id="pi-phone-pane-trigger"]:visible')
+  const menu = page.getByRole("menu", { name: "Panels & tools" })
+  const items = menu.getByRole("menuitem")
+  const changes = menu.getByRole("menuitem", { name: /Changes/ })
+  write("first", "one\ntwo")
+  await trigger.click()
+  await expect(changes).toContainText("+2 −0")
+  await expect(items.first()).toBeFocused()
+  await page.keyboard.press("ArrowUp")
+  await expect(items.last()).toBeFocused()
+  await page.keyboard.press("ArrowDown")
+  await expect(items.first()).toBeFocused()
+  await page.keyboard.press("End")
+  await page.keyboard.press("ArrowUp")
+  await expect(changes).toBeFocused()
+  write("second", "three")
+  await expect(changes).toContainText("+3 −0")
+  await expect(changes).toBeFocused()
+  await page.keyboard.press("Home")
+  await expect(items.first()).toBeFocused()
+  await page.keyboard.press("Escape")
+  await expect(trigger).toBeFocused()
+  write("third", "four\nfive")
+  await trigger.press("Enter")
+  await expect(changes).toContainText("+5 −0")
+  await page.keyboard.press("End")
+  await page.keyboard.press("ArrowUp")
+  await page.keyboard.press("Enter")
+  await expect(page.locator('[data-pi-part="changes-pane"]')).toContainText("third.txt")
+})
+
 test("a visible reply advances at its own minute boundary without a navigation event", async ({ page }) => {
   await page.clock.install({ time: Date.now() })
   await openConversation(page, "light", false)
