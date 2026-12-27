@@ -3,7 +3,7 @@ import { SessionRows, type RowPosition } from "../sidebar/components/SessionRows
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { PI_SIDEBAR_COPY, type PiSidebarSession } from "../sidebar/types.ts"
 import { usePiMotion } from "../hooks/useReducedMotion.ts"
-import { MOBILE_GROUP_TONE_LABEL, mobileGroupToneOf } from "./groupTone.ts"
+import { MOBILE_GROUP_TONE_LABEL, mobileGroupToneOf, mobileSessionMarkerOf } from "./groupTone.ts"
 import { IconArchive, IconChevronDown, IconCompose, IconFolder, IconInbox, IconMonitor, IconPin, IconSearch, IconSettings } from "./icons"
 import { LongPressCard } from "./LongPressCard"
 import { useMobileLayer } from "./layers"
@@ -383,6 +383,7 @@ function DrawerSessionRow({
   const timerRef = useRef<number | null>(null)
   const originRef = useRef<{ x: number; y: number } | null>(null)
   const suppressClickRef = useRef(false)
+  const { marker, label } = mobileSessionMarkerOf(session)
   const clearTimer = () => {
     if (timerRef.current != null) window.clearTimeout(timerRef.current)
     timerRef.current = null
@@ -398,6 +399,9 @@ function DrawerSessionRow({
         data-selected={session.selected ? "" : undefined}
         data-menu-open={menuOpen ? "" : undefined}
         aria-haspopup="dialog"
+        aria-current={session.selected ? "page" : undefined}
+        aria-keyshortcuts="Shift+F10"
+        aria-description={label}
         aria-label={tpl`${session.title}${session.dateTimeLabel ? ` · ${session.dateTimeLabel}` : ""} (long-press or press Shift+F10 to open the action card)`}
         onClick={() => onOpen(session.key)}
         onClickCapture={(event) => {
@@ -443,7 +447,7 @@ function DrawerSessionRow({
         }}
       >
         <span className="pm-drawer-slot" aria-hidden>
-          <span className="pm-row-dot" data-marker={session.status.tone !== "idle" ? session.status.tone : session.unread ? "unread" : "idle"}>
+          <span className="pm-row-dot" data-marker={marker}>
             <span className="pm-dot-core" />
           </span>
         </span>

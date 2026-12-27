@@ -7,7 +7,7 @@ const deviceId = "desk"
 const label = "Visible receipts"
 const answer = "The first example is complete."
 
-async function setup(page: Page, phone: boolean) {
+async function setup(page: Page, phone: boolean, mobileNav?: "list" | "drawer") {
   const app = await openDataRelay({ requireAdminForCommands: true })
   const requests: { op: string; params: Record<string, unknown> }[] = []
   const results: { op: string; ok: boolean }[] = []
@@ -21,24 +21,33 @@ async function setup(page: Page, phone: boolean) {
     const pong = once(device.socket, "pong")
     device.socket.ping()
     await pong
-    const host = await app.connect([], "local")
-    host.send({ type: "room_register", room: { id: roomId, deviceId, label,
-      name: label, platform: "linux", cwd: "/work", epoch: 1, instance: "inbox-browser" } })
-    await host.next(frame => frame.type === "room_registered")
-    const emit = (event: unknown) => host.send({ type: "event", room: roomId, event })
-    const turn = (text: string) => {
-      emit({ type: "agent_start" })
-      emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text }],
-        timestamp: Date.now(), stopReason: "stop" } })
-      emit({ type: "agent_settled" })
+    const openRoom = async (id: string, name: string) => {
+      const host = await app.connect([], "local")
+      host.send({ type: "room_register", room: { id, deviceId, label: name,
+        name, platform: "linux", cwd: "/work", epoch: 1, instance: "inbox-browser-" + id } })
+      await host.next(frame => frame.type === "room_registered")
+      const emit = (event: unknown) => host.send({ type: "event", room: id, event })
+      const turn = (text: string) => {
+        emit({ type: "agent_start" })
+        emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text }],
+          timestamp: Date.now(), stopReason: "stop" } })
+        emit({ type: "agent_settled" })
+      }
+      const start = () => {
+        emit({ type: "agent_start" })
+        host.send({ type: "state", room: id, busy: true })
+      }
+      return { start, turn }
     }
+    const { turn } = await openRoom(roomId, label)
     await page.setViewportSize(phone ? { width: 390, height: 844 } : { width: 1366, height: 800 })
-    await page.addInitScript(room => {
+    await page.addInitScript(({ room, mobileNav }) => {
       sessionStorage.setItem("pi_room", room)
+      if (mobileNav) localStorage.setItem("pi_remote_pi_prefs", JSON.stringify({ mobileNav }))
       // Headless Chromium focuses all Playwright pages. Model an open
       // window whose OS focus is currently on another application.
       document.hasFocus = () => false
-    }, roomId)
+    }, { room: roomId, mobileNav })
     await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, client => {
       const server = client.connectToServer()
       client.onMessage(raw => {
@@ -64,7 +73,7 @@ async function setup(page: Page, phone: boolean) {
       if (!await editor.isVisible()) await row.click()
     }
     await expect(editor).toBeVisible()
-    return { app, requests, results, turn }
+    return { app, requests, results, turn, openRoom }
   } catch (error) {
     await app.close()
     throw error
@@ -128,6 +137,37 @@ test("a phone Pending item opens the current conversation even after returning t
     await app.close()
   }
 })
+
+for (const mode of ["list", "drawer"] as const) {
+  test("a phone " + mode + " row exposes its unread status, active session and keyboard action", async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: "reduce" })
+    const { app, openRoom, requests } = await setup(page, true, mode)
+    try {
+      const { turn, start } = await openRoom("other-task", "Second report")
+      turn(answer)
+      if (mode === "list") await page.goBack()
+      else await page.getByRole("button", { name: /Open sidebar/ }).click()
+      const row = page.locator('[data-pi-row-key="other-task"]:visible').first()
+      const active = page.locator(`[data-pi-row-key="${roomId}"]:visible`).first()
+      await expect(row.locator('[data-marker="unread"]')).toBeVisible()
+      await expect(row).toHaveAccessibleDescription("Unread completions")
+      await expect(row).not.toHaveAttribute("aria-current", "page")
+      await expect(active).toHaveAttribute("aria-current", "page")
+      await expect(row).toHaveAttribute("aria-keyshortcuts", "Shift+F10")
+      await row.press("Shift+F10")
+      await expect(page.getByRole("dialog", { name: /session actions/ })).toBeVisible()
+      await page.keyboard.press("Escape")
+      await expect(row).toBeFocused()
+      start()
+      await expect(row.locator('[data-marker="running"]')).toBeVisible()
+      await expect(row).toHaveAccessibleDescription("Running")
+      expect(requests).toEqual([])
+    } finally {
+      await page.close()
+      await app.close()
+    }
+  })
+}
 
 test("manual dismissal in Pending cannot clear a newer alert with the same timestamp", async ({ page }) => {
   const { app, requests, results } = await setup(page, false)
