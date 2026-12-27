@@ -1892,6 +1892,26 @@ test("a delivered or failed receipt retires only its own echo and an invalid cid
   );
 });
 
+test("health room counts skip session projection for both GET and HEAD", async t => {
+  const relay = await boot();
+  t.after(() => relay.close());
+  for (let i = 0; i < 80; i++) {
+    const room = relay.rooms.get("health-" + i);
+    room.online = i % 2 === 0;
+  }
+  const lookup = t.mock.method(relay.rooms, "sessionLookup");
+  const schedule = t.mock.method(relay.rooms, "schedulesOf");
+  const url = `http://127.0.0.1:${relay.viewerPort}/healthz`;
+  const body = await (await fetch(url)).json();
+  assert.deepEqual(body.rooms, { online: 40, total: 80 });
+  assert.deepEqual(body.devices, { online: 0, total: 0 });
+  const head = await fetch(url, { method: "HEAD" });
+  assert.equal(head.status, 200);
+  assert.equal(await head.text(), "");
+  assert.equal(lookup.mock.callCount(), 0);
+  assert.equal(schedule.mock.callCount(), 0);
+});
+
 test("GET /healthz: unauthenticated, returns counts and version only without room names, paths, or device names", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());

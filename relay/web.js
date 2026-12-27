@@ -286,7 +286,7 @@ function makeServeWeb(webRoot, options = {}) {
 
 /** GET /healthz body: counts, version, and non-secret relayId only, never room names, paths, or device names */
 function healthBody(rooms, startedAt, serverName, relayId) {
-  const roomList = rooms.list();
+  const roomCounts = rooms.listedCounts();
   let devices = [];
   try {
     devices = rooms.deviceSnapshot().filter((device) => device.id !== UNREGISTERED_DEVICE);
@@ -300,7 +300,7 @@ function healthBody(rooms, startedAt, serverName, relayId) {
     uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
     ...(serverName ? { serverName } : null),
     ...(relayId ? { relayId } : null),
-    rooms: { online: roomList.filter((room) => room.online).length, total: roomList.length },
+    rooms: roomCounts,
     devices: { online: devices.filter((device) => device.online).length, total: devices.length },
     viewers: rooms.viewers.size,
   };

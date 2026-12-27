@@ -391,6 +391,31 @@ test("D: createdAt is stamped at creation and stays immutable across activity/re
   assert.ok(r.lastActivity > 1, "lastActivity still refreshes");
 });
 
+test("health room counts use the same visibility rules without reading session details", t => {
+  const now = 1_800_000_000_000;
+  t.mock.method(Date, "now", () => now);
+  const rooms = makeRooms({ schedule: fakeSchedule({ scheduled: [{ id: "pending" }] }) });
+  liveRoom(rooms, "online");
+  liveRoom(rooms, "still-sealing").sealing = true;
+  liveRoom(rooms, "being-removed");
+  rooms.cleanup = { has: (_account, _device, id) => id === "being-removed" };
+  shell(rooms, "outside").lastActivity = now - 1001;
+  shell(rooms, "boundary").lastActivity = now - 1000;
+  shell(rooms, "scheduled").lastActivity = 0;
+  const watched = shell(rooms, "watched");
+  watched.lastActivity = 0;
+  watched.viewers.add({});
+  const visible = rooms.list();
+  assert.deepEqual(visible.map(r => r.id).sort(), ["boundary", "online", "scheduled", "watched"]);
+  assert.deepEqual(rooms.list({ includeOffline: false }).map(r => r.id), ["online"]);
+  let reads = 0;
+  rooms.sessionLookup = rooms.deviceSnapshot = rooms.schedulesOf = () => { reads++; return []; };
+  assert.deepEqual(rooms.listedCounts(), { online: 1, total: 4 });
+  watched.viewers.clear();
+  assert.deepEqual(rooms.listedCounts(), { online: 1, total: 3 });
+  assert.equal(reads, 0);
+});
+
 test("D: list() exposes createdAt and listFor() keeps it regardless of caps", () => {
   const rooms = makeRooms();
   const r = shell(rooms, "listed-1");

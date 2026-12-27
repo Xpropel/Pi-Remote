@@ -1627,6 +1627,26 @@ class Rooms {
     const room = this.map.get(roomId);
     releaseSnapshot(room);
   }
+  /** Only the public roster and its aggregate counts use this predicate.
+   * Eviction has additional persistence and teardown requirements. */
+  _listed(room, cutoff, includeOffline) {
+    if (room.sealing || this.cleanup?.has(room.accountId || DEFAULT_ACCOUNT, room.deviceId || UNREGISTERED_DEVICE, room.id)) return false;
+    if (room.online) return true;
+    if (!includeOffline) return false;
+    if (!room.viewers.size && (room.lastActivity || 0) < cutoff) return this.shellHasArmedSchedule(room);
+    return true;
+  }
+  /** A health probe needs neither the full row nor its sorted position. */
+  listedCounts() {
+    const cutoff = Date.now() - this.config.roomIdleEvictMs;
+    let total = 0, online = 0;
+    for (const room of this.map.values()) {
+      if (!this._listed(room, cutoff, true)) continue;
+      total++;
+      if (room.online) online++;
+    }
+    return { online, total };
+  }
   /** List online rooms plus retained offline rooms (with lastActivity so UI can pick the latest per cwd). */
   list({ includeOffline = true } = {}) {
     const cutoff = Date.now() - this.config.roomIdleEvictMs;
@@ -1653,12 +1673,7 @@ class Rooms {
     const metaAckAccounts = new Set();
     const facts = [];
     for (const room of this.map.values()) {
-      if (room.sealing || this.cleanup?.has(room.accountId || DEFAULT_ACCOUNT, room.deviceId || UNREGISTERED_DEVICE, room.id)) continue;
-      if (!room.online) {
-        if (!includeOffline) continue;
-        // Hide stale unviewed offline rooms due for idle eviction
-        if (!room.viewers.size && (room.lastActivity || 0) < cutoff && !this.shellHasArmedSchedule(room)) continue;
-      }
+      if (!this._listed(room, cutoff, includeOffline)) continue;
       const session = this.sessionLookup
         ? this.sessionLookup(room.accountId || DEFAULT_ACCOUNT, room.deviceId || UNREGISTERED_DEVICE, room.id)
         : null;
