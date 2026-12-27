@@ -105,3 +105,97 @@ test("switching modes terminates an in-flight decoder without waiting for a resu
   expect(errors).toEqual([])
   expect(sockets).toEqual([])
 })
+
+test("closing the camera with Escape returns focus and discards a late detection", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  const { sockets, errors } = await openForm(page)
+  await image(page, false, true)
+  await page.evaluate(() => {
+    Reflect.set(window, "BarcodeDetector", class {
+      detect() {
+        return new Promise(resolve => {
+          Reflect.set(window, "deliverLate", () => resolve([{ rawValue: "http://127.0.0.1:7799/#t=late" }]))
+        })
+      }
+    })
+  })
+  const scan = page.locator('[data-cw-id="pi-login-scan-qr"]')
+  await scan.click()
+  await page.locator('[data-cw-id="pi-qr-source-camera"]').click()
+  await page.waitForFunction(() => !!Reflect.get(window, "deliverLate"))
+  const close = page.getByRole("button", { name: "Close scanner" })
+  await expect(close).toBeFocused()
+  await page.keyboard.press("Shift+Tab")
+  await expect(page.locator('[data-cw-id="pi-qr-scanner-pick-photo"]')).toBeFocused()
+  await page.keyboard.press("Escape")
+  await expect(close).toHaveCount(0)
+  await expect(scan).toBeFocused()
+  await page.evaluate(() => Reflect.get(window, "deliverLate")())
+  expect(await page.evaluate(() => Reflect.get(window, "testCamera")?.readyState)).toBe("ended")
+  expect(sockets).toEqual([])
+  expect(errors).toEqual([])
+})
+
+test("a native padded image hit does not download a local decoder", async ({ page }) => {
+  const requests: string[] = []
+  page.on("request", req => { if (/\/(jsQR|qrWorker)-/.test(req.url())) requests.push(req.url()) })
+  const { sockets, workers } = await openForm(page)
+  await page.evaluate(() => {
+    Reflect.set(window, "BarcodeDetector", class {
+      async detect(source: unknown) {
+        return source instanceof HTMLCanvasElement ? [{ rawValue: "http://127.0.0.1:7799/#t=qr-test-viewer" }] : []
+      }
+    })
+  })
+  await page.locator('[data-cw-id="pi-qr-album-input"]').setInputFiles(await image(page))
+  await expect.poll(() => sockets).toEqual(["ws://127.0.0.1:7799/"])
+  expect(workers).toEqual([])
+  expect(requests).toEqual([])
+})
+
+for (const action of ["the page is hidden", "video playback fails"] as const) {
+  test("the camera releases its stream when " + action, async ({ page }) => {
+    const { sockets, errors } = await openForm(page)
+    await image(page, false, true)
+    await page.evaluate(rejectPlayback => {
+      Reflect.set(window, "BarcodeDetector", class { async detect() { return [] } })
+      if (rejectPlayback) HTMLVideoElement.prototype.play = async () => { throw new DOMException("Cannot play") }
+    }, action === "video playback fails")
+    await page.locator('[data-cw-id="pi-login-scan-qr"]').click()
+    await page.locator('[data-cw-id="pi-qr-source-camera"]').click()
+    if (action === "the page is hidden") {
+      await page.waitForFunction(() => Reflect.get(window, "testCamera")?.readyState === "live")
+      await page.evaluate(() => {
+        Object.defineProperty(document, "hidden", { value: true })
+        document.dispatchEvent(new Event("visibilitychange"))
+      })
+      await expect(page.getByRole("dialog")).toHaveCount(0)
+    } else {
+      await expect(page.getByText("Camera QR scanning is unavailable here", { exact: false })).toBeVisible()
+      await expect(page.locator('[data-cw-id="pi-qr-scanner-pick-photo"]')).toBeEnabled()
+    }
+    await expect.poll(() => page.evaluate(() => Reflect.get(window, "testCamera")?.readyState)).toBe("ended")
+    expect(sockets).toEqual([])
+    expect(errors).toEqual([])
+  })
+}
+
+test("closing while permission is pending stops a late camera stream", async ({ page }) => {
+  const { sockets, errors } = await openForm(page)
+  await image(page, false, true)
+  await page.evaluate(() => {
+    const get = navigator.mediaDevices.getUserMedia
+    navigator.mediaDevices.getUserMedia = () => new Promise(resolve => {
+      Reflect.set(window, "resolvePermission", () => resolve(get()))
+    })
+  })
+  await page.locator('[data-cw-id="pi-login-scan-qr"]').click()
+  await page.locator('[data-cw-id="pi-qr-source-camera"]').click()
+  await page.waitForFunction(() => !!Reflect.get(window, "resolvePermission"))
+  await page.locator('[data-cw-id="pi-qr-scanner-close"]').click()
+  await expect(page.getByRole("dialog")).toHaveCount(0)
+  await page.evaluate(() => Reflect.get(window, "resolvePermission")())
+  await expect.poll(() => page.evaluate(() => Reflect.get(window, "testCamera")?.readyState)).toBe("ended")
+  expect(sockets).toEqual([])
+  expect(errors).toEqual([])
+})

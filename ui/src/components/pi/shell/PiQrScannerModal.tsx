@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useEffectEvent, useRef, useState } from "react"
 import { Camera, Image as ImageIcon, X } from "lucide-react"
-import { PiSheet } from "@/components/pi/shared/PiOverlay"
+import { PiOverlay, PiSheet } from "@/components/pi/shared/PiOverlay"
 import { cn } from "@/lib/utils"
 import { createBarcodeDetector } from "./qrImageDecode"
 import { LocalQrDecoder } from "./qrLocal"
@@ -96,30 +96,41 @@ export interface PiQrScannerModalProps {
  * `jsqr` (with `inversionAttempts: "attemptBoth"` for dark-theme terminal QR codes)
  * over an offscreen canvas so zero QR decoding code ships in the initial bundle.
  */
-export function PiQrScannerModal({ open, onClose, onDetected, onPickPhoto }: PiQrScannerModalProps) {
+export function PiQrScannerModal({ open, onClose, ...props }: PiQrScannerModalProps) {
+  if (!open) return null
+  return (
+    <PiOverlay
+      label={t("Scan QR code")}
+      onOpenChange={(next) => { if (!next) onClose() }}
+      returnFocus={() => document.querySelector('[data-cw-id="pi-login-scan-qr"]')}
+      backdrop={false}
+      contentData={{ "data-cw-id": "pi-qr-scanner-modal" }}
+      className="absolute inset-0 flex flex-col bg-(--cw-pi-scanner-bg) text-white"
+    >
+      <CameraView {...props} onClose={onClose} />
+    </PiOverlay>
+  )
+}
+
+function CameraView({ onClose, onDetected, onPickPhoto }: Omit<PiQrScannerModalProps, "open">) {
   const videoRef = useRef<HTMLVideoElement | null>(null)
-  const onDetectedRef = useRef(onDetected)
-  const onCloseRef = useRef(onClose)
   const [error, setError] = useState("")
   const [starting, setStarting] = useState(true)
+  const close = useEffectEvent(onClose)
+  const report = useEffectEvent(onDetected)
 
   useEffect(() => {
-    onDetectedRef.current = onDetected
-    onCloseRef.current = onClose
-  }, [onDetected, onClose])
-
-  useEffect(() => {
-    if (!open) return
     let disposed = false
     let stream: MediaStream | null = null
     const decoder = new LocalQrDecoder()
-    let rafId = 0
-    let lastScanAt = 0
+    let nextScan: number | undefined
+    const video = videoRef.current
 
     const stopAll = () => {
       disposed = true
       decoder.dispose()
-      if (rafId) window.cancelAnimationFrame(rafId)
+      window.clearTimeout(nextScan)
+      if (video) video.srcObject = null
       if (stream) {
         for (const track of stream.getTracks()) {
           try {
@@ -133,9 +144,12 @@ export function PiQrScannerModal({ open, onClose, onDetected, onPickPhoto }: PiQ
     }
 
     const start = async () => {
-      setError("")
-      setStarting(true)
-      if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+      if (disposed) return
+      if (document.hidden) {
+        close()
+        return
+      }
+      if (!video || typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
         setStarting(false)
         setError(t("Camera QR scanning is unavailable here; paste a link instead."))
         return
@@ -153,11 +167,7 @@ export function PiQrScannerModal({ open, onClose, onDetected, onPickPhoto }: PiQ
         return
       }
       if (disposed) {
-        stopAll()
-        return
-      }
-      const video = videoRef.current
-      if (!video) {
+        // Permission may have resolved after the user closed the scanner.
         stopAll()
         return
       }
@@ -165,7 +175,11 @@ export function PiQrScannerModal({ open, onClose, onDetected, onPickPhoto }: PiQ
       try {
         await video.play()
       } catch {
-        /* autoplay policy fallback */
+        if (!disposed) {
+          stopAll()
+          setError(t("Camera QR scanning is unavailable here; paste a link instead."))
+        }
+        return
       }
       if (disposed) return
       setStarting(false)
@@ -178,8 +192,7 @@ export function PiQrScannerModal({ open, onClose, onDetected, onPickPhoto }: PiQ
       const tick = async () => {
         if (disposed) return
         const now = performance.now()
-        if (now - lastScanAt >= 220 && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
-          lastScanAt = now
+        if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
           try {
             let value = ""
             if (detector) {
@@ -205,39 +218,36 @@ export function PiQrScannerModal({ open, onClose, onDetected, onPickPhoto }: PiQ
             }
             if (!disposed && value) {
               stopAll()
-              onDetectedRef.current(value)
-              onCloseRef.current()
+              report(value)
+              close()
               return
             }
           } catch {
             /* ignore transient frame decode error */
           }
         }
-        if (!disposed) {
-          rafId = window.requestAnimationFrame(() => {
-            void tick()
-          })
-        }
+        // Sample at most once per interval. No animation-frame polling
+        // while the camera is still starting or between slow decodes.
+        if (!disposed) nextScan = window.setTimeout(tick, Math.max(0, 220 - (performance.now() - now)))
       }
-      rafId = window.requestAnimationFrame(() => {
-        void tick()
-      })
+      void tick()
     }
 
+    const onHidden = () => {
+      if (disposed || !document.hidden) return
+      stopAll()
+      close()
+    }
+    document.addEventListener("visibilitychange", onHidden)
     void start()
-    return stopAll
-  }, [open])
-
-  if (!open) return null
+    return () => {
+      document.removeEventListener("visibilitychange", onHidden)
+      stopAll()
+    }
+  }, [])
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label={t("Scan QR code")}
-      data-cw-id="pi-qr-scanner-modal"
-      className="fixed inset-0 z-(--cw-pi-z-modal) flex flex-col bg-(--cw-pi-scanner-bg) text-white"
-    >
+    <>
       <div
         className="flex shrink-0 items-center justify-between px-5 pb-3"
         style={{ paddingTop: "calc(var(--cw-pi-safe-top, 0px) + 14px)" }}
@@ -321,6 +331,6 @@ export function PiQrScannerModal({ open, onClose, onDetected, onPickPhoto }: PiQ
           </>
         )}
       </div>
-    </div>
+    </>
   )
 }
