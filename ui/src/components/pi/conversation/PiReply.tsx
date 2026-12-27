@@ -22,24 +22,30 @@ interface SectionProps {
 
 const Section = memo(function Section({ text, eager, growing, live, scrollRoot }: SectionProps) {
   const node = useRef<HTMLDivElement>(null)
-  const [ready, setReady] = useState(typeof IntersectionObserver === "undefined")
+  // An eager tail can become an earlier section during the next append.
+  // Keep its existing DOM until the observer confirms it is offscreen.
+  const [display, setDisplay] = useState<"source" | "tail" | "ready">(
+    typeof IntersectionObserver === "undefined" ? "ready" : eager ? "tail" : "source",
+  )
+  if (eager && display === "source") setDisplay("tail")
   const anchor = useRef<Anchor | undefined>(undefined)
-  const rich = ready || eager
+  const ready = display === "ready"
+  const rich = display !== "source" || eager
   useEffect(() => {
     const target = node.current
     if (!target || !eager || ready || !growing) return
     const retain = () => {
       const selection = target.ownerDocument.getSelection()
-      if (selection && !selection.isCollapsed && target.parentElement?.contains(selection.anchorNode)) setReady(true)
+      if (selection && !selection.isCollapsed && target.parentElement?.contains(selection.anchorNode)) setDisplay("ready")
     }
     target.ownerDocument.addEventListener("selectionchange", retain)
     return () => target.ownerDocument.removeEventListener("selectionchange", retain)
   }, [eager, ready, growing])
   useEffect(() => {
     const target = node.current
-    if (rich || !target) return
+    if (eager || ready || !target) return
     const root = target.closest<HTMLElement>(scrollRoot)
-    if (!root) { setReady(true); return }
+    if (!root) { setDisplay("ready"); return }
     let frame: number | undefined
     const show = () => {
       if (!target.isConnected) return
@@ -57,7 +63,7 @@ const Section = memo(function Section({ text, eager, growing, live, scrollRoot }
       const range = selection && !selection.isCollapsed && selection.rangeCount &&
         root.contains(selection.anchorNode) && root.contains(selection.focusNode) ? selection.getRangeAt(0) : null
       if (!range && target.closest('[data-pi-stick="bottom"]')) {
-        setReady(true)
+        setDisplay("ready")
         return
       }
       anchor.current = {
@@ -65,9 +71,17 @@ const Section = memo(function Section({ text, eager, growing, live, scrollRoot }
         root, height: target.offsetHeight, scroll: root.scrollTop, above: bounds.bottom <= viewport.top,
         end: root.scrollHeight - root.scrollTop - root.clientHeight < 56,
       }
-      setReady(true)
+      setDisplay("ready")
     }
     const stop = observeTranscript(root, target, visible => {
+      if (display === "tail") {
+        const doc = target.ownerDocument
+        const selection = doc.getSelection()
+        const selected = selection && !selection.isCollapsed && selection.containsNode(target, true)
+        const next = visible || selected || target.contains(doc.activeElement) ? "ready" : "source"
+        setDisplay(previous => previous === "tail" ? next : previous)
+        return
+      }
       if (frame !== undefined) cancelAnimationFrame(frame)
       if (visible) frame = requestAnimationFrame(show)
     })
@@ -76,7 +90,7 @@ const Section = memo(function Section({ text, eager, growing, live, scrollRoot }
       document.removeEventListener("selectionchange", show)
       if (frame !== undefined) cancelAnimationFrame(frame)
     }
-  }, [rich, scrollRoot])
+  }, [display, eager, ready, scrollRoot])
   useLayoutEffect(() => {
     const old = anchor.current
     if (!rich || !old || !node.current) return

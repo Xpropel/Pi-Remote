@@ -346,6 +346,25 @@ for (const fallback of [false, true]) test.describe(fallback ? "Older WebView co
 
 test.describe("streaming and reopening team reports", () => {
   test.use({ viewport: { width: 360, height: 740 }, isMobile: true, hasTouch: true })
+  test("a formatted paragraph under the reader stays mounted when later sections arrive", async ({ page }) => {
+    const list = page.locator(".pt-transcript")
+    const section = (title: string) => "**" + title + "** " + "A paragraph for review. ".repeat(60) + "\n\n"
+    await append(page, section("Intro") + section("One") + section("Two") + section("Keep this heading"))
+    const title = list.getByText("Keep this heading", { exact: true })
+    await title.evaluate(el => el.scrollIntoView({ block: "center" }))
+    await expect(button(page, "Jump to latest")).toBeInViewport()
+    await expect(title).toBeInViewport()
+    const original = await title.elementHandle()
+    const y = (await title.boundingBox())!.y
+    await append(page, section("Later details"))
+    await expect(list.getByText("Later details", { exact: true })).toBeAttached()
+    await frames(page)
+    expect(await original!.evaluate(el => el.isConnected)).toBe(true)
+    expect(Math.abs((await title.boundingBox())!.y - y)).toBeLessThan(3)
+    await button(page, "Jump to latest").tap()
+    await expect.poll(() => list.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)).toBeLessThan(3)
+  })
+
   test("typing through long paragraph reflow keeps the tail pinned until the reader moves away", async ({ page }) => {
     const list = page.locator(".pt-transcript")
     const draft = page.getByRole("textbox", { name: "Message", exact: true })
