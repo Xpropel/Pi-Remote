@@ -588,7 +588,16 @@ export async function bridgeCmdQueueSend(bridge: any, args: any) {
         await new Promise((res) => setTimeout(res, 150));
       }
     } finally {
-      if (bridge.retireQueueInterrupt === retire) bridge.retireQueueInterrupt = null;
+      if (bridge.retireQueueInterrupt === retire) {
+        bridge.retireQueueInterrupt = null;
+        // Pi can emit agent_settled while abort() is still pending. The
+        // interrupt guard held back the queue, and a withdrawn selection
+        // will not start a new turn to provide another boundary.
+        if (item.canceled && item.sessionRevision === bridge.sessionRevision &&
+            !bridge.closing && !bridge.shareBlocked && checkSessionBinding(bridge) && bridge.isIdleNow()) {
+          bridge.flushRemoteQueue("idle");
+        }
+      }
     }
   }
   // During the abort wait, the item may have been canceled (queue_cancel jumps the queue) or failed by stop/session switch:

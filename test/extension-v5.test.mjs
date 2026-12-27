@@ -1631,6 +1631,49 @@ test("an old interrupt wait is retired by a room switch and cannot unlock the ne
   } finally { old.resolve(); current.resolve(); quiet(bridge); }
 });
 
+test("canceling send-now does not strand a same-room follow-up when Pi settles before abort returns", async () => {
+  const { bridge, delivered, sent, setIdle } = wiredBusy();
+  const gate = Promise.withResolvers();
+  try {
+    const first = await bridge.cmdSendLike("steer", { message: "withdraw", cid: "withdraw" });
+    const second = await bridge.cmdSendLike("follow_up", { message: "still wanted", cid: "next" });
+    bridge.ctx.abort = () => gate.promise;
+    const sending = bridge.cmdQueueSend({ id: first.queueId });
+    bridge.cmdQueueCancel({ id: first.queueId });
+    setIdle(true);
+    bridge.forward({ type: "agent_settled", aborted: true });
+    assert.equal(delivered.length, 0, "do not overlap the unfinished host interrupt");
+    gate.resolve();
+    assert.equal((await sending).canceled, true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(delivered.map(item => item.content), ["still wanted"]);
+    assert.equal(bridge.findRemoteQueueItem(second.queueId).status, "injected");
+    assert.equal(events(sent, "remote_message_canceled").filter(item => item.cid === "withdraw").length, 1);
+    bridge.forward({ type: "agent_settled" });
+    assert.equal(delivered.length, 1);
+  } finally { gate.resolve(); quiet(bridge); }
+});
+
+test("canceling send-now while Pi remains busy preserves the next normal delivery boundary", async () => {
+  const { bridge, delivered, setIdle } = wiredBusy();
+  const gate = Promise.withResolvers();
+  try {
+    const first = await bridge.cmdSendLike("steer", { message: "withdraw", cid: "withdraw" });
+    await bridge.cmdSendLike("follow_up", { message: "later", cid: "later" });
+    bridge.ctx.abort = () => gate.promise;
+    const sending = bridge.cmdQueueSend({ id: first.queueId });
+    bridge.cmdQueueCancel({ id: first.queueId });
+    gate.resolve();
+    assert.equal((await sending).canceled, true);
+    assert.equal(delivered.length, 0);
+    bridge.forward({ type: "turn_end" });
+    assert.equal(delivered.length, 0);
+    setIdle(true);
+    bridge.forward({ type: "agent_settled" });
+    assert.deepEqual(delivered.map(item => item.content), ["later"]);
+  } finally { gate.resolve(); quiet(bridge); }
+});
+
 test("abort barrier prevents concurrent injection and reports a host that never became idle", async t=>{
   t.mock.timers.enable({apis:["Date","setTimeout"]});
   const {bridge,delivered}=wiredBusy();
