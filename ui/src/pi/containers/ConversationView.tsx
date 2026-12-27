@@ -4,7 +4,7 @@ import { PiSpinner } from "@/components/pi/shared/PiSpinner"
 
 const Transcript = lazy(() => import("./TranscriptContainer").then(
   module => ({ default: module.TranscriptContainer }),
-  () => ({ default: LoadFailure }),
+  () => ({ default: () => <LoadFailure /> }),
 ))
 
 /** The list and the offline onboarding page have no transcript. Keep the

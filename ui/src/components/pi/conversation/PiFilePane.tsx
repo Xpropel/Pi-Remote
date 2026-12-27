@@ -19,7 +19,7 @@ import { t } from "../../../i18n/index.ts"
 
 const PiProse = lazy(() => import("./PiProse").then(
   module => ({ default: module.PiProse }),
-  () => ({ default: LoadFailure }),
+  () => ({ default: () => <LoadFailure /> }),
 ))
 
 export interface PiCodeHighlightRange {

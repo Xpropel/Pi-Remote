@@ -7,6 +7,6 @@ export const loadMobileSettings = () => import("@/pi/settings/mobile/MobileSetti
 export function preloadSettingsPage(variant: "desktop" | "phone") {
   if (!preloadAllowed() || document.visibilityState !== "visible") return
   // A suspended tab may lose the speculative fetch. Actual navigation
-  // still uses Suspense and the normal error boundary.
+  // still shows the loading and recovery controls within Settings.
   void (variant === "phone" ? loadMobileSettings() : loadDesktopSettings()).catch(() => {})
 }

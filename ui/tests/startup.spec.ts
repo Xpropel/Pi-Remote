@@ -282,9 +282,9 @@ for (const saveData of [false, true]) {
   })
 }
 
-async function phoneList(page: Page) {
+async function sessionList(page: Page, width = 390) {
   const { scripts } = watchEntries(page)
-  await page.setViewportSize({ width: 390, height: 844 })
+  await page.setViewportSize({ width, height: 844 })
   await page.routeWebSocket(/.*/, socket => {
     const send = (frame: object) => socket.send(JSON.stringify(frame))
     socket.onMessage(raw => {
@@ -315,7 +315,7 @@ async function phoneList(page: Page) {
 
 test("a phone can return to the list if the first transcript download fails", async ({ page }) => {
   await page.route(/\/assets\/vendor-markdown-.*\.js$/, route => route.abort())
-  const { row, scripts } = await phoneList(page)
+  const { row, scripts } = await sessionList(page)
   expect(scripts.some(path => path.includes("/vendor-markdown-"))).toBe(false)
   await row.click()
   await expect(page.getByRole("alert")).toContainText("This view couldn’t load")
@@ -330,7 +330,7 @@ test("data saving skips idle phone settings and conversation loads but allows ex
   await page.addInitScript(() => {
     Object.defineProperty(navigator, "connection", { value: { effectiveType: "4g", saveData: true }, configurable: true })
   })
-  const { row, scripts } = await phoneList(page)
+  const { row, scripts } = await sessionList(page)
   await page.clock.fastForward(3000)
   const settings = page.getByRole("button", { name: "Settings", exact: true })
   await expect(settings).toBeVisible()
@@ -344,3 +344,55 @@ test("data saving skips idle phone settings and conversation loads but allows ex
   await expect(page.locator('[data-pi-settings-mobile]')).toBeVisible()
   expect(scripts.filter(path => path.includes("/MobileSettingsPage-"))).toHaveLength(1)
 })
+
+for (const width of [390, 1440]) {
+  test("a missing settings download leaves the current login usable at " + width, async ({ page }) => {
+    await page.route(/\/assets\/(?:Mobile)?SettingsPage-.*\.js$/, route => route.abort())
+    let navigations = 0
+    page.on("request", request => {
+      if (request.isNavigationRequest()) navigations++
+    })
+    const { row } = await sessionList(page, width)
+    const settings = page.getByRole("button", { name: "Settings", exact: true })
+    await settings.click()
+    const alert = page.getByRole("alert")
+    await expect(alert).toContainText("This view couldn’t load")
+    await expect(page.locator("[data-pi-variant-error]")).toHaveCount(0)
+    await expect(alert.getByRole("button", { name: "Reload" })).toBeEnabled()
+    await alert.getByRole("button", { name: "Back" }).click()
+    await expect(row).toBeVisible()
+    await row.click()
+    await expect(page.getByText("Current conversation", { exact: true })).toBeVisible()
+    expect(navigations).toBe(1)
+  })
+
+  test("leaving a loading settings page does not reopen it after download at " + width, async ({ page }) => {
+    const hold = Promise.withResolvers<void>()
+    const chunk = /\/assets\/(?:Mobile)?SettingsPage-.*\.js$/
+    await page.route(chunk, async route => {
+      await hold.promise
+      await route.continue()
+    })
+    const download = page.waitForRequest(chunk)
+    const { row } = await sessionList(page, width)
+    const settings = page.getByRole("button", { name: "Settings", exact: true })
+    const panel = page.locator(width === 390 ? "[data-pi-settings-mobile]" : "[data-pi-settings]")
+    await settings.click()
+    const request = await download
+    try {
+      const loading = page.getByRole("region", { name: "Settings", exact: true })
+      await expect(loading.getByRole("status", { name: "Loading…" })).toBeVisible()
+      await loading.getByRole("button", { name: "Back", exact: true }).click()
+      await expect(row).toBeVisible()
+    } finally {
+      hold.resolve()
+    }
+    await (await request.response())?.finished()
+    await row.click()
+    await expect(page.getByText("Current conversation", { exact: true })).toBeVisible()
+    await expect(panel).toHaveCount(0)
+    if (width === 390) await page.goBack()
+    await settings.click()
+    await expect(panel).toBeVisible()
+  })
+}

@@ -1,6 +1,7 @@
 import { settingsEditorKey } from "../settings/pages/settingsWrite.ts"
 import { lazy, Suspense } from "react"
-import { PiSpinner } from "@/components/pi/shared"
+import { LoadFailure } from "@/components/pi/shared/LoadFailure"
+import { PiButton, PiSpinner } from "@/components/pi/shared"
 import { settingsThemeOf, type SettingsTheme } from "@/pi/settings/types"
 import type { PiContainerProps } from "./types"
 import { HostDiagContainer } from "./HostDiagContainer"
@@ -8,16 +9,25 @@ import { PairingContainer } from "./PairingContainer"
 import { t } from "../../i18n/index.ts"
 import { loadDesktopSettings, loadMobileSettings } from "../settings/load"
 
-const SettingsPage = lazy(() => loadDesktopSettings().then((m) => ({ default: m.SettingsPage })))
-const MobileSettingsPage = lazy(() => loadMobileSettings().then((m) => ({ default: m.MobileSettingsPage })))
-
-function SettingsLoadingFallback() {
+// A failed chunk fetch must not take the current session or the local
+// identity recovery screen down with it. Render failures still propagate.
+function SettingsFallback({ p, failed }: { p: PiContainerProps; failed?: boolean }) {
+  const leave = p.act.closeSettings ?? p.act.openSession
   return (
-    <div className="fixed inset-0 z-(--cw-pi-z-sheet) flex items-center justify-center bg-(--cw-bg)">
-      <PiSpinner size={20} label={t("Loading…")} className="text-(--cw-text-3)" />
-    </div>
+    <section aria-label={t("Settings")} className="grid h-full place-items-center overflow-auto">
+      {failed ? <LoadFailure onLeave={leave} /> : (
+        <div className="flex flex-col items-center gap-4">
+          <PiSpinner live size={20} label={t("Loading…")} className="text-(--cw-text-3)" />
+          <PiButton kind="outline" variant={p.variant} onClick={leave}>{t("Back")}</PiButton>
+        </div>
+      )}
+    </section>
   )
 }
+
+const unavailable = () => ({ default: ({ p }: { p: PiContainerProps }) => <SettingsFallback p={p} failed /> })
+const SettingsPage = lazy(() => loadDesktopSettings().then(m => ({ default: m.SettingsPage }), unavailable))
+const MobileSettingsPage = lazy(() => loadMobileSettings().then(m => ({ default: m.MobileSettingsPage }), unavailable))
 
 /**
  * Unified settings v2 route for Cursor host (shared by desktop / phone).
@@ -36,7 +46,7 @@ export function SettingsRoute({ p, theme, identityOnly = false }: { p: PiContain
   if (p.variant === "phone") {
     return (
       <>
-        <Suspense fallback={<SettingsLoadingFallback />}>
+        <Suspense fallback={<SettingsFallback p={p} />}>
           <MobileSettingsPage key={settingsEditorKey(p.relay)} p={p} {...recovery} />
         </Suspense>
         {!identityOnly && <PairingContainer {...p} />}
@@ -45,7 +55,7 @@ export function SettingsRoute({ p, theme, identityOnly = false }: { p: PiContain
     )
   }
   return (
-    <Suspense fallback={<SettingsLoadingFallback />}>
+    <Suspense fallback={<SettingsFallback p={p} />}>
       <SettingsPage key={settingsEditorKey(p.relay)} p={p} theme={theme ?? themeFromDocument()} {...recovery} />
     </Suspense>
   )
