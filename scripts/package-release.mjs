@@ -46,7 +46,18 @@ function run(binary, args, cwd, { input, env } = {}) {
   return result.stdout
 }
 
+// Info-ZIP stores local calendar fields to two-second precision, with
+// years counted from 1980. A SOURCE_DATE_EPOCH of zero is common in CI.
+export function zipEpoch(value) {
+  const seconds = Number(value)
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(seconds) || seconds >= Date.UTC(2108, 0, 1) / 1000) {
+    throw new Error("SOURCE_DATE_EPOCH must be a nonnegative Unix timestamp in seconds before 2108.")
+  }
+  return Math.max(Date.UTC(1980, 0, 1) / 1000, seconds - seconds % 2)
+}
+
 function materialize(dir) {
+  const executables = new Set()
   const lines = run("git", ["ls-files", "--stage", "-z"], root).split("\0").filter(Boolean)
   const paths = lines.flatMap(row => {
     const i = row.indexOf("\t")
@@ -55,6 +66,7 @@ function materialize(dir) {
     if (!/^100(?:644|755) [0-9a-f]+ 0$/.test(row.slice(0, i))) {
       throw new Error("Unexpected link or unresolved merge in release inputs")
     }
+    if (row.startsWith("100755 ")) executables.add(name)
     return [name]
   })
   for (const required of [
@@ -70,7 +82,7 @@ function materialize(dir) {
   const shipped = paths.filter(name => name.startsWith("relay/") && name !== "relay/config.example.json")
     .map(name => name.slice(6)).sort()
   if (!isDeepStrictEqual(shipped, relay)) throw new Error("Review deploy/relay-files.txt before building a release.")
-  return paths
+  return { paths, executables }
 }
 
 // Obtain the original registry tarball, including its license. Never repack
@@ -95,7 +107,7 @@ function buildWeb(dir) {
   // in the developer's web directory is excluded.
   fs.symlinkSync(fs.realpathSync(path.join(root, "ui/node_modules")), deps, "dir")
   try {
-    const env = { PATH: process.env.PATH, HOME: dir, LANG: "C.UTF-8", NODE_ENV: "production", CI: "true" }
+    const env = { PATH: process.env.PATH, HOME: dir, LANG: "C.UTF-8", NODE_ENV: "production", CI: "true", PI_RELEASE_STAGE: "1" }
     run(process.execPath, ["node_modules/vite/bin/vite.js", "build"], uiDir, { env })
   } finally {
     fs.unlinkSync(deps)
@@ -110,21 +122,18 @@ function buildWeb(dir) {
 
 function pack(cwd, target, names) {
   const paths = names.slice().sort()
-  for (const name of paths) {
-    if (!fs.lstatSync(path.join(cwd, name)).isFile() || /[\r\n]/.test(name)) {
-      throw new Error("Only regular files can be packaged")
-    }
-  }
-  run("zip", ["-qX", target, "-@"], cwd, { input: paths.join("\n") + "\n" })
-  run("unzip", ["-tq", target], cwd)
-  const actual = run("unzip", ["-Z1", target], cwd).trim().split(/\r?\n/).sort()
+  const env = { ...process.env, TZ: "UTC", ZIP: "", ZIPOPT: "", UNZIP: "", UNZIPOPT: "" }
+  run("zip", ["-qX", target, "-@"], cwd, { input: paths.join("\n") + "\n", env })
+  run("unzip", ["-tq", target], cwd, { env })
+  const actual = run("unzip", ["-Z1", target], cwd, { env }).trim().split(/\r?\n/).sort()
   if (!isDeepStrictEqual(actual, paths)) throw new Error("Archive inventory differs from the verified file list")
 }
 
 export function packageRelease(tag, destination = path.join(root, "dist/release-packages")) {
+  const epoch = zipEpoch(process.env.SOURCE_DATE_EPOCH ?? run("git", ["log", "-1", "--format=%ct"], root).trim())
   const dir = fs.mkdtempSync(path.join(root, ".release-stage-"))
   try {
-    const files = materialize(dir)
+    const { paths: files, executables } = materialize(dir)
     const version = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8")).version
     tag ||= "v" + version
     if (tag !== "v" + version || !/^v\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(tag)) throw new Error("Invalid package version")
@@ -134,9 +143,17 @@ export function packageRelease(tag, destination = path.join(root, "dist/release-
     const assets = buildWeb(dir)
     const server = files.filter(name => !name.startsWith("ui/") && !name.startsWith("extension/"))
     const archive = kind => "Pi-Remote-" + kind + "-" + tag + ".zip"
-    const create = (kind, list) => pack(dir, path.join(dir, archive(kind)), list)
-    create("relay", [...server, ...assets])
-    create("device-linux", [...files, ...assets, "deploy/web-build.json"])
+    const device = [...files, ...assets, "deploy/web-build.json"]
+    // Only touch the private staging copies. Record Git's executable bit
+    // even when extraction or the builder's umask changed a file's mode.
+    for (const name of device) {
+      const file = path.join(dir, name)
+      if (!fs.lstatSync(file).isFile() || /[\r\n]/.test(name)) throw new Error("Only regular files can be packaged")
+      fs.chmodSync(file, executables.has(name) ? 0o755 : 0o644)
+      fs.utimesSync(file, epoch, epoch)
+    }
+    pack(dir, path.join(dir, archive("relay")), [...server, ...assets])
+    pack(dir, path.join(dir, archive("device-linux")), device)
     for (const os of ["macos", "windows"]) {
       fs.copyFileSync(path.join(dir, archive("device-linux")), path.join(dir, archive("device-" + os)))
     }

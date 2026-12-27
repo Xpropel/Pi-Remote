@@ -497,6 +497,8 @@ npm run package:release
 node test/labs/release.mjs --with-pi
 ```
 
+如需复现相同的 ZIP，请使用相同的 Git 暂存内容、提交和同版本的 Node、Vite、ZIP 工具。打包时统一采用提交的 UTC 时间和 Git 记录的执行权限。也可以将 `SOURCE_DATE_EPOCH` 设为 Unix 秒数来指定时间。ZIP 向下取整到偶数秒，早于 1980 年的时间按 1980 年初处理。
+
 ---
 
 ## 一起参与优化和改进

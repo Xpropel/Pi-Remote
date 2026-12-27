@@ -101,6 +101,10 @@ export default defineConfig({
   // Use relative paths for gallery output so it opens from file:// (CLI --base still takes precedence)
   ...(gallery ? { base: "./" } : {}),
   resolve: {
+    // The ZIP builder links the installed node_modules into a private stage.
+    // Keep its paths relative to that stage so checkout depth cannot change
+    // vendor chunk ordering or invalidate unrelated browser cache entries.
+    preserveSymlinks: process.env.PI_RELEASE_STAGE === "1",
     alias: {
       "@": path.resolve(import.meta.dirname, "./src"),
       ...(gallery ? {

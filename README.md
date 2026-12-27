@@ -497,6 +497,8 @@ npm run package:release
 node test/labs/release.mjs --with-pi
 ```
 
+For repeatable ZIPs, build the same Git index and commit with the same Node, Vite and ZIP tool versions. The packager uses the commit time in UTC and the executable bits from Git. To choose a different timestamp, set `SOURCE_DATE_EPOCH` to whole Unix seconds. ZIP rounds down to even seconds and uses 1980 for earlier dates.
+
 ---
 
 ## Contributing & Community

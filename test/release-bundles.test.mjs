@@ -4,7 +4,19 @@ import { createHash } from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { bundleRuntime, releasePath } from "../scripts/package-release.mjs"
+import { bundleRuntime, releasePath, zipEpoch } from "../scripts/package-release.mjs"
+
+test("release timestamps use UTC DOS precision within the supported ZIP date range", () => {
+  const first = Date.UTC(1980, 0, 1) / 1000
+  const last = Date.UTC(2108, 0, 1) / 1000 - 2
+  assert.equal(zipEpoch("0"), first)
+  assert.equal(zipEpoch(String(first)), first)
+  assert.equal(zipEpoch("1700000001"), 1700000000)
+  assert.equal(zipEpoch(String(last + 1)), last)
+  for (const invalid of ["", "-1", "1s", "1.5", "NaN", " 123", "0x23", String(last + 2), "9".repeat(30)]) {
+    assert.throws(() => zipEpoch(invalid), /SOURCE_DATE_EPOCH/)
+  }
+})
 
 test("release inputs include the host contract, protocol sources and nested UI data modules", () => {
   for (const name of [
