@@ -25,17 +25,17 @@ function Invoke-RelayPhase([string]$Command) {
   # Windows PowerShell adds CRLF to stdin. Normalize it before Bash reads
   # the script. Only fixed verbs, a random file name and hex digest enter
   # the command. Private settings stay on the server.
-  # The OpenSSH option parser separates trust files at spaces.
+  $scriptText | & ssh @sshOptions $Server "tr -d '\r' | bash -s -- $Command"
+  if ($LASTEXITCODE -ne 0) { throw "Relay deployment failed. Check the preceding server diagnostics." }
+}
+function Invoke-RelayTransport([scriptblock]$Action) {
+  # OpenSSH separates trust files at spaces. Resolve ./known_hosts from
+  # one fixed directory throughout preflight, transfer and installation.
   Push-Location -LiteralPath $PSScriptRoot
-  try {
-    $scriptText | & ssh @sshOptions $Server "tr -d '\r' | bash -s -- $Command"
-    if ($LASTEXITCODE -ne 0) { throw "Relay deployment failed. Check the preceding server diagnostics." }
-  } finally {
-    Pop-Location
-  }
+  try { & $Action } finally { Pop-Location }
 }
 if ($Rollback) {
-  Invoke-RelayPhase "rollback"
+  Invoke-RelayTransport { Invoke-RelayPhase "rollback" }
   Write-Host "DONE. Restored the previous relay and service definition."
   exit 0
 }
@@ -79,23 +79,22 @@ try {
   if ($LASTEXITCODE -ne 0) { throw "Could not create the relay archive." }
   $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
   $upload = ".pi-remote-$nonce.tgz"
-  Invoke-RelayPhase "preflight"
-  Write-Host "Uploading $($files.Length) relay files and the service definition in one archive"
-  Push-Location -LiteralPath $PSScriptRoot
-  try {
-    & scp -q @sshOptions $archive "${Server}:$upload"
-    if ($LASTEXITCODE -ne 0) { throw "Transfer failed." }
-  } catch {
+  Invoke-RelayTransport {
+    Invoke-RelayPhase "preflight"
+    Write-Host "Uploading $($files.Length) relay files and the service definition in one archive"
     try {
-      Invoke-RelayPhase "discard $upload"
+      & scp -q @sshOptions $archive "${Server}:$upload"
+      if ($LASTEXITCODE -ne 0) { throw "Transfer failed." }
     } catch {
-      Write-Warning "Check for a partial upload named $upload in the remote home directory."
+      try {
+        Invoke-RelayPhase "discard $upload"
+      } catch {
+        Write-Warning "Check for a partial upload named $upload in the remote home directory."
+      }
+      throw "Upload failed. The installation is unchanged."
     }
-    throw "Upload failed. The installation is unchanged."
-  } finally {
-    Pop-Location
+    Invoke-RelayPhase "install $upload $hash"
   }
-  Invoke-RelayPhase "install $upload $hash"
   Write-Host "DONE. Relay updated and verified."
   Write-Host "Rollback with deploy\deploy-relay.ps1 -Server $Server -Rollback"
 } finally {
