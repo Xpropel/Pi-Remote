@@ -396,6 +396,65 @@ test("scheduler compares indexed immediate and timed queue heads with a stable s
   assert.equal(store.auditPage(owner).items.filter(row => row.action === "missed").length, 1);
 });
 
+test("restart expires overdue work in SQLite and commits exactly one audit entry per missed request", async t => {
+  const setup = fixture(t);
+  const db = openTeam(setup.dir);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const due = now + 60_000, missed = [], waiting = [];
+  try {
+    const store = new TeamStore(db);
+    const token = store.login({ key: setup.first.key }).session;
+    const owner = store.session(token);
+    for (const approval of [false, true]) {
+      const p = store.propose(owner, { proof: setup.first.key, version: db.team().version, device: "Clock",
+        name: approval ? "Review" : "Scheduled" });
+      store.enroll({ projectId: p.id, code: p.code, approval, files: [], grantOwner: true, hostKey: issue("host", setup.first.id) });
+      const thread = store.start(owner, p.id, { projectRevision: 1, operationId: randomUUID(), title: "Schedule" });
+      const submit = due => store.submit(owner, thread.id, { due, message: "Private", operationId: randomUUID(), projectRevision: 1 });
+      for (let i = 0; i < 40; i++) missed.push(submit(due).id);
+      waiting.push(submit(due + 1), submit(due + 120_000), submit());
+    }
+    now = due + 15 * 60_000 + 1;
+    // A failure partway through either project must roll back the entire
+    // restart, including its login invalidation and all audit entries.
+    db.db.exec("CREATE TEMP TRIGGER reject_expiry BEFORE UPDATE OF state ON jobs " +
+      "WHEN old.state='approval' AND new.state='missed' BEGIN SELECT RAISE(ABORT,'failed transition'); END");
+    assert.throws(() => store.reconcile(), { code: "ERR_SQLITE_ERROR" });
+    assert(store.session(token));
+    assert.equal(db.one("SELECT count(*) AS n FROM jobs WHERE state='missed'").n, 0);
+    assert.equal(db.one("SELECT count(*) AS n FROM audit WHERE action='missed'").n, 0);
+    db.db.exec("DROP TRIGGER reject_expiry; ANALYZE");
+    const reads = t.mock.method(db, "all"), writes = t.mock.method(db, "run");
+    store.reconcile();
+    assert.equal(reads.mock.calls.filter(call => call.arguments[0].includes("FROM jobs")).length, 0);
+    assert.equal(writes.mock.calls.filter(call => call.arguments[0].includes("INSERT INTO audit")).length, 1);
+    assert(!store.session(token));
+    store.reconcile();
+    const audit = db.all("SELECT actor,target,version,request_id FROM audit WHERE action='missed' ORDER BY seq");
+    assert.deepEqual(audit.map(row => row.target), missed);
+    const version = db.team().version;
+    assert(audit.every(row => row.version === version && row.actor === null && row.request_id === null));
+  } finally { db.close(); }
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const f = await service(t, setup);
+  for (const id of [missed[0], missed.at(-1)]) {
+    const task = await f.owner.call("tasks/" + id);
+    assert.equal(task.state, "missed");
+    assert.equal(task.revision, 2);
+  }
+  for (const job of waiting) assert.equal((await f.owner.call("tasks/" + job.id)).state, job.state);
+  // An HTTP client may read the new state even with no live subscriptions.
+  // Cross the exact grace boundary for the first task in each project.
+  const expiry = t.mock.method(TeamStore.prototype, "expire");
+  now++;
+  t.mock.timers.tick(1000);
+  assert.deepEqual(expiry.mock.calls[0].result.missed, []);
+  for (const [index, job] of waiting.entries()) {
+    assert.equal((await f.owner.call("tasks/" + job.id)).state, index % 3 ? job.state : "missed");
+  }
+});
+
 test("concurrent backups publish exactly one fully verified copy and never attach existing journals", async t => {
   const f = fixture(t);
   const dir = join(f.root, "copy");

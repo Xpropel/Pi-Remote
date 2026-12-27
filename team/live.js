@@ -84,7 +84,7 @@ class TeamLive {
     let expiryFailures = 0;
     this.tick = setInterval(() => {
       let expired;
-      try { expired = store.expire(); }
+      try { expired = store.expire({ collectMissed: this.viewers.size > 0 }); }
       catch (error) {
         // Retry a rolled-back SQLite sweep next tick. Credentials and
         // dispatch check deadlines independently of this maintenance.
