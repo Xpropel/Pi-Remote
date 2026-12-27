@@ -427,3 +427,16 @@ test("calendar keys follow visual axes and do not wrap into another week or the 
   assert.equal(move("2025-12-22", "End"), "2026-01-01")
   assert.equal(move("2026-01-01", "Tab"), null)
 })
+
+test("the history limit and an incomplete scan are independent signals", () => {
+  const short = snapshotOf([usageDay("2026-10-26")])
+  short.range.hasEarlierDays = true
+  assert.equal(validateUsageSnapshot(short).ok, false)
+  const full = snapshotOf(Array.from({ length: 400 }, (_, i) => usageDay(addDaysToDayKey("2026-10-26", i - 399))))
+  full.range.hasEarlierDays = true
+  assert.equal(validateUsageSnapshot(full).ok, true)
+  assert.match(usageCoverageText(full), /Earlier activity is outside this date range/)
+  assert.doesNotMatch(usageCoverageText(full), /truncated|lower bounds/)
+  full.coverage.truncated = true
+  assert.match(usageCoverageText(full), /Earlier activity.*Scan truncated.*lower bounds/)
+})

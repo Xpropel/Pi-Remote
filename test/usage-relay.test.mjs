@@ -6,7 +6,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { openDataRelay } from "./helpers/data-relay.mjs"
-import { usageEmptySnapshot, refresh } from "../deploy/lib/attach-usage.cjs"
+import { usageEmptySnapshot, usageScanSnapshot, refresh } from "../deploy/lib/attach-usage.cjs"
 import { validateUsageSnapshot } from "../relay/usage.js"
 import { isResultFrame } from "../protocol/personal.mts"
 
@@ -253,4 +253,45 @@ test("each reader of a merged usage scan gets its own conditional decision on fa
   assert.equal(full.snapshotId, snapshotId)
   assert.ok(full.stale)
   assert.deepEqual(host.messages.filter(scan), [])
+})
+
+test("a completed report with earlier activity supports conditional reads and survives offline restart", async t => {
+  const local = dirs(t)
+  const { host, a, close } = await setup(t, local)
+  const history = path.join(local.root, "sessions")
+  const folder = path.join(history, "--long-running--")
+  fs.mkdirSync(folder, { recursive: true })
+  const now = Date.UTC(2026, 9, 20, 12)
+  const timestamp = i => new Date(now - i * 86400000).toISOString()
+  const rows = [{ type: "session", id: "long", version: 3, cwd: local.root, timestamp: timestamp(400) }]
+  for (let i = 400; i >= 0; i--) {
+    rows.push({ type: "message", id: "msg-" + i, timestamp: timestamp(i), message: { role: "user", content: "example" } })
+  }
+  fs.writeFileSync(path.join(folder, "activity.jsonl"), rows.map(row => JSON.stringify(row)).join("\n") + "\n")
+  const { snapshot } = await usageScanSnapshot({ deviceId, now, sessionRoot: history, useCache: false })
+  const first = a.call("usage.get", target)
+  host.send(result(await host.next(scan), snapshot))
+  const received = await first
+  assert.equal(received.snapshot.range.days, 400)
+  assert.equal(received.snapshot.summary.totals.messagesUser, 30)
+  assert.equal(received.snapshot.coverage.truncated, false)
+  assert.equal(received.snapshot.range.hasEarlierDays, true)
+  const same = await a.call("usage.get", { ...target, ifSnapshotId: received.snapshotId })
+  assert.equal(same.unchanged, true)
+  assert.equal(host.messages.some(scan), false)
+
+  // A genuinely incomplete scan with the same date window is still partial.
+  const partial = structuredClone(snapshot)
+  partial.coverage.truncated = true
+  partial.coverage.errors = 1
+  const forced = a.call("usage.get", force)
+  host.send(result(await host.next(scan), partial))
+  assert.deepEqual((await forced).snapshot, partial)
+  await close()
+  const restarted = await openDataRelay({ accountsDir: local.accountsDir })
+  t.after(restarted.close)
+  const later = await restarted.connect()
+  const offline = await later.call("usage.get", target)
+  assert.ok(offline.stale)
+  assert.deepEqual(offline.snapshot, snapshot)
 })

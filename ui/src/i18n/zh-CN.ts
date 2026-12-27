@@ -2428,6 +2428,7 @@ export const ZH_CN: Record<string, string> = {
   "Data coverage: {0} ~ {1} ({2} days with records)": "数据覆盖 {0} ~ {1}（{2} 天有记录）",
   "Snapshot {0} (device time)": "快照 {0}（设备时间）",
   "Scan truncated; some files skipped": "扫描已截断且跳过部分文件",
+  "Earlier activity is outside this date range": "更早的使用记录不在此日期范围内",
   "Scan truncated": "扫描已截断",
   "Skipped {0} files": "跳过 {0} 个文件",
   "{0}, numbers may be lower bounds only": "{0}，数字可能只是下限",

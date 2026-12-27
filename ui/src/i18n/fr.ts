@@ -2428,6 +2428,7 @@ export const FR: Record<string, string> = {
   "Data coverage: {0} ~ {1} ({2} days with records)": "Couverture des données : {0} ~ {1} ({2} jours avec des enregistrements)",
   "Snapshot {0} (device time)": "Instantané {0} (heure de l'appareil)",
   "Scan truncated; some files skipped": "Analyse tronquée ; certains fichiers ignorés",
+  "Earlier activity is outside this date range": "Les activités antérieures à cette période ne sont pas affichées",
   "Scan truncated": "Analyse tronquée",
   "Skipped {0} files": "{0} fichiers ignorés",
   "{0}, numbers may be lower bounds only": "{0}, les chiffres peuvent n'être que des bornes inférieures",

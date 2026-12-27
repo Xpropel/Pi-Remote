@@ -2428,6 +2428,7 @@ export const JA: Record<string, string> = {
   "Data coverage: {0} ~ {1} ({2} days with records)": "データ範囲 {0} ～ {1}（記録のある日 {2} 日）",
   "Snapshot {0} (device time)": "スナップショット {0}（デバイス時刻）",
   "Scan truncated; some files skipped": "スキャンが切り捨てられ、一部のファイルがスキップされました",
+  "Earlier activity is outside this date range": "この期間より前の利用履歴は表示されません",
   "Scan truncated": "スキャンが切り捨てられました",
   "Skipped {0} files": "{0} 件のファイルをスキップ",
   "{0}, numbers may be lower bounds only": "{0}、数値は下限のみの可能性があります",

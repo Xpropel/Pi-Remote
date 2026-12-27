@@ -144,3 +144,28 @@ test("an empty scan and a day with messages but zero tokens stay distinct", asyn
     await close()
   }
 })
+
+test("the activity window can be full without a partial-scan warning or another scan on reopen", async ({ page }) => {
+  const { sent, received } = watchUsage(page)
+  const { count, close, usageDays } = await computer(page, false)
+  try {
+    usageDays(Array.from({ length: 401 }, () => 100))
+    const openUsage = page.getByRole("button", { name: "Usage activity", exact: true })
+    const body = page.locator('[data-settings-page="usage"]')
+    await openUsage.click()
+    await expect(body).toContainText("Earlier activity is outside this date range")
+    await expect(body).not.toContainText("Scan truncated")
+    await expect(body).not.toContainText("numbers may be lower bounds")
+    expect(received[0]).toMatchObject({ days: 400, unchanged: false })
+    await page.getByRole("button", { name: "General", exact: true }).click()
+    await expect(body).toHaveCount(0)
+    await openUsage.click()
+    await expect.poll(() => received.length).toBe(2)
+    expect(sent[1]).toEqual({ conditional: true, matches: true, force: false })
+    expect(received[1]).toMatchObject({ days: 0, unchanged: true, matches: true })
+    expect(count("usage_refresh")).toBe(1)
+    await expect(body).toContainText("Earlier activity is outside this date range")
+  } finally {
+    await close()
+  }
+})

@@ -227,10 +227,19 @@ const usageDay = named("UsageDay", object({
   date, tokens: object({ total: count, input: count, output: count, cacheRead: count, cacheWrite: count }),
   messages: object({ user: count, assistant: count }), sessions: count,
 }))
+// A completed scan can have more recorded dates than the display window.
+// File/scan failures are independent and still mark coverage as truncated.
+const usageRange = object({
+  firstDay: nullable(date), lastDay: nullable(date),
+  days: integer(0, DATA_LIMITS.usageDays), hasEarlierDays: optional(literal(true)),
+})
 export const usageSnapshot = named("UsageSnapshot", object({
   v: literal("usage.activity.v1"), deviceId: id, generatedAt: version,
   timezone: object({ id: text(1, 128), offsetMinutes: integer(-840, 840) }),
-  range: object({ firstDay: nullable(date), lastDay: nullable(date), days: integer(0, DATA_LIMITS.usageDays) }),
+  range: codec<Value<typeof usageRange>>({
+    ...usageRange.schema,
+    dependentSchemas: { hasEarlierDays: { properties: { days: { const: DATA_LIMITS.usageDays } } } },
+  }, value => usageRange.is(value) && (!value.hasEarlierDays || value.days === DATA_LIMITS.usageDays)),
   days: list(usageDay, DATA_LIMITS.usageDays),
   summary: object({
     totals: object({ tokens: count, messagesUser: count, messagesAssistant: count, sessions: count, activeDays: count }),

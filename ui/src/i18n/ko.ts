@@ -2428,6 +2428,7 @@ export const KO: Record<string, string> = {
   "Data coverage: {0} ~ {1} ({2} days with records)": "데이터 범위 {0} ~ {1}(기록 있는 날 {2}일)",
   "Snapshot {0} (device time)": "스냅샷 {0}(기기 시간)",
   "Scan truncated; some files skipped": "스캔이 잘렸고 일부 파일을 건너뛰었습니다",
+  "Earlier activity is outside this date range": "이 기간 이전의 활동은 표시되지 않습니다",
   "Scan truncated": "스캔이 잘렸습니다",
   "Skipped {0} files": "파일 {0}개를 건너뛰었습니다",
   "{0}, numbers may be lower bounds only": "{0}, 수치는 하한일 수 있습니다",

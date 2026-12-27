@@ -177,7 +177,7 @@ export function snapshotMomentLabel(snapshot: { generatedAt?: number; timezone?:
 export interface UsageCoverageAnchor {
   generatedAt?: number
   timezone?: { offsetMinutes?: number } | null
-  range?: { firstDay?: string | null; lastDay?: string | null; days?: number } | null
+  range?: { firstDay?: string | null; lastDay?: string | null; days?: number; hasEarlierDays?: boolean } | null
   days?: readonly { date?: string }[]
   coverage?: { skippedFiles?: number; truncated?: boolean; errors?: number } | null
 }
@@ -199,6 +199,7 @@ export function usageCoverageText(snapshot: UsageCoverageAnchor | null | undefin
   const count = typeof rangeDays === "number" && Number.isInteger(rangeDays) && rangeDays >= 0 ? rangeDays : days.length
   const parts: string[] = []
   if (start && end && start <= end) parts.push(tpl`Data coverage: ${start} ~ ${end} (${count} days with records)`)
+  if (snapshot?.range?.hasEarlierDays) parts.push(__piT("Earlier activity is outside this date range"))
   const moment = snapshotMomentLabel(snapshot)
   if (moment) parts.push(tpl`Snapshot ${moment} (device time)`)
   const truncated = snapshot?.coverage?.truncated === true

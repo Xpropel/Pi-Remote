@@ -380,7 +380,8 @@ test("incremental cache: hit, single-file append, deletion, corruption, and 400-
     writeSession(big, "long", rows)
     const { snapshot } = await scanUsage({ sessionRoot: big, cachePath: path.join(big, "c.json"), now: Date.UTC(2026, 2, 1) })
     assert.equal(snapshot.days.length, sharedTypes.USAGE_DAYS_MAX)
-    assert.equal(snapshot.coverage.truncated, true)
+    assert.equal(snapshot.range.hasEarlierDays, true)
+    assert.equal(snapshot.coverage.truncated, false)
     assert.equal(shared.validateUsageSnapshot(snapshot).ok, true)
   } finally { fs.rmSync(big, { recursive: true, force: true }) }
 })
@@ -1223,4 +1224,50 @@ test("four open Pi sessions share one short-lived reader across simultaneous usa
   assert.equal(frames.at(-1).snapshot.coverage.cacheHitFiles, count)
   assert.equal(workers.size, 1)
   assert.equal(files, count)
+})
+
+test("the 400-day window moves back after a recent file is replaced, including from an incremental scan", async t => {
+  const root = mkTemp()
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const options = { sessionRoot: root, cachePath: path.join(root, "days.json"), now: SESSION_DAY, memo: {} }
+  const at = i => SESSION_DAY - i * 86400000
+  for (let i = 0; i < 512; i++) writeSession(root, "file-" + i, [sessionRow(at(1 + (i % 400)))])
+  // Fix the edit timestamp and vary the length to exercise the indexed
+  // path deterministically even on filesystems with coarse clocks.
+  const edit = rows => {
+    const file = writeSession(root, "file-0", rows)
+    fs.utimesSync(file, new Date(SESSION_DAY), new Date(SESSION_DAY))
+  }
+  edit([sessionRow(at(1))])
+  const original = (await scanUsage(options)).snapshot
+  assert.equal(original.days.length, 400)
+  assert.ok(!original.range.hasEarlierDays)
+  assert.equal(original.coverage.truncated, false)
+  edit([sessionRow(at(1)), msg("user", at(0))])
+  const moved = (await scanUsage(options)).snapshot
+  assert.equal(moved.range.hasEarlierDays, true)
+  assert.equal(moved.range.firstDay, original.days[1].date)
+  assert.equal(moved.summary.totals.messagesUser, 1)
+  assert.equal(moved.coverage.parsedFiles, 1)
+  const repeated = (await scanUsage(options)).snapshot
+  assert.deepEqual(repeated.range, moved.range)
+  assert.equal(repeated.coverage.cacheHitFiles, 512)
+  assert.equal(repeated.coverage.truncated, false)
+  const open = fs.promises.open
+  let reads = 0
+  t.mock.method(fs.promises, "open", async (file, flags, mode) => {
+    if (file === options.cachePath) reads++
+    return open(file, flags, mode)
+  })
+  edit([sessionRow(at(1)), msg("user", at(0)), msg("user", at(0) + 100)])
+  const live = (await scanUsage(options)).snapshot
+  assert.deepEqual(live.range, moved.range)
+  assert.equal(live.summary.totals.messagesUser, 2)
+  assert.equal(reads, 0, "the active file already has an in-memory counter")
+  edit([sessionRow(at(1))])
+  const restored = (await scanUsage(options)).snapshot
+  assert.deepEqual(restored.range, original.range)
+  assert.deepEqual(restored.days, original.days)
+  assert.deepEqual(restored.summary, original.summary)
+  assert.equal(restored.coverage.parsedFiles, 1)
 })

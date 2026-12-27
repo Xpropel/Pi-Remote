@@ -505,7 +505,12 @@ async function updateCounters(memo, items, options) {
     }
     if (digest.digest("hex") !== memo.identity) return;
     const merged = {}, models = JSON.parse(memo.offsets.models);
-    for (const { date, ...stats } of JSON.parse(memo.summary).days) merged[date] = stats;
+    const prior = JSON.parse(memo.summary);
+    const boundary = prior.range.hasEarlierDays && prior.range.firstDay;
+    // A clipped window does not retain counters for the earlier days.
+    // Rebuild from the file cache if an edit could remove one of them.
+    if (boundary && changes.some(item => Object.keys(item.previous.days).some(date => date < boundary))) return;
+    for (const { date, ...stats } of prior.days) merged[date] = stats;
     const first = shiftDay(today, 1 - WINDOW);
     for (const item of changes) mergeRecord(merged, models, first, item.previous, true);
     const nextHints = hints.slice();
@@ -516,18 +521,20 @@ async function updateCounters(memo, items, options) {
       mergeRecord(merged, models, first, item.record);
       nextHints[item.index] = hint(item);
     }
+    // Losing a visible date may promote a hidden one. Even if a new
+    // earlier date was added we cannot know which would come first.
+    if (boundary && Object.keys(merged).filter(date => date >= boundary).length < USAGE_DAYS_MAX) return;
     const packed = packModels(models);
     const delta = boundedDelta(memo.delta, changes);
-    if (packed && delta) return { merged, models, delta, parsed: changes.length,
+    if (packed && delta) return { merged, models, delta, parsed: changes.length, hasEarlierDays: !!boundary,
       offsets: { start, length, hints: nextHints, models: packed } };
   } catch { signal?.throwIfAborted(); }
   finally { if (fd) try { await fd.close(); } catch {} }
 }
 
-function summary(merged, tokensByModel, today, coverage) {
+function summary(merged, tokensByModel, today) {
   const start = shiftDay(today, 1 - WINDOW);
   const dates = Object.keys(merged).sort();
-  if (dates.length > USAGE_DAYS_MAX) coverage.truncated = true;
   const days = dates.slice(-USAGE_DAYS_MAX).map(date => ({ date, ...merged[date] }));
   const totals = { tokens: 0, messagesUser: 0, messagesAssistant: 0, sessions: 0, activeDays: 0 };
   const peaks = { tokens: null, messages: null };
@@ -559,7 +566,10 @@ function summary(merged, tokensByModel, today, coverage) {
     });
   return {
     days,
-    range: { firstDay: days[0]?.date ?? null, lastDay: days.at(-1)?.date ?? null, days: days.length },
+    range: {
+      firstDay: days[0]?.date ?? null, lastDay: days.at(-1)?.date ?? null, days: days.length,
+      ...(dates.length > days.length && { hasEarlierDays: true }),
+    },
     summary: { totals, streaks: { current, longest }, peaks, models, modelsWindowDays: WINDOW },
   };
 }
@@ -579,7 +589,7 @@ function usageEmptySnapshot({ deviceId, now = Date.now() }) {
   };
   return {
     v: USAGE_ACTIVITY_VERSION, deviceId, generatedAt: now, timezone: timezone(now),
-    ...summary({}, {}, localDay(now), coverage), coverage, cache: { hit: false, generatedFrom: "full" },
+    ...summary({}, {}, localDay(now)), coverage, cache: { hit: false, generatedFrom: "full" },
   };
 }
 
@@ -677,10 +687,11 @@ async function usageScanSnapshot(options) {
     const update = await updateCounters(memo, candidates, { cachePath, identityKey, today, deadline, signal, scopeId, maxFileBytes });
     if (update && await unchanged()) {
       const next = { ...coverage, parsedFiles: update.parsed, cacheHitFiles: candidates.length - update.parsed };
-      const data = summary(update.merged, update.models, today, next);
+      const data = summary(update.merged, update.models, today);
+      if (update.hasEarlierDays) data.range.hasEarlierDays = true;
       const cache = { hit: true, generatedFrom: "incremental" };
       const candidate = { ...snapshot, ...data, coverage: next, cache };
-      if (!next.truncated && usageSnapshot.is(candidate) &&
+      if (usageSnapshot.is(candidate) &&
           Buffer.byteLength(JSON.stringify(candidate)) <= PROTOCOL.limits.usageSnapshotMaxBytes) {
         Object.assign(snapshot, data, { cache });
         Object.assign(coverage, next);
@@ -795,7 +806,7 @@ async function usageScanSnapshot(options) {
   }
   signal?.throwIfAborted();
   if (checkScope && scopeKey(checkScope()) !== scopeId) throw new Error("Usage scope changed");
-  const data = summary(merged, tokensByModel, today, coverage);
+  const data = summary(merged, tokensByModel, today);
   Object.assign(snapshot, data);
   if (coverage.cacheHitFiles) snapshot.cache = { hit: true, generatedFrom: "incremental" };
   if (!usageSnapshot.is(snapshot) || Buffer.byteLength(JSON.stringify(snapshot)) > PROTOCOL.limits.usageSnapshotMaxBytes) {

@@ -258,7 +258,7 @@ Send `usage.get` with the selected `deviceId` and `accessRevision`. A full repor
 
 Forks and clones add sessions. Copied turns that predate the new session do not add messages or tokens. Run `node test/labs/personal-pi.mjs` with Pi installed and the viewer built to check the four sessions against five local model requests.
 
-To reproduce the payload comparison with 366 days of synthetic local messages, run `node test/labs/relay-usage.mjs`. It measures uncompressed viewer response bytes and checks that repeated reads use a single scan.
+To reproduce the payload comparison with 366 days of synthetic local messages, run `node test/labs/relay-usage.mjs`. It measures uncompressed viewer response bytes and checks that repeated reads use a single scan. Add `--long-history` to exercise the 400-day display limit with 401 days of activity.
 
 ## Computer publication
 

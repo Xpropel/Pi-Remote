@@ -6718,6 +6718,9 @@
               "type": "integer",
               "minimum": 0,
               "maximum": 400
+            },
+            "hasEarlierDays": {
+              "const": true
             }
           },
           "required": [
@@ -6725,7 +6728,16 @@
             "lastDay",
             "days"
           ],
-          "additionalProperties": false
+          "additionalProperties": false,
+          "dependentSchemas": {
+            "hasEarlierDays": {
+              "properties": {
+                "days": {
+                  "const": 400
+                }
+              }
+            }
+          }
         },
         "days": {
           "type": "array",
