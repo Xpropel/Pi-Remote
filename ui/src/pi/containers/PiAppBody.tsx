@@ -73,7 +73,7 @@ export function PiAppBody(props: PiAppProps & { variant: PiVariant; theme?: PiTh
       else act.setPhonePage("list")
     }
   }, [relay.token, frame.mode, isStatic, variant, act])
-  if (!app.relay.token) return <LoginContainer {...props} />
+  if (!app.relay.token) return <LoginContainer key={relay.settingsSession.id} {...props} />
   return (
     <Suspense fallback={<div className="absolute inset-0 grid place-items-center"><PiSpinner size={24} live /></div>}>
       <SessionSurface {...app} variant={variant} theme={theme} />

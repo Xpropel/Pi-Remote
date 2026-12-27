@@ -51,3 +51,102 @@ test("a failure to fetch the conversation renderer leaves the login form and Tea
   await expect(page.getByLabel("Member login key", { exact: true })).toBeVisible()
   expect(scripts.filter(path => /\/vendor-markdown-/.test(path))).toEqual([])
 })
+
+async function delayedInput(page: Page) {
+  const sockets: string[] = []
+  await page.routeWebSocket(/.*/, socket => { sockets.push(socket.url()) })
+  await page.addInitScript(() => {
+    const pasted: ((value: string) => void)[] = []
+    const decoded: ((value: string) => void)[] = []
+    Object.defineProperty(navigator, "clipboard", { value: {
+      readText: () => new Promise<string>(resolve => pasted.push(resolve)),
+    } })
+    Object.assign(window, {
+      pasted, decoded,
+      BarcodeDetector: class {
+        detect() {
+          return new Promise(resolve => decoded.push(value => resolve([{ rawValue: value }])))
+        }
+      },
+    })
+  })
+  await page.goto("/")
+  await page.getByRole("button", { name: "Switch server", exact: true }).click()
+  const paste = page.getByRole("button", { name: "Paste link", exact: true })
+  const address = page.getByLabel("Relay server address", { exact: true })
+  const token = page.getByLabel("Viewer token", { exact: true })
+  const count = (key: string) => page.evaluate(name => Reflect.get(window, name).length, key)
+  const finish = async (key: string, value: string, index = 0) => {
+    await page.evaluate(({ key, value, index }) => {
+      Reflect.get(window, key)[index](value)
+      return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    }, { key, value, index })
+  }
+  return { sockets, paste, address, token, count, finish }
+}
+
+const oldLink = "http://127.0.0.1:7798/#t=older-viewer-fixture"
+const currentLink = "http://127.0.0.1:7799/#t=newer-viewer-fixture"
+
+test("a delayed clipboard result cannot replace a later paste or manual edit", async ({ page }) => {
+  const { sockets, paste, address, token, count, finish } = await delayedInput(page)
+  await paste.click()
+  await paste.click()
+  await expect.poll(() => count("pasted")).toBe(2)
+  await finish("pasted", currentLink, 1)
+  await expect(token).toHaveValue("newer-viewer-fixture")
+  await finish("pasted", oldLink)
+  await expect(address).toHaveValue(/:7799/)
+  await expect(token).toHaveValue("newer-viewer-fixture")
+  await paste.click()
+  await expect.poll(() => count("pasted")).toBe(3)
+  await token.fill("manual")
+  await finish("pasted", oldLink, 2)
+  await expect(token).toHaveValue("manual")
+  expect(sockets).toEqual([])
+})
+
+for (const action of ["edit", "team", "connect"]) {
+  test("a pending album scan cannot sign in after " + action, async ({ page }) => {
+    const { sockets, address, token, count, finish } = await delayedInput(page)
+    const bytes = await page.evaluate(() => document.createElement("canvas").toDataURL().split(",")[1])
+    await page.locator('[data-cw-id="pi-qr-album-input"]').setInputFiles({
+      name: "code.png", mimeType: "image/png", buffer: Buffer.from(bytes, "base64"),
+    })
+    await expect.poll(() => count("decoded")).toBe(1)
+    if (action === "team") {
+      await page.getByRole("button", { name: "Team", exact: true }).click()
+      await expect(page.getByLabel("Member login key", { exact: true })).toBeVisible()
+    } else {
+      await address.fill("http://127.0.0.1:7799/")
+      await token.fill("my-choice")
+      if (action === "connect") {
+        await page.getByRole("button", { name: "Connect", exact: true }).click()
+        await expect.poll(() => sockets.length).toBe(1)
+      }
+    }
+    await finish("decoded", oldLink)
+    if (action === "edit") await expect(token).toHaveValue("my-choice")
+    if (action === "team") await expect(page.getByLabel("Member login key", { exact: true })).toBeVisible()
+    expect(sockets.filter(url => url.includes(":7798"))).toEqual([])
+    const active = await page.evaluate(() => JSON.parse(localStorage.getItem("pi_remote_login_v2") || "null")?.url)
+    if (action === "connect") expect(active).toContain(":7799")
+    else expect(active).toBeUndefined()
+  })
+}
+
+test("the selected album result connects once and failed older reads cannot replace it", async ({ page }) => {
+  const { sockets, count, finish } = await delayedInput(page)
+  const bytes = await page.evaluate(() => document.createElement("canvas").toDataURL().split(",")[1])
+  const upload = () => page.locator('[data-cw-id="pi-qr-album-input"]').setInputFiles({
+    name: "code.png", mimeType: "image/png", buffer: Buffer.from(bytes, "base64"),
+  })
+  await upload()
+  await expect.poll(() => count("decoded")).toBe(1)
+  await upload()
+  await expect.poll(() => count("decoded")).toBe(2)
+  await finish("decoded", currentLink, 1)
+  await expect.poll(() => sockets.length).toBe(1)
+  await finish("decoded", oldLink)
+  expect(sockets).toEqual(["ws://127.0.0.1:7799/"])
+})

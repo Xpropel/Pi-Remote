@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ChangeEvent } from "react"
+import { useLayoutEffect, useRef, useState, type ChangeEvent } from "react"
 import { ModePicker } from "../team/ModeGate"
 import { useFromTeam } from "../team/mode"
 import { LanguagePicker } from "./LanguagePicker.tsx"
@@ -54,14 +54,33 @@ export function LoginContainer(props: PiContainerProps) {
   const undoTimerRef = useRef<number | null>(null)
   const qrFileInputRef = useRef<HTMLInputElement | null>(null)
 
-  useEffect(
+  // A scan can resolve long after a person edits the form or moves to a
+  // different login. Only the latest interaction can supply credentials.
+  const read = useRef<AbortController | null>(null)
+  const cancelRead = () => {
+    if (!read.current) return
+    read.current.abort()
+    read.current = null
+    setQrDecoding(false)
+  }
+  const beginRead = (album: boolean) => {
+    read.current?.abort()
+    const controller = new AbortController()
+    read.current = controller
+    setQrDecoding(album)
+    return controller.signal
+  }
+
+  useLayoutEffect(
     () => () => {
+      read.current?.abort()
       if (undoTimerRef.current != null) window.clearTimeout(undoTimerRef.current)
     },
     [],
   )
 
   const handleDeleteServer = (id: string) => {
+    cancelRead()
     const found = (relay.savedServers ?? []).find((s) => s.id === id) ?? null
     relay.removeSavedServer?.(id)
     if (!found) return
@@ -76,6 +95,7 @@ export function LoginContainer(props: PiContainerProps) {
   }
 
   const handleUndoDeleteServer = () => {
+    cancelRead()
     if (!deletedServer) return
     if (undoTimerRef.current != null) {
       window.clearTimeout(undoTimerRef.current)
@@ -91,6 +111,7 @@ export function LoginContainer(props: PiContainerProps) {
   }
 
   const handleChooseCamera = () => {
+    cancelRead()
     setQrChoiceOpen(false)
     setQrOpen(true)
   }
@@ -100,9 +121,10 @@ export function LoginContainer(props: PiContainerProps) {
     setQrOpen(false)
     if (isIosNative()) {
       setServerError("")
-      setQrDecoding(true)
+      const signal = beginRead(true)
       void nativePickAndScanQrPhoto()
         .then((res) => {
+          if (signal.aborted) return
           if (res.handled) {
             if (res.ok && res.text) {
               void nativeHapticTap()
@@ -116,10 +138,10 @@ export function LoginContainer(props: PiContainerProps) {
           qrFileInputRef.current?.click()
         })
         .catch(() => {
-          setServerError(t("No QR code found in the image. Please choose a clearer image or paste the link instead."))
+          if (!signal.aborted) setServerError(t("No QR code found in the image. Please choose a clearer image or paste the link instead."))
         })
         .finally(() => {
-          setQrDecoding(false)
+          if (!signal.aborted) setQrDecoding(false)
         })
       return
     }
@@ -132,9 +154,10 @@ export function LoginContainer(props: PiContainerProps) {
     event.currentTarget.value = ""
     if (!file) return
     setServerError("")
-    setQrDecoding(true)
-    void decodeQrFromImageFile(file)
+    const signal = beginRead(true)
+    void decodeQrFromImageFile(file, signal)
       .then((decoded) => {
+        if (signal.aborted) return
         if (decoded) {
           void nativeHapticTap()
           applyScannedOrPasted(decoded, { autoSubmit: true })
@@ -143,10 +166,10 @@ export function LoginContainer(props: PiContainerProps) {
         }
       })
       .catch(() => {
-        setServerError(t("No QR code found in the image. Please choose a clearer image or paste the link instead."))
+        if (!signal.aborted) setServerError(t("No QR code found in the image. Please choose a clearer image or paste the link instead."))
       })
       .finally(() => {
-        setQrDecoding(false)
+        if (!signal.aborted) setQrDecoding(false)
       })
   }
 
@@ -202,6 +225,7 @@ export function LoginContainer(props: PiContainerProps) {
   }
 
   const handleAddress = (next: string) => {
+    cancelRead()
     if (next.length - serverValue.length > 1 && looksLikeViewerToken(next)) {
       setValue(next.trim())
       setServerError("")
@@ -214,6 +238,7 @@ export function LoginContainer(props: PiContainerProps) {
   }
 
   const toggleEditor = () => {
+    cancelRead()
     if (serverEditable && selected !== initialAddress) setValue("")
     setServerValue(initialAddress)
     setServerError("")
@@ -221,8 +246,10 @@ export function LoginContainer(props: PiContainerProps) {
   }
 
   const handlePasteLink = () => {
+    const signal = beginRead(false)
     void (async () => {
       const nativeText = await nativeReadClipboardText()
+      if (signal.aborted) return
       if (nativeText !== null) {
         if (nativeText.trim()) applyScannedOrPasted(nativeText)
         else setServerError(t("Clipboard is empty"))
@@ -231,6 +258,7 @@ export function LoginContainer(props: PiContainerProps) {
       if (typeof navigator !== "undefined" && typeof navigator.clipboard?.readText === "function") {
         try {
           const text = await navigator.clipboard.readText()
+          if (signal.aborted) return
           if (text.trim()) applyScannedOrPasted(text)
           else setServerError(t("Clipboard is empty"))
           return
@@ -238,17 +266,19 @@ export function LoginContainer(props: PiContainerProps) {
           /* fall through */
         }
       }
-      setServerError(t("Unable to read clipboard; long-press the input field to paste manually"))
+      if (!signal.aborted) setServerError(t("Unable to read clipboard; long-press the input field to paste manually"))
     })()
   }
 
   const handlePickServer = (profile: RelayServerProfile) => {
+    cancelRead()
     setServerValue(profile.url)
     setServerError("")
     setValue(profile.token || "")
   }
 
   const handleSubmit = () => {
+    cancelRead()
     let effectiveToken = value.trim()
     if (hasTeamCredential(effectiveToken)) {
       setValue("")
@@ -288,6 +318,7 @@ export function LoginContainer(props: PiContainerProps) {
       state={value.trim() ? "typing" : relay.authError || (!serverEditable && serverError) ? "error" : "empty"}
       value={value}
       onValueChange={(next) => {
+        cancelRead()
         if (next.includes("://")) applyScannedOrPasted(next)
         else { setValue(next); setServerError("") }
       }}
@@ -299,7 +330,10 @@ export function LoginContainer(props: PiContainerProps) {
       onPickServer={handlePickServer}
       onDeleteServer={relay.removeSavedServer ? handleDeleteServer : undefined}
       onPasteLink={handlePasteLink}
-      onScanQr={() => setQrChoiceOpen(true)}
+      onScanQr={() => {
+        cancelRead()
+        setQrChoiceOpen(true)
+      }}
       scanningQr={qrDecoding}
       onToggleServerEdit={native || (fromTeam && !activeUrl) ? undefined : toggleEditor}
       onSubmit={handleSubmit}

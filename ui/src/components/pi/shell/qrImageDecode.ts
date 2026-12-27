@@ -113,13 +113,15 @@ export async function decodeQrFromImageSource(
   source: ImageBitmapSource & CanvasImageSource,
   width: number,
   height: number,
+  signal?: AbortSignal,
 ): Promise<string | null> {
-  if (!width || !height) return null
+  if (signal?.aborted || !width || !height) return null
 
   const detector = createBarcodeDetector()
   if (detector) {
     try {
       const hits = await detector.detect(source)
+      if (signal?.aborted) return null
       const direct = hits.find((h) => h.rawValue)?.rawValue?.trim()
       if (direct) return direct
     } catch {
@@ -127,6 +129,7 @@ export async function decodeQrFromImageSource(
     }
   }
 
+  if (signal?.aborted) return null
   const canvas = document.createElement("canvas")
   const ctx = canvas.getContext("2d", { willReadFrequently: true })
   if (!ctx) return null
@@ -135,6 +138,7 @@ export async function decodeQrFromImageSource(
   const jsQrFn = await loadJsQr()
 
   for (let i = 0; i < passes.length; i += 1) {
+    if (signal?.aborted) return null
     const pass = passes[i]!
     const { width: cw, height: ch } = drawPassToCanvas(canvas, ctx, source, pass, "#ffffff")
 
@@ -142,6 +146,7 @@ export async function decodeQrFromImageSource(
     if (detector && i === 0) {
       try {
         const hits = await detector.detect(canvas)
+        if (signal?.aborted) return null
         const val = hits.find((h) => h.rawValue)?.rawValue?.trim()
         if (val) return val
       } catch {
@@ -195,13 +200,13 @@ function loadHtmlImageFromFile(file: File): Promise<{ img: HTMLImageElement; cle
  * Decode a QR code locally from a user-selected image File (album photo / screenshot).
  * Never uploads the image anywhere; cleans up ImageBitmap / ObjectURL handles immediately.
  */
-export async function decodeQrFromImageFile(file: File): Promise<string | null> {
-  if (!file) return null
+export async function decodeQrFromImageFile(file: File, signal?: AbortSignal): Promise<string | null> {
+  if (!file || signal?.aborted) return null
   if (typeof createImageBitmap === "function") {
     try {
       const bitmap = await createImageBitmap(file)
       try {
-        return await decodeQrFromImageSource(bitmap, bitmap.width, bitmap.height)
+        return await decodeQrFromImageSource(bitmap, bitmap.width, bitmap.height, signal)
       } finally {
         try {
           bitmap.close()
@@ -213,10 +218,11 @@ export async function decodeQrFromImageFile(file: File): Promise<string | null> 
       /* fall back to HTMLImageElement */
     }
   }
+  if (signal?.aborted) return null
   try {
     const { img, cleanup } = await loadHtmlImageFromFile(file)
     try {
-      return await decodeQrFromImageSource(img, img.naturalWidth || img.width, img.naturalHeight || img.height)
+      return await decodeQrFromImageSource(img, img.naturalWidth || img.width, img.naturalHeight || img.height, signal)
     } finally {
       cleanup()
     }
