@@ -1,57 +1,9 @@
 "use strict";
 const { Membership, projectInfo, grantedProject } = require("./members");
 const { check, exact, requestId, text, opaqueId, digest, secretHash } = require("./access");
-
 const { page, search } = require("./pages");
-const { hasTeamCredential, id, limits } = require("./protocol/models.mjs");
-
-const FILE_LIMIT = limits.fileBytes;
-const TOTAL_LIMIT = limits.snapshotBytes;
-
-function snapshotName(value) {
-  const name = text(value, 150);
-  check(!/[\\/:]/.test(name) && !name.startsWith("."), "file_name");
-  check(!/^(?:auth|models|host|credentials|secrets?)\.json$|^id_(rsa|ed25519|dsa|ecdsa)|\.(?:pfx|pem|key|env|sqlite|p12|jks)$/i.test(name), "file_name");
-  return name;
-}
-
-function sharedFiles(files) {
-  check(Array.isArray(files) && files.length <= limits.files, "file_limit");
-  let bytes = 0;
-  const names = new Set();
-  return files.map(f => {
-    exact(f, ["name","content"]);
-    const name = snapshotName(f.name);
-    check(!names.has(name), "file_name");
-    names.add(name);
-    check(typeof f.content === "string" && !f.content.includes("\0"), "file_type");
-    check(!/-----BEGIN [\w ]*PRIVATE KEY-----/i.test(f.content) && !hasTeamCredential(f.content), "private_content");
-    const size = Buffer.byteLength(f.content);
-    bytes += size;
-    check(size <= FILE_LIMIT && bytes <= TOTAL_LIMIT, "file_limit");
-    return { name, content: f.content };
-  });
-}
-
-function snapshotInfo({ name, content }) {
-  return { name, bytes: Buffer.byteLength(content), sha256: digest(content) };
-}
-
-// The local confirmation and the atomic server change use the same definition
-// of a replacement. Ordering alone is never a reason to rotate a file ID.
-function snapshotChanges(current, proposed, same = (a, b) => a.bytes === b.bytes && a.sha256 === b.sha256) {
-  const existing = new Map(current.map(file => [file.name, file]));
-  const added = [], updated = [], kept = [];
-  for (const file of proposed) {
-    const prior = existing.get(file.name);
-    if (!prior) added.push(file.name);
-    else if (!same(prior, file)) updated.push(file.name);
-    else kept.push(file.name);
-    existing.delete(file.name);
-  }
-  const removed = [...existing.keys()];
-  return { added, updated, removed, kept, changed: added.length + updated.length + removed.length > 0 };
-}
+const { id } = require("./protocol/models.mjs");
+const { sharedFiles, snapshotName, snapshotInfo, snapshotChanges, FILE_LIMIT, TOTAL_LIMIT } = require("./shared-files");
 
 class Projects extends Membership {
   registration(issuer, project) {
@@ -227,7 +179,7 @@ class Projects extends Membership {
       this.checkRevision(host, body.projectRevision);
       // Both sets are available locally. Compare the exact strings and hash
       // just the final inventory, once. No extra read of the content blobs.
-      const change = snapshotChanges(current, files, (a, b) => a.content === b.content);
+      const change = snapshotChanges(current, files);
       let published = current;
       if (!change.changed) {
         // Repeating a PUT after a lost response confirms the exact state

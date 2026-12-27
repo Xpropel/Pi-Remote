@@ -11,6 +11,20 @@ const { startHost, enrollHost, resumeEnrollment, collect, samePath } = require("
 const { piOptions, findPiPackage, resolveBinEntry } = require("../team/pi");
 const { RESPONSE_BYTES } = require("../team/jobs");
 
+test("loading the device worker does not initialize the team server or its database modules", () => {
+  const result = require("node:child_process").spawnSync(process.execPath, [
+    "-e", [
+      "const worker = require(process.argv[1]);",
+      "if (typeof worker.startHost !== 'function' || typeof worker.enrollHost !== 'function') process.exit(1);",
+      "const unnecessary = process.argv.slice(2).filter(name => require.cache[name]);",
+      "console.log(JSON.stringify(unnecessary.map(name => require('node:path').basename(name))));",
+    ].join("\n"), require.resolve("../team/host"),
+    ...["../team/server", "../team/database", "../team/jobs", "../team/protocol/openapi.cjs", "../relay/web"].map(name => require.resolve(name)),
+  ], { encoding: "utf8" });
+  assert.equal(result.status, 0);
+  assert.deepEqual(JSON.parse(result.stdout), []);
+});
+
 test("the bundled team prompt replaces Pi's working directory without exposing tools", () => {
   const { default: configure, ready } = require("../team/private-prompt.mjs");
   const handlers = new Map();

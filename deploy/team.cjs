@@ -49,7 +49,7 @@ async function oneTimeKey(out, operation) {
     process.stdout.write("Save this member key now. It will not be displayed again.\n" + key + "\n");
     return;
   }
-  const { outsideWeb, syncFolder } = require("../team/database");
+  const { outsideWeb, syncFolder } = require("../team/private-paths");
   const parent = outsideWeb(fs.realpathSync(path.dirname(out)));
   const fd = fs.openSync(out, "wx", 0o600);
   let durable = false;
@@ -163,11 +163,10 @@ async function main([command, ...args]) {
   }
   const o = teamOptions(command, args);
   const dir = o.data || path.join(os.homedir(), ".pi-remote-team");
-  const { createTeam, openTeam, backupTeam, restoreTeam, privateDir } = require("../team/database");
   if (command === "enroll") {
     requireOptions(o.server && o["host-dir"] && (!o.share?.length || o.root));
     const { enrollHost, readPrivate, resumeEnrollment } = require("../team/host");
-    const server = require("../team/server").serverOrigin(o.server);
+    const server = require("../team/origin").serverOrigin(o.server);
     check(!require("../team/protocol/models.mjs").hasTeamCredential(path.resolve(o["host-dir"])), "private_content");
     if (o.resume) {
       requireOptions(Object.keys(o).every(name => ["server","host-dir","resume"].includes(name)));
@@ -244,6 +243,7 @@ async function main([command, ...args]) {
   }
   if (command === "backup") {
     requireOptions(o.out);
+    const { backupTeam } = require("../team/database");
     await backupTeam(dir, o.out);
     console.log("Team database backed up. Keep this file private.");
     return;
@@ -289,6 +289,7 @@ async function main([command, ...args]) {
     return;
   }
   requireOptions(o.admin);
+  const { createTeam, openTeam, restoreTeam, privateDir } = require("../team/database");
   if (command === "init") {
     requireOptions(o.name);
     return oneTimeKey(o.out, save => createTeam(dir, o.name, o.admin, save).key);

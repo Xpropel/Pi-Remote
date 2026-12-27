@@ -4,9 +4,9 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { WebSocket } = require("ws");
 const { check, TeamError, secretHash, opaqueId, issue, digest } = require("./access");
-const { privateDir, syncFolder } = require("./database");
-const { sharedFiles, snapshotName, snapshotInfo, snapshotChanges, FILE_LIMIT } = require("./projects");
-const { serverOrigin } = require("./server");
+const { privateDir, syncFolder } = require("./private-paths");
+const { sharedFiles, snapshotName, snapshotInfo, snapshotChanges, FILE_LIMIT } = require("./shared-files");
+const { serverOrigin } = require("./origin");
 const { preparePi } = require("./pi");
 const { operations, routePath } = require("./protocol/contract.mjs");
 const { readTeamJson } = require("./protocol/http.mjs");
@@ -82,7 +82,7 @@ function verifySelection(files, read) {
     if (error.code === "ENOENT" || error.code === "ENOTDIR") throw new TeamError("file_changed");
     throw error;
   }
-  check(!snapshotChanges(files, current, (a, b) => a.content === b.content).changed, "file_changed");
+  check(!snapshotChanges(files, current).changed, "file_changed");
 }
 
 async function contact(base, operation, body, host) {

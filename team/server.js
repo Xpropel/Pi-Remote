@@ -12,7 +12,8 @@ const { acquireDataDirLock, releaseDataDirLock } = require("../relay/dirLock");
 const { check, opaqueId, TeamError } = require("./access");
 const { openTeam, privateDir } = require("./database");
 const { TeamStore } = require("./jobs");
-const { BASE, failure, hasTeamCredential } = require("./protocol/models.mjs");
+const { BASE, failure } = require("./protocol/models.mjs");
+const { local, originOK, serverOrigin } = require("./origin");
 const { sockets } = require("./protocol/events.mjs");
 const { openapi } = require("./protocol/openapi.cjs");
 const { resolve, execute } = require("./routes");
@@ -23,21 +24,9 @@ const API_CSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'";
 const LIMIT_MAX = 20;
 const LIMIT_WINDOW_MS = 60_000;
 const LIMIT_MAP_MAX = 4096;
-const local = host => typeof host === "string" && ["localhost","127.0.0.1","[::1]","::1"].includes(host.toLowerCase());
-const originOK = url => url.protocol === "https:" || (url.protocol === "http:" && local(url.hostname));
 // http://localhost is Capacitor's Android WebView origin (capacitor://localhost is iOS).
 // Trusting it carries no CSRF risk because auth uses explicit bearer tokens, never cookies.
 const apps = ["http://localhost", "capacitor://localhost"];
-
-function serverOrigin(value) {
-  try {
-    const clean = value.trim().replace(/\/?\?team=1$/, "");
-    const url = new URL(clean);
-    check(!hasTeamCredential(clean) && !hasTeamCredential(url.origin), "invalid_origin");
-    check(originOK(url) && /^https?:\/\/[^/?#@\\\s]+\/?$/i.test(clean), "invalid_origin");
-    return url.origin;
-  } catch { throw new TeamError("invalid_origin"); }
-}
 
 function originPolicy(tls, publicOrigin, allowedOrigins) {
   const canonical = publicOrigin && serverOrigin(publicOrigin);

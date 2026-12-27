@@ -9,7 +9,7 @@ const { runPi, promptReady } = require("./pi-turn");
 const { objectValue } = require("./protocol/schema.mjs");
 const { findPiPackageDir, findOnPath, piUpgradeAvailable, PI_PACKAGE_NAME } = require("../deploy/lib/attach-sysops.cjs");
 const { nvmNodeBins } = require("../deploy/lib/attach-env.cjs");
-const { privateDir } = require("./database");
+const { privateDir } = require("./private-paths");
 const { check, TeamError } = require("./access");
 
 const SAFE_ENV_KEYS = [

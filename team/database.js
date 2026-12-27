@@ -4,6 +4,7 @@ const path = require("node:path");
 const { DatabaseSync, backup } = require("node:sqlite");
 const { isAsyncFunction, isPromise } = require("node:util/types");
 const { snapshotFile, openSnapshot, verifySnapshot } = require("./snapshot");
+const { privateDir, outsideWeb, syncFolder } = require("./private-paths");
 const { check, TeamError, text, identity, issue, digest, opaqueId } = require("./access");
 const { limits, required, searchKey, taskIssues } = require("./protocol/models.mjs");
 
@@ -193,28 +194,6 @@ function upgradeToFive(db) {
   `);
 }
 
-/** @param {string} folder */
-function privateDir(folder) {
-  const absolute = path.resolve(folder);
-  fs.mkdirSync(absolute, { recursive: true, mode: 0o700 });
-  const stat = fs.lstatSync(absolute);
-  check(stat.isDirectory() && !stat.isSymbolicLink(), "unsafe_directory");
-  if (process.platform !== "win32") {
-    check(stat.uid === process.getuid?.() && !(stat.mode & 0o077), "private_directory_required");
-  }
-  return outsideWeb(fs.realpathSync(absolute));
-}
-
-/** @param {string} root */
-function outsideWeb(root) {
-  const web = path.resolve(__dirname, "../web");
-  const served = fs.existsSync(web) ? fs.realpathSync(web) : web;
-  const lhs = process.platform === "win32" ? root.toLowerCase() : root;
-  const rhs = process.platform === "win32" ? served.toLowerCase() : served;
-  check(lhs !== rhs && !lhs.startsWith(rhs + path.sep), "unsafe_directory");
-  return root;
-}
-
 /** @param {string} dir */
 function databaseFile(dir) {
   return path.join(privateDir(dir), "team.sqlite");
@@ -329,13 +308,6 @@ class TeamDatabase {
       VALUES(?,?,?,?,(SELECT version FROM team),?,?)`, Date.now(), actor, action, target, this.requestId ?? null, relatedMember);
   }
   close() { this.statements.clear(); this.db.close(); }
-}
-
-/** @param {string} dir */
-function syncFolder(dir) {
-  if (process.platform === "win32") return;
-  const fd = fs.openSync(dir, "r");
-  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 }
 
 /** @param {string} target @param {string} code */
