@@ -443,6 +443,44 @@ test("a failed cancellation is paused and automatically persisted on recovery", 
   assert.equal(w.store.listRoom(ACCT, "r1")[0].retireReason, "canceled");
 });
 
+for (const verdict of ["unknown", "failed"]) {
+  test("retrying an unsaved stop preserves a later host verdict and the rest of the account: " + verdict, t => {
+    const w = makeWorld();
+    t.after(() => fs.rmSync(path.dirname(w.accountsDir), { recursive: true, force: true }));
+    const room = w.addRoom("r1");
+    const timer = createEvery(w, room.id, 60000);
+    const sibling = createOnce(w, room.id, T0 + 120000);
+    w.advance(60000);
+    w.engine.tick();
+    w.deliveries[0].done({ ok: true, pending: true });
+    const blocked = t.mock.method(w.store, "_persist", () => false);
+    const stop = () => w.engine.cancel(ACCT, timer.id, w.now(), true);
+    assert.equal(stop().code, "server_error");
+    const cid = scheduleCid(timer, 1);
+    if (verdict === "unknown") assert.equal(w.engine.noteRemoteUnknown(cid, w.now(), room), true);
+    else assert.equal(w.engine.noteRemoteFailed(cid, "Injection failed", w.now(), room), true);
+    assert.equal(stop().code, "server_error");
+    blocked.mock.restore();
+    const saved = stop();
+    const store = new ScheduleStore(w.accountsDir, { now: w.now });
+    store.primeAll();
+    assert.equal(store.unavailable(ACCT), false);
+    assert.equal(saved.state, "failed", "retry saves the new verdict without replacing it with a cancellation");
+    assert.equal(store.get(ACCT, timer.id).retireReason, "delivery_failed");
+    const engine = new ScheduleEngine({ store, inbox: w.inbox, now: w.now });
+    engine.bindHost(w.engine.host);
+    engine.tick();
+    assert.equal(w.inboxEntries().length, 1);
+    engine.noteRemoteDelivered(cid, w.now(), room);
+    const final = store.get(ACCT, timer.id);
+    assert.equal(final.retireReason, verdict === "unknown" ? "confirmed_late" : "delivery_failed");
+    if (verdict === "failed") assert.equal(final.lastError, "Injection failed");
+    w.advance(60000);
+    engine.tick();
+    assert.deepEqual(w.deliveries.map(item => item.entry.id), [timer.id, sibling.id]);
+  });
+}
+
 test("dispatch waits for storage, and a lost post-dispatch write never replays the same prompt", (t) => {
   const w = makeWorld();
   w.addRoom("r1");

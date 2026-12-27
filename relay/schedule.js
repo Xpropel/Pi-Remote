@@ -179,7 +179,10 @@ class ScheduleEngine {
     // Once the frame was sent, only the host can cancel its queued copy.
     if (entry._firing && !(stopTimer && entry.kind === "every")) return { code: "queue_locked", error: "This run was sent to the host. If still pending, cancel it in the queue." };
     const prior = entry._cancelPending || entry.state;
-    const saved = this._retire(entry, "canceled", now);
+    // Future runs stopped on the first attempt. A host receipt may
+    // have settled the previous run while storage was unavailable.
+    // Retry only the save, preserving that verdict and its run number.
+    const saved = entry._cancelPending ? this.store.saveUpdate(accountId) : this._retire(entry, "canceled", now);
     if (!saved) entry._cancelPending = prior;
     this._changed();
     return saved ? entry : { code: "server_error", error: CANCEL_ERROR };

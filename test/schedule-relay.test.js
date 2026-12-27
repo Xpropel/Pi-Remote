@@ -474,6 +474,46 @@ test("failed schedule writes reject create/cancel, pause canceled jobs and retry
   assert.equal(restarted.rooms.commandWaiters.size, 0);
 });
 
+test("retrying a timer stop after an uncertain queue receipt keeps the receipt recoverable", async t => {
+  const dataDir = tmpDir();
+  let relay = await boot({ dataDir, scheduleTickMs: 60000 });
+  t.after(async () => {
+    await relay.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+  const host = await extensionRoom(relay, R1);
+  const { v } = await viewer(relay, CAPS);
+  const { data: timer } = await query(v, {
+    op: "schedules.create", roomId: R1, text: "ongoing", kind: "every", segment: "steer", intervalMs: 60000,
+  });
+  relay.schedule.tick(timer.nextAt);
+  const cmd = await host.type("command", frame => frame.args?.cid === timer.id + "_1");
+  host.send({ type: "command_result", room: R1, id: cmd.id, ok: true, data: { disposition: "queued" } });
+  await v.schedules(data => data.schedules.some(row => row.id === timer.id && row.deliveryPending));
+  const rename = fs.renameSync;
+  const block = t.mock.method(fs, "renameSync", (from, to) => {
+    if (path.basename(to) === "schedules.json") throw Error("unwritable schedule");
+    return rename(from, to);
+  });
+  const stop = { op: "schedules.cancel", scheduleId: timer.id, idempotencyKey: randomUUID() };
+  assert.equal((await query(v, stop)).error.code, "schedule_cancel_failed");
+  host.send({ type: "event", room: R1, event: { type: "remote_message_unknown", cid: cmd.args.cid } });
+  await v.schedules(data => data.schedules.some(row => row.id === timer.id && row.deliveryUnknown));
+  block.mock.restore();
+  const retry = await query(v, stop);
+  assert.equal(retry.ok, true);
+  assert.equal(retry.data.state, "failed");
+  assert.equal(retry.data.deliveryUnknown, true);
+  await relay.close();
+  relay = await boot({ dataDir, scheduleTickMs: 60000 });
+  const resumed = await extensionRoom(relay, R1);
+  const { v: observer } = await viewer(relay, CAPS);
+  resumed.send({ type: "event", room: R1, event: { type: "remote_message_delivered", cid: cmd.args.cid } });
+  await observer.schedules(data => data.schedules.some(row => row.id === timer.id && row.retireReason === "confirmed_late"));
+  relay.schedule.tick(timer.nextAt + 60000);
+  assert.equal(relay.rooms.commandWaiters.size, 0);
+});
+
 test("final queued prompt stays unconfirmed until the matching injection result", async (t) => {
   const relay = await boot({ scheduleTickMs: 60000 });
   t.after(() => relay.close());
