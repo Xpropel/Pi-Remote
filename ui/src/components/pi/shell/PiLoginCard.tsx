@@ -32,6 +32,7 @@ export interface PiLoginCardProps {
   serverValue?: string
   onServerChange?: (value: string) => void
   serverError?: string
+  onCancelPair?: () => void
   savedServers?: readonly RelayServerProfile[]
   onPickServer?: (profile: RelayServerProfile) => void
   onDeleteServer?: (id: string) => void
@@ -66,6 +67,7 @@ export function PiLoginCard({
   serverValue = "",
   onServerChange,
   serverError,
+  onCancelPair,
   savedServers,
   onPickServer,
   onDeleteServer,
@@ -224,6 +226,16 @@ export function PiLoginCard({
               <p id={serverErrorId} role="alert" className="m-0 text-(length:--cw-text-sm) text-(--cw-pi-error)">
                 {serverError}
               </p>
+            )}
+            {onCancelPair && (
+              <div className="flex items-center gap-2 rounded-(--cw-radius-button) bg-(--cw-bg) ps-3 pe-1 text-(length:--cw-text-sm)">
+                <p role="status" className="my-2 min-w-0 flex-1 text-(--cw-text-2)">
+                  {t("Sign in to review this computer before granting access.")}
+                </p>
+                <button type="button" onClick={onCancelPair} className="min-h-10 shrink-0 px-2 font-medium text-(--cw-text)">
+                  {t("Cancel")}
+                </button>
+              </div>
             )}
             {(onPasteLink || onScanQr) && (
               <div className="grid grid-cols-2 gap-2">

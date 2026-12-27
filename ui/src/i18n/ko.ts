@@ -3634,7 +3634,7 @@ export const KO: Record<string, string> = {
   "Start Pi again, then reopen this panel to scan the new code. LAN access uses unencrypted HTTP.": "Pi를 다시 시작한 후 이 패널을 다시 열어 새 코드를 스캔하세요. LAN 접속에는 암호화되지 않은 HTTP가 사용됩니다.",
   "The local relay changed. Check the address and the viewer token.": "로컬 릴레이가 변경되었습니다. 주소와 뷰어 토큰을 확인하세요.",
   "Check the server address and enter its viewer token again.": "서버 주소를 확인하고 해당 뷰어 토큰을 다시 입력하세요.",
-  "This link pairs a computer. Open it in your browser to approve the device.": "컴퓨터 페어링 링크입니다. 브라우저에서 열어 기기를 승인하세요.",
+  "Sign in to review this computer before granting access.": "로그인하여 이 컴퓨터의 정보를 확인한 후에 액세스 허용 여부를 결정하세요.",
   "Revoking this device disconnects it and disables its key and tokens. Pair it again to reconnect.": "해제하면 기기 연결이 끊기고 키와 토큰이 비활성화됩니다. 다시 연결하려면 페어링하세요.",
   "Check the admin token for this server and try again.": "이 서버의 관리자 토큰을 확인한 후 다시 시도하세요.",
   "Use adminToken from relay/config.json on your computer. It is used only for this registration.": "컴퓨터의 relay/config.json에 있는 adminToken을 사용하세요. 이번 등록에만 사용됩니다.",

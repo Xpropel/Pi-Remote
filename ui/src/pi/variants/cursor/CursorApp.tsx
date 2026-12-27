@@ -12,7 +12,8 @@ export function CursorApp(props: VariantAppProps) {
   return (
     <PiRoot ui="cursor" viewport={layout} theme={theme} keyboard={keyboardOpen} device={device}>
       <PiLayerProvider>
-        <PiAppBody relay={relay} ui={ui} act={act} variant={layout} keyboardOpen={keyboardOpen} theme={theme} />
+        <PiAppBody relay={relay} ui={ui} act={act} variant={layout} keyboardOpen={keyboardOpen} theme={theme}
+          onReviewPair={props.onReviewPair} />
       </PiLayerProvider>
     </PiRoot>
   )

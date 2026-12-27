@@ -1,7 +1,8 @@
-import { expect, test } from "@playwright/test"
+import { expect, test, type Page } from "@playwright/test"
 import { once } from "node:events"
 import { createRequire } from "node:module"
 import { computer } from "./profileComputer"
+import { qrImage } from "./qrImage"
 
 const WS = createRequire(import.meta.url)("ws")
 
@@ -290,7 +291,7 @@ for (const keyed of [false, true]) {
   })
 }
 
-test("a second scan replaces the pairing review even on the same native login", async ({ page }) => {
+async function pairingDevices(page: Page, count: number) {
   const { sign } = await import("node:crypto")
   const { openDataRelay } = await import("../../test/helpers/data-relay.mjs")
   const load = createRequire(import.meta.url)
@@ -298,9 +299,14 @@ test("a second scan replaces the pairing review even on the same native login", 
   const { newPairCode } = load("../../relay/pairing.js")
   const host = await openDataRelay()
   const { relay } = host
-  const devices = [client(relay.localPort), client(relay.localPort)]
+  const devices = Array.from({ length: count }, () => client(relay.localPort))
   const origin = "http://127.0.0.1:" + relay.viewerPort + "/"
   const seen: string[] = []
+  const close = async () => {
+    await page.close()
+    for (const device of devices) device.close()
+    await host.close()
+  }
   try {
     const tickets = await Promise.all(devices.map(async (device, i) => {
       await device.opened
@@ -313,6 +319,24 @@ test("a second scan replaces the pairing review even on the same native login", 
       expect(ticket.ok).toBe(true)
       return ticket
     }))
+    await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, socket => {
+      const server = socket.connectToServer()
+      socket.onMessage(raw => {
+        const frame = JSON.parse(String(raw))
+        if (frame.op?.startsWith("pairings.")) seen.push(frame.op)
+        server.send(raw)
+      })
+    })
+    return { devices, tickets, origin, seen, relay, close }
+  } catch (error) {
+    await close()
+    throw error
+  }
+}
+
+test("a second scan replaces the pairing review even on the same native login", async ({ page }) => {
+  const { devices, tickets, origin, seen, relay, close } = await pairingDevices(page, 2)
+  try {
     await page.setViewportSize({ width: 390, height: 844 })
     await page.addInitScript(() => {
       localStorage.setItem("pi_remote_relay_active_url_v1", "ws://" + location.host + "/")
@@ -333,14 +357,6 @@ test("a second scan replaces the pairing review even on the same native login", 
         },
       })
     })
-    await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, socket => {
-      const server = socket.connectToServer()
-      socket.onMessage(raw => {
-        const frame = JSON.parse(String(raw))
-        if (frame.op?.startsWith("pairings.")) seen.push(frame.op)
-        server.send(raw)
-      })
-    })
     const token = relay.cfg.viewerToken
     await page.goto(origin + "#" + new URLSearchParams({ t: token, pair: tickets[0].code }))
     await expect(page.getByText("Computer 0", { exact: true })).toBeVisible()
@@ -355,8 +371,90 @@ test("a second scan replaces the pairing review even on the same native login", 
     expect(seen).toEqual(["pairings.lookup", "pairings.lookup"])
     for (const device of devices) expect(device.frames.some((f: { type: string }) => f.type === "pair_result")).toBe(false)
   } finally {
-    await page.close()
-    for (const device of devices) device.close()
-    await host.close()
+    await close()
   }
 })
+
+for (const source of ["pasted address", "pasted viewer field", "album", "album with viewer token"] as const) {
+  test("sign-in keeps a computer pairing for explicit review via " + source, async ({ page }) => {
+    const { devices, tickets, origin, seen, relay, close } = await pairingDevices(page, 1)
+    const ticket = tickets[0]
+    try {
+      const automatic = source === "album with viewer token"
+      const url = origin + "#" + new URLSearchParams({ pair: ticket.code, ...(automatic ? { t: relay.cfg.viewerToken } : {}) })
+      await page.setViewportSize({ width: 390, height: 844 })
+      await page.goto("/")
+      const token = page.getByLabel("Viewer token", { exact: true })
+      const address = page.getByLabel("Relay server address", { exact: true })
+      if (source === "pasted viewer field") {
+        await token.fill(url)
+      } else {
+        await page.getByRole("button", { name: "Switch server", exact: true }).click()
+        if (source === "pasted address") {
+          await address.fill(url)
+        } else {
+          await page.locator('[data-cw-id="pi-qr-album-input"]').setInputFiles(await qrImage(page, url, true))
+        }
+      }
+      if (!automatic) {
+        await expect(address).toHaveValue(origin.replace("http:", "ws:"))
+        await expect(page.getByText("Sign in to review this computer before granting access.")).toBeVisible()
+        await expect(token).toHaveValue("")
+        expect(seen).toEqual([])
+        await token.fill(relay.cfg.viewerToken)
+        await token.press("Enter")
+      }
+      await expect(page.getByText("Computer 0", { exact: true })).toBeVisible()
+      await expect(page.getByText(ticket.checkDigits.split("").join(" "), { exact: true })).toBeVisible()
+      await expect(page.getByText(new URL(origin).host, { exact: true })).toBeVisible()
+      expect(await page.evaluate(code => [location.href, JSON.stringify(history.state), JSON.stringify(localStorage),
+        JSON.stringify(sessionStorage), document.body.innerText].some(text => text.includes(code)), ticket.code)).toBe(false)
+      expect(seen).toEqual(["pairings.lookup"])
+      await page.getByRole("button", { name: "Not this device" }).click()
+      await expect(page.getByRole("heading", { name: "Link a new device" })).toHaveCount(0)
+      expect(devices[0]!.frames.some((f: { type: string }) => f.type === "pair_result")).toBe(false)
+      expect(seen).toEqual(["pairings.lookup"])
+    } finally {
+      await close()
+    }
+  })
+}
+
+for (const action of ["cancel", "change the relay", "paste another link"] as const) {
+  test("the form forgets the previous pairing when you " + action, async ({ page }) => {
+    const { tickets, origin, seen, relay, close } = await pairingDevices(page, 2)
+    try {
+      await page.goto("/")
+      await page.getByRole("button", { name: "Switch server", exact: true }).click()
+      const address = page.getByLabel("Relay server address", { exact: true })
+      const token = page.getByLabel("Viewer token", { exact: true })
+      const pending = page.getByText("Sign in to review this computer before granting access.")
+      await address.fill(origin)
+      await token.fill("earlier-draft")
+      await address.fill(origin + "#pair=" + tickets[0].code)
+      await expect(token).toHaveValue("")
+      await expect(pending).toBeVisible()
+      if (action === "cancel") {
+        await page.getByRole("button", { name: "Cancel", exact: true }).click()
+      } else if (action === "change the relay") {
+        await address.fill("https://other.example/")
+        await expect(pending).toHaveCount(0)
+        await address.fill(origin)
+      } else {
+        await token.fill(origin + "#pair=" + tickets[1].code)
+      }
+      if (action !== "paste another link") await expect(pending).toHaveCount(0)
+      await token.fill(relay.cfg.viewerToken)
+      await token.press("Enter")
+      if (action === "paste another link") {
+        await expect(page.getByText("Computer 1", { exact: true })).toBeVisible()
+        expect(seen).toEqual(["pairings.lookup"])
+      } else {
+        await expect(page.getByRole("button", { name: "Settings", exact: true })).toBeVisible()
+        expect(seen).toEqual([])
+      }
+    } finally {
+      await close()
+    }
+  })
+}

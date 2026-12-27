@@ -20,6 +20,8 @@ export interface PiAppProps {
   act: PiUiActions
   /** Phone keyboard open (production: P6.1 useMobileViewport; gallery #/live: screen keyboard flag). Always false on desktop. */
   keyboardOpen: boolean
+  /** Move from sign-in to the explicit computer review on the selected relay. */
+  onReviewPair?: (code: string) => void
 }
 
 /** Props received by all containers. */

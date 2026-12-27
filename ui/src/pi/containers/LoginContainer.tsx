@@ -8,7 +8,7 @@ import { PiPhonePage } from "@/components/pi/shared/PiShell"
 import { PiUndoToast } from "@/components/pi/shared/PiFeedback"
 import { usePiFrame } from "@/components/pi/shared/frame"
 import { usePiStatic } from "@/components/pi/shared/layers"
-import { addressKey, changeRelayAddress, looksLikeViewerToken } from "@/relay/loginForm"
+import { addressKey, changeRelayAddress, looksLikeViewerToken, type RelayLoginFields } from "@/relay/loginForm"
 import { rosterLimitText } from "@/relay/flowNotice"
 import { wsUrl } from "@/relay/relayHelpers"
 import { shouldAutoOpenDeviceHub, writeDeviceHubPicked } from "@/pi/model/deviceHub"
@@ -45,6 +45,7 @@ export function LoginContainer(props: PiContainerProps) {
   const selected = serverEditable ? addressKey(serverValue) : initialAddress
   const host = selected ? relayDisplayHostFromUrl(selected) : ""
   const [serverError, setServerError] = useState("")
+  const [pair, setPair] = useState<{ address: string; code: string } | null>(null)
   const [value, setValue] = useState("")
   const [qrControls, setQrControls] = useState<typeof import("@/components/pi/shell/PiQrScannerModal")>()
   const { PiQrScannerModal, PiQrSourceSheet } = qrControls ?? {}
@@ -88,7 +89,10 @@ export function LoginContainer(props: PiContainerProps) {
     relay.removeSavedServer?.(id)
     if (!found) return
     void nativeHapticWarn()
-    if (addressKey(serverValue) === found.url) setValue("")
+    if (selected === found.url) {
+      setValue("")
+      setPair(null)
+    }
     setDeletedServer({ ...found, token: undefined })
     if (undoTimerRef.current != null) window.clearTimeout(undoTimerRef.current)
     undoTimerRef.current = window.setTimeout(() => {
@@ -108,6 +112,7 @@ export function LoginContainer(props: PiContainerProps) {
     setDeletedServer(null)
     void nativeHapticConfirm()
     relay.restoreSavedServer?.(restore)
+    setPair(null)
     setServerValue(restore.url)
     setServerError("")
     setValue("")
@@ -195,7 +200,11 @@ export function LoginContainer(props: PiContainerProps) {
       })
   }
 
-  const finishAfterLogin = (effectiveToken: string) => {
+  const finishAfterLogin = (effectiveToken: string, review?: string) => {
+    if (review && props.onReviewPair) {
+      props.onReviewPair(review)
+      return
+    }
     writeDeviceHubPicked(false, typeof sessionStorage === "undefined" ? null : sessionStorage)
     const search = typeof location === "undefined" ? "" : location.search
     const startView = readPiSettingsPrefs(typeof localStorage === "undefined" ? null : localStorage).startView
@@ -213,6 +222,13 @@ export function LoginContainer(props: PiContainerProps) {
     }
   }
 
+  const updateAddress = (form: RelayLoginFields) => {
+    setServerValue(form.address)
+    setValue(form.token)
+    setServerError(form.error)
+    setPair(form.pairCode ? { address: form.address, code: form.pairCode } : null)
+  }
+
   const applyScannedOrPasted = (raw: string, opts?: { autoSubmit?: boolean }) => {
     const text = raw.trim()
     if (!text) return
@@ -223,16 +239,14 @@ export function LoginContainer(props: PiContainerProps) {
     }
     const parsed = parseRelayInput(text)
     setServerEditable(true)
-    setValue("")
     if ("error" in parsed) {
+      setPair(null)
+      setValue("")
       setServerError(parsed.error)
       return
     }
-    const form = changeRelayAddress("", "", text)
-    setServerValue(parsed.wsUrl)
-    setServerError(form.error)
+    updateAddress({ address: parsed.wsUrl, token: parsed.token ?? "", error: "", pairCode: parsed.pairCode })
     if (!parsed.token) return
-    setValue(parsed.token)
     if (opts?.autoSubmit && !isStatic) {
       const switched = relay.switchServer?.(parsed.wsUrl, {
         token: parsed.token,
@@ -242,7 +256,7 @@ export function LoginContainer(props: PiContainerProps) {
         setServerError(switched.error)
         return
       }
-      finishAfterLogin(parsed.token)
+      finishAfterLogin(parsed.token, switched?.ok && switched.url === parsed.wsUrl ? parsed.pairCode : undefined)
     }
   }
 
@@ -253,15 +267,13 @@ export function LoginContainer(props: PiContainerProps) {
       setServerError("")
       return
     }
-    const form = changeRelayAddress(serverValue, value, next)
-    setServerValue(form.address)
-    setValue(form.token)
-    setServerError(form.error)
+    updateAddress(changeRelayAddress(serverValue, value, next))
   }
 
   const toggleEditor = () => {
     cancelRead()
     if (serverEditable && selected !== initialAddress) setValue("")
+    setPair(null)
     setServerValue(initialAddress)
     setServerError("")
     setServerEditable(prev => !prev)
@@ -294,6 +306,7 @@ export function LoginContainer(props: PiContainerProps) {
 
   const handlePickServer = (profile: RelayServerProfile) => {
     cancelRead()
+    setPair(null)
     setServerValue(profile.url)
     setServerError("")
     setValue(profile.token || "")
@@ -326,10 +339,11 @@ export function LoginContainer(props: PiContainerProps) {
         setServerError(switched.error)
         return
       }
+      finishAfterLogin(effectiveToken, switched?.ok && pair?.address === switched.url ? pair.code : undefined)
     } else {
       relay.login(effectiveToken)
+      finishAfterLogin(effectiveToken)
     }
-    finishAfterLogin(effectiveToken)
   }
 
   const card = (
@@ -348,6 +362,10 @@ export function LoginContainer(props: PiContainerProps) {
       serverValue={serverValue}
       onServerChange={handleAddress}
       serverError={serverError || undefined}
+      onCancelPair={pair && pair.address === selected ? () => {
+        cancelRead()
+        setPair(null)
+      } : undefined}
       savedServers={relay.savedServers}
       onPickServer={handlePickServer}
       onDeleteServer={relay.removeSavedServer ? handleDeleteServer : undefined}

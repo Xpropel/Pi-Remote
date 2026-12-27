@@ -1227,7 +1227,13 @@ test("login binds a token to one normalized address, including protocol, port an
   }
   assert.ok("error" in parseRelayInput("pi-remote://connect?url=pi-remote%3A%2F%2Fconnect%3Furl%3Da"));
   const pair = changeRelayAddress(initial, "typed", "https://relay.test/#pair=K7Q4MX2P");
-  assert.ok(pair.error && !pair.token && !pair.address.includes("K7Q4MX2P"));
+  assert.deepEqual(pair, { address: "wss://relay.test/", token: "", error: "", pairCode: "K7Q4MX2P" });
+  const same = changeRelayAddress(pair.address, "typed", "https://relay.test/#pair=K7Q4-MX2P");
+  assert.deepEqual(same, pair);
+  const explicit = changeRelayAddress(pair.address, "typed", "https://relay.test/#pair=K7Q4MX2P&t=explicit");
+  assert.deepEqual(explicit, { ...pair, token: "explicit" });
+  assert.deepEqual(changeRelayAddress(pair.address, "", "https://another.test/"),
+    { address: "https://another.test/", token: "", error: "" });
 });
 
 test("a pending socket, a second tab and a stale sign-out cannot misassociate or revive credentials", async () => {

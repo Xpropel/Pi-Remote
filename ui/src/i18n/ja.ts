@@ -3634,7 +3634,7 @@ export const JA: Record<string, string> = {
   "Start Pi again, then reopen this panel to scan the new code. LAN access uses unencrypted HTTP.": "Pi を再起動し、この画面を開き直して新しいコードをスキャンします。LAN 接続では暗号化されていない HTTP を使います。",
   "The local relay changed. Check the address and the viewer token.": "ローカルリレーが変更されました。アドレスと閲覧トークンを確認してください。",
   "Check the server address and enter its viewer token again.": "サーバーアドレスを確認し、対応する閲覧用トークンをもう一度入力してください。",
-  "This link pairs a computer. Open it in your browser to approve the device.": "これはパソコンのペアリング用リンクです。ブラウザーで開いてデバイスを承認してください。",
+  "Sign in to review this computer before granting access.": "ログインしてパソコンの情報を確認してから、アクセスを許可してください。",
   "Revoking this device disconnects it and disables its key and tokens. Pair it again to reconnect.": "取り消すとデバイスが切断され、キーとトークンが無効になります。再接続にはペアリングが必要です。",
   "Check the admin token for this server and try again.": "このサーバーの管理者トークンを確認して再試行してください。",
   "Use adminToken from relay/config.json on your computer. It is used only for this registration.": "パソコンの relay/config.json にある adminToken を使用してください。この登録にのみ使われます。",

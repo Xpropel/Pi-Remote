@@ -3634,7 +3634,7 @@ export const ES: Record<string, string> = {
   "Start Pi again, then reopen this panel to scan the new code. LAN access uses unencrypted HTTP.": "Reinicia Pi y vuelve a abrir este panel para escanear el nuevo código. El acceso por LAN usa HTTP sin cifrar.",
   "The local relay changed. Check the address and the viewer token.": "El relé local ha cambiado. Comprueba la dirección y el token de visualización.",
   "Check the server address and enter its viewer token again.": "Comprueba la dirección del servidor y vuelve a introducir su token de visualización.",
-  "This link pairs a computer. Open it in your browser to approve the device.": "Este enlace empareja un ordenador. Ábrelo en el navegador para aprobar el dispositivo.",
+  "Sign in to review this computer before granting access.": "Inicia sesión para revisar los datos de este equipo antes de concederle acceso.",
   "Revoking this device disconnects it and disables its key and tokens. Pair it again to reconnect.": "Al revocar el dispositivo, se desconecta y se desactivan su clave y sus tokens. Empareja de nuevo para volver a conectar.",
   "Check the admin token for this server and try again.": "Comprueba el token de administrador de este servidor y vuelve a intentarlo.",
   "Use adminToken from relay/config.json on your computer. It is used only for this registration.": "Usa el valor adminToken de relay/config.json en tu ordenador. Solo se utiliza para este registro.",

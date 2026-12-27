@@ -134,6 +134,11 @@ export function PairLinkLanding({
         <p className="m-0 text-(length:--cw-text-sm) leading-(--cw-leading-sm) text-(--cw-pi-text-secondary)">Pi-Remote</p>
         <h1 className="mt-1 mb-0 text-(length:--cw-text-xl) leading-(--cw-leading-tight) font-semibold text-(--cw-text)">{t("Link a new device")}</h1>
 
+        {relay.relayDisplayHost && (
+          <p className="mt-2 mb-0 break-all text-(length:--cw-text-sm) text-(--cw-text-2)">
+            {t("Relay server")} <bdi dir="ltr">{relay.relayDisplayHost}</bdi>
+          </p>
+        )}
         {!authed ? (
           <LoginSection relay={relay} onExit={onExit} />
         ) : phase === "lookup" ? (

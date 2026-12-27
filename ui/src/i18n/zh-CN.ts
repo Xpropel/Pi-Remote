@@ -3634,7 +3634,7 @@ export const ZH_CN: Record<string, string> = {
   "Start Pi again, then reopen this panel to scan the new code. LAN access uses unencrypted HTTP.": "重新启动 Pi，再打开此面板扫描新二维码。局域网访问使用未加密的 HTTP。",
   "The local relay changed. Check the address and the viewer token.": "本机中继已更改，请检查地址和查看令牌。",
   "Check the server address and enter its viewer token again.": "请核对服务器地址，重新输入对应的查看令牌。",
-  "This link pairs a computer. Open it in your browser to approve the device.": "这是电脑配对链接。请在浏览器中打开链接以批准该设备。",
+  "Sign in to review this computer before granting access.": "请先登录，核对电脑信息后再决定是否允许访问。",
   "Revoking this device disconnects it and disables its key and tokens. Pair it again to reconnect.": "撤销会立即断开设备，并停用它的密钥和令牌。重新配对后才能再次连接。",
   "Check the admin token for this server and try again.": "请核对这台服务器的管理员令牌后重试。",
   "Use adminToken from relay/config.json on your computer. It is used only for this registration.": "使用电脑上的 relay/config.json 中的 adminToken，只用于本次注册。",

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { PiSettingsHost } from "@/pi/hooks/PiSettingsHost"
 import { usePiDevice } from "@/pi/hooks/usePiDevice"
 import { MOBILE_BACK_EVENT, parseMobileRoute } from "@/mobile/model"
@@ -54,6 +54,11 @@ function PersonalApp({ formFactorState }: { formFactorState: ReturnType<typeof u
     const entry = takePairLinkFromLocation()
     return entry && { ...entry, visit: 0 }
   })
+  const reviewPair = useCallback((code?: string) => {
+    // A second scan may target the same login. Retire the previous
+    // review without exposing the one-time code in a component key.
+    setPairEntry(previous => code ? { code, visit: (previous?.visit ?? 0) + 1 } : null)
+  }, [])
   const origin = resolveRelayWsUrl("", location, null)
   const device = usePiDevice()
   const [phoneEntry] = useState(() => device.viewport === "phone" ? parseMobileRoute(location.search) : undefined)
@@ -359,14 +364,12 @@ function PersonalApp({ formFactorState }: { formFactorState: ReturnType<typeof u
           ...(parsed.name ? { name: parsed.name } : {}),
         })
         if (!selected?.ok) return
-        // A second scan can target the same login. Retire the first review
-        // without exposing the pairing code in a component key.
-        const code = parsed.pairCode
-        setPairEntry(previous => code ? { code, visit: (previous?.visit ?? 0) + 1 } : null)
+        reviewPair(parsed.pairCode)
       },
     })
-  }, [act])
+  }, [act, reviewPair])
   const app: VariantAppProps = {
+    onReviewPair: reviewPair,
     relay,
     ui,
     act,
