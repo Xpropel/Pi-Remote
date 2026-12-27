@@ -208,8 +208,38 @@ async function bulkPreview(t) {
   return { ...app, rows, full, viewer }
 }
 
+test("a small edit in a large catalog evicts only touched previews after publication", async t => {
+  const { relay, write, host, device, rows, full, connect } = await bulkPreview(t)
+  const peer = await connect()
+  const other = { ...target, sessionId: "other" }
+  assert.equal((await watch(peer, "other", other)).state, "loading")
+  host.send(reply(await host.next(preview), "other preview"))
+  await update(peer, "other")
+  stop(peer, "other")
+  await barrier(peer)
+  const hold = holdCatalogCommit(t, relay)
+  rows[1] = { id: "other", firstMessageEnc: { enc: 1, ct: "locked" } }
+  const publication = write.publish(rows, full)
+  try {
+    await hold.ready(publication)
+    assert.equal(device.archives.size, 2)
+  } finally { hold.release() }
+  const receipt = await publication
+  assert.ok(receipt.catalogDigest)
+  assert.deepEqual([...device.archives.keys()], ["entry"])
+  assert.equal((await watch(peer, "private", other)).code, "crypto_required")
+  assert.equal((await watch(peer, "unaffected")).state, "ready")
+  await barrier(host)
+  assert.equal(host.messages.some(preview), false)
+  // A wider change has no per-file invalidation list and must evict all.
+  for (let i = 2; i < 67; i++) rows[i] = { id: rows[i], fileRevision: "changed" }
+  await write.publish(rows, full)
+  assert.equal(relay.rooms.archiveCache.bytes, 0)
+})
+
 test("worker exit after COMMIT retires the prior preview and revalidates the durable change", async t => {
   const { relay, write, host, device, rows, full, viewer } = await bulkPreview(t)
+  assert.ok(relay.rooms.archiveCache.put(device, body("other", "unchanged preview"), "snapshot-10"))
   const before = device.libraryRev
   const hold = holdCatalogCommit(t, relay)
   rows[0] = { id: "entry", fileRevision: "revised" }

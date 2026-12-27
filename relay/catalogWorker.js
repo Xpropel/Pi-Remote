@@ -5,7 +5,7 @@
 const { parentPort } = require("node:worker_threads");
 const { CatalogStore } = require("./catalogStore");
 const { openDatabase, revision } = require("./catalogDatabase");
-const { catalogPage } = require("./api/contract.mjs");
+const { catalogPage, DATA_LIMITS } = require("./api/contract.mjs");
 const { withinScope, validObservation } = require("./catalogRows");
 const { canonicalCwd } = require("./devicePaths");
 
@@ -64,6 +64,11 @@ function prepare(message) {
   if (!result.ok) return finish(false, result.reason);
   const { rows, delta, ...summary } = result;
   const token = rows.length ? revision() : version;
+  // Large observations often change just one file. Return only the
+  // affected IDs up to the existing patch limit, never session bodies.
+  if (rows.length && rows.length <= DATA_LIMITS.catalogReplacements) {
+    summary.changedIds = rows.map(row => row.id);
+  }
   // Bind the proof to the same commit as the observed rows. Files left
   // behind by partial coverage or a live room disqualify this snapshot.
   if (header.inventory) summary.lastId = lastId;

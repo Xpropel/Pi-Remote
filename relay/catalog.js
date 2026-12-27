@@ -185,7 +185,13 @@ function openCatalog(socket, budget, context) {
       if (latest.revision !== version) publish(device, { ...prepared, changed: [] }, confirmed);
       return outcome;
     }
-    if (outcome.written) rooms.archiveCache.drop(device);
+    if (outcome.written) {
+      // Keep untouched previews only on this same connection and grant,
+      // after verifying the committed revision and complete edit list.
+      if (outcome.changedIds?.length === outcome.written) {
+        for (const id of outcome.changedIds) rooms.archiveCache.forget(device, id);
+      } else rooms.archiveCache.drop(device);
+    }
     if (group) group.commit(latest.revision, outcome.lastId);
     if (stamp && matches(device, header.inventory?.total ?? header.batch.total, stamp, latest)) {
       outcome.catalogDigest = catalogDigest;
