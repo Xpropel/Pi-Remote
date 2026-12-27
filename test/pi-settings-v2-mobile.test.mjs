@@ -5,6 +5,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
+import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -21,11 +22,26 @@ const settingsModel = await import("../ui/src/pi/settings/model.ts")
 function walk(dir, out = []) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name)
-    if (entry.isDirectory()) walk(full, out)
-    else if (/\.(ts|tsx|css)$/.test(entry.name) && !full.includes(`${path.sep}dev${path.sep}`)) out.push(full)
+    if (entry.isDirectory()) {
+      if (entry.name !== "dev") walk(full, out)
+    } else if (entry.isFile() && /\.(ts|tsx|css)$/.test(entry.name)) out.push(full)
   }
   return out
 }
+
+test("a dev parent directory does not hide the shipping mobile settings", t => {
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "pi-settings-scan-"))
+  t.after(() => fs.rmSync(fixture, { recursive: true, force: true }))
+  const root = path.join(fixture, "dev", "project", "mobile")
+  const expected = ["pages/General.tsx", "theme.css", "model.ts"]
+  const files = [...expected, "dev/harness.tsx", "pages/dev/play.ts", "notes.md"]
+  for (const file of files) {
+    const target = path.join(root, file)
+    fs.mkdirSync(path.dirname(target), { recursive: true })
+    fs.writeFileSync(target, "")
+  }
+  assert.deepEqual(walk(root).sort(), expected.map(file => path.join(root, file)).sort())
+})
 
 const mobileSources = walk(MOBILE_DIR)
 const mobileText = mobileSources.map((file) => fs.readFileSync(file, "utf8")).join("\n")
