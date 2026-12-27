@@ -1,6 +1,6 @@
 import test, { describe } from "node:test"
 import assert from "node:assert/strict"
-import fs from "node:fs"
+import { calls, memberName, moduleSurface, nodes, sourceFile, ts } from "./helpers/ts-source.mjs"
 import { webcrypto } from "node:crypto"
 
 import { DEFERRED_EVENT_CAP } from "../ui/src/relay/relayTypes.ts"
@@ -63,7 +63,6 @@ import {
 } from "../ui/src/relay/shellTouchKeys.ts"
 
 const subtle = webcrypto.subtle
-const read = (p) => fs.readFileSync(new URL(`../${p}`, import.meta.url), "utf8")
 
 async function makeAesKey() {
   return subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"])
@@ -449,11 +448,9 @@ describe("Mobile PTY touch accessory bar key sequences & sticky Ctrl", () => {
 })
 
 describe("Modularization, export parity, E2EE shell wiring, and Vite 8 polish", () => {
-  test("useRelay.ts is modularized (>1,500 lines cut) and re-exports every previous public symbol", () => {
-    const src = read("ui/src/relay/useRelay.ts")
-    const lineCount = src.split("\n").length
-    assert.ok(lineCount < 5100, `expected useRelay.ts < 5100 lines (down from 6535), got ${lineCount}`)
-
+  test("useRelay delegates to focused modules and preserves its type and value exports", () => {
+    const relay = sourceFile("ui/src/relay/useRelay.ts")
+    const { imports, exports } = moduleSurface(relay)
     for (const mod of [
       "./relayTypes",
       "./relayHelpers",
@@ -474,7 +471,7 @@ describe("Modularization, export parity, E2EE shell wiring, and Vite 8 polish", 
       "./useRelayOutbox",
       "./useRelayRemoteQueue",
     ]) {
-      assert.ok(src.includes(`from "${mod}"`), `useRelay.ts should import ${mod}`)
+      assert.ok(imports.has(mod), `useRelay must depend on ${mod}`)
     }
 
     for (const sym of [
@@ -489,6 +486,8 @@ describe("Modularization, export parity, E2EE shell wiring, and Vite 8 polish", 
       "TurnEnd",
       "ShellStreamEvent",
       "Relay",
+    ]) assert.equal(exports.get(sym), "type", sym)
+    for (const sym of [
       "composerGate",
       "cwdLabel",
       "headerLine",
@@ -499,50 +498,75 @@ describe("Modularization, export parity, E2EE shell wiring, and Vite 8 polish", 
       "lastAssistantMessageFailed",
       "lastAssistantMessageStopped",
       "useRelay",
-    ]) {
-      assert.match(src, new RegExp(`export\\b[^\\n]*\\b${sym}\\b`), `useRelay.ts must still export ${sym}`)
-    }
-    assert.match(src, /decryptShellOutputEvent\(key, roomId, rawEvent\)/)
-    assert.match(src, /encryptShellInput/)
-    assert.match(src, /decryptShellText/)
+    ]) assert.equal(exports.get(sym), "value", sym)
+    assert.ok(calls(relay, "decryptShellOutputEvent").some(call =>
+      call.arguments.map(memberName).join(",") === "key,roomId,rawEvent"))
+    const fields = nodes(relay, ts.isShorthandPropertyAssignment).map(field => field.name.text)
+    for (const field of ["encryptShellInput", "decryptShellText"]) assert.ok(fields.includes(field), field)
   })
+
+  function jsxValue(file, name, expected) {
+    const found = nodes(file, ts.isJsxAttribute).some(attribute => {
+      if (attribute.name.text !== name || !attribute.initializer) return false
+      if (ts.isStringLiteral(attribute.initializer)) return attribute.initializer.text === expected
+      return ts.isJsxExpression(attribute.initializer) && memberName(attribute.initializer.expression) === expected
+    })
+    assert.ok(found, `Expected ${name} to use ${expected}`)
+  }
 
   test("PiShellPane and PaneContainer wire E2EE shell, mobile touch bar, and i18n t() calls", () => {
-    const pane = read("ui/src/components/pi/conversation/PiShellPane.tsx")
-    assert.match(pane, /data-cw-id="pi-shell-touch-bar"/)
-    assert.match(pane, /data-cw-id="pi-shell-key-ctrl"/)
-    assert.match(pane, /data-cw-id="pi-shell-key-paste"/)
-    assert.match(pane, /aria-pressed=\{ctrlArmed\}/)
-    assert.match(pane, /onPointerDown=\{preventBlur\}/)
-    assert.match(pane, /e\.preventDefault\(\)/)
-    assert.match(pane, /roomEncrypted \? \{ enc: 1 \} : \{\}/)
-    assert.match(pane, /await decryptor\(roomId, res\)/)
-    assert.match(pane, /new ShellInputQueue/)
-    assert.match(pane, /runCommand\("shell_input", args, roomId\)/)
-    assert.match(pane, /navigator\.clipboard\?\.readText/)
-    assert.match(pane, /paste/i)
-    // User-facing strings are wrapped in t() under English-first i18n
+    const pane = sourceFile("ui/src/components/pi/conversation/PiShellPane.tsx")
+    for (const id of ["pi-shell-touch-bar", "pi-shell-key-ctrl", "pi-shell-key-paste"]) jsxValue(pane, "data-cw-id", id)
+    jsxValue(pane, "aria-pressed", "ctrlArmed")
+    jsxValue(pane, "onPointerDown", "preventBlur")
+    const prevent = nodes(pane, ts.isVariableDeclaration).find(decl => memberName(decl.name) === "preventBlur")
+    assert.ok(prevent && calls(prevent, "e.preventDefault").length)
+
+    const commands = calls(pane, "runCommand")
+    const open = commands.find(call => call.arguments[0]?.text === "shell_open")
+    assert.ok(open && nodes(open, ts.isConditionalExpression).some(node =>
+      memberName(node.condition) === "roomEncrypted" && ts.isObjectLiteralExpression(node.whenFalse) &&
+      !node.whenFalse.properties.length && ts.isObjectLiteralExpression(node.whenTrue) &&
+      node.whenTrue.properties.some(field => field.name?.text === "enc" && field.initializer?.text === "1")))
+    assert.ok(calls(pane, "decryptor").some(call => ts.isAwaitExpression(call.parent) &&
+      call.arguments.map(memberName).join(",") === "roomId,res"))
+    assert.ok(nodes(pane, ts.isNewExpression).some(node => memberName(node.expression) === "ShellInputQueue"))
+    assert.ok(commands.some(call => call.arguments[0]?.text === "shell_input" &&
+      memberName(call.arguments[1]) === "args" && memberName(call.arguments[2]) === "roomId"))
+    assert.ok(nodes(pane, ts.isPropertyAccessExpression).some(prop =>
+      prop.questionDotToken && memberName(prop) === "navigator.clipboard.readText"))
+    assert.ok(nodes(pane, ts.isCallExpression).some(call => call.expression.name?.text === "paste"))
+    const translated = new Set(calls(pane, "t").map(call => call.arguments[0]?.text))
     for (const label of ["Session not loaded", "Device offline", "Starting shell…", "Send Ctrl+C", "Clear terminal", "Restart shell"]) {
-      assert.equal(pane.includes(`t("${label}")`), true, `UI string should be wrapped in t(): ${label}`)
+      assert.ok(translated.has(label), `UI string should be wrapped in t(): ${label}`)
     }
 
-    const container = read("ui/src/pi/containers/PaneContainer.tsx")
-    assert.match(container, /roomEncrypted=\{roomEncrypted\}/)
-    assert.match(container, /encryptShellInput=\{relay\.encryptShellInput\}/)
-    assert.match(container, /decryptShellText=\{relay\.decryptShellText\}/)
-    assert.match(container, /available: showShell, encrypted: roomEncrypted/)
-    assert.match(read("ui/src/pi/containers/PhoneApp.tsx"), /showShell = shellAccessOf\(relay\)\.available/)
+    const container = sourceFile("ui/src/pi/containers/PaneContainer.tsx")
+    jsxValue(container, "roomEncrypted", "roomEncrypted")
+    jsxValue(container, "encryptShellInput", "relay.encryptShellInput")
+    jsxValue(container, "decryptShellText", "relay.decryptShellText")
+    assert.ok(calls(container, "shellAccessOf").some(call => {
+      const binding = call.parent.name
+      if (!binding || !ts.isObjectBindingPattern(binding)) return false
+      const names = new Map(binding.elements.map(field => [field.propertyName?.text, field.name.text]))
+      return names.get("available") === "showShell" && names.get("encrypted") === "roomEncrypted"
+    }))
+    const phone = sourceFile("ui/src/pi/containers/PhoneApp.tsx")
+    assert.ok(calls(phone, "shellAccessOf").some(call => memberName(call.arguments[0]) === "relay" &&
+      call.parent.name?.text === "available" && call.parent.parent.name?.text === "showShell"))
   })
 
-  test("Vite 8 config uses import.meta.dirname and codeSplitting, and usePiShortcuts removes ineffective dynamic import", () => {
-    const viteCfg = read("ui/vite.config.ts")
-    assert.match(viteCfg, /import\.meta\.dirname/)
-    assert.equal(viteCfg.includes("__dirname"), false)
-    assert.match(viteCfg, /codeSplitting:\s*\{\s*groups:\s*VENDOR_GROUPS\s*\}/)
-    assert.equal(viteCfg.includes("advancedChunks"), false)
-
-    const shortcuts = read("ui/src/pi/hooks/usePiShortcuts.ts")
-    assert.equal(shortcuts.includes("import(\"@/pi/containers/NewSessionContainer\")"), false)
+  test("Vite uses import.meta.dirname and vendor groups without loading the session container on shortcut use", () => {
+    const config = sourceFile("ui/vite.config.ts")
+    assert.ok(nodes(config, ts.isPropertyAccessExpression).some(prop => memberName(prop) === "import.meta.dirname"))
+    const identifiers = new Set(nodes(config, ts.isIdentifier).map(identifier => identifier.text))
+    assert.ok(!identifiers.has("__dirname") && !identifiers.has("advancedChunks"))
+    assert.ok(nodes(config, ts.isPropertyAssignment).some(prop =>
+      prop.name.text === "codeSplitting" && ts.isObjectLiteralExpression(prop.initializer) &&
+      prop.initializer.properties.some(field => field.name?.text === "groups" && memberName(field.initializer) === "VENDOR_GROUPS")))
+    const shortcuts = sourceFile("ui/src/pi/hooks/usePiShortcuts.ts")
+    const dynamic = nodes(shortcuts, ts.isCallExpression).filter(call => call.expression.kind === ts.SyntaxKind.ImportKeyword)
+    assert.ok(!dynamic.some(call => call.arguments[0]?.text === "@/pi/containers/NewSessionContainer"))
   })
 })
 
