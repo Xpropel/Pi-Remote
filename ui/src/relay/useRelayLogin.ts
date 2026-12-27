@@ -82,7 +82,7 @@ export type RelayLoginState = ReturnType<typeof useRelayLogin>
  * transition. Only a mounted connection has a previous socket to retire. */
 export function useLoginCommands(
   account: RelayLoginState,
-  { resetLogin, setEverConnected }: { resetLogin?: () => void; setEverConnected?: (value: boolean) => void } = {},
+  { resetLogin, resetLink }: { resetLogin?: () => void; resetLink?: () => void } = {},
 ) {
   const { targetUrl, relayUrl, session: loginSession, beginLogin, tokenRef, setAuthError } = account
   const login = useCallback((value: string) => {
@@ -90,10 +90,10 @@ export function useLoginCommands(
     if (hasTeamCredential(next)) { setAuthError(teamCredentialHint()); return }
     if (!next) { setAuthError(t("Enter viewerToken")); return }
     tokenRef.current = next
-    setEverConnected?.(false)
+    resetLink?.()
     setAuthError("")
     beginLogin(relayUrl, next)
-  }, [beginLogin, relayUrl, setAuthError, setEverConnected, tokenRef])
+  }, [beginLogin, relayUrl, setAuthError, resetLink, tokenRef])
 
   /** Switching only selects a server. A successful handshake remembers its token. */
   const switchServer = useCallback(

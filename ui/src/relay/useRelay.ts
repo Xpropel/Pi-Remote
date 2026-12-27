@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from "react"
 import { accessUpdate, adminAccess, authorizeWrites, managementAccess } from "./adminAccess.ts"
 import { ComputerProfiles, profileOwner } from "./data/computerProfiles.ts"
 import { viewerEndpoints, isUpdateFrame, type RosterData, type SessionCheck } from "./data/contract.generated.ts"
@@ -158,6 +158,7 @@ import {
   type Transcript,
 } from "./transcript"
 import { watchRelayHeartbeat } from "./heartbeat"
+import { initialConnection, connectionView, transitionConnection } from "./connectionState.ts"
 import {
   DELIVERY_CONFIRM_TIMEOUT_COPY,
   FINAL_FRAME_FAILED_COPY,
@@ -312,16 +313,9 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
   // Publish a shallow snapshot of the bounded LRU only on writes. Rendering
   // reads immutable entries without mutating recency or copying messages.
   const [archiveIndex, setArchiveIndex] = useState<ReadonlyMap<string, ArchiveSession>>(() => new Map())
-  const [authed, setAuthed] = useState(false)
-  const [status, setStatus] = useState(t("Not connected"))
-  /** This token has connected before: later disconnects count as "reconnecting" (show offline banner instead of initial loader) */
-  const [everConnected, setEverConnected] = useState(false)
-  /** Scheduled next reconnect timestamp (banner countdown); null while connecting or connected */
-  const [retryAt, setRetryAt] = useState<number | null>(null)
-  /** Consecutive reconnect attempt (reset on auth success): attempt 1 shows "Reconnecting...", 2+ shows count/countdown. */
-  const [retryCount, setRetryCount] = useState(0)
-  /** Dialing or awaiting auth_result (including manual reconnect). Not disconnected yet, so must not show offline. */
-  const [trying, setTrying] = useState(false)
+  const [link, updateLink] = useReducer(transitionConnection, initialConnection)
+  const { authed, status, everConnected, retryAt, retryCount, trying } = useMemo(() => connectionView(link), [link])
+  const resetLink = useCallback(() => updateLink("reset"), [])
   /** Protocol version and capabilities announced by relay in auth_result; UI gates features on caps (DOC/71 §1) */
   const [server, setServer] = useState<ServerInfo>(SIGNED_OUT_SERVER)
   // Each server update is distinct, even if a peer switches back to the last received mode.
@@ -825,7 +819,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
     authedRef,
     tokenRef,
     stopRef,
-    genRef, setTrying, setStatus, setRetryAt, setRetryCount,
+    genRef, updateLink,
     roomRef,
     roomsRef,
     devicesRef,
@@ -838,7 +832,6 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
     connectRef,
     ensureIdentityReady,
     syncIdentityState,
-    setAuthed,
     setNotice,
   })
 
@@ -1562,9 +1555,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
     // resolves it from settings (retry, re-register, or forget identity).
     const blockedCore = identityCoreRef.current
     if (blockedCore && keyAuthBlockedFpRef.current && blockedCore.snapshot().keyFp === keyAuthBlockedFpRef.current) {
-      setTrying(false)
-      setRetryAt(null)
-      setStatus(t("Not connected"))
+      updateLink("blocked")
       return
     }
     // Invalidate stale callbacks before retiring the previous transport.
@@ -1574,9 +1565,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
     authedRef.current = false
     traffic.reset()
     navSync.disconnect()
-    setStatus(t("Connecting"))
-    setRetryAt(null)
-    setTrying(true)
+    updateLink("dial")
     // New connection does not inherit prior task list; rebuilt by task_list_state after auth/resubscribe.
     setTaskSnapshot(EMPTY_TASK_SNAPSHOT)
     setUiPrompt(null)
@@ -1584,8 +1573,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
     setDialogReceipts([])
     setExtStatus(null)
     if (!targetUrl) {
-      setStatus(t("Not connected"))
-      setTrying(false)
+      updateLink("blocked")
       return
     }
     let signedIn = false
@@ -1607,8 +1595,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
     } catch {
       // A browser can refuse a mixed-content URL before creating a socket.
       // Keep saved credentials intact and let the user correct the address.
-      setStatus(t("Not connected"))
-      setTrying(false)
+      updateLink("blocked")
       tokenRef.current = ""
       setToken("")
       setAuthError(t("The browser blocked this connection. Check the address and whether the server requires HTTPS."))
@@ -1637,7 +1624,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
     const authenticate = (requireKey = false) => {
       if (genRef.current !== gen || wsRef.current !== ws || stopRef.current) return
       receivedRef.current = 0
-      setStatus(t("Authenticating"))
+      updateLink("authenticate")
       // Viewer identity (crypto Phase 2): a registered identity authenticates
       // by challenge-response instead of the shared token. The choice is made
       // once per attempt, here; a key attempt that fails never re-enters this
@@ -2453,12 +2440,8 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
           signedIn = true
           endpointRotation.current.authenticated(activeWsUrl)
           setTransport({ login, url: activeWsUrl })
-          setAuthed(true)
-          setEverConnected(true)
+          updateLink("connected")
           setAuthError("")
-          setStatus(t("Connected"))
-          setRetryCount(0)
-          setTrying(false)
           // Offline command rejection notices ("Connection unavailable", etc.) are stale once reconnected: clear
           retractNoticeStack(NOTICE_LINK_DOWN_SCOPE)
           retractNoticeStack(ROOM_CHOICE_SCOPE)
@@ -2971,7 +2954,6 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
       // Identity rejection is terminal for this connection. Retain the
       // signed-in profile, content keys and drafts for explicit recovery.
       authedRef.current = false
-      setAuthed(false)
       const core = identityCoreRef.current
       if (core) {
         core.noteAuthFailure(typeof code === "string" ? code : "auth_failed")
@@ -2981,9 +2963,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
       }
       setAdminToken("")
       setAuthError(typeof error === "string" && error ? localizeServerMessage(error) : t("Viewer key login rejected"))
-      setStatus(t("Not connected"))
-      setRetryCount(0)
-      setTrying(false)
+      updateLink("blocked")
       setUiPrompt(null)
       setDialogs([])
       setExtStatus(null)
@@ -3003,8 +2983,6 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
       archivesRef.current.clear()
       setArchiveIndex(new Map(archivesRef.current))
       authedRef.current = false
-      setAuthed(false)
-      setEverConnected(false)
       tokenRef.current = ""
       setToken("")
       resetLoginCrypto()
@@ -3013,9 +2991,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
       navSync.reset()
       setSyncedMobileNav(null)
       setAuthError(message)
-      setStatus(t("Not connected"))
-      setRetryCount(0)
-      setTrying(false)
+      updateLink("reset")
       setUiPrompt(null)
       setDialogs([])
       setExtStatus(null)
@@ -3288,7 +3264,6 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
       mcp.disconnect()
       checks.disconnect()
       library.disconnect()
-      setRetryAt(null)
       cancelOffline()
       channel.dispose(t("Connection closed"))
       rejectActions()
@@ -3328,13 +3303,8 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
     setAdminToken("")
     tokenRef.current = ""
     setToken("")
-    setAuthed(false)
-    setEverConnected(false)
+    updateLink("reset")
     setAuthError("")
-    setStatus(t("Not connected"))
-    setRetryAt(null)
-    setRetryCount(0)
-    setTrying(false)
     cancelLazySendRef.current(false)
     clearLazyTimers()
     lazyPendingModelRef.current = null
@@ -3379,7 +3349,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
   }, [forgetLogin, resetLogin, tokenRef])
   usePeerLogout(loginSession, resetLogin)
 
-  const { login, switchServer } = useLoginCommands(account, { resetLogin, setEverConnected })
+  const { login, switchServer } = useLoginCommands(account, { resetLogin, resetLink })
 
   const clearCustomServer = useCallback(() => {
     logout()

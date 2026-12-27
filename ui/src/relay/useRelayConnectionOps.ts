@@ -2,8 +2,9 @@
  * Connection control, query settlement, room-switch verification, and viewer
  * identity action callbacks extracted from `useRelay.ts`.
  */
-import { useCallback, useState, type Dispatch, type MutableRefObject, type SetStateAction } from "react"
+import { useCallback, useState, type Dispatch, type MutableRefObject } from "react"
 import { ConnectionCycle } from "./connectionCycle.ts"
+import type { ConnectionEvent } from "./connectionState.ts"
 import type { RelayActions, SendRelayAction } from "./relayActions.ts"
 import type { CommandChannel } from "./commands.ts"
 import {
@@ -23,10 +24,7 @@ export interface UseRelayConnectionOpsArgs {
   tokenRef: MutableRefObject<string>
   stopRef: MutableRefObject<boolean>
   genRef: MutableRefObject<number>
-  setTrying: Dispatch<SetStateAction<boolean>>
-  setStatus: Dispatch<SetStateAction<string>>
-  setRetryAt: Dispatch<SetStateAction<number | null>>
-  setRetryCount: Dispatch<SetStateAction<number>>
+  updateLink: Dispatch<ConnectionEvent>
   roomRef: MutableRefObject<string>
   roomsRef: MutableRefObject<RoomInfo[]>
   devicesRef: MutableRefObject<Device[]>
@@ -39,7 +37,6 @@ export interface UseRelayConnectionOpsArgs {
   connectRef: MutableRefObject<() => void>
   ensureIdentityReady: () => Promise<ViewerIdentityCore | null>
   syncIdentityState: () => void
-  setAuthed: Dispatch<SetStateAction<boolean>>
   setNotice: (next: Notice | ((prev: Notice) => Notice)) => void
 }
 
@@ -49,7 +46,7 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
     authedRef,
     tokenRef,
     stopRef,
-    genRef, setTrying, setStatus, setRetryAt, setRetryCount,
+    genRef, updateLink,
     roomsRef,
     devicesRef,
     roomRef,
@@ -62,7 +59,6 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
     connectRef,
     ensureIdentityReady,
     syncIdentityState,
-    setAuthed,
     setNotice,
   } = args
 
@@ -82,8 +78,8 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
   const [connection] = useState(() => new ConnectionCycle())
   const suspendConnection = useCallback(() => {
     connection.suspend()
-    setRetryAt(null)
-  }, [connection, setRetryAt])
+    updateLink("offline")
+  }, [connection, updateLink])
 
   /** A network outage waits for recovery. A server disconnect or a
    * handshake timeout uses normal backoff while the network is up. */
@@ -101,35 +97,25 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
       wsRef.current = null
       channel.attach(null)
       authedRef.current = false
-      setAuthed(false)
-      setTrying(false)
       clearLiveState()
       // Suspend in-flight commands: same relay process returns result via dedupeKey after reconnect without re-executing
       channel.disconnected()
       // An interrupted write has an unknown outcome.
       rejectActions()
       if (!tokenRef.current || keyAuthBlockedFpRef.current) {
-        setStatus(t("Not connected"))
-        setRetryAt(null)
+        updateLink("blocked")
         channel.dispose(t("Connection closed"))
         return
       }
-      setStatus(t("Disconnected"))
-      if (suspended) {
-        setRetryAt(null)
-        return
-      }
+      if (suspended) return updateLink("offline")
       const retry = connection.schedule(() => {
         if (!stopRef.current && tokenRef.current && !keyAuthBlockedFpRef.current) connectRef.current()
       })
-      if (retry) {
-        setRetryCount(retry.attempt)
-        setRetryAt(retry.at)
-      }
+      if (retry) updateLink({ type: "retry", ...retry })
     }
     connection.bind(ws, () => authedRef.current, release, disconnected)
-  }, [authedRef, connection, channel, connectRef, genRef, keyAuthBlockedFpRef, rejectActions, setAuthed,
-    setRetryAt, setRetryCount, setStatus, setTrying, stopRef, tokenRef, wsRef])
+  }, [authedRef, connection, channel, connectRef, genRef, keyAuthBlockedFpRef, rejectActions,
+    updateLink, stopRef, tokenRef, wsRef])
 
   const reconnect = useCallback(
     (force: boolean, manual = false) => {
