@@ -39,6 +39,20 @@ async function loseFirstReceipt(page: Page, url: string) {
   }
 }
 
+// Read real list responses before handing them to the page. A subscription
+// can replace the initial fetch during login. Chromium may then discard its
+// body before an asynchronous response.text() listener can inspect it.
+async function recordGetBodies(page: Page, match: (url: URL) => boolean) {
+  const contents: string[] = []
+  await page.route(match, async route => {
+    if (route.request().method() !== "GET") return route.continue()
+    const response = await route.fetch({ maxRedirects: 0 })
+    contents.push(await response.text())
+    await route.fulfill({ response })
+  })
+  return contents
+}
+
 async function noCredentials(page: Page) {
   const exposed = await page.evaluate(() => /pt[miehs]1\.[a-f0-9]{32}\./.test(
     JSON.stringify([localStorage, sessionStorage, location.href, performance.getEntriesByType("resource").map(e => e.name)])))
@@ -936,12 +950,10 @@ test("opening a task section reads only its prompt previews and keeps the other 
   await reviewer.submit(path, { operationId: crypto.randomUUID(), message: "Body in review" })
   await f.owner.submit(path, { operationId: crypto.randomUUID(), message: "Body in progress" })
   const requests: string[] = []
-  const bodies: Promise<string>[] = []
-  let collecting = true
-  page.on("response", response => {
-    if (response.request().method() === "GET" && response.url().startsWith(f.api + "projects/")) {
-      requests.push(new URL(response.url()).pathname.split("/").at(-1)!)
-      if (collecting) bodies.push(response.text())
+  const bodies = await recordGetBodies(page, url => url.href.startsWith(f.api + "projects/"))
+  page.on("request", request => {
+    if (request.method() === "GET" && request.url().startsWith(f.api + "projects/")) {
+      requests.push(new URL(request.url()).pathname.split("/").at(-1)!)
     }
   })
   await page.goto(f.base)
@@ -950,10 +962,10 @@ test("opening a task section reads only its prompt previews and keeps the other 
   await expect(button(page, "Shared")).toBeVisible()
   const tasks = page.getByRole("button", { name: /Tasks 3/ })
   await expect(tasks).toBeVisible()
-  collecting = false
   expect(requests).toContain("summary")
   expect(requests.filter(name => ["active", "reviews", "history"].includes(name))).toEqual([])
-  expect((await Promise.all(bodies)).some(text => text.includes("Body in "))).toBe(false)
+  expect(bodies.length).toBeGreaterThan(0)
+  expect(bodies.some(text => text.includes("Body in "))).toBe(false)
   await tasks.click()
   const tabs = dialog(page).getByRole("navigation", { name: "Tasks" })
   await expect(dialog(page).getByText("Body in progress", { exact: true })).toBeVisible()
@@ -2493,12 +2505,9 @@ test("a review on another page reaches an eligible phone without opening every p
   const writer = await f.login(person.key)
   const own = await f.owner.submit(thread.id, { message: "My own request" })
   const requests: string[] = []
-  const contents: string[] = []
+  const contents = await recordGetBodies(page, url => url.origin + url.pathname === f.api + "projects")
   page.on("request", r => {
     if (r.method() === "GET" && r.url().startsWith(f.api)) requests.push(r.url().slice(f.api.length))
-  })
-  page.on("response", async r => {
-    if (r.url().startsWith(f.api + "projects") && !new URL(r.url()).pathname.includes("/projects/")) contents.push(await r.text())
   })
   await page.setViewportSize({ width: 320, height: 700 })
   await page.goto(f.base)
