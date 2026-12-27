@@ -293,6 +293,8 @@ node test/labs/relay-interface.mjs
 node test/labs/viewer-directory.mjs 100 2000
 ```
 
+Run `node test/labs/relay-load.mjs 10000` on an otherwise idle machine to compare full catalog imports, replays, conditional reads and edits. It uses temporary data and loopback connections. `requestsMs` includes preparing and sending the requests. `computerEncodeMs` and `computerSendMs` are the publisher’s cumulative synchronous times for each phase. `computerPeakBuffered` is the highest queued byte count on its socket. A separate viewer measures `otherViewerMs` on its own event loop, independent of both the publisher and the relay. Compare repeated runs on the same hardware. Concurrent jobs can still affect all three processes or threads.
+
 With a built `web/` and the Chromium used by the UI tests, run `node test/labs/personal-link.mjs`. It starts the local link window, approves a computer, checks that the saved key works and cancels another pending request. The test uses temporary profiles and only loopback connections.
 
 For live replies, signed operations, versioned reconnects, terminal input and encryption upgrades, see [the synchronization guide](../protocol/relay-sync.md).

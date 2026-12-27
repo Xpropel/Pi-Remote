@@ -1,10 +1,12 @@
 // Reproducible personal API load lab. Run on an idle local host:
 //   node test/labs/relay-load.mjs 10000
 // The relay gets its own process and a private ephemeral data directory.
-// Record the latency seen by an unrelated viewer during each operation.
+// Sample pongs on a separate event loop. A publisher can spend tens of
+// milliseconds serializing a large catalog even when the relay is idle.
 import assert from "node:assert/strict"
 import { once } from "node:events"
 import { fork } from "node:child_process"
+import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads"
 import { randomBytes } from "node:crypto"
 import { monitorEventLoopDelay, performance } from "node:perf_hooks"
 import { fileURLToPath } from "node:url"
@@ -77,12 +79,17 @@ async function child() {
 async function connect(role, [port, token]) {
   const socket = new WebSocket("ws://127.0.0.1:" + port, { perMessageDeflate: false })
   const inbox = [], waiting = new Set()
-  const stats = { bytes: 0, frames: 0, sent: 0, uploads: 0 }
+  const stats = { bytes: 0, frames: 0, sent: 0, uploads: 0, encodeMs: 0, sendMs: 0, peakBuffered: 0 }
   function send(value) {
+    const start = now()
     const text = JSON.stringify(value)
+    const encoded = now()
     stats.sent += Buffer.byteLength(text)
     stats.uploads++
     socket.send(text)
+    stats.encodeMs += encoded - start
+    stats.sendMs += now() - encoded
+    stats.peakBuffered = Math.max(stats.peakBuffered, socket.bufferedAmount)
   }
   function next(match) {
     const i = inbox.findIndex(match)
@@ -114,6 +121,36 @@ async function connect(role, [port, token]) {
     return frame.data
   }
   return { socket, send, next, read, auth, stats }
+}
+
+// Neither the relay child nor the loopback publisher can defer the
+// observer's timers or pong handling by doing synchronous JavaScript.
+async function observe() {
+  const { socket } = await connect("viewer", workerData)
+  let sample, barrier
+  const pings = []
+  const ping = () => socket.ping(String(now()))
+  socket.on("pong", raw => {
+    const stamp = raw.toString()
+    if (stamp === "barrier") {
+      clearTimeout(barrier)
+      assert.ok(pings.length, "viewer ping was not acknowledged")
+      parentPort.postMessage(distribution(pings))
+    } else if (Number.isFinite(Number(stamp))) pings.push(now() - Number(stamp))
+  })
+  parentPort.on("message", command => {
+    if (command === "begin") {
+      pings.length = 0
+      sample = setInterval(ping, 5)
+      ping()
+      parentPort.postMessage("started")
+    } else {
+      clearInterval(sample)
+      barrier = setTimeout(() => { throw new Error("No observer pong") }, 15000)
+      socket.ping("barrier")
+    }
+  })
+  parentPort.postMessage("ready")
 }
 
 function rows(count) {
@@ -176,52 +213,41 @@ async function run(count) {
     return event.then(([data]) => data)
   }
   const peers = []
+  let observer
   const report = { version, count, node: process.version }
   try {
     const endpoints = await ask()
     report.startMs = rounded(now() - start)
-    const [pc, a, b, observer] = await Promise.all([
-      connect("local", endpoints.local), ...Array.from({ length: 3 }, () => connect("viewer", endpoints.viewer)),
+    observer = new Worker(new URL(import.meta.url), { workerData: endpoints.viewer })
+    const [pc, a, b] = await Promise.all([
+      connect("local", endpoints.local), connect("viewer", endpoints.viewer), connect("viewer", endpoints.viewer),
+      once(observer, "message"),
     ])
-    peers.push(pc, a, b, observer)
+    peers.push(pc, a, b)
+    const sample = command => {
+      const answer = once(observer, "message")
+      observer.postMessage(command)
+      return answer.then(([data]) => data)
+    }
     pc.send({ type: "device_register", device: { sessionAccess: "all", id: "pc", name: "Lab", platform: "linux", requiresSealedContent: false } })
     const registered = await pc.next(f => f.type === "room_list" && f.devices.some(d => d.accessRevision))
     const accessRevision = registered.devices.find(d => d.id === "pc").accessRevision
     for (const peer of [a, b]) peer.auth.accessRevision = accessRevision
-    const observe = observer.socket
-    let pings = []
-    const ping = () => observe.ping(String(now()))
-    observe.on("pong", data => {
-      const time = Number(data.toString())
-      if (Number.isFinite(time)) pings.push(now() - time)
-    })
     const measure = async (name, iterations, operation) => {
       const timings = []
-      pings = []
       for (const p of [a, b]) p.stats.bytes = p.stats.frames = 0
-      pc.stats.sent = pc.stats.uploads = 0
-      await ask("begin")
-      const sample = setInterval(ping, 5)
-      try {
-        ping()
-        for (let i = 0; i < iterations; i++) {
-          const t = now()
-          await operation(i)
-          timings.push(now() - t)
-        }
-      } finally { clearInterval(sample) }
-      await new Promise(resolve => {
-        const finish = raw => {
-          if (raw.toString() !== "barrier") return
-          observe.off("pong", finish)
-          resolve()
-        }
-        observe.on("pong", finish)
-        observe.ping("barrier")
-      })
-      const server = await ask("end")
+      pc.stats.sent = pc.stats.uploads = pc.stats.encodeMs = pc.stats.sendMs = pc.stats.peakBuffered = 0
+      await Promise.all([ask("begin"), sample("begin")])
+      for (let i = 0; i < iterations; i++) {
+        const t = now()
+        await operation(i)
+        timings.push(now() - t)
+      }
+      const [server, otherViewerMs] = await Promise.all([ask("end"), sample("end")])
       report[name] = {
-        ...server, requestsMs: distribution(timings), otherViewerMs: distribution(pings),
+        ...server, requestsMs: distribution(timings), otherViewerMs,
+        computerEncodeMs: rounded(pc.stats.encodeMs), computerSendMs: rounded(pc.stats.sendMs),
+        computerPeakBuffered: pc.stats.peakBuffered,
         bytes: a.stats.bytes + b.stats.bytes, frames: a.stats.frames + b.stats.frames,
         computerBytes: pc.stats.sent, computerFrames: pc.stats.uploads,
       }
@@ -279,6 +305,7 @@ async function run(count) {
     assert.equal((await a.read("sessions.list", { limit: 1 })).total, count - 12)
     return report
   } finally {
+    await observer?.terminate()
     peers.forEach(peer => peer.socket.terminate())
     if (processHost.connected) {
       const exit = once(processHost, "exit")
@@ -288,5 +315,6 @@ async function run(count) {
   }
 }
 
-if (process.argv[2] === "--relay") await child()
+if (!isMainThread) await observe()
+else if (process.argv[2] === "--relay") await child()
 else console.log(JSON.stringify(await run(+(process.argv[2] ?? 10000))))
