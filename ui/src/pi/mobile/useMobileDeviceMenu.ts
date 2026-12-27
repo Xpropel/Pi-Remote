@@ -1,8 +1,12 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react"
 import type { PiSidebarActions, PiSidebarData } from "../sidebar/types"
 import { useMobileLayer } from "./layers"
 
-/** Mobile device switcher state and outside/Escape dismissal (returns focus to trigger). */
+const menuItems = (wrap: HTMLElement | null) =>
+  Array.from(wrap?.querySelectorAll<HTMLButtonElement>('[role="menu"] button:enabled') ?? [])
+
+/** A device is selected only on activation. Moving through the open menu
+ * never changes computers or clears the user's current conversation. */
 export function useMobileDeviceMenu(
   data: Pick<PiSidebarData, "devices" | "selectedDeviceId" | "deviceMenuOpen" | "online">,
   actions: Pick<PiSidebarActions, "toggleDeviceMenu">,
@@ -11,6 +15,7 @@ export function useMobileDeviceMenu(
   const [internalOpen, setInternalOpen] = useState(false)
   const wrapRef = useRef<HTMLDivElement>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
+  const firstFocus = useRef<"first" | "last" | null>(null)
   const activeDevice = data.devices.find((device) => device.id === data.selectedDeviceId) ?? data.devices.find((device) => device.current) ?? data.devices[0]
   const online = Boolean(data.online) && Boolean(activeDevice?.online ?? true)
   const open = data.deviceMenuOpen ?? internalOpen
@@ -25,33 +30,67 @@ export function useMobileDeviceMenu(
     openRef.current = open
   })
   const closeIfOpen = useCallback(() => {
-    if (openRef.current) toggleRef.current(false)
+    if (!openRef.current) return
+    openRef.current = false
+    toggleRef.current(false)
   }, [])
-  useMobileLayer(enabled && open, () => {
+  const dismiss = useCallback(() => {
     closeIfOpen()
     triggerRef.current?.focus({ preventScroll: true })
-  })
+  }, [closeIfOpen])
+  useMobileLayer(enabled && open, dismiss)
+  const onTriggerKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (open || !enabled || event.nativeEvent.isComposing || event.ctrlKey || event.metaKey || event.altKey) return
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return
+    event.preventDefault()
+    firstFocus.current = event.key === "ArrowDown" ? "first" : "last"
+    toggle(true)
+  }
+  useLayoutEffect(() => {
+    if (!enabled || !open) return
+    const items = menuItems(wrapRef.current)
+    const checked = items.find(item => item.getAttribute("aria-checked") === "true")
+    const target = firstFocus.current === "last" ? items.at(-1) : firstFocus.current === "first" ? items[0] : checked ?? items[0]
+    firstFocus.current = null
+    target?.focus()
+  }, [enabled, open])
   useEffect(() => {
     if (!enabled || !open) return
-    const onPointerDown = (event: Event) => {
+    const outside = (event: Event) => {
       if (event.target instanceof Node && wrapRef.current?.contains(event.target)) return
-      toggleRef.current(false)
+      closeIfOpen()
     }
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return
+      if (event.isComposing || event.defaultPrevented) return
+      if (event.key === "Escape") {
+        event.preventDefault()
+        event.stopPropagation()
+        dismiss()
+        return
+      }
+      if (!wrapRef.current?.contains(document.activeElement) || event.ctrlKey || event.metaKey || event.altKey) return
+      if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return
+      const items = menuItems(wrapRef.current)
+      if (!items.length) return
+      const current = items.findIndex(item => item === document.activeElement)
+      let next = 0
+      if (event.key === "End") next = items.length - 1
+      if (event.key === "ArrowDown") next = (current + 1) % items.length
+      if (event.key === "ArrowUp") next = current <= 0 ? items.length - 1 : current - 1
       event.preventDefault()
       event.stopPropagation()
-      toggleRef.current(false)
-      triggerRef.current?.focus()
+      items[next].focus()
     }
-    document.addEventListener("pointerdown", onPointerDown, true)
-    document.addEventListener("mousedown", onPointerDown, true)
+    document.addEventListener("pointerdown", outside, true)
+    document.addEventListener("mousedown", outside, true)
+    document.addEventListener("focusin", outside, true)
     document.addEventListener("keydown", onKeyDown, true)
     return () => {
-      document.removeEventListener("pointerdown", onPointerDown, true)
-      document.removeEventListener("mousedown", onPointerDown, true)
+      document.removeEventListener("pointerdown", outside, true)
+      document.removeEventListener("mousedown", outside, true)
+      document.removeEventListener("focusin", outside, true)
       document.removeEventListener("keydown", onKeyDown, true)
     }
-  }, [enabled, open])
-  return { wrapRef, triggerRef, activeDevice, online, open, toggle, closeIfOpen }
+  }, [enabled, open, closeIfOpen, dismiss])
+  return { wrapRef, triggerRef, activeDevice, online, open, toggle, closeIfOpen, dismiss, onTriggerKeyDown }
 }

@@ -88,7 +88,7 @@ function useBootKind(relay: Relay) {
  */
 function PhoneNavShell(props: PiAppProps & { theme?: PiTheme }) {
   const { layers, register } = useMobileLayers()
-  const listVisit = useMobileListVisit(props.relay.selectedDeviceId, props.relay.historyEpoch)
+  const listVisit = useMobileListVisit(props.relay.selectedDeviceId, props.relay.historyEpoch, props.ui.phoneListDevice)
   const { anchorRef, ...nav } = usePiPhoneNav(props, useBootKind(props.relay), layers)
   useEffect(() => {
     if (!props.relay.authed) return

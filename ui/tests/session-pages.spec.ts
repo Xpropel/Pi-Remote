@@ -660,6 +660,7 @@ test("switching a phone list between computers replaces the address and survives
     await page.getByRole("menuitemradio", { name: /Office/ }).click()
     await expect(trigger).toHaveAccessibleName(/Office/)
     await expect(page).toHaveURL(host.url + "?keep=1&device=office#reading")
+    await expect(trigger).toBeFocused()
     await page.reload()
     await expect(trigger).toHaveAccessibleName(/Office/)
     await expect(page.locator("[data-load-older-sessions]:visible").first()).toContainText("100 / 144")

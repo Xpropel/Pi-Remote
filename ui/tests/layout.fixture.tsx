@@ -162,13 +162,18 @@ export function Layout() {
   const [open, setOpen] = useState(true)
   const [width, setWidth] = useState(270)
   const [collapsed, collapse] = useState(false)
+  const [device, selectDevice] = useState("a")
   const data: PiSidebarData = {
     style: "cursor", theme: "light", online: true, groups: [], serverName: "Relay",
-    width, collapsed, search: { open: false, query: "" }, selectedDeviceId: "a",
-    devices: [{ id: "a", name: "Desk", current: true, online: true }],
+    width, collapsed, search: { open: false, query: "" }, selectedDeviceId: device,
+    devices: [
+      { id: "a", name: "Desk", current: device === "a", online: true },
+      { id: "b", name: "Office", current: device === "b", online: false },
+    ],
   }
   const actions = {
     resize(next: number) { widths.push(next); setWidth(next) },
+    selectDevice,
     toggleDeviceMenu(next: boolean) { dismissals.push(next) },
   } as PiSidebarActions
   const nav = { data, actions, page: "list" as const, onOpenSession() {}, onBackToList() {} }

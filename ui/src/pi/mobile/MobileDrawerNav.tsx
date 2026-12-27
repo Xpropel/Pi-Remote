@@ -53,7 +53,7 @@ export function MobileDrawerNav({
    */
   const [phase, setPhase] = useState<"open" | "closing" | "closed">(open ? "open" : "closed")
   const interactive = phase === "open"
-  const { wrapRef, triggerRef, closeIfOpen, activeDevice, online, open: menuOpen, toggle } = useMobileDeviceMenu(data, actions, interactive)
+  const { wrapRef, triggerRef, closeIfOpen, activeDevice, online, open: menuOpen, toggle, dismiss, onTriggerKeyDown } = useMobileDeviceMenu(data, actions, interactive)
   const phaseRef = useRef(phase)
   const onCloseRef = useRef(onClose)
   const slideRef = useRef(sheetSlide)
@@ -182,6 +182,7 @@ export function MobileDrawerNav({
               ref={triggerRef}
               type="button"
               className="pm-drawer-device"
+              onKeyDown={onTriggerKeyDown}
               aria-expanded={menuOpen}
               aria-haspopup="menu"
               aria-label={tpl`Switch device: current ${activeDevice?.name ?? t("Local")}`}
@@ -198,7 +199,7 @@ export function MobileDrawerNav({
                 actions={actions}
                 activeDeviceId={activeDevice?.id}
                 menuClassName="pm-drawer-device-menu"
-                onClose={() => toggle(false)}
+                onClose={dismiss}
                 onLeave={beginClose}
               />
             ) : null}

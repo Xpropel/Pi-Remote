@@ -17,13 +17,13 @@ export const MobileListContext = createContext<ListVisit | null>(null)
 
 /** Keep just the last list position in the interactive phone shell. No
  * historical titles, DOM nodes or scroll listeners survive a visit. */
-export function useMobileListVisit(device: string | null, epoch: number): ListVisit {
+export function useMobileListVisit(device: string | null, epoch: number, picked?: string): ListVisit {
   const [position, setPosition] = useState<ListPosition & { device: string | null; epoch: number }>()
   if (position && (position.device !== device || position.epoch !== epoch)) setPosition(undefined)
   return useMemo(() => ({
-    position,
+    position: picked && picked === device ? { top: 0, archive: false, folders: false, control: "device" } : position,
     save: (next: ListPosition) => setPosition({ ...next, device, epoch }),
-  }), [position, device, epoch])
+  }), [position, device, epoch, picked])
 }
 
 export function useMobileListPosition(archive: boolean) {

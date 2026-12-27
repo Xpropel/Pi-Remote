@@ -118,7 +118,7 @@ export function MobileListHome({
   }, [])
   const { showFolders, setShowFolders, scrollRef } = useMobileListPosition(archiveView)
   const { scrollBehavior } = usePiMotion()
-  const { wrapRef, triggerRef, activeDevice, online, open: menuOpen, toggle } = useMobileDeviceMenu(data, actions)
+  const { wrapRef, triggerRef, activeDevice, online, open: menuOpen, toggle, dismiss, onTriggerKeyDown } = useMobileDeviceMenu(data, actions)
   const groups = useMemo(() => data.groups.filter((group) => group.kind !== "archive"), [data.groups])
   // Flat recent conversations list (ChatGPT mobile style): deduplicated, pinned first, newest eventAt first.
   const recentSessions = useMemo(() => {
@@ -171,6 +171,8 @@ export function MobileListHome({
                   ref={triggerRef}
                   type="button"
                   className="pm-home-nav-row pm-device-strip"
+                  data-pi-list-control="device"
+                  onKeyDown={onTriggerKeyDown}
                   aria-expanded={menuOpen}
                   aria-haspopup="menu"
                   aria-label={tpl`Switch device: current ${activeDeviceName}`}
@@ -183,7 +185,7 @@ export function MobileListHome({
                   <span className="pm-home-nav-label pm-device-name">{activeDeviceName}</span>
                   <span className="pm-online-dot" data-online={online ? "" : undefined} aria-label={online ? t("Online") : t("Offline")} />
                 </button>
-                {menuOpen ? <MobileDeviceMenu data={data} actions={actions} activeDeviceId={activeDevice?.id} onClose={() => toggle(false)} /> : null}
+                {menuOpen ? <MobileDeviceMenu data={data} actions={actions} activeDeviceId={activeDevice?.id} onClose={dismiss} /> : null}
               </div>
               {data.inboxCount !== undefined && actions.openInbox && (
                 <button
