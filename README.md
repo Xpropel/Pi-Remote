@@ -89,8 +89,9 @@ Pi-Remote now ships with **native Android and iOS Capacitor apps** alongside the
 npm install
 npm --prefix ui install
 
-# Build Android APK (requires JDK 17/21 + Android SDK)
+# Build the Android APK with JDK 21, Android SDK 36 and Build Tools 35.0.0
 # Local debug output is dist/Pi-Remote-v<version>-android-debug.apk
+npm run build:android -- --check
 npm run build:android
 
 # Build unsigned iOS IPA on macOS (requires Xcode; pass --simulator for iOS Simulator)

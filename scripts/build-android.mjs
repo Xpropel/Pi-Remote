@@ -1,21 +1,12 @@
 #!/usr/bin/env node
-/**
- * Native local Android APK builder for Pi-Remote (ZERO Docker!).
- *
- * Pipeline:
- *   1. Generate PWA + Android launcher/notification icons
- *   2. Build UI (`cd ui && npx tsc -b && npm run build`)
- *   3. Sync web bundle & plugins into `android/` (`npx cap sync android`)
- *   4. Auto-locate JDK 21 (or 17) & Android SDK root
- *   5. Run Gradle (`assembleDebug` by default, or `assembleRelease` with `--release`)
- *   6. Label unsigned release builds explicitly. Sign and pin-check them in
- *      a separate step with scripts/sign-android.mjs.
- */
+// Check local prerequisites before generating icons, syncing Capacitor or
+// touching the version file. Signing a release is always a separate step.
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+import { inspectAndroid, checkBuiltPackage } from "./android-toolchain.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -23,6 +14,7 @@ const UI_DIR = path.join(ROOT, "ui");
 const ANDROID_DIR = path.join(ROOT, "android");
 const DIST_DIR = path.join(ROOT, "dist");
 
+/** @param {string} cmd @param {string[]} args @param {import("node:child_process").SpawnSyncOptions} [opts] */
 function runOrFail(cmd, args, opts = {}) {
   const res = spawnSync(cmd, args, { stdio: "inherit", ...opts });
   if (res.error) throw res.error;
@@ -31,60 +23,16 @@ function runOrFail(cmd, args, opts = {}) {
   }
 }
 
-function findJavaHome() {
-  if (process.env.PI_ANDROID_JAVA_HOME && fs.existsSync(process.env.PI_ANDROID_JAVA_HOME)) {
-    return process.env.PI_ANDROID_JAVA_HOME;
-  }
-  const candidates = [
-    "/Library/Java/JavaVirtualMachines/jdk-21.jdk/Contents/Home",
-    "/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home",
-    "/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home",
-    "/Library/Java/JavaVirtualMachines/jdk-17.jdk/Contents/Home",
-    "/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home",
-  ];
-  for (const dir of candidates) {
-    if (fs.existsSync(path.join(dir, "bin", "java"))) return dir;
-  }
-  if (process.platform === "darwin") {
-    for (const ver of ["21", "17"]) {
-      const r = spawnSync("/usr/libexec/java_home", ["-v", ver], { encoding: "utf8" });
-      if (r.status === 0 && r.stdout.trim() && fs.existsSync(r.stdout.trim())) {
-        return r.stdout.trim();
-      }
-    }
-  }
-  return process.env.JAVA_HOME || "";
+// Windows batch launchers require cmd.exe. Use only fixed command names
+// and build flags, and keep workspace paths in cwd instead of the command.
+/** @param {string} cmd @param {string[]} args @param {string} cwd @param {NodeJS.ProcessEnv} env */
+function launch(cmd, args, cwd, env) {
+  if (process.platform === "win32") {
+    runOrFail("cmd.exe", ["/d", "/c", cmd, ...args], { cwd, env });
+  } else runOrFail(cmd, args, { cwd, env });
 }
 
-function findAndroidSdk() {
-  const candidates = [
-    process.env.ANDROID_HOME,
-    process.env.ANDROID_SDK_ROOT,
-    "/opt/homebrew/share/android-commandlinetools",
-    "/usr/local/share/android-commandlinetools",
-    path.join(os.homedir(), "Library", "Android", "sdk"),
-    path.join(os.homedir(), "Android", "Sdk"),
-  ].filter(Boolean);
-  for (const dir of candidates) {
-    if (fs.existsSync(path.join(dir, "platforms"))) return dir;
-  }
-  for (const dir of candidates) {
-    if (fs.existsSync(dir)) return dir;
-  }
-  return "";
-}
-
-function findBuildTool(sdkRoot, toolName) {
-  const btDir = path.join(sdkRoot, "build-tools");
-  if (!fs.existsSync(btDir)) return "";
-  const versions = fs.readdirSync(btDir).sort().reverse();
-  for (const v of versions) {
-    const p = path.join(btDir, v, toolName);
-    if (fs.existsSync(p)) return p;
-  }
-  return "";
-}
-
+/** @param {string} version */
 function syncAndroidGradleVersion(version) {
   const gradlePath = path.join(ANDROID_DIR, "app", "build.gradle");
   if (!fs.existsSync(gradlePath)) return;
@@ -106,15 +54,28 @@ function syncAndroidGradleVersion(version) {
 }
 
 function main() {
-  const isRelease = process.argv.includes("--release");
-  const skipUi = process.argv.includes("--skip-ui");
-  const parallel = process.argv.includes("--parallel");
+  const { values } = parseArgs({ options: {
+    check: { type: "boolean" }, release: { type: "boolean" },
+    "skip-ui": { type: "boolean" }, parallel: { type: "boolean" },
+  } });
+  const isRelease = !!values.release;
+  const skipUi = !!values["skip-ui"];
+  const parallel = !!values.parallel;
   const variant = isRelease ? (parallel ? "parallel" : "release") : (parallel ? "parallel-debug" : "debug");
 
   if (!fs.existsSync(ANDROID_DIR)) {
     throw new Error("android/ project not found. Run `(cd ui && npx cap add android)` first.");
   }
 
+  const { javaHome, sdkRoot, java, platform, tools, cap, wrapper, problems } = inspectAndroid(ROOT, { skipUi });
+  if (problems.length || !tools) throw new Error(problems.map(problem => "- " + problem).join("\n"));
+  console.log(`Android build inputs ready. JDK ${java}, SDK ${platform}, Build Tools ${tools.version}.`);
+  if (values.check) return;
+
+  const env = {
+    ...process.env, ANDROID_HOME: sdkRoot, ANDROID_SDK_ROOT: sdkRoot, JAVA_HOME: javaHome,
+    PATH: `${path.join(javaHome, "bin")}${path.delimiter}${process.env.PATH || ""}`,
+  };
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
   const version = pkg.version || "0.0.0";
   syncAndroidGradleVersion(version);
@@ -125,34 +86,18 @@ function main() {
   if (!skipUi) {
     console.log("[2/5] Typechecking & building Web UI...");
     const npmBin = process.platform === "win32" ? "npm.cmd" : "npm";
-    runOrFail(npmBin, ["run", "build"], { cwd: UI_DIR });
+    launch(npmBin, ["run", "build"], UI_DIR, env);
   } else {
     console.log("[2/5] Skipping UI build (--skip-ui)");
   }
 
   console.log("[3/5] Syncing web bundle & Capacitor plugins into android/...");
-  const npxBin = process.platform === "win32" ? "npx.cmd" : "npx";
-  runOrFail(npxBin, ["cap", "sync", "android"], { cwd: UI_DIR });
+  runOrFail(process.execPath, [cap, "sync", "android"], { cwd: UI_DIR, env });
 
-  const javaHome = findJavaHome();
-  const sdkRoot = findAndroidSdk();
-  if (!sdkRoot) {
-    throw new Error(
-      "Android SDK not found. Set ANDROID_HOME or install `brew install --cask android-commandlinetools`.",
-    );
-  }
-  console.log(`[4/5] Building Android ${variant} APK (JAVA_HOME=${javaHome || "default"}, ANDROID_HOME=${sdkRoot})...`);
-
-  const env = {
-    ...process.env,
-    ANDROID_HOME: sdkRoot,
-    ANDROID_SDK_ROOT: sdkRoot,
-    ...(javaHome ? { JAVA_HOME: javaHome, PATH: `${path.join(javaHome, "bin")}${path.delimiter}${process.env.PATH || ""}` } : {}),
-  };
-
-  const gradlew = process.platform === "win32" ? path.join(ANDROID_DIR, "gradlew.bat") : path.join(ANDROID_DIR, "gradlew");
+  console.log(`[4/5] Building Android ${variant} APK...`);
+  const gradlew = process.platform === "win32" ? wrapper : path.join(ANDROID_DIR, wrapper);
   const gradleTask = isRelease ? "assembleRelease" : "assembleDebug";
-  runOrFail(gradlew, [gradleTask, "--no-daemon", `-PpiRemoteParallel=${parallel}`], { cwd: ANDROID_DIR, env });
+  launch(gradlew, [gradleTask, "--no-daemon", `-PpiRemoteParallel=${parallel}`], ANDROID_DIR, env);
 
   const apkRel = isRelease
     ? path.join("app", "build", "outputs", "apk", "release", "app-release-unsigned.apk")
@@ -162,29 +107,37 @@ function main() {
     throw new Error(`Expected APK not found at ${builtApk}`);
   }
 
-  fs.mkdirSync(DIST_DIR, { recursive: true });
   const outName = `Pi-Remote-v${version}-android-${variant}${isRelease ? "-unsigned" : ""}.apk`;
   const outApk = path.join(DIST_DIR, outName);
-  fs.copyFileSync(builtApk, outApk);
-  const sizeMb = (fs.statSync(outApk).size / (1024 * 1024)).toFixed(2);
+  const sizeMb = (fs.statSync(builtApk).size / (1024 * 1024)).toFixed(2);
 
   console.log(`[5/5] Verifying APK (${outName}, ${sizeMb} MB)...`);
-  const apksigner = findBuildTool(sdkRoot, process.platform === "win32" ? "apksigner.bat" : "apksigner");
-  if (!isRelease && apksigner) {
-    runOrFail(apksigner, ["verify", "--print-certs", outApk], { env });
+  if (!isRelease) {
+    runOrFail(path.join(javaHome, "bin", process.platform === "win32" ? "java.exe" : "java"),
+      ["-jar", tools.signer, "verify", builtApk], { env });
   }
-  const aapt2 = findBuildTool(sdkRoot, process.platform === "win32" ? "aapt2.exe" : "aapt2");
-  if (aapt2) {
-    const info = spawnSync(aapt2, ["dump", "badging", outApk], { encoding: "utf8", env });
-    if (info.status === 0) {
-      const lines = info.stdout.split("\n").filter((l) => /^(package:|sdkVersion:|targetSdkVersion:|application-label:)/.test(l));
-      for (const l of lines) console.log("  " + l);
-    }
-  }
+  const info = spawnSync(tools.aapt, ["dump", "badging", builtApk], { encoding: "utf8", env, maxBuffer: 8 * 1024 * 1024 });
+  if (info.status !== 0) throw new Error("Cannot inspect the APK with aapt2. Check Android SDK Build Tools.");
+  checkBuiltPackage(info.stdout, version, parallel, !isRelease);
+  const lines = info.stdout.split("\n").filter(line => /^(package:|sdkVersion:|targetSdkVersion:|application-label:)/.test(line));
+  for (const line of lines) console.log("  " + line);
+
+  // Keep the previous artifact intact on failed verification or copy.
+  fs.mkdirSync(DIST_DIR, { recursive: true });
+  const stage = fs.mkdtempSync(path.join(DIST_DIR, ".android-"));
+  try {
+    const file = path.join(stage, outName);
+    fs.copyFileSync(builtApk, file);
+    fs.renameSync(file, outApk);
+  } finally { fs.rmSync(stage, { recursive: true, force: true }); }
 
   console.log(`\nAndroid APK ready: ${outApk} (${sizeMb} MB)`);
   if (isRelease) console.log(`Unsigned. Sign with node scripts/sign-android.mjs${parallel ? " --parallel" : ""}`);
   else console.log(`Install via USB:   adb install -r "${outApk}"`);
 }
 
-main();
+try { main(); }
+catch (error) {
+  console.error("Android build stopped.\n" + (error instanceof Error ? error.message : String(error)));
+  process.exitCode = 1;
+}

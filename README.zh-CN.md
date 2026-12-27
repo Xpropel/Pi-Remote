@@ -89,8 +89,9 @@ Pi-Remote 通过 [pi](https://github.com/earendil-works/pi) 官方扩展 API 接
 npm install
 npm --prefix ui install
 
-# 构建 Android APK（需本机安装 JDK 17/21 与 Android SDK）
+# 构建 Android APK（需要 JDK 21、Android SDK 36 和 Build Tools 35.0.0）
 # 本地调试包位于 dist/Pi-Remote-v<version>-android-debug.apk
+npm run build:android -- --check
 npm run build:android
 
 # 在 macOS 上构建 iOS 未签名 IPA（需安装 Xcode；加 --simulator 构建模拟器版）

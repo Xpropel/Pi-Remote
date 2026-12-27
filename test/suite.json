@@ -4,6 +4,7 @@
   ],
   "parallel": [
     "test/android-app-and-multi-server.test.mjs",
+    "test/android-build.test.mjs",
     "test/android-tablet-fold.test.mjs",
     "test/attach-access.test.cjs",
     "test/attach-catalog.test.cjs",

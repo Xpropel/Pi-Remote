@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Only this step receives signing credentials. Run after build:android -- --release.
 import fs from "node:fs";
+import { checkBuiltPackage } from "./android-toolchain.mjs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -8,8 +9,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const root = fileURLToPath(new URL("../", import.meta.url));
 const originalSigner = "e356b8c342f9537a9f2d4792f3284d7429aabb10190d41799958ea807dfd2a10";
 const v253Signer = "4e722cb05e9e06d196ff283f82c436d9edf22e8f744f62d46323f888fda3e6c7";
-const app = "com.piremote.app";
 
+/** @param {boolean} parallel @param {string} [configured] */
 export function expectedSigner(parallel, configured = "") {
   const pin = configured.trim().replace(/:/g, "").toLowerCase() || (parallel ? "" : originalSigner);
   if (!/^[0-9a-f]{64}$/.test(pin)) throw new Error("Set ANDROID_CERT_SHA256 to a SHA-256 certificate fingerprint.");
@@ -19,16 +20,12 @@ export function expectedSigner(parallel, configured = "") {
   return pin;
 }
 
+/** @param {string} metadata @param {string} version @param {boolean} parallel */
 export function checkPackage(metadata, version, parallel) {
-  const fields = metadata.match(/^package: name='([^']+)' versionCode='(\d+)' versionName='([^']+)'/m);
-  const [major, minor, patch] = version.split(/[.-]/).map(Number);
-  if (!fields || fields[1] !== (parallel ? app + ".parallel" : app) ||
-      fields[3] !== [major, minor, patch].join(".") || Number(fields[2]) !== major * 10000 + minor * 100 + patch ||
-      /^application-debuggable/m.test(metadata)) {
-    throw new Error("Package ID, release mode or version does not match the intended Android release.");
-  }
+  checkBuiltPackage(metadata, version, parallel, false);
 }
 
+/** @param {string} output @param {string} expected */
 export function checkSigner(output, expected) {
   const signers = [...output.matchAll(/^Signer #\d+ certificate SHA-256 digest:\s*([a-f0-9]+)\s*$/gim)];
   if (signers.length !== 1 || signers[0][1].toLowerCase() !== expected) {
@@ -36,6 +33,7 @@ export function checkSigner(output, expected) {
   }
 }
 
+/** @param {string} tool @param {string[]} args @param {NodeJS.ProcessEnv} env */
 function run(tool, args, env) {
   const result = spawnSync(tool, args, { encoding: "utf8", env, maxBuffer: 8 * 1024 * 1024 });
   if (result.status !== 0 || result.error) {
@@ -95,5 +93,5 @@ function main() {
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   try { main(); }
-  catch (error) { console.error(error.message); process.exitCode = 1; }
+  catch (error) { console.error(error instanceof Error ? error.message : "Android signing failed."); process.exitCode = 1; }
 }

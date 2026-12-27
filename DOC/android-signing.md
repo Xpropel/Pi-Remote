@@ -17,14 +17,17 @@ Use `apksigner verify --print-certs app.apk` to read the certificate digest. An 
 
 ## Build locally
 
-Use JDK 21 and the Android SDK with platform 36 and build tools installed. Install dependencies from the repository root. The default `npm run build:android` is for local debugging.
+Use JDK 21, Android SDK platform 36 and Build Tools 35.0.0. Set `PI_ANDROID_JAVA_HOME` to select a specific JDK. The builder checks Android Studio’s `sdk.dir` in `android/local.properties` first, then `ANDROID_HOME` or `ANDROID_SDK_ROOT`. Install dependencies from the repository root. The default `npm run build:android` is for local debugging.
 
 ```sh
 npm ci
 npm --prefix ui ci
+npm run build:android -- --check
 npm run build:android -- --release
 node scripts/sign-android.mjs --check-unsigned
 ```
+
+The `--check` command reads local prerequisites without changing project files or starting Gradle. The first build downloads the pinned Gradle distribution and build dependencies. The builder checks the package ID, version and build mode before replacing the APK in `dist/`. Local debug builds also verify the debug signature.
 
 Provide `ANDROID_HOME`, `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and, if different, `ANDROID_KEY_PASSWORD` through your local secret manager. Run `node scripts/sign-android.mjs` to align, sign and verify the APK. The script checks the package, version, release mode, signature and certificate digest before publishing a signed file to `dist/`. Do not install an APK whose name ends in `-unsigned.apk`.
 

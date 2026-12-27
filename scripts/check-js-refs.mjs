@@ -50,7 +50,10 @@ const STRICT = new Set([
   "relay/webEncoding.js",
   "relay/webHeaders.js",
   "relay/webIndex.js",
+  "scripts/android-toolchain.mjs",
+  "scripts/build-android.mjs",
   "scripts/check-js-refs.mjs",
+  "scripts/sign-android.mjs",
 ]);
 
 /** @param {string} file */
