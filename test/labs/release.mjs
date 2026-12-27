@@ -75,7 +75,17 @@ async function serverSmoke(root, scratch, teamCheck) {
     assert.equal(members.headers.get("cache-control"), "no-store")
     assert.equal(members.headers.get("content-encoding"), null)
     assert.equal((await members.json()).ok, true)
-    if (teamCheck) await teamCheck("http://127.0.0.1:" + app.port, url, user.key)
+    if (teamCheck) {
+      const readMessages = async thread => {
+        const history = await fetch(url + "threads/" + encodeURIComponent(thread) + "/messages", {
+          headers: { Authorization: "Bearer " + data.session },
+        })
+        assert.equal(history.status, 200)
+        assert.equal(history.headers.get("cache-control"), "no-store")
+        return (await history.json()).data
+      }
+      await teamCheck("http://127.0.0.1:" + app.port, url, user.key, readMessages)
+    }
   } finally { await app.close() }
   const schema = execFileSync(process.execPath, ["deploy/team.cjs", "schema"], { cwd: root, encoding: "utf8" })
   assert.ok(JSON.parse(schema).openapi)

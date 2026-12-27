@@ -136,7 +136,7 @@ export async function installedPi(root, home) {
   }
 }
 
-export async function installedTeam(root, home, address, api, key) {
+export async function installedTeam(root, home, address, api, key, readMessages) {
   fs.mkdirSync(home, { mode: 0o700 })
   const dir = join(home, "Private worker")
   const codeFile = join(home, "enrollment")
@@ -191,19 +191,26 @@ export async function installedTeam(root, home, address, api, key) {
     await confirm("Create session")
     const text = "Check one reply on the packaged team service"
     await field("Message").fill(text)
-    // A streamed preview can arrive before the host commits its result.
-    // Require a persisted assistant message in the viewer's history too.
-    await Promise.all([
-      page.waitForResponse(async response => {
-        const url = response.url()
-        if (!url.startsWith(api + "threads/") || !/\/messages(?:\?|$)/.test(url) ||
-            response.request().method() !== "GET" || !response.ok()) return false
-        const { data } = await response.json()
-        return data?.running === null && data.items.some(row => row.role === "assistant" && row.body === "Team reply confirmed")
-      }),
+    // Chromium can discard superseded no-store response bodies. Observe the
+    // send URL, then require both a committed UI row and a fresh server read.
+    const prefix = api + "threads/"
+    const [submit] = await Promise.all([
+      page.waitForRequest(request => request.method() === "POST" &&
+        request.url().startsWith(prefix) && request.url().endsWith("/tasks")),
       button("Send").click(),
     ])
-    await page.getByText("Team reply confirmed", { exact: true }).first().waitFor()
+    const thread = submit.url().slice(prefix.length, -"/tasks".length)
+    assert.match(thread, /^[\w-]+$/)
+    const answer = "Team reply confirmed"
+    const committed = page.locator('article[data-sender="assistant"][data-team-message]')
+    await committed.getByText(answer, { exact: true }).waitFor()
+    const history = await readMessages(thread)
+    assert.equal(history.thread.id, thread)
+    assert.equal(history.running, null)
+    assert.deepEqual(history.items.map(({ role, body }) => [role, body]), [["user", text], ["assistant", answer]])
+    const [prompt, reply] = history.items
+    assert.equal(prompt.taskId, reply.taskId)
+    assert.equal(await committed.getAttribute("data-team-message"), String(reply.seq))
     assert.equal(model.requests.length, 1)
     assert.ok(JSON.stringify(model.requests[0].messages).includes(text))
     assert.deepEqual(errors, [])
