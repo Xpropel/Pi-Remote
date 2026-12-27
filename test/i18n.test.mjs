@@ -47,7 +47,7 @@ const { matchLanguageTag, detectSystemLanguage, resolveLanguage, readLanguage, i
 })()
 const { resolveSpeechLocale } = await jiti.import(path.join(root, 'src/platform/voice.ts'))
 const { resetSettingsPrefs } = await jiti.import(path.join(root, 'src/pi/settings/model.ts'))
-const { CATALOGS, translate, registerCatalog, loadCatalog } = await jiti.import(path.join(root, 'src/i18n/index.ts'))
+const { CATALOGS, translate, template, registerCatalog, loadCatalog } = await jiti.import(path.join(root, 'src/i18n/index.ts'))
 const { localizeServerMessage, localizeOptionLabel, SERVER_MESSAGE_EXACT_KEYS, SERVER_MESSAGE_TEMPLATE_KEYS } = await jiti.import(path.join(root, 'src/i18n/serverMessages.ts'))
 for (const [lang, dict] of Object.entries({ 'zh-CN': ZH_CN, ja: JA, ko: KO, es: ES, fr: FR })) registerCatalog(lang, dict)
 const { piI18n } = await jiti.import(path.join(root, 'i18n-plugin.ts'))
@@ -395,6 +395,14 @@ test('interpolation preserves user content, braces, code, and unknown messages',
   assert.equal(translate('not in catalog {0}', ['unchanged'], 'zh-CN'), 'not in catalog unchanged')
   assert.equal(translate('__proto__', [], 'zh-CN'), '__proto__')
   assert.equal(translate(' Connected ', [], 'zh-CN'), ` ${ZH_CN['Connected']} `)
+})
+
+test('repeated template calls render fresh values without retaining or reinterpreting earlier text', () => {
+  const render = (label, number) => template`Name ${label} / ${number}`
+  assert.equal(render('München', 1), 'Name München / 1')
+  assert.equal(render('会话 {1}', 2), 'Name 会话 {1} / 2')
+  assert.equal(render('$&', 0), 'Name $& / 0')
+  assert.equal(translate('Keep {0} literal', [], 'en'), 'Keep {0} literal')
 })
 
 test('approval bridge values remain pure English protocol values and localize via explicit t()/tpl()', () => {

@@ -2,7 +2,7 @@ import { useMemo } from "react"
 import { t } from "../../i18n/index.ts"
 import { roomDeviceId } from "../../relay/devices.ts"
 import type { PiContainerProps } from "../containers/types.ts"
-import { effectiveSidebarArchivesOf, filterSessionsByRetention } from "../model/settingsHost.ts"
+import { effectiveSidebarArchivesOf, filterSessionsByRetention, type AutoArchiveSessionCandidate } from "../model/settingsHost.ts"
 import { sidebarGroups, sidebarLimits } from "../model/sidebarGroups.ts"
 import { sidebarSearchSessionsOf } from "../model/sidebarSearch.ts"
 import { sessionStatusLineOf, sidebarDataOf } from "../model/sidebarSource.ts"
@@ -65,17 +65,26 @@ export function useSessionSidebar({ relay, ui, variant }: PiContainerProps, inpu
   const { byKey, archives, groups, archivedCount } = useMemo(() => {
     const sessions = filterSessionsByRetention(base.sessions, retention, now, roomId)
       .filter(row => !selectedDeviceId || row.deviceId === selectedDeviceId)
-    const byKey = new Map(sessions.map(row => [sidebarSessionKeyOf(row.deviceId, row.id), row]))
-    const archives = effectiveSidebarArchivesOf({
-      ...visibility, sessions: sessions.map(row => ({
-        key: sidebarSessionKeyOf(row.deviceId, row.id), updatedAt: row.updatedAt, active: row.id === roomId, online: row.online,
-      })),
-    })
+    const byKey = new Map<string, (typeof sessions)[number]>()
+    const candidates: AutoArchiveSessionCandidate[] = []
+    for (const row of sessions) {
+      const key = sidebarSessionKeyOf(row.deviceId, row.id)
+      byKey.set(key, row)
+      if (visibility.autoArchive !== "never" && !row.online && row.id !== roomId) {
+        candidates.push({ key, updatedAt: row.updatedAt })
+      }
+    }
+    const archives = effectiveSidebarArchivesOf({ ...visibility, sessions: candidates })
     const archived = new Set(archives)
     const pinned = new Set(scopeState.pins)
     const deviceNames = new Map(base.devices.map(device => [device.id, device.name]))
-    const live = new Map(rooms.map(room => [sidebarSessionKeyOf(roomDeviceId(room), room.id), room]))
-    const ends = new Map(roomTurnEnds.map(turn => [turn.roomId, turn]))
+    const live = new Map<string, (typeof rooms)[number]>()
+    for (const room of rooms) {
+      const owner = roomDeviceId(room)
+      if (!selectedDeviceId || owner === selectedDeviceId) live.set(sidebarSessionKeyOf(owner, room.id), room)
+    }
+    const ends = new Map<string, (typeof roomTurnEnds)[number]>()
+    for (const turn of roomTurnEnds) ends.set(turn.roomId, turn)
     const limits = sidebarLimits(paged ? {} : undefined, showAll)
     const grouped = sidebarGroups(sessions, base.devices, base.attention, { grouping, filter: selectedDeviceId, expanded, ...limits })
     const source: PiSidebarGroup[] = grouped.groups.map(group => {
@@ -83,6 +92,7 @@ export function useSessionSidebar({ relay, ui, variant }: PiContainerProps, inpu
       const flat = group.flat === true
       const defaultLabel = group.label || sidebarWorkspaceLabel(cwd)
       const custom = flat ? undefined : workspaceName(group.key)
+      const folderId = cwd ? sidebarWorkspaceGroupId(cwd) : undefined
       const rows: PiSidebarSession[] = group.rows.map(row => {
         const id = row.deviceId ?? group.deviceId ?? deviceId
         const key = sidebarSessionKeyOf(id, row.id)
@@ -104,7 +114,7 @@ export function useSessionSidebar({ relay, ui, variant }: PiContainerProps, inpu
           deviceName: deviceNames.get(id) ?? "",
           selected: roomId === row.id,
           pinned: pinned.has(key), archived: archived.has(key),
-          groupId: sidebarWorkspaceGroupId(cwd || session?.cwd),
+          groupId: folderId ?? sidebarWorkspaceGroupId(session?.cwd),
           enc: session?.enc, encReason: session?.encReason,
         }
       })
