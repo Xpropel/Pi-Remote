@@ -17,6 +17,7 @@ import { TUNNEL_COPY } from "@/relay/devices"
 import { releasePairLink, takePairLinkFromLocation } from "@/relay/pairLink"
 import { isAndroidNative, isIosNative, parseRelayInput, releaseViewerLink, resolveRelayWsUrl, takeViewerTokenFromLocation } from "@/relay/relayEndpoint"
 import { useRelay } from "@/relay/useRelay"
+import { useRelayLogin } from "@/relay/useRelayLogin"
 import { attachAndroidAppListeners, resolveAndroidBackAction, resolveDeXShortcut } from "@/platform/android"
 import { androidLiveUpdateRequestPermission, androidLiveUpdateRunDemo } from "@/platform/liveActivity"
 import "@/pi/styles/privacy.css"
@@ -62,7 +63,8 @@ function PersonalApp({ formFactorState }: { formFactorState: ReturnType<typeof u
   const origin = resolveRelayWsUrl("", location, null)
   const device = usePiDevice()
   const [phoneEntry] = useState(() => device.viewport === "phone" ? parseMobileRoute(location.search) : undefined)
-  const relay = useRelay(origin && (hashJoinToken || pairEntry) ? { url: origin, join: !!hashJoinToken } : undefined, phoneEntry)
+  const account = useRelayLogin(origin && (hashJoinToken || pairEntry) ? { url: origin, join: !!hashJoinToken } : undefined)
+  const relay = useRelay(account, phoneEntry)
   const [ui, act] = usePiUiState({
     // Pin the list until navigation resolves a deliberate destination. A
     // fast initial roster can arrive before the phone shell is mounted.

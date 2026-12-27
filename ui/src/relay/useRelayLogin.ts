@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { LoginSession, SIGN_OUT_KEY } from "./loginSession"
 import {
-  hasTeamCredential, RELAY_SERVERS_STORAGE_KEY, loadSavedServers, removeServerProfile, saveServerProfile, type RelayServerProfile,
+  hasTeamCredential, parseRelayInput, teamCredentialHint, RELAY_SERVERS_STORAGE_KEY, loadSavedServers, removeServerProfile, saveServerProfile, type RelayServerProfile,
 } from "./relayEndpoint"
 import { wsUrl } from "./relayHelpers"
+import { t } from "../i18n/index.ts"
 
 export type RelayLanding = { url: string; join: boolean }
 
@@ -17,6 +18,9 @@ export function useRelayLogin(landing?: RelayLanding) {
   })
   const [relayUrl, setRelayUrl] = useState(session.custom)
   const [token, setToken] = useState(session.viewer)
+  const tokenRef = useRef(token)
+  const [authError, setAuthError] = useState("")
+  const targetUrl = useMemo(() => wsUrl(relayUrl), [relayUrl])
   const [adminToken, setAdminTokenValue] = useState(session.admin)
   const [savedServers, setSavedServers] = useState(() => loadSavedServers())
   const loginId = session.id
@@ -61,8 +65,49 @@ export function useRelayLogin(landing?: RelayLanding) {
 
   return {
     session, token, setToken, adminToken, setAdminToken, relayUrl, savedServers, beginLogin,
-    acceptLogin, forgetLogin, removeSavedServer, restoreSavedServer,
+    acceptLogin, forgetLogin, removeSavedServer, restoreSavedServer, targetUrl, tokenRef, authError, setAuthError,
   }
+}
+
+export type RelayLoginState = ReturnType<typeof useRelayLogin>
+
+/** Login and server selection share a single credential check and session
+ * transition. Only a mounted connection has a previous socket to retire. */
+export function useLoginCommands(
+  account: RelayLoginState,
+  { resetLogin, setEverConnected }: { resetLogin?: () => void; setEverConnected?: (value: boolean) => void } = {},
+) {
+  const { targetUrl, relayUrl, session: loginSession, beginLogin, tokenRef, setAuthError } = account
+  const login = useCallback((value: string) => {
+    const next = value.trim()
+    if (hasTeamCredential(next)) { setAuthError(teamCredentialHint()); return }
+    if (!next) { setAuthError(t("Enter viewerToken")); return }
+    tokenRef.current = next
+    setEverConnected?.(false)
+    setAuthError("")
+    beginLogin(relayUrl, next)
+  }, [beginLogin, relayUrl, setAuthError, setEverConnected, tokenRef])
+
+  /** Switching only selects a server. A successful handshake remembers its token. */
+  const switchServer = useCallback(
+    (rawUrl: string, opts?: { token?: string; name?: string }): { ok: true; url: string; host: string } | { ok: false; error: string } => {
+      const parsed = parseRelayInput(rawUrl)
+      if ("error" in parsed) return { ok: false, error: parsed.error }
+      const next = (opts?.token ?? parsed.token ?? "").trim()
+      if (hasTeamCredential(next)) return { ok: false, error: teamCredentialHint() }
+      if (targetUrl === parsed.wsUrl && next && tokenRef.current === next) {
+        return { ok: true, url: parsed.wsUrl, host: parsed.host }
+      }
+      if (tokenRef.current && resetLogin) { loginSession.detach(); resetLogin() }
+      tokenRef.current = next
+      beginLogin(parsed.wsUrl, next, opts?.name || parsed.name)
+      setAuthError("")
+      return { ok: true, url: parsed.wsUrl, host: parsed.host }
+    },
+    [targetUrl, resetLogin, beginLogin, loginSession, setAuthError, tokenRef],
+  )
+
+  return { login, switchServer }
 }
 
 export function usePeerLogout(session: LoginSession, reset: () => void) {

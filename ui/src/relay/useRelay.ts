@@ -197,7 +197,6 @@ import {
   resultText,
   roomGroups,
   safeStore,
-  wsUrl,
   removeActiveToolCall,
   upsertActiveToolCall,
 } from "./relayHelpers"
@@ -247,9 +246,9 @@ import { useRelayRemoteQueue } from "./useRelayRemoteQueue"
 import { detectLocalControllerMeta } from "./controllers.ts"
 import type { ControllerFeed } from "./data/controllerFeed.ts"
 import { localizeServerMessage } from "../i18n/serverMessages"
-import { parseRelayInput, relayDisplayHostFromUrl, adaptStorage, recordDiscoveredRelayEndpoints, scheduleEndpointProbe, RelayEndpointRotation, type RelayServerProfile } from "./relayEndpoint"
+import { relayDisplayHostFromUrl, adaptStorage, recordDiscoveredRelayEndpoints, scheduleEndpointProbe, RelayEndpointRotation, type RelayServerProfile } from "./relayEndpoint"
 import { hasTeamCredential, teamCredentialHint } from "./relayEndpoint"
-import { useRelayLogin, usePeerLogout, type RelayLanding } from "./useRelayLogin"
+import { useLoginCommands, usePeerLogout, type RelayLoginState } from "./useRelayLogin"
 import { t, tpl } from "../i18n/index.ts"
 
 export type { Device, ListedSession, PendingStart, RoomInfo, SessionEntry } from "./devices"
@@ -297,12 +296,11 @@ export function lastAssistantMessageStopped(messages: readonly AgentMessage[]): 
   return false
 }
 
-export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: string; sessionId?: string }) {
+export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: string; sessionId?: string }) {
   const {
     session: loginSession, token, setToken, adminToken, setAdminToken, relayUrl, savedServers, beginLogin,
-    acceptLogin, forgetLogin, removeSavedServer, restoreSavedServer,
-  } = useRelayLogin(landing)
-  const targetUrl = useMemo(() => wsUrl(relayUrl), [relayUrl])
+    acceptLogin, forgetLogin, removeSavedServer, restoreSavedServer, targetUrl, tokenRef, authError, setAuthError,
+  } = account
   const isViaTunnel = isViaTunnelHostname(location.hostname) || isViaTunnelHostname(relayDisplayHostFromUrl(targetUrl).replace(/:\d+$/, ""))
   const loginId = loginSession.id
   const { viewerIdentity, identityCoreRef, syncIdentityState, ensureIdentityReady, keyAuthBlockedFpRef } =
@@ -330,7 +328,6 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
   const [retryCount, setRetryCount] = useState(0)
   /** Dialing or awaiting auth_result (including manual reconnect). Not disconnected yet, so must not show offline. */
   const [trying, setTrying] = useState(false)
-  const [authError, setAuthError] = useState("")
   /** Protocol version and capabilities announced by relay in auth_result; UI gates features on caps (DOC/71 §1) */
   const [server, setServer] = useState<ServerInfo>(SIGNED_OUT_SERVER)
   // Each server update is distinct, even if a peer switches back to the last received mode.
@@ -551,7 +548,6 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
   } = useRelayTerminals()
 
   const serverRef = useRef<ServerInfo>(SIGNED_OUT_SERVER)
-  const tokenRef = useRef(token)
   const roomRef = useRef(roomId)
   /** Last viewed room: auto-reopened when device returns online after attach expiry/disconnect cleared active room */
   const lastRoomRef = useRef("")
@@ -965,7 +961,7 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
     onlineRef.current = online
     transcriptRef.current = transcript
     thinkingLevelRef.current = thinkingLevel
-  }, [token, roomId, rooms, devices, selectedDeviceId, deviceMode, busy, online, lazySession, transcript, thinkingLevel])
+  }, [token, tokenRef, roomId, rooms, devices, selectedDeviceId, deviceMode, busy, online, lazySession, transcript, thinkingLevel])
 
   const {
     outboxState,
@@ -3053,7 +3049,7 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
       setExtStatus(null)
     })
   }, [
-    dataClient, profiles, models, mcp, library, checks, clearPendingFiles, clearPendingImages, profileStore, phoneEntry, outboxRef, navSync, traffic, bindDisconnect, clearConnectionHandlers, scheduleOffline, cancelOffline, takePendingRooms, completeRoomSwitch, resync, sendResync, channel, dispatch, finishTurn, resetTurn, purgeOutbox, targetUrl, commandTarget, relayId, acceptLogin, forgetLogin, loginSession, roomCommandKey, setToken, setAdminToken, keyAuthBlockedFpRef, identityCoreRef, resetLoginCrypto,
+    tokenRef, setAuthError, dataClient, profiles, models, mcp, library, checks, clearPendingFiles, clearPendingImages, profileStore, phoneEntry, outboxRef, navSync, traffic, bindDisconnect, clearConnectionHandlers, scheduleOffline, cancelOffline, takePendingRooms, completeRoomSwitch, resync, sendResync, channel, dispatch, finishTurn, resetTurn, purgeOutbox, targetUrl, commandTarget, relayId, acceptLogin, forgetLogin, loginSession, roomCommandKey, setToken, setAdminToken, keyAuthBlockedFpRef, identityCoreRef, resetLoginCrypto,
     commitFlight, draftHydratedRef, draftOwnerRef, setDraft, setNotice, startTurn, retractNoticeStack,
     resetHistoryRead, clearLazyTimers, applySnapshotModel, applySchedulesSnapshot, settleAction, clearRoom, resetRoomSwitch, wakeRoomKeyWaiters, deferEncSnapshot,
     preview, noteCleanup, captureDraft, ensureIdentityReady, noteRoomsCrypto, retireRoomCrypto, retireSwitches, syncIdentityState, roomCryptoEntryOf, deferEncRoomEvent,
@@ -3372,42 +3368,15 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
     // outbox belongs to this login: clear on logout so switching tokens never sends prior account's queued messages
     bindNewSessionDraft("", "")
     clearLoginOutbox()
-  }, [dataClient, profiles, models, mcp, library, checks, clearConnectionHandlers, navSync, traffic, clearPendingFiles, clearPendingImages, dispatch, setToken, setAdminToken, resetLoginCrypto, clearLoginOutbox, setDraft, resetDraftBaseline, setNotice, clearRoom, clearLazyTimers, resetModelState])
+  }, [tokenRef, setAuthError, dataClient, profiles, models, mcp, library, checks, clearConnectionHandlers, navSync, traffic, clearPendingFiles, clearPendingImages, dispatch, setToken, setAdminToken, resetLoginCrypto, clearLoginOutbox, setDraft, resetDraftBaseline, setNotice, clearRoom, clearLazyTimers, resetModelState])
 
   const logout = useCallback(() => {
     forgetLogin(tokenRef.current, true)
     resetLogin()
-  }, [forgetLogin, resetLogin])
+  }, [forgetLogin, resetLogin, tokenRef])
   usePeerLogout(loginSession, resetLogin)
 
-  const login = useCallback((value: string) => {
-    const next = value.trim()
-    if (hasTeamCredential(next)) { setAuthError(teamCredentialHint()); return }
-    if (!next) { setAuthError(t("Enter viewerToken")); return }
-    tokenRef.current = next
-    setEverConnected(false)
-    setAuthError("")
-    beginLogin(relayUrl, next)
-  }, [beginLogin, relayUrl])
-
-  /** Switching only selects a server. A successful handshake remembers its token. */
-  const switchServer = useCallback(
-    (rawUrl: string, opts?: { token?: string; name?: string }): { ok: true; url: string; host: string } | { ok: false; error: string } => {
-      const parsed = parseRelayInput(rawUrl)
-      if ("error" in parsed) return { ok: false, error: parsed.error }
-      const next = (opts?.token ?? parsed.token ?? "").trim()
-      if (hasTeamCredential(next)) return { ok: false, error: teamCredentialHint() }
-      if (targetUrl === parsed.wsUrl && next && tokenRef.current === next) {
-        return { ok: true, url: parsed.wsUrl, host: parsed.host }
-      }
-      if (tokenRef.current) { loginSession.detach(); resetLogin() }
-      tokenRef.current = next
-      beginLogin(parsed.wsUrl, next, opts?.name || parsed.name)
-      setAuthError("")
-      return { ok: true, url: parsed.wsUrl, host: parsed.host }
-    },
-    [targetUrl, resetLogin, beginLogin, loginSession],
-  )
+  const { login, switchServer } = useLoginCommands(account, { resetLogin, setEverConnected })
 
   const clearCustomServer = useCallback(() => {
     logout()
