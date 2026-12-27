@@ -38,8 +38,12 @@ check_host() {
   done
   check_configuration "$unit" "$envfile" "$dropin" relay/config.json package.json
   if [ -d relay.cur ]; then check_recovery_copy relay.cur; fi
-  if [ -f "$unit" ] && grep -Eiq '^[[:space:]]*Environment[[:space:]]*=.*PI_REMOTE_(LOCAL|VIEWER|ADMIN)_TOKEN[[:space:]]*=' "$unit"; then
-    fail unit_contains_token
+  if [ -f "$unit" ]; then
+    if grep -Eiq '^[[:space:]]*([^#;[:space:]].*)?PI_REMOTE_(LOCAL|VIEWER|ADMIN)_TOKEN[[:space:]]*=' "$unit"; then
+      fail unit_contains_token
+    elif [ "$?" != 1 ]; then
+      fail unreadable_configuration
+    fi
   fi
   for tool in systemctl flock sha256sum curl tar; do
     command -v "$tool" >/dev/null 2>&1 || fail "missing_$tool"
@@ -96,8 +100,10 @@ check_release() {
   [ -z "$invalid" ] || fail invalid_release_entry
   [ -z "$(find "$source" -type f ! -name '*.js' ! -name '*.mjs' ! -name '*.cjs' ! -name protocol.json -print -quit)" ] ||
     fail unexpected_release_file
-  if grep -Eiq '^[[:space:]]*Environment[[:space:]]*=.*PI_REMOTE_((LOCAL|VIEWER|ADMIN)_TOKEN|PERSIST_TRANSCRIPTS)[[:space:]]*=' "$staging/pi-remote.service"; then
+  if grep -Eiq 'PI_REMOTE_((LOCAL|VIEWER|ADMIN)_TOKEN|PERSIST_TRANSCRIPTS)[[:space:]]*=' "$staging/pi-remote.service"; then
     fail unexpected_unit_environment
+  elif [ "$?" != 1 ]; then
+    fail unreadable_configuration
   fi
   runtime=$(awk '/^ExecStart=\/[^ ]+\/node relay\/server\.js$/ { sub(/^ExecStart=/, "");print $1 }' "$staging/pi-remote.service")
   case "$runtime" in /usr/local/bin/node|/usr/bin/node) ;; *) fail unsupported_unit_command ;; esac

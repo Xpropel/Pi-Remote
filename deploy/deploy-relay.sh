@@ -41,15 +41,21 @@ if [ "$rollback" = 1 ]; then
 fi
 
 unit="$here/pi-remote.service"
-[ -f "$unit" ] && [ ! -L "$unit" ] || die "Missing pi-remote.service"
-if grep -Eiq '^[[:space:]]*[^#[:space:]].*PI_REMOTE_((ADMIN|LOCAL|VIEWER)_TOKEN|PERSIST_TRANSCRIPTS)[[:space:]]*=|^[[:space:]]*PI_REMOTE_((ADMIN|LOCAL|VIEWER)_TOKEN|PERSIST_TRANSCRIPTS)[[:space:]]*=' "$unit"; then
-  die "Refusing to upload a service with embedded credentials or a persistence override."
-fi
+[ -f "$unit" ] && [ -s "$unit" ] && [ ! -L "$unit" ] || die "Missing pi-remote.service"
 manifest="$here/relay-files.txt"
 [ -s "$manifest" ] && [ ! -L "$manifest" ] || die "Missing deploy/relay-files.txt"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/pi-relay.XXXXXXXXXXXX")
 tmp=$(cd "$tmp" && pwd -P)
 trap 'rm -rf "$tmp"' EXIT
+# Validate the normalized unit that actually enters the archive,
+# including quoted assignments on a continuation line.
+tr -d '\r' <"$unit" >"$tmp/pi-remote.service"
+[ -z "$(tail -c 1 "$tmp/pi-remote.service")" ] || printf '\n' >>"$tmp/pi-remote.service"
+if grep -Eiq 'PI_REMOTE_((ADMIN|LOCAL|VIEWER)_TOKEN|PERSIST_TRANSCRIPTS)[[:space:]]*=' "$tmp/pi-remote.service"; then
+  die "Refusing to upload a service with embedded credentials or a persistence override."
+elif [ "$?" != 1 ]; then
+  die "Could not check the service definition."
+fi
 mkdir "$tmp/relay"
 count=0
 batch_count=0
@@ -91,8 +97,6 @@ copy_release_files
 for file in server.js store.js index.js protocol.json api/contract.mjs catalogWorker.js store/codec.js; do
   [ -s "$tmp/relay/$file" ] || die "Incomplete release. Missing relay/$file"
 done
-tr -d '\r' <"$unit" >"$tmp/pi-remote.service"
-[ -z "$(tail -c 1 "$tmp/pi-remote.service")" ] || printf '\n' >>"$tmp/pi-remote.service"
 archive="$tmp/release.tgz"
 (cd "$tmp" && COPYFILE_DISABLE=1 tar -czf release.tgz relay pi-remote.service)
 if command -v sha256sum >/dev/null; then

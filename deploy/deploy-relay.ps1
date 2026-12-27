@@ -42,7 +42,9 @@ if ($Rollback) {
 
 $unitPath = Read-ReleaseItem (Join-Path $PSScriptRoot "pi-remote.service")
 $unit = [IO.File]::ReadAllText($unitPath) -replace "`r", ""
-if ($unit -match '(?im)^\s*(?:Environment\s*=[^\r\n]*)?PI_REMOTE_((ADMIN|LOCAL|VIEWER)_TOKEN|PERSIST_TRANSCRIPTS)\s*=') {
+# A quoted assignment may follow a systemd line continuation. Check
+# every assignment in the bytes we are about to package.
+if ($unit -match 'PI_REMOTE_((ADMIN|LOCAL|VIEWER)_TOKEN|PERSIST_TRANSCRIPTS)[ \t]*=') {
   throw "Refusing to upload a service with embedded credentials or a persistence override."
 }
 $manifest = Read-ReleaseItem (Join-Path $PSScriptRoot "relay-files.txt")

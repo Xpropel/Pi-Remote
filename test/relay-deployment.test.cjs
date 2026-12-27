@@ -386,6 +386,37 @@ test("concurrent installs cannot change a running deployment or rotate its rollb
   assert.equal(h.read(entry), before);
 });
 
+test("a continued systemd assignment never uploads a private setting", { skip: !linux }, t => {
+  const h = lab(t);
+  const file = join(h.source, "deploy/pi-remote.service");
+  const clean = h.read(file);
+  const marker = randomUUID();
+  const line = "\\\n";
+  for (const setting of ["ADMIN_TOKEN", "PERSIST_TRANSCRIPTS"]) {
+    fs.writeFileSync(file, clean.replace("[Service]", '[Service]\nEnvironment=SAFE=1 ' + line + '  "PI_REMOTE_' + setting + '=' + marker + '"'));
+    for (const ps of powershell ? [false, true] : [false]) {
+      const result = h.run(ps);
+      assert.notEqual(result.status, 0);
+      assert.match(result.output, /Refusing to upload/);
+      assert.ok(!result.output.includes(marker));
+      assert.equal(h.read(h.calls), "");
+    }
+  }
+});
+
+test("a continued assignment in the installed unit blocks replacement before upload", { skip: !linux }, t => {
+  const h = lab(t);
+  const marker = randomUUID();
+  const unit = '[Service]\nEnvironment=SAFE=1 \\\n  "PI_REMOTE_VIEWER_TOKEN=' + marker + '"\n';
+  fs.writeFileSync(h.unit, unit);
+  const result = h.run(false);
+  assert.notEqual(result.status, 0);
+  assert.match(result.output, /unit_contains_token/);
+  assert.ok(!result.output.includes(marker));
+  assert.doesNotMatch(h.read(h.calls), /^scp/m);
+  assert.equal(h.read(h.unit), unit);
+});
+
 test("a server unit with embedded credentials is rejected before uploading", { skip: !linux }, t => {
   const h = lab(t);
   const bad = randomUUID();
