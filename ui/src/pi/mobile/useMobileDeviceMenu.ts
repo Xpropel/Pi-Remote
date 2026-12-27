@@ -48,11 +48,26 @@ export function useMobileDeviceMenu(
   }
   useLayoutEffect(() => {
     if (!enabled || !open) return
+    const menu = wrapRef.current?.querySelector<HTMLElement>('[role="menu"]')
+    const scroll = wrapRef.current?.closest<HTMLElement>(".pm-home-scroll,.pm-drawer-scroll")
+    if (!menu || !scroll) return
+    // Both layouts have their own scroll host and safe areas. Limit the
+    // menu to the actual remaining height, including after rotation.
+    const fit = () => {
+      const space = scroll.getBoundingClientRect().bottom - menu.getBoundingClientRect().top
+      menu.style.setProperty("--pm-menu-space", Math.floor(space) + "px")
+      const active = document.activeElement
+      if (active instanceof HTMLElement && menu.contains(active)) active.scrollIntoView({ block: "nearest" })
+    }
+    fit()
     const items = menuItems(wrapRef.current)
     const checked = items.find(item => item.getAttribute("aria-checked") === "true")
     const target = firstFocus.current === "last" ? items.at(-1) : firstFocus.current === "first" ? items[0] : checked ?? items[0]
     firstFocus.current = null
     target?.focus()
+    const observer = new ResizeObserver(fit)
+    observer.observe(scroll)
+    return () => observer.disconnect()
   }, [enabled, open])
   useEffect(() => {
     if (!enabled || !open) return

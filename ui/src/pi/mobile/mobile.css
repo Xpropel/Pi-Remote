@@ -493,6 +493,10 @@
   top: 56px;
   right: 8px;
   left: 8px;
+  max-height: max(62px, calc(var(--pm-menu-space, 70vh) - max(12px, var(--pm-inset-bottom))));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
   padding: 6px;
   border: 0.75px solid rgba(255, 255, 255, 0.12);
   border-radius: 20px;

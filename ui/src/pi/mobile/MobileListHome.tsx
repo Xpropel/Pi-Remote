@@ -150,7 +150,8 @@ export function MobileListHome({
         <MobileTopBar variant="page" title={t("Archived")} onBack={() => actions.openArchiveView?.()} />
       ) : null}
       <div className="pm-list-body">
-        <div ref={scrollRef} className="pm-home-scroll pm-home-scroll-ambient">
+        {/* Masking the scroller fades the menu and traps it below the dock. */}
+        <div ref={scrollRef} className={menuOpen ? "pm-home-scroll" : "pm-home-scroll pm-home-scroll-ambient"}>
           {!archiveView ? (
             <nav className="pm-home-nav" aria-label={t("Home")}>
               <button

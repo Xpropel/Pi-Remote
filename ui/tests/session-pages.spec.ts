@@ -1034,3 +1034,51 @@ test("leaving an archived phone link during reload also abandons the saved selec
     await host.close()
   }
 })
+
+for (const mode of ["list", "drawer"] as const) {
+  test("a long " + mode + " computer menu stays scrollable and usable after rotation", async ({ page }) => {
+    const host = await mobileLanding(page, mode)
+    try {
+      await page.emulateMedia({ reducedMotion: "reduce" })
+      for (let i = 0; i < 12; i++) {
+        host.relay.index.upsertDevice("admin", {
+          id: "other-" + i, name: "Other computer " + i, platform: "linux", sessionAccess: "all",
+        })
+      }
+      if (mode === "drawer") await host.live("session-00000")
+      await host.login()
+      if (mode === "drawer") {
+        await page.locator('[data-pi-row-key="session-00000"]').first().click()
+        await page.getByRole("button", { name: /Open sidebar/ }).click()
+      }
+      await page.setViewportSize({ width: 320, height: 620 })
+      const trigger = page.getByRole("button", { name: /Switch device:/ })
+      await trigger.click()
+      const menu = page.getByRole("menu", { name: "Select device" })
+      await expect(menu.getByRole("menuitemradio")).toHaveCount(13)
+      const inBounds = () => menu.evaluate(element => {
+        const box = element.getBoundingClientRect()
+        const host = element.closest(".pm-home-scroll,.pm-drawer-scroll")!.getBoundingClientRect()
+        return box.bottom <= host.bottom && box.top >= host.top && element.scrollHeight > element.clientHeight
+      })
+      await expect.poll(inBounds).toBe(true)
+      await page.keyboard.press("End")
+      const last = menu.getByRole("menuitem", { name: /Add device/ })
+      await expect(last).toBeFocused()
+      await page.setViewportSize({ width: 560, height: 280 })
+      await expect.poll(inBounds).toBe(true)
+      // The bottom dock and gradient must not obscure either end of the row.
+      await expect.poll(() => last.evaluate(element => {
+        const box = element.getBoundingClientRect()
+        return [.1, .5, .9].every(x =>
+          element.contains(document.elementFromPoint(box.left + box.width * x, box.top + box.height / 2)))
+      })).toBe(true)
+      await page.keyboard.press("Escape")
+      await expect(trigger).toBeFocused()
+      await expect(trigger).toBeInViewport()
+    } finally {
+      await page.close()
+      await host.close()
+    }
+  })
+}
