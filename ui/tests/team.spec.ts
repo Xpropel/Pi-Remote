@@ -3862,20 +3862,30 @@ test("a withdrawn file response is released even while its dialog remains open",
   const f = await setup()
   const project = await f.project("Desk")
   const bytes = 96 * 1024
-  await replaceSnapshots(f, project, [{ name: "Private.txt", content: "x".repeat(bytes) }])
-  // Observe only the file response. A weak reference lets Chromium collect
-  // the parsed data as soon as the reader has released its last reference.
-  await page.addInitScript(path => {
-    const json = Response.prototype.json
-    Response.prototype.json = async function () {
-      const result = await json.call(this)
-      if (this.url.startsWith(path)) Reflect.set(window, "fileResponse", new WeakRef(result.data))
-      return result
+  const saved = await replaceSnapshots(f, project, [{ name: "Private.txt", content: "x".repeat(bytes) }])
+  // Observe the requested file object regardless of whether the transport
+  // decodes a bounded stream or calls Response.json(). Never retain it here.
+  await page.addInitScript(({ projectId, fileId }) => {
+    const observe = <T,>(value: T) => {
+      const data = value && typeof value === "object" && "data" in value ? value.data : null
+      if (data && typeof data === "object" && "projectId" in data && data.projectId === projectId &&
+          "id" in data && data.id === fileId && "content" in data && typeof data.content === "string") {
+        Reflect.set(window, "fileResponse", new WeakRef(data))
+      }
+      return value
     }
-  }, f.api + "projects/" + project.id + "/files/")
+    const parse = JSON.parse
+    JSON.parse = (...args) => observe(parse(...args))
+    const json = Response.prototype.json
+    Response.prototype.json = async function () { return observe(await json.call(this)) }
+  }, { projectId: project.id, fileId: saved.files[0].id as string })
   const retained = async () => {
     await page.requestGC()
-    return page.evaluate(() => Reflect.get(window, "fileResponse").deref()?.content.length ?? 0)
+    return page.evaluate(() => {
+      const observed = Reflect.get(window, "fileResponse")
+      if (!observed) throw new Error("The browser did not observe the requested file")
+      return observed.deref()?.content.length ?? 0
+    })
   }
   await page.goto(f.base)
   await login(page, f.owner.key)
