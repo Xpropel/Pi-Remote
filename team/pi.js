@@ -201,22 +201,24 @@ function preparePi(dir, selected) {
   check(parts && !parts[1].startsWith("-") && !parts[2].startsWith("-"), "model_required");
   const [, provider, model] = parts;
   const args = [entry, ...flags, "--provider", provider, "--model", model];
+  const request = { type: "get_available_models", id: "models" };
   const probe = spawnSync(process.execPath, args, {
     ...options, stdio: ["pipe", "pipe", "ignore"], timeout: 15000, maxBuffer: 12 * 1024 * 1024, encoding: "utf8",
-    input: JSON.stringify({ type: "get_available_models", id: "models" }) + "\n",
+    input: JSON.stringify(request) + "\n",
   });
   check(probe.status === 0 && !probe.error, "pi_check_failed");
-  const events = probe.stdout.split("\n");
-  check(events.some(line => {
-    try { return promptReady(JSON.parse(line)); } catch { return false; }
-  }), "private_prompt_unavailable");
-  const found = events.some(line => {
-    try {
-      const reply = JSON.parse(line);
-      return reply.id === "models" && reply.success && reply.data.models.some(m => m.provider === provider && m.id === model);
-    } catch { return false; }
-  });
-  check(found, "model_unavailable");
+  let guarded = false, catalog;
+  for (const line of probe.stdout.split("\n")) {
+    let event;
+    try { event = JSON.parse(line); } catch { continue; }
+    if (promptReady(event)) guarded = true;
+    if (event?.type === "response" && event.id === request.id &&
+      (event.command === undefined || event.command === request.type)) catalog ??= event;
+    if (guarded && catalog) break;
+  }
+  check(guarded, "private_prompt_unavailable");
+  check(catalog?.success === true && Array.isArray(catalog.data?.models), "pi_check_failed");
+  check(catalog.data.models.some(m => m?.provider === provider && m.id === model), "model_unavailable");
   return (job, onText, signal) => runPi({ args, dir, provider, model }, job, onText, signal);
 }
 

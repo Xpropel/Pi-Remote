@@ -32,7 +32,9 @@ function localPi(marker) {
     if (type === "get_available_models") {
       fs.appendFileSync(path.join(__dirname, "probes"), "1");
       hello();
-      return success("models", { models: [model] });
+      const file = path.join(__dirname, "catalog");
+      if (fs.existsSync(file)) return send(JSON.parse(fs.readFileSync(file, "utf8")));
+      return send({ type: "response", command: type, id: "models", success: true, data: { models: [model] } });
     }
     if (type === "get_state") {
       const modes = JSON.parse(fs.readFileSync(plan, "utf8"));
@@ -109,6 +111,23 @@ test("host --check validates the private profile before probing Pi and works wit
     assert.equal(fs.readFileSync(file, "utf8") === content, true);
   }
   assert.equal(fs.readFileSync(path.join(pkg, "probes"), "utf8"), "1");
+  fs.writeFileSync(file, JSON.stringify(saved));
+  const catalog = {
+    type: "response", command: "get_available_models", id: "models", success: true,
+    data: { models: [{ provider: "fixture", id: "local" }] },
+  };
+  for (const [fields, expected] of [
+    [{ type: "message_update" }, /pi_check_failed/],
+    [{ success: "false" }, /pi_check_failed/],
+    [{ success: false, error: "private-note" }, /pi_check_failed/],
+    [{ command: "get_state" }, /pi_check_failed/],
+    [{ data: { models: [] } }, /model_unavailable/],
+  ]) {
+    fs.writeFileSync(path.join(pkg, "catalog"), JSON.stringify({ ...catalog, ...fields }));
+    const result = probe();
+    assert.equal(result.code, 1);
+    assert.match(result.output, expected);
+  }
   assert(!fs.existsSync(path.join(pkg, "calls")));
 });
 
