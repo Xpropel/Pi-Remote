@@ -3,7 +3,7 @@ import { t, tpl } from "../../../i18n/index.ts"
 import type { McpRow } from "../../../relay/data/contract.generated.ts"
 import type { McpEditIntent } from "../../../relay/data/computerMcp.ts"
 import { SettingsModal } from "../ConfigModals.tsx"
-import { inheritsSettings, mcpForm, mcpIntent, type McpForm, type Variable } from "./mcpEdits.ts"
+import { exposures, inheritsSettings, mcpForm, mcpIntent, type McpForm, type Variable } from "./mcpEdits.ts"
 
 export type McpSelection = { row?: McpRow; revision: string }
 type EditorProps = {
@@ -15,13 +15,6 @@ type EditorProps = {
   busy: boolean
   onClose: () => void
   onSave: (name: string, change: McpEditIntent) => Promise<void>
-}
-
-export const exposures = {
-  codemode: t("codemode (recommended · on-demand code)"),
-  deferred: t("deferred (on-demand search)"),
-  direct: t("direct (full injection)"),
-  hidden: t("hidden (save config only)"),
 }
 
 type EditFields = { form: McpForm; patch: (patch: Partial<McpForm>) => void; row?: McpRow }

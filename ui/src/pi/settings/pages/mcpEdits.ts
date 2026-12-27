@@ -3,6 +3,13 @@ import { errorCode } from "../../../relay/devices.ts"
 import type { McpEditIntent } from "../../../relay/data/computerMcp.ts"
 import type { McpChange, McpEdit, McpExposure, McpRow } from "../../../relay/data/contract.generated.ts"
 
+export const exposures = {
+  codemode: t("codemode (recommended · on-demand code)"),
+  deferred: t("deferred (on-demand search)"),
+  direct: t("direct (full injection)"),
+  hidden: t("hidden (save config only)"),
+} satisfies Record<McpExposure, string>
+
 export type Variable = { key: string; value: string; remove: boolean }
 export type McpForm = {
   name: string

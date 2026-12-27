@@ -132,6 +132,13 @@ for (const phone of [false, true]) {
     expect(reads.at(-1)?.workspace).toBe(project)
     await first.getByRole("button", { name: "Edit example-000" }).click()
     const dialog = page.locator("[data-mcp-editor]")
+    const exposure = dialog.getByLabel("Tool exposure tier")
+    await expect(exposure).toHaveValue("deferred")
+    await expect(exposure.locator("option")).toHaveText([
+      "codemode (recommended · on-demand code)", "deferred (on-demand search)",
+      "direct (full injection)", "hidden (save config only)",
+    ])
+    await expect(first).toContainText("deferred (on-demand search)")
     await expect(dialog.getByLabel("Timeout (seconds)")).toHaveCount(0)
     await expect(dialog.getByRole("button", { name: "Delete server" })).toHaveCount(0)
     await dialog.getByLabel("Status").selectOption("off")
