@@ -98,7 +98,7 @@ async function setup(t) {
     const previous = () => contentKeys.heldPrevContentKey(read(), "admin");
     const key = () => identity(read(), file);
     const socket = () => relay.devices.get(config.deviceId)?.conn;
-    async function connect() {
+    async function connect(beforeConnect) {
       const sent = [];
       const received = [];
       const notices = [];
@@ -122,6 +122,7 @@ async function setup(t) {
         writeOut: text => notices.push(String(text)), WebSocketImpl: Observed,
       });
       controllers.add(ctl);
+      beforeConnect?.(ctl);
       ctl.connect();
       await until(() => ctl.authed && socket()?._state.auth === "key", "registered attach");
       await fence(ctl.ws);
@@ -169,6 +170,35 @@ test("only attach online: one pending request wakes on a trusted holder, persist
   assert.equal(back.sent("ack_report"), 1);
   await holder.sync();
   assert.equal(holder.sent("content_key_grant"), 1);
+});
+
+test("a late first catalog receipt after a grant keeps the registered connection and refreshes once", async t => {
+  const { pair } = await setup(t);
+  const owner = await pair("office");
+  const target = await pair("travel");
+  let release;
+  const waiting = await target.connect(ctl => {
+    const deliver = ctl.handleMessage.bind(ctl);
+    ctl.handleMessage = frame => {
+      if (release || frame.type !== "session_manifest_applied") return deliver(frame);
+      release = () => deliver(frame);
+    };
+  });
+  await until(() => release, "the first catalog receipt");
+  const socket = target.socket();
+  const initial = waiting.ctl.libraryScan.promise;
+  await owner.connect();
+  await until(() => !!target.socket()?._state.ackFp, "durable key receipt");
+  release();
+  await initial;
+  assert.ok(waiting.ctl.authed);
+  await until(() => waiting.ctl.librarySequence === 3, "refreshed catalog receipt");
+  await waiting.sync();
+  assert.ok(target.socket() === socket);
+  assert.equal(waiting.sent("session_manifest"), 2);
+  assert.equal(waiting.sent("ack_report"), 1);
+  assert.equal(waiting.sent("device_register"), 1);
+  assert.equal(waiting.sent("content_key_request"), 1);
 });
 
 test("a contended first grant retains an independent Pi room write and never reports an unsaved key", async t => {

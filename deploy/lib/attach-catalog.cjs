@@ -59,10 +59,20 @@ function reconnect(ctl, op) {
 // Publication can outlive an authorization change, especially on a
 // multi-page connection. Do not send or acknowledge another page under
 // the credentials or project selection of an earlier observation.
-function permitted(ctl, op) {
+function permitted(ctl, op, committedFull = false) {
   if (!current(ctl, op)) return false;
-  if (op.authorized()) return true;
+  const access = op.access();
+  if (access === "current") return true;
   ctl.catalogBaseline = null;
+  // A first grant can cross a successful receipt for a complete,
+  // metadata-only snapshot. The relay consumed the sequence. Keep
+  // the socket, discard those rows and read the entire library again.
+  // Never continue an unfinished upload or reuse its proof.
+  if (committedFull && access === "unlocked") {
+    ctl.librarySequence++;
+    op.recheck = true;
+    return false;
+  }
   ctl.dropConnection("session access changed");
   return false;
 }
@@ -144,7 +154,7 @@ async function publish(ctl, op, offer) {
     if (!current(ctl, op)) return false;
     waitForReceipt(false);
     const receipt = await response;
-    if (!receipt || !permitted(ctl, op)) return false;
+    if (!receipt || !permitted(ctl, op, receipt.ok && full && !truncated)) return false;
     if (!receipt.ok) {
       if (digest && receipt.code === "upload_required") return UPLOAD;
       throw Object.assign(new Error("The relay rejected this observation"), {

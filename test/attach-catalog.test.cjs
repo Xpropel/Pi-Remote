@@ -280,6 +280,61 @@ test("a paired computer awaiting its content key sends no plaintext excerpt or p
   assert.ok(!JSON.stringify(frames).includes("Question"));
 });
 
+test("a first unlock during confirmation discards the locked rows and starts a fresh full observation", async t => {
+  const { ctl, socket, frames, save } = fixture(t);
+  ctl.deviceKeys = {};
+  socket.acknowledge = false;
+  save("waiting");
+  const initial = ctl.publishLibrary();
+  await waitFor(() => frames.length === 1);
+  const before = frames[0].sessions[0];
+  assert.equal(before.firstMessage, null);
+  ctl.archiveAckKey = () => Buffer.alloc(32, 7);
+  save("arrived");
+  socket.acknowledge = true;
+  ctl.handleMessage(receipt(frames[0]));
+  await initial;
+  assert.ok(ctl.ws === socket);
+  assert.equal(ctl.catalogBaseline, null);
+  assert.equal(ctl.publishedSessions.size, 0);
+  // A repeat of the old receipt must not consume another sequence.
+  ctl.handleMessage(receipt(frames[0]));
+  await waitFor(() => settled(ctl));
+  assert.equal(frames.length, 2);
+  const next = frames[1];
+  assert.equal(next.full, true);
+  assert.equal(next.sequence, frames[0].sequence + 1);
+  assert.equal(next.generation, frames[0].generation);
+  assert.deepEqual(next.sessions.map(s => s.id).sort(), ["arrived", "waiting"]);
+  assert.ok(next.sessions.every(s => s.firstMessage === null && s.firstMessageEnc?.enc === 1));
+  assert.notEqual(ctl.publishedSessions.get("waiting").row.fileRevision, before.fileRevision);
+  assert.ok(!JSON.stringify(frames).includes("Question"));
+});
+
+test("only a successful, complete first unlock with unchanged scope can keep the connection", async t => {
+  for (const change of ["scope", "loss", "rotation", "partial", "rejected"]) {
+    const { ctl, socket, frames, save } = fixture(t, change === "partial" ? { maxRows: 1 } : {});
+    ctl.deviceKeys = {};
+    socket.acknowledge = false;
+    if (change === "loss" || change === "rotation") ctl.archiveAckKey = () => Buffer.alloc(32, 7);
+    save("first");
+    save("second");
+    const initial = ctl.publishLibrary();
+    await waitFor(() => frames.length === 1);
+    assert.equal(frames[0].truncated, change === "partial");
+    if (change === "scope") ctl.projects = [];
+    ctl.archiveAckKey = () => change === "loss" ? null : Buffer.alloc(32, 8);
+    ctl.handleMessage(receipt(frames[0], change === "rejected" ? { ok: false, code: "busy" } : {}));
+    await initial;
+    assert.equal(ctl.authed, false, change);
+    assert.equal(ctl.ws, null);
+    assert.equal(ctl.publishedSessions.size, 0);
+    assert.equal(ctl.catalogBaseline, null);
+    assert.equal(frames.length, 1);
+    ctl.shutdown();
+  }
+});
+
 test("metadata scans do not reread message bodies for previews and a canceled selection publishes nothing", async t => {
   const { ctl, frames, save } = fixture(t);
   const file = save("big");

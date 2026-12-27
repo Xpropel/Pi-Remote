@@ -388,7 +388,12 @@ async function scan(ctl, op) {
   op.coverage = history.coverage(scope);
   op.content = contentMode(ctl);
   op.policy = history.selection(ctl);
-  op.authorized = () => op.policy === history.selection(ctl) && contentMode(ctl).tag === op.content.tag;
+  op.access = () => {
+    if (op.policy !== history.selection(ctl)) return "changed";
+    const mode = contentMode(ctl);
+    if (mode.tag === op.content.tag) return "current";
+    return op.content.tag === "locked" && mode.key ? "unlocked" : "changed";
+  };
   op.online = new Set(ctl.onlineRooms.map(room => String(room.id)));
   op.seen = new Map();
   op.versions = new Map();
@@ -464,7 +469,7 @@ async function scan(ctl, op) {
   }
   if (!catalog.current(ctl, op)) return;
   if ((op.full || records.length || missing.length) &&
-      (!op.authorized() || !sameScope(scope, history.folders(ctl)))) {
+      (op.access() !== "current" || !sameScope(scope, history.folders(ctl)))) {
     ctl.libraryIndexes = null;
     op.recheck = true;
     return;
