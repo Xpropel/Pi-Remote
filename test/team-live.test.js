@@ -375,8 +375,11 @@ test("a failed expiry audit retries without interrupting an unrelated worker", a
   const watch = () => admin.watch(null, null, { administration: true });
   await watch();
 
+  const notices = [];
+  t.mock.method(console, "warn", (...args) => notices.push(args));
   now = ticket.expires;
   t.mock.timers.tick(1000);
+  assert.deepEqual(notices, []);
   const outcome = await Promise.race([worker.closed, finish(worker, running.id, "Completed").then(row => row.disposition)]);
   assert.equal(outcome, "committed");
   assert.equal((await f.owner.call("tasks/" + scheduled.id)).state, "queued");
@@ -386,11 +389,21 @@ test("a failed expiry audit retries without interrupting an unrelated worker", a
   await claim(available, next.id);
   assert.equal((await finish(available, next.id, "On time")).disposition, "committed");
 
+  for (let i = 0; i < 5; i++) t.mock.timers.tick(1000);
+  assert.equal(notices.length, 1);
+  assert.match(notices[0][0], /expiry.*delayed/);
   await f.owner.invite("Recovered");
   await watch();
   admin.frames.length = 0;
   t.mock.timers.tick(1000);
+  t.mock.timers.tick(1000);
   await watch();
+  assert.equal(notices.length, 2);
+  assert.match(notices[1][0], /expiry.*resumed/);
+  for (const args of notices) {
+    assert.equal(args.length, 1);
+    for (const value of ["temporary fault", scheduled.id, ticket.name, ticket.code, setup.dir]) assert(!args[0].includes(value));
+  }
   assert.deepEqual(admin.frames.map(frame => frame.resource), ["directory"]);
   assert.equal((await f.owner.call("tasks/" + scheduled.id)).state, "missed");
   const events = await f.owner.call("admin/audit?q=" + scheduled.id);
