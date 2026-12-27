@@ -31,6 +31,33 @@ export type RemoteImageState = {
   error?: string
 }
 
+// Originals are fetched outside the transcript's byte budget. Keep at
+// most 16 MiB of data URL characters, plus bounded request/error slots.
+const ORIGINAL_CHARS = 16 * 1024 * 1024
+const ORIGINAL_SLOTS = 64
+
+export function storeImageLoad(
+  current: ReadonlyMap<string, RemoteImageState>,
+  key: string,
+  value: RemoteImageState,
+  displayed?: string,
+): ReadonlyMap<string, RemoteImageState> {
+  const next = new Map(current)
+  // A retry is a new request. Completion order should not decide which
+  // image stays, and an older reply must not evict the open lightbox.
+  if (value.phase === "loading") next.delete(key)
+  next.set(key, value)
+  let chars = 0
+  for (const load of next.values()) chars += load.src?.length ?? 0
+  for (const [id, load] of next) {
+    if (next.size <= ORIGINAL_SLOTS && chars <= ORIGINAL_CHARS) break
+    if (id === displayed) continue
+    next.delete(id)
+    chars -= load.src?.length ?? 0
+  }
+  return next
+}
+
 export const REMOTE_IMAGE_LOAD = t("Click to load original image")
 export const REMOTE_IMAGE_LOADING = t("Loading original image…")
 export const REMOTE_IMAGE_RETRY = t("Retry")

@@ -9,7 +9,7 @@ import { PiLightbox, type PiLightboxImage } from "@/components/pi/conversation/P
 import { PiStreamTopLine, type PiStreamTopLineItem } from "@/components/pi/conversation/PiReceipt"
 import { PiTranscript, type PiOpenImage } from "@/components/pi/conversation/PiTranscript"
 import type { PiImagePart, PiItem, PiUserItem } from "@/components/pi/shared/types"
-import { loadRemoteImage, remoteImageRef, type RemoteImageRef } from "@/conversation/remoteImage"
+import { loadRemoteImage, remoteImageRef, storeImageLoad, type RemoteImageRef } from "@/conversation/remoteImage"
 import { hapticImpact } from "@/platform/haptics"
 import { useNow } from "@/pi/hooks/useNow"
 import { usePiSettingsPrefs } from "@/pi/hooks/usePiSettingsPrefs"
@@ -195,9 +195,10 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
 
   // A branch replacement can reuse both the room name and image locator.
   // Retire the bytes and pending reads together on a fresh history.
-  const [loads, setLoads] = useState<{ session: string; map: Record<string, PiImageLoad> }>(() => ({ session: sessionKey, map: EMPTY_LOADS }))
-  if (loads.session !== sessionKey) setLoads({ session: sessionKey, map: EMPTY_LOADS })
-  const loadMap = loads.session === sessionKey ? loads.map : EMPTY_LOADS
+  const [media, setMedia] = useState<TranscriptMedia>(() => ({ session: sessionKey, loads: EMPTY_LOADS, lightbox: null }))
+  if (media.session !== sessionKey) setMedia({ session: sessionKey, loads: EMPTY_LOADS, lightbox: null })
+  const loadMap = media.session === sessionKey ? media.loads : EMPTY_LOADS
+  const lightboxShown = media.session === sessionKey ? media.lightbox : null
   const { getImage, captureDraft } = relay
   const loadImage = useCallback(
     (image: PiImagePart) => {
@@ -208,9 +209,11 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
       const pending: PiImageLoad = { phase: "loading" }
       const put = (state: PiImageLoad) => {
         if (!selection.active()) return
-        setLoads(cur => {
-          if (cur.session !== sessionKey || (state !== pending && cur.map[key] !== pending)) return cur
-          return { session: sessionKey, map: { ...cur.map, [key]: state } }
+        setMedia(cur => {
+          if (cur.session !== sessionKey || (state !== pending && cur.loads.get(key) !== pending)) return cur
+          const box = cur.lightbox
+          const displayed = box && remoteImageRef(box.images[box.index])
+          return { ...cur, loads: storeImageLoad(cur.loads, key, state, displayed ? imageKey(displayed) : undefined) }
         })
       }
       put(pending)
@@ -219,21 +222,14 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
     [getImage, sessionKey, captureDraft],
   )
 
-  // Lightbox: which image group/index and clicked element (focus restores on close); portaled to clicked image's PiRoot (covers shell, inherits theme & safe-area vars)
-  const [lightbox, setLightbox] = useState<{
-    session: string
-    images: readonly PiImagePart[]
-    index: number
-    opener: HTMLElement | null
-    root: HTMLElement | null
-  } | null>(null)
-  // Keep lightbox callback stable: passed as a PiTranscript prop into every message's memo check (UI perf M-1)
+  // Keep this prop stable across stream updates and image loads.
   const openImage = useCallback<PiOpenImage>(
-    (images, index, el) => setLightbox({ session: sessionKey, images, index, opener: el, root: el.closest<HTMLElement>("[data-pi-root]") }),
-    [sessionKey, setLightbox],
+    (images, index, opener) => {
+      const root = opener.closest<HTMLElement>("[data-pi-root]")
+      setMedia(cur => cur.session !== sessionKey ? cur : { ...cur, lightbox: { images, index, opener, root } })
+    },
+    [sessionKey],
   )
-  const lightboxShown = lightbox?.session === sessionKey ? lightbox : null
-  if (lightbox && !lightboxShown) setLightbox(null)
 
   const itemsRef = useRef(source)
   const pinned = useRef<readonly Item[] | null>(null)
@@ -336,7 +332,7 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
       loadImage,
       imageLoad: (image) => {
         const ref = remoteImageRef(image)
-        return ref ? loadMap[imageKey(ref)] : undefined
+        return ref ? loadMap.get(imageKey(ref)) : undefined
       },
       quoteSelection: (selected) => {
         if (handlers.current.owner !== owner) return false
@@ -500,8 +496,9 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
               variant={variant}
               loads={loadMap}
               onLoad={loadImage}
-              onIndexChange={(index) => setLightbox((cur) => (cur ? { ...cur, index } : cur))}
-              onClose={() => setLightbox(null)}
+              onIndexChange={index => setMedia(cur => cur.lightbox === lightboxShown
+                ? { ...cur, lightbox: { ...lightboxShown, index } } : cur)}
+              onClose={() => setMedia(cur => cur.lightbox === lightboxShown ? { ...cur, lightbox: null } : cur)}
             />,
             lightboxShown.root,
           )
@@ -511,7 +508,18 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
 }
 
 const EMPTY_ITEMS: Item[] = []
-const EMPTY_LOADS: Record<string, PiImageLoad> = {}
+const EMPTY_LOADS: ReadonlyMap<string, PiImageLoad> = new Map()
+
+interface TranscriptMedia {
+  session: string
+  loads: ReadonlyMap<string, PiImageLoad>
+  lightbox: {
+    images: readonly PiImagePart[]
+    index: number
+    opener: HTMLElement
+    root: HTMLElement | null
+  } | null
+}
 
 function imageKey(ref: RemoteImageRef): string {
   return `${ref.entryId}\n${ref.blockIndex}`
@@ -535,14 +543,14 @@ function TranscriptLightbox({
   index: number
   opener: HTMLElement | null
   variant: "desktop" | "phone"
-  loads: Record<string, PiImageLoad>
+  loads: ReadonlyMap<string, PiImageLoad>
   onLoad: (image: PiImagePart) => void
   onIndexChange: (index: number) => void
   onClose: () => void
 }) {
   const loadOf = (image: PiImagePart) => {
     const ref = remoteImageRef(image)
-    return ref ? loads[imageKey(ref)] : undefined
+    return ref ? loads.get(imageKey(ref)) : undefined
   }
   const shown: PiLightboxImage[] = images.map((image) => ({ ...image, src: piImageSrcOf(image, loadOf(image)) }))
   const current = images[Math.min(Math.max(index, 0), images.length - 1)]

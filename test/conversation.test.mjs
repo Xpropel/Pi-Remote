@@ -54,6 +54,7 @@ import {
   loadRemoteImage,
   remoteImageCommandArgs,
   remoteImageRef,
+  storeImageLoad,
 } from "../ui/src/conversation/remoteImage.ts"
 import {
   directorySummary,
@@ -91,6 +92,28 @@ const tool = (overrides = {}) => ({
   outputText: "",
   state: "input-streaming",
   ...overrides,
+})
+
+test("original image cache follows the request order and protects the displayed image", () => {
+  const photo = { phase: "ready", src: "x".repeat(6 * 1024 * 1024) }
+  let cache = new Map()
+  for (const id of ["first", "second", "third"]) cache = storeImageLoad(cache, id, { phase: "loading" })
+  cache = storeImageLoad(cache, "third", photo)
+  cache = storeImageLoad(cache, "second", photo)
+  const original = cache
+  // The first request completes last. Keep the newer two unless the
+  // first image is on screen. Never mutate the previous render's state.
+  assert.deepEqual([...storeImageLoad(cache, "first", photo).keys()], ["second", "third"])
+  const pinned = storeImageLoad(cache, "first", photo, "first")
+  assert.deepEqual([...pinned.keys()], ["first", "third"])
+  assert.equal(original.get("first").phase, "loading")
+  cache = storeImageLoad(pinned, "first", { phase: "loading" })
+  assert.deepEqual([...cache.keys()], ["third", "first"])
+  for (let i = 0; i < 120; i++) cache = storeImageLoad(cache, "miss-" + i, { phase: "error" }, "third")
+  assert.equal(cache.size, 64)
+  assert.equal(cache.get("third"), photo)
+  assert.equal(cache.has("miss-0"), false)
+  assert.equal(cache.has("miss-119"), true)
 })
 
 test("group model: merges consecutive same-role items; role changes and summary form standalone groups", () => {
