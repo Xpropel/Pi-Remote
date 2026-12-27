@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url"
 import { changeTotalsOf, createChangesCache } from "../ui/src/components/pi/composer/sessionChanges.ts"
 import { createSendNowLock, queueEditInvalidationOf } from "../ui/src/components/pi/composer/queueGuard.ts"
 import { changesOfSession } from "../ui/src/pi/model/changes.ts"
-import { changesViewOf } from "../ui/src/pi/model/changesView.ts"
+import { changesViewOf, createChangesReader } from "../ui/src/pi/model/changesView.ts"
 import { diffRowsFromEdit } from "../ui/src/pi/model/diffRows.ts"
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
@@ -160,6 +160,24 @@ describe("M-2: change counts match changesOfSession (incremental cache preserves
     const deletion = diffRowsFromEdit({ oldText: content, newText: "" }, null)
     assert.equal(deletion.removed, length)
     assert.equal(deletion.rows.at(-1).kind, "del")
+  })
+
+  test("an open pane reuses rows only while the same immutable file records remain in order", () => {
+    const read = createChangesReader()
+    const write = tool("write", { path: "outer.md", content: "first" })
+    const saved = assistant("reply", [write])
+    const first = read([saved])
+    assert.equal(first.files[0].isNew, true)
+    assert.equal(read([saved, assistant("new", [{ kind: "text", text: "more" }])]), first)
+    assert.equal(read([assistant("reply", [write, { kind: "text", text: "streaming" }])]), first)
+    const earlier = assistant("earlier", [tool("read", { path: "outer.md" })])
+    assert.equal(read([earlier, saved]).files[0].isNew, false)
+    assert.equal(read([saved, earlier]).files[0].isNew, true)
+    const corrected = { ...write, input: { ...write.input, content: "other" } }
+    assert.equal(read([assistant("reply", [corrected])]).files[0].rows[0].text, "other")
+    assert.equal(read(null), null)
+    assert.notEqual(read([saved]), first)
+    assert.equal(read([]), null)
   })
 
   test("a long history keeps settled edits warm while the latest assistant is rebuilt", () => {

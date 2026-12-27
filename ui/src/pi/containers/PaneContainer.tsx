@@ -17,7 +17,7 @@ import type { PiFileResult } from "@/components/pi/shared/types"
 import { terminalSessionItems, type TerminalItem } from "@/chat/capsules/terminalModel"
 import { splitExitTrailer } from "@/components/pi/conversation/tools"
 import { useNow } from "@/pi/hooks/useNow"
-import { changesViewOf, type PiPaneDiffRow } from "@/pi/model/changesView"
+import { createChangesReader, type PiPaneDiffRow } from "@/pi/model/changesView"
 import { fileErrorTextOf, filePayloadOf, type PiFilePayload } from "@/pi/model/filePayload"
 import { formatFileTarget, parseFileTarget } from "@/shell/filePreview"
 import { isAndroidNative, isIosNative, nativeSaveFile, nativeShareFile } from "@/platform/android"
@@ -56,13 +56,14 @@ export function PaneContainer(props: PiContainerProps) {
   // The inactive Changes tab needs only its count. Defer file rows,
   // hunk separators and line folding until that tab is actually visible.
   const [counts] = useState(createChangesCache)
-  const changes = useMemo(() => view === "changes" ? changesViewOf(items) : null, [view, items])
+  const [readChanges] = useState(createChangesReader)
+  const changes = useMemo(() => readChanges(view === "changes" ? items : null), [readChanges, view, items])
   const summary = useMemo(() => view === "changes" ? changes : changeTotalsOf(items, counts), [view, changes, items, counts])
   const files = useMemo<PiChangedFile[]>(
     () => (changes?.files ?? []).map((f) => ({ path: f.path, added: f.added, removed: f.removed, isNew: f.isNew, edits: f.edits, rows: f.rows.map(kitRow), truncated: f.truncated })),
     [changes],
   )
-  const total = { added: summary?.added ?? 0, removed: summary?.removed ?? 0 }
+  const total = useMemo(() => ({ added: summary?.added ?? 0, removed: summary?.removed ?? 0 }), [summary])
 
   // Terminal view = commands run in this session: transcript command cards in order, using live entries when present (not evicted by retention, unlike tray "Terminal N")
   const busy = relay.busy
@@ -106,7 +107,7 @@ export function PaneContainer(props: PiContainerProps) {
   let body: ReactNode = null
   let subHeader: ReactNode = undefined
   if (view === "changes") {
-    body = <PiChangesPane files={files} total={total} variant={variant} unloaded={unloaded} onOpenFile={openFileTarget} />
+    body = <PiChangesPane key={JSON.stringify([relay.settingsSession?.id, relay.roomId, relay.historyEpoch])} files={files} total={total} variant={variant} unloaded={unloaded} onOpenFile={openFileTarget} />
   } else if (view === "terminal") {
     body = <PiTerminalPane items={terminals} now={now} key={relay.roomId} variant={variant} toolbar={!phone} lineNumbers={numbers} actions={terminalActions} unloaded={unloaded} />
     if (phone && terminals.length > 0) subHeader = <PiTerminalToolbar items={terminals} variant="phone" lineNumbers={numbers} actions={terminalActions} />

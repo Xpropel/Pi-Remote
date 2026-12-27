@@ -11,7 +11,7 @@
  * - truncated: some edit patch exceeded 200k chars and was truncated (G5), so counts are lower bounds and UI must state so.
  */
 import type { Item } from "../../relay/transcript.ts"
-import { visitSessionEdits, type VisitEdit } from "./changes.ts"
+import { visitSessionEdits, type EditTool, type VisitEdit } from "./changes.ts"
 import { diffRowsFromEdit, type PiDiffLine } from "./diffRows.ts"
 import { tpl } from "../../i18n/index.ts"
 
@@ -90,4 +90,29 @@ export function changesViewOf(items: readonly Item[] | null | undefined): PiChan
   }
   for (const item of items) visitSessionEdits(item, append, firstWrite)
   return byPath.size ? { files: [...byPath.values()].reverse(), added, removed, truncated } : null
+}
+
+/** Keep one visible view across plain text deltas. Transcript tool
+ * records are immutable, so a changed patch or a newly loaded earlier
+ * read replaces the source even if the totals happen to be identical.
+ * Passing null releases the file contents when the pane is hidden. */
+export function createChangesReader() {
+  let previous: EditTool[] = []
+  let view: PiChangesView | null = null
+  return (items: readonly Item[] | null) => {
+    const next: EditTool[] = []
+    if (items) {
+      for (const item of items) {
+        if (item.kind !== "assistant") continue
+        for (const block of item.blocks) {
+          if (block.kind === "tool" && (block.input?.path || block.input?.file_path)) next.push(block)
+        }
+      }
+    }
+    if (next.length !== previous.length || next.some((block, i) => block !== previous[i])) {
+      view = next.length ? changesViewOf(items) : null
+      previous = next
+    }
+    return view
+  }
 }

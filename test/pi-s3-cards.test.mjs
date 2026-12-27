@@ -498,7 +498,7 @@ describe("round 4: terminal pane", () => {
 
   test("unloaded session empty states say 'Session hasn’t loaded yet' in terminal and changes panes", () => {
     assert.match(container, /const unloaded = !sessionLoaded\(relay\)/)
-    assert.match(container, /<PiChangesPane files=\{files\} total=\{total\} variant=\{variant\} unloaded=\{unloaded\}(?: onOpenFile=\{[^}]+\})? \/>/)
+    assert.match(container, /<PiChangesPane key=\{JSON\.stringify\(\[relay\.settingsSession\?\.id, relay\.roomId, relay\.historyEpoch\]\)\} files=\{files\} total=\{total\} variant=\{variant\} unloaded=\{unloaded\}(?: onOpenFile=\{[^}]+\})? \/>/)
     assert.match(container, /actions=\{terminalActions\} unloaded=\{unloaded\} \/>/)
     assert.match(code(read(`${CONV}/PiChangesPane.tsx`)), /\{unloaded \? t\("Session hasn’t loaded yet"\) : t\("No files edited in this session yet"\)\}/)
   })
