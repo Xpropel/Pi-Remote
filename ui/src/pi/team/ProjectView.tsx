@@ -76,9 +76,9 @@ export function ProjectView({ client, project, channel, phone, thread, select, f
   const showSidebar = !phone || !thread
   const sessions = client.drafts.directory(client.resource("threads", { projectId }, pager.query), !pager.position && !pager.filter)
   const { data, error } = useTeamData(client, sessions,
-    channel.threads, { onData: pager.received, paused: !showSidebar || (phone && inbox) })
+    channel.threads, { onData: pager.received, paused: !channel.connected || !showSidebar || (phone && inbox) })
   const { frame: sidebarRef, remember: rememberSession } = useListReturn(JSON.stringify(pager.query), showSidebar && !!data)
-  const summary = useTeamData(client, client.resource("summary", { projectId }), channel.tasks)
+  const summary = useTeamData(client, client.resource("summary", { projectId }), channel.tasks, { paused: !channel.connected })
   const taskError = summary.error
   const [panel, show] = useState<"create" | "work" | "usage" | FilePanel | undefined>(inbox ? "work" : undefined)
   const canReadUsage = has(project.bits, "prompt") || client.account.role === "admin"

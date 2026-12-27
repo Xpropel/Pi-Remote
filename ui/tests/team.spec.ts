@@ -6188,6 +6188,63 @@ for (const removal of ["session", "project"] as const) {
   })
 }
 
+test("a reconnect cancels old project and message retries without retiring the selected draft", async ({ page, context }) => {
+  const f = await setup()
+  const p = await f.project("Retry lab")
+  const thread = await f.owner.start(p.id, { title: "Current thread" })
+  let hold = false
+  const resume: (() => void)[] = []
+  await page.clock.install()
+  await page.routeWebSocket("**/team/v2/events", client => {
+    const server = client.connectToServer()
+    server.onMessage(raw => {
+      if (hold && (resume.length || JSON.parse(String(raw)).type === "subscribed")) {
+        resume.push(() => client.send(raw))
+      } else client.send(raw)
+    })
+  })
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await page.getByRole("button", { name: /Retry lab/ }).click()
+  await button(page, thread.title).click()
+  const draft = field(page, "Message")
+  await draft.fill("Keep this through reconnection")
+  await expect(button(page, "Send")).toBeEnabled()
+  const paths = new Set([f.api + "projects/" + p.id, f.api + "threads/" + thread.id + "/messages"])
+  const failed = new Set<string>(), seen = new Set<string>()
+  const matches = (url: string) => paths.has(url.split("?")[0])
+  page.on("requestfailed", req => {
+    if (matches(req.url())) failed.add(req.url().split("?")[0])
+  })
+  let phase: "fail" | "pending" | "ready" = "fail"
+  const premature: string[] = []
+  await page.route(url => matches(url.href), async route => {
+    if (phase === "fail") return route.abort("internetdisconnected")
+    if (phase === "pending") premature.push(route.request().url())
+    if (phase === "ready") seen.add(route.request().url().split("?")[0])
+    return route.continue()
+  })
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")))
+  await expect.poll(() => failed.size).toBe(2)
+  hold = true
+  await context.setOffline(true)
+  await expect(page.getByText(/Connection lost/)).toBeVisible()
+  phase = "pending"
+  await context.setOffline(false)
+  await expect.poll(() => resume.length).toBeGreaterThan(0)
+  await page.clock.fastForward(1000)
+  await page.evaluate(async () => { for (let i = 0; i < 4; i++) await new Promise(requestAnimationFrame) })
+  await expect(draft).toHaveValue("Keep this through reconnection")
+  await expect(button(page, "Send")).toBeDisabled()
+  expect(premature).toEqual([])
+  phase = "ready"
+  hold = false
+  for (const deliver of resume) deliver()
+  await expect.poll(() => seen.size).toBe(2)
+  await expect(button(page, "Send")).toBeEnabled()
+  await expect(draft).toHaveValue("Keep this through reconnection")
+})
+
 for (const newer of ["session", "grant"] as const) {
   test(`a delayed negative subscription cannot clear a newer ${newer}`, async ({ page, context }) => {
     const f = await setup()

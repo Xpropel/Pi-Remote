@@ -29,7 +29,7 @@ export function Conversation({ client, project, channel, session, tasks, work, c
   const deletion = useRef<string | undefined>(undefined)
   const { data, error } = useTeamData(client, channel.threadReady ? client.transcript(session.id, project.id) : undefined,
     channel.messages, {
-      observe: channel.observeMessages,
+      paused: !channel.connected, observe: channel.observeMessages,
       onMissing: () => {
         client.drafts.prune((_project, target) => target !== path)
         close()

@@ -27,6 +27,7 @@ type ReadOptions<T> = {
   restart?: number
   /** Refresh in the background without invalidating the current authority. */
   refresh?: number
+  /** Retain the last snapshot but cancel the active fetch and its retry. */
   paused?: boolean
   observe?: (read: () => void) => () => void
 }
@@ -49,7 +50,10 @@ export function useTeamData<T>(
     snapshot?.client === client && snapshot.key === key && snapshot.connection === connection ? snapshot.data : undefined)
   const request = useRef<(generation: number) => void>(() => {})
   useLayoutEffect(() => {
-    if (!key) return
+    // A retry belongs to the connection or view which started the read.
+    // Keep the last confirmed data available for offline editing, but do
+    // not let a delayed 404 clear it before the new subscription arrives.
+    if (!key || paused) return
     const controller = new AbortController()
     const { signal } = controller
     let pending = false, requested: number | undefined
@@ -90,7 +94,7 @@ export function useTeamData<T>(
       previous = undefined
       request.current = () => {}
     }
-  }, [client, key, connection, restart])
+  }, [client, key, connection, restart, paused])
   useEffect(() => {
     if (!key || paused) return
     const read = () => request.current(generation)

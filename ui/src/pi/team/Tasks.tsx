@@ -73,7 +73,7 @@ function TaskList({ client, channel, project, section, total, open, pager, statu
   const paged = total > limits.page || !!pager.position
   const query = paged ? { ...pager.query, ...(status ? { state: status } : {}) } : {}
   const { data, error, generation } = useTeamData(client, focus ? undefined :
-    client.resource(section, { projectId: project.id }, query), channel.tasks, { onData: pager.received })
+    client.resource(section, { projectId: project.id }, query), channel.tasks, { onData: pager.received, paused: !channel.connected })
   // A new task can shift every row while the reader has the complete
   // request open. Restore the invoking control on the refreshed page.
   const { frame: list, remember } = useListReturn(JSON.stringify([pager.query, status]), !focus && !!data, place)
@@ -183,12 +183,13 @@ function TaskDetail({ item, client, channel, project, open, close, explain }: Ta
   const [attempt, retry] = useState(0)
   const task = { taskId: item.id }
   const status = useTeamData(client, client.resource("task", task), channel.taskStatus + attempt, {
+    paused: !channel.connected,
     onData: current => { if (current.state !== item.state || current.revision !== item.revision) close() },
     onMissing: close,
   })
   const long = item.promptBytes > limits.taskPreviewBytes
   const full = useTeamData(client, long ? client.resource("taskPrompt", task, { revision: String(item.revision) }) : undefined,
-    attempt, { onMissing: close })
+    attempt, { onMissing: close, paused: !channel.connected })
   const row = status.data
   // Even a tiny payload can occupy hundreds of lines. Its authenticated
   // preview is already complete, so only the status needs to be rechecked.

@@ -101,11 +101,11 @@ function Workspace({ client, signOut, phone }: { client: TeamClient; signOut: ()
   const projectQuery = { ...pager.query, ...(reviewsOnly ? { reviews: "pending" as const } : {}) }
   const home = useTeamData(client, channel.projectReady && !managing && !selected ?
     client.drafts.directory(client.resource("projects", {}, projectQuery), !pager.position && !pager.filter && !reviewsOnly)
-    : undefined, channel.home, { onData: pager.received })
+    : undefined, channel.home, { onData: pager.received, paused: !channel.connected })
   const { frame: homeRef, remember: rememberProject } = useListReturn(JSON.stringify(projectQuery), !selected && !!home.data)
   const details = useTeamData(client, channel.projectReady && projectId ?
     client.resource("project", { projectId }) : undefined, channel.project, {
-      restart: channel.files,
+      restart: channel.files, paused: !channel.connected,
       onData: ({ project }) => {
         client.drafts.prune((id, _thread, revision) => id !== project.id ||
           (revision === project.revision && has(project.bits, "prompt")))
