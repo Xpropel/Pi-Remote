@@ -1311,19 +1311,24 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
         rooms.rememberFinal(room, event.cid, disposition, event.at);
       } catch (finalRecordError) { log("final frame record failed:", finalRecordError.message); }
     }
-    // Serialize once and broadcast: persisted events carry seq/rev; streaming events omit them.
-    const roomEventFrame = assignedSeq
-      ? `{"type":"room_event","room":${JSON.stringify(room.id)},"seq":${assignedSeq},"rev":${JSON.stringify(store.info(room.id).rev)},"event":${JSON.stringify(event)}}`
-      : `{"type":"room_event","room":${JSON.stringify(room.id)},"event":${JSON.stringify(event)}}`;
-    if (type === "dialog_open" && (event.answerable === true || hasSealedDialogFields(event))) {
-      // A-6: gate answerable by viewer cap; (b+) sealed frames (crypto.dialog) also downgrade incapable viewers
-      broadcastDialogOpen(room, roomEventFrame, config);
-    } else {
-      broadcast(room.viewers, roomEventFrame, config, { droppable: DROPPABLE_LOCAL_EVENTS.has(type), stream: type });
-    }
-    // Follow non-duplicate end frames with a small metadata frame (no seq/rev, no full result body).
-    if (toolEnd && toolEnd.meta && toolEnd.changed !== false) {
-      broadcastToolEndMeta(room, config, [toolEnd.meta]);
+    // An idle private host often has no viewers. Keep the live draft,
+    // store, notifications and receipts active, but avoid formatting
+    // a wire copy unless at least one viewer can receive it.
+    if (room.viewers.size) {
+      // Serialize once and broadcast: persisted events carry seq/rev; streaming events omit them.
+      const roomEventFrame = assignedSeq
+        ? `{"type":"room_event","room":${JSON.stringify(room.id)},"seq":${assignedSeq},"rev":${JSON.stringify(store.info(room.id).rev)},"event":${JSON.stringify(event)}}`
+        : `{"type":"room_event","room":${JSON.stringify(room.id)},"event":${JSON.stringify(event)}}`;
+      if (type === "dialog_open" && (event.answerable === true || hasSealedDialogFields(event))) {
+        // A-6: gate answerable by viewer cap; (b+) sealed frames (crypto.dialog) also downgrade incapable viewers
+        broadcastDialogOpen(room, roomEventFrame, config);
+      } else {
+        broadcast(room.viewers, roomEventFrame, config, { droppable: DROPPABLE_LOCAL_EVENTS.has(type), stream: type });
+      }
+      // Follow non-duplicate end frames with a small metadata frame (no seq/rev, no full result body).
+      if (toolEnd && toolEnd.meta && toolEnd.changed !== false) {
+        broadcastToolEndMeta(room, config, [toolEnd.meta]);
+      }
     }
     // Out-of-page notifications (R2-2): normalize/dedupe/dispatch in notify.js (replays bypass this exit).
     try { notifier.observe(room, event); } catch (notifyError) { log("out-of-page notifier observe failed:", notifyError.message); }

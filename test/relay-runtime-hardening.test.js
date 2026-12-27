@@ -1813,3 +1813,34 @@ test("SendLedger retains deferred releases across failed async flush and syncs p
   assert.equal(fs.existsSync(ledger.file), true);
   assert.equal(origFsyncSync !== undefined && origFsync !== undefined, true);
 });
+
+test("an unwatched reply needs no viewer encoding but its first viewer catches up to the complete draft", async t => {
+  const relay = await boot({ persistTranscripts: false });
+  t.after(async () => { await relay.close(); fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true }); });
+  const host = await localRoom(relay);
+  const viewer = await authedViewer(relay);
+  t.after(() => { host.close(); viewer.close(); });
+  const write = event => host.send({ type: "event", room: ROOM, event });
+  const stringify = JSON.stringify;
+  let encodes = 0;
+  t.mock.method(JSON, "stringify", (value, ...args) => {
+    if (value?.type === "message_update" && value.assistantMessageEvent?.delta === "fragment ") encodes++;
+    return stringify(value, ...args);
+  });
+  host.send({ type: "state", room: ROOM, busy: true });
+  write({ type: "message_start", message: { role: "assistant", content: [], timestamp: Date.now() } });
+  const fragment = { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "fragment " } };
+  for (let i = 0; i < 128; i++) write(fragment);
+  const ready = new Promise(resolve => host.ws.once("pong", resolve));
+  host.ws.ping("caught-up");
+  await ready;
+  assert.equal(encodes, 0);
+  viewer.send({ type: "subscribe", room: ROOM });
+  await viewer.type("snapshot");
+  const start = await viewer.type("room_event", f => f.event?.type === "message_start");
+  assert.equal(start.event.message.content[0].text, "fragment ".repeat(128));
+  write(fragment);
+  const update = await viewer.type("room_event", f => f.event?.type === "message_update");
+  assert.equal(update.event.assistantMessageEvent.delta, "fragment ");
+  assert.equal(encodes, 1);
+});
