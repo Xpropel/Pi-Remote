@@ -816,6 +816,8 @@ test("receipt directory sync is part of a host's durable acknowledgement", t => 
 
 test("bulk receipt cleanup syncs once per directory even when recovering already absent files", t => {
   const { store, room, file } = handoffs(t);
+  const key = require("node:crypto").createHash("sha256").update(JSON.stringify([room.deviceId, room.id])).digest("hex");
+  assert.equal(path.basename(file), key + ".json", "existing receipt filenames remain valid");
   const directory = path.dirname(file);
   const ids = Array.from({ length: 200 }, (_, i) => "room-" + i);
   for (const id of ids.slice(0, 3)) {
@@ -828,6 +830,7 @@ test("bulk receipt cleanup syncs once per directory even when recovering already
   const sibling = { ...room, id: ids[0], deviceId: "other" };
   store.attach(sibling);
   assert.equal(store.reserveSend(sibling, "queued").state, "reserved");
+  const probes = t.mock.method(fs, "lstatSync");
   const opens = t.mock.method(fs, "openSync");
   const unlinks = t.mock.method(fs, "unlinkSync");
   const attempts = () => opens.mock.calls.filter(call => call.arguments[0] === directory).length;
@@ -837,7 +840,74 @@ test("bulk receipt cleanup syncs once per directory even when recovering already
   assert.ok(store.remove(room.accountId, room.deviceId, ids));
   assert.equal(attempts(), 2, "a crash may precede the first successful directory sync");
   assert.equal(unlinks.mock.callCount(), 6);
+  assert.equal(probes.mock.calls.filter(call => path.dirname(call.arguments[0]) === directory).length, 6);
   assert.equal(store.reserveSend(sibling, "queued").state, "duplicate");
+});
+
+test("a sparse receipt directory is checked again after a concurrent replacement", t => {
+  const { store, room, file } = handoffs(t);
+  assert.equal(store.reserveSend(room, "pending").state, "reserved");
+  const ids = [room.id, ...Array.from({ length: 200 }, (_, i) => "room-" + i)];
+  const target = store._file(room.accountId, room.deviceId, ids.at(-1));
+  const open = fs.openSync;
+  const race = t.mock.method(fs, "openSync", function (entry, ...args) {
+    if (entry === path.dirname(file)) fs.writeFileSync(target, '{"v":1,"entries":[]}');
+    return open.call(this, entry, ...args);
+  });
+  assert.equal(store.remove(room.accountId, room.deviceId, ids), false);
+  assert.deepEqual([...store.deleting], [target]);
+  assert.ok(fs.existsSync(target));
+  race.mock.restore();
+  store.retry();
+  assert.equal(store.deleting.size, 0);
+  assert.equal(fs.existsSync(target), false);
+});
+
+test("syncing a replacement receipt directory cannot confirm the previous directory's removals", t => {
+  const { store, room, file } = handoffs(t);
+  const directory = path.dirname(file);
+  const ids = [room.id, ...Array.from({ length: 200 }, (_, i) => "room-" + i)];
+  assert.equal(store.reserveSend(room, "pending").state, "reserved");
+  const open = fs.openSync;
+  const replace = t.mock.method(fs, "openSync", function (entry, ...args) {
+    if (entry === directory) {
+      fs.renameSync(directory, directory + ".prior");
+      fs.mkdirSync(directory);
+    }
+    return open.call(this, entry, ...args);
+  });
+  assert.equal(store.remove(room.accountId, room.deviceId, ids), false);
+  assert.equal(store.deleting.size, ids.length);
+  replace.mock.restore();
+  store.retry();
+  assert.equal(store.deleting.size, 0);
+});
+
+test("an interrupted or excessive directory scan still checks every selected receipt path", t => {
+  const { store, room, file, ledger } = handoffs(t);
+  assert.equal(store.reserveSend(room, "pending").state, "reserved");
+  const ids = [room.id, ...Array.from({ length: 200 }, (_, i) => "room-" + i)];
+  const open = fs.opendirSync;
+  let closed = 0, entries = 0;
+  t.mock.method(fs, "opendirSync", function (entry, ...args) {
+    if (entry !== path.dirname(file)) return open.call(this, entry, ...args);
+    return {
+      readSync() {
+        if (!closed || ++entries > 105) throw Object.assign(new Error("unavailable listing"), { code: "EIO" });
+        return { name: "a".repeat(64) + ".json" };
+      },
+      closeSync() { closed++; },
+    };
+  });
+  assert.ok(store.remove(room.accountId, room.deviceId, ids));
+  assert.equal(closed, 1);
+  assert.equal(fs.existsSync(ledger), false);
+  store.attach(room);
+  assert.equal(store.reserveSend(room, "pending").state, "reserved");
+  assert.ok(store.remove(room.accountId, room.deviceId, ids));
+  assert.equal(closed, 2);
+  assert.ok(entries > 0 && entries <= 101);
+  assert.equal(fs.existsSync(ledger), false);
 });
 
 test("a failed directory sync keeps the whole affected receipt group pending across retries", t => {

@@ -2,18 +2,25 @@
 const { setImmediate: yieldToIO } = require("node:timers/promises");
 const fs = require("node:fs");
 const path = require("node:path");
-const crypto = require("node:crypto");
+const { hash } = require("node:crypto");
 const { safeKey } = require("./index");
 const { UNREGISTERED_DEVICE } = require("./devices");
 const { readMetadata, sameRevision, syncDirectory, writeMetadata } = require("./metadata");
 const { SendLedger, fileOf: ledgerFile, expiredLedger } = require("./sendLedger");
 const { cleanCid } = require("./store");
+const { sameDirectory } = require("./store/roomDirectory");
 const { log } = require("./util");
 
 const FINAL_FRAMES_TTL_MS = 10 * 60 * 1000;
 const FINAL_FRAMES_MAX_PER_ROOM = 200;
 const DISPOSITIONS = new Set(["failed", "delivered", "canceled", "unknown"]);
 const SWEEP_MS = 60000;
+const FILE_NAME = /^([a-f0-9]{64})\.(?:json|sends)(?:\.[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.tmp)?$/;
+
+function receiptFile(directory, deviceId, roomId) {
+  const key = hash("sha256", JSON.stringify([deviceId || UNREGISTERED_DEVICE, roomId]));
+  return directory + path.sep + key + ".json";
+}
 
 function pruneFinalFrames(room, now) {
   const table = room.finalFrames;
@@ -61,35 +68,62 @@ function unlinkPresent(file) {
   catch { return false; }
 }
 
+// Only a bounded, complete and stable listing can rule out absent
+// pairs in a large cleanup. An incomplete scan falls back to probing
+// the exact names. Directory entries never supply paths for unlink.
+function sparseReceipts(directory, limit) {
+  const stat = () => fs.lstatSync(directory, { bigint: true, throwIfNoEntry: false });
+  try {
+    const before = stat();
+    const listing = { version: before, names: new Set() };
+    if (!before) return listing;
+    if (!before.isDirectory()) return null;
+    const reader = fs.opendirSync(directory);
+    try {
+      let entry;
+      while ((entry = reader.readSync())) {
+        if (limit-- <= 0) return null;
+        const match = FILE_NAME.exec(entry.name);
+        if (!match) return null;
+        if (!entry.name.endsWith(".tmp")) listing.names.add(directory + path.sep + match[1] + ".json");
+      }
+    } finally { reader.closeSync(); }
+    return sameDirectory(before, stat()) ? listing : null;
+  } catch { return null; }
+}
+
 function removeFiles(files, deleting) {
-  const directories = new Map();
   let saved = true;
-  for (const file of files) {
-    const directory = path.dirname(file);
-    let removed = directories.get(directory);
-    if (!removed) directories.set(directory, removed = []);
-    const complete = unlinkPresent(file);
-    const sends = unlinkPresent(ledgerFile(file));
-    if (complete && sends) removed.push(file);
-    else { deleting.add(file); saved = false; }
-  }
-  // One directory sync commits every preceding unlink in that account.
-  // Retry even when both files are absent. An earlier unlink may be
-  // visible before the directory change reaches durable storage.
-  for (const [directory, removed] of directories) {
+  for (const [directory, group] of Map.groupBy(files, path.dirname)) {
+    const limit = Math.min(512, Math.floor(group.length / 2));
+    const present = group.length >= 128 ? sparseReceipts(directory, limit) : null;
+    const removed = [];
+    for (const file of group) {
+      if (present && !present.names.has(file)) { removed.push(file); continue; }
+      const complete = unlinkPresent(file);
+      const sends = unlinkPresent(ledgerFile(file));
+      if (complete && sends) removed.push(file);
+      else { deleting.add(file); saved = false; }
+    }
+    // One directory sync commits every preceding unlink in that account.
+    // Retry even when both files are absent. An earlier unlink may be
+    // visible before the directory change reaches durable storage.
     let synced = true;
     try { syncDirectory(directory); }
     catch (error) { synced = error.code === "ENOENT"; }
+    // A directory replacement or an incomplete second listing cannot
+    // confirm the initial absence. Retry any name that reappeared.
+    const remaining = present && synced ? sparseReceipts(directory, limit) : null;
+    if (present && (!remaining || present.version?.dev !== remaining.version?.dev ||
+        present.version?.ino !== remaining.version?.ino)) synced = false;
     for (const file of removed) {
-      if (synced) deleting.delete(file);
-      else deleting.add(file);
+      if (synced && !remaining?.names.has(file)) deleting.delete(file);
+      else { deleting.add(file); saved = false; }
     }
-    if (!synced) saved = false;
   }
   return saved;
 }
 
-const FILE_NAME = /^[a-f0-9]{64}\.(?:json|sends)(?:\.[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.tmp)?$/;
 const sameFile = (a, b) => a.dev === b.dev && a.ino === b.ino;
 
 // These records only contain short ASCII IDs, dispositions and times.
@@ -165,9 +199,12 @@ class DeliveryReceipts {
     if (!deferSweep) this.sweep();
   }
 
+  _directory(accountId) {
+    return path.join(this.dir, safeKey(accountId), "receipts");
+  }
+
   _file(accountId, deviceId, roomId) {
-    const key = crypto.createHash("sha256").update(JSON.stringify([deviceId || UNREGISTERED_DEVICE, roomId])).digest("hex");
-    return path.join(this.dir, safeKey(accountId), "receipts", key + ".json");
+    return receiptFile(this._directory(accountId), deviceId, roomId);
   }
 
   stateFor(room) {
@@ -385,8 +422,9 @@ class DeliveryReceipts {
 
   remove(accountId, deviceId, ids) {
     const files = [];
+    const directory = this._directory(accountId);
     for (const id of ids) {
-      const file = this._file(accountId, deviceId, id);
+      const file = receiptFile(directory, deviceId, id);
       const record = this.records.get(file)?.deref();
       this.records.delete(file);
       if (record) {
