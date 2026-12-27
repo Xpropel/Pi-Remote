@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Cordova resolves config.xml at runtime. Capacitor notifications
+     receive the small icon name from the shared TypeScript client. -->
+<resources xmlns:tools="http://schemas.android.com/tools"
+    tools:keep="@xml/config,@drawable/ic_stat_pi" />

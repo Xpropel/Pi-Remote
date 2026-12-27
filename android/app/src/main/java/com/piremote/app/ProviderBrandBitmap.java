@@ -9,7 +9,6 @@ import android.graphics.Path;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.drawable.Icon;
-import android.os.Build;
 import android.util.Log;
 import androidx.annotation.Nullable;
 import androidx.core.graphics.PathParser;
@@ -151,7 +150,6 @@ final class ProviderBrandBitmap {
 
     @Nullable
     static Icon iconFor(@Nullable String provider, @Nullable String modelId) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return null;
         String brand = resolveBrand(provider, modelId);
         Icon existing = CACHE.get(brand);
         if (existing != null) return existing;

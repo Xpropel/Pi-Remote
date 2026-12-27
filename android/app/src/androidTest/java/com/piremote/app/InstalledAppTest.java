@@ -16,6 +16,8 @@ public final class InstalledAppTest {
         Context app = InstrumentationRegistry.getInstrumentation().getTargetContext();
         String id = app.getPackageName();
         assertTrue(id.equals("com.piremote.app") || id.equals("com.piremote.app.parallel"));
+        String label = id.endsWith(".parallel") ? "Pi-Remote Parallel" : "Pi-Remote";
+        assertEquals(label, app.getApplicationInfo().loadLabel(app.getPackageManager()).toString());
         Intent launcher = app.getPackageManager().getLaunchIntentForPackage(id);
         assertNotNull(launcher);
         assertNotNull(launcher.getComponent());

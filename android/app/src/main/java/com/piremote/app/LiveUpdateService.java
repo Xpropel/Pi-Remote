@@ -231,7 +231,6 @@ public class LiveUpdateService extends Service {
     }
 
     public static boolean isIgnoringBatteryOptimizations(Context context) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true;
         PowerManager pm = context.getSystemService(PowerManager.class);
         if (pm == null) return false;
         try {
@@ -607,8 +606,7 @@ public class LiveUpdateService extends Service {
     ) {
         Intent launchIntent = new Intent(context, MainActivity.class);
         launchIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT
-            | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0);
+        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
         PendingIntent contentIntent = PendingIntent.getActivity(context, 1001, launchIntent, piFlags);
 
         boolean active = isActiveWorkPhase(phase) || "waiting".equals(phase) || "asking".equals(phase);

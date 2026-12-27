@@ -44,6 +44,20 @@ public class PiLiveUpdatePlugin extends Plugin {
         call.resolve(ret);
     }
 
+    // Some vendor images omit individual Settings activities.
+    private static boolean openSettings(Context context, Intent intent) {
+        try {
+            context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            return true;
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
+    }
+
+    private static boolean openAppDetails(Context context, String pkg) {
+        return openSettings(context, new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + pkg)));
+    }
+
     @PluginMethod
     public void requestBatteryOptimization(PluginCall call) {
         Context ctx = getContext();
@@ -55,38 +69,12 @@ public class PiLiveUpdatePlugin extends Plugin {
             call.resolve(ret);
             return;
         }
-        boolean opened = false;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            try {
-                Intent req = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
-                req.setData(Uri.parse("package:" + pkg));
-                req.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                ctx.startActivity(req);
-                opened = true;
-            } catch (Throwable ignored) {
-                opened = false;
-            }
-            if (!opened) {
-                try {
-                    Intent list = new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
-                    list.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    ctx.startActivity(list);
-                    opened = true;
-                } catch (Throwable ignored) {
-                    opened = false;
-                }
-            }
-        }
-        if (!opened) {
-            try {
-                Intent details = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + pkg));
-                details.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                ctx.startActivity(details);
-                opened = true;
-            } catch (Throwable ignored) {
-                opened = false;
-            }
-        }
+        // Only the user's explicit request opens this system dialog.
+        Intent request = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+        request.setData(Uri.parse("package:" + pkg));
+        boolean opened = openSettings(ctx, request)
+            || openSettings(ctx, new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            || openAppDetails(ctx, pkg);
         JSObject ret = new JSObject();
         ret.put("opened", opened);
         ret.put("alreadyIgnoring", false);
@@ -121,39 +109,15 @@ public class PiLiveUpdatePlugin extends Plugin {
         String pkg = ctx.getPackageName();
         boolean opened = false;
 
-        // Try Android 16+ dedicated Live Updates / Promoted Notifications toggle screen first
         if (Build.VERSION.SDK_INT >= 36) {
-            try {
-                Intent promo = new Intent(Settings.ACTION_APP_NOTIFICATION_PROMOTION_SETTINGS);
-                promo.putExtra(Settings.EXTRA_APP_PACKAGE, pkg);
-                promo.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                ctx.startActivity(promo);
-                opened = true;
-            } catch (Throwable ignored) {
-                opened = false;
-            }
+            Intent promoted = new Intent(Settings.ACTION_APP_NOTIFICATION_PROMOTION_SETTINGS);
+            opened = openSettings(ctx, promoted.putExtra(Settings.EXTRA_APP_PACKAGE, pkg));
         }
-        if (!opened) {
-            try {
-                Intent notif = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
-                notif.putExtra(Settings.EXTRA_APP_PACKAGE, pkg);
-                notif.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                ctx.startActivity(notif);
-                opened = true;
-            } catch (Throwable ignored) {
-                opened = false;
-            }
+        if (!opened && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Intent notifications = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+            opened = openSettings(ctx, notifications.putExtra(Settings.EXTRA_APP_PACKAGE, pkg));
         }
-        if (!opened) {
-            try {
-                Intent details = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + pkg));
-                details.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                ctx.startActivity(details);
-                opened = true;
-            } catch (Throwable ignored) {
-                opened = false;
-            }
-        }
+        if (!opened) opened = openAppDetails(ctx, pkg);
 
         JSObject ret = new JSObject();
         ret.put("opened", opened);
