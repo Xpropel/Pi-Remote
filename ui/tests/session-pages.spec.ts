@@ -1,5 +1,5 @@
 import { createRequire } from "node:module"
-import { expect, test, type Page } from "@playwright/test"
+import { expect, test, type Locator, type Page } from "@playwright/test"
 import { openDataRelay, sessionRows } from "../../test/helpers/data-relay.mjs"
 
 const load = createRequire(import.meta.url)
@@ -534,6 +534,32 @@ test("the command palette searches beyond the first 50 rows without moving the l
 })
 
 
+// A trackpad or touch scroll can leave the keyboard cursor far outside
+// the mounted range. Both Tab directions must reach the adjacent session.
+async function checkPhoneTabOrder(page: Page, scroll: Locator) {
+  const active = scroll.locator("[data-pi-row-key]:focus")
+  for (const [key, next, back] of [["Tab", "session-00006", "Shift+Tab"], ["Shift+Tab", "session-00004", "Tab"]]) {
+    await scroll.evaluate(el => { el.scrollTop = el.scrollHeight })
+    await expect(scroll.locator('[data-pi-row-key="session-00250"]')).toBeInViewport()
+    await expect(active).toHaveAttribute("data-pi-row-key", "session-00005")
+    await page.keyboard.press(key)
+    await expect(active).toHaveAttribute("data-pi-row-key", next)
+    await expect(active).toBeInViewport()
+    await page.keyboard.press(back)
+    await expect(active).toHaveAttribute("data-pi-row-key", "session-00005")
+  }
+  await scroll.evaluate(el => { el.scrollTop = el.scrollHeight })
+  await expect(scroll.locator('[data-pi-row-key="session-00250"]')).toBeInViewport()
+  await page.keyboard.press("Shift+F10")
+  const actions = page.locator(".pm-longpress-card")
+  await expect(actions).toHaveAccessibleName("Notebook 5 session actions")
+  await expect(actions.getByRole("button", { name: "Pin", exact: true })).toBeFocused()
+  await page.keyboard.press("Escape")
+  await expect(actions).toHaveCount(0)
+  await expect(active).toHaveAttribute("data-pi-row-key", "session-00005")
+  await expect(active).toBeInViewport()
+}
+
 for (const mobile of [false, true]) {
   test((mobile ? "phone" : "desktop") + " keeps keyboard focus and all 259 session positions across fast scrolls and resize", async ({ page }) => {
     if (mobile) await page.setViewportSize({ width: 390, height: 844 })
@@ -555,6 +581,7 @@ for (const mobile of [false, true]) {
       await scroll.evaluate(el => { el.scrollTop = el.scrollHeight })
       await expect(scroll.locator('[data-pi-row-key="session-00250"]')).toBeVisible()
       await expect(focused).toBeFocused()
+      if (mobile) await checkPhoneTabOrder(page, scroll)
       await page.setViewportSize(mobile ? { width: 425, height: 712 } : { width: 1180, height: 680 })
       await visitRows(page, selector, 259)
       await expect(focused).toBeFocused()
@@ -865,6 +892,7 @@ test("an expanded phone drawer keeps all 259 sessions reachable without mounting
     await scroll.evaluate(el => { el.scrollTop = el.scrollHeight })
     await expect(scroll.locator('[data-pi-row-key="session-00250"]')).toBeInViewport()
     await expect(row).toBeFocused()
+    await checkPhoneTabOrder(page, scroll)
     await page.setViewportSize({ width: 425, height: 712 })
     await visitRows(page, ".pm-drawer-scroll", 259)
     await expect(row).toBeFocused()

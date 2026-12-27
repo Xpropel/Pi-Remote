@@ -42,12 +42,16 @@ export function LongPressCard({
     window.getSelection?.()?.removeAllRanges()
     const opener = cardRef.current?.closest("[data-pi-mobile]")?.querySelector<HTMLElement>("[data-pi-row-key][data-menu-open]")
     const previous = opener ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null)
+    let revealOpener = false
     firstRef.current?.focus()
     const onKey = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing) return
       if (event.key === "Escape") {
         event.preventDefault()
         event.stopPropagation()
+        // The keyboard cursor may have been outside the viewport when
+        // Shift+F10 opened the card. Escape should reveal that row.
+        revealOpener = true
         dismiss()
         return
       }
@@ -65,7 +69,7 @@ export function LongPressCard({
     document.addEventListener("keydown", onKey, true)
     return () => {
       document.removeEventListener("keydown", onKey, true)
-      if (document.activeElement === document.body) previous?.focus({ preventScroll: true })
+      if (document.activeElement === document.body) previous?.focus({ preventScroll: !revealOpener })
     }
   }, [])
 

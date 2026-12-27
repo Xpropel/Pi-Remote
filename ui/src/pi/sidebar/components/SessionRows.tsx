@@ -85,7 +85,10 @@ export function SessionRows({ className, sessions, render, children }: Props) {
     if (!windowed) return []
     const rows: number[] = []
     sessions.forEach((item, i) => {
-      if (item.selected || item.key === focused || item.key === menu) rows.push(i)
+      // Scrolling can move the focused row far outside the visible range.
+      // Keep both Tab destinations mounted so navigation stays sequential.
+      if (item.key === focused) rows.push(i - 1, i, i + 1)
+      else if (item.selected || item.key === menu) rows.push(i)
     })
     return rows
   }, [sessions, windowed, focused, menu])
@@ -113,9 +116,16 @@ export function SessionRows({ className, sessions, render, children }: Props) {
       role={windowed ? "list" : undefined}
       onFocusCapture={windowed ? event => {
         const row = (event.target as HTMLElement).closest<HTMLElement>("[data-session-index]")
-        if (row) setFocused(sessions[Number(row.dataset.sessionIndex)]?.key ?? null)
+        setFocused(row ? sessions[Number(row.dataset.sessionIndex)]?.key ?? null : null)
       } : undefined}
-      onBlurCapture={windowed ? () => setFocused(null) : undefined}>
+      onBlurCapture={windowed ? event => {
+        // Let the next focus event advance the range. Clearing it here
+        // would unmount the destination between blur and focus.
+        if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return
+        // An action card temporarily owns focus and returns it to this row.
+        if ((event.target as HTMLElement).closest("[data-menu-open]")) return
+        setFocused(null)
+      } : undefined}>
       {content}
       {children}
     </div>
