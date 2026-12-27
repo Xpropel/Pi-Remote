@@ -233,30 +233,34 @@ export function sanitizeCardText(raw: string | null | undefined, fallback: strin
     .replace(/[`*_~#>]+/g, "")
     .replace(/\s+/g, " ")
     .trim()
-  if (!cleaned) return fallback
-  if (cleaned.length <= maxLen) return cleaned
-  return `${boundedText(cleaned, maxLen - 1).trimEnd()}…`
+  return cleaned ? fitLiveText(cleaned, maxLen) : fallback
+}
+
+function fitLiveText(text: string, maxLen: number): string {
+  if (maxLen <= 0) return ""
+  if (text.length <= maxLen) return text
+  return `${boundedText(text, maxLen - 1).trimEnd()}…`
 }
 
 /**
  * Extract the most recent readable line/sentence from a live streaming thinking or text block.
  */
 export function extractLatestLiveSnippet(raw: string | null | undefined, maxLen = 96): string {
-  if (typeof raw !== "string" || !raw.trim()) return ""
-  const lines = raw
-    .split(/\r?\n/)
-    .map((line) =>
-      line
-        .replace(/^\s*[-*•\d.)]+\s*/, "")
-        .replace(/[`*_~#>]+/g, "")
-        .replace(/\s+/g, " ")
-        .trim(),
-    )
-    .filter((line) => line.length >= 2)
-  if (!lines.length) return ""
-  const last = lines[lines.length - 1]
-  if (last.length <= maxLen) return last
-  return `${last.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`
+  if (typeof raw !== "string" || maxLen <= 0) return ""
+  // This runs during streaming. Walk back only as far as the last usable
+  // line, including when the next line is still just a list marker.
+  let end = raw.length
+  while (end > 0) {
+    const start = raw.lastIndexOf("\n", end - 1) + 1
+    const line = raw.slice(start, end)
+      .replace(/^\s*[-*•\d.)]+\s*/, "")
+      .replace(/[`*_~#>]+/g, "")
+      .replace(/\s+/g, " ")
+      .trim()
+    if (line.length >= 2) return fitLiveText(line, maxLen)
+    end = start - 1
+  }
+  return ""
 }
 
 function taskLabelOf(task: LiveUpdateTaskLike): string {

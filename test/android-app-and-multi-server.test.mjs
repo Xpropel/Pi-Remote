@@ -1415,6 +1415,17 @@ test("Android release signing rejects unrelated signers, wrong variants, debug f
   assert.throws(() => checkPackage(meta + "\napplication-debuggable","2.5.3",false));
 });
 
+test("live snippets skip incomplete trailing rows and never split a code point", () => {
+  assert.equal(extractLatestLiveSnippet("one\r\n 2. **Working** \r\n  - X\n \n > "), "Working");
+  assert.equal(extractLatestLiveSnippet("\n- Hi 🧭\n#\nx\n"), "Hi 🧭");
+  assert.equal(extractLatestLiveSnippet("123. \n***\n- x\n"), "");
+  assert.equal(extractLatestLiveSnippet("working\nOK🧭ABC", 4), "OK…");
+  assert.equal(extractLatestLiveSnippet("🧭ABC", 1), "…");
+  assert.equal(extractLatestLiveSnippet("🧭ABC", 0), "");
+  assert.equal(extractLatestLiveSnippet("🧭ABC", 3), "🧭…");
+  assert.equal(extractLatestLiveSnippet("👩‍💻 then test\n".repeat(10000) + "- finished\n x"), "finished");
+});
+
 test("activity text and chat titles preserve distinct layout and Unicode policies", async () => {
   const { cleanSessionTitleText, truncateCodePoints } = await import("../ui/src/relay/titleText.ts");
   for (const code of [...Array.from({ length: 32 }, (_, n) => n), 127]) {
