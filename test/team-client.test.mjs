@@ -1244,3 +1244,30 @@ test("a pending replacement receipt cannot name the original task as the newly c
     operationId, projectRevision: 1, message: "Changed", replacePending: { taskId, taskRevision: 1 },
   }), error => error instanceof TeamError && error.message === "invalid_response")
 })
+
+test("only administrators can consume a consistent team status snapshot", async t => {
+  const ready = { state: "ready", lastSuccessAgoMs: 600, recoveredAgoMs: 700 }
+  const delayed = { state: "delayed", failures: 1, delayMs: 10, lastSuccessAgoMs: 100 }
+  const valid = {
+    asOf: Date.now(), uptimeMs: 4000, viewers: 10, workers: 7, running: 3, pendingInterruptions: 1,
+    viewerResets: 1, lastResetAgoMs: 700, expiry: ready, recovery: delayed,
+  }
+  let payload = valid
+  const origin = await endpoint(t, (_req, send) => send(200, payload))
+  const client = clientAt(t, origin)
+  const invalid = error => error instanceof TeamError && error.message === "invalid_response"
+  assert.deepEqual(await client.read("serviceStatus", {}), valid)
+  for (const bad of [
+    { viewers: 250 }, { running: 8 }, { workers: -1 }, { projectId: thread.projectId },
+    { expiry: { ...ready, lastSuccessAgoMs: 750 } }, { expiry: { ...ready, recoveredAgoMs: 4100 } },
+    { recovery: { ...delayed, delayMs: 101 } }, { recovery: { ...delayed, failures: 0 } },
+    { recovery: { ...delayed, lastSuccessAgoMs: 4001 } }, { viewerResets: 0 }, { lastResetAgoMs: null },
+  ]) {
+    payload = { ...valid, ...bad }
+    await assert.rejects(client.read("serviceStatus", {}), invalid)
+  }
+  payload = valid
+  const reader = new TeamClient(origin, team.id, session, { ...member, role: "member" }, true)
+  t.after(() => reader.close(false))
+  await assert.rejects(reader.read("serviceStatus", {}), invalid)
+})

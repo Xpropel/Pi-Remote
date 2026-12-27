@@ -9,6 +9,7 @@ const { sockets } = require("./events.mjs");
 /** @typedef {Record<string, unknown>} Json */
 /** @type {Record<import("./contract.mjs").BodyRead, string> & Partial<Record<Operation, string>>} */
 const descriptions = {
+  serviceStatus: "Read connection counts and the latest expiry and disconnect recovery checks for this service instance. Durations are monotonic milliseconds relative to the sample. No identities, project names or message contents are returned.",
   member: "Read one member as an administrator. asOf is server time. The expiry is null for an absent, used or expired invitation. The response excludes all credentials.",
   device: "Read one registered project as an administrator. Compare enrollmentVersion to the version of the displayed enrollment code. Use the server time asOf to interpret project.expires. The returned bits apply only to the authenticated member. No credential or project contents are returned.",
   submitTask: "Submit a new task, revise a history entry with retryOf, or atomically replace your own unsent queued or approval request with replacePending. Use only one source, include its current revision and choose the due time explicitly. A replacement needs fresh approval on approval projects. Repeat identical inputs with the same operationId to recover a receipt.",

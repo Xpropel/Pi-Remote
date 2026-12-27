@@ -181,6 +181,7 @@ test("an independently routed HTTP client completes every team operation using t
   const proof = f.first.key
   const { session: admin } = await call("login", null, {}, { key: proof })
   const { member } = await call("me", admin)
+  assert.equal((await call("serviceStatus", admin)).workers, 0)
   assert.equal(member.name, "Owner")
   const sessions = await call("logins", admin)
   await call("revokeLogin", admin, { sessionId: sessions.items.find(item => !item.current).id }, { proof })

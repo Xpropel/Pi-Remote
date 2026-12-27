@@ -41,6 +41,21 @@ const transition = { ...write, taskRevision: revision }
 const review = { ...transition, reviewId: optional(id) }
 const team = model("Team", object({ id, name }))
 const policy = model("Policy", object({ requireAdminProof: bool }))
+
+const maintenance = model("MaintenanceCheck", union(
+  object({ state: literal("starting") }),
+  object({ state: literal("ready"), lastSuccessAgoMs: integer(), recoveredAgoMs: nullable(integer()) }),
+  object({
+    state: literal("delayed"), failures: integer(1), delayMs: integer(), lastSuccessAgoMs: nullable(integer()),
+  }),
+))
+const connections = integer(0, limits.connections)
+const serviceStatus = model("ServiceStatus", object({
+  asOf: timestamp, uptimeMs: integer(), viewers: connections, workers: connections, running: connections,
+  pendingInterruptions: integer(), viewerResets: integer(), lastResetAgoMs: nullable(integer()),
+  expiry: maintenance, recovery: maintenance,
+}))
+
 const access = model("ProjectAccess", object({ project: currentProject, files: array(snapshot, limits.files) }))
 const tasks = model("Tasks", object({ projectId: id, ...collection(taskItem), total: integer() }))
 
@@ -108,6 +123,7 @@ export const operations = {
     object({ ...review, action: literal("reject"), rejectionReason: optional(rejectionReason) }),
   ), taskResult, true),
 
+  serviceStatus: read("admin/status", "admin", serviceStatus),
   members: read("admin/members", "admin", object({
     version: revision, administrators: integer(1), ...collection(entry),
   }), directoryQuery),

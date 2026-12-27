@@ -4,7 +4,7 @@ import { array, bool, choice, dictionary, integer, literal, model, nullable, obj
 export const VERSION = 2
 export const BASE = "/team/v2/"
 export const limits = Object.freeze({
-  page: 40, active: 100, logins: 32, promptBytes: 32 * 1024, responseBytes: 192 * 1024,
+  page: 40, active: 100, logins: 32, connections: 256, promptBytes: 32 * 1024, responseBytes: 192 * 1024,
   historyBytes: 512 * 1024, contextBytes: 96 * 1024, fileBytes: 96 * 1024,
   files: 16, snapshotBytes: 384 * 1024, grantChanges: 512, taskPreviewBytes: 512, rejectionUnits: 280,
   searchUnits: 120, searchRows: 256, searchBytes: 1024 * 1024, searchMatches: 12, searchContext: 96, searchMs: 8,

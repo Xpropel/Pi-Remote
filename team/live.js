@@ -3,6 +3,7 @@
 const { WebSocket, WebSocketServer } = require("ws");
 const { closeAll, closeChannel } = require("./lifecycle");
 const { check, TeamError, permits } = require("./access");
+const { ServiceMonitor } = require("./maintenance");
 const { send, event, previewBatch } = require("./delivery");
 const { retire, preview, append, FIRST_PREVIEW_MS, PREVIEW_MS } = require("./preview");
 const { integer, label, optionalLabel } = require("./rows");
@@ -20,22 +21,6 @@ const {
  */
 
 const HANDSHAKE_MS = 15_000;
-const WARNING_AFTER = 3;
-
-// Report a prolonged maintenance failure once for the whole service.
-// Only static messages reach the log, never the error or affected IDs.
-/** @param {string} warning @param {string} resolved @returns {(delayed: boolean) => void} */
-function delayReporter(warning, resolved) {
-  let failures = 0;
-  return delayed => {
-    if (delayed) {
-      if (++failures === WARNING_AFTER) console.warn(warning);
-    } else {
-      if (failures >= WARNING_AFTER) console.warn(resolved);
-      failures = 0;
-    }
-  };
-}
 
 // A sole author cannot review their own requests. With several authors,
 // every reviewer may decide at least one other person's request.
@@ -79,12 +64,7 @@ class TeamLive {
     this.events = new WebSocketServer({ ...options, maxPayload: 2048 });
     this.workers = new WebSocketServer({ ...options, maxPayload: limits.responseBytes * 6 + 1024 });
     this.heartbeat = setInterval(() => this.ping(), 25_000);
-    const reportExpiry = delayReporter(
-      "[team] Task and invitation expiry is delayed. Check disk space and database write access. Retrying.",
-      "[team] Task and invitation expiry has resumed.");
-    const reportDisconnects = delayReporter(
-      "[team] Worker disconnect recovery is delayed. Check disk space and database write access. Retrying.",
-      "[team] Pending worker disconnects have been resolved.");
+    this.monitor = new ServiceMonitor();
     this.tick = setInterval(() => {
       let expired;
       try {
@@ -95,10 +75,13 @@ class TeamLive {
         // Retry a rolled-back SQLite sweep next tick. Credentials and
         // dispatch check deadlines independently of this maintenance.
         if (!(error instanceof Error) || !("code" in error) || error.code !== "ERR_SQLITE_ERROR" ||
-            store.db.db.isTransaction) return this.disconnectAll();
+            store.db.db.isTransaction) {
+          this.monitor.expiry.observe(false);
+          return this.disconnectAll();
+        }
       }
       try {
-        reportExpiry(!expired);
+        this.monitor.expiry.observe(!!expired);
         if (expired && (expired.invitations || expired.missed)) {
           this.notifyViewers(() => {
             if (expired.invitations) this.admin("directory");
@@ -107,11 +90,13 @@ class TeamLive {
           });
         }
         for (const project of this.interruptions.keys()) this.recoverTurn(project);
-        reportDisconnects(this.interruptions.size > 0);
+        this.monitor.recovery.observe(this.interruptions.size === 0);
         this.pump();
       } catch { this.disconnectAll(); }
     }, 1000);
   }
+
+  status() { return this.monitor.snapshot(this); }
 
   /** @param {string} id */
   online(id) { return !this.interruptions.has(id) && this.hosts.get(id)?.socket.readyState === WebSocket.OPEN; }
@@ -124,7 +109,7 @@ class TeamLive {
    */
   accept(req, socket, head, worker) {
     const addr = this.limiter.address(req);
-    if (this.workers.clients.size + this.events.clients.size >= 256 || this.limiter.blocked("ws", addr)) {
+    if (this.workers.clients.size + this.events.clients.size >= limits.connections || this.limiter.blocked("ws", addr)) {
       return socket.destroy();
     }
     (worker ? this.workers : this.events).handleUpgrade(req, socket, head, ws => {
@@ -711,6 +696,7 @@ class TeamLive {
   }
 
   disconnectViewers() {
+    this.monitor.resetViewers();
     for (const socket of this.events.clients) socket.terminate();
   }
 

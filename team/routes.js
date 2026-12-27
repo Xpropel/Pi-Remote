@@ -68,6 +68,7 @@ const handlers = {
   submitTask: ({ store, actor, params, body, outcome }) => store.submit(actor, params.threadId, body, outcome),
   decideTask: ({ store, actor, params, body, outcome }) => store.decide(actor, params.taskId, body, outcome),
 
+  serviceStatus: ({ live }) => live.status(),
   audit: ({ store, actor, query }) => store.auditPage(actor, query),
   members: ({ store, actor, query }) => store.members(actor, query),
   member: ({ store, actor, params }) => store.memberStatus(actor, params.memberId),

@@ -543,6 +543,11 @@ test("a failed expiry audit retries without interrupting an unrelated worker", a
   for (let i = 0; i < 5; i++) t.mock.timers.tick(1000);
   assert.equal(notices.length, 1);
   assert.match(notices[0][0], /expiry.*delayed/);
+  const during = await f.owner.call("admin/status");
+  assert.equal(during.expiry.state, "delayed");
+  assert.equal(during.expiry.failures, 6);
+  assert.equal(during.expiry.lastSuccessAgoMs, null);
+  assert.equal(during.recovery.state, "ready");
   await f.owner.invite("Recovered");
   await watch();
   admin.frames.length = 0;
@@ -551,6 +556,9 @@ test("a failed expiry audit retries without interrupting an unrelated worker", a
   await watch();
   assert.equal(notices.length, 2);
   assert.match(notices[1][0], /expiry.*resumed/);
+  const after = await f.owner.call("admin/status");
+  assert.equal(after.expiry.state, "ready");
+  assert(Number.isInteger(after.expiry.recoveredAgoMs));
   for (const args of notices) {
     assert.equal(args.length, 1);
     for (const value of ["temporary fault", scheduled.id, ticket.name, ticket.code, setup.dir]) assert(!args[0].includes(value));
@@ -605,6 +613,12 @@ test("a failed result and failed disconnect transaction recover without a repeat
   for (let i = 0; i < 5; i++) tick();
   assert.equal(notices.length, 1);
   assert.match(notices[0][0], /worker disconnect.*delayed/i);
+  const waiting = await f.owner.call("admin/status");
+  assert.equal(waiting.pendingInterruptions, 2);
+  assert.equal(waiting.workers, 1);
+  assert.equal(waiting.recovery.state, "delayed");
+  assert.equal(waiting.recovery.failures, 7);
+  assert.equal(waiting.expiry.state, "ready");
   const healthy = await f.owner.start(isolated.id, { title: "Independent" });
   const task = await f.owner.submit(healthy.id, { message: "Keep working" });
   await claim(independent, task.id);
@@ -635,6 +649,11 @@ test("a failed result and failed disconnect transaction recover without a repeat
   assert(!returned.frames.some(frame => frame.type === "offer"));
   assert.equal(notices.length, 2);
   assert.match(notices[1][0], /worker disconnect.*resolved/i);
+  const recovered = await f.owner.call("admin/status");
+  assert.equal(recovered.pendingInterruptions, 0);
+  assert.equal(recovered.workers, 3);
+  assert.equal(recovered.recovery.state, "ready");
+  assert(Number.isInteger(recovered.recovery.recoveredAgoMs));
   for (const args of notices) {
     assert.equal(args.length, 1);
     for (const value of ["temporary storage failure", "Cannot repeat", p.device, p.id, p.key, first.id,
@@ -1328,6 +1347,9 @@ for (const step of ["dispatch", "preview", "commit", "worker departure", "viewer
     assert.equal(done.disposition, "committed");
     assert.equal(await viewer.closed, 1006);
     assert.equal(live.online(active.id), true);
+    const status = await f.owner.call("admin/status");
+    assert.equal(status.viewerResets, 1);
+    assert(Number.isInteger(status.lastResetAgoMs));
     const original = await f.owner.history(thread.id);
     assert.deepEqual(original.items.map(row => row.body), ["Continue processing", "Finished"]);
     const next = await f.owner.submit(thread.id, { message: "Next" });
@@ -1335,3 +1357,80 @@ for (const step of ["dispatch", "preview", "commit", "worker departure", "viewer
     assert.equal((await finish(worker, next.id, "Done")).disposition, "committed");
   });
 }
+
+test("team status is an on-demand, administrator-only snapshot with no inventory or transcript reads", async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const capture = t.mock.method(TeamLive.prototype, "attachViewer");
+  const f = await service(t);
+  const reader = await f.login((await f.member("Reader")).key);
+  await f.anonymous("admin/status", null, 401);
+  await reader.call("admin/status", null, 403);
+  await f.owner.call("admin/status?details=1", null, 400);
+  const before = await f.owner.call("admin/status");
+  assert.deepEqual(before.expiry, { state: "starting" });
+  assert.deepEqual(before.recovery, { state: "starting" });
+  assert.equal(before.workers, 0);
+  assert.equal(before.viewers, 0);
+  assert.equal(before.running, 0);
+  const project = await f.project("Private title");
+  const thread = await f.owner.start(project.id, { title: "Draft" });
+  const worker = await f.connect(project.key, true);
+  const viewer = await f.connect(f.owner.session);
+  await f.connect(f.owner.session);
+  await viewer.watch(project.id, thread.id);
+  const task = await f.owner.submit(thread.id, { message: "Private body" });
+  await claim(worker, task.id);
+  t.mock.timers.tick(1000);
+  const live = capture.mock.calls[0].this;
+  const db = live.store.db;
+  const reads = ["one", "all", "projected", "run"].map(method => t.mock.method(db, method));
+  const status = await f.owner.call("admin/status");
+  assert.equal(reads[0].mock.callCount(), 1, "only the login lookup");
+  assert.equal(reads.slice(1).reduce((count, read) => count + read.mock.callCount(), 0), 0);
+  assert.deepEqual(Object.keys(status).sort(), [
+    "asOf", "expiry", "lastResetAgoMs", "pendingInterruptions", "recovery", "running",
+    "uptimeMs", "viewerResets", "viewers", "workers",
+  ]);
+  assert.equal(status.viewerResets, 0);
+  assert.equal(status.lastResetAgoMs, null);
+  assert.equal(status.expiry.state, "ready");
+  assert.equal(status.expiry.recoveredAgoMs, null);
+  assert.equal(status.recovery.state, "ready");
+  assert.equal(status.pendingInterruptions, 0);
+  assert.equal(status.workers, 1);
+  assert.equal(status.viewers, 2);
+  assert.equal(status.running, 1);
+  assert(status.uptimeMs >= before.uptimeMs);
+  const encoded = JSON.stringify(status);
+  for (const value of [project.name, project.id, thread.id, task.id, "Private body", f.dir, f.owner.session]) {
+    assert(!encoded.includes(value));
+  }
+  assert.deepEqual(await (await fetch(f.base + "/healthz")).json(), { ok: true, mode: "team" });
+  const settled = await finish(worker, task.id, "Only once");
+  assert.equal(settled.disposition, "committed");
+  assert.equal((await f.owner.call("admin/status")).running, 0);
+});
+
+test("maintenance tracks monotonic ages and a single recovery per delay", t => {
+  const { MaintenanceCheck } = require("../team/maintenance");
+  const events = [];
+  t.mock.method(console, "warn", message => events.push(message));
+  const check = new MaintenanceCheck("Delayed", "Recovered");
+  assert.deepEqual(check.read(0), { state: "starting" });
+  check.observe(true, 0);
+  check.observe(false, 1200.4);
+  check.observe(false, 1900);
+  assert.deepEqual(check.read(2210.6), { state: "delayed", failures: 2, delayMs: 1010, lastSuccessAgoMs: 2210 });
+  assert.deepEqual(events, []);
+  check.observe(false, 2400);
+  check.observe(false, 3500);
+  check.observe(true, 4800);
+  check.observe(true, 5500);
+  assert.deepEqual(events, ["Delayed", "Recovered"]);
+  assert.deepEqual(check.read(5700), { state: "ready", lastSuccessAgoMs: 200, recoveredAgoMs: 900 });
+  check.observe(false, 6000);
+  assert.deepEqual(check.read(6600), { state: "delayed", failures: 1, delayMs: 600, lastSuccessAgoMs: 1100 });
+  check.observe(true, 6700);
+  assert.deepEqual(check.read(7000), { state: "ready", lastSuccessAgoMs: 300, recoveredAgoMs: 300 });
+  assert.deepEqual(events, ["Delayed", "Recovered"]);
+});

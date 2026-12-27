@@ -284,6 +284,7 @@ All `admin/` operations require a current administrator login. Role, activation 
 
 | Operation | Workflow |
 | --- | --- |
+| `GET admin/status` | Read connection counts, forced viewer resets and the latest maintenance results for this server instance. |
 | `GET admin/members` | Read `version`, activated administrator count and a page of entries including activation, grant count, invitation expiry and affected work. |
 | `GET admin/members/{memberId}` | Read `version`, `asOf` and one `member`. The result includes activation state and current expiry, without an invitation code. |
 | `POST admin/invitations/check` | Recheck a nonempty `initialGrants` selection. The read returns `version`, the administrator’s `memberId` and a list of `invalid` project IDs. Do not include a name, proof or operation ID in this read. |
@@ -303,6 +304,16 @@ All `admin/` operations require a current administrator login. Role, activation 
 | `GET admin/audit` | Inspect ordered activity with actor, action, target, related member, directory version and request ID where available. |
 
 The `impact` object includes `queued`, `running` and a work `revision`. Compare all three. A replaced task can leave both counts unchanged. On a conflict, reload before confirming again. Keep at least one active administrator with an activated key. An administrator cannot self-grant or reset their own key here. Disable an account to withdraw its invitation and clear its grants, administrator role, key and logins. Re-enabling issues a new invitation. Role and grant edits end all of that member’s logins. These changes apply to tasks authored or approved by the affected member.
+
+### Read service status
+
+`GET admin/status` is an on-demand snapshot. A valid administrator session is required even when the server is recovering. Public `/healthz` only confirms that the service can answer a request. The status operation reads the authenticated connections and the two existing maintenance checks. It does not scan task history, trigger a write or start a check.
+
+- `asOf` is the server clock at sampling. `uptimeMs` and all elapsed times use the monotonic clock. Counters restart with the service.
+- `viewers` counts open authenticated pages, including separate tabs for the same login. `workers` counts available worker connections, including busy ones. `running` counts turns that have started and are not stopping. A replacement waiting for a previous dispatch to be marked interrupted stays offline.
+- `pendingInterruptions` counts projects awaiting that transition. The service retries the database change without sending the old prompt again.
+- `viewerResets` counts service-wide requests to refresh subscriptions after an uncertain notification. A single reset can affect several pages. `lastResetAgoMs` is null until the first reset.
+- `expiry` tracks the cleanup of expired invitations and missed work. `recovery` tracks the disconnect sweep. Both start in `starting`. A `ready` result includes `lastSuccessAgoMs` and `recoveredAgoMs`, which is null until a retry succeeds. A `delayed` result includes the number of consecutive `failures`, `delayMs` since the first failure and `lastSuccessAgoMs`, which can be null. Durations describe the instant the sample was taken.
 
 ### Follow device enrollment
 

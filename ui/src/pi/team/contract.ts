@@ -77,6 +77,14 @@ export function messageBytes(row: Message) {
 
 // The generated wire validators enforce shapes. These checks bind a valid
 // object to its particular request, account and visible position.
+function maintenanceValid(check: Result<"serviceStatus">["expiry"], uptimeMs: number) {
+  if (check.state === "starting") return true
+  if (check.lastSuccessAgoMs !== null && check.lastSuccessAgoMs > uptimeMs) return false
+  if (check.state === "delayed") return check.delayMs <= (check.lastSuccessAgoMs ?? uptimeMs)
+  return check.recoveredAgoMs === null ||
+    (check.recoveredAgoMs <= uptimeMs && check.recoveredAgoMs >= check.lastSuccessAgoMs)
+}
+
 const checks: Partial<{ [K in Operation]: Validate<K> }> = {
   login: (data, c) => credential(data.session, credentialKinds.session, c.team),
   logins: data => unique(data.items) && data.items.filter(row => row.current).length === 1,
@@ -186,6 +194,11 @@ const checks: Partial<{ [K in Operation]: Validate<K> }> = {
       default: return false
     }
   },
+  serviceStatus: (data, c) => c.account?.role === "admin" &&
+    data.workers + data.viewers <= limits.connections && data.running <= data.workers &&
+    ((data.viewerResets === 0) === (data.lastResetAgoMs === null)) &&
+    (data.lastResetAgoMs === null || data.lastResetAgoMs <= data.uptimeMs) &&
+    maintenanceValid(data.expiry, data.uptimeMs) && maintenanceValid(data.recovery, data.uptimeMs),
   members: (data, c) => pageValid(data, c) && unique(data.items) &&
     data.items.filter(row => row.role === "admin" && row.active && row.activated).length <= data.administrators,
   member: ({ member, asOf }, c) => member.id === c.params.memberId &&
