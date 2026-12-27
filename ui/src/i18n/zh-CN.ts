@@ -157,6 +157,8 @@ export const ZH_CN: Record<string, string> = {
   "This member name is already in use.": "此成员名已被使用。",
   "This member will need a new invitation.": "此成员需要新的邀请。",
   "This removes the shared history and pending tasks for everyone in this project.": "此操作将删除该项目所有成员可见的这段会话历史和相关待处理任务。",
+  "This also discards your local drafts and retry details for this session.": "此会话的本地草稿和重试信息也会被删除。",
+  "Delete and discard drafts": "删除并放弃草稿",
   "Too many attempts. Try again in a minute.": "尝试次数过多，请稍等一分钟再试。",
   "Use the address and key for your team.": "使用团队服务器地址和你的成员密钥登录。",
   "View conversations": "查看对话",

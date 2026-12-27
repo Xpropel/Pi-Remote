@@ -157,6 +157,8 @@ export const ES: Record<string, string> = {
   "This member name is already in use.": "Este nombre de miembro ya está en uso.",
   "This member will need a new invitation.": "Este miembro necesitará otra invitación.",
   "This removes the shared history and pending tasks for everyone in this project.": "Se eliminarán el historial compartido y las tareas pendientes para todos los miembros del proyecto.",
+  "This also discards your local drafts and retry details for this session.": "También se descartarán tus borradores locales y los datos de reintento de esta sesión.",
+  "Delete and discard drafts": "Eliminar y descartar borradores",
   "Too many attempts. Try again in a minute.": "Demasiados intentos. Vuelve a intentarlo en un minuto.",
   "Use the address and key for your team.": "Usa la dirección del equipo y tu clave.",
   "View conversations": "Ver conversaciones",

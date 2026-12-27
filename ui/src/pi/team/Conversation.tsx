@@ -8,6 +8,7 @@ import { localScheduleTimes, toLocalInputValue, utcOffset } from "@/relay/schedu
 import { useDeviceTimeZone } from "./useDeviceTimeZone"
 import { problemOf, rejectedWrite, TeamError, type TeamProblem, has, type CurrentProject, type History, type TaskStatus, type TeamClient } from "./api"
 import { Dialog, KeyField, Problem } from "./controls"
+import { DraftTag } from "./DraftStatus"
 import { sharedInput } from "./sharedInput"
 import { draftLimitMessage, taskNames } from "./labels"
 import { MessageSearchDialog } from "./MessageSearchDialog"
@@ -41,9 +42,13 @@ export function Conversation({ client, project, channel, session, tasks, work, c
   // the operation ID if an earlier deletion lost its receipt.
   const current = ready && review?.connection === channel.connection ? review : undefined
   if (review && !current) setReview(undefined)
+  // A send can finish or lose its reply while the confirmation is open.
+  // Read only this session's status, including a held, unconfirmed request.
+  const local = () => client.drafts.status(project.id, project.revision, path)
+  const draft = useSyncExternalStore(client.drafts.subscribeStatus, () => current ? local() : undefined)
   const remove = async (event: FormEvent) => {
     event.preventDefault()
-    if (!current || (client.requireAdminProof && !current.proof.trim()) || busy) return
+    if (!current || (client.requireAdminProof && !current.proof.trim()) || busy || draft !== local()) return
     setBusy(true)
     try {
       deletion.current ??= crypto.randomUUID()
@@ -90,14 +95,25 @@ export function Conversation({ client, project, channel, session, tasks, work, c
           cutoff={!data?.running && data?.messages.at(-1)?.stopReason === "length"} />
       ) : <div className="pt-readonly">{t("Read only. Ask an administrator for permission to send messages.")}</div>}
       {current && (
-        <Dialog title={t("Delete session")} busy={busy} close={() => setReview(undefined)}>
+        <Dialog title={t("Delete session")} busy={busy} close={() => setReview(undefined)} className="pt-exit pt-choice-dialog">
           <form className="pt-stack" onSubmit={e => void remove(e)}>
             <strong>{session.title}</strong>
             <p>{t("This removes the shared history and pending tasks for everyone in this project.")}</p>
+            {draft && (
+              <div className="pt-stack compact" role="status">
+                <span><DraftTag phase={draft} /></span>
+                <strong>{t("This also discards your local drafts and retry details for this session.")}</strong>
+              </div>
+            )}
             {client.requireAdminProof && <KeyField label={t("Your member key")} value={current.proof}
               onChange={proof => setReview({ ...current, proof })} />}
             {current.failure && <Problem problem={current.failure} />}
-            <button className="pt-action destructive" type="submit" disabled={busy || (client.requireAdminProof && !current.proof.trim())}>{t("Delete session")}</button>
+            <div className="pt-row">
+              <button className="pt-action" type="button" disabled={busy} onClick={() => setReview(undefined)}>{t("Cancel")}</button>
+              <button className="pt-action destructive" type="submit" disabled={busy || (client.requireAdminProof && !current.proof.trim())}>
+                {draft ? t("Delete and discard drafts") : t("Delete session")}
+              </button>
+            </div>
           </form>
         </Dialog>
       )}

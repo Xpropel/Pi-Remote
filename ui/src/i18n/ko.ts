@@ -157,6 +157,8 @@ export const KO: Record<string, string> = {
   "This member name is already in use.": "이미 사용 중인 멤버 이름입니다.",
   "This member will need a new invitation.": "이 멤버에게 새 초대가 필요합니다.",
   "This removes the shared history and pending tasks for everyone in this project.": "모든 프로젝트 멤버의 공유 기록 및 대기 중인 작업이 삭제됩니다.",
+  "This also discards your local drafts and retry details for this session.": "이 세션에 대해 기기에 저장된 초안과 재시도 정보도 삭제됩니다.",
+  "Delete and discard drafts": "초안도 버리고 삭제",
   "Too many attempts. Try again in a minute.": "시도 횟수가 너무 많습니다. 1분 후 다시 시도하세요.",
   "Use the address and key for your team.": "팀 서버 주소와 본인의 키를 사용하세요.",
   "View conversations": "대화 보기",

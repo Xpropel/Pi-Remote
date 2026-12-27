@@ -157,6 +157,8 @@ export const JA: Record<string, string> = {
   "This member name is already in use.": "このメンバー名はすでに使用されています。",
   "This member will need a new invitation.": "このメンバーには新しい招待が必要です。",
   "This removes the shared history and pending tasks for everyone in this project.": "このプロジェクトの全員から、共有履歴と保留中のタスクが削除されます。",
+  "This also discards your local drafts and retry details for this session.": "このセッションのローカルの下書きと再試行に必要な情報も削除されます。",
+  "Delete and discard drafts": "下書きも破棄して削除",
   "Too many attempts. Try again in a minute.": "試行回数が多すぎます。1分後に再試行してください。",
   "Use the address and key for your team.": "チームのアドレスと自分のキーを使用します。",
   "View conversations": "会話の閲覧",
