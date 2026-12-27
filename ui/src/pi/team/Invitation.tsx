@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo, useState, type FormEvent } from "react"
+import { memo, useCallback, useMemo, useRef, useState, type FormEvent } from "react"
 import { t, tpl } from "@/i18n/index"
 import { problemOf, rejectedWrite, TeamError, type Device, type TeamClient, type TeamProblem, type Ticket } from "./api"
 import { Dialog, KeyField, Problem } from "./controls"
@@ -32,15 +32,20 @@ const Summary = memo(function Summary({ rows, invalid, change, locked }: {
   rows: Choice[]; invalid?: string[]; change: Change; locked: boolean
 }) {
   const changed = new Set(invalid)
+  const list = useRef<HTMLDivElement>(null)
   const ordered = changed.size ? [...rows].sort((a, b) =>
     Number(changed.has(b.project.id)) - Number(changed.has(a.project.id))) : rows
   return (
-    <div className="pt-stack compact pt-invite-list" key={changed.values().next().value}>
+    <div className="pt-stack compact pt-grant-pages pt-invite-list" key={changed.values().next().value}
+      role="region" ref={list} tabIndex={0} aria-label={t("Projects")}>
       {ordered.map(({ project, bits }) => (
         <div key={project.id} className="pt-invite-grant">
           <div className="pt-row">
             <strong><bdi>{project.device}</bdi> · <bdi>{project.name}</bdi></strong>
-            <button type="button" className="pt-link" disabled={locked} onClick={() => change(project, 0)}
+            <button type="button" className="pt-link" disabled={locked} onClick={() => {
+              list.current?.focus({ preventScroll: true })
+              change(project, 0)
+            }}
               aria-label={t("Remove") + " " + project.device + " · " + project.name}>{t("Remove")}</button>
           </div>
           {changed.has(project.id) && <strong className="pt-error">{t("Remove this project or select it again.")}</strong>}
@@ -124,7 +129,7 @@ export function Invitation({ client, channel, scope, opened, completed, close, v
   if (picking) return <ProjectPicker client={client} channel={channel}
     selection={selection} change={change} done={() => pick(false)} />
   return (
-    <Dialog title={t("Invite member")} busy={busy} close={close}>
+    <Dialog title={t("Invite member")} busy={busy} close={close} className={scope ? undefined : "pt-choice-dialog"}>
       <form className="pt-stack" onSubmit={event => void invite(event)} autoComplete="off">
         <label className="pt-field">{t("Invited name")}
           <input value={name} maxLength={64} required disabled={locked} {...sharedInput(setName, setProblem)} />
@@ -132,19 +137,20 @@ export function Invitation({ client, channel, scope, opened, completed, close, v
         {scope ? (
           <ChoiceRow project={scope} bits={selection[scope.id]?.bits ?? 0} change={change} disabled={locked || stale} />
         ) : (
-          <div className="pt-stack compact">
+          <>
             <div className="pt-row pt-invite-count">
               <strong>{tpl`Projects · ${rows.length}`}</strong>
               <button type="button" className="pt-link" disabled={locked}
                 onClick={() => { setProof(""); pick(true) }}>{t("Choose projects")}</button>
             </div>
             {!!rows.length && <Summary rows={rows} invalid={checked?.invalid} change={change} locked={locked} />}
-          </div>
+          </>
         )}
         <small>{rows.length ? t("These permissions take effect when the member first signs in.")
           : scope ? t("Choose a permission template for this project.")
             : t("No project access selected. You can grant access later.")}</small>
-        {client.requireAdminProof && !stale && <KeyField label={t("Your member key")} value={proof} onChange={setProof} />}
+        {client.requireAdminProof && !stale && <KeyField key={scope ? selection[scope.id]?.bits : rows.length}
+          label={t("Your member key")} value={proof} onChange={setProof} />}
         {check && !checked && (status.error ?
           <button type="button" className="pt-link" onClick={() => recheck(n => n + 1)}>{status.error} · {t("Retry")}</button> :
           <small role="status">{t("Loading…")}</small>)}
