@@ -404,6 +404,7 @@ async function scan(ctl, op) {
     if (op.policy !== history.selection(ctl)) return "changed";
     const mode = contentMode(ctl);
     if (mode.tag === op.content.tag) return "current";
+    if (op.content.key && mode.key) return "rotated";
     return op.content.tag === "locked" && mode.key ? "unlocked" : "changed";
   };
   op.online = new Set(ctl.onlineRooms.map(room => String(room.id)));

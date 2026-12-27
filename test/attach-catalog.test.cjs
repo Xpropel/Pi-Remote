@@ -311,14 +311,22 @@ test("a first unlock during confirmation discards the locked rows and starts a f
   assert.ok(!JSON.stringify(frames).includes("Question"));
 });
 
-test("only a successful, complete first unlock with unchanged scope can keep the connection", async t => {
-  for (const change of ["scope", "loss", "rotation", "partial", "rejected"]) {
+test("incomplete receipts, scope changes, lost access and updates to nonempty sealed listings still require a new connection", async t => {
+  const cases = [
+    { change: "scope" }, { change: "loss", active: true }, { change: "rotation", active: true },
+    { change: "partial" }, { change: "rejected" },
+    { change: "scope", active: true, empty: true }, { change: "loss", active: true, empty: true },
+    { change: "rejected", active: true, empty: true },
+  ];
+  for (const { change, active, empty } of cases) {
     const { ctl, socket, frames, save } = fixture(t, change === "partial" ? { maxRows: 1 } : {});
     ctl.deviceKeys = {};
     socket.acknowledge = false;
-    if (change === "loss" || change === "rotation") ctl.archiveAckKey = () => Buffer.alloc(32, 7);
-    save("first");
-    save("second");
+    if (active) ctl.archiveAckKey = () => Buffer.alloc(32, 7);
+    if (!empty) {
+      save("first");
+      save("second");
+    }
     const initial = ctl.publishLibrary();
     await waitFor(() => frames.length === 1);
     assert.equal(frames[0].truncated, change === "partial");
@@ -326,13 +334,34 @@ test("only a successful, complete first unlock with unchanged scope can keep the
     ctl.archiveAckKey = () => change === "loss" ? null : Buffer.alloc(32, 8);
     ctl.handleMessage(receipt(frames[0], change === "rejected" ? { ok: false, code: "busy" } : {}));
     await initial;
-    assert.equal(ctl.authed, false, change);
+    assert.equal(ctl.authed, false, empty ? `empty ${change}` : change);
     assert.equal(ctl.ws, null);
     assert.equal(ctl.publishedSessions.size, 0);
     assert.equal(ctl.catalogBaseline, null);
     assert.equal(frames.length, 1);
     ctl.shutdown();
   }
+});
+
+test("an empty replacement with pending removals cannot reuse the connection after a device update", async t => {
+  const { ctl, socket, frames, save } = fixture(t);
+  ctl.deviceKeys = {};
+  ctl.archiveAckKey = () => Buffer.alloc(32, 7);
+  const file = save("previous");
+  await ctl.publishLibrary();
+  assert.ok(ctl.publishedSessions.has("previous"));
+  socket.acknowledge = false;
+  fs.unlinkSync(file);
+  const replacement = ctl.publishLibrary();
+  await waitFor(() => frames.length === 2);
+  assert.deepEqual(frames[1].sessions, []);
+  assert.equal(ctl.libraryScan.hasMissing, true);
+  ctl.archiveAckKey = () => Buffer.alloc(32, 8);
+  ctl.handleMessage(receipt(frames[1]));
+  await replacement;
+  assert.equal(ctl.ws, null);
+  assert.equal(ctl.catalogBaseline, null);
+  assert.equal(frames.length, 2);
 });
 
 test("an activation rescan explicitly retires a removed project file from the committed locked listing", async t => {

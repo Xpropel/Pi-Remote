@@ -68,8 +68,13 @@ function permitted(ctl, op, committedFull = false) {
   // yield while installing that snapshot. Already indexed metadata
   // still carries the locked content tag, so it cannot serve a preview.
   // Discard the proof and replace the entire observation before reuse.
-  if (committedFull && access === "unlocked") {
-    op.activated = true;
+  // An already active device may also update while awaiting its empty
+  // startup receipt. There is no content to retain or replace in that case.
+  // Scope changes and loss of access are distinct from an active update.
+  const emptyUpdate = access === "rotated" && !op.incomplete && !op.hasMissing &&
+    op.seen.size === 0 && !ctl.publishedSessions.size && !ctl.lockedListing?.size;
+  if (committedFull && (access === "unlocked" || emptyUpdate)) {
+    op.activated = access === "unlocked";
     op.full = op.recheck = true;
     return false;
   }

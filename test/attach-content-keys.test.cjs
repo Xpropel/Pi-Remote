@@ -172,10 +172,7 @@ test("only attach online: one pending request wakes on a trusted holder, persist
   assert.equal(holder.sent("content_key_grant"), 1);
 });
 
-test("a late first catalog receipt after a grant keeps the registered connection and refreshes once", async t => {
-  const { pair } = await setup(t);
-  const owner = await pair("office");
-  const target = await pair("travel");
+async function holdFirstListing(target) {
   let release;
   const waiting = await target.connect(ctl => {
     const deliver = ctl.handleMessage.bind(ctl);
@@ -185,12 +182,38 @@ test("a late first catalog receipt after a grant keeps the registered connection
     };
   });
   await until(() => release, "the first catalog receipt");
-  const socket = target.socket();
   const initial = waiting.ctl.libraryScan.promise;
+  return { waiting, async release() { release(); await initial; } };
+}
+
+test("an empty startup listing needs no extra connection after the active device reports an update", async t => {
+  const { pair } = await setup(t);
+  const owner = await pair("desk");
+  const { waiting, release } = await holdFirstListing(owner);
+  const socket = owner.socket();
+  const previous = socket._state.ackFp;
+  assert.ok(previous);
+  assert.equal(waiting.ctl.libraryScan.seen.size, 0);
+  deviceKeys.storeAccountAck(owner.file, "admin", crypto.randomBytes(32).toString("base64"));
+  await until(() => !!owner.socket()?._state.ackFp && owner.socket()._state.ackFp !== previous, "updated device report");
+  await release();
+  assert.ok(waiting.ctl.authed && owner.socket() === socket);
+  await until(() => waiting.ctl.librarySequence === 3, "updated catalog receipt");
+  await waiting.sync();
+  assert.equal(waiting.sent("ack_report"), 2);
+  assert.equal(waiting.sent("device_register"), 1);
+  assert.equal(waiting.ctl.catalogBaseline, null);
+});
+
+test("a late first catalog receipt after a grant keeps the registered connection and refreshes once", async t => {
+  const { pair } = await setup(t);
+  const owner = await pair("office");
+  const target = await pair("travel");
+  const { waiting, release } = await holdFirstListing(target);
+  const socket = target.socket();
   await owner.connect();
   await until(() => !!target.socket()?._state.ackFp, "durable key receipt");
-  release();
-  await initial;
+  await release();
   assert.ok(waiting.ctl.authed);
   await until(() => waiting.ctl.librarySequence === 3, "refreshed catalog receipt");
   await waiting.sync();
