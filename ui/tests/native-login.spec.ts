@@ -24,7 +24,7 @@ async function nativeLogin(page: Page, delayBack = false, connect?: (socket: Web
       Capacitor: {
         PluginHeaders: [{ name: "App", methods: [
           { name: "addListener", rtype: "callback" }, { name: "removeListener", rtype: "promise" },
-          { name: "getLaunchUrl", rtype: "promise" },
+          { name: "getLaunchUrl", rtype: "promise" }, { name: "getState", rtype: "promise" },
         ] }],
         nativeCallback(plugin: string, name: string, opts: { eventName: string }, cb: (data: { url: string }) => void) {
           if (plugin === "App" && name === "addListener") {
@@ -41,6 +41,7 @@ async function nativeLogin(page: Page, delayBack = false, connect?: (socket: Web
             launches++
             return ready
           }
+          if (plugin === "App" && name === "getState") return Reflect.get(window, "initialActivity")?.() ?? { isActive: true }
           return {}
         },
       },
@@ -157,12 +158,20 @@ test("Android login retains current window mode, IME and field focus across over
   expect(sockets).toEqual([])
 })
 
-for (const saveData of [false, true]) {
-  test("Android login finishing in the background defers idle settings loading, data saver " + saveData, async ({ page }) => {
+for (const [background, saveData] of [
+  ["event", false], ["event", true], ["initial state", false], ["event then late state", false],
+] as const) {
+  test(`Android login finishing in the background defers idle settings loading, data saver ${saveData}, ${background}`, async ({ page }) => {
     await page.clock.install()
-    await page.addInitScript(() => {
+    await page.addInitScript(background => {
       Object.defineProperty(navigator, "connection", { configurable: true, value: { effectiveType: "4g", saveData: false } })
-    })
+      if (background === "initial state") Reflect.set(window, "initialActivity", () => ({ isActive: false }))
+      if (background === "event then late state") {
+        Reflect.set(window, "initialActivity", () => new Promise(resolve => {
+          Reflect.set(window, "releaseActivity", () => resolve({ isActive: true }))
+        }))
+      }
+    }, background)
     const settings: string[] = []
     page.on("request", request => {
       if (request.resourceType() === "script" && /\/MobileSettingsPage-/.test(request.url())) settings.push(request.url())
@@ -186,7 +195,9 @@ for (const saveData of [false, true]) {
     await page.getByRole("button", { name: "Connect", exact: true }).click()
     await expect.poll(() => !!finish).toBe(true)
     const activate = (isActive: boolean) => page.evaluate(active => Reflect.get(window, "appActivity")({ isActive: active }), isActive)
-    await activate(false)
+    if (background === "event then late state") await page.waitForFunction(() => !!Reflect.get(window, "releaseActivity"))
+    if (background !== "initial state") await activate(false)
+    if (background === "event then late state") await page.evaluate(() => Reflect.get(window, "releaseActivity")())
     finish!()
     await expect(page.locator('[data-pi-row-key="today"]').first()).toBeVisible()
     await page.clock.fastForward(3000)

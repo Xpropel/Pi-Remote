@@ -472,11 +472,21 @@ export function attachAndroidAppListeners(handlers: {
         }))
       }
       if (handlers.onResume) {
-        void keep(App.addListener("appStateChange", ({ isActive }) => {
-          if (disposed) return
+        let receivedEvent = false
+        const activity = App.addListener("appStateChange", ({ isActive }) => {
+          if (disposed || typeof isActive !== "boolean") return
+          receivedEvent = true
           setNativeAppActive(isActive)
           if (isActive) handlers.onResume?.()
-        }))
+        })
+        void keep(activity)
+        // Capacitor doesn't replay a suspension that predates registration.
+        // Seed presentation state only. A snapshot is never a reconnect event.
+        void activity.then(async () => {
+          if (disposed || receivedEvent) return
+          const state = await App.getState()
+          if (!disposed && !receivedEvent && typeof state?.isActive === "boolean") setNativeAppActive(state.isActive)
+        }).catch(() => { /* an older bridge may only support events */ })
       }
       if (isAndroidNative()) {
         void keep(App.addListener("backButton", () => {
