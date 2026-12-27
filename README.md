@@ -476,7 +476,7 @@ node test/labs/transcript-browser.mjs --cpu 2 --rows 900 --shape tools --rounds 
 node test/labs/team-browser.mjs --cpu 2 --shape markdown --rounds 3
 ```
 
-After building the UI, run `node test/labs/personal-link.mjs` to approve a computer in Chromium, sign in with the saved device key and cancel a separate request. With Pi installed, `node test/labs/personal-pi.mjs` sends one message through a real Pi process using a local test model. Both use temporary profiles. The [team checks](DOC/team-api.md#storage-and-verification) cover shared sessions, permissions and long conversations.
+After building the UI, run `node test/labs/personal-link.mjs` to approve a computer in Chromium, sign in with the saved device key and cancel a separate request. With Pi installed, `node test/labs/personal-pi.mjs` switches between two real Pi sessions, checks draft recovery and verifies that the local test model receives only the selected conversation. Both use temporary profiles. The [team checks](DOC/team-api.md#storage-and-verification) cover shared sessions, permissions and long conversations.
 
 ---
 

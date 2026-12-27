@@ -7,6 +7,7 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { createInterface } from "node:readline"
 import { fileURLToPath } from "node:url"
 import { setTimeout as delay } from "node:timers/promises"
 import WebSocket from "ws"
@@ -50,7 +51,28 @@ try {
   pi = spawn("pi", args, { cwd: project, stdio: ["pipe", "pipe", "pipe"], env })
   const ready = once(pi, "spawn")
   exited = new Promise(resolve => pi.once("close", resolve))
-  pi.stdout.resume()
+  // Use the installed host's own session commands. Its event stream can
+  // include unrelated responses from extensions while a switch is pending.
+  const output = createInterface({ input: pi.stdout, crlfDelay: Infinity })
+  let sequence = 0
+  async function rpc(type, fields = {}) {
+    const id = "lab-" + ++sequence
+    let result
+    function receive(line) {
+      if (!line.startsWith("{")) return
+      const frame = JSON.parse(line)
+      if (frame.type === "response" && frame.id === id && frame.command === type) result = frame
+    }
+    output.on("line", receive)
+    try {
+      pi.stdin.write(JSON.stringify({ type, id, ...fields }) + "\n")
+      await until(() => result, type)
+      assert.ok(result.success, "Pi rejected " + type)
+      return result.data
+    } finally {
+      output.off("line", receive)
+    }
+  }
   pi.stderr.resume()
   await ready
   async function until(condition, name) {
@@ -118,8 +140,59 @@ try {
   await answer.first().waitFor()
   assert.equal(await answer.count(), 1)
   assert.equal(model.requests.length, 1)
+
+  // A switch initiated on this computer can arrive while the viewer has
+  // an unsent draft. Require the UI to follow only the one live room,
+  // keeping the draft, conversation and model inputs separate.
+  const original = await rpc("get_state")
+  assert.equal(original.sessionId, room)
+  assert.ok(original.sessionFile)
+  const draft = "Unsent draft in the original session"
+  await input.fill(draft)
+  const other = "Confirm a separate Pi session"
+  async function follow(id, text) {
+    await until(() => live()?.id === id, "active Pi session")
+    await page.waitForFunction(({ id, text }) => {
+      const composer = document.querySelector('textarea[data-cw-id="pi-composer-input"]')
+      return sessionStorage.getItem("pi_room") === id && composer?.value === text && !composer.disabled
+    }, { id, text })
+  }
+  assert.equal((await rpc("new_session")).cancelled, false)
+  const fresh = await rpc("get_state")
+  assert.ok(fresh.sessionId && fresh.sessionId !== room)
+  await follow(fresh.sessionId, "")
+  assert.equal(await answer.count(), 0)
+  await input.fill(other)
+  await input.press("Enter")
+  await until(() => model.requests.length === 2, "second model request")
+  assert.ok(JSON.stringify(model.requests[1].messages).includes(other))
+  assert.ok(!JSON.stringify(model.requests[1].messages).includes(sent))
+  await answer.first().waitFor()
+  await until(() => !live()?.busy && relay.index.getSession("admin", device, fresh.sessionId)?.messageCount >= 2, "independent session manifest")
+  assert.equal((await rpc("switch_session", { sessionPath: original.sessionFile })).cancelled, false)
+  await follow(room, draft)
+  await answer.first().waitFor()
+  assert.equal(await answer.count(), 1)
+  await input.press("Enter")
+  await until(() => model.requests.length === 3, "third model request")
+  assert.ok(JSON.stringify(model.requests[2].messages).includes(sent))
+  assert.ok(!JSON.stringify(model.requests[2].messages).includes(other))
+  assert.ok(JSON.stringify(model.requests[2].messages).includes(draft))
+  await answer.nth(1).waitFor()
+  await until(() => !live()?.busy && relay.index.getSession("admin", device, room)?.messageCount >= 4, "return session manifest")
+  const rooms = await viewer.call("sessions.list", target)
+  assert.deepEqual(rooms.sessions.map(s => s.id).sort(), [room, fresh.sessionId].sort())
+  assert.equal(rooms.sessions.find(s => s.id === fresh.sessionId)?.messageCount, 2)
+  await page.reload()
+  await answer.nth(1).waitFor()
+  assert.equal(await answer.count(), 2)
+  assert.equal(model.requests.length, 3)
   assert.deepEqual(errors, [])
-  console.log(JSON.stringify({ room: true, requests: 1, answersAfterReload: 1, catalog: first.total, bodyMatches: hits.results.length, usage: true, models: models.models.length, projectRestriction: true, browserErrors: 0 }))
+  console.log(JSON.stringify({
+    room: true, requests: model.requests.length, answersAfterReload: await answer.count(),
+    catalog: rooms.total, bodyMatches: hits.results.length, usage: true, models: models.models.length,
+    projectRestriction: true, sessionSwitches: 2, draftRestored: true, browserErrors: errors.length,
+  }))
 } finally {
   await browser?.close()
   if (pi && pi.exitCode === null) {
