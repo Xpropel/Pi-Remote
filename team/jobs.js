@@ -419,8 +419,15 @@ class TeamStore extends Projects {
       // A dispatched prompt remains visible in the shared transcript even
       // after cancellation or revocation. Never send that instruction to Pi
       // a second time as context unless its reply was actually committed.
-      for (const row of this.db.iterate("SELECT job,role,body FROM messages WHERE thread=? ORDER BY seq DESC LIMIT 24", job.thread)) {
-        if (hasTeamCredential(row.body)) continue;
+      // Keep unanswered rows in the window, but leave their text in SQLite.
+      // The unique (job, role) index answers this without reading a reply.
+      // Still require an eligible, credential-free reply in this thread.
+      for (const row of this.db.iterate(`SELECT m.job,m.role,
+          CASE WHEN m.role='assistant' OR EXISTS (
+            SELECT 1 FROM messages r WHERE r.job=m.job AND r.role='assistant'
+          ) THEN m.body END AS body
+        FROM messages m WHERE m.thread=? ORDER BY m.seq DESC LIMIT 24`, job.thread)) {
+        if (row.body === null || hasTeamCredential(row.body)) continue;
         if (row.role === "assistant") answered.add(row.job);
         else if (!answered.has(row.job)) continue;
         const rowBytes = Buffer.byteLength(row.body);

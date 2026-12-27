@@ -268,6 +268,43 @@ test("failed, cancelled and permission-interrupted instructions are never automa
   await finish(worker, interrupted, { state: "done", text: "Finished" });
 });
 
+test("worker context skips unanswered bodies at the database boundary without extending the 24-row window", async t => {
+  const profile = fixture(t);
+  const f = await service(t, profile);
+  const p = await f.project("Desk");
+  const thread = await f.owner.start(p.id, { title: "Recovery" });
+  const worker = await f.connect(p.key, true);
+  const turn = async (message, result) => {
+    const job = await f.owner.submit(thread.id, { message });
+    await claim(worker, job);
+    await finish(worker, job, result);
+  };
+  await turn("Outside the window", { state: "done", text: "Older reply" });
+  await turn("Question", { state: "done", text: "Answer" });
+  const long = "📝".repeat(limits.promptBytes / 4);
+  for (let i = 0; i < 22; i++) await turn(long, { state: i % 2 ? "interrupted" : "failed" });
+  assert.equal((await f.owner.history(thread.id)).items.at(-1).body === long, true);
+  await f.app.close();
+  const db = openTeam(profile.dir);
+  try {
+    const store = new TeamStore(db);
+    store.reconcile();
+    const owner = store.session(store.login({ key: f.owner.key }).session);
+    const job = store.submit(owner, thread.id, { projectRevision: 1, operationId: randomUUID(), message: "New request" });
+    const iterate = db.iterate.bind(db);
+    let bytes = 0;
+    t.mock.method(db, "iterate", function* (sql, ...args) {
+      for (const row of iterate(sql, ...args)) {
+        bytes += Buffer.byteLength(row.body ?? "");
+        yield row;
+      }
+    });
+    const run = store.dispatch(store.host(p.key), job.id);
+    assert.deepEqual(run.history, [{ role: "user", body: "Question" }, { role: "assistant", body: "Answer" }]);
+    assert.equal(bytes, Buffer.byteLength("QuestionAnswer"));
+  } finally { db.close(); }
+});
+
 test("a missed schedule takes an explicit new instant and rechecks schedule rights", async t => {
   let now = Date.now();
   t.mock.method(Date, "now", () => now);
