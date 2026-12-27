@@ -13,6 +13,9 @@ const { preview } = require("./preview");
 // about to be queued as well as the existing backlog, independently per peer.
 const BACKLOG = 1536 * 1024;
 const SHARE_PREVIEW_BYTES = 2048;
+// Keep ordinary chunks in one frame. Splitting adds a second write and
+// forces some receivers to join buffers. Reserve it for near-limit bodies.
+const FRAGMENT_BYTES = 128 * 1024;
 
 /**
  * @template T
@@ -41,9 +44,8 @@ function sendText(socket, data) {
   catch { socket.terminate(); return false; }
 }
 
-// A prefix belongs to one preview at one offset in one flush. Keep just
-// the last immutable packet. Even equal recipients have their own backlog
-// check before allocating or queueing the payload.
+// A prefix belongs to one preview at one offset in one flush. Every
+// recipient is charged for the complete message before the first write.
 /**
  * @param {WebSocket} socket
  * @param {Shared} shared
@@ -52,6 +54,19 @@ function sendText(socket, data) {
 function sendPreview(socket, shared, recipient) {
   const tail = JSON.stringify(recipient).slice(1);
   if (!canQueue(socket, shared.prefix.length + Buffer.byteLength(tail))) return false;
+  if (shared.prefix.length >= FRAGMENT_BYTES) {
+    // A text message with two WebSocket fragments. Each viewer receives
+    // one JSON event. The large immutable body is shared across sequences
+    // and the short tail belongs only to this viewer. Never interleave
+    // sends between fragments or reuse a socket after a partial failure.
+    try {
+      socket.send(shared.prefix, { binary: false, fin: false });
+      socket.send(tail, { binary: false, fin: true });
+      return true;
+    } catch { socket.terminate(); return false; }
+  }
+  // Smaller deltas are cheaper to send as one frame. Keep just the last
+  // immutable packet for adjacent viewers with identical watch and seq.
   if (!shared.packet || shared.tail !== tail) {
     shared.packet = Buffer.concat([shared.prefix, Buffer.from(tail)]);
     shared.tail = tail;
@@ -77,7 +92,7 @@ function event(viewer, frame) {
 function previewBatch(projectId, turn, single) {
   // Validate and encode a shared suffix once even if every subscriber has
   // a different sequence. Keep at most one offset within the batch. The
-  // authorization check below still runs for every viewer on every flush.
+  // caller checks authorization before each synchronous publish.
   /** @type {ReturnType<typeof preview> | undefined} */
   let part;
   /** @type {Shared | undefined} */

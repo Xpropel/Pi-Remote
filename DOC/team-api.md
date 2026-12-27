@@ -365,7 +365,7 @@ Invitation creation, enrollment and administrative changes do not have durable o
 
 ## Viewer events
 
-Connect to `/team/v2/events` without a query or WebSocket subprotocol. Use UTF-8 JSON text frames. Verify the server’s `hello` fields `mode=team`, `channel=viewer`, `version=2` and `teamId`. Send `authenticate` with `token` set to the session token. Wait for `ready` with `seq=0`.
+Connect to `/team/v2/events` without a query or WebSocket subprotocol. Read and write UTF-8 JSON text messages. A large preview can span multiple WebSocket frames. Parse the assembled message once. Verify the server’s `hello` fields `mode=team`, `channel=viewer`, `version=2` and `teamId`. Send `authenticate` with `token` set to the session token. Wait for `ready` with `seq=0`.
 
 Subscribe after authentication and each selection change. Use a strictly increasing `watchId` on this connection. For the home screen use null IDs and `administration=false`. The administration screen requires an administrator and both IDs null. A thread requires its project. Include `devices=true` while displaying signed-in devices and wait for acknowledgement before reading `me/sessions`. The first and last viewer connections on another login of this account then refresh `logins`. Omit the flag when the panel closes. This example resumes a retained prefix.
 
@@ -380,7 +380,7 @@ Subscribe after authentication and each selection change. Use a strictly increas
 }
 ~~~
 
-Every subsequent server frame advances `seq` by exactly one, including `pulse` and obsolete acknowledgements. Verify sequence before ignoring an old watch. A gap, invalid position or unexpected target requires a new subscription on a new connection. Subscribe before reading the selected resource. Coalesce changes during a read into one follow-up. On reconnect re-read current state because event sequences restart.
+Every subsequent server message advances `seq` by exactly one, including `pulse` and obsolete acknowledgements. Verify sequence before ignoring an old watch. A gap, invalid position or unexpected target requires a new subscription on a new connection. Subscribe before reading the selected resource. Coalesce changes during a read into one follow-up. On reconnect re-read current state because event sequences restart.
 
 | Event | Client action |
 | --- | --- |
@@ -445,7 +445,7 @@ Only a `done` result may contain `usage`. Include all four disjoint nonnegative 
 {"input":118,"output":17,"cacheRead":5,"cacheWrite":0,"estimatedUsdMicros":309}
 ~~~
 
-Authenticate within eight seconds. Claim and abort handshakes have 15-second deadlines. Healthy running work has no model timeout. The server sends heartbeats every 25 seconds and terminates slow sockets when a pending frame would take their send backlog over 1.5 MiB. Close code 4001 requires new authentication, 4002 denotes invalid protocol and 4009 indicates a conflicting worker. Use bounded backoff on transient failures.
+Authenticate within eight seconds. Claim and abort handshakes have 15-second deadlines. Healthy running work has no model timeout. The server sends heartbeats every 25 seconds and terminates slow sockets when a pending message would take their send backlog over 1.5 MiB. Close code 4001 requires new authentication, 4002 denotes invalid protocol and 4009 indicates a conflicting worker. Use bounded backoff on transient failures.
 
 ## Storage and verification
 
@@ -462,7 +462,7 @@ node test/labs/team-scale.mjs --rounds 3
 node test/labs/team-audit.mjs --records 55000 --rounds 6
 ~~~
 
-The scale lab creates a disposable database with synthetic members, grants and 55,000 tasks. It checks streamed text with 12 simultaneous loopback viewers, then delivers a 192 KiB update to 64 viewers with different subscription sequences. The `copies` and `encodedBytes` fields count distinct outgoing buffers for that update. Each viewer still receives a complete message. The lab also reports directory, queue, task-list and delivery measurements. It uses no existing team profile or model account.
+The scale lab creates a disposable database with synthetic members, grants and 55,000 tasks. It checks streamed text with 12 simultaneous loopback viewers, then delivers a 192 KiB update to 64 viewers with different subscription sequences. The `sequences` field counts distinct pairs of watch and event numbers. The `copies` and `encodedBytes` fields count distinct outgoing body buffers for that update. They exclude short per-viewer JSON tails, protocol headers and transport buffers. Every viewer receives the full message, and the server checks the complete size against that viewer’s backlog before sending any part. The lab also reports directory, queue, task-list and delivery measurements. It uses no existing team profile or model account.
 
 The audit lab runs sparse activity searches while another member opens the project list. It measures both HTTP requests. Add `--browser` to check that an event stays in place as new activity arrives.
 

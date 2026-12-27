@@ -330,10 +330,17 @@ test("burst delivery rechecks authorization once per batch and isolates a backlo
   const th = store.start(actor, p.id, { ...write(), title: "Stream" });
   const socket = () => ({
     readyState: WebSocket.OPEN, bufferedAmount: 0, frames: [],
-    send(raw) {
-      const frame = JSON.parse(raw);
+    send(raw, { binary, fin = true }) {
+      assert.equal(binary, false);
+      if (!fin) {
+        assert(!this.prefix && Buffer.isBuffer(raw));
+        this.prefix = raw;
+        return;
+      }
+      const frame = JSON.parse(this.prefix ? this.prefix.toString() + raw : raw);
       this.frames.push(frame);
-      if (frame.type === "progress") this.progressPacket = raw;
+      if (frame.type === "progress") this.progressPacket = this.prefix ?? raw;
+      this.prefix = null;
     },
     terminate() { this.terminated = true; this.readyState = WebSocket.CLOSED; },
     close(code) { this.code = code; this.readyState = WebSocket.CLOSED; },
@@ -386,7 +393,7 @@ test("burst delivery rechecks authorization once per batch and isolates a backlo
     assert.equal(progress[0].watchId, prior.watchId);
   }
   const packets = new Set(peers.slice(2).map(peer => peer.socket.progressPacket));
-  assert.equal(packets.size, 2, "one immutable packet per identical large preview in a flush");
+  assert.equal(packets.size, 2, "one small packet per distinct watch and sequence");
   assert.ok(!packets.has(late.socket.progressPacket), "a shorter suffix requires its own packet");
   assert.deepEqual(late.socket.frames.at(-1), {
     type: "progress", watchId: 9, seq: 2, projectId: p.id, threadId: th.id, taskId, offset, text: suffix,
@@ -394,6 +401,7 @@ test("burst delivery rechecks authorization once per batch and isolates a backlo
   // A CJK suffix can exceed the shared byte threshold with fewer than
   // 2,048 UTF-16 units. Keep the previous buffers immutable for slow writes.
   const previous = peers[2].socket.progressPacket;
+  const immutable = Buffer.from(previous);
   const unicode = "答💬".repeat(512);
   const at = host.turn.bytes;
   live.receive(host, { type: "progress", taskId, offset: at, text: unicode });
@@ -402,7 +410,7 @@ test("burst delivery rechecks authorization once per batch and isolates a backlo
   assert.equal(updated.size, 2);
   assert.ok([...updated].every(packet => Buffer.isBuffer(packet)), "large Unicode traffic shares encoded bytes too");
   assert.ok(!updated.has(previous));
-  assert.equal(JSON.parse(previous).text, part.repeat(5000) + suffix);
+  assert.deepEqual(previous, immutable);
   for (const peer of [...peers.slice(2), late]) {
     const frame = peer.socket.frames.at(-1);
     assert.equal(frame.offset, at);
@@ -1226,4 +1234,50 @@ test("heartbeat drops only the peer that missed its previous pong", async t => {
   assert.equal(await stale.closed, 1006);
   assert.equal(ping.mock.callCount(), 1);
   assert.equal((await responsive.watch()).available, true);
+});
+
+test("large preview fragments share a body but budget and commit the full message for each viewer", () => {
+  const { previewBatch } = require("../team/delivery");
+  const text = "答💬\"\n".repeat(16000);
+  const buffer = Buffer.from(text);
+  const projectId = opaqueId(), thread = opaqueId(), taskId = opaqueId();
+  const turn = { taskId, thread, buffer, bytes: buffer.length };
+  const batch = previewBatch(projectId, turn, false);
+  const makePeer = (bufferedAmount, failAt = 0) => ({
+    watchId: 123, seq: 9, cursor: null,
+    socket: {
+      readyState: WebSocket.OPEN, bufferedAmount, parts: [],
+      send(data, options) {
+        if (this.parts.length + 1 === failAt) throw new Error("closed during write");
+        this.parts.push({ data, ...options });
+      },
+      terminate() { this.readyState = WebSocket.CLOSED; },
+    },
+  });
+  const first = makePeer(0);
+  batch.publish(first);
+  assert.equal(first.socket.parts.length, 2);
+  const [body, tail] = first.socket.parts;
+  assert.equal(body.fin, false);
+  assert.equal(tail.fin, true);
+  assert.equal(body.binary, false);
+  assert.equal(tail.binary, false);
+  assert.deepEqual(JSON.parse(body.data.toString() + tail.data), {
+    type: "progress", seq: 10, watchId: 123, projectId, threadId: thread, taskId, offset: 0, text,
+  });
+  const room = 1536 * 1024 - body.data.length - Buffer.byteLength(tail.data);
+  for (const [backlog, failAt, written] of [[room + 1, 0, 0], [room, 1, 0], [room, 2, 1]]) {
+    const failed = makePeer(backlog, failAt);
+    batch.publish(failed);
+    assert.equal(failed.socket.parts.length, written);
+    assert.equal(failed.socket.readyState, WebSocket.CLOSED);
+    assert.equal(failed.cursor, null);
+  }
+  const next = makePeer(room);
+  next.watchId = 456;
+  batch.publish(next);
+  assert.equal(next.socket.parts[0].data, body.data);
+  assert.notEqual(next.socket.parts[1].data, tail.data);
+  assert.deepEqual(next.cursor, { taskId, offset: buffer.length });
+  assert.equal(next.socket.readyState, WebSocket.OPEN);
 });

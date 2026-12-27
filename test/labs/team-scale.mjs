@@ -166,11 +166,14 @@ async function broadcast(f, shared, worker, viewers, readers) {
         assert.equal(frame.watchId, 1 + i % 8)
         assert(frame.text === text)
       }
-      assert.equal(copies, new Set(frames.map(frame => frame.seq + ":" + frame.watchId)).size)
+      const sequences = new Set(frames.map(frame => frame.seq + ":" + frame.watchId)).size
+      assert(sequences >= 8)
+      assert.equal(copies, 1, "the large UTF-8 body is encoded only once")
+      assert(encodedBytes >= Buffer.byteLength(text) && encodedBytes < Buffer.byteLength(text) + 1024)
       worker.send({ type: "result", taskId, state: "done", text: "Complete" })
       assert.equal((await worker.wait("settled")).disposition, "committed")
       if (round >= 0) samples.push({
-        copies, encodedBytes, flushMs: milliseconds(spans[0]), elapsedMs: milliseconds(elapsed), processCpuMs: milliseconds((usage.user + usage.system) / 1000),
+        sequences, copies, encodedBytes, flushMs: milliseconds(spans[0]), elapsedMs: milliseconds(elapsed), processCpuMs: milliseconds((usage.user + usage.system) / 1000),
       })
     }
     return { viewers: clients.length, bodyBytes: Buffer.byteLength(text), samples }
