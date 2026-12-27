@@ -9,9 +9,10 @@
  * Root sets data-pi-settings / data-pi-settings-style / data-pi-theme, reusing tokens.css --st-* (light/dark).
  * Desktop SettingsPage and shared model / context / ui atoms stay untouched.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from "react"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType } from "react"
 import { ArrowLeft, Search, X } from "lucide-react"
 import { hapticSelection } from "@/platform/haptics"
+import { usePiFrame } from "@/pi/headless"
 import { openPiDialog, PI_UI_IDS, piDialogOf, type PiContainerProps } from "@/pi/containers/types"
 import { ProfileAccess } from "../ProfileAccess.tsx"
 import { MobilePageBody } from "./atoms.tsx"
@@ -134,6 +135,16 @@ export function MobileSettingsPage({ p, theme, page, initialPage, onPageChange, 
   const documentOrSystemTheme = useResolvedTheme()
   const mainRef = useRef<HTMLElement | null>(null)
   const rootRef = useRef<HTMLDivElement | null>(null)
+  const { keyboardOpen, vvHeight } = usePiFrame()
+  useLayoutEffect(() => {
+    // The keyboard can shrink the dialog body after the field got focus.
+    // Reveal the same input without moving its selection or retaking focus.
+    if (!keyboardOpen) return
+    const field = document.activeElement
+    if (field instanceof HTMLElement && rootRef.current?.contains(field) && field.closest(".settings-modal-body,.sm-main")) {
+      field.scrollIntoView({ block: "nearest", inline: "nearest" })
+    }
+  }, [keyboardOpen, vvHeight])
   const activePage = mobilePageIdOf(page ?? innerPage)
   const activeTheme =
     theme ??

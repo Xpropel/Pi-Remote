@@ -17,8 +17,11 @@
   --sm-safe-bottom: 30px;
   --sm-usage-clay: #d97757;
 
+  /* Keep the page, its pinned search and its dialogs inside the visual
+     viewport when Android overlays the keyboard on the layout viewport. */
   position: fixed;
-  inset: 0;
+  inset: var(--kv-top, 0px) 0 auto;
+  height: var(--app-height, 100%);
   z-index: var(--cw-pi-z-popover);
   display: flex;
   flex-direction: column;
@@ -2521,7 +2524,7 @@
 /* ---------------- Config dialogs (mobile adaptation) ---------------- */
 
 [data-pi-settings-mobile] .settings-modal-backdrop {
-  position: fixed;
+  position: absolute;
   inset: 0;
   z-index: calc(var(--cw-pi-z-raised, 30) + 20);
   display: flex;
@@ -2538,7 +2541,7 @@
   display: flex;
   flex-direction: column;
   width: min(500px, 100%);
-  max-height: min(88vh, 720px);
+  max-height: min(88vh, 720px, 100%);
   overflow: hidden;
   border: 1px solid var(--st-card-border);
   border-radius: var(--st-radius-card);
@@ -2604,6 +2607,7 @@
   gap: 14px;
   padding: 16px;
   overflow-y: auto;
+  scroll-padding-block: 6px;
   overscroll-behavior: contain;
 }
 
@@ -3214,6 +3218,7 @@
 
 [data-pi-settings-mobile] .sm-main {
   padding-top: calc(var(--sm-topbar-h) + env(safe-area-inset-top, 0px) + 6px);
+  scroll-padding-top: calc(var(--sm-topbar-h) + env(safe-area-inset-top, 0px) + 6px);
 }
 
 [data-pi-settings-mobile] .sm-page {

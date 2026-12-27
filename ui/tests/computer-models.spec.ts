@@ -1,8 +1,15 @@
-import { expect, test, type Page } from "@playwright/test"
+import { expect, test, type Locator, type Page } from "@playwright/test"
 import { randomUUID } from "node:crypto"
 import { readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { notebook } from "./personalComputer"
+
+async function android(page: Page) {
+  await page.addInitScript(() => {
+    Object.defineProperty(window, "androidBridge", { value: { postMessage() {} } })
+    localStorage.setItem("pi_remote_relay_active_url_v1", "ws://" + location.host + "/")
+  })
+}
 
 async function setup(page: Page, phone: boolean) {
   let root = ""
@@ -46,12 +53,7 @@ async function setup(page: Page, phone: boolean) {
 for (const phone of [false, true]) {
   const screen = phone ? "phone" : "desktop"
   test((phone ? "Android" : screen) + " retains the filtered model and focus across a catalog edit", async ({ page }) => {
-    if (phone) {
-      await page.addInitScript(() => {
-        Object.defineProperty(window, "androidBridge", { value: { postMessage() {} } })
-        localStorage.setItem("pi_remote_relay_active_url_v1", "ws://" + location.host + "/")
-      })
-    }
+    if (phone) await android(page)
     const host = await setup(page, phone)
     try {
       await expect(page.locator("html")).toHaveAttribute("data-pi-platform", phone ? "android" : "web")
@@ -157,3 +159,54 @@ for (const phone of [false, true]) {
     } finally { await host.close() }
   })
 }
+
+test("Android provider controls and settings search stay above the keyboard as it moves", async ({ page }) => {
+  await android(page)
+  await page.emulateMedia({ reducedMotion: "reduce" })
+  const host = await setup(page, true)
+  const resize = (height: number, offsetTop: number) => page.evaluate(({ height, offsetTop }) => {
+    const view = window.visualViewport!
+    Object.defineProperties(view, {
+      height: { configurable: true, value: height },
+      offsetTop: { configurable: true, value: offsetTop },
+    })
+    view.dispatchEvent(new Event("resize"))
+    view.dispatchEvent(new Event("scroll"))
+  }, { height, offsetTop })
+  const reachable = (control: Locator) => control.evaluate(el => {
+    const box = el.getBoundingClientRect()
+    const view = window.visualViewport!
+    return box.top >= view.offsetTop && box.bottom <= view.offsetTop + view.height &&
+      [.2, .5, .8].every(ratio => el.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height * ratio)))
+  })
+  try {
+    const settings = page.locator("[data-pi-settings-mobile]")
+    await host.body.getByRole("button", { name: "Add provider" }).click()
+    const dialog = settings.locator(".settings-modal:visible")
+    const endpoint = dialog.getByLabel("Endpoint URL (Base URL)")
+    const save = dialog.getByRole("button", { name: "Save", exact: true })
+    await endpoint.fill("http://127.0.0.1:31000/v1")
+    await endpoint.evaluate(el => (el as HTMLInputElement).setSelectionRange(17, 22))
+    for (const [height, top] of [[408, 30], [280, 46]]) {
+      await resize(height, top)
+      await expect(page.locator('[data-pi-root][data-pi-mode="product"]').first()).toHaveAttribute("data-pi-keyboard")
+      await expect.poll(() => dialog.evaluate(el => el.getBoundingClientRect().bottom)).toBeLessThanOrEqual(top + height)
+      await expect.poll(() => dialog.evaluate(el => el.getBoundingClientRect().top)).toBeGreaterThanOrEqual(top)
+      await expect.poll(() => reachable(save)).toBe(true)
+      await expect.poll(() => reachable(endpoint)).toBe(true)
+      await expect(endpoint).toBeFocused()
+    }
+    await page.keyboard.insertText("32000")
+    await expect(endpoint).toHaveValue("http://127.0.0.1:32000/v1")
+    await resize(844, 0)
+    await dialog.getByRole("button", { name: "Cancel", exact: true }).click()
+    await settings.locator(".sm-back").click()
+    const search = settings.getByRole("searchbox", { name: "Search settings" })
+    await search.fill("Model")
+    await resize(392, 34)
+    await expect.poll(() => reachable(search)).toBe(true)
+    await expect(search).toHaveValue("Model")
+    expect(host.count("models.update")).toBe(0)
+    expect(host.count("models.discover")).toBe(0)
+  } finally { await host.close() }
+})
