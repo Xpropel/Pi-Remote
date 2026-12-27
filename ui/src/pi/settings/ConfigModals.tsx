@@ -12,6 +12,7 @@ import { useCommittedCallback } from "../hooks/useCommittedCallback"
 import { createPortal } from "react-dom"
 import { X } from "lucide-react"
 import { localizeServerMessage } from "../../i18n/serverMessages.ts"
+import { focusBoundary, trapSettingsTab } from "./dialogFocus.ts"
 import { buildUpsertProviderPayload } from "./pages/modelData.ts"
 import {
   CUSTOM_TOKEN_SENTINEL,
@@ -84,28 +85,6 @@ const API_TYPE_OPTIONS = [
   { value: "anthropic-messages", label: "Anthropic Messages (anthropic-messages)" },
   { value: "google-generative-ai", label: "Google Generative AI (google-generative-ai)" },
 ] as const
-
-const FOCUSABLE_SELECTOR = [
-  "a[href]",
-  "button:not([disabled])",
-  "input:not([disabled]):not([type='hidden'])",
-  "select:not([disabled])",
-  "textarea:not([disabled])",
-  '[tabindex]:not([tabindex="-1"])',
-].join(",")
-
-function visibleFocusablesOf(container: HTMLElement | null): HTMLElement[] {
-  if (!container) return []
-  const list: HTMLElement[] = []
-  for (const el of container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)) {
-    const style = window.getComputedStyle(el)
-    if (style.display === "none" || style.visibility === "hidden") continue
-    const rect = el.getBoundingClientRect()
-    if (rect.width <= 0 || rect.height <= 0) continue
-    list.push(el)
-  }
-  return list
-}
 
 function errorMessageOf(error: unknown): string {
   if (error instanceof Error && error.message.trim()) return localizeServerMessage(error.message.trim())
@@ -180,11 +159,11 @@ export function SettingsModal({
     const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null
     const raf = window.requestAnimationFrame(() => {
       const panel = panelRef.current
-      if (!panel) return
+      if (!panel || panel.contains(document.activeElement)) return
       const preferred = panel.querySelector<HTMLElement>(
         "input:not([disabled]):not([readonly]):not([type='hidden']), select:not([disabled]), textarea:not([disabled])",
       )
-      const target = preferred ?? visibleFocusablesOf(panel)[0] ?? panel
+      const target = preferred ?? focusBoundary(panel) ?? panel
       target.focus({ preventScroll: true })
     })
 
@@ -196,28 +175,7 @@ export function SettingsModal({
         closeOnEscape()
         return
       }
-      if (event.key !== "Tab") return
-      const panel = panelRef.current
-      if (!panel) return
-      const focusables = visibleFocusablesOf(panel)
-      if (focusables.length === 0) {
-        event.preventDefault()
-        panel.focus({ preventScroll: true })
-        return
-      }
-      const active = document.activeElement as HTMLElement | null
-      const index = active ? focusables.indexOf(active) : -1
-      if (event.shiftKey) {
-        if (index <= 0) {
-          event.preventDefault()
-          focusables[focusables.length - 1].focus({ preventScroll: true })
-        }
-        return
-      }
-      if (index === -1 || index === focusables.length - 1) {
-        event.preventDefault()
-        focusables[0].focus({ preventScroll: true })
-      }
+      if (event.key === "Tab" && panelRef.current) trapSettingsTab(panelRef.current, event)
     }
 
     window.addEventListener("keydown", onKeyDownCapture, true)
@@ -226,7 +184,7 @@ export function SettingsModal({
       window.removeEventListener("keydown", onKeyDownCapture, true)
       if (prev && prev.isConnected) {
         window.requestAnimationFrame(() => {
-          if (prev.isConnected) prev.focus({ preventScroll: true })
+          if (prev.isConnected && document.activeElement === document.body) prev.focus()
         })
       }
     }

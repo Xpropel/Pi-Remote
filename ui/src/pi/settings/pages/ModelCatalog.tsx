@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react"
 import { ChevronDown, ChevronRight, Plus, RefreshCw, Search } from "lucide-react"
 import { ProviderIcon } from "@/components/pi/composer/ProviderIcon"
 import { t, tpl } from "../../../i18n/index.ts"
@@ -6,6 +6,7 @@ import type { CatalogModel, ModelsData, ProviderInfo } from "../../../relay/data
 import type { CatalogEdit } from "../../../relay/data/computerModels.ts"
 import { errorCode } from "../../../relay/devices.ts"
 import { ModelConfigModal, ProviderConfigModal, ProviderModelsFetchModal, SettingsModal } from "../ConfigModals.tsx"
+import { focusBoundary } from "../dialogFocus.ts"
 import { useSettings } from "../useSettings.ts"
 import { importedModels, keySourceLabel, modelEdit, modelError, modelForm, providerEdit, providerForm } from "./catalogEdits.ts"
 import { catalogModelSpecsOf } from "./modelContextOptions.ts"
@@ -34,6 +35,17 @@ function Filter({ label, data }: { label: string; data: Page }) {
 }
 
 function PageStatus({ data }: { data: Page }) {
+  const previous = useRef<Element | null>(null)
+  useLayoutEffect(() => {
+    if (data.loading) return
+    const next = previous.current?.nextElementSibling
+    previous.current = null
+    if (!(next instanceof HTMLElement) || !next.isConnected || document.activeElement !== document.body) return
+    // Show more disappears during a read. Resume at the first new choice,
+    // or its first action in the provider table, unless focus moved away.
+    const target = next instanceof HTMLButtonElement ? next : focusBoundary(next)
+    target?.focus()
+  }, [data.loading, data.page])
   if (data.loading) return <div className="catalog-note" role="status">{t("Reading model list…")}</div>
   if (data.error) return (
     <div className="catalog-alert" role="alert">
@@ -44,7 +56,28 @@ function PageStatus({ data }: { data: Page }) {
   if (!data.page?.total) return <p className="catalog-note">{data.text ? t("No results") : t("No entries yet")}</p>
   if (!data.page.nextCursor) return null
   const count = "models" in data.page ? data.page.models.length : data.page.providers.length
-  return <button type="button" className="catalog-btn catalog-more" onClick={data.more}>{tpl`Show more · ${count} / ${data.page.total}`}</button>
+  return (
+    <button type="button" className="catalog-btn catalog-more" onClick={event => {
+      if (event.detail === 0) previous.current = event.currentTarget.previousElementSibling
+      data.more()
+    }}>{tpl`Show more · ${count} / ${data.page.total}`}</button>
+  )
+}
+
+function movePickerFocus(event: KeyboardEvent<HTMLDivElement>) {
+  const { key, target } = event
+  if (event.defaultPrevented || event.nativeEvent.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+  if (!(target instanceof HTMLElement)) return
+  const step = key === "ArrowDown" ? 1 : key === "ArrowUp" ? -1 : 0
+  // Home and End still move the caret while editing the query.
+  if (!step && (target instanceof HTMLInputElement || (key !== "Home" && key !== "End"))) return
+  const items = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('input[type="search"], button:not(:disabled)'))
+  const index = items.indexOf(target)
+  if (index < 0) return
+  const next = step ? index + step : key === "Home" ? 1 : items.length - 1
+  if (!items[next]) return
+  event.preventDefault()
+  items[next].focus()
 }
 
 function DefaultPicker({ source, value, writer, onClose }: {
@@ -54,7 +87,7 @@ function DefaultPicker({ source, value, writer, onClose }: {
   return (
     <SettingsModal open title={t("Default model")} onClose={onClose} busy={!!writer.saving}
       subtitle={t("Only available models on this computer are shown. This choice applies to new sessions.")}>
-      <div className="settings-modal-body model-catalog">
+      <div className="settings-modal-body model-catalog" onKeyDown={movePickerFocus}>
         <Filter label={t("Search models")} data={data} />
         {data.page?.models.map(row => {
           const key = row.provider + "/" + row.id
