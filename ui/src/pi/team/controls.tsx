@@ -18,13 +18,18 @@ export function KeyField({ label, value, onChange, readOnly = false }: {
   label: string; value: string; onChange?: (value: string) => void; readOnly?: boolean
 }) {
   const id = useId()
-  const [visible, setVisible] = useState(false)
+  const [reveal, setReveal] = useState<"empty" | "filled">()
+  // Show may be selected before typing. Once a key has been entered,
+  // clearing it (including after failed proof) masks the next key.
+  if (reveal === "empty" && value) setReveal("filled")
+  if (reveal === "filled" && !value) setReveal(undefined)
+  const visible = !!reveal
   const [copied, setCopied] = useState<boolean | null>(null)
   const field = useRef<HTMLInputElement>(null)
   const copyAttempt = useRef(0)
   const hide = useCallback(() => {
     copyAttempt.current++
-    setVisible(false)
+    setReveal(undefined)
     if (field.current?.readOnly) field.current.setSelectionRange(0, 0)
   }, [])
   useEffect(() => {
@@ -65,7 +70,7 @@ export function KeyField({ label, value, onChange, readOnly = false }: {
           spellCheck={false} autoCapitalize="none" autoCorrect="off" required readOnly={readOnly}
           onChange={e => onChange?.(e.target.value)} />
         <button type="button" className="pt-icon" aria-label={visible ? t("Hide key") : t("Show key")}
-          aria-pressed={visible} onClick={() => visible ? hide() : setVisible(true)}>
+          aria-pressed={visible} onClick={() => visible ? hide() : setReveal(value ? "filled" : "empty")}>
           {visible ? <EyeOff size={18} /> : <Eye size={18} />}
         </button>
         {readOnly && (
