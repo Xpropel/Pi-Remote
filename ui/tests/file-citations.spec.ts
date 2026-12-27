@@ -119,8 +119,7 @@ for (const layout of ["desktop", "Android"] as const) {
       selection.selectAllChildren(el)
       const exact = selection.toString() === text && el.textContent === text
       selection.removeAllRanges()
-      const browser = window as Window & { find: (s: string, matchCase: boolean, backwards: boolean, wrap: boolean) => boolean }
-      const found = browser.find("前，唯一目标", true, false, true)
+      const found = "find" in window && typeof window.find === "function" && window.find("前，唯一目标", true, false, true)
       return { exact, found, selected: selection.toString(), fits: document.documentElement.scrollWidth <= innerWidth }
     }, text)
     expect(result).toEqual({ exact: true, found: true, selected: "前，唯一目标", fits: true })
@@ -504,7 +503,7 @@ for (const layout of ["desktop", "Android"] as const) {
     const found = await panel.evaluate(async element => {
       const selection = getSelection()!
       selection.removeAllRanges()
-      if (!(window as Window & { find(text: string): boolean }).find("entry_00181")) return false
+      if (!("find" in window) || typeof window.find !== "function" || !window.find("entry_00181")) return false
       const row = element.querySelector<HTMLElement>('[data-pi-line="181"]')!
       if (!row.contains(selection.anchorNode)) return false
       row.scrollIntoView({ block: "center" })
@@ -542,7 +541,7 @@ test("large file previews keep the full text searchable and wrapped lines number
   const result = await panel.evaluate((root, expected) => {
     const selected = getSelection()!
     selected.removeAllRanges()
-    if (!(window as Window & { find(text: string): boolean }).find(expected)) return false
+    if (!("find" in window) || typeof window.find !== "function" || !window.find(expected)) return false
     const owner = selected.anchorNode?.parentElement
     if (!owner || !root.contains(owner)) return false
     owner.scrollIntoView({ block: "start" })

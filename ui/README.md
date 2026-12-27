@@ -137,6 +137,7 @@ npm run dev -- --port 5173 --strictPort         # dev server; product page /, ga
 VITE_RELAY_URL=ws://127.0.0.1:7002 npm run dev  # connect to local relay (npm run relay at repo root)
 npx tsc -b                                       # type check (tsconfig.app.json already sets noEmit)
 npm run lint                                     # fail on warnings, errors, or unused lint directives
+npm run check:browser                            # typecheck Playwright tests, fixtures and configs
 npm run build                                    # tsc -b + vite build -> ../web/ (directory served by relay)
 npm run build -- --outDir dist/build-check --emptyOutDir                    # check build only without touching ../web/
 PI_GALLERY=1 npx vite build --base ./ --outDir dist/gallery --emptyOutDir   # single-file gallery build

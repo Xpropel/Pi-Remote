@@ -801,7 +801,10 @@ for (const fallback of [false, true]) {
   test((fallback ? "WebView fallback" : "Native textarea sizing") + " keeps a draft, caret and bounded height across phone and desktop", async ({ page }) => {
     if (fallback) await page.addInitScript(() => {
       const supports = CSS.supports.bind(CSS)
-      CSS.supports = (...args: [string, string]) => args[0] === "field-sizing" ? false : supports(...args)
+      CSS.supports = (property: string, value?: string) => {
+        if (property === "field-sizing") return false
+        return value === undefined ? supports(property) : supports(property, value)
+      }
     })
     await openConversation(page, "light", false)
     const editor = page.locator('textarea[data-cw-id="pi-composer-input"]:visible').first()
@@ -911,8 +914,7 @@ for (const native of [true, false]) {
 
     const query = "Report 0090"
     expect(await page.evaluate(q => {
-      const browser = window as Window & { find: (s: string, matchCase: boolean, backwards: boolean, wrap: boolean) => boolean }
-      if (!browser.find(q, true, false, true)) return false
+      if (!("find" in window) || typeof window.find !== "function" || !window.find(q, true, false, true)) return false
       getSelection()?.anchorNode?.parentElement?.scrollIntoView({ block: "center" })
       return true
     }, query)).toBe(true)

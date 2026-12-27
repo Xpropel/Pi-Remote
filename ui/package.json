@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "oxlint --deny-warnings --report-unused-disable-directives",
+    "check:browser": "tsc -p tsconfig.tests.json",
     "preview": "vite preview",
     "test:team": "npm run build && playwright test -c playwright.team.config.ts",
     "test:queue": "playwright test -c playwright.queue.config.ts",

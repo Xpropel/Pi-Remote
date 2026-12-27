@@ -62,6 +62,11 @@ jobs:
         working-directory: ui
         run: npm run lint
 
+      - name: Typecheck browser tests and fixtures
+        if: runner.os == 'Linux'
+        working-directory: ui
+        run: npm run check:browser
+
       - name: Typecheck and build UI
         working-directory: ui
         run: npm run build

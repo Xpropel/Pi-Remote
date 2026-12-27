@@ -9,6 +9,7 @@ import WebSocket from "ws"
 
 const require = createRequire(import.meta.url)
 
+/** @param {number} count */
 export function sessionRows(count) {
   return Array.from({ length: count }, (_, i) => ({
     id: "session-" + String(i).padStart(5, "0"),
@@ -19,6 +20,10 @@ export function sessionRows(count) {
   }))
 }
 
+/** Fields shared by frame selectors. Each operation supplies its own
+ * response body after the matching frame is selected.
+ * @typedef {{ type: string, id?: string, op?: string, command?: string, ok?: boolean }} FrameHeader
+ */
 export async function openDataRelay(options = {}, server = "../../relay/server.js") {
   const { startRelay } = require(server)
   const dir = await mkdtemp(join(tmpdir(), "pi-interface-"))
@@ -51,6 +56,7 @@ export async function openDataRelay(options = {}, server = "../../relay/server.j
     // A query may finish after another read or an unsolicited update.
     // Preserve unmatched frames and match concurrent readers by identity.
     const grants = new Map()
+    /** @type {FrameHeader[]} */
     const messages = []
     const waiters = new Set()
     socket.on("message", raw => {
@@ -77,6 +83,7 @@ export async function openDataRelay(options = {}, server = "../../relay/server.j
     await once(socket, "open")
     let seq = 0
     const send = frame => socket.send(JSON.stringify(frame))
+    /** @param {(frame: FrameHeader) => boolean} [match] */
     async function next(match = () => true) {
       const i = messages.findIndex(match)
       if (i !== -1) return messages.splice(i, 1)[0]

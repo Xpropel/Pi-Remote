@@ -47,6 +47,8 @@ test(".github/workflows/ci.yml covers OS matrix, quality checks, UI build, i18n,
   const ui = JSON.parse(fs.readFileSync(path.join(ROOT, "ui/package.json"), "utf8"));
   assert.match(ui.scripts.build, /\btsc -b\s*&&\s*vite build\b/, "the UI build includes a typecheck");
   assert.match(yml, /working-directory: ui\s+run: npm run build\b/);
+  assert.match(ui.scripts["check:browser"], /tsc -p tsconfig\.tests\.json/);
+  assert.match(yml, /working-directory: ui\s+run: npm run check:browser\b/);
   for (const expected of [
     "ubuntu-latest",
     "macos-latest",
