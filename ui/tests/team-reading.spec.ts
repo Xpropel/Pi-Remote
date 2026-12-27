@@ -365,6 +365,58 @@ test.describe("streaming and reopening team reports", () => {
     await expect.poll(() => list.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)).toBeLessThan(3)
   })
 
+  for (const scroll of [false, true]) test("a reflow before a committed reply respects " +
+    (scroll ? "an unreported reader scroll" : "a clamped bottom"), async ({ page }) => {
+    // Layout, the history refresh and scroll notifications can all land
+    // within one paint. Hold those notifications until the reply arrives.
+    await page.addInitScript(() => {
+      const waiting = () => document.documentElement.hasAttribute("data-hold-scroll")
+      document.addEventListener("scroll", event => {
+        if (waiting() && event.target instanceof Element && event.target.matches(".pt-transcript")) event.stopPropagation()
+      }, true)
+      const NativeObserver = window.ResizeObserver
+      window.ResizeObserver = class extends NativeObserver {
+        constructor(callback: ResizeObserverCallback) {
+          super((entries, observer) => { if (!waiting()) callback(entries, observer) })
+        }
+      }
+    })
+    await page.reload()
+    const list = page.locator(".pt-transcript")
+    const thread = list.locator(".pt-thread")
+    await thread.locator("article").last().waitFor()
+    await thread.evaluate(node => {
+      node.style.paddingBottom = "260px"
+      const root = node.parentElement!
+      root.scrollTop = root.scrollHeight
+    })
+    await frames(page)
+    const initial = await list.evaluate(el => el.scrollTop)
+    const moved = await list.evaluate((el, deliberate) => {
+      document.documentElement.setAttribute("data-hold-scroll", "")
+      el.querySelector<HTMLElement>(".pt-thread")!.style.paddingBottom = "10px"
+      if (deliberate) el.scrollTop -= 210
+      const y = el.scrollTop
+      Reflect.get(window, "finishReply")("Extra lines for the reader.\n\n".repeat(48) + "Final paragraph")
+      return y
+    }, scroll)
+    expect(initial - moved).toBeGreaterThan(200)
+    await list.getByText("Final paragraph", { exact: true }).waitFor({ state: "attached" })
+    await frames(page)
+    await list.evaluate(el => {
+      document.documentElement.removeAttribute("data-hold-scroll")
+      el.dispatchEvent(new Event("scroll"))
+    })
+    await frames(page)
+    if (scroll) {
+      await expect(button(page, "Jump to latest")).toBeInViewport()
+      expect(Math.abs(await list.evaluate(el => el.scrollTop) - moved)).toBeLessThan(3)
+    } else {
+      await expect(button(page, "Jump to latest")).toHaveCount(0)
+      expect(await list.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)).toBeLessThan(3)
+    }
+  })
+
   test("typing through long paragraph reflow keeps the tail pinned until the reader moves away", async ({ page }) => {
     const list = page.locator(".pt-transcript")
     const draft = page.getByRole("textbox", { name: "Message", exact: true })

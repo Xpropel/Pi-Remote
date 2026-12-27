@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react"
+import { Component, memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react"
 import { ArrowDownToLine, ArrowUp, Clock3, List, Maximize2, Minimize2, Search, Trash2 } from "lucide-react"
 import { PiUserTurn } from "@/components/pi/conversation/PiTurnParts"
 import { PiReply } from "@/components/pi/conversation/PiReply"
@@ -188,6 +188,26 @@ const Reply = memo(function Reply({ taskId, item, preview, disconnected, stick, 
   )
 })
 
+type ThreadProps = { history: History; beforeAppend: () => void; stick: () => void; children: ReactNode }
+
+// A deferred paragraph can shrink the list and clamp its scroll position
+// just before the next history page replaces older rows. Measure while the
+// old bottom still exists, before React mutates this subtree. The scroll
+// and resize events for that layout may arrive after the new page.
+class Thread extends Component<ThreadProps> {
+  getSnapshotBeforeUpdate(previous: ThreadProps) {
+    if (previous.history === this.props.history) return false
+    this.props.beforeAppend()
+    return true
+  }
+
+  componentDidUpdate(_previous: ThreadProps, _state: unknown, changed?: boolean) {
+    if (changed) this.props.stick()
+  }
+
+  render() { return <div className="pt-thread">{this.props.children}</div> }
+}
+
 function Transcript({ client, path, data, channel, readError, header, projectRevision }: {
   client: TeamClient; path: string; data: History; channel: Channel; readError?: string; projectRevision: number
   header: (jump?: ReactNode, find?: () => void) => ReactNode
@@ -279,7 +299,7 @@ function Transcript({ client, path, data, channel, readError, header, projectRev
     const el = list.current
     if (follow.current && el && el.scrollTop < followedAt.current - 2 && nearEnd(el)) followedAt.current = el.scrollTop
   }, [])
-  useLayoutEffect(stick, [held, data, stick])
+  useLayoutEffect(stick, [held, stick])
   useLayoutEffect(() => {
     const prior = last.current
     last.current = data
@@ -532,13 +552,13 @@ function Transcript({ client, path, data, channel, readError, header, projectRev
       }} onClickCapture={event => {
         if (event.target instanceof Element && event.target.closest('button[aria-expanded="false"]')) pause()
       }}>
-        <div className="pt-thread">
+        <Thread history={data} beforeAppend={beforeAppend} stick={stick}>
           {rows.earlier && <button className="pt-link" onClick={() => void load("earlier")} disabled={loading}>{t("Earlier messages")}</button>}
           {error && <Problem problem={error} />}
           {!timeline.length && <div className="pt-empty">{t("Everyone with access to this project can read this conversation.")}</div>}
           {timeline}
           {readError && <button className="pt-link" onClick={channel.refresh}>{readError} · {t("Retry")}</button>}
-        </div>
+        </Thread>
       </div>
       {/* Keep the bounded result pages only while reading a highlighted
           source. Formatting, leaving the hit or closing search drops them. */}
