@@ -36,7 +36,7 @@ export function changesOfSession(items: readonly Item[] | null | undefined): PiS
       const file = byPath.get(path) ?? { path, added: 0, removed: 0, rows: [], edits: 0 }
       file.added += diff.added
       file.removed += diff.removed
-      file.rows.push(...diff.rows)
+      for (const row of diff.rows) file.rows.push(row)
       file.edits++
       if (diff.truncated) file.truncated = true
       byPath.set(path, file)

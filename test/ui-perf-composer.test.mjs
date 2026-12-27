@@ -9,6 +9,8 @@ import { fileURLToPath } from "node:url"
 import { changesOfSessionCached, createChangesCache, PI_CHANGES_CACHE_MAX } from "../ui/src/components/pi/composer/sessionChanges.ts"
 import { createSendNowLock, queueEditInvalidationOf } from "../ui/src/components/pi/composer/queueGuard.ts"
 import { changesOfSession } from "../ui/src/pi/model/changes.ts"
+import { changesViewOf } from "../ui/src/pi/model/changesView.ts"
+import { diffRowsFromEdit } from "../ui/src/pi/model/diffRows.ts"
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 const read = (p) => fs.readFileSync(path.join(ROOT, p), "utf8")
@@ -119,6 +121,35 @@ describe("M-2: change counts match changesOfSession (incremental cache preserves
     const patchDiff = changesOfSessionCached(after, cache)
     assert.deepEqual(patchDiff, changesOfSession(after))
     assert.notDeepEqual(patchDiff, argsDiff, "switches to patch result once patch arrives")
+  })
+
+  test("a corrected patch with the same length and tool identity replaces prior counts", () => {
+    const cache = createChangesCache()
+    const input = { path: "corrected.txt" }
+    const block = tool("edit", input, { patch: "@@ -1 +1 @@\n-a\n+b" })
+    const corrected = { ...block, patch: "@@ -1 +1 @@\n a\n b" }
+    assert.equal(block.patch.length, corrected.patch.length)
+    const before = changesOfSessionCached([assistant("r", [block])], cache)
+    const after = changesOfSessionCached([assistant("r", [corrected])], cache)
+    assert.equal(before.added, 1)
+    assert.equal(before.removed, 1)
+    assert.equal(after.added, 0)
+    assert.equal(after.removed, 0)
+  })
+
+  test("large writes and unidirectional edits preserve every line without argument spreading", () => {
+    // A 140 kB run of empty lines already exceeds the JS call argument limit.
+    const length = 140_000
+    const content = "\n".repeat(length)
+    const items = [assistant("w", [tool("write", { path: "rows", content })])]
+    assert.equal(call(items).added, length)
+    assert.equal(changesOfSession(items).files[0].rows.length, length)
+    const view = changesViewOf(items)
+    assert.equal(view.files[0].rows.length, length)
+    assert.equal(view.files[0].rows.at(-1).n, length)
+    const deletion = diffRowsFromEdit({ oldText: content, newText: "" }, null)
+    assert.equal(deletion.removed, length)
+    assert.equal(deletion.rows.at(-1).kind, "del")
   })
 
   test("cache cap: exceeding PI_CHANGES_CACHE_MAX clears cache without changing results", () => {

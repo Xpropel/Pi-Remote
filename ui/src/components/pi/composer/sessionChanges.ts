@@ -10,7 +10,7 @@ import type { Block, Item } from "@/relay/transcript"
  * Matches `changesOfSession` in pi/model/changes.ts verbatim (authoritative definition there: only successful edit / write / multi_edit
  * with a path and derivable diff; multiple edits to the same file chain sequentially; block patch takes priority). Adds one cache layer:
  *
- * - Each tool block's diff is cached by **tool call id**, keyed on status + input object identity + patch length + patchTruncated;
+ * - Each tool block's diff is cached by **tool call id**, keyed on status + input object identity + patch content + patchTruncated;
  *   during streaming `items` gets a new reference every 50ms and even blocks on the growing assistant message change, while settled edit signatures stay stable ->
  *   avoids rerunning line-level diff (the old path reran LCS on every historical edit each frame, stalling long sessions).
  * - Bounded cache size: clears completely past PI_CHANGES_CACHE_MAX entries (edit calls per session stay well below that).
@@ -19,7 +19,7 @@ import type { Block, Item } from "@/relay/transcript"
  */
 export type PiChangesCache = {
   /** Tool call id -> diff result for that block */
-  blocks: Map<string, { sig: string; diff: PiDiffRows | null }>
+  blocks: Map<string, { sig: string; patch: unknown; diff: PiDiffRows | null }>
   /** WeakMap assigning stable identity to input objects (same reference = unchanged args) */
   inputs: WeakMap<object, number>
   nextInputId: number
@@ -52,16 +52,15 @@ function inputIdOf(cache: PiChangesCache, input: Record<string, unknown> | null 
   return cache.nextInputId
 }
 
-/** Whether a tool block's diff can change: status, input object ref, patch length (patch arrives once in full on tool end) */
+/** Whether a tool block's diff can change: status, input object ref, patch content and truncation */
 function signatureOf(cache: PiChangesCache, block: Extract<Block, { kind: "tool" }>): string {
-  const patch = typeof block.patch === "string" ? block.patch : ""
-  return `${block.state}\u0000${inputIdOf(cache, block.input)}\u0000${patch.length}\u0000${block.patchTruncated === true ? 1 : 0}`
+  return `${block.state}\u0000${inputIdOf(cache, block.input)}\u0000${block.patchTruncated === true ? 1 : 0}`
 }
 
 function diffOf(cache: PiChangesCache, block: Extract<Block, { kind: "tool" }>): PiDiffRows | null {
   const sig = signatureOf(cache, block)
   const cached = block.id ? cache.blocks.get(block.id) : undefined
-  if (cached && cached.sig === sig) {
+  if (cached && cached.sig === sig && cached.patch === block.patch) {
     cache.hits += 1
     return cached.diff
   }
@@ -69,7 +68,7 @@ function diffOf(cache: PiChangesCache, block: Extract<Block, { kind: "tool" }>):
   const diff = diffRowsFromEdit(block.input, block)
   if (block.id) {
     if (cache.blocks.size >= PI_CHANGES_CACHE_MAX) cache.blocks.clear()
-    cache.blocks.set(block.id, { sig, diff })
+    cache.blocks.set(block.id, { sig, patch: block.patch, diff })
   }
   return diff
 }
@@ -93,7 +92,7 @@ export function changesOfSessionCached(items: readonly Item[] | null | undefined
       const file = byPath.get(path) ?? { path, added: 0, removed: 0, rows: [], edits: 0 }
       file.added += diff.added
       file.removed += diff.removed
-      file.rows.push(...diff.rows)
+      for (const row of diff.rows) file.rows.push(row)
       file.edits++
       if (diff.truncated) file.truncated = true
       byPath.set(path, file)

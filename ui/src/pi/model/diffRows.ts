@@ -20,7 +20,12 @@ function str(v: unknown): string | null {
 }
 
 function count(rows: PiDiffLine[], source: PiDiffRows["source"]): PiDiffRows {
-  return { rows, added: rows.filter((r) => r.kind === "add").length, removed: rows.filter((r) => r.kind === "del").length, source }
+  let added = 0, removed = 0
+  for (const row of rows) {
+    if (row.kind === "add") added++
+    if (row.kind === "del") removed++
+  }
+  return { rows, added, removed, source }
 }
 
 /** Unified diff text -> rows (skips file headers and "\ No newline"); returns null when no hunks exist */
@@ -65,18 +70,31 @@ function splitLines(text: string): string[] {
 function lineDiff(before: string, after: string): PiDiffLine[] {
   const a = splitLines(before)
   const b = splitLines(after)
-  if ((a.length + 1) * (b.length + 1) > LCS_CELLS) {
-    return [...a.map((text) => ({ kind: "del" as const, n: null, text })), ...b.map((text) => ({ kind: "add" as const, n: null, text }))]
-  }
-  const L: number[][] = Array.from({ length: a.length + 1 }, () => new Array<number>(b.length + 1).fill(0))
-  for (let i = a.length - 1; i >= 0; i--) for (let j = b.length - 1; j >= 0; j--) L[i][j] = a[i] === b[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1])
   const rows: PiDiffLine[] = []
-  let dels: PiDiffLine[] = []
-  let adds: PiDiffLine[] = []
+  const width = b.length + 1
+  const cells = (a.length + 1) * width
+  if (!a.length || !b.length || cells > LCS_CELLS) {
+    for (const text of a) rows.push({ kind: "del", n: null, text })
+    for (const text of b) rows.push({ kind: "add", n: null, text })
+    return rows
+  }
+  // The shorter input has fewer than 500 lines under the cell cap.
+  // A contiguous table also keeps highly asymmetric edits inexpensive.
+  const lengths = new Uint16Array(cells)
+  for (let i = a.length - 1; i >= 0; i--) {
+    for (let j = b.length - 1; j >= 0; j--) {
+      const at = i * width + j
+      lengths[at] = a[i] === b[j]
+        ? lengths[at + width + 1] + 1
+        : Math.max(lengths[at + width], lengths[at + 1])
+    }
+  }
+  // Deletions precede additions between common lines. Large edits
+  // may exceed the JS argument limit even when the input fits in memory.
+  const adds: PiDiffLine[] = []
   const flush = () => {
-    rows.push(...dels, ...adds)
-    dels = []
-    adds = []
+    for (const line of adds) rows.push(line)
+    adds.length = 0
   }
   let i = 0
   let j = 0
@@ -86,8 +104,8 @@ function lineDiff(before: string, after: string): PiDiffLine[] {
       rows.push({ kind: "context", n: null, text: a[i] })
       i++
       j++
-    } else if (j >= b.length || (i < a.length && L[i + 1][j] >= L[i][j + 1])) {
-      dels.push({ kind: "del", n: null, text: a[i++] })
+    } else if (j >= b.length || (i < a.length && lengths[(i + 1) * width + j] >= lengths[i * width + j + 1])) {
+      rows.push({ kind: "del", n: null, text: a[i++] })
     } else {
       adds.push({ kind: "add", n: null, text: b[j++] })
     }

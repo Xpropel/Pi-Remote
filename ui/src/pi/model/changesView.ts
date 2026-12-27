@@ -104,7 +104,7 @@ export function changesViewOf(items: readonly Item[] | null | undefined): PiChan
     const rows: PiPaneDiffRow[] = []
     parts.forEach((part, k) => {
       if (k > 0) rows.push({ kind: "fold", count: 0, label: tpl`Edit #${k + 1}`, variant: "plain" })
-      rows.push(...foldRowsOf(part))
+      for (const row of foldRowsOf(part)) rows.push(row)
     })
     return {
       path: f.path,
