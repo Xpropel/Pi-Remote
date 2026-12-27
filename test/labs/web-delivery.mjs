@@ -42,21 +42,49 @@ async function sample(url, mode) {
     })
     await page.addInitScript(() => {
       window.addEventListener("pi-boot-ready", () => performance.mark("pi-ready"))
+      // Locator polling can wake hundreds of milliseconds after an input
+      // becomes visible. Sample the first pair of visible frames in the
+      // browser itself. The locator below independently checks its label.
+      const observer = new MutationObserver(() => {
+        if (!document.querySelector('input[type="password"]')) return
+        observer.disconnect()
+        let previous
+        function frame() {
+          const field = document.querySelector('input[type="password"]')
+          const rect = field?.getBoundingClientRect()
+          const visible = rect?.width && rect.height && rect.top < innerHeight && rect.bottom > 0 &&
+            rect.left < innerWidth && rect.right > 0 && field.checkVisibility({ opacityProperty: true, visibilityProperty: true })
+          if (visible && previous === field) {
+            window.measuredLogin = field
+            performance.mark("pi-visible")
+            return
+          }
+          previous = visible ? field : null
+          requestAnimationFrame(frame)
+        }
+        requestAnimationFrame(frame)
+      })
+      observer.observe(document, { childList: true, subtree: true })
     })
     await page.goto(url + "/?" + mode + "=1", { waitUntil: "domcontentloaded" })
-    await page.getByLabel(mode === "team" ? "Member login key" : "Viewer token", { exact: true }).waitFor()
+    const field = page.getByLabel(mode === "team" ? "Member login key" : "Viewer token", { exact: true })
+    await field.waitFor()
     const result = await page.evaluate(async () => {
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      const observed = Math.round(performance.now())
       const assets = [...performance.getEntriesByType("navigation"), ...performance.getEntriesByType("resource")]
         .filter(entry => /(\.(js|css)$|^\/$)/.test(new URL(entry.name).pathname))
       return {
         ready: Math.round(performance.getEntriesByName("pi-ready")[0].startTime),
-        visible: Math.round(performance.now()),
+        visible: Math.round(performance.getEntriesByName("pi-visible")[0]?.startTime ?? -1),
+        observed,
         raw: assets.reduce((sum, entry) => sum + entry.decodedBodySize, 0),
         wire: assets.reduce((sum, entry) => sum + entry.encodedBodySize, 0),
         files: assets.length,
       }
     })
+    assert.equal(await field.evaluate(el => window.measuredLogin === el), true)
+    assert.ok(result.visible > 0 && result.visible <= result.observed)
     assert.deepEqual(errors, [])
     assert.ok(result.wire > 0 && result.raw >= result.wire)
     return { ...result, coding }
