@@ -9,22 +9,36 @@ type Patch<T> = { upsert: T[]; removed: string[]; order?: string[] }
 
 function patch<T>(rows: T[], changes: Patch<T> | undefined, key: (row: T) => string): T[] | null {
   if (!changes) return rows
-  const next = new Map(rows.map(row => [key(row), row]))
+  const { upsert, removed, order } = changes
+  // A single room or device changes more often than the whole list.
+  // Copy only its array, retaining all untouched rows and their order.
+  if (!order && upsert.length + removed.length <= 1) {
+    if (!upsert.length && !removed.length) return rows
+    const id = removed.length ? removed[0] : key(upsert[0])
+    const at = rows.findIndex(row => key(row) === id)
+    if (removed.length && at === -1) return null
+    const result = rows.slice()
+    if (removed.length) result.splice(at, 1)
+    else result[at === -1 ? rows.length : at] = upsert[0]
+    return result
+  }
+  const next = new Map<string, T>()
+  for (const row of rows) next.set(key(row), row)
   const touched = new Set<string>()
-  for (const id of changes.removed) {
+  for (const id of removed) {
     if (!next.delete(id)) return null
     touched.add(id)
   }
-  for (const row of changes.upsert) {
+  for (const row of upsert) {
     const id = key(row)
     if (touched.has(id)) return null
     touched.add(id)
     next.set(id, row)
   }
-  if (!changes.order) return [...next.values()]
-  if (changes.order.length !== next.size) return null
+  if (!order) return [...next.values()]
+  if (order.length !== next.size) return null
   const ordered: T[] = []
-  for (const id of changes.order) {
+  for (const id of order) {
     const row = next.get(id)
     if (row === undefined) return null
     ordered.push(row)
@@ -33,14 +47,24 @@ function patch<T>(rows: T[], changes: Patch<T> | undefined, key: (row: T) => str
   return ordered
 }
 
+function scoped(rooms: RosterData["rooms"] | undefined, devices: RosterData["devices"] | undefined, accountId: string) {
+  return (!rooms || rooms.every(row => row.accountId === accountId)) &&
+    (!devices || devices.every(row => !("accountId" in row) || row.accountId === accountId))
+}
+
+function unique<T>(rows: readonly T[], key: (row: T) => string) {
+  const ids = new Set<string>()
+  for (const row of rows) ids.add(key(row))
+  return ids.size === rows.length
+}
+
+function consistent({ rooms, devices, inbox }: RosterData, accountId: string) {
+  return scoped(rooms, devices, accountId) && unique(rooms, row => row.id) &&
+    unique(devices, row => row.id) && unique(inbox, row => row.key)
+}
+
 export function validRoster(data: unknown, accountId: string): data is RosterData {
-  if (!isRosterData(data)) return false
-  const { rooms, devices, inbox } = data
-  return rooms.every(row => row.accountId === accountId) &&
-    devices.every(row => !("accountId" in row) || row.accountId === accountId) &&
-    new Set(rooms.map(row => row.id)).size === rooms.length &&
-    new Set(devices.map(row => row.id)).size === devices.length &&
-    new Set(inbox.map(row => row.key)).size === inbox.length
+  return isRosterData(data) && consistent(data, accountId)
 }
 
 /** Every collection refers to the same base. A bad order or unknown
@@ -72,7 +96,7 @@ export class RosterSync {
   private accountId = ""
   private base?: RosterData
   private request?: AbortController
-  private retry?: ReturnType<typeof setTimeout>
+  private retry?: { timer: ReturnType<typeof setTimeout> }
   private attempts = 0
   private latest = 0
   private readonly denied = new Map<string, string | undefined>()
@@ -86,6 +110,7 @@ export class RosterSync {
 
   seed(roster: RosterData, accountId: string) {
     this.dispose()
+    if (!validRoster(roster, accountId)) return this.stalled()
     this.accountId = accountId
     this.base = roster
     this.latest = roster.rosterRev
@@ -95,7 +120,12 @@ export class RosterSync {
     if (!this.base) return false
     if (frame.type === "pong") {
       if (typeof frame.rosterRev === "number" && Number.isSafeInteger(frame.rosterRev) &&
-          frame.rosterRev > this.base.rosterRev) this.refresh()
+          frame.rosterRev > this.base.rosterRev) {
+        // A repair already in flight can be older than this heartbeat.
+        // Keep the highest advertised revision, even across delayed pongs.
+        this.latest = Math.max(this.latest, frame.rosterRev)
+        this.refresh()
+      }
       return false
     }
     if (frame.type !== "update") return false
@@ -111,7 +141,13 @@ export class RosterSync {
     const update = frame.data
     if (update.rosterRev <= this.base.rosterRev) return true
     this.latest = Math.max(this.latest, update.rosterRev)
-    const next = applyRosterUpdate(this.base, update)
+    // isUpdateFrame checked every incoming row. Our verified base owns
+    // the others. patch rejects repeated keys, invalid removes and orders.
+    // A full snapshot still needs all three uniqueness checks.
+    const belongs = update.kind === "snapshot"
+      ? consistent(update, this.accountId)
+      : scoped(update.rooms?.upsert, update.devices?.upsert, this.accountId)
+    const next = belongs && applyRosterUpdate(this.base, update)
     if (!next || !this.commit(next)) this.refresh()
     return true
   }
@@ -170,7 +206,7 @@ export class RosterSync {
   }
 
   private commit(next: RosterData) {
-    if (!this.base || next.rosterRev < this.latest || !validRoster(next, this.accountId)) return false
+    if (!this.base || next.rosterRev < this.latest) return false
     this.cancel()
     this.latest = next.rosterRev
     this.base = next
@@ -195,18 +231,20 @@ export class RosterSync {
         this.stalled()
         return
       }
-      this.retry = setTimeout(() => {
+      const retry = { timer: setTimeout(() => {
+        if (this.retry !== retry) return
         this.retry = undefined
         this.refresh()
-      }, this.attempts === 1 ? 300 : 1200)
+      }, this.attempts === 1 ? 300 : 1200) }
+      this.retry = retry
     }
     void this.query("roster.get", {}, { signal: request.signal }).then(roster => {
-      if (this.request === request && !this.commit(roster)) failed()
+      if (this.request === request && (!validRoster(roster, this.accountId) || !this.commit(roster))) failed()
     }, failed)
   }
 
   private cancel() {
-    clearTimeout(this.retry)
+    if (this.retry) clearTimeout(this.retry.timer)
     this.retry = undefined
     this.request?.abort()
     this.request = undefined

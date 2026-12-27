@@ -238,3 +238,110 @@ test("an overdue repair cannot supersede a newer snapshot and cancellation relea
   sync.dispose()
   assert.equal(requests[1].options.signal.aborted, true)
 })
+
+test("a later pong invalidates an older roster repair even without another push", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const replies = [], applied = []
+  const sync = new RosterSync(() => new Promise(resolve => replies.push(resolve)),
+    state => applied.push(state.rosterRev), assert.fail)
+  t.after(() => sync.dispose())
+  sync.seed({ ...initial(), rosterRev: 1 }, "admin")
+  sync.receive({ type: "pong", rosterRev: 3 })
+  sync.receive({ type: "pong", rosterRev: 8 })
+  sync.receive({ type: "pong", rosterRev: 5 })
+  assert.equal(replies.length, 1)
+  replies[0]({ ...initial(), rosterRev: 4 })
+  await nextTurn()
+  assert.deepEqual(applied, [], "revision four cannot close a known gap to eight")
+  t.mock.timers.tick(300)
+  assert.equal(replies.length, 2)
+  replies[1]({ ...initial(), rosterRev: 8 })
+  await nextTurn()
+  assert.deepEqual(applied, [8])
+  sync.receive({ type: "pong", rosterRev: 8 })
+  assert.equal(replies.length, 2)
+})
+
+test("a one-row roster update retains the rest of its already-checked base", () => {
+  let reads = 0
+  const base = { ...initial(), rosterRev: 12 }
+  base.rooms[15] = { ...base.rooms[15], get busy() { reads++; return false } }
+  const applied = []
+  const sync = new RosterSync(assert.fail, state => applied.push(state), assert.fail)
+  sync.seed(base, "admin")
+  reads = 0
+  const next = (n, patch) => sync.receive(update({ kind: "changes", rosterRev: n, baseRev: n - 1, ...patch }))
+  next(13, { rooms: { upsert: [{ ...room("r1"), busy: true }], removed: [] } })
+  next(14, { devices: { upsert: [{ id: "pc", online: false }], removed: [] } })
+  next(15, { rooms: { upsert: [], removed: [] }, cleanupPending: true })
+  assert.equal(applied.length, 3)
+  assert.equal(reads, 0, "no redundant schema walk over unchanged sessions")
+  assert.notEqual(applied[0].rooms, base.rooms)
+  assert.equal(applied[0].rooms[1].busy, true)
+  assert.equal(base.rooms[1].busy, false)
+  assert.equal(applied[0].rooms[15], base.rooms[15])
+  assert.equal(applied[2].rooms, applied[0].rooms)
+  assert.equal(applied[2].inbox, base.inbox)
+  const appended = { ...room("extra"), online: false }
+  next(16, { rooms: { upsert: [appended], removed: [] } })
+  next(17, { rooms: { upsert: [], removed: ["r1"] } })
+  assert.equal(applied[3].rooms.length, 21)
+  assert.equal(applied[4].rooms.at(-1), appended)
+  assert.equal(applied[4].rooms[1].id, "r2")
+  sync.dispose()
+})
+
+test("foreign and duplicate rows cannot enter a roster through a snapshot or a single-row change", async () => {
+  const base = { ...initial(), rosterRev: 1 }
+  const snapshot = { ...base, kind: "snapshot", rosterRev: 2 }
+  for (const payload of [
+    { ...snapshot, devices: [{ ...base.devices[0], accountId: "other" }] },
+    { ...snapshot, rooms: [base.rooms[0], base.rooms[0]] },
+    { ...snapshot, inbox: [...base.inbox, ...base.inbox] },
+    { ...snapshot, devices: [...base.devices, ...base.devices] },
+    { kind: "changes", baseRev: 1, rosterRev: 2, devices: {
+      removed: [], upsert: [{ ...base.devices[0], accountId: "other" }],
+    } },
+    { kind: "changes", baseRev: 1, rosterRev: 2, rooms: {
+      removed: [], upsert: [{ ...base.rooms[0], accountId: "other" }],
+    } },
+  ]) {
+    const applied = []
+    const sync = new RosterSync(async () => ({ ...base, rosterRev: 3 }), state => applied.push(state), assert.fail)
+    sync.seed(base, "admin")
+    sync.receive(update(payload))
+    assert.deepEqual(applied, [])
+    await nextTurn()
+    assert.deepEqual(applied.map(state => state.rosterRev), [3])
+    sync.dispose()
+  }
+})
+
+test("a queued repair timer from an earlier login cannot run against a replacement roster", async t => {
+  const callbacks = []
+  t.mock.method(globalThis, "setTimeout", fn => { callbacks.push(fn); return 1 })
+  t.mock.method(globalThis, "clearTimeout", () => {})
+  const applied = [], requests = []
+  const sync = new RosterSync(async () => {
+    requests.push(true)
+    if (requests.length < 3) throw new Error("temporary failure")
+    return { ...initial(), rosterRev: 9 }
+  }, row => applied.push(row.rosterRev), assert.fail)
+  t.after(() => sync.dispose())
+  sync.seed({ ...initial(), rosterRev: 1 }, "admin")
+  sync.refresh()
+  await nextTurn()
+  assert.equal(callbacks.length, 1)
+  sync.seed({ ...initial(), rosterRev: 7 }, "admin")
+  sync.refresh()
+  await nextTurn()
+  assert.equal(callbacks.length, 2)
+  callbacks[0]()
+  await nextTurn()
+  assert.equal(requests.length, 2)
+  assert.deepEqual(applied, [])
+  callbacks[1]()
+  await nextTurn()
+  assert.equal(requests.length, 3)
+  assert.deepEqual(applied, [9])
+})
