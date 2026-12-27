@@ -19,7 +19,7 @@ import { MobileIdentitySection } from "./pages/IdentitySection.tsx"
 import { useSettingsDialogFocus } from "../dialogFocus.ts"
 import { SettingsProvider } from "../SettingsContext.tsx"
 import { useSettingsLocalState } from "../useSettingsLocalState.ts"
-import { getRememberedMobileSettingsPage, rememberMobileSettingsPage as setRememberedMobileSettingsPage } from "../rememberPage.ts"
+import { getRememberedMobileSettingsPage, rememberMobileSettingsPage } from "../rememberPage.ts"
 import {
   settingsThemeOf,
   type SettingsActions,
@@ -112,23 +112,9 @@ export interface MobileSettingsPageProps {
   onExit?: () => void
 }
 
-/**
- * Last active mobile settings page, kept at module level for the same
- * reason as the desktop SettingsPage (F1): a remount restores it instead
- * of resetting to the index. An explicit `page` / `initialPage` still wins.
- */
-let lastMobileSettingsPage: MobileSettingsPageId | null = null
-
-/** Preselect the page the mobile settings shell opens on next (the
- *  deep-link counterpart of the desktop rememberSettingsPage). */
-export function rememberMobileSettingsPage(page: MobileSettingsPageId): void {
-  lastMobileSettingsPage = mobilePageIdOf(page)
-  setRememberedMobileSettingsPage(lastMobileSettingsPage)
-}
-
 export function MobileSettingsPage({ p, theme, page, initialPage, onPageChange, onExit, identityOnly }: MobileSettingsPageProps) {
   const [innerPage, setInnerPage] = useState<MobileSettingsPageId>(() =>
-    mobilePageIdOf(page ?? initialPage ?? getRememberedMobileSettingsPage() ?? lastMobileSettingsPage ?? "index"),
+    mobilePageIdOf(page ?? initialPage ?? getRememberedMobileSettingsPage() ?? "index"),
   )
   const [previewTheme, setPreviewTheme] = useState<SettingsThemePref | null>(null)
   const [indexQuery, setIndexQuery] = useState("")
@@ -162,8 +148,7 @@ export function MobileSettingsPage({ p, theme, page, initialPage, onPageChange, 
   const navigate = useCallback(
     (next: MobileSettingsPageId) => {
       // Remember the page so a remount restores it (F1).
-      lastMobileSettingsPage = next
-      setRememberedMobileSettingsPage(next)
+      rememberMobileSettingsPage(next)
       if (page === undefined) setInnerPage(next)
       onPageChange?.(next)
     },

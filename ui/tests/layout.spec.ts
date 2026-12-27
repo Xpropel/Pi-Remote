@@ -257,3 +257,29 @@ test("tabletop shortcuts preserve terminal control sequences and slash commands"
     "right=\u001b[C", "enter=\r", "/status", "/compact", "/diff", "/model",
   ])
 })
+
+for (const platform of ["phone", "desktop"]) {
+  test(platform + " settings preserve navigation and respect explicit or linked destinations on remount", async ({ page }) => {
+    const phone = platform === "phone"
+    if (phone) await page.setViewportSize({ width: 390, height: 844 })
+    const errors: string[] = []
+    page.on("pageerror", error => errors.push(error.message))
+    await page.goto("http://127.0.0.1/?settings-" + platform)
+    const shell = page.locator("[data-pi-settings]")
+    const active = (name: string) => expect(shell).toHaveAttribute("data-pi-settings-page", name)
+    await active(phone ? "index" : "general")
+    const target = phone ? "interaction" : "notifications"
+    if (phone) await shell.getByRole("button", { name: /Interaction/ }).click()
+    else await shell.locator('[data-settings-page-id="notifications"]').click()
+    await active(target)
+    for (const [action, destination] of [
+      ["default", target], ["controlled", "shortcuts"], ["initial", "appearance"],
+      ["default", target], ["link", "privacy"], ["default", "privacy"],
+    ]) {
+      // The host remounts the modal. Its own controls are behind the active overlay.
+      await page.evaluate(id => document.getElementById(id)!.click(), action)
+      await active(destination)
+    }
+    expect(errors).toEqual([])
+  })
+}

@@ -100,9 +100,19 @@ test("F3: the new-session page snapshots known rooms so a room switch cannot ste
 
 /* ------------------------------------------------------------------ F1 -- */
 
-test("F1: settings pages remember the current tab across shell remounts", () => {
-  assert.match(read("ui/src/pi/settings/SettingsPage.tsx"), /lastSettingsPage/)
-  assert.match(read("ui/src/pi/settings/mobile/MobileSettingsPage.tsx"), /lastMobileSettingsPage/)
+test("F1: settings pages remember their own tab across shell remounts", async () => {
+  const pages = await import("../ui/src/pi/settings/rememberPage.ts")
+  pages.rememberSettingsPage("privacy")
+  pages.rememberMobileSettingsPage("interaction")
+  assert.equal(pages.getRememberedSettingsPage(), "privacy")
+  assert.equal(pages.getRememberedMobileSettingsPage(), "interaction")
+  pages.rememberMobileSettingsPage("unknown")
+  assert.equal(pages.getRememberedMobileSettingsPage(), "index")
+  assert.equal(pages.getRememberedSettingsPage(), "privacy")
+  assert.match(read("ui/src/pi/settings/SettingsPage.tsx"), /rememberSettingsPage\(next\)/)
+  const mobile = read("ui/src/pi/settings/mobile/MobileSettingsPage.tsx")
+  assert.match(mobile, /rememberMobileSettingsPage\(next\)/)
+  assert.ok(mobile.includes('page ?? initialPage ?? getRememberedMobileSettingsPage() ?? "index"'))
 })
 
 /* ------------------------------------------------------------------ F4 -- */

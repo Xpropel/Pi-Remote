@@ -15,7 +15,11 @@ import { UnifiedSidebar } from "../src/pi/sidebar/UnifiedSidebar"
 import type { PiSidebarActions, PiSidebarData } from "../src/pi/sidebar/types"
 import { MobileDrawerNav } from "../src/pi/mobile/MobileDrawerNav"
 import { MobileListHome } from "../src/pi/mobile/MobileListHome"
+import { SettingsPage } from "../src/pi/settings/SettingsPage"
+import { MobileSettingsPage } from "../src/pi/settings/mobile/MobileSettingsPage"
+import { rememberSettingsPage, rememberMobileSettingsPage } from "../src/pi/settings/rememberPage"
 import { SettingsColorDots, SettingsHoverTitle } from "../src/pi/settings/ui"
+import { usePiUiState } from "../src/pi/hooks/usePiUiState"
 import { useDualPaneDrawer } from "../src/pi/hooks/useSidebarDrawer"
 import { PiHeadlessRoot, usePiFrame, usePiRootGeometry } from "../src/pi/headless"
 import { TabletTabletopDock } from "../src/pi/tablet/TabletTabletopDock"
@@ -90,6 +94,31 @@ function KitSamples() {
   </>
 }
 
+function SettingsNavigation() {
+  const [visit, mount] = useState({ id: 1, choice: "default" })
+  const phone = view === "settings-phone"
+  const [ui, act] = usePiUiState({ seed: { view: "settings" }, persist: false })
+  const [relay] = useState(() => makeFakeRelay({}))
+  const p: PiContainerProps = { relay, ui, act, variant: phone ? "phone" : "desktop", keyboardOpen: false }
+  const props = {
+    p,
+    initialPage: visit.choice === "initial" || visit.choice === "controlled" ? "appearance" : undefined,
+    page: visit.choice === "controlled" ? "shortcuts" : undefined,
+  } as const
+  const revisit = (choice: string) => {
+    if (choice === "link") {
+      rememberMobileSettingsPage("privacy")
+      rememberSettingsPage("privacy")
+    }
+    mount({ choice, id: visit.id + 1 })
+  }
+  return <>
+    {["default", "initial", "controlled", "link"].map(choice =>
+      <button key={choice} id={choice} onClick={() => revisit(choice)}>{choice}</button>)}
+    {phone ? <MobileSettingsPage key={visit.id} {...props} /> : <SettingsPage key={visit.id} {...props} />}
+  </>
+}
+
 function Preferences() {
   const [enabled, enable] = useState(true)
   const [value, select] = useState("blue")
@@ -142,6 +171,7 @@ export function Layout() {
     {view === "head" && <SessionTitle />}
     {view === "kit" && <KitSamples />}
     {view === "settings" && <Preferences />}
+    {view.startsWith("settings-") && <SettingsNavigation />}
     {view === "dual" && <DualControls />}
     {view === "sidebar" && open && <UnifiedSidebar data={data} actions={actions} />}
     {view === "list" && <MobileListHome {...nav} mode="list" />}

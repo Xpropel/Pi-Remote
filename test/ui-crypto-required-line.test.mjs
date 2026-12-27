@@ -41,11 +41,15 @@ test("TranscriptContainer wiring: crypto-required line does not depend on pendin
 test("TranscriptContainer wiring: enable-identity action preselects devices page then opens settings", () => {
   assert.ok(container.includes('l.action === "enable-identity"'))
   assert.ok(container.includes('rememberSettingsPage("devices")'))
+  assert.ok(container.includes('rememberMobileSettingsPage("devices")'))
   assert.ok(container.includes("act.openSettings()"))
 })
 
-test("SettingsPage wiring: rememberSettingsPage saves the page tab and uses it as initial page on mount", () => {
-  assert.ok(settingsPage.includes("export function rememberSettingsPage(page: SettingsPageId): void"))
-  assert.ok(settingsPage.includes("lastSettingsPage = settingsPageIdOf(page)"))
-  assert.ok(settingsPage.includes("lastSettingsPage ?? \"general\""))
+test("SettingsPage consumes the validated devices deep link after explicit page choices", async () => {
+  const pages = await import("../ui/src/pi/settings/rememberPage.ts")
+  pages.rememberSettingsPage("devices")
+  assert.equal(pages.getRememberedSettingsPage(), "devices")
+  assert.ok(settingsPage.includes('page ?? initialPage ?? getRememberedSettingsPage() ?? "general"'))
+  pages.rememberSettingsPage("interaction")
+  assert.equal(pages.getRememberedSettingsPage(), "general")
 })

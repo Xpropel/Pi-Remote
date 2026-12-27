@@ -20,7 +20,7 @@ import { useSettingsDialogFocus } from "./dialogFocus"
 import { SettingsProvider } from "./SettingsContext"
 import { useSettings } from "./useSettings"
 import { useSettingsLocalState } from "./useSettingsLocalState"
-import { getRememberedSettingsPage, rememberSettingsPage as setRememberedSettingsPage } from "./rememberPage"
+import { getRememberedSettingsPage, rememberSettingsPage } from "./rememberPage"
 import { settingsPiRestartBannerOf } from "./pages/settingsPiRestart.ts"
 import { settingsPiUpdateRowOf } from "./pages/settingsPiUpdate.ts"
 import { SettingsPiRestartDialog, SettingsPiUpdateDialog } from "./pages/SettingsPiDialogs.tsx"
@@ -96,28 +96,9 @@ export interface SettingsPageProps {
   onBack?: () => void
 }
 
-/**
- * Last active settings tab, kept at module level so a remount of this page
- * restores it instead of bouncing back to "general" (F1). An explicit
- * `page` / `initialPage` from a host still wins over the remembered tab.
- */
-let lastSettingsPage: SettingsPageId | null = null
-
-/**
- * Deep-link entry for other surfaces: preselect the tab the settings
- * page opens on at its next mount (e.g. the encrypted-room guidance in
- * the transcript jumps straight to the devices tab, where the viewer
- * identity is enabled). It only seeds the initial tab -- once the page
- * is open, the user's own navigation takes over as usual.
- */
-export function rememberSettingsPage(page: SettingsPageId): void {
-  lastSettingsPage = settingsPageIdOf(page)
-  setRememberedSettingsPage(lastSettingsPage)
-}
-
 export function SettingsPage({ p, theme, page, initialPage, onPageChange, onBack, identityOnly }: SettingsPageProps) {
   const [innerPage, setInnerPage] = useState<SettingsPageId>(() =>
-    settingsPageIdOf(page ?? initialPage ?? getRememberedSettingsPage() ?? lastSettingsPage ?? "general"),
+    settingsPageIdOf(page ?? initialPage ?? getRememberedSettingsPage() ?? "general"),
   )
   const [documentTheme] = useState<SettingsTheme>(themeFromDocument)
   const [navQuery, setNavQuery] = useState("")
@@ -140,8 +121,7 @@ export function SettingsPage({ p, theme, page, initialPage, onPageChange, onBack
   const setPage = useCallback(
     (next: SettingsPageId) => {
       // Remember every tab the user lands on so a remount restores it.
-      lastSettingsPage = next
-      setRememberedSettingsPage(next)
+      rememberSettingsPage(next)
       if (page === undefined) setInnerPage(next)
       onPageChange?.(next)
     },

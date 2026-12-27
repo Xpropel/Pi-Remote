@@ -1,6 +1,8 @@
 import { settingsPageIdOf, type SettingsPageId } from "./types.ts"
 import { mobilePageIdOf, type MobileSettingsPageId } from "./mobile/types.ts"
 
+// A deep link and the shell's own navigation seed the same next mount.
+// Desktop and phone have different destinations and keep independent histories.
 let lastSettingsPage: SettingsPageId | null = null
 let lastMobileSettingsPage: MobileSettingsPageId | null = null
 
