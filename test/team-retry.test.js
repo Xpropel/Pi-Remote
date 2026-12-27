@@ -5,6 +5,7 @@ const assert = require("node:assert/strict");
 const { randomUUID } = require("node:crypto");
 const { fixture, service } = require("./helpers/team");
 const { openTeam } = require("../team/database");
+const { TeamStore } = require("../team/jobs");
 const { limits } = require("../team/protocol/models.mjs");
 
 const path = thread => "threads/" + thread.id + "/tasks";
@@ -48,6 +49,36 @@ async function approval(t, profile) {
   };
   return { f, p, thread, reviewer, reject };
 }
+
+test("team decisions and receipt replays read only metadata after the full prompt check", async t => {
+  const { f, thread, reviewer } = await approval(t);
+  const job = await f.owner.submit(thread.id, { message: "📝".repeat(limits.promptBytes / 4) });
+  const { reviewId } = await reviewer.call("tasks/" + job.id + "/prompt?revision=1");
+  const decision = {
+    action: "reject", projectRevision: 1, taskRevision: job.revision, operationId: randomUUID(),
+    reviewId, rejectionReason: "Private feedback",
+  };
+  await f.app.close();
+  const db = openTeam(f.dir);
+  try {
+    const store = new TeamStore(db);
+    const author = store.session(store.login({ key: f.owner.key }).session);
+    const actor = store.session(store.login({ key: reviewer.key }).session);
+    const reads = t.mock.method(db, "one");
+    const rejected = store.decide(actor, job.id, decision);
+    assert.deepEqual(store.decide(actor, job.id, decision), rejected);
+    assert.throws(() => store.decide(actor, job.id, { ...decision, rejectionReason: "Different" }), { code: "conflict" });
+    store.decide(author, job.id, {
+      action: "dismiss", projectRevision: 1, taskRevision: rejected.revision, operationId: randomUUID(),
+    });
+    assert.deepEqual(store.decide(actor, job.id, decision), rejected);
+    let bytes = 0;
+    for (const { result } of reads.mock.calls) {
+      bytes += Buffer.byteLength(result?.prompt ?? "") + Buffer.byteLength(result?.rejection_reason ?? "");
+    }
+    assert.equal(bytes, 0);
+  } finally { db.close(); }
+});
 
 test("a revision requires new approval and replays its own receipt after restart without repeating the original schedule", async t => {
   const profile = fixture(t);

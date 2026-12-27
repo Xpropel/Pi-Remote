@@ -284,7 +284,10 @@ class TeamStore extends Projects {
     // checks after dismissal removes the plaintext.
     const fingerprint = rejection ? digest(rejection) : null;
     return this.db.write(() => {
-      const job = this.db.one("SELECT * FROM jobs WHERE id=?", id);
+      // Fresh decisions and lost-receipt retries need the revision and
+      // review marker, never another copy of the prompt or feedback.
+      const job = this.db.one(`SELECT member,member_rev,project,project_rev,thread,state,due,revision,review_id
+        FROM jobs WHERE id=?`, id);
       check(job, "missing", 404);
       if (own) check(job.member === actor.id && job.member_rev === actor.revision, "missing", 404);
       const { project } = this.thread(actor, job.thread, own ? (job.due ? "schedule" : "prompt") : "approve");
