@@ -6,7 +6,7 @@ const { log } = require("./util");
 const { readMetadata, writeMetadata, removedEntries } = require("./metadata");
 const { prepareHandoff } = require("./scheduleHandoff");
 const {
-  SCHEDULE_CONFIRM_MS, SAVE_ERROR, newScheduleId, scheduleCid, matchesTarget,
+  SCHEDULE_CONFIRM_MS, SAVE_ERROR, UNCONFIRMED, markFailed, newScheduleId, scheduleCid, matchesTarget,
   pastRetention, awaitingReceipt, decodeTable, persistOf, wireOf,
 } = require("./scheduleRecord");
 
@@ -119,12 +119,21 @@ class ScheduleStore {
         bucket.set(entry.id, entry);
         continue;
       }
+      // A stop, reset or host receipt can arrive before the first tick.
+      // Publish a possibly sent run as uncertain immediately, never as
+      // an armed job that could be canceled or dispatched again.
+      if (entry._interrupted) {
+        delete entry._interrupted;
+        markFailed(entry, UNCONFIRMED, entry.firedCount + 1);
+        entry.stateAt = now;
+        pending = true;
+      }
       // The relay can finish reading this table after a device has already
       // returned. A past heartbeat still belongs to the offline interval.
       if (entry.kind === "every" && entry.state === "armed" && !entry.deliveryPending && entry.nextAt < now) {
         entry._missedOffline = true;
       }
-      if (entry.deviceId && (entry._interrupted || entry.deliveryPending || entry._unconfirmedFire)) {
+      if (entry.deviceId && (entry.deliveryPending || entry._unconfirmedFire)) {
         // A task may have been created many hours before the interrupted
         // run. Count read retries from recovery, not from creation.
         entry._checkReceiptUntil = now + SCHEDULE_CONFIRM_MS;
@@ -163,7 +172,7 @@ class ScheduleStore {
       if (entry.firedCount && entry._canceledFire === entry.firedCount) record.lastCanceled = true;
       if (entry.firedCount && entry._confirmedFire === entry.firedCount) record.lastConfirmed = true;
       if (entry._firing?.handoff) record.handoff = entry._firing.handoff;
-      if (entry._firing || entry._interrupted) record.inFlight = true;
+      if (entry._firing) record.inFlight = true;
       return record;
     }) };
     try {

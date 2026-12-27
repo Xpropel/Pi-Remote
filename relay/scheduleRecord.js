@@ -75,7 +75,17 @@ function pastRetention(entry, now) {
 }
 
 function awaitingReceipt(entry) {
-  return !!(entry.deliveryPending || entry._unconfirmedFire || entry._interrupted || entry._cancelPending);
+  return !!(entry.deliveryPending || entry._unconfirmedFire || entry._cancelPending);
+}
+
+function markFailed(entry, errorText, unconfirmedFire = 0) {
+  if (unconfirmedFire) entry._unconfirmedFire = unconfirmedFire;
+  else delete entry._unconfirmedFire;
+  entry.state = "failed";
+  entry.retireReason = "delivery_failed";
+  delete entry.deliveryPending;
+  if (errorText) entry.lastError = String(errorText).slice(0, 300);
+  entry._firing = null;
 }
 
 function sameRequest(previous, fields) {
@@ -324,6 +334,6 @@ module.exports = {
   SCHEDULE_RETAIN_MS, SCHEDULE_ROOM_ARMED_MAX, SCHEDULE_ACCOUNT_ARMED_MAX, SCHEDULE_CONFIRM_MS,
   SCHEDULE_TEXT_MAX_BYTES, SCHEDULE_TEXT_PREVIEW_CHARS, SAVE_ERROR, CANCEL_ERROR, UNCONFIRMED,
   validateScheduleInput, cleanEntry, wireOf, scheduleCid, parseScheduleCid,
-  sameRequest, matchesTarget, awaitingReceipt,
+  sameRequest, matchesTarget, awaitingReceipt, markFailed,
   newScheduleId, pastRetention, decodeTable, persistOf,
 };

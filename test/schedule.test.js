@@ -625,6 +625,76 @@ test("final schedule receipts time out without replay and can still reconcile a 
   assert.equal(w.deliveries.length,1);
 });
 
+test("a stop or room reset before the first tick cannot cancel an interrupted run or corrupt its account", t => {
+  const w = makeWorld();
+  t.after(() => fs.rmSync(path.dirname(w.accountsDir), { recursive: true, force: true }));
+  const room = w.addRoom("r1");
+  w.addRoom("r2");
+  const once = createOnce(w, "r1", T0 + 60000);
+  const every = createEvery(w, "r1", 60000);
+  const other = createOnce(w, "r2", T0 + 120000);
+  w.advance(60000);
+  w.engine.tick();
+  assert.equal(w.deliveries.length, 2);
+  const restart = () => {
+    const store = new ScheduleStore(w.accountsDir, { now: w.now });
+    store.primeAll();
+    const engine = new ScheduleEngine({ store, inbox: w.inbox, now: w.now });
+    engine.bindHost(w.engine.host);
+    return engine;
+  };
+
+  const first = restart();
+  const stopped = first.cancel(ACCT, once.id, w.now(), true);
+  first.retireRoom(room.id);
+  first.store.retryWrites();
+  const second = restart();
+  assert.equal(second.store.unavailable(ACCT), false, "the entire table must remain readable after another restart");
+  assert.equal(stopped, null, "a stop cannot claim to have canceled an uncertain delivery");
+  assert.deepEqual(second.store.listRoom(ACCT, room.id).map(item => item.deliveryUnknown), [true, true]);
+  second.tick();
+  assert.equal(w.inboxEntries().length, 2);
+  second.noteRemoteDelivered(scheduleCid(once, 1), w.now(), room);
+  assert.equal(second.noteRemoteCanceled(scheduleCid(every, 1), w.now(), room), true);
+  assert.equal(w.inboxEntries().length, 0);
+  const final = restart();
+  assert.equal(final.store.get(ACCT, once.id).retireReason, "max_fires");
+  assert.equal(final.store.get(ACCT, every.id).retireReason, "canceled");
+  w.advance(60000);
+  final.tick();
+  assert.deepEqual(w.deliveries.map(run => run.entry.id), [once.id, every.id, other.id]);
+});
+
+test("a matching receipt arriving before the recovery tick resolves an interrupted run exactly once", t => {
+  const w = makeWorld();
+  t.after(() => fs.rmSync(path.dirname(w.accountsDir), { recursive: true, force: true }));
+  const room = w.addRoom("r1");
+  const jobs = Array.from({ length: 3 }, () => createEvery(w, "r1", 60000));
+  w.advance(60000);
+  w.engine.tick();
+  const store = new ScheduleStore(w.accountsDir, { now: w.now });
+  store.primeAll();
+  const engine = new ScheduleEngine({ store, inbox: w.inbox, now: w.now });
+  engine.bindHost(w.engine.host);
+  const [sent, canceled, failed] = jobs.map(job => scheduleCid(job, 1));
+  engine.noteRemoteDelivered(sent, w.now(), { ...room, deviceId: "different" });
+  assert.equal(store.get(ACCT, jobs[0].id).firedCount, 0);
+  engine.noteRemoteDelivered(sent, w.now(), room);
+  assert.equal(engine.noteRemoteCanceled(canceled, w.now(), room), true);
+  assert.equal(engine.noteRemoteFailed(failed, "not queued", w.now(), room), true);
+  assert.equal(engine.noteRemoteFailed(sent, "stale", w.now(), room), false);
+  assert.equal(engine.noteRemoteCanceled(canceled, w.now(), room), false);
+  engine.tick();
+  w.advance(60000);
+  engine.tick();
+  const restored = new ScheduleStore(w.accountsDir, { now: w.now });
+  assert.deepEqual(jobs.map(job => restored.get(ACCT, job.id).retireReason),
+    ["confirmed_late", "canceled", "delivery_failed"]);
+  assert.equal(restored.get(ACCT, jobs[2].id).lastError, "not queued");
+  assert.equal(w.inboxEntries().length, 1);
+  assert.equal(w.deliveries.length, 3);
+});
+
 test("an interrupted interval accepts a late confirmation but never silently resumes billing", () => {
   const w=makeWorld();
   const room=w.addRoom("r1");

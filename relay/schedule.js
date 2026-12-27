@@ -25,7 +25,7 @@ const {
   SCHEDULE_RETAIN_MS, SCHEDULE_ROOM_ARMED_MAX, SCHEDULE_ACCOUNT_ARMED_MAX, SCHEDULE_CONFIRM_MS,
   SCHEDULE_TEXT_MAX_BYTES, SCHEDULE_TEXT_PREVIEW_CHARS, SAVE_ERROR, CANCEL_ERROR, UNCONFIRMED,
   validateScheduleInput, cleanEntry, wireOf, scheduleCid, parseScheduleCid,
-  sameRequest, matchesTarget, awaitingReceipt,
+  sameRequest, matchesTarget, awaitingReceipt, markFailed,
 } = require("./scheduleRecord");
 
 /** Fixed inbox error titles: report status only, never message body (matches push-content minimization). */
@@ -200,13 +200,7 @@ class ScheduleEngine {
   }
 
   _fail(entry, now, errorText, unconfirmedFire = 0) {
-    if (unconfirmedFire) entry._unconfirmedFire = unconfirmedFire;
-    else delete entry._unconfirmedFire;
-    entry.state = "failed";
-    entry.retireReason = "delivery_failed";
-    delete entry.deliveryPending;
-    if (errorText) entry.lastError = String(errorText).slice(0, 300);
-    entry._firing = null;
+    markFailed(entry, errorText, unconfirmedFire);
     this.store.update(entry, now);
     this._inboxError(entry, unconfirmedFire ? "unconfirmed" : "delivery_failed", now);
   }
@@ -315,11 +309,9 @@ class ScheduleEngine {
     if (!parsed) return false;
     const entry = this.store.findById(parsed.scheduleId);
     if (!entry || (sourceRoom && !matchesTarget(entry, sourceRoom))) return false;
-    const pending = entry._interrupted ? entry.firedCount + 1 :
-      entry._firing?.fireNo ?? (entry.deliveryPending ? entry.firedCount : 0);
+    const pending = entry._firing?.fireNo ?? (entry.deliveryPending ? entry.firedCount : 0);
     if (!pending || pending !== parsed.fireNo || entry._confirmedFire === pending ||
         entry._canceledFire === pending || entry._unconfirmedFire === pending) return false;
-    delete entry._interrupted;
     this._fail(entry, now, UNCONFIRMED, pending);
     this._changed();
     return true;
@@ -393,8 +385,7 @@ class ScheduleEngine {
   // writes. A process exit between them may leave the latter behind.
   // Only reconcile the exact run and binding, never dispatch to find out.
   _recoverReceipt(entry, now) {
-    const fireNo = entry._interrupted ? entry.firedCount + 1 :
-      entry._unconfirmedFire || (entry.deliveryPending ? entry.firedCount : 0);
+    const fireNo = entry._unconfirmedFire || (entry.deliveryPending ? entry.firedCount : 0);
     const retryUntil = entry._checkReceiptUntil;
     delete entry._checkReceiptUntil;
     if (!fireNo || !this.host.lookupReceipt) return;
@@ -408,12 +399,6 @@ class ScheduleEngine {
     if (receipt.disposition === "unknown") {
       this.noteRemoteUnknown(cid, now);
       return;
-    }
-    if (entry._interrupted) {
-      // As with live late confirmations, settle the interrupted run
-      // without silently restarting a recurring timer.
-      delete entry._interrupted;
-      entry._unconfirmedFire = fireNo;
     }
     if (receipt.disposition === "delivered") this.noteRemoteDelivered(cid, now);
     else if (receipt.disposition === "canceled") this.noteRemoteCanceled(cid, now);
@@ -445,11 +430,6 @@ class ScheduleEngine {
         continue;
       }
       if (entry.state !== "armed" || entry._firing) continue;
-      if (entry._interrupted) {
-        delete entry._interrupted;
-        this._fail(entry, now, UNCONFIRMED, entry.firedCount + 1);
-        continue;
-      }
       // A sleeping relay can wake after both deadlines. Whichever
       // deadline came first must have the same result as a timely tick.
       // Explicit expiration wins an exact tie (the grace end is inclusive).
