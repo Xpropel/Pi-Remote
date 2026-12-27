@@ -9,8 +9,8 @@ $ErrorActionPreference = "Stop"
 if ($Server -notmatch '^([a-zA-Z0-9_][a-zA-Z0-9_.-]*@)?[a-zA-Z0-9_][a-zA-Z0-9_.-]*$' -or $Server -match 'your-server-ip|[\r\n]') {
   throw "Provide -Server user@host or a configured SSH alias."
 }
-$root = Split-Path -Parent $PSScriptRoot
-$relay = Join-Path $root "relay"
+$root = [IO.Path]::GetDirectoryName($PSScriptRoot)
+$relay = [IO.Path]::Combine($root, "relay")
 $sshOptions = @("-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=./known_hosts")
 function Read-ReleaseItem([string]$Path) {
   $item = [IO.FileInfo]::new($Path)
@@ -19,7 +19,7 @@ function Read-ReleaseItem([string]$Path) {
   }
   return $item.FullName
 }
-$runner = Read-ReleaseItem (Join-Path $PSScriptRoot "lib/relay-release.sh")
+$runner = Read-ReleaseItem ([IO.Path]::Combine($PSScriptRoot, "lib/relay-release.sh"))
 $scriptText = [IO.File]::ReadAllText($runner) -replace "`r", ""
 function Invoke-RelayPhase([string]$Command) {
   # Windows PowerShell adds CRLF to stdin. Normalize it before Bash reads
@@ -40,18 +40,18 @@ if ($Rollback) {
   exit 0
 }
 
-$unitPath = Read-ReleaseItem (Join-Path $PSScriptRoot "pi-remote.service")
+$unitPath = Read-ReleaseItem ([IO.Path]::Combine($PSScriptRoot, "pi-remote.service"))
 $unit = [IO.File]::ReadAllText($unitPath) -replace "`r", ""
 # A quoted assignment may follow a systemd line continuation. Check
 # every assignment in the bytes we are about to package.
 if ($unit -match 'PI_REMOTE_((ADMIN|LOCAL|VIEWER)_TOKEN|PERSIST_TRANSCRIPTS)[ \t]*=') {
   throw "Refusing to upload a service with embedded credentials or a persistence override."
 }
-$manifest = Read-ReleaseItem (Join-Path $PSScriptRoot "relay-files.txt")
+$manifest = Read-ReleaseItem ([IO.Path]::Combine($PSScriptRoot, "relay-files.txt"))
 $files = [IO.File]::ReadAllLines($manifest)
 $nonce = [guid]::NewGuid().ToString("N")
-$tmp = Join-Path ([IO.Path]::GetTempPath()) "pi-relay-$nonce"
-$stage = Join-Path $tmp "relay"
+$tmp = [IO.Path]::Combine([IO.Path]::GetTempPath(), "pi-relay-$nonce")
+$stage = [IO.Path]::Combine($tmp, "relay")
 [void][IO.Directory]::CreateDirectory($stage)
 try {
   foreach ($name in $files) {
@@ -70,11 +70,11 @@ try {
     [IO.File]::Copy($source, $dest, $false)
   }
   foreach ($name in @("server.js", "store.js", "index.js", "protocol.json", "api/contract.mjs", "catalogWorker.js", "store/codec.js")) {
-    [void](Read-ReleaseItem (Join-Path $stage $name))
+    [void](Read-ReleaseItem ([IO.Path]::Combine($stage, $name)))
   }
   if (-not $unit.EndsWith("`n")) { $unit += "`n" }
-  [IO.File]::WriteAllText((Join-Path $tmp "pi-remote.service"), $unit, ([Text.UTF8Encoding]::new($false)))
-  $archive = Join-Path $tmp "release.tgz"
+  [IO.File]::WriteAllText([IO.Path]::Combine($tmp, "pi-remote.service"), $unit, [Text.UTF8Encoding]::new($false))
+  $archive = [IO.Path]::Combine($tmp, "release.tgz")
   & tar -czf $archive -C $tmp relay pi-remote.service
   if ($LASTEXITCODE -ne 0) { throw "Could not create the relay archive." }
   $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()

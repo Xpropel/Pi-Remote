@@ -136,7 +136,10 @@ const { startRelay } = require(join(process.cwd(), "relay/server.js"));
     const result = spawnSync(ps ? "pwsh" : "/bin/bash", ps ?
       ["-NoProfile", "-NonInteractive", "-File", script, "-Server", "relaybox", ...(opts.rollback ? ["-Rollback"] : [])] :
       [script, "--server", "relaybox", ...(opts.rollback ? ["--rollback"] : [])], {
-      cwd: dir, encoding: "utf8", timeout: 20000, env: {
+      // Start outside the release, like a caller invoking an absolute
+      // script path. PowerShell can otherwise scan a busy temp parent
+      // both at startup and when restoring the caller's directory.
+      cwd: __dirname, encoding: "utf8", timeout: 20000, env: {
         HOME: dir, TMPDIR: dir, PATH: bin + ":" + process.env.PATH, LANG: "C.UTF-8", REMOTE_HOME: home, CALLS: calls,
         POWERSHELL_TELEMETRY_OPTOUT: "1", POWERSHELL_UPDATECHECK: "Off",
         PI_REMOTE_APP_DIR: app, PI_REMOTE_UNIT_FILE: unit, PI_REMOTE_ENV_FILE: join(dir, "private.env"),
