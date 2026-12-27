@@ -199,10 +199,20 @@ class ScheduleEngine {
     return this.store.update(entry, now, writes);
   }
 
-  _fail(entry, now, errorText, unconfirmedFire = 0) {
+  _fail(entry, now, errorText, unconfirmedFire = 0, batch = null) {
     markFailed(entry, errorText, unconfirmedFire);
-    this.store.update(entry, now);
-    this._inboxError(entry, unconfirmedFire ? "unconfirmed" : "delivery_failed", now);
+    this.store.update(entry, now, batch?.writes);
+    const reason = unconfirmedFire ? "unconfirmed" : "delivery_failed";
+    if (batch) batch.alerts.push([entry, reason]);
+    else this._inboxError(entry, reason, now);
+  }
+
+  // Each account's table includes the full message bodies. A reconnect
+  // or expiry wave can change every row in one synchronous pass. Commit
+  // those transitions together before publishing alerts or sending work.
+  _saveMaintenance(batch, now) {
+    for (const accountId of batch.writes) this.store.saveUpdate(accountId);
+    for (const [entry, reason] of batch.alerts) this._inboxError(entry, reason, now);
   }
 
   _inboxError(entry, reason, now) {
@@ -270,14 +280,16 @@ class ScheduleEngine {
   /** Session ended/reset: retire armed entries for the departing account and computer. */
   retireRoom(roomId, now = this._now(), target = this.host?.peekRoom?.(roomId)) {
     if (!target || target.id !== roomId) return 0;
-    let retired = 0;
-    for (const entry of this.store.armedOfRoom(roomId, target)) {
-      this._retire(entry, "session_ended", now);
-      this._inboxError(entry, this._endedReason(entry), now);
-      retired += 1;
+    const entries = this.store.armedOfRoom(roomId, target);
+    if (!entries.length) return 0;
+    const batch = { writes: new Set(), alerts: [] };
+    for (const entry of entries) {
+      this._retire(entry, "session_ended", now, batch.writes);
+      batch.alerts.push([entry, this._endedReason(entry)]);
     }
-    if (retired) this._changed();
-    return retired;
+    this._saveMaintenance(batch, now);
+    this._changed();
+    return entries.length;
   }
 
   /**
@@ -415,6 +427,20 @@ class ScheduleEngine {
     if (this.host.paused?.()) return;
     this.store.expireRetained(now);
     this.store.retryWrites();
+    const batch = { writes: new Set(), alerts: [] };
+    try {
+      this._collectDue(now, due, batch);
+    } finally {
+      // A later room lookup can fail. Keep earlier changes durable.
+      this._saveMaintenance(batch, now);
+    }
+    for (const group of due.values()) {
+      this.store.dispatchGroup(group, now, run => this._fire(run, group.length > 1));
+    }
+    this._changed();
+  }
+
+  _collectDue(now, due, batch) {
     for (const entry of this.store.armedEntries(true, true)) {
       if (entry.state === "held") {
         if (entry.deviceId && !this.host.peekRoom?.(entry.roomId)) this.host.restoreRoom?.(entry);
@@ -424,9 +450,9 @@ class ScheduleEngine {
       if (entry._restoreAlert) this._restoreAlert(entry, now);
       if (entry.deviceId && awaitingReceipt(entry) && !this.host.peekRoom?.(entry.roomId)) this.host.restoreRoom?.(entry);
       if (entry.deliveryPending) {
-        if (entry.state === "armed" && now >= entry.expireAt) this._retire(entry, "expired", now);
+        if (entry.state === "armed" && now >= entry.expireAt) this._retire(entry, "expired", now, batch.writes);
         if (now - (entry.lastFiredAt ?? entry.stateAt) >= SCHEDULE_CONFIRM_MS) {
-          this._fail(entry, now, UNCONFIRMED, entry.firedCount);
+          this._fail(entry, now, UNCONFIRMED, entry.firedCount, batch);
         }
         continue;
       }
@@ -436,12 +462,12 @@ class ScheduleEngine {
       // Explicit expiration wins an exact tie (the grace end is inclusive).
       if (entry.kind === "once" && entry.at + this.graceMs < entry.expireAt && now > entry.at + this.graceMs) {
         if (entry.deviceId && !this.host.peekRoom?.(entry.roomId)) this.host.restoreRoom?.(entry);
-        this._retire(entry, "missed", now);
-        this._inboxError(entry, "missed", now);
+        this._retire(entry, "missed", now, batch.writes);
+        batch.alerts.push([entry, "missed"]);
         continue;
       }
       if (now >= entry.expireAt) {
-        this._retire(entry, "expired", now);
+        this._retire(entry, "expired", now, batch.writes);
         continue;
       }
       let room = typeof this.host.peekRoom === "function" ? this.host.peekRoom(entry.roomId) : null;
@@ -450,8 +476,8 @@ class ScheduleEngine {
       // session still exists. Only old entries with no recorded target
       // need the legacy startup deadline.
       if (!room && !entry.deviceId && now - this._startedAt >= this.startGraceMs) {
-        this._retire(entry, "session_ended", now);
-        this._inboxError(entry, "session_ended", now);
+        this._retire(entry, "session_ended", now, batch.writes);
+        batch.alerts.push([entry, "session_ended"]);
         continue;
       }
       if (!room || !room.online) {
@@ -464,21 +490,17 @@ class ScheduleEngine {
         // Do not replay missed offline ticks: restart interval from recovery time.
         entry._missedOffline = false;
         entry.nextAt = now + entry.intervalMs;
-        this.store.update(entry, now);
+        this.store.update(entry, now, batch.writes);
         continue;
       }
       if (entry.nextAt > now) continue;
       if (!matchesTarget(entry, room)) {
-        this._fail(entry, now, "The scheduled session changed devices. Recreate the schedule on the intended device.");
+        this._fail(entry, now, "The scheduled session changed devices. Recreate the schedule on the intended device.", 0, batch);
         continue;
       }
       if (!due.has(entry.accountId)) due.set(entry.accountId, []);
       due.get(entry.accountId).push({ entry, room, fireNo: entry.firedCount + 1 });
     }
-    for (const group of due.values()) {
-      this.store.dispatchGroup(group, now, run => this._fire(run, group.length > 1));
-    }
-    this._changed();
   }
 
   /** Host acknowledgements from the same poll cycle can share a save.

@@ -1049,6 +1049,87 @@ test("schedule input rejects timestamps outside the JavaScript calendar", () => 
   ]) assert.equal(validateScheduleInput({ ...fields, ...timing }, T0).code, "bad_args");
 });
 
+for (const operation of ["close", "expire", "missed", "reconnect", "timeout", "changed device"]) {
+  test("simultaneous timer maintenance saves each affected account once: " + operation, t => {
+    const w = makeWorld();
+    t.after(() => fs.rmSync(path.dirname(w.accountsDir), { recursive: true, force: true }));
+    const room = w.addRoom("r1", operation !== "reconnect");
+    const tasks = Array.from({ length: 6 }, () => operation === "reconnect"
+      ? createEvery(w, room.id, 60000)
+      : createOnce(w, room.id, T0 + 1000, operation === "expire" ? { expireAt: T0 + 1500 } : {}));
+    if (operation === "reconnect") {
+      w.advance(65000);
+      w.engine.tick();
+      room.online = true;
+    } else if (operation === "timeout") {
+      w.advance(1000);
+      w.engine.tick();
+      for (const delivery of w.deliveries) delivery.done({ ok: true, pending: true });
+      w.advance(600000);
+    } else {
+      if (operation === "changed device") room.deviceId = "other";
+      w.advance(operation === "missed" ? 1000000 : 2000);
+    }
+    const persist = t.mock.method(w.store, "_persist");
+    if (operation === "close") assert.equal(w.engine.retireRoom(room.id), tasks.length);
+    else w.engine.tick();
+    assert.equal(persist.mock.callCount(), 1);
+    assert.equal(w.deliveries.length, operation === "timeout" ? tasks.length : 0);
+    assert.equal(w.inboxEntries().length, ["expire", "reconnect"].includes(operation) ? 0 : tasks.length);
+    const restored = new ScheduleStore(w.accountsDir, { now: w.now });
+    restored.primeAll();
+    assert.equal(restored.readPending, false);
+    for (const task of tasks) {
+      const saved = restored.get(ACCT, task.id);
+      assert.equal(saved.state, task.state);
+      assert.equal(saved.retireReason, task.retireReason);
+      assert.equal(saved.nextAt, task.nextAt);
+      if (operation === "reconnect") assert.equal(saved.nextAt, w.now() + 60000);
+      if (operation === "timeout") assert.equal(saved._unconfirmedFire, 1);
+    }
+  });
+}
+
+test("a failed grouped timer save remains pending through retry and never sends an expired job", t => {
+  const w = makeWorld();
+  t.after(() => fs.rmSync(path.dirname(w.accountsDir), { recursive: true, force: true }));
+  const room = w.addRoom("r1");
+  const tasks = Array.from({ length: 4 }, () => createOnce(w, room.id, T0 + 1000, { expireAt: T0 + 1500 }));
+  const blocked = t.mock.method(w.store, "_persist", () => false);
+  w.advance(2000);
+  w.engine.tick();
+  assert.equal(blocked.mock.callCount(), 1);
+  assert.equal(w.store.writePending, true);
+  blocked.mock.restore();
+  w.engine.tick();
+  assert.equal(w.store.saved(ACCT), true);
+  const restored = new ScheduleStore(w.accountsDir, { now: w.now });
+  assert.ok(tasks.every(task => restored.get(ACCT, task.id).retireReason === "expired"));
+  assert.equal(w.deliveries.length, 0);
+});
+
+test("a later room lookup error still commits the processed timers in each account", t => {
+  const w = makeWorld();
+  t.after(() => fs.rmSync(path.dirname(w.accountsDir), { recursive: true, force: true }));
+  w.addRoom("first");
+  w.addRoom("other", true, "second-account");
+  w.addRoom("unavailable", true, "second-account");
+  const expired = createOnce(w, "first", T0 + 1000, { expireAt: T0 + 1500 });
+  const second = w.engine.create("second-account", { ...expired, roomId: "other" }).entry;
+  const unresolved = w.engine.create("second-account", {
+    ...expired, roomId: "unavailable", expireAt: T0 + 60000,
+  }).entry;
+  w.engine.host.peekRoom = () => { throw new Error("lookup interrupted"); };
+  w.advance(2000);
+  const persist = t.mock.method(w.store, "_persist");
+  assert.throws(() => w.engine.tick(), /lookup interrupted/);
+  assert.deepEqual(persist.mock.calls.map(call => call.arguments[0]), [ACCT, "second-account"]);
+  const restored = new ScheduleStore(w.accountsDir, { now: w.now });
+  for (const item of [expired, second]) assert.equal(restored.get(item.accountId, item.id).retireReason, "expired");
+  assert.equal(restored.get(unresolved.accountId, unresolved.id).state, "armed");
+  assert.equal(w.deliveries.length, 0);
+});
+
 test("a failed handoff barrier leaves only the sent prefix uncertain, and the untouched suffix retries once", t => {
   const w = makeWorld();
   t.after(() => fs.rmSync(path.dirname(w.accountsDir), { recursive: true, force: true }));
