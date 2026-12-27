@@ -111,6 +111,69 @@ test("persistence and recovery: primeAll restores armed entries and drops expire
   assert.equal(store3.get(ACCT, "sch_deadbeefdeadbeef"), null);
 });
 
+test("a failed sharing check during recovery cannot publish or overwrite a partial schedule table", t => {
+  const w = makeWorld();
+  t.after(() => fs.rmSync(path.dirname(w.accountsDir), { recursive: true, force: true }));
+  const items = ["first", "second", "third"].map(roomId => {
+    w.addRoom(roomId);
+    return createOnce(w, roomId, T0 + 1000);
+  });
+  const file = w.store._file(ACCT);
+  const original = fs.readFileSync(file, "utf8");
+  const revision = "a".repeat(32);
+  let readable = false;
+  const store = new ScheduleStore(w.accountsDir, {
+    now: w.now,
+    access(entry) {
+      if (!readable && entry.roomId === "second") throw new Error("catalog temporarily unavailable");
+      return { shared: true, fenced: true, revision };
+    },
+  });
+  const engine = new ScheduleEngine({ store, now: w.now });
+  engine.bindHost(w.engine.host);
+  assert.doesNotThrow(() => store.primeAll());
+  assert.equal(store.unavailable(ACCT), true);
+  assert.equal(store.readPending, true);
+  assert.equal(store.writePending, false);
+  assert.deepEqual(store.armedEntries(), []);
+  assert.equal(store.get(ACCT, items[0].id), null);
+  assert.deepEqual(store.listRoom(ACCT, "first"), []);
+  assert.equal(engine.create(ACCT, { ...items[0], creationKey: "retry" }).code, "server_error");
+  w.advance(1000);
+  engine.tick();
+  assert.deepEqual(w.deliveries, []);
+  assert.deepEqual(store.drainDirtyRooms(), []);
+  assert.equal(fs.readFileSync(file, "utf8"), original);
+
+  readable = true;
+  store.retryWrites();
+  assert.equal(store.saved(ACCT), true);
+  assert.equal(store.readPending, false);
+  assert.deepEqual(store.drainDirtyRooms(), items.map(item => ACCT + "|" + item.roomId));
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")).entries.map(item => [item.id, item.accessRevision]),
+    items.map(item => [item.id, revision]));
+  engine.tick();
+  assert.deepEqual(w.deliveries.map(delivery => delivery.entry.id), items.map(item => item.id));
+});
+
+test("startup reports pending reads while an unknown account's schedule table is unreadable", t => {
+  const w = makeWorld();
+  t.after(() => fs.rmSync(path.dirname(w.accountsDir), { recursive: true, force: true }));
+  w.addRoom("r1");
+  const entry = createOnce(w, "r1", T0 + 1000);
+  const file = w.store._file(ACCT);
+  const original = fs.readFileSync(file, "utf8");
+  fs.writeFileSync(file, "{");
+  const store = new ScheduleStore(w.accountsDir, { now: w.now });
+  store.primeAll();
+  assert.equal(store.readPending, true);
+  assert.deepEqual(store.armedEntries(), []);
+  fs.writeFileSync(file, original);
+  store.retryWrites();
+  assert.equal(store.readPending, false);
+  assert.deepEqual(store.armedEntries().map(item => item.id), [entry.id]);
+});
+
 test("list shape trimming: wire exposes textPreview/hasText only; disk preserves full text; textOf fetches full text", () => {
   const w = makeWorld();
   w.addRoom("r1");

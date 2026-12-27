@@ -78,31 +78,43 @@ class ScheduleStore {
     const raw = preload ?? readMetadata(this._file(accountId), value => Array.isArray(value.entries) &&
       (!value.accountId || value.accountId === accountId), this._pendingReads.has(accountId));
     const decoded = raw && decodeTable(accountId, raw, this._file(accountId));
-    const removed = removedEntries(decoded, this._isDeleted);
-    if (raw === undefined || (raw && !decoded) || !removed) {
-      if (raw && !this._pendingReads.has(accountId)) log("invalid schedule records. No deliveries or writes until the table is readable:", this._file(accountId));
-      this._pendingReads.add(accountId);
-      return bucket; // transient view only, never cache or write over the unknown table
+    // Deletion and sharing lookups can fail independently, including
+    // partway through a table. A cached prefix could fire and then
+    // overwrite every remaining timer on the next whole-account save.
+    let pending = raw === null ? false : null;
+    if (decoded) {
+      try { pending = this._restore(bucket, decoded, raw.entries.some(item => item.handoff)); }
+      catch { /* retry from the original file */ }
     }
-    const recovered = this._pendingReads.delete(accountId);
+    if (pending === null) {
+      if (raw && !this._pendingReads.has(accountId)) log("unable to verify schedule records. No deliveries or writes until the table is readable:", this._file(accountId));
+      this._pendingReads.add(accountId);
+      return new ScheduleBucket();
+    }
     this._accounts.set(accountId, bucket);
-    if (!raw) return bucket;
-    const now = this._now();
     // Commit recovery before another batch can replace the ticket file.
-    if (raw.entries.some(item => item.handoff)) this._pendingWrites.add(accountId);
-    for (const entry of decoded) {
-      if (removed.has(entry)) {
-        this._pendingWrites.add(accountId);
-        continue;
+    if (pending) this._pendingWrites.add(accountId);
+    if (this._pendingReads.delete(accountId)) {
+      for (const entry of bucket.values()) {
+        if (entry.retireReason !== "access_changed") this._noteDirty(entry);
       }
+    }
+    return bucket;
+  }
+
+  _restore(bucket, decoded, pending) {
+    const removed = removedEntries(decoded, this._isDeleted);
+    if (!removed) return null;
+    const now = this._now();
+    for (const entry of decoded) {
       // Terminal entries are kept 24h for display; prune expired ones on load to prevent unbounded growth.
-      if (pastRetention(entry, now)) {
-        this._pendingWrites.add(accountId);
+      if (removed.has(entry) || pastRetention(entry, now)) {
+        pending = true;
         continue;
       }
       // Scope changes can be committed just before a stop or crash.
       // Reconcile the persisted target before considering any delivery.
-      if (this._applyAccess(entry, now)) this._pendingWrites.add(accountId);
+      if (this._applyAccess(entry, now)) pending = true;
       if (entry.retireReason === "access_changed") {
         bucket.set(entry.id, entry);
         continue;
@@ -119,9 +131,8 @@ class ScheduleStore {
       }
       if (entry.state !== "armed" && entry.state !== "held") entry._restoreAlert = true;
       bucket.set(entry.id, entry);
-      if (recovered) this._noteDirty(entry);
     }
-    return bucket;
+    return pending;
   }
 
   saved(accountId) {
@@ -191,7 +202,7 @@ class ScheduleStore {
   }
 
   get writePending() { return this._pendingWrites.size > 0; }
-  get readPending() { return this._pendingReads.size > 0; }
+  get readPending() { return this._pendingReads.size > 0 || this._scanPending === true; }
 
   retryWrites() {
     for (const accountId of this._pendingReads) this._load(accountId);
