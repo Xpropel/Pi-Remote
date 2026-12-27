@@ -116,6 +116,8 @@ class TeamLive {
   constructor(store, limiter) {
     this.store = store;
     this.limiter = limiter;
+    /** @type {WeakSet<WebSocket>} */
+    this.awaitingPong = new WeakSet();
     this.hosts = new Map();
     this.viewers = new Set();
     this.interruptions = new Map();
@@ -163,8 +165,7 @@ class TeamLive {
     }
     (worker ? this.workers : this.events).handleUpgrade(req, socket, head, ws => {
       let peer;
-      ws.isAlive = true;
-      ws.on("pong", () => { ws.isAlive = true; });
+      ws.on("pong", () => this.awaitingPong.delete(ws));
       ws.on("error", () => ws.terminate());
       const timer = setTimeout(() => ws.close(4001), 8000);
       ws.on("close", () => {
@@ -255,7 +256,7 @@ class TeamLive {
         peer.thread = threadId;
         const host = this.hosts.get(projectId);
         const turn = host?.turn;
-        if (turn && this.online(projectId) && turn.thread === threadId && !turn.stopping && this.store.running(host.host, turn.taskId)) {
+        if (turn && this.online(projectId) && turn.thread === threadId && turn.stopping === undefined && this.store.running(host.host, turn.taskId)) {
           current = preview(turn, resume);
           peer.cursor = { taskId: turn.taskId, offset: turn.bytes };
         }
@@ -498,7 +499,7 @@ class TeamLive {
   // A final reply is the only generated text persisted to SQLite.
   progress(peer, frame) {
     const { turn } = peer;
-    if (turn.stopping) return;
+    if (turn.stopping !== undefined) return;
     const bytes = typeof frame.text === "string" ? Buffer.byteLength(frame.text) : 0;
     let error;
     if (turn.bytes + bytes > limits.responseBytes) error = "response_too_large";
@@ -532,7 +533,7 @@ class TeamLive {
   flush(peer, turn) {
     clearTimeout(turn.timer);
     turn.timer = null;
-    if (this.closed || peer.turn !== turn || turn.stopping ||
+    if (this.closed || peer.turn !== turn || turn.stopping !== undefined ||
       peer.socket.readyState !== WebSocket.OPEN || this.hosts.get(peer.host.id) !== peer) return;
     if (!this.store.running(peer.host, turn.taskId)) return this.abort(peer, "stopped");
     this.publishPreview(peer, turn);
@@ -599,7 +600,7 @@ class TeamLive {
     if (frame.type === "progress") return this.progress(peer, frame);
     check(frame.type === "result");
     let disposition = "discarded", error = turn.error;
-    if (!turn.stopping) {
+    if (turn.stopping === undefined) {
       const valid = result.is(frame);
       const pending = !!turn.timer;
       clearTimeout(turn.timer);
@@ -623,8 +624,8 @@ class TeamLive {
 
   abort(peer, reason) {
     const { turn } = peer;
-    if (turn.stopping) return;
-    turn.stopping = Date.now();
+    if (turn.stopping !== undefined) return;
+    turn.stopping = performance.now();
     if (reason !== "stopped") turn.error = reason;
     retire(turn);
     send(peer.socket, workerEvent, { type: "abort", taskId: turn.taskId, reason });
@@ -654,18 +655,18 @@ class TeamLive {
     }
     if (this.interruptions.has(host.id)) return;
     if (turn) {
-      if (!turn.stopping && !this.store.running(host, turn.taskId)) this.abort(peer, "stopped");
+      if (turn.stopping === undefined && !this.store.running(host, turn.taskId)) this.abort(peer, "stopped");
     } else if (!peer.offer) {
       const item = this.store.candidate(host);
       if (item) {
         peer.offer = item.id;
-        peer.sent = Date.now();
+        peer.sent = performance.now();
         send(socket, workerEvent, { type: "offer", taskId: item.id, projectRevision: host.revision });
       }
     }
     // Only handshakes are timed. A healthy running model has no deadline.
-    if ((peer.offer && Date.now() - peer.sent > HANDSHAKE_MS) ||
-        (turn?.stopping && Date.now() - turn.stopping > HANDSHAKE_MS)) socket.terminate();
+    const started = peer.offer ? peer.sent : turn?.stopping;
+    if (started !== undefined && performance.now() - started > HANDSHAKE_MS) socket.terminate();
   }
 
   detach(peer) {
@@ -703,23 +704,30 @@ class TeamLive {
   }
 
   ping() {
-    try {
-      this.deliver(null, () => true, peer => event(peer, { type: "pulse" }));
-      for (const socket of this.connections()) {
-        if (!socket.isAlive) socket.terminate();
-        else if (socket.readyState === WebSocket.OPEN) {
-          socket.isAlive = false;
-          socket.ping();
-        }
+    // A failed login lookup invalidates the viewer snapshot only. Worker
+    // dispatch and results independently recheck their current authority.
+    try { this.deliver(null, () => true, peer => event(peer, { type: "pulse" })); }
+    catch { this.disconnectViewers(); }
+
+    for (const socket of this.connections()) {
+      if (this.awaitingPong.has(socket)) socket.terminate();
+      else if (socket.readyState === WebSocket.OPEN) {
+        this.awaitingPong.add(socket);
+        try { socket.ping(); }
+        catch { socket.terminate(); }
       }
-    } catch { this.disconnectAll(); }
+    }
+  }
+
+  disconnectViewers() {
+    for (const socket of this.events.clients) socket.terminate();
   }
 
   // A committed write with an uncertain notification requires fresh
   // viewer snapshots. Recheck workers against the committed state so
   // current work on unrelated projects survives the refresh.
   refreshAfterCommit() {
-    for (const socket of this.events.clients) socket.terminate();
+    this.disconnectViewers();
     this.pump();
   }
 

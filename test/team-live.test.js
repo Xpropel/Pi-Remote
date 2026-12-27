@@ -1142,3 +1142,88 @@ test("large reviewer changes retain exact work counts but only one notification 
   assert.equal(store.finish(host, jobs[0].id, { state: "done", text: "Late result" }), false);
   assert.equal(store.candidate(host), undefined);
 });
+
+for (const fault of ["ping", "read"]) {
+  test(`a viewer ${fault} failure during heartbeat preserves unrelated work`, async t => {
+    const capture = t.mock.method(TeamLive.prototype, "attachViewer");
+    const f = await service(t);
+    const project = await f.project("Busy");
+    const thread = await f.owner.start(project.id, { title: "Current" });
+    const worker = await f.connect(project.key, true);
+    const task = await f.owner.submit(thread.id, { message: "Complete this turn" });
+    await claim(worker, task.id);
+    const viewer = await f.connect(f.owner.session);
+    await viewer.watch(project.id, thread.id);
+    const { this: live, result: { socket } } = capture.mock.calls[0];
+    let other;
+    if (fault === "ping") {
+      other = await f.connect(f.owner.session);
+      await other.watch(project.id, thread.id);
+      t.mock.method(socket, "ping", () => { throw new Error("broken transport"); }, { times: 1 });
+    } else {
+      t.mock.method(live.store.db, "one", () => { throw new Error("recipient read"); }, { times: 1 });
+    }
+
+    live.ping();
+    assert.equal(await viewer.closed, 1006);
+    assert.equal(live.online(project.id), true);
+    if (other) {
+      assert.equal(other.ws.readyState, WebSocket.OPEN);
+      await other.wait("pulse");
+    }
+    assert.equal((await finish(worker, task.id, "Committed once")).disposition, "committed");
+    assert.deepEqual((await f.owner.history(thread.id)).items.map(row => row.body),
+      ["Complete this turn", "Committed once"]);
+  });
+}
+
+test("worker handshakes measure elapsed time independently of changes to the host clock", async t => {
+  const epoch = Date.now();
+  const clock = t.mock.method(Date, "now", () => epoch);
+  const live = new TeamLive({ validHost: () => true, candidate: () => ({ id: opaqueId() }) }, {});
+  cleanup(t, () => live.close());
+  const socket = {
+    readyState: WebSocket.OPEN, bufferedAmount: 0, send() {},
+    terminate() { this.readyState = WebSocket.CLOSED; },
+  };
+  const peer = { host: { id: opaqueId(), revision: 1 }, socket };
+  live.advance(peer);
+  assert.ok(peer.offer);
+  clock.mock.mockImplementation(() => epoch + 60_000);
+  live.advance(peer);
+  assert.equal(socket.readyState, WebSocket.OPEN);
+  clock.mock.mockImplementation(() => epoch - 60_000);
+  peer.sent -= 15_001;
+  live.advance(peer);
+  assert.equal(socket.readyState, WebSocket.CLOSED);
+
+  socket.readyState = WebSocket.OPEN;
+  peer.offer = null;
+  peer.turn = { taskId: opaqueId() };
+  live.abort(peer, "stopped");
+  clock.mock.mockImplementation(() => epoch);
+  live.advance(peer);
+  assert.equal(socket.readyState, WebSocket.OPEN);
+  peer.turn.stopping -= 15_001;
+  live.advance(peer);
+  assert.equal(socket.readyState, WebSocket.CLOSED);
+});
+
+test("heartbeat drops only the peer that missed its previous pong", async t => {
+  const capture = t.mock.method(TeamLive.prototype, "attachViewer");
+  const f = await service(t);
+  const stale = await f.connect(f.owner.session);
+  const responsive = await f.connect(f.owner.session);
+  const [{ this: live, result: first }, { result: second }] = capture.mock.calls;
+  const ping = t.mock.method(first.socket, "ping", () => {});
+  const signal = AbortSignal.timeout(5000);
+  for (let round = 0; round < 3; round++) {
+    const pong = once(second.socket, "pong", { signal });
+    live.ping();
+    await pong;
+    await responsive.wait("pulse");
+  }
+  assert.equal(await stale.closed, 1006);
+  assert.equal(ping.mock.callCount(), 1);
+  assert.equal((await responsive.watch()).available, true);
+});
