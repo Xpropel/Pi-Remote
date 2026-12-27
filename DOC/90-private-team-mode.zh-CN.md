@@ -208,6 +208,20 @@ npm run team -- host --host-dir "$HOME/team-hosts/atlas" --model PROVIDER/MODEL_
 
 私有 SQLite 数据库保存团队状态。请保护整个数据库目录和备份。浏览器中的团队登录会话、未发送草稿只保留在内存中。短暂断网恢复时会重新校验权限。退出、刷新或密钥被撤销时会清除对应登录。服务重启后需重新登录。每位成员最多保留最近 32 次登录。团队服务不会导入个人聊天和个人待发队列。
 
+### 升级现有团队
+
+先停止团队服务和所有工作进程。在启动新版服务前，用**新版程序**执行下列命令。备份文件名必须未被占用，私有存储需留出数据库副本和 SQLite 日志所需的空间。
+
+```sh
+npm --silent run team -- upgrade --data /private/studio --out /private/before.sqlite
+```
+
+命令会锁定服务目录，先保留一份经过校验的原版本备份。随后在同一事务中升级当前数据库，检查完整性和外键，按主键核对原有列，并核对每日回复数。数据不一致会触发回滚。失败时请保留原始数据和已有备份，检查可用空间与报错原因，再用新的备份文件名重试。
+
+返回 `upgraded` 或 `current` 且 `backupVerified: true` 表示备份已生成并校验。若数据库已经是当前版本，结构保持不变。命令不会启动工作进程，恢复运行前请核对队列。直接启动新版服务仍会按原方式迁移数据库，不执行此处额外的备份和逐项比对。
+
+### 备份或恢复团队
+
 ```sh
 npm run team -- backup --out /private/studio-backup.sqlite
 npm run team -- restore --from /private/studio-backup.sqlite \

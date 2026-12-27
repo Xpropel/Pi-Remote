@@ -81,6 +81,118 @@ test("the live writer is exclusive and a second initialization never replaces th
   }
 });
 
+test("offline team upgrade keeps a verified old snapshot and rolls back failed schema changes", async t => {
+  const { upgradeTeam } = require("../team/upgrade");
+  const f = fixture(t);
+  const file = join(f.root, "before.sqlite");
+  const old = openTeam(f.dir);
+  try {
+    asVersion3(old);
+    old.db.exec("CREATE INDEX project_grants ON jobs(state)");
+  } finally { old.close(); }
+
+  await assert.rejects(upgradeTeam(f.dir, file), { code: "upgrade_failed" });
+  assert.equal(inspectTeamBackup(file).backup.schema, 3);
+  const bytes = fs.readFileSync(file);
+  const original = openTeam(f.dir, { migrate: false });
+  try {
+    assert.equal(original.one("PRAGMA user_version").user_version, 3);
+    assert.equal(original.one("SELECT 1 FROM sqlite_schema WHERE name='member_claims'"), undefined);
+    original.db.exec("DROP INDEX project_grants");
+  } finally { original.close(); }
+  await assert.rejects(upgradeTeam(f.dir, file), { code: "output_exists" });
+  assert.deepEqual(fs.readFileSync(file), bytes);
+  const fixed = join(f.root, "before-corrected.sqlite");
+  const report = await upgradeTeam(f.dir, fixed);
+  assert.equal(report.status, "upgraded");
+  assert.equal(report.fromSchema, 3);
+  assert.equal(report.current.schema, 5);
+  assert.equal(report.current.members.admins, 1);
+  assert.equal(inspectTeamBackup(fixed).backup.schema, 3);
+  assert.equal(JSON.stringify(report).includes(f.first.id), false);
+  const db = openTeam(f.dir, { migrate: false });
+  try {
+    assert.equal(db.one("PRAGMA user_version").user_version, 5);
+    assert.equal(db.team().id, f.first.id);
+    assert.equal(new TeamStore(db).login({ key: f.first.key }).member.role, "admin");
+  } finally { db.close(); }
+});
+
+for (const [label, edit] of [
+  ["member", "UPDATE main.members SET name='Unexpected edit'"],
+  ["audit", "UPDATE main.audit SET version=version+1"],
+  ["usage attribution", "UPDATE main.usage_days SET day=day+86400000"],
+]) {
+  test("offline team upgrade rolls back " + label + " changes before commit and retains the snapshot", async t => {
+    const { upgradeTeam } = require("../team/upgrade");
+    const f = fixture(t);
+    const db = openTeam(f.dir);
+    const prototype = Object.getPrototypeOf(db.db);
+    const original = prototype.exec;
+    try {
+      asVersion4(db);
+      db.db.exec(`INSERT INTO projects(id,device,name,active,revision) VALUES('p','pc','Project',1,1);
+        INSERT INTO threads(id,project,title,created,updated) VALUES('t','p','Thread',1,1);
+        INSERT INTO jobs(id,request,fingerprint,member,member_rev,project,project_rev,thread,prompt,created,state)
+          SELECT 'j','r','f',id,revision,'p',1,'t','',1,'done' FROM members;
+        INSERT INTO messages(thread,job,role,author,body,created) VALUES('t','j','assistant','worker','Hello',10);`);
+    } finally { db.close(); }
+    const change = t.mock.method(prototype, "exec", function (sql) {
+      const result = original.call(this, sql);
+      if (sql.includes("CREATE TABLE usage_days")) {
+        original.call(this, edit);
+      }
+      return result;
+    });
+    const file = join(f.root, "before.sqlite");
+    await assert.rejects(upgradeTeam(f.dir, file), { code: "upgrade_mismatch" });
+    change.mock.restore();
+    assert.equal(inspectTeamBackup(file).backup.schema, 4);
+    const reopened = openTeam(f.dir, { migrate: false });
+    try {
+      assert.equal(reopened.one("PRAGMA user_version").user_version, 4);
+      assert.equal(reopened.one("SELECT name FROM members").name, "Owner");
+      assert.equal(reopened.one("SELECT version FROM audit ORDER BY seq LIMIT 1").version, 1);
+      assert.equal(reopened.one("SELECT 1 FROM sqlite_schema WHERE name='usage_days'"), undefined);
+    } finally { reopened.close(); }
+  });
+}
+
+test("offline team upgrade detects a second writer during backup without undoing that writer's changes", async t => {
+  const { upgradeTeam } = require("../team/upgrade");
+  const f = fixture(t);
+  const db = openTeam(f.dir);
+  try { asVersion4(db); } finally { db.close(); }
+  const file = join(f.root, "saved.sqlite");
+  const publish = fs.linkSync;
+  const change = t.mock.method(fs, "linkSync", (src, dest) => {
+    publish(src, dest);
+    if (dest !== file) return;
+    const writer = openTeam(f.dir, { migrate: false });
+    try { writer.run("UPDATE team SET version=version+1"); }
+    finally { writer.close(); }
+  });
+  await assert.rejects(upgradeTeam(f.dir, file), { code: "upgrade_changed" });
+  change.mock.restore();
+  assert.equal(inspectTeamBackup(file).backup.schema, 4);
+  const reopened = openTeam(f.dir, { migrate: false });
+  try {
+    assert.equal(reopened.team().version, 2);
+    assert.equal(reopened.one("PRAGMA user_version").user_version, 4);
+  } finally { reopened.close(); }
+});
+
+test("team backup output cannot use an active SQLite auxiliary filename", async t => {
+  const f = fixture(t);
+  for (const suffix of ["-wal", "-journal", "-shm"]) {
+    const file = join(f.dir, "team.sqlite" + suffix);
+    await assert.rejects(backupTeam(f.dir, file), { code: "reserved_backup_name" });
+    assert.equal(fs.existsSync(file), false);
+  }
+  await backupTeam(f.dir, join(f.dir, "team-backup.sqlite"));
+  assert.equal(inspectTeamBackup(join(f.dir, "team-backup.sqlite")).backup.schema, 5);
+});
+
 test("team backup inspection finds a cancelled task, changed permissions and new messages without exposing their contents", async t => {
   const f = await service(t);
   const p = await f.project("Private workstation");

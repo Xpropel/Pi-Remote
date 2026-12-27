@@ -248,6 +248,22 @@ class TeamDatabase {
     }
   }
   team() { return this.one("SELECT id,name,version FROM team WHERE singleton=1"); }
+  schemaVersion() {
+    const version = this.one("PRAGMA main.user_version")?.user_version;
+    check(typeof version === "number" && version >= 1 && version <= SCHEMA_VERSION, "unsupported_database");
+    return version;
+  }
+
+  // Always re-read the marker inside the write transaction. Startup and
+  // offline upgrade must run exactly the same sequence of migrations.
+  migrateSchema() {
+    check(this.db.isTransaction, "transaction_required");
+    if (this.schemaVersion() === 1) this.db.exec(version2);
+    if (this.schemaVersion() === 2) this.db.exec(version3);
+    if (this.schemaVersion() === 3) this.db.exec(version4);
+    if (this.schemaVersion() === 4) upgradeToFive(this);
+    check(this.schemaVersion() === SCHEMA_VERSION, "unsupported_database");
+  }
   // Only the synchronous request transaction owns this identifier. No
   // browser-supplied ID, key, proof, prompt or body enters the audit trail.
   withinRequest(requestId, fn) {
@@ -331,16 +347,9 @@ function openTeam(dir, { migrate = true } = {}) {
   check(stat.isFile() && stat.nlink === 1 && (process.platform === "win32" || (stat.uid === process.getuid() && !(stat.mode & 0o077))), "unsafe_database");
   const db = new TeamDatabase(file);
   try {
-    const version = () => db.one("PRAGMA user_version").user_version;
-    const current = version();
-    check(current >= 1 && current <= SCHEMA_VERSION && db.team(), "unsupported_database");
-    if (migrate && current < SCHEMA_VERSION) db.write(() => {
-      if (version() === 1) db.db.exec(version2);
-      if (version() === 2) db.db.exec(version3);
-      if (version() === 3) db.db.exec(version4);
-      if (version() === 4) upgradeToFive(db);
-      check(version() === SCHEMA_VERSION, "unsupported_database");
-    });
+    const current = db.schemaVersion();
+    check(db.team(), "unsupported_database");
+    if (migrate && current < SCHEMA_VERSION) db.write(() => db.migrateSchema());
     return db;
   } catch (error) {
     db.close();
@@ -351,6 +360,12 @@ function openTeam(dir, { migrate = true } = {}) {
 async function backupTeam(dir, dest) {
   const parent = outsideWeb(fs.realpathSync(path.dirname(dest)));
   const target = path.join(parent, path.basename(dest));
+  // A clean shutdown removes auxiliary files. A backup published under
+  // one of those temporary names could disappear on the next startup.
+  if (/^team\.sqlite-(?:wal|shm|journal)$/i.test(path.basename(target))) {
+    const sourceDir = fs.realpathSync(dir);
+    check(path.relative(sourceDir, parent) !== "", "reserved_backup_name");
+  }
   unused(target, "output_exists");
   const stage = fs.mkdtempSync(path.join(parent, ".team-backup-"));
   try {

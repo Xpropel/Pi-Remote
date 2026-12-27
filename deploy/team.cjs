@@ -16,6 +16,7 @@ const usage = `Pi Remote · private team
   npm run team -- recover --admin NAME [--out NEW_FILE]
   npm run team -- backup  --out NEW_FILE
   npm --silent run team -- inspect --from BACKUP [--compare LATER_BACKUP]
+  npm --silent run team -- upgrade --data DIR --out NEW_BACKUP
   npm run team -- restore --from BACKUP --admin NAME --data NEW_DIR [--out NEW_FILE]
   npm run team -- cleanup [--state rejected|missed|failed|interrupted ...] [--before YYYY-MM-DD]
                           [--check | --confirm PLAN]
@@ -42,6 +43,7 @@ const allowed = {
   recover: "data admin out",
   backup: "data out",
   inspect: "from compare",
+  upgrade: "data out",
   restore: "data admin out from",
   cleanup: "data state before check confirm",
   enroll: "server code-file root host-dir share require-approval grant-owner confirm resume",
@@ -249,6 +251,12 @@ async function main([command, ...args]) {
     }));
     return;
   }
+  if (command === "upgrade") {
+    check(o.out && o.data, "usage");
+    const { upgradeTeam } = require("../team/upgrade");
+    console.log(JSON.stringify(await upgradeTeam(dir, o.out), null, 2));
+    return;
+  }
   if (command === "inspect") {
     check(o.from, "usage");
     const { inspectTeamBackup } = require("../team/backup-report");
@@ -347,6 +355,10 @@ if (require.main === module) {
       stale_cleanup: "The selection changed or the plan does not match. Check again before clearing any text.",
       pending_journal: "Keep the SQLite journal intact. Use team backup on the original service or stop it cleanly before offline maintenance.",
       backup_missing: "Choose a completed team backup file.",
+      reserved_backup_name: "Use a different backup filename. SQLite reserves that name next to the team database.",
+      upgrade_failed: "The migration could not finish. Keep the pre-upgrade backup. Check disk access and the original schema before retrying.",
+      upgrade_mismatch: "Data changed during migration. The upgrade was rolled back. Keep the backup and investigate before starting the new service.",
+      upgrade_changed: "The original changed during backup. Stop all writers and repeat with a new backup path.",
       invalid_backup: "Check the backup file and take a fresh snapshot from the original service.",
       unsafe_database: "Use a private, complete SQLite file owned by this account and check its integrity and permissions.",
       different_backup_team: "Compare two backups from the same team. A restored copy has a new team identity.",

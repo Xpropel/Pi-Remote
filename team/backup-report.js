@@ -168,4 +168,4 @@ function inspectTeamBackup(file, other) {
   }
 }
 
-module.exports = { inspectTeamBackup };
+module.exports = { inspectTeamBackup, inventory };

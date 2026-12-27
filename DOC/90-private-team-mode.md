@@ -204,6 +204,20 @@ Older services cannot open schema v5. Keep the pre-upgrade database and its matc
 
 Server state lives in a private SQLite database with a write-ahead log. Keep the whole directory and backups on protected storage. Client session credentials and drafts remain in memory only. Temporary reconnection rechecks access. Explicit sign-out, reload and key revocation clear that login. A server restart requires a new sign-in. Old logins are limited to the 32 most recent per member. Team mode does not import personal history or queue files.
 
+### Upgrade an existing team
+
+Stop the service and workers. Use the **new** software for this command, before starting the new server. Choose a fresh backup path on private storage with space for a database copy and SQLite's journal.
+
+```sh
+npm --silent run team -- upgrade --data /private/studio --out /private/before.sqlite
+```
+
+The command locks the server directory and saves a verified backup in the original schema. In one transaction it upgrades the live copy, checks database integrity and foreign keys, matches all original columns by primary key, and verifies the daily reply counts. A mismatch rolls back the transaction. Preserve the original and the backup if the command fails. Check disk space and the reported issue before retrying with a new output path.
+
+An `upgraded` or `current` result with `backupVerified: true` confirms a backup was created. A current installation keeps its schema. The command leaves workers stopped. Review queued tasks before resuming them. Starting the new server directly still performs the normal schema migration without this extra backup and comparison.
+
+### Back up or restore a team
+
 ```sh
 npm run team -- backup --out /private/studio-backup.sqlite
 npm run team -- restore --from /private/studio-backup.sqlite \

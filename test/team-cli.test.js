@@ -22,6 +22,25 @@ function run(home, args, expected = 0, preload) {
   return output;
 }
 
+test("team upgrade is offline, refuses an occupied output and makes an explicit backup on a current installation", async t => {
+  const f = await service(t);
+  const out = path.join(f.root, "before.sqlite");
+  const args = ["upgrade", "--data", f.dir, "--out", out];
+  assert.match(run(f.root, args, 1), /LOCK_BUSY/);
+  assert.equal(fs.existsSync(out), false);
+  await f.owner.call("me");
+  await f.app.close();
+  assert.match(run(f.root, args.slice(0, -2), 1), /usage/);
+  const result = run(f.root, args);
+  assert.match(result, /"status": "current"/);
+  assert.ok(!result.includes(f.root) && !result.includes(f.first.id));
+  assert.equal(fs.statSync(out).isFile(), true);
+  const before = fs.readFileSync(out);
+  assert.match(run(f.root, args, 1), /output_exists/);
+  assert.deepEqual(fs.readFileSync(out), before);
+  assert.match(run(f.root, ["inspect", "--from", out]), /"schema": 5/);
+});
+
 test("team inspect compares completed backups without initializing a server, starting a host or printing personal fields", t => {
   const { root, dir, first } = fixture(t);
   const before = path.join(root, "one.sqlite"), after = path.join(root, "two.sqlite");
