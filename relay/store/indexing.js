@@ -48,6 +48,13 @@ const { repairTail, repairTailAsync } = require("./tail");
 const { visitReverse } = require("./reverse");
 
 const CHECKPOINT_PREFIX = Buffer.from('{"k":"ckpt",');
+const CHECKPOINT_TAG_OFFSET = CHECKPOINT_PREFIX.indexOf("ckpt");
+
+function appendRecent(room, entry) {
+  const bytes = entryBytes(entry);
+  room.recent.push(entry);
+  room.recentBytes += bytes;
+}
 
 // Only the first message and most recent alignment anchors survive a
 // scan. Commit the last few plain messages at the end of each input slice,
@@ -430,7 +437,7 @@ const indexingMethods = {
           noteHash(room, record.h);
         }
         room.msgCount += 1;
-        this._cachePush(room, this._entryFromRecord(record, trimmed));
+        appendRecent(room, this._entryFromRecord(record, trimmed));
         this._indexEcho(room, record, record);
       } else if (record.k === "msg" && record.m) {
         if (record.m.role === "system") return;
@@ -442,7 +449,7 @@ const indexingMethods = {
           tail.push(record.m);
         }
         room.msgCount += 1;
-        this._cachePush(room, this._entryFromRecord(record, trimmed));
+        appendRecent(room, this._entryFromRecord(record, trimmed));
         this._indexEcho(room, record, record.m);
       } else if (record.k === "remote") {
         if (record.enc === 1 && typeof record.ct === "string") {
@@ -450,7 +457,7 @@ const indexingMethods = {
         } else {
           this._rememberRemote(room, { seq: record.seq, text: String(record.text || ""), cid: cleanCid(record.cid) });
         }
-        this._cachePush(room, this._entryFromRecord(record, trimmed));
+        appendRecent(room, this._entryFromRecord(record, trimmed));
       }
     } catch { indexContext.skipped++; }
   },
@@ -489,14 +496,15 @@ const indexingMethods = {
     const parts = [];
     let size = 0;
     let skip = false;
-    return (buf, moreInRead = false) => {
+    const consume = buf => {
       let start = 0;
       while (start < buf.length) {
         const nl = buf.indexOf(10, start);
         const length = (nl < 0 ? buf.length : nl) - start;
-        if (!skip && size <= 256 && size + length > 256) {
-          // A read can end in the middle of the header. Look at its first
-          // bytes once, before retaining the rest of a legacy checkpoint.
+        if (!skip && size <= 256 && size + length > 256 &&
+            (size || buf[start + CHECKPOINT_TAG_OFFSET] === CHECKPOINT_PREFIX[CHECKPOINT_TAG_OFFSET])) {
+          // Check the kind byte before allocating a view for each ordinary
+          // message. A read split inside the header still needs the prefix.
           const prefix = buf.subarray(start, start + CHECKPOINT_PREFIX.length);
           const head = size ? Buffer.concat([...parts, prefix], CHECKPOINT_PREFIX.length) : prefix;
           if (head.equals(CHECKPOINT_PREFIX)) {
@@ -506,23 +514,34 @@ const indexingMethods = {
             size = 0;
           }
         }
-        if (!skip) {
-          if (nl < 0) {
+        if (nl < 0) {
+          if (!skip) {
             parts.push(buf.subarray(start));
             size += length;
-          } else if (size) {
-            const whole = Buffer.concat([...parts, buf.subarray(start, nl)], size + length);
-            this._ingestLine(room, indexContext, whole.toString("utf8"));
-          } else {
-            this._ingestLine(room, indexContext, buf.toString("utf8", start, nl));
           }
+          break;
         }
-        if (nl < 0) break;
+        if (size) {
+          const whole = Buffer.concat([...parts, buf.subarray(start, nl)], size + length);
+          parts.length = 0;
+          size = 0;
+          this._ingestLine(room, indexContext, whole.toString("utf8"));
+        } else if (!skip) {
+          this._ingestLine(room, indexContext, buf.toString("utf8", start, nl));
+        }
         indexContext.lines++;
         skip = false;
-        parts.length = 0;
-        size = 0;
         start = nl + 1;
+      }
+    };
+    return (buf, moreInRead = false) => {
+      // A scan only needs the newest contiguous suffix. Evict once per
+      // input slice instead of moving the entire cache for each row.
+      // Restore both limits before yielding or exposing a partial scan.
+      const before = room.recent?.length;
+      try { consume(buf); }
+      finally {
+        if (room.recent?.length !== before) this._trimRecent(room);
       }
       if (!moreInRead) flushScanAnchors(room, indexContext);
     };
@@ -1190,15 +1209,13 @@ const indexingMethods = {
       if (record.enc === 1) return { k: "remote", seq: record.seq, h: record.h, json: remoteEnvelopeJson(record) };
       return { k: "remote", seq: record.seq, text: record.text, json: remoteJson(record.text, record.at || 0, cleanCid(record.cid)) };
     }
-    let json = null;
-    if (line && record.enc === 1 && !record.echoH && MSG_ENC_PREFIX.test(line) && line.endsWith("}")) {
+    let json = null, prefix;
+    if (line && record.enc === 1 && !record.echoH && line.endsWith("}") && (prefix = MSG_ENC_PREFIX.exec(line))) {
       // Stored line is {"k":"msg","seq":N,"enc":1,"role":..,"h":..,"ct":..}:
       // the frame envelope is the same tail behind an {"enc":1, head.
-      const encPrefixMatch = MSG_ENC_PREFIX.exec(line);
-      json = `{"enc":1,${line.slice(encPrefixMatch[0].length, -1)}}`;
-    } else if (line && MSG_PREFIX.test(line) && line.endsWith("}")) {
-      const prefixMatch = MSG_PREFIX.exec(line);
-      json = line.slice(prefixMatch[0].length, -1);
+      json = `{"enc":1,${line.slice(prefix[0].length, -1)}}`;
+    } else if (line && line.endsWith("}") && (prefix = MSG_PREFIX.exec(line))) {
+      json = line.slice(prefix[0].length, -1);
     }
     if (json === null) json = record.enc === 1 ? envelopeFrameJson(record) : JSON.stringify(record.m);
     const entry = { k: "msg", seq: record.seq, json };
@@ -1207,8 +1224,11 @@ const indexingMethods = {
   },
 
   _cachePush(room, entry) {
-    room.recent.push(entry);
-    room.recentBytes += entryBytes(entry);
+    appendRecent(room, entry);
+    this._trimRecent(room);
+  },
+
+  _trimRecent(room) {
     let drop = 0;
     let bytes = room.recentBytes;
     // When persistence is off, trim by bytes only (keeping at least one item) so history has no count cliff.

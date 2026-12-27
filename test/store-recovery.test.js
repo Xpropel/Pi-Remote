@@ -492,6 +492,62 @@ for (const fault of ["short", "grew", "changed"]) {
   });
 }
 
+test("cold input trims the hot cache once per slice and preserves its exact UTF-8 suffix", t => {
+  const { open, file } = fixture(t);
+  const store = open({ cacheSize: 12, cacheMaxBytes: 1200 });
+  const room = store._newRoom(id, file(".jsonl"));
+  const ctx = store._newIndexCtx();
+  const feed = store._lineFeeder(room, ctx);
+  const messages = batch(500, 4);
+  const line = (m, seq) => JSON.stringify({ k: "msg", seq, m }) + "\n";
+  const input = Buffer.from(messages.map((m, i) => line(m, i + 1)).join(""));
+  let trims = 0;
+  for (const method of ["shift", "splice"]) {
+    const remove = room.recent[method];
+    room.recent[method] = function (...args) {
+      trims++;
+      return remove.apply(this, args);
+    };
+  }
+  const check = expected => {
+    const json = expected.map(m => JSON.stringify(m));
+    assert.deepEqual(room.recent.map(entry => entry.json), json);
+    assert.equal(room.recentBytes, json.reduce((sum, value) => sum + Buffer.byteLength(value), 0));
+  };
+  feed(input, true);
+  check(messages.slice(-12));
+  assert.ok(trims <= 1, "evictions must not shift the retained window for every row");
+
+  const large = { ...msg(501), content: "👋".repeat(400) };
+  const split = Buffer.from(line(large, 501));
+  feed(split.subarray(0, 300), true);
+  check(messages.slice(-12));
+  feed(split.subarray(300), true);
+  check([large]); // A single entry can exceed the byte cap.
+  const tail = batch(5, 0, 502).map(m => ({ ...m, content: "汉".repeat(100) }));
+  feed(Buffer.from(tail.map((m, i) => line(m, i + 502)).join("")));
+  check(tail.slice(-3));
+  store._finishIndex(room, ctx);
+  assert.equal(room.seq, 506);
+  assert.equal(room.indexPartial, false);
+});
+
+test("an interrupted cold slice leaves only its bounded, ordered hot cache", t => {
+  const { open, file } = fixture(t);
+  const store = open({ cacheSize: 3 });
+  const room = store._newRoom(id, file(".jsonl"));
+  const feed = store._lineFeeder(room, store._newIndexCtx());
+  const ingest = store._ingestLine;
+  store._ingestLine = function (...args) {
+    if (room.seq === 8) throw new Error("interrupted scan");
+    ingest.apply(this, args);
+  };
+  const data = transcript("partial", batch(12, 100));
+  assert.throws(() => feed(Buffer.from(data)), /interrupted scan/);
+  assert.deepEqual(room.recent.map(entry => entry.seq), [6, 7, 8]);
+  assert.equal(room.recentBytes, room.recent.reduce((n, entry) => n + Buffer.byteLength(entry.json), 0));
+});
+
 test("cold input slices keep the same first and trailing alignment anchors through remote echoes", t => {
   const { open, file } = fixture(t);
   const store = open({ cacheSize: 2, cacheMaxBytes: 1800 });
