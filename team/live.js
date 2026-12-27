@@ -81,11 +81,19 @@ class TeamLive {
     this.workers = new WebSocketServer({ ...options, maxPayload: limits.responseBytes * 6 + 1024 });
     this.heartbeat = setInterval(() => this.ping(), 25_000);
     this.tick = setInterval(() => {
+      let expired;
+      try { expired = store.expire(); }
+      catch (error) {
+        // Retry a rolled-back SQLite sweep next tick. Credentials and
+        // dispatch check deadlines independently of this maintenance.
+        if (error?.code !== "ERR_SQLITE_ERROR" || store.db.db.isTransaction) return this.disconnectAll();
+      }
       try {
-        const { invitations, missed } = store.expire();
-        if (invitations) this.admin("directory");
-        else if (missed.length) this.admin("workload");
-        this.affected(missed);
+        if (expired) {
+          if (expired.invitations) this.admin("directory");
+          else if (expired.missed.length) this.admin("workload");
+          this.affected(expired.missed);
+        }
         for (const project of this.interruptions.keys()) this.recoverTurn(project);
         this.pump();
       } catch { this.disconnectAll(); }

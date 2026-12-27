@@ -350,6 +350,54 @@ test("burst delivery rechecks authorization once per batch and isolates a backlo
   assert.equal(store.history(actor, th.id).items.at(-1).body, "Canonical");
 });
 
+test("a failed expiry audit retries without interrupting an unrelated worker", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const setup = fixture(t);
+  const db = openTeam(setup.dir);
+  try {
+    db.db.exec("CREATE TRIGGER expiry_fault BEFORE INSERT ON audit " +
+      "WHEN new.action='missed' AND NOT EXISTS (SELECT 1 FROM members WHERE name='Recovered') " +
+      "BEGIN SELECT RAISE(ABORT,'temporary fault'); END");
+  } finally { db.close(); }
+  const f = await service(t, setup);
+  const delayed = await f.project("Waiting"), active = await f.project("Active");
+  const ticket = await f.owner.invite("Pending");
+  const pending = await f.owner.start(delayed.id, { title: "Schedule" });
+  const scheduled = await f.owner.submit(pending.id, { message: "Timed", due: ticket.expires - 16 * 60000 });
+  const available = await f.connect(delayed.key, true);
+  const thread = await f.owner.start(active.id, { title: "Unrelated" });
+  const worker = await f.connect(active.key, true);
+  const running = await f.owner.submit(thread.id, { message: "Keep running" });
+  await claim(worker, running.id);
+  const admin = await f.connect(f.owner.session);
+  const watch = () => admin.watch(null, null, { administration: true });
+  await watch();
+
+  now = ticket.expires;
+  t.mock.timers.tick(1000);
+  const outcome = await Promise.race([worker.closed, finish(worker, running.id, "Completed").then(row => row.disposition)]);
+  assert.equal(outcome, "committed");
+  assert.equal((await f.owner.call("tasks/" + scheduled.id)).state, "queued");
+  await f.anonymous("auth/claims", { name: ticket.name, code: ticket.code }, 401);
+  await f.owner.decide(scheduled.id, { action: "cancel" }, 409);
+  const next = await f.owner.submit(pending.id, { message: "Immediate" });
+  await claim(available, next.id);
+  assert.equal((await finish(available, next.id, "On time")).disposition, "committed");
+
+  await f.owner.invite("Recovered");
+  await watch();
+  admin.frames.length = 0;
+  t.mock.timers.tick(1000);
+  await watch();
+  assert.deepEqual(admin.frames.map(frame => frame.resource), ["directory"]);
+  assert.equal((await f.owner.call("tasks/" + scheduled.id)).state, "missed");
+  const events = await f.owner.call("admin/audit?q=" + scheduled.id);
+  assert.equal(events.items.filter(row => row.action === "missed").length, 1);
+  assert.deepEqual((await f.owner.history(thread.id)).items.map(row => row.body), ["Keep running", "Completed"]);
+});
+
 test("a failed result and failed disconnect transaction recover without a repeated dispatch or another project's outage", async t => {
   const setup = fixture(t);
   const db = openTeam(setup.dir);

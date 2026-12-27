@@ -325,21 +325,22 @@ class TeamStore extends Projects {
     });
   }
   expire() {
-    const now = Date.now(), cutoff = now - MISSED_AFTER;
-    const invitations = this.db.run("DELETE FROM invitations WHERE expires<=?", now).changes;
-    this.db.run("DELETE FROM member_claims WHERE expires<=?", now);
-    const missed = this.db.all(`SELECT id,project,member,state FROM jobs
-      WHERE due IS NOT NULL AND due<? AND state IN ('queued','approval')`, cutoff);
-    if (missed.length) {
-      const apply = () => {
+    // The timer publishes one notification batch. If an audit write fails,
+    // retry every transition together, including directory expirations.
+    const apply = () => {
+      const now = Date.now(), cutoff = now - MISSED_AFTER;
+      const invitations = this.db.run("DELETE FROM invitations WHERE expires<=?", now).changes;
+      this.db.run("DELETE FROM member_claims WHERE expires<=?", now);
+      const missed = this.db.all(`SELECT id,project,member,state FROM jobs
+        WHERE due IS NOT NULL AND due<? AND state IN ('queued','approval')`, cutoff);
+      if (missed.length) {
         this.db.run(`UPDATE jobs SET state='missed'
           WHERE due IS NOT NULL AND due<? AND state IN ('queued','approval')`, cutoff);
         for (const job of missed) this.db.audit(null, "missed", job.id);
-      };
-      if (this.db.db.isTransaction) apply();
-      else this.db.write(apply);
-    }
-    return { invitations, missed };
+      }
+      return { invitations, missed };
+    };
+    return this.db.db.isTransaction ? apply() : this.db.write(apply);
   }
 
   // Read the head of two ordered indexes. ORDER BY coalesce(due,created)
@@ -347,8 +348,10 @@ class TeamStore extends Projects {
   candidate(host) {
     const immediate = this.db.one(`SELECT id,created AS ready,seq FROM jobs INDEXED BY immediate_queue
       WHERE project=? AND state='queued' AND due IS NULL ORDER BY created,seq LIMIT 1`, host.id);
+    // An overdue job awaiting its expiry audit cannot block later work.
+    const now = Date.now();
     const scheduled = this.db.one(`SELECT id,due AS ready,seq FROM jobs INDEXED BY job_queue
-      WHERE project=? AND state='queued' AND due<=? ORDER BY due,seq LIMIT 1`, host.id, Date.now());
+      WHERE project=? AND state='queued' AND due BETWEEN ? AND ? ORDER BY due,seq LIMIT 1`, host.id, now - MISSED_AFTER, now);
     if (!immediate) return scheduled;
     if (!scheduled) return immediate;
     return immediate.ready < scheduled.ready ||
