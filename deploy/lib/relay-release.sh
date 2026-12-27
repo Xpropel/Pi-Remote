@@ -195,24 +195,56 @@ verify_release() (
   set -eu
   want=${1:-}
   node_bin=${PI_REMOTE_SERVICE_NODE:-node}
-  health=
-  for attempt in 1 2 3 4 5; do
-    # A web fallback can return the index with HTTP 200 on any URL.
-    health=$(curl --noproxy '*' -fsS --max-time 3 --max-filesize 65536 http://127.0.0.1:7002/healthz 2>/dev/null || true)
-    if printf '%s' "$health" | "$node_bin" -e '
-      try {
-        const h = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
-        if (!h || h.ok !== true || !Number.isInteger(h.proto) ||
-            (process.argv[1] && h.proto !== Number(process.argv[1]))) process.exit(1);
-      } catch { process.exit(1); }
-    ' "$want" >/dev/null 2>&1; then
-      [ -d "$app/data/accounts" ] || { echo "FAIL data_accounts_missing"; exit 1; }
-      echo "HTTP_CODE=200"
-      if [ -n "$want" ]; then echo "OK healthz_proto=$want"; fi
-      exit 0
-    fi
-    if [ "$attempt" != 5 ]; then sleep 1; fi
-  done
+  # Match the viewer installer without sourcing settings as shell code.
+  # Keep one Node process for all probes and require a complete HTTP 200.
+  if "$node_bin" -e '
+    const fs = require("node:fs");
+    const { spawnSync } = require("node:child_process");
+    const [want, envFile, config] = process.argv.slice(1);
+    function read(file) {
+      const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (!stat) return null;
+      if (!stat.isFile()) process.exit(2);
+      return fs.readFileSync(file, "utf8");
+    }
+    let value = process.env.PI_REMOTE_VIEWER_PORT;
+    try {
+      if (!value) {
+        const values = (read(envFile) || "").replace(/^\uFEFF/, "").matchAll(/^[ \t]*PI_REMOTE_VIEWER_PORT[ \t]*=(.*)$/gm);
+        for (const match of values) value = match[1].trim().replace(/[ \t]+#.*$/, "").replace(/^(["\x27])(\d+)\1$/, "$2");
+      }
+      if (!value) {
+        const settings = JSON.parse((read(config) ?? "{}").replace(/^\uFEFF/, ""));
+        if (!settings || typeof settings !== "object" || Array.isArray(settings)) process.exit(2);
+        if (settings.viewerPort !== undefined && !Number.isSafeInteger(settings.viewerPort)) process.exit(2);
+        value = settings.viewerPort ?? 7002;
+      }
+    } catch { process.exit(2); }
+    const port = Number(value);
+    if (!/^\d+$/.test(String(value).trim()) || port < 1 || port > 65535) process.exit(2);
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const result = spawnSync("curl", [
+        "--disable", "--noproxy", "*", "-fsS", "--max-time", "3", "--max-filesize", "65536",
+        "--write-out", "\n%{http_code}", "http://127.0.0.1:" + port + "/healthz",
+      ], { stdio: ["ignore", "pipe", "ignore"], encoding: "utf8", maxBuffer: 65540 });
+      if (!result.error && result.status === 0 && result.stdout.endsWith("\n200")) {
+        try {
+          const h = JSON.parse(result.stdout.slice(0, -4));
+          if (h?.ok === true && Number.isInteger(h.proto) && (!want || h.proto === Number(want))) process.exit(0);
+        } catch { /* A fall-through page or broken reply cannot confirm the release. */ }
+      }
+      if (attempt < 4 && spawnSync("sleep", ["1"], { stdio: "ignore" }).status !== 0) process.exit(1);
+    }
+    process.exit(1);
+  ' "$want" "${PI_REMOTE_ENV_FILE:-/etc/pi-remote.env}" "$app/relay/config.json"; then
+    [ -d "$app/data/accounts" ] || { echo "FAIL data_accounts_missing"; exit 1; }
+    echo "HTTP_CODE=200"
+    if [ -n "$want" ]; then echo "OK healthz_proto=$want"; fi
+    exit 0
+  elif [ "$?" = 2 ]; then
+    echo "FAIL invalid_viewer_port"
+    exit 1
+  fi
   if [ -n "$want" ]; then echo "FAIL healthz_proto_not_$want"; else echo "FAIL healthz"; fi
   exit 1
 )

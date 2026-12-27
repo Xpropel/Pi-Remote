@@ -104,6 +104,13 @@ Use a trusted SSH alias with the deployment privileges required by the server. T
 
 Check the dependencies and the matching client builds first. The relay scripts use the manifest in `deploy/relay-files.txt` and verify a SHA-256 checksum before installing the staged service and code under a deployment lock. They require an existing working Node.js installation and production dependencies. They do not refresh the maintenance tools, so keep a full matching release available separately.
 
+Both installers check the server’s loopback viewer. They use `PI_REMOTE_VIEWER_PORT` in the remote
+environment first, then the same setting in `/etc/pi-remote.env`, then the numeric `viewerPort` in
+`relay/config.json`. The default is 7002. Keep the port consistent with the running service.
+The relay installer needs a complete HTTP 200 response from `/healthz` with `ok: true` and
+`proto: 5` before confirming an update. A failed check triggers rollback to the previous
+installation. A manual rollback accepts the restored service’s protocol version.
+
 ### Updating and recovering the viewer
 
 Run from the source checkout with the UI dependencies installed (`npm --prefix ui ci`). A local build
@@ -120,9 +127,8 @@ checks the packaged files and sends them over one SSH connection. The remote ins
 uploads and takes the same directory lock as a relay update. Account files, conversations and systemd
 configuration stay untouched.
 
-The default check uses `PI_REMOTE_VIEWER_PORT` from the remote environment or `/etc/pi-remote.env`,
-then `viewerPort` from `relay/config.json`, with 7002 as the default. An explicit environment port skips
-reading the service’s private settings. For a reverse proxy or a server
+For a viewer-only update, an explicit remote environment port skips reading the service’s private
+settings. For a reverse proxy or a server
 that binds only to a specific interface, pass `--viewer-base https://viewer.example` or
 `-ViewerBase https://viewer.example` to verify from the deployment computer. Use a credential-free
 URL without a query string or fragment. Verification checks that the viewer build and the running relay both use protocol 5. It compares the

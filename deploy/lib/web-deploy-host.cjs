@@ -129,7 +129,10 @@ async function verify(base, samples) {
     return Buffer.concat(chunks, total);
   }
   try {
-    const health = JSON.parse((await read("healthz", 65536)).toString("utf8"));
+    const body = await read("healthz", 65536);
+    let health;
+    try { health = JSON.parse(body.toString("utf8")); }
+    catch { fail("The viewer endpoint returned an invalid health response."); }
     if (health?.ok !== true || health.proto !== VIEWER_PROTOCOL) fail(`A protocol ${VIEWER_PROTOCOL} relay is required.`);
     for (let i = 0; i < samples.length; i += 4) {
       await Promise.all(samples.slice(i, i + 4).map(async row => {
@@ -150,17 +153,24 @@ function loopback(app, env = process.env) {
   // permission to read the service's private environment file.
   if (!env.PI_REMOTE_VIEWER_PORT && stat(envFile)) {
     fileInfo(envFile);
-    const values = fs.readFileSync(envFile, "utf8").matchAll(/^\s*PI_REMOTE_VIEWER_PORT\s*=\s*["']?(\d+)["']?\s*(?:#.*)?$/gm);
-    for (const match of values) fromFile = match[1];
+    const values = fs.readFileSync(envFile, "utf8").replace(/^\uFEFF/, "").matchAll(/^[ \t]*PI_REMOTE_VIEWER_PORT[ \t]*=(.*)$/gm);
+    for (const match of values) fromFile = match[1].trim().replace(/[ \t]+#.*$/, "").replace(/^(["'])(\d+)\1$/, "$2");
   }
   const config = path.join(app, "relay", "config.json");
   let fromConfig;
   if (!env.PI_REMOTE_VIEWER_PORT && !fromFile && stat(config)) {
     fileInfo(config);
-    fromConfig = JSON.parse(fs.readFileSync(config, "utf8")).viewerPort;
+    const text = fs.readFileSync(config, "utf8").replace(/^\uFEFF/, "");
+    let settings;
+    try { settings = JSON.parse(text); }
+    catch { fail("Invalid relay configuration."); }
+    if (!settings || typeof settings !== "object" || Array.isArray(settings)) fail("Invalid relay configuration.");
+    fromConfig = settings.viewerPort;
+    if (fromConfig !== undefined && !Number.isSafeInteger(fromConfig)) fail("Invalid viewer port on the server.");
   }
-  const port = Number(env.PI_REMOTE_VIEWER_PORT || fromFile || fromConfig || 7002);
-  if (!Number.isSafeInteger(port) || port < 1 || port > 65535) fail("Invalid viewer port on the server.");
+  const value = env.PI_REMOTE_VIEWER_PORT || fromFile || (fromConfig ?? 7002);
+  const port = Number(value);
+  if (!/^\d+$/.test(String(value).trim()) || port < 1 || port > 65535) fail("Invalid viewer port on the server.");
   return "http://127.0.0.1:" + port;
 }
 

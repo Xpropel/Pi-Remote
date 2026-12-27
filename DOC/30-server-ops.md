@@ -83,7 +83,7 @@ A rehearsal leaves the installed data unchanged. Restart the original with `sudo
 
 ## 6. Updates and troubleshooting
 
-Personal protocol 5 requires matching relay, viewer and computer components. Use the [update procedures](../deploy/README.md#4-updating-an-existing-installation). Server upload scripts expect specific paths and verify the standard loopback viewer on port 7002. If you use a different port or unit layout, check the deployment plan against your local configuration. Do not start an older executable against upgraded data without verifying compatibility.
+Personal protocol 5 requires matching relay, viewer and computer components. Use the [update procedures](../deploy/README.md#4-updating-an-existing-installation). The relay installer checks the server’s loopback viewer on the configured port, which defaults to 7002. If you use a custom unit layout or a viewer that cannot accept loopback connections, check the deployment plan against your local configuration. Do not start an older executable against upgraded data without verifying compatibility.
 
 | Symptom | First checks |
 | --- | --- |

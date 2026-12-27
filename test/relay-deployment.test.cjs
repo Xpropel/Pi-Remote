@@ -85,7 +85,10 @@ case "$1" in
     fi
     ;;
 esac`);
-  tool("curl", 'cat "$HEALTH"');
+  tool("curl", `
+[ "\${!#}" = "http://127.0.0.1:\${EXPECTED_PORT:-7002}/healthz" ]
+cat "$HEALTH"
+case "$*" in *--write-out*) printf '\\n200' ;; esac`);
   // Exercise both actual listeners in the newly installed tree using
   // separate ephemeral data and ports, and save its real health reply.
   write(join(dir, "probe.cjs"), `
@@ -113,6 +116,7 @@ const { startRelay } = require(join(process.cwd(), "relay/server.js"));
         POWERSHELL_TELEMETRY_OPTOUT: "1", POWERSHELL_UPDATECHECK: "Off",
         PI_REMOTE_APP_DIR: app, PI_REMOTE_UNIT_FILE: unit, PI_REMOTE_ENV_FILE: join(dir, "private.env"),
         PI_REMOTE_DROPIN_FILE: join(dir, "no-dropin"), PI_REMOTE_SERVICE_NODE: process.execPath,
+        EXPECTED_PORT: opts.port || "7002",
         HEALTH: join(dir, "health"), PROBE: join(dir, "probe.cjs"), FAULT: opts.fault || "",
       },
     });
@@ -172,7 +176,9 @@ for (const ps of [false, true]) {
   test(name + " installs a clean runnable relay and recovers the prior unit and code", { skip: ps ? !powershell : !linux }, t => {
     const h = lab(t);
     fs.chmodSync(join(h.source, "relay/api/models.js"), 0o400);
-    const r = h.run(ps);
+    const port = ps ? "7210" : "7211";
+    fs.appendFileSync(join(dirname(h.app), "private.env"), "PI_REMOTE_VIEWER_PORT=" + port + "\n");
+    const r = h.run(ps, { port });
     assert.equal(r.status, 0, r.output);
     assert.match(r.output, /OK checksum_and_runtime/);
     assert.match(r.output, /OK healthz_proto=5/);
@@ -185,7 +191,7 @@ for (const ps of [false, true]) {
       assert.equal(h.read(join(h.app, "relay", file)), h.read(join(h.source, "relay", file)), file);
     }
     for (const file of ["extra.js", ".env", "api/obsolete.js"]) assert.equal(fs.existsSync(join(h.app, "relay", file)), false);
-    const previous = h.run(ps, { rollback: true });
+    const previous = h.run(ps, { rollback: true, port });
     assert.equal(previous.status, 0, previous.output);
     h.original();
   });

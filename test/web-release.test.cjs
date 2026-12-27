@@ -11,7 +11,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
 const { parse, pack, bootstrap } = require("../deploy/lib/web-deploy.cjs");
-const { publish, recover, inventory, loopback } = require("../deploy/lib/web-deploy-host.cjs");
+const { publish, recover, inventory, loopback, verify } = require("../deploy/lib/web-deploy-host.cjs");
 const installer = require.resolve("../deploy/lib/web-deploy-host.cjs");
 const linux = { skip: process.platform !== "linux" || spawnSync("flock", ["--version"]).status !== 0 };
 
@@ -72,10 +72,16 @@ test("publication defaults to the remote viewer port and reads only the relevant
   assert.equal(loopback(app, env), "http://127.0.0.1:7002");
   write(path.join(app, "relay/config.json"), JSON.stringify({ viewerPort: 8100 }));
   assert.equal(loopback(app, env), "http://127.0.0.1:8100");
+  write(path.join(app, "relay/config.json"), "\uFEFF" + JSON.stringify({ viewerPort: 8100 }));
+  assert.equal(loopback(app, env), "http://127.0.0.1:8100");
   write(envFile, "UNRELATED='never run a command'\nPI_REMOTE_VIEWER_PORT=7101\nPI_REMOTE_VIEWER_PORT='7102'\n");
   assert.equal(loopback(app, env), "http://127.0.0.1:7102");
   assert.equal(loopback(app, { ...env, PI_REMOTE_VIEWER_PORT: "7103" }), "http://127.0.0.1:7103");
   assert.throws(() => loopback(app, { ...env, PI_REMOTE_VIEWER_PORT: "70000" }), /Invalid viewer port/);
+  write(envFile, "\uFEFFPI_REMOTE_VIEWER_PORT=7109\n");
+  assert.equal(loopback(app, env), "http://127.0.0.1:7109");
+  write(envFile, "PI_REMOTE_VIEWER_PORT=7110\nPI_REMOTE_VIEWER_PORT=invalid\n");
+  assert.throws(() => loopback(app, env), /Invalid viewer port/);
   // An explicit port should not require access to the relay's credentials.
   fs.chmodSync(envFile, 0o000);
   assert.equal(loopback(app, { ...env, PI_REMOTE_VIEWER_PORT: "7104" }), "http://127.0.0.1:7104");
@@ -84,6 +90,21 @@ test("publication defaults to the remote viewer port and reads only the relevant
   fs.mkdirSync(envFile);
   assert.equal(loopback(app, { ...env, PI_REMOTE_VIEWER_PORT: "7105" }), "http://127.0.0.1:7105");
   assert.throws(() => loopback(app, env), /Missing or linked/);
+});
+
+test("web deployment diagnostics omit private configuration and malformed response bodies", async t => {
+  const { app, envFile } = fixture(t);
+  const marker = "private-content";
+  write(path.join(app, "relay/config.json"), marker);
+  assert.throws(() => loopback(app, { PI_REMOTE_ENV_FILE: envFile }), /Invalid relay configuration/);
+  const local = createServer((_req, res) => res.end(marker));
+  local.listen(0, "127.0.0.1");
+  await once(local, "listening");
+  t.after(() => local.close());
+  const samples = ["index.html", "verify.html", "verify.js", "favicon.svg", "a.png", "b.png"]
+    .map(name => ({ name, size: 1, hash: "a".repeat(64) }));
+  await assert.rejects(verify("http://127.0.0.1:" + local.address().port, samples),
+    error => /health response/.test(error.message) && !error.message.includes(marker));
 });
 
 function prepareClient(box) {

@@ -147,12 +147,22 @@ test("deployment requires a healthy JSON response matching the exact protocol", 
   const dir = makeTemp(t, "pi-verify-");
   fs.mkdirSync(path.join(dir, "data/accounts"), { recursive: true });
   const bin = makeBin(dir, {
-    curl: '#!/bin/sh\nprintf "%s" "$HEALTH"\n',
+    curl: `#!/bin/sh
+for arg; do url=$arg; done
+printf '%s' "$url" > "$REQUEST_URL"
+printf '%s' "$HEALTH"
+case "$*" in *--write-out*) printf '\\n%s' "$HTTP_CODE" ;; esac
+exit "$TRANSFER_STATUS"
+`,
     sleep: "#!/bin/sh\nexit 0\n",
   });
-  const run = (health, wanted = "5") => runBody(relayBody("verify_release"), {
-    ...process.env, PATH: bin + path.delimiter + process.env.PATH, HEALTH: health,
+  const request = path.join(dir, "request");
+  const envFile = path.join(dir, "service.env");
+  const run = (health, wanted = "5", overrides = {}) => runBody(relayBody("verify_release"), {
+    ...process.env, PATH: bin + path.delimiter + process.env.PATH, HEALTH: health, REQUEST_URL: request,
+    HTTP_CODE: "200", TRANSFER_STATUS: "0", PI_REMOTE_ENV_FILE: envFile, PI_REMOTE_VIEWER_PORT: "",
     app: dir, PI_REMOTE_SERVICE_NODE: process.execPath,
+    ...overrides,
   }, [wanted]);
   const ok = run('{"proto":5, "ok": true}');
   assert.equal(ok.status, 0, ok.stderr);
@@ -166,6 +176,35 @@ test("deployment requires a healthy JSON response matching the exact protocol", 
   }
   assert.equal(run('{"ok":true,"proto":4}', "").status, 0, "an explicit rollback checks the restored service");
   assert.notEqual(run("index", "").status, 0);
+  const body = '{"ok":true,"proto":5}';
+  for (const overrides of [{ HTTP_CODE: "302" }, { TRANSFER_STATUS: "18" }]) {
+    const result = run(body, "5", overrides);
+    assert.notEqual(result.status, 0, "only a complete HTTP 200 is a successful probe");
+    assert.doesNotMatch(result.stdout, /HTTP_CODE=200/);
+  }
+  const config = path.join(dir, "relay/config.json");
+  fs.mkdirSync(path.dirname(config));
+  fs.writeFileSync(config, '\uFEFF{"viewerPort":7200}');
+  const check = (port, overrides = {}) => {
+    assert.equal(run(body, "5", overrides).status, 0);
+    assert.equal(fs.readFileSync(request, "utf8"), "http://127.0.0.1:" + port + "/healthz");
+  };
+  check(7200);
+  fs.writeFileSync(envFile, "PI_REMOTE_VIEWER_PORT=7201\nPI_REMOTE_VIEWER_PORT='7202'\n");
+  check(7202);
+  check(7203, { PI_REMOTE_VIEWER_PORT: "7203" });
+  fs.unlinkSync(request);
+  fs.writeFileSync(envFile, "PI_REMOTE_VIEWER_PORT=70000\n");
+  assert.notEqual(run(body).status, 0);
+  assert.equal(fs.existsSync(request), false);
+  fs.unlinkSync(envFile);
+  const privateValue = "sensitive-invalid-setting";
+  fs.writeFileSync(config, privateValue);
+  const invalid = run(body);
+  assert.notEqual(invalid.status, 0);
+  assert.ok(!(invalid.stdout + invalid.stderr).includes(privateValue));
+  assert.equal(fs.existsSync(request), false);
+  check(7204, { PI_REMOTE_VIEWER_PORT: "7204" });
 });
 
 const SH_SCRIPTS = ["lib/relay-release.sh", "start-pi.sh", "attach.sh", "sync-extension.sh", "deploy-relay.sh", "deploy-web.sh", "linux/push.sh", "darwin/supervise-attach.sh"];
