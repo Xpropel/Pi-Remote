@@ -1,12 +1,14 @@
 import { SessionRows } from "../sidebar/components/SessionRows.tsx"
 import { OlderSessions } from "../sidebar/components/OlderSessions"
 import { useMobileDeviceMenu } from "./useMobileDeviceMenu"
-import { useCallback, useMemo, useRef, useState } from "react"
+import { useCallback, useMemo, useState } from "react"
 import { hapticImpact, hapticSelection } from "@/platform/haptics"
 import { PI_SIDEBAR_COPY, type PiSidebarActions, type PiSidebarData, type PiSidebarGroup, type PiSidebarSession } from "../sidebar/types.ts"
 import { MOBILE_GROUP_TONE_LABEL, mobileGroupToneOf } from "./groupTone.ts"
 import { IconArchive, IconChevronRight, IconCompose, IconFolder, IconGrid, IconHome, IconInbox, IconMonitor, IconPin, IconSearch, IconSettings } from "./icons"
 import { LongPressCard } from "./LongPressCard"
+import { useMobileListPosition } from "./listPosition"
+import { usePiMotion } from "../hooks/useReducedMotion"
 import { MobileTopBar } from "./MobileTopBar"
 import { SwipeRow } from "./SwipeRow"
 import type { PiMobileNavProps } from "./types.ts"
@@ -114,13 +116,13 @@ export function MobileListHome({
   const openPreview = useCallback((session: PiSidebarSession, rect?: DOMRect) => {
     setPreview({ session, rect: rect ?? null })
   }, [])
-  const [showFolders, setShowFolders] = useState(false)
-  const scrollRef = useRef<HTMLDivElement>(null)
+  const { showFolders, setShowFolders, scrollRef } = useMobileListPosition(archiveView)
+  const { scrollBehavior } = usePiMotion()
   const { wrapRef, triggerRef, activeDevice, online, open: menuOpen, toggle } = useMobileDeviceMenu(data, actions)
   const groups = useMemo(() => data.groups.filter((group) => group.kind !== "archive"), [data.groups])
-  const visibleCount = useMemo(() => groups.reduce((count, group) => count + group.count, 0), [groups])
   // Flat recent conversations list (ChatGPT mobile style): deduplicated, pinned first, newest eventAt first.
   const recentSessions = useMemo(() => {
+    if (archiveView || showFolders) return []
     const seen = new Set<string>()
     const pinnedRows: PiSidebarSession[] = []
     const regularRows: PiSidebarSession[] = []
@@ -134,7 +136,7 @@ export function MobileListHome({
     }
     const byRecent = (a: PiSidebarSession, b: PiSidebarSession) => (b.eventAt ?? 0) - (a.eventAt ?? 0)
     return [...pinnedRows.sort(byRecent), ...regularRows.sort(byRecent)]
-  }, [groups])
+  }, [groups, archiveView, showFolders])
   const inboxCount = data.inboxCount ?? 0
   const activeDeviceName = activeDevice?.name ?? t("Local")
   return (
@@ -158,7 +160,7 @@ export function MobileListHome({
                 onClick={() => {
                   hapticSelection()
                   setShowFolders(false)
-                  scrollRef.current?.scrollTo({ top: 0, behavior: "smooth" })
+                  scrollRef.current?.scrollTo({ top: 0, behavior: scrollBehavior })
                 }}
               >
                 <IconHome size={25} className="pm-home-nav-icon" />
@@ -187,6 +189,7 @@ export function MobileListHome({
                 <button
                   type="button"
                   className="pm-home-nav-row"
+                  data-pi-list-control="inbox"
                   aria-label={inboxCount > 0 ? tpl`Pending (${inboxCount})` : undefined}
                   onClick={() => { hapticSelection(); actions.openInbox?.() }}
                 >
@@ -224,7 +227,7 @@ export function MobileListHome({
             )
           ) : showFolders ? (
             <div className="pm-home-folders">
-              {!data.groups.length && !data.sessionPage?.error ? <p className="pm-home-note">{visibleCount === 0 && !data.sessionPage?.loading ? t("No sessions yet") : t("Loading sessions…")}</p> : null}
+              {!data.groups.length && !data.sessionPage?.error ? <p className="pm-home-note">{data.sessionPage?.loading ? t("Loading sessions…") : t("No sessions yet")}</p> : null}
               {groups.map((group) => (
                 <ListGroup key={group.id} group={group} actions={actions} onOpen={onOpenSession} activeMenuKey={preview?.session.key ?? null} onLongPress={openPreview} />
               ))}
@@ -268,6 +271,7 @@ export function MobileListHome({
           <button
             type="button"
             className="pm-new-pill"
+            data-pi-list-control="new"
             data-pi-mobile-surface="P11-MOB-06"
             aria-label={data.newSessionLabel ?? t("New session")}
             onClick={() => {
@@ -282,6 +286,7 @@ export function MobileListHome({
             <button
               type="button"
               className="pm-dock-icon-btn"
+              data-pi-list-control="search"
               aria-label={t("Search")}
               onClick={() => {
                 hapticSelection()
@@ -293,6 +298,7 @@ export function MobileListHome({
             <button
               type="button"
               className="pm-dock-icon-btn"
+              data-pi-list-control="settings"
               aria-label={t("Settings")}
               onClick={() => {
                 hapticSelection()

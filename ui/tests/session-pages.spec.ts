@@ -729,6 +729,86 @@ test("phone list requests only the chosen live room, then restores it on reload"
   }
 })
 
+test("Back returns a phone reader to the same list position and focused session", async ({ page }) => {
+  const host = await mobileLanding(page)
+  try {
+    await page.emulateMedia({ reducedMotion: "reduce" })
+    await host.login()
+    const scroll = page.locator(".pm-home-scroll")
+    const more = scroll.locator("[data-load-older-sessions]")
+    await more.click()
+    await expect(more).toContainText("200 / 259")
+    await more.click()
+    await expect(more).toHaveCount(0)
+    await scroll.evaluate(el => { el.scrollTop = el.scrollHeight })
+    const row = scroll.locator('[data-pi-row-key="session-00250"]')
+    await expect(row).toBeInViewport()
+    await row.focus()
+    const position = () => scroll.evaluate(el => el.scrollTop)
+    const before = await position()
+    expect(before).toBeGreaterThan(10_000)
+    await row.press("Enter")
+    await expect.poll(() => host.previews).toEqual(["session-00250"])
+    await page.evaluate(() => {
+      const mount = new MutationObserver(() => {
+        const scroll = document.querySelector<HTMLElement>(".pm-home-scroll")
+        if (!scroll) return
+        mount.disconnect()
+        const paint = new ResizeObserver(() => {
+          paint.disconnect()
+          const box = scroll.getBoundingClientRect()
+          const covered = [.3, .5, .7].every(y =>
+            document.elementFromPoint(box.x + box.width / 2, box.y + box.height * y)?.closest("[data-pi-row-key]"))
+          Object.assign(window, { firstListPaint: { top: scroll.scrollTop, covered } })
+        })
+        paint.observe(scroll)
+      })
+      mount.observe(document.body, { subtree: true, childList: true })
+    })
+    await page.goBack()
+    await expect(page.locator('[data-pi-phone-nav="list"]')).toHaveCount(1)
+    await expect.poll(position).toBeCloseTo(before, 0)
+    await expect(row).toBeInViewport()
+    await expect(row).toBeFocused()
+    expect(await page.evaluate(() => Reflect.get(window, "firstListPaint"))).toEqual({ top: before, covered: true })
+    expect(host.pages).toHaveLength(3)
+  } finally {
+    await page.close()
+    await host.close()
+  }
+})
+
+test("closing phone search or settings preserves the folder view and its reading position", async ({ page }) => {
+  const host = await mobileLanding(page)
+  try {
+    await host.login()
+    await page.getByRole("button", { name: "More", exact: true }).click()
+    const folders = page.locator('[data-home-view="folders"]')
+    const scroll = folders.locator(".pm-home-scroll")
+    await folders.locator('.pm-group-toggle[aria-expanded="false"]').first().click()
+    await scroll.evaluate(el => { el.scrollTop = 2080 })
+    const position = () => scroll.evaluate(el => el.scrollTop)
+    await expect.poll(position).toBe(2080)
+    for (const button of ["Search", "Settings"]) {
+      await page.getByRole("button", { name: button, exact: true }).click()
+      await expect(folders).toHaveCount(0)
+      await page.goBack()
+      await expect(folders).toBeVisible()
+      await expect.poll(position).toBe(2080)
+      await expect(page.getByRole("button", { name: button, exact: true })).toBeFocused()
+    }
+    await addOffice(host)
+    await page.getByRole("button", { name: /Switch device:/ }).click()
+    await page.getByRole("menuitemradio", { name: /Office/ }).click()
+    await expect(page.getByRole("button", { name: /Switch device: current Office/ })).toBeVisible()
+    await expect(page.locator('[data-home-view="chats"]')).toBeVisible()
+    expect(await page.locator(".pm-home-scroll").evaluate(el => el.scrollTop)).toBe(0)
+  } finally {
+    await page.close()
+    await host.close()
+  }
+})
+
 test("a drawer session replaces the chat address after its menu closes", async ({ page }) => {
   const host = await mobileLanding(page, "drawer")
   try {
@@ -778,6 +858,13 @@ test("an expanded phone drawer keeps all 259 sessions reachable without mounting
     await page.setViewportSize({ width: 425, height: 712 })
     await visitRows(page, ".pm-drawer-scroll", 259)
     await expect(row).toBeFocused()
+    await scroll.evaluate(el => { el.scrollTop = 9000 })
+    await expect(scroll.locator('[data-pi-row-key="session-00180"]')).toBeInViewport()
+    await page.keyboard.press("Escape")
+    await expect(scroll).toHaveCount(0)
+    await page.getByRole("button", { name: /Open sidebar/ }).click()
+    await expect.poll(() => scroll.evaluate(el => el.scrollTop)).toBe(9000)
+    await expect(scroll.locator('[data-pi-row-key="session-00180"]')).toBeInViewport()
     expect(host.subscriptions).toEqual(["session-00000"])
     expect(host.previews).toEqual([])
   } finally {

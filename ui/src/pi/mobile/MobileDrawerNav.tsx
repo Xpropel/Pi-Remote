@@ -39,6 +39,8 @@ export function MobileDrawerNav({
     setPreview({ session, rect: rect ?? null })
   }, [])
   const asideRef = useRef<HTMLElement>(null)
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const previousTop = useRef(0)
   const { sheetSlide } = usePiMotion()
   /*
    * Closing phase (anim audit B2b): a close request no longer unmounts the
@@ -68,6 +70,7 @@ export function MobileDrawerNav({
   }, [])
   const beginClose = useCallback(() => {
     if (phaseRef.current !== "open") return
+    previousTop.current = scrollRef.current?.scrollTop ?? 0
     closeIfOpen()
     if (!slideRef.current) {
       finishClose()
@@ -79,6 +82,14 @@ export function MobileDrawerNav({
   }, [closeIfOpen, finishClose])
   const beginCloseRef = useRef(beginClose)
   useMobileLayer(interactive, beginClose)
+  useLayoutEffect(() => {
+    const scroll = scrollRef.current
+    if (!interactive || !scroll || !previousTop.current) return
+    const top = previousTop.current
+    queueMicrotask(() => {
+      if (scroll === scrollRef.current) scroll.scrollTop = top
+    })
+  }, [interactive])
   useLayoutEffect(() => {
     beginCloseRef.current = beginClose
   })
@@ -165,7 +176,7 @@ export function MobileDrawerNav({
             </button>
           ) : null}
         </div>
-        <div className="pm-drawer-scroll">
+        <div ref={scrollRef} className="pm-drawer-scroll">
           <div ref={wrapRef} className="pm-drawer-device-wrap">
             <button
               ref={triggerRef}

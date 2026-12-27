@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react"
+import { useContext, useEffect, useMemo, useRef, useState, type CSSProperties } from "react"
 import type { PiTheme } from "@/components/pi/shared/viewport"
 import { MenuItem, MenuSurface } from "@/components/kit"
 import { File, GitCompareArrows, SquareTerminal, Terminal } from "@/components/kit/icons"
@@ -26,6 +26,7 @@ import {
 } from "@/components/pi/shared"
 import { usePiPhoneNav, type PiPhoneNav } from "@/pi/hooks/usePiPhoneNav"
 import { MobileLayerContext, useMobileLayers } from "@/pi/mobile/layers"
+import { MobileListContext, useMobileListVisit } from "@/pi/mobile/listPosition"
 import { openBodySearchHit } from "@/pi/hooks/useBodySearch"
 import { bootInputOf, bootViewOf, connectingText, relayHostOf, type PiBootView } from "@/pi/model/boot"
 import { isNativeApp } from "@/relay/relayEndpoint"
@@ -87,6 +88,7 @@ function useBootKind(relay: Relay) {
  */
 function PhoneNavShell(props: PiAppProps & { theme?: PiTheme }) {
   const { layers, register } = useMobileLayers()
+  const listVisit = useMobileListVisit(props.relay.selectedDeviceId, props.relay.historyEpoch)
   const { anchorRef, ...nav } = usePiPhoneNav(props, useBootKind(props.relay), layers)
   useEffect(() => {
     if (!props.relay.authed) return
@@ -96,7 +98,9 @@ function PhoneNavShell(props: PiAppProps & { theme?: PiTheme }) {
   return (
     <>
       <MobileLayerContext.Provider value={register}>
-        <PhoneShell {...props} nav={nav} />
+        <MobileListContext.Provider value={listVisit}>
+          <PhoneShell {...props} nav={nav} />
+        </MobileListContext.Provider>
       </MobileLayerContext.Provider>
       <span ref={anchorRef} hidden data-pi-phone-nav={nav.page} />
     </>
@@ -204,7 +208,8 @@ function CursorMobileShell({
   const isStatic = usePiStatic()
   const stage = usePiFrame().mode !== "product"
   // Archive view is just a local list toggle (local archive), not a route; matches desktop sidebar
-  const [archiveView, setArchiveView] = useState(false)
+  const listVisit = useContext(MobileListContext)
+  const [archiveView, setArchiveView] = useState(listVisit?.position?.archive ?? false)
   const shellTheme = mobileThemeOf(theme)
   const mobileSide = useMobileSidebarData(p, { theme: shellTheme, listHome: page !== "chat", archiveView })
   const currentGroupId = mobileSide.data.groups.find((group) => group.kind === "workspace" && group.sessions.some((session) => session.selected))?.id
@@ -624,5 +629,6 @@ function PhonePage({
     )
   }
   // P11 B3: connect list/chat pages to shared mobile framework (sub-components guarantee unconditional hook calls)
-  return <CursorMobileShell key={p.relay.historyEpoch} p={p} page={page} nav={nav} sheets={sheets} extras={extras} theme={theme} bootReady={boot === "ready"} />
+  const listScope = JSON.stringify([p.relay.historyEpoch, p.relay.selectedDeviceId])
+  return <CursorMobileShell key={listScope} p={p} page={page} nav={nav} sheets={sheets} extras={extras} theme={theme} bootReady={boot === "ready"} />
 }
