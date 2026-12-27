@@ -109,3 +109,45 @@ test("a pending Android Back registration cannot block the initial link", async 
   await page.evaluate(() => Reflect.get(window, "finishBack")())
   expect(errors).toEqual([])
 })
+
+test("Android login retains current window mode, IME and field focus across overlapping bridge events", async ({ page }) => {
+  const sockets: string[] = []
+  await page.routeWebSocket(/.*/, socket => { sockets.push(socket.url()) })
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.addInitScript(() => {
+    Object.assign(window, {
+      androidBridge: { postMessage() {} },
+      Capacitor: { Plugins: { PiWindowMetrics: {
+        getMetrics: () => new Promise(resolve => Reflect.set(window, "initialMetrics", resolve)),
+        addListener(_event: string, change: (value: unknown) => void) {
+          Reflect.set(window, "updateMetrics", change)
+          return { remove() {} }
+        },
+      } } },
+    })
+  })
+  await page.goto("/")
+  const address = page.getByLabel("Relay server address", { exact: true })
+  await address.fill("127.0.0.1:7190")
+  const snapshot = {
+    platform: "android", deviceClass: "phone", width: 390, height: 844,
+    windowMode: "split", hardwareKeyboardConnected: true, keyboardInsetBottom: 216, foldingFeatures: [],
+  }
+  await page.evaluate(value => {
+    Reflect.get(window, "updateMetrics")(value)
+    window.visualViewport!.dispatchEvent(new Event("resize"))
+    window.visualViewport!.dispatchEvent(new Event("scroll"))
+  }, snapshot)
+  const root = page.locator("html")
+  await expect(root).toHaveAttribute("data-pi-window-mode", "split")
+  await page.evaluate(async value => {
+    Reflect.get(window, "initialMetrics")({ ...value, windowMode: "full", hardwareKeyboardConnected: false, keyboardInsetBottom: 0 })
+    await new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done())))
+  }, snapshot)
+  await expect(root).toHaveAttribute("data-pi-window-mode", "split")
+  await expect(root).toHaveAttribute("data-pi-hw-keyboard", "true")
+  await expect(root).toHaveCSS("--pi-kb-inset", "216px")
+  await expect(address).toBeFocused()
+  await expect(address).toHaveValue("127.0.0.1:7190")
+  expect(sockets).toEqual([])
+})

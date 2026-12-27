@@ -91,10 +91,15 @@ interface WindowMetricsGlobalLike {
     addEventListener?(type: "resize" | "scroll", listener: () => void): void
     removeEventListener?(type: "resize" | "scroll", listener: () => void): void
   } | null
+  document?: {
+    hidden?: boolean
+    addEventListener?(type: "visibilitychange", listener: () => void): void
+    removeEventListener?(type: "visibilitychange", listener: () => void): void
+  }
   getWindowSegments?: () => readonly SegmentLike[] | null
   matchMedia?(query: string): MediaQueryLike
-  addEventListener?(type: "resize" | "orientationchange", listener: () => void): void
-  removeEventListener?(type: "resize" | "orientationchange", listener: () => void): void
+  addEventListener?(type: "resize" | "orientationchange" | "pagehide" | "pageshow", listener: () => void): void
+  removeEventListener?(type: "resize" | "orientationchange" | "pagehide" | "pageshow", listener: () => void): void
   requestAnimationFrame?(cb: () => void): number
   cancelAnimationFrame?(id: number): void
   Capacitor?: {
@@ -203,6 +208,7 @@ export function inferWebFoldingFeatures(
 ): FoldingFeatureInfo[] {
   if (!Array.isArray(segments) || segments.length < 2) return []
   const normalize = (seg: SegmentLike): FoldSegmentRect | null => {
+    if (!seg || typeof seg !== "object") return null
     const x = typeof seg.x === "number" ? seg.x : seg.left
     const y = typeof seg.y === "number" ? seg.y : seg.top
     const width = seg.width
@@ -288,10 +294,13 @@ export function readWebWindowMetricsSnapshot(
 ): WindowMetricsSnapshot {
   const width = finiteRoundedPx(win?.innerWidth, 1280)
   const height = finiteRoundedPx(win?.innerHeight, 800)
-  const rawSegments =
-    win?.visualViewport?.segments ??
-    (typeof win?.getWindowSegments === "function" ? win.getWindowSegments() : null)
-  const foldingFeatures = inferWebFoldingFeatures(rawSegments, width, height)
+  let foldingFeatures: FoldingFeatureInfo[] = []
+  try {
+    const segments = win?.visualViewport?.segments ?? win?.getWindowSegments?.()
+    foldingFeatures = inferWebFoldingFeatures(segments, width, height)
+  } catch {
+    // Some WebViews expose the experimental API but reject the call.
+  }
   const hasFinePointer = matchMediaSafe(win, "(any-pointer: fine)")
   const hasHover = matchMediaSafe(win, "(hover: hover)")
   const vvHeight = finiteNonNegative(win?.visualViewport?.height, height)
@@ -393,93 +402,110 @@ export function subscribeWindowMetrics(
   options: SubscribeWindowMetricsOptions = {},
 ): () => void {
   const win = options.win === undefined ? defaultGlobal() : options.win
-  const emitInitial = options.emitInitial !== false
+  const plugin = getPiWindowMetricsPlugin(win)
   let disposed = false
+  let pageHidden = false
+  let paused = !!win?.document?.hidden
   let last: WindowMetricsSnapshot | null = null
-  let pending: WindowMetricsSnapshot | null = null
   let rafId: number | null = null
   let nativeHandle: PiWindowMetricsListenerHandle | null = null
+  let nativeRead = 0
   let hasNativeSnapshot = false
+  let webRevision = 0
+  let pendingNative: { value: object; webRevision: number } | null = null
 
   const emit = (next: WindowMetricsSnapshot) => {
-    if (disposed) return
-    if (last && windowMetricsEqual(last, next)) return
+    if (disposed || (last && windowMetricsEqual(last, next))) return
     last = next
     listener(next)
   }
 
+  // Coalesce the measurements themselves. A viewport event can arrive
+  // after a native fold, keyboard or split change in the same frame.
   const flush = () => {
     rafId = null
-    if (disposed || !pending) return
-    const next = pending
-    pending = null
-    emit(next)
-  }
-
-  const schedule = (next: WindowMetricsSnapshot) => {
-    if (disposed) return
-    pending = next
-    if (rafId !== null) return
-    if (typeof win?.requestAnimationFrame === "function") {
-      rafId = win.requestAnimationFrame(flush)
+    if (disposed || paused) return
+    if (pendingNative) {
+      const pending = pendingNative
+      pendingNative = null
+      const web = readWebWindowMetricsSnapshot(win)
+      const next = sanitizeWindowMetricsSnapshot(pending.value, web)
+      hasNativeSnapshot = true
+      emit(pending.webRevision !== webRevision ? { ...next, width: web.width, height: web.height } : next)
+    } else if (hasNativeSnapshot && last) {
+      // Between native events, only the WebView's dimensions can change.
+      const width = finiteRoundedPx(win?.innerWidth, last.width)
+      const height = finiteRoundedPx(win?.innerHeight, last.height)
+      if (width !== last.width || height !== last.height) emit({ ...last, width, height })
     } else {
-      flush()
+      emit(readWebWindowMetricsSnapshot(win))
     }
   }
 
+  const schedule = () => {
+    if (disposed || paused || rafId !== null) return
+    if (typeof win?.requestAnimationFrame === "function") rafId = win.requestAnimationFrame(flush)
+    else flush()
+  }
+  const cancelFrame = () => {
+    if (rafId !== null) win?.cancelAnimationFrame?.(rafId)
+    rafId = null
+  }
   const onWebChange = () => {
-    const web = readWebWindowMetricsSnapshot(win)
-    if (hasNativeSnapshot && last) {
-      // Keep native-only fields (foldingFeatures/windowMode/hwKeyboard) when native plugin is active
-      // while letting instant Web viewport resizes settle between native events.
-      schedule({
-        ...last,
-        width: web.width,
-        height: web.height,
-        keyboardInsetBottom: last.keyboardInsetBottom,
-      })
+    webRevision++
+    schedule()
+  }
+  const onNativeChange = (raw: unknown, boundsAtRead: number) => {
+    if (disposed || !raw || typeof raw !== "object") return
+    // Retire an older getMetrics() even if it resolves before this frame.
+    nativeRead++
+    pendingNative = { value: raw, webRevision: boundsAtRead }
+    schedule()
+  }
+  const readNative = async () => {
+    if (!plugin || paused) return
+    const request = ++nativeRead
+    const boundsAtRead = webRevision
+    try {
+      const raw = await plugin.getMetrics()
+      if (request === nativeRead) onNativeChange(raw, boundsAtRead)
+    } catch {
+      // The browser fallback stays live if a bridge method is unavailable.
+    }
+  }
+  const listenNative = async () => {
+    if (!plugin?.addListener) return
+    try {
+      const handle = await plugin.addListener(WINDOW_METRICS_CHANGE_EVENT, value => onNativeChange(value, webRevision))
+      if (disposed) await handle.remove()
+      else nativeHandle = handle
+    } catch {
+      // Registration can fail independently of getMetrics().
+    }
+  }
+
+  const visibility = () => {
+    const inactive = pageHidden || !!win?.document?.hidden
+    if (disposed || paused === inactive) return
+    paused = inactive
+    if (paused) {
+      nativeRead++
+      cancelFrame()
       return
     }
-    schedule(web)
+    // Recover events missed while the activity or page was suspended.
+    if (!pendingNative) void readNative()
+    schedule()
   }
+  const hide = () => { pageHidden = true; visibility() }
+  const show = () => { pageHidden = false; visibility() }
 
-  const plugin = getPiWindowMetricsPlugin(win)
-  if (emitInitial) {
-    emit(readWebWindowMetricsSnapshot(win))
-  }
-
-  if (plugin) {
-    Promise.resolve(plugin.getMetrics())
-      .then((raw) => {
-        if (disposed) return
-        hasNativeSnapshot = true
-        schedule(sanitizeWindowMetricsSnapshot(raw, readWebWindowMetricsSnapshot(win)))
-      })
-      .catch(() => {
-        // Native bridge error falls back silently to Web metrics.
-      })
-
-    if (typeof plugin.addListener === "function") {
-      Promise.resolve(
-        plugin.addListener(WINDOW_METRICS_CHANGE_EVENT, (payload) => {
-          if (disposed) return
-          hasNativeSnapshot = true
-          schedule(sanitizeWindowMetricsSnapshot(payload, readWebWindowMetricsSnapshot(win)))
-        }),
-      )
-        .then((handle) => {
-          if (disposed) {
-            void Promise.resolve(handle?.remove?.()).catch(() => undefined)
-            return
-          }
-          nativeHandle = handle
-        })
-        .catch(() => {
-          // Listener registration unsupported; Web listeners stay active.
-        })
-    }
-  }
-
+  if (options.emitInitial !== false) emit(readWebWindowMetricsSnapshot(win))
+  void readNative()
+  void listenNative()
+  win?.document?.addEventListener?.("visibilitychange", visibility)
+  win?.addEventListener?.("pagehide", hide)
+  win?.addEventListener?.("pageshow", show)
   win?.addEventListener?.("resize", onWebChange)
   win?.addEventListener?.("orientationchange", onWebChange)
   win?.visualViewport?.addEventListener?.("resize", onWebChange)
@@ -503,16 +529,16 @@ export function subscribeWindowMetrics(
   return () => {
     if (disposed) return
     disposed = true
-    pending = null
-    if (rafId !== null && typeof win?.cancelAnimationFrame === "function") {
-      win.cancelAnimationFrame(rafId)
-      rafId = null
-    }
+    pendingNative = null
+    cancelFrame()
     if (nativeHandle) {
       const handle = nativeHandle
       nativeHandle = null
-      void Promise.resolve(handle.remove()).catch(() => undefined)
+      void Promise.resolve().then(() => handle.remove()).catch(() => undefined)
     }
+    win?.document?.removeEventListener?.("visibilitychange", visibility)
+    win?.removeEventListener?.("pagehide", hide)
+    win?.removeEventListener?.("pageshow", show)
     win?.removeEventListener?.("resize", onWebChange)
     win?.removeEventListener?.("orientationchange", onWebChange)
     win?.visualViewport?.removeEventListener?.("resize", onWebChange)
