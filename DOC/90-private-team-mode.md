@@ -213,6 +213,8 @@ npm run team -- serve --data /private/restored
 
 An online backup uses SQLite’s built-in backup operation, verifies integrity and foreign keys and publishes the completed file under a new name. Choose private local storage with hard-link support and a fresh path. Existing files and SQLite sidecars are protected. Keep server settings, worker credentials and provider profiles separate.
 
+Use the completed file from `team backup`. Restore opens it read-only and creates no SQLite sidecars next to it. If a write-ahead log or rollback journal contains data, keep all files together. Make a fresh backup from the original service. Never delete the journal to force a restore.
+
 Restore a trusted backup into a fresh directory, naming an activated administrator from the backup. Stop the previous service and workers before switching over. Restore rotates the team ID, clears outstanding invitations, credentials, grants, owners and file snapshots, disables other members, and quarantines pending work. Review the restored project names, generate new enrollment codes and register workers in fresh host directories. Re-enable members, reissue invitations and explicitly grant access. Historical conversations in active projects remain available after authorization.
 
 If the administrator loses the key, stop the team service and run `npm run team -- recover --admin Lin` with the original data directory. Restart the same service. To return to personal use, stop the worker and team service, and choose **Personal** in the existing app.

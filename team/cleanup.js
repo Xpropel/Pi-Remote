@@ -3,8 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { createHash } = require("node:crypto");
-const { DatabaseSync } = require("node:sqlite");
-const { pathToFileURL } = require("node:url");
+const { snapshotFile, openSnapshot, verifySnapshot } = require("./snapshot");
 const { acquireDataDirLock, releaseDataDirLock } = require("../relay/dirLock");
 const { check } = require("./access");
 const { databaseFile, openTeam } = require("./database");
@@ -34,22 +33,6 @@ function selection(before, states = historyStates) {
   }
   const included = historyStates.filter(state => states.includes(state));
   return { before: before ?? null, included, bindings: [JSON.stringify(included), cutoff, cutoff] };
-}
-
-function checkedFile(file) {
-  const stat = name => fs.lstatSync(name, { throwIfNoEntry: false, bigint: true });
-  const main = stat(file);
-  check(main, "not_initialized");
-  for (const suffix of ["", "-wal", "-shm", "-journal"]) {
-    const entry = suffix ? stat(file + suffix) : main;
-    if (!entry) continue;
-    check(entry.isFile() && entry.nlink === 1n && (process.platform === "win32" ||
-      (entry.uid === BigInt(process.getuid()) && !(entry.mode & 0o077n))), "unsafe_database");
-    // An immutable SQLite connection skips journals. Never inspect a
-    // possibly stale main file after an unclean shutdown.
-    if (suffix === "-wal" || suffix === "-journal") check(!entry.size, "pending_journal");
-  }
-  return [file, main.dev, main.ino, main.size, main.ctimeNs, main.mtimeNs].join("/");
 }
 
 // Only metadata and byte counts leave SQLite. Bind confirmation to this
@@ -83,21 +66,19 @@ function cleanupTeam(dir, { before, states, confirm } = {}) {
   const file = databaseFile(dir);
   const locks = acquireDataDirLock(path.dirname(file));
   try {
-    const identity = checkedFile(file);
-    const source = pathToFileURL(file);
-    source.searchParams.set("immutable", "1");
-    const db = new DatabaseSync(source.href, { readOnly: true, allowExtension: false });
+    const source = snapshotFile(file, "not_initialized");
+    const { identity } = source;
+    const db = openSnapshot(source);
     let preview;
-    try {
-      db.exec("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;");
-      preview = plan(db, identity, filter);
-    } finally { db.close(); }
+    try { preview = plan(db, identity, filter); }
+    finally { db.close(); }
+    verifySnapshot(source, "stale_cleanup");
     const notice = "Shared messages and existing backups stay intact. SQLite may reuse the space without shrinking the file.";
     if (confirm === undefined) return {
       status: "preview", ...preview,
       notice: "Make a private backup with team backup --out NEW_FILE before clearing any text. " + notice,
     };
-    check(!!confirm && preview.confirmation === confirm && checkedFile(file) === identity, "stale_cleanup");
+    check(!!confirm && preview.confirmation === confirm, "stale_cleanup");
     const writer = openTeam(path.dirname(file), { migrate: false });
     try {
       return writer.write(() => {

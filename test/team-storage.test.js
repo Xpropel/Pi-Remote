@@ -80,6 +80,41 @@ test("the live writer is exclusive and a second initialization never replaces th
   }
 });
 
+test("restore keeps completed team snapshots byte-identical and leaves no SQLite sidecars", async t => {
+  const f = fixture(t);
+  const folder = join(f.root, "snapshot 备份 # 100%");
+  fs.mkdirSync(folder, { mode: 0o700 });
+  const file = join(folder, "before #5.sqlite");
+  await backupTeam(f.dir, file);
+  const before = fs.readFileSync(file);
+  const names = fs.readdirSync(folder);
+  const stamp = fs.statSync(file, { bigint: true });
+  await assert.rejects(restoreTeam(join(f.root, "missing"), file, "Unknown"), { code: "missing" });
+  await restoreTeam(join(f.root, "restored"), file, "Owner");
+  assert.deepEqual(fs.readdirSync(folder), names);
+  assert.deepEqual(fs.readFileSync(file), before);
+  assert.equal(fs.statSync(file, { bigint: true }).mtimeNs, stamp.mtimeNs);
+});
+
+test("restore refuses an incomplete copy with a pending journal before issuing any sign-in file", async t => {
+  const f = fixture(t);
+  const snapshot = join(f.root, "latest.sqlite");
+  await backupTeam(f.dir, snapshot);
+  const before = fs.readFileSync(snapshot);
+  for (const suffix of ["-journal", "-wal"]) {
+    const file = snapshot + suffix;
+    fs.writeFileSync(file, "unreconciled changes", { mode: 0o600 });
+    const dest = join(f.root, "skipped" + suffix);
+    let issued = false;
+    await assert.rejects(restoreTeam(dest, snapshot, "Owner", () => { issued = true; }), { code: "pending_journal" });
+    assert.equal(issued, false);
+    assert.equal(fs.existsSync(join(dest, "team.sqlite")), false);
+    assert.deepEqual(fs.readFileSync(snapshot), before);
+    assert.equal(fs.readFileSync(file, "utf8"), "unreconciled changes");
+    fs.unlinkSync(file);
+  }
+});
+
 test("online backup and staged restoration preserve history, rotate identities and quarantine old jobs", async t => {
   const f = await service(t);
   const { owner, first, root } = f;

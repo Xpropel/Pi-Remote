@@ -2,6 +2,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { DatabaseSync, backup } = require("node:sqlite");
+const { snapshotFile, openSnapshot, verifySnapshot } = require("./snapshot");
 const { check, text, identity, issue, digest, opaqueId } = require("./access");
 const { limits, required, searchKey, taskIssues } = require("./protocol/models.mjs");
 
@@ -368,16 +369,16 @@ async function restoreTeam(dir, src, adminName, saveKey) {
   const target = databaseFile(dir);
   const parent = path.dirname(target);
   unused(target, "already_initialized");
-  const stat = fs.lstatSync(src);
-  check(stat.isFile() && stat.nlink === 1 && (process.platform === "win32" || (stat.uid === process.getuid() && !(stat.mode & 0o077))), "unsafe_database");
+  const snapshot = snapshotFile(src);
   const stage = fs.mkdtempSync(path.join(parent, ".restore-"));
   try {
     const file = databaseFile(stage);
-    const source = new DatabaseSync(src, { readOnly: true, allowExtension: false });
+    const source = openSnapshot(snapshot);
     try {
       fs.closeSync(fs.openSync(file, "wx", 0o600));
       await backup(source, file);
     } finally { source.close(); }
+    verifySnapshot(snapshot);
     const db = openTeam(stage);
     const id = opaqueId(), key = issue("member", id);
     try {
