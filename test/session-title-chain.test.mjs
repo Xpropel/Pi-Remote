@@ -278,3 +278,63 @@ test("relay: legacy extension (no sessionName) and sessionName=null fall back to
   assert.equal(roomIn(list, "s-old").label, "My Computer", "relay preserves label verbatim; web UI ignores it for titles")
   assert.equal(roomIn(list, "s-null").name, "Index name", "null sessionName from older pi must not overwrite index name")
 })
+
+test("same-title grouping keeps workspace and title boundaries separate on every platform", () => {
+  for (const platform of ["linux", "macos", "windows"]) {
+    const rooms = [
+      oldRoom("one", { name: "build", cwd: "/dev/a", createdAt: 1 }),
+      oldRoom("two", { name: "uild", cwd: "/dev/ab", createdAt: 1 }),
+      oldRoom("three", { name: "build", cwd: "/other/a", createdAt: 1 }),
+    ]
+    assert.deepEqual(mergeDeviceSessions({ ...device, platform }, rooms, []).map(row => row.title), ["build", "uild", "build"])
+    const same = oldRoom("four", { name: "build", cwd: "/dev/a/", createdAt: 1 })
+    const next = mergeDeviceSessions({ ...device, platform }, [...rooms, same], [])
+    assert.match(next[0].title, /^build · /)
+    assert.notEqual(next[3].title, next[0].title)
+    assert.equal(next[1].title, "uild")
+    assert.equal(next[2].title, "build")
+  }
+})
+
+test("a newer generation cannot inherit the old file's title, parent, preview, model or message count", () => {
+  const old = entry("same", {
+    name: "Old title", firstMessage: "Old preview", messageCount: 200, lastModel: { modelId: "old" },
+    path: "/sessions/old.jsonl", fileRevision: "old", parentSession: "/sessions/parent.jsonl", lastThinkingLevel: "high",
+  })
+  const parent = entry("parent", { name: "Old parent", path: old.parentSession })
+  const current = oldRoom("same", { clearedAt: 25, firstMessage: "New message" })
+  const rows = mergeDeviceSessions(device, [current], [old, parent])
+  const fresh = rows.find(row => row.id === current.id)
+  assert.equal(fresh.title, "New message")
+  assert.equal(fresh.firstMessage, "New message")
+  assert.equal(fresh.clearedAt, 25)
+  assert.equal(fresh.messageCount, 0)
+  for (const key of ["lastModel", "lastThinkingLevel", "parentLabel", "path", "fileRevision"]) assert.equal(fresh[key], undefined, key)
+  const [matching] = mergeDeviceSessions(device, [current], [{ ...old, clearedAt: 25, name: "Saved title" }])
+  assert.equal(matching.title, "Saved title")
+  assert.equal(matching.fileRevision, "old")
+})
+
+test("ambiguous filenames do not consume unrelated entries, and a direct ID keeps priority", () => {
+  const path = "file.jsonl"
+  const a = entry("a", { path: "/one/" + path, name: "A" })
+  const b = entry("b", { path: "/two/" + path, name: "B" })
+  const other = oldRoom(path, { firstMessage: "Other" })
+  for (const rows of [[a, b], [b, a]]) {
+    const merged = mergeDeviceSessions(device, [other], rows)
+    assert.equal(merged[0].title, "Other")
+    assert.deepEqual(new Set(merged.map(row => row.id)), new Set([path, "a", "b"]))
+  }
+  const direct = mergeDeviceSessions(device, [oldRoom("a"), other], [a])
+  assert.deepEqual(direct.map(row => row.title), ["A", "Other"])
+  assert.equal(mergeDeviceSessions(device, [other], [a]).length, 1)
+})
+
+test("same-second sessions stay distinguishable after punctuation folding and list reordering", () => {
+  const same = ["a-b", "ab", "AB"].map(id => oldRoom(id, { createdAt: 5, name: "Work" }))
+  const titles = rows => new Map(mergeDeviceSessions(device, rows, []).map(item => [item.id, item.title]))
+  const before = titles(same)
+  assert.equal(new Set(before.values()).size, same.length)
+  assert.deepEqual(titles([...same].reverse()), before)
+  assert.ok([...before.values()].every(title => title.startsWith("Work · ")))
+})
