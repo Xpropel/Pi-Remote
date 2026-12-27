@@ -169,6 +169,10 @@ class UsageBroker {
     return entry;
   }
 
+  /**
+   * @param {string} accountId @param {import("./api/contract.mjs").QueryMap["usage.get"]["params"]} params
+   * @param {import("./api/queries").Reader} reader
+   */
   read(accountId, { deviceId, force, accessRevision, ifSnapshotId }, reader) {
     const condition = force ? undefined : ifSnapshotId;
     const current = this.devices.get(deviceId);

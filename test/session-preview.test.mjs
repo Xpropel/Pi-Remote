@@ -499,3 +499,99 @@ test("a failed initial or live preview retires its reader immediately, even with
   assert.equal(peer._preview.requestId, "fresh")
   assert.equal(peer._dataQueries.pending.size, 1)
 })
+
+test("a slow catalog cannot take the preview back after the viewer selects a different computer", async t => {
+  const { relay, viewer, host, connect, register, write, rows, full } = await bulkPreview(t)
+  const laptop = await connect([], "local")
+  register(laptop, { id: "laptop" })
+  await laptop.next()
+  await publisher(laptop, "laptop").publish(["report"])
+  await viewer.call("roster.get")
+  const [peer] = relay.rooms.viewers
+  const hold = holdCatalogCommit(t, relay)
+  rows[1] = { id: "other", fileRevision: "updated" }
+  const publication = write.publish(rows, full)
+  try {
+    await hold.ready(publication)
+    viewer.send({ type: "query", op, id: "earlier", params: viewer.scoped(op, { ...target, sessionId: "other" }) })
+    await barrier(viewer)
+    assert.ok(peer._dataQueries.pending.has("earlier"))
+    assert.equal((await watch(viewer, "latest", { deviceId: "laptop", sessionId: "report" })).state, "loading")
+    assert.equal(peer._preview.requestId, "latest")
+  } finally { hold.release() }
+  await publication
+  await barrier(viewer)
+  assert.equal(peer._preview.requestId, "latest")
+  assert.deepEqual([...peer._dataQueries.pending.keys()], ["latest"])
+  const stale = await viewer.next(m => m.id === "earlier")
+  assert.ok(isResultFrame(stale))
+  assert.equal(stale.error.code, "session_switched")
+  await barrier(host)
+  assert.equal(host.messages.some(preview), false)
+  laptop.send(reply(await laptop.next(preview), "laptop results"))
+  assert.deepEqual((await update(viewer, "latest")).session, body("report", "laptop results"))
+})
+
+test("rapid preview selections during a commit occupy only one slot and never launch a canceled read", async t => {
+  const { relay, host, viewer, write, rows, full } = await bulkPreview(t)
+  const [peer] = relay.rooms.viewers
+  const hold = holdCatalogCommit(t, relay)
+  rows[1] = { id: "other", fileRevision: "changed" }
+  const publication = write.publish(rows, full)
+  try {
+    await hold.ready(publication)
+    for (let i = 0; i < 6; i++) {
+      viewer.send({ type: "query", op, id: "wait-" + i, params: viewer.scoped(op, { ...target, sessionId: "bulk-" + i }) })
+    }
+    await barrier(viewer)
+    assert.deepEqual([...peer._dataQueries.pending.keys()], ["wait-5"])
+    const waiting = relay.rooms.catalogImports.committing.get(target.deviceId)
+    assert.equal(waiting.size, 1)
+    assert.equal(peer._preview, null)
+    for (let i = 0; i < 5; i++) {
+      const outdated = await viewer.next(m => m.id === "wait-" + i)
+      assert.equal(outdated.error.code, "session_switched")
+    }
+    stop(viewer, "wait-5")
+    await barrier(viewer)
+    assert.equal(waiting.size, 0)
+    assert.equal(peer._dataQueries.pending.size, 0)
+  } finally { hold.release() }
+  await publication
+  await barrier(host)
+  assert.equal(host.messages.some(preview), false)
+  assert.equal(viewer.messages.some(m => m.id?.startsWith("wait-")), false)
+})
+
+test("invalid selections leave the current preview intact and a closed viewer detaches from a held commit", async t => {
+  const { relay, host, viewer, write, rows, full, connect } = await bulkPreview(t)
+  const [peer] = relay.rooms.viewers
+  const other = await connect()
+  const hold = holdCatalogCommit(t, relay)
+  rows[1] = { id: "other", fileRevision: "new" }
+  const publication = write.publish(rows, full)
+  try {
+    await hold.ready(publication)
+    const wrong = viewer.grants.get(target.deviceId) === "0".repeat(32) ? "1" : "0"
+    const refused = await viewer.request(op, { ...target, sessionId: "other", accessRevision: wrong.repeat(32) }, "invalid")
+    assert.equal(refused.error.code, "access_changed")
+    assert.equal(peer._preview.requestId, "tracking")
+    const params = viewer.scoped(op, { ...target, sessionId: "other" })
+    viewer.send({ type: "query", id: "waiting", op, params })
+    other.send({ type: "query", id: "waiting", op, params })
+    await Promise.all([barrier(viewer), barrier(other)])
+    const waiting = relay.rooms.catalogImports.committing.get(target.deviceId)
+    assert.equal(waiting.size, 2)
+    const closed = once(peer, "close")
+    viewer.socket.close()
+    await closed
+    assert.equal(waiting.size, 1)
+  } finally { hold.release() }
+  await publication
+  const stillWatching = await other.next(m => m.id === "waiting")
+  assert.equal(stillWatching.data.state, "loading")
+  const read = await host.next(preview)
+  assert.equal(read.fileRevision, "new")
+  host.send(reply(read, "updated preview"))
+  assert.deepEqual((await update(other, "waiting")).session, body("other", "updated preview"))
+})

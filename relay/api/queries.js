@@ -15,6 +15,38 @@ const { requestPreview, stopPreview } = require("../sessionArchive");
 const { sessionCheck } = require("./lifecycle");
 const { log } = require("../util");
 
+/**
+ * @import { QueryFrame, MutationFrame } from "./contract.mjs"
+ * @import { Reference } from "./replies"
+ * @typedef {QueryFrame | MutationFrame} Request
+ * @typedef {MutationFrame<"inbox.read" | "inbox.dismiss">} InboxRequest
+ * @typedef {import("../wire").Outbound & {
+ *   _state: {accountId: string, auth: string, tokens: number, caps?: ReadonlySet<string>},
+ *   _room?: {id: string, deviceId?: string, accountId: string} | null,
+ *   _preview?: {requestId: string, started?: boolean, code?: string} | null
+ * }} Viewer
+ * @typedef {import("../rooms").Rooms & {
+ *   catalogImports?: import("../catalogImports").CatalogImports, cleanup?: import("../sessionCleanup").MultiAccountCleanup
+ * }} RoomRegistry
+ * @typedef {{
+ *   rooms: RoomRegistry, config: typeof import("../config").DEFAULT_CONFIG,
+ *   devices: ReadonlyMap<string, {accountId: string, accessFailed?: boolean}>,
+ *   index: import("../index").AccountIndex, store: import("../store").RoomStore,
+ *   adminProblem: (socket: Viewer, frame: Request) => string | null,
+ *   controllers: import("../controllers").ControllerDirectory, deviceAdmin: import("./deviceAdmin").DeviceAdmin,
+ *   usage?: import("../usage").UsageBroker, host: import("./host").HostRequests,
+ *   operations: import("./operations").Operations, source: string
+ * }} Services
+ * @typedef {Reference & {deviceId?: string | null, cancel: () => void, deferred?: true}} Pending
+ * @typedef {Pending & {reply: (data: unknown) => void, fail: (code: string) => void}} Reader
+ */
+
+/** @param {Request} frame @returns {frame is InboxRequest} */
+function isInboxRequest(frame) {
+  return frame.type === "mutation" && isInboxMutation(frame.op);
+}
+
+/** @param {Viewer} socket @param {RoomRegistry} rooms @param {string} accountId @param {InboxRequest} request */
 function markInbox(socket, rooms, accountId, { op, params }) {
   if (!rooms.inbox || !hasCap(socket, "room.inbox")) throw new ReadFailure("unsupported");
   const { ifAccountId, roomId, deviceId, key, expectedAt: at, ifReceiptId: receiptId } = params;
@@ -30,6 +62,7 @@ function markInbox(socket, rooms, accountId, { op, params }) {
   return { accountId, roomId, deviceId, key, at, receiptId, changed: !!result.entry };
 }
 
+/** @param {Reference["op"]} op */
 function needsGrant(op) {
   return op.startsWith("sessions.") || op.startsWith("mcp.") || op === "usage.get";
 }
@@ -37,26 +70,35 @@ function needsGrant(op) {
 // One instance per authenticated connection. Never trust a caller-supplied
 // account. Only asynchronous reads hold an entry after dispatch returns.
 class ViewerQueries {
+  /** @param {Viewer} socket @param {Services} services */
   constructor(socket, services) {
     this.socket = socket;
     this.scope = { ...services, accountId: socket._state.accountId, keyAuth: socket._state.auth === "key" };
+    /** @type {Map<string, Pending>} */
     this.pending = new Map();
+    /** @type {Pending | null} */
+    this.preview = null;
+    /** @type {Reader | null} */
+    this.directory = null;
   }
 
+  /** @param {Reference} frame */
   cancel(frame) {
     const current = this.pending.get(frame.id);
-    if (current?.op !== frame.op) return;
+    if (!current || current.op !== frame.op) return;
+    if (this.preview === current) this.preview = null;
     this.pending.delete(frame.id);
     current.cancel();
   }
 
+  /** @param {string} deviceId */
   withdraw(deviceId) {
     for (const item of this.pending.values()) {
-      if (item.deviceId !== deviceId || !needsGrant(item.op)) continue;
+      if (item.deviceId !== deviceId || (!item.deferred && !needsGrant(item.op))) continue;
       const watching = item.op === "sessions.preview" && this.socket._preview?.started;
       this.cancel(item);
       if (watching) send(this.socket, { ...failure(item, "access_changed"), type: "update" }, this.scope.config);
-      else refuse(this.socket, item, this.scope.config, isMutationOp(item.op) ? "result_unknown" : "access_changed");
+      else refuse(this.socket, item, this.scope.config, !item.deferred && isMutationOp(item.op) ? "result_unknown" : "access_changed");
     }
   }
 
@@ -64,13 +106,56 @@ class ViewerQueries {
     for (const request of this.pending.values()) this.cancel(request);
   }
 
+  // The selection is ordered at admission, not when the worker responds.
+  // Superseded waits still need a correlated outcome for their initial query.
+  _replacePreview() {
+    const earlier = this.preview;
+    if (!earlier) return;
+    this.cancel(earlier);
+    if (earlier.deferred) refuse(this.socket, earlier, this.scope.config, "session_switched");
+  }
+
+  /** @param {Request["params"]} params */
+  _checkGrant(params) {
+    if (!("accessRevision" in params) || !params.accessRevision) throw new ReadFailure("access_changed");
+    const { deviceId, accessRevision } = params;
+    const { devices, accountId, index } = this.scope;
+    const device = devices.get(deviceId);
+    if (device && device.accountId !== accountId) throw new ReadFailure("no_device");
+    const policy = index.sessionPolicy(accountId, deviceId);
+    if (!policy) throw new ReadFailure("no_device");
+    if (device?.accessFailed || policy.revision !== accessRevision) throw new ReadFailure("access_changed");
+  }
+
+  /** @param {Request} frame @param {string} deviceId @param {Set<() => void>} barrier */
+  _defer(frame, deviceId, barrier) {
+    const { id, op } = frame;
+    if (frame.op === "sessions.preview") {
+      this._checkGrant(frame.params);
+      this._replacePreview();
+    }
+    if (this.pending.size >= 32) throw new ReadFailure("busy", 50);
+    const resume = () => {
+      if (this.pending.get(id) !== gate) return;
+      this.cancel(gate);
+      if (this.socket.readyState === 1) this.handle(frame);
+    };
+    /** @type {Pending} */
+    const gate = { id, op, deviceId, deferred: true, cancel: () => barrier.delete(resume) };
+    this.pending.set(id, gate);
+    if (op === "sessions.preview") this.preview = gate;
+    barrier.add(resume);
+  }
+
+  /** @param {Request} frame @returns {Reader} */
   _reader(frame) {
     const { socket, scope, pending } = this;
     const { op, id } = frame;
     const ref = { op, id };
     if (pending.size >= 32) throw new ReadFailure("busy", 250);
+    /** @type {Reader} */
     const reader = {
-      op, id, deviceId: frame.params.deviceId, cancel() {},
+      op, id, deviceId: "deviceId" in frame.params ? frame.params.deviceId : undefined, cancel() {},
       reply(data) {
         if (pending.get(id) !== reader) return;
         pending.delete(id);
@@ -86,9 +171,10 @@ class ViewerQueries {
     return reader;
   }
 
+  /** @param {{type?: unknown, op?: unknown, id?: unknown}} frame */
   handle(frame) {
     const { socket, scope } = this;
-    const { rooms, config, accountId, devices, usage } = scope;
+    const { config } = scope;
     if (frame.type === "cancel") {
       if (!isCancelFrame(frame)) return refuse(socket, null, config, "bad_args");
       this.cancel(frame);
@@ -102,25 +188,26 @@ class ViewerQueries {
       this.cancel(prior);
       return refuse(socket, prior, config, "duplicate_request");
     }
-    if (!(write ? isMutationFrame(frame) : isQueryFrame(frame))) return refuse(socket, frame, config, "bad_args");
-    const publishing = (frame.op.startsWith("sessions.") || frame.op.startsWith("schedules.")) && rooms.catalogImports?.committing.get(frame.params.deviceId);
-    if (publishing) {
-      if (this.pending.size >= 32) return refuse(socket, frame, config, "busy", 50);
-      // The writer only fences reads during the final durable COMMIT.
-      // Do not mix a prior public cursor with rows from the new revision.
-      const gate = { id: frame.id, op: frame.op, deviceId: frame.params.deviceId, cancel() {} };
-      this.pending.set(frame.id, gate);
-      publishing.then(() => {
-        if (this.pending.get(frame.id) !== gate || socket.readyState !== 1) return;
-        this.pending.delete(frame.id);
-        this.handle(frame);
-      });
-      return;
-    }
+    if (!isQueryFrame(frame) && !isMutationFrame(frame)) return refuse(socket, frame, config, "bad_args");
+    return this._dispatch(frame);
+  }
+
+  /** @param {Request} frame */
+  _dispatch(frame) {
+    const { socket, scope } = this;
+    const { rooms, config, accountId, devices, usage } = scope;
+    const write = frame.type === "mutation";
     try {
+      // Fence the final durable commit so a read cannot mix two revisions.
+      const { params, op } = frame;
+      if ((op.startsWith("sessions.") || op.startsWith("schedules.")) &&
+          "deviceId" in params && params.deviceId) {
+        const barrier = rooms.catalogImports?.committing.get(params.deviceId);
+        if (barrier) return this._defer(frame, params.deviceId, barrier);
+      }
       // Marking a reminder read is a viewer action. The schema rejects
       // administrator credentials and this path never reaches the host.
-      if (write && isInboxMutation(frame.op)) {
+      if (isInboxRequest(frame)) {
         return respond(socket, frame, config, markInbox(socket, rooms, accountId, frame));
       }
       // A signed-in viewer with the code can inspect one waiting
@@ -140,14 +227,7 @@ class ViewerQueries {
         const code = scope.adminProblem(socket, frame);
         if (code) return refuse(socket, frame, config, code);
       }
-      if (needsGrant(frame.op)) {
-        const { deviceId, accessRevision } = frame.params;
-        const device = devices.get(deviceId);
-        if (device && device.accountId !== accountId) throw new ReadFailure("no_device");
-        const policy = scope.index.sessionPolicy(accountId, deviceId);
-        if (!policy) throw new ReadFailure("no_device");
-        if (device?.accessFailed || policy.revision !== accessRevision) throw new ReadFailure("access_changed");
-      }
+      if (needsGrant(frame.op)) this._checkGrant(frame.params);
       switch (frame.op) {
         case "controllers.watch": {
           if (this.directory) this.cancel(this.directory);
@@ -206,9 +286,9 @@ class ViewerQueries {
           return rooms.rosters.publish([socket], projection, frame);
         }
         case "sessions.preview": {
-          const last = socket._preview?.requestId;
-          if (last) this.cancel({ op: frame.op, id: last });
+          this._replacePreview();
           const reader = this._reader(frame);
+          this.preview = reader;
           reader.cancel = () => stopPreview(socket, rooms, devices);
           requestPreview(socket, frame, scope);
           // A missing or hidden target is not a subscription. Otherwise
@@ -227,7 +307,8 @@ class ViewerQueries {
     } catch (error) {
       this.cancel(frame);
       if (error instanceof ReadFailure) return refuse(socket, frame, config, error.code, error.retryAfterMs);
-      log("Data operation failed", frame.op, error?.code || "server_error");
+      const reason = error && typeof error === "object" && "code" in error ? error.code : null;
+      log("Data operation failed", frame.op, typeof reason === "string" ? reason : "server_error");
       return refuse(socket, frame, config, "server_error");
     }
   }

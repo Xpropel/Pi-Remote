@@ -9,6 +9,7 @@ class CatalogImports {
     this.queue = [];
     this.sequence = 0;
     this.closing = false;
+    /** @type {Map<string, Set<() => void>>} */
     this.committing = new Map();
   }
 
@@ -84,9 +85,10 @@ class CatalogImports {
     }
     if (!reason) {
       job.summary = summary;
-      const barrier = Promise.withResolvers();
-      job.barrier = barrier;
-      this.committing.set(job.message.header.deviceId, barrier.promise);
+      // Cancellation must release the callback and its captured frame
+      // immediately. Promise.then would retain both until the worker replies.
+      job.barrier = new Set();
+      this.committing.set(job.message.header.deviceId, job.barrier);
     }
     try { this.worker.postMessage({ type: "decide", id: message.id, ok: !reason, reason }); }
     catch {
@@ -103,7 +105,8 @@ class CatalogImports {
     // viewers resume only after those new page boundaries are available.
     if (job.barrier) {
       this.committing.delete(job.message.header.deviceId);
-      job.barrier.resolve();
+      for (const resume of job.barrier) queueMicrotask(resume);
+      job.barrier.clear();
     }
     if (this.closing) this.drained?.();
     else this.next();
