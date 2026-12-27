@@ -21,12 +21,15 @@ export function PhoneNavigation() {
   const [render, update] = useState(0)
   const relay = useMemo(() => makeFakeRelay({
     authed: true, online: true, selectedDeviceId: "desk", deviceMode: true, roomId: room, historyEpoch: epoch,
+    rooms: [{ id: "background", deviceId: "desk", name: "Other work", label: "Other work",
+      busy: true, online: true, viewers: 1, lastActivity: render }] as Relay["rooms"],
     sessionDirectory: directory,
     selectRoom: id => { visited.push(epoch + ":" + id) },
-  }), [epoch, room])
+  }), [epoch, room, render])
   const { opening, page, back, openFromInbox, anchorRef } = usePiPhoneNav({ ui, act, relay, keyboardOpen: false }, "ready")
   return <>
     <output id="route">{page}-{opening?.sessionId ?? "none"}</output>
+    <output id="opening">{!opening ? "closed" : opening.unavailable ? "unavailable" : "loading"}</output>
     <button onClick={() => { revoke(n => n + 1); act.clearSessionViews() }}>Revoke</button>
     <button onClick={() => enter("target")}>Arrive</button>
     <button onClick={() => { enter("target"); act.setPhonePage("chat") }}>Select target</button>

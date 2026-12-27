@@ -941,6 +941,38 @@ test("a phone link to a later history page performs one scoped lookup", async ({
   }
 })
 
+test("a timed-out phone link retries the same lookup and ignores its late first result", async ({ page }) => {
+  await page.clock.install()
+  const host = await mobileLanding(page)
+  try {
+    await page.setViewportSize({ width: 320, height: 620 })
+    await host.login()
+    host.hold()
+    await host.visit(258)
+    await expect.poll(host.waiting).toBe(true)
+    const opening = page.locator("[data-pi-opening]")
+    await expect(opening).toHaveAttribute("data-pi-opening", "loading")
+    await page.clock.fastForward(5100)
+    await expect(opening).toHaveAttribute("data-pi-opening", "unavailable")
+    const retry = opening.getByRole("button", { name: "Retry", exact: true })
+    await expect(opening).toContainText("Request timed out")
+    await expect(retry).toBeInViewport({ ratio: 1 })
+    expect((await retry.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+    await retry.click()
+    await expect.poll(() => host.previews).toEqual(["session-00258"])
+    expect(host.lookups).toEqual(["session-00258", "session-00258"])
+    await expect(opening).toHaveCount(0)
+    host.release()
+    await page.goBack()
+    await expect(page.locator('[data-pi-phone-nav="list"]')).toHaveCount(1)
+    expect(host.previews).toHaveLength(1)
+    expect(host.subscriptions).toEqual([])
+  } finally {
+    await page.close()
+    await host.close()
+  }
+})
+
 test("going back abandons a deferred phone link without selecting the late history result", async ({ page }) => {
   const host = await mobileLanding(page)
   try {

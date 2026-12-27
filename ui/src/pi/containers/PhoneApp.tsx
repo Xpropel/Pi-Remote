@@ -570,7 +570,7 @@ function PhonePage({
   p: PiContainerProps
   page: PiPhonePageKey
   nav?: Omit<PiPhoneNav, "anchorRef">
-  opening: { unavailable: boolean } | null
+  opening: PiPhoneNav["opening"]
   theme?: PiTheme
   boot: PiBootView["kind"]
 }) {
@@ -613,13 +613,18 @@ function PhonePage({
         sheet={sheets}
         contentClassName="flex min-h-full items-center justify-center pb-16"
       >
-        <div data-pi-opening={lost ? "unavailable" : "loading"} className="w-full">
+        <div data-pi-opening={lost ? "unavailable" : "loading"} aria-live="polite" className="w-full">
           {lost ? (
             <PiCenteredState
               title={__piT("Session unavailable")}
-              body={__piT("Session does not exist or device is offline")}
+              body={opening.timedOut ? __piT("Request timed out") : __piT("Session does not exist or device is offline")}
               actions={
-                <PiButton variant="phone" onClick={nav.back}>{__piT("Back to session list")}</PiButton>
+                <>
+                  <PiButton variant="phone" kind={opening.retry ? "outline" : "primary"} onClick={nav.back}>
+                    {__piT("Back to session list")}
+                  </PiButton>
+                  {opening.retry ? <PiButton variant="phone" onClick={opening.retry}>{__piT("Retry")}</PiButton> : null}
+                </>
               }
             />
           ) : (

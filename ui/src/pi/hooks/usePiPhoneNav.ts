@@ -37,7 +37,7 @@ import { translate as __piT } from "../../i18n/index.ts"
  *   (new session / settings back arrow calls act.openSession); starting a new session opens its chat page.
  *   Search does not swap pages (covers current page in both list and drawer modes); opening a session from search waits for its sentinel to pop before pushing chat.
  * - Deep link ?device=&session=: resolve the real room (openSessionRow: selectDevice for other device, local select for unloaded);
- *   if room, current session, and manifest don't change for 5s without finding it -> "Session unavailable" (matches legacy MobileApp).
+ *   if the target makes no progress for 5s, allow a fresh attempt or a return to the list.
  * - 240ms transition (usePiMotion().pageTransitionMs, 0 when reduced motion): new page slides in via Web Animations (legacy keyframes);
  *   skipped if OS already played a back gesture animation (PopStateEvent.hasUAVisualTransition, iOS edge swipe).
  * A list choice can survive a trip to Device Center. Navigation timers,
@@ -74,7 +74,7 @@ export interface PiPhoneNav {
   /** Which page renders this frame (when closing a pushed page back to list from UI, render list immediately) */
   page: PiPhonePageKey
   /** Deep-linked / navigated session not yet found: chat renders "Opening session...", then "Session unavailable" after 5s */
-  opening: { sessionId: string; unavailable: boolean } | null
+  opening: { sessionId: string; unavailable: boolean; timedOut: boolean; retry?: () => void } | null
   /** Back arrow and "Back to sessions" on "Opening session" / "Session unavailable" screens */
   back: () => void
   /** Pending rows can point to the active room or to an unloaded catalog page. */
@@ -89,11 +89,11 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot,
   const listDevice = ui.phonePage === "list" && ui.phoneListDevice === relay.selectedDeviceId ? ui.phoneListDevice : undefined
   const epoch = relay.historyEpoch
   const [pending, setPending] = useState<{ epoch: number; target: Target } | null>(null)
-  const [failure, setFailure] = useState<Target | null>(null)
+  const [failure, setFailure] = useState<{ target: Target; timedOut: boolean } | null>(null)
   const target = pending?.epoch === epoch ? pending.target : null
   const arrived = target && target.sessionId === roomId && (!target.deviceId || target.deviceId === deviceId)
   const opening = arrived ? null : target
-  const unavailable = !!opening && failure === opening
+  const unavailable = !!opening && failure?.target === opening
   if (pending && !opening) setPending(null)
   // Re-reconcile on popstate or transition-lock expiry
   const [tick, setTick] = useState(0)
@@ -457,19 +457,27 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot,
       (waitOpenRef.current === opening || samePhoneRoute(routeRef.current, routeOfTarget(opening)))
     void locateSession(address, opening.sessionId, controller.signal).then(found => {
       if (!active()) return
-      if (!found) setFailure(opening)
+      if (!found) setFailure({ target: opening, timedOut: false })
       else selectListedSession(found)
-    }, () => { if (active()) setFailure(opening) })
+    }, () => { if (active()) setFailure({ target: opening, timedOut: false }) })
     return () => controller.abort()
   }, [needsLookup, opening, address, epoch, windowPage?.accessRevision, windowPage?.searchVersion, locateSession, selectListedSession])
 
-  // 5s rule: no change to room, current session, or manifest for 5s without finding it -> unavailable (resets on change; cleared when found)
-  const { sessionsLoading } = relay
+  // Only progress toward this address can renew its deadline. Other
+  // sessions may publish a fresh room array on every streamed update.
+  const attempt = authed && (needsLookup || !!row)
   useEffect(() => {
-    if (!opening) return
-    const id = window.setTimeout(() => setFailure(opening), PHONE_UNAVAILABLE_MS)
+    if (!opening || unavailable) return
+    const id = window.setTimeout(() => setFailure({ target: opening, timedOut: attempt }), PHONE_UNAVAILABLE_MS)
     return () => window.clearTimeout(id)
-  }, [opening, roomId, rooms, sessionsLoading])
+  }, [opening, unavailable, attempt, roomId, selectedDeviceId, row?.openable, row?.accessRevision, row?.clearedAt])
+
+  const retry = useCallback(() => {
+    // A new target identity cancels the old read and allows one new
+    // selection, without adding an entry or replaying a retired grant.
+    setPending(previous => previous?.epoch === epoch && previous.target === failure?.target
+      ? { epoch, target: { ...previous.target } } : previous)
+  }, [epoch, failure])
 
   // Tab title: we are not displaying the previous active room in relay, so omit it from title
   const titleStandIn = opening ? (unavailable ? __piT("Session unavailable") : __piT("Opening session…")) : null
@@ -521,5 +529,11 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot,
     return () => animation.cancel()
   }, [page, pageTransitionMs])
 
-  return { page, opening: opening ? { sessionId: opening.sessionId, unavailable } : null, back, openFromInbox, anchorRef }
+  return {
+    page, back, openFromInbox, anchorRef,
+    opening: opening ? {
+      sessionId: opening.sessionId, unavailable,
+      timedOut: unavailable && failure.timedOut, retry: unavailable && attempt ? retry : undefined,
+    } : null,
+  }
 }

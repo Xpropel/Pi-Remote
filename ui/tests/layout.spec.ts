@@ -451,6 +451,26 @@ test("a quick phone return through Pending cannot lose the chat URL during the t
   expect(new URL(page.url()).hash).toBe("#keep")
 })
 
+test("activity in another room cannot postpone a missing phone link indefinitely", async ({ page }) => {
+  await page.clock.install({ time: new Date("2026-11-01T00:00:00Z") })
+  await page.clock.pauseAt(new Date("2026-11-01T00:01:00Z"))
+  await page.goto("http://127.0.0.1/?nav&device=desk&session=missing")
+  const opening = page.locator("#opening")
+  await expect(opening).toHaveText("loading")
+  for (let i = 0; i < 5; i++) {
+    await page.clock.runFor(950)
+    await page.getByText("Refresh " + i).evaluate((el: HTMLElement) => el.click())
+    await expect(opening).toHaveText("loading")
+  }
+  await page.clock.runFor(300)
+  await expect(opening).toHaveText("unavailable")
+  await page.goBack()
+  await expect(opening).toHaveText("closed")
+  await page.goForward()
+  await expect(opening).toHaveText("loading")
+  expect(await page.evaluate(() => Reflect.get(window, "visited"))).toEqual([])
+})
+
 test("phone revocation clears the old deep link without attempting it under a new grant", async ({ page }) => {
   await page.goto("http://127.0.0.1/?nav&device=desk&session=target#keep")
   const visited = () => page.evaluate(() => Reflect.get(window, "visited"))
