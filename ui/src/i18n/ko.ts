@@ -4072,6 +4072,7 @@ export const KO: Record<string, string> = {
   "Retry key sign-in": "키 로그인 다시 시도",
   "Current permissions": "현재 권한",
   "Proposed permissions": "변경 후 권한",
+  "This change may already be saved. Check the latest settings before making another change.": "이미 변경 사항이 저장되었을 수 있습니다. 다시 변경하기 전에 현재 설정을 확인하세요.",
   "Project changes · {0}": "프로젝트 변경 · {0}",
   "Undo": "실행 취소",
   "Set up projects": "프로젝트 설정",

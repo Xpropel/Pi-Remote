@@ -4072,6 +4072,7 @@ export const FR: Record<string, string> = {
   "Retry key sign-in": "Réessayer la connexion par clé",
   "Current permissions": "Autorisations actuelles",
   "Proposed permissions": "Autorisations proposées",
+  "This change may already be saved. Check the latest settings before making another change.": "Cette modification a peut-être déjà été enregistrée. Vérifiez les paramètres actuels avant toute nouvelle modification.",
   "Project changes · {0}": "Projets modifiés · {0}",
   "Undo": "Annuler",
   "Set up projects": "Configurer les projets",

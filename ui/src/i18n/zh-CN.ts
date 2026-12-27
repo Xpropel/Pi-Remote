@@ -4072,6 +4072,7 @@ export const ZH_CN: Record<string, string> = {
   "Retry key sign-in": "重试密钥登录",
   "Current permissions": "当前权限",
   "Proposed permissions": "调整后的权限",
+  "This change may already be saved. Check the latest settings before making another change.": "此更改可能已经保存。再次更改前，请先确认当前设置。",
   "Project changes · {0}": "变更项目 · {0}",
   "Undo": "撤销",
   "Set up projects": "设置项目",

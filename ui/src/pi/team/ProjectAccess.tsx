@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from "react"
 import { ChevronRight, LoaderCircle, PencilLine, UserPlus } from "lucide-react"
 import { t } from "@/i18n/index"
-import { problemOf, type TeamProblem, type Device, type ProjectOwner, type TeamClient } from "./api"
+import { problemOf, rejectedWrite, type TeamProblem, type Device, type ProjectOwner, type TeamClient } from "./api"
 import { Dialog, KeyField, Problem } from "./controls"
 import { memberStatus, permissionList, roleLabel } from "./labels"
 import { usePager } from "./Pager"
@@ -11,6 +11,19 @@ type Props = {
   client: TeamClient; channel: Channel; project: Device; version: number; latest?: number; close: () => void
   verified: boolean; checking: boolean; directoryError?: string
   edit: (memberId: string) => void; invite: () => void
+}
+
+export type AdminFailure = TeamProblem & { unconfirmed?: boolean }
+
+// A directory update after a lost reply could be our own write or someone
+// else's. Never report it as a rejected edit or as proof of a successful save.
+export function AdminProblem({ failure, stale }: { failure?: AdminFailure; stale?: boolean }) {
+  if (failure?.unconfirmed) {
+    const warning = t("This change may already be saved. Check the latest settings before making another change.")
+    return <Problem problem={{ ...failure, message: stale ? warning : failure.message + " " + warning }} />
+  }
+  if (stale) return <Problem problem={{ message: t("The server changed. Review the latest details and try again."), requestId: failure?.requestId }} />
+  return failure ? <Problem problem={failure} /> : null
 }
 
 // A directory refresh may be shorter than a tap. Keep the action in its
@@ -41,7 +54,7 @@ export function ProjectAccess({
   const [proof, setProof] = useState("")
   const [busy, setBusy] = useState(false)
   const [picking, pick] = useState(false)
-  const [failure, setFailure] = useState<TeamProblem>()
+  const [failure, setFailure] = useState<AdminFailure>()
   const { data, error: readError, generation } = useTeamData(client,
     verified ? client.resource("projectMembers", { projectId: project.id }, pager.query) : undefined, channel.directory,
     { onData: pager.received, paused: picking })
@@ -62,7 +75,12 @@ export function ProjectAccess({
       })
       close()
     } catch (err) {
-      setFailure(problemOf(err))
+      const unconfirmed = !rejectedWrite(err)
+      if (unconfirmed) {
+        channel.changed("", "directory")
+        channel.flushChanges()
+      }
+      setFailure({ ...problemOf(err), unconfirmed })
       setProof("")
       setBusy(false)
     }
@@ -115,8 +133,7 @@ export function ProjectAccess({
         </div>
         <p>{t("Project owner")} · <strong><bdi>{owner?.name ?? t("No owner assigned")}</bdi></strong></p>
         {client.requireAdminProof && !stale && !error && <KeyField label={t("Your member key")} value={proof} onChange={setProof} />}
-        {stale ? <Problem problem={{ message: t("The server changed. Review the latest details and try again.") }} />
-          : failure && <Problem problem={failure} />}
+        <AdminProblem stale={stale} failure={failure} />
         <div className="pt-row">
           <button type="button" className="pt-action" disabled={busy} onClick={close}>{t("Cancel")}</button>
           <AdminSubmit label={busy ? t("Saving…") : t("Save")} disabled={disabled}

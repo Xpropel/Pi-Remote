@@ -3,12 +3,12 @@ import { ArrowUpToLine, ChevronRight, Monitor, Plus, UserRound, UsersRound } fro
 import { t, tpl } from "@/i18n/index"
 import {
   adjust, describe, has, problemOf, rejectedWrite, rights, TeamError, type Device, type Entry, type Granted, type Right,
-  type Self, type TeamClient, type TeamProblem, type Ticket,
+  type Self, type TeamClient, type Ticket,
 } from "./api"
 import { Dialog, KeyField, Problem } from "./controls"
 import { sharedInput } from "./sharedInput"
 import { memberStatus, permissionLabels, permissionList, roleLabel } from "./labels"
-import { AdminSubmit, ProjectAccess } from "./ProjectAccess"
+import { AdminProblem, AdminSubmit, ProjectAccess, type AdminFailure } from "./ProjectAccess"
 import { Invitation } from "./Invitation"
 import { timedStatus, useTicketExpiry } from "./ticketExpiry"
 import { DeviceEnrollment } from "./DeviceEnrollment"
@@ -356,7 +356,7 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
   const [device, setDevice] = useState("")
   const [proof, setProof] = useState("")
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<TeamProblem>()
+  const [error, setError] = useState<AdminFailure>()
   const [stale, block] = useState(false)
   const [missingCode, noteMissing] = useState<"invitation" | "enrollment">()
   const [reviewed, setReviewed] = useState<Entry["impact"]>()
@@ -463,19 +463,20 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
       // can mean that a key was already revoked or a device replaced.
       const invite = action.type === "reset" || (edit && active && !member?.active)
       const enroll = registration || action.type === "renew" || action.type === "replace"
-      if ((invite || enroll) && !rejectedWrite(err)) {
+      const unconfirmed = !rejectedWrite(err)
+      if ((invite || enroll) && unconfirmed) {
         noteMissing(invite ? "invitation" : "enrollment")
         block(true)
         channel.refresh()
       } else {
         const staleMember = edit && err instanceof TeamError && (err.message === "conflict" || err.message === "missing")
         if (staleMember) block(true)
-        if (staleMember || !rejectedWrite(err)) {
+        if (staleMember || unconfirmed) {
           channel.changed("", "directory")
           channel.flushChanges()
         }
       }
-      setError(problemOf(err)); setProof(""); setBusy(false)
+      setError({ ...problemOf(err), unconfirmed }); setProof(""); setBusy(false)
     }
   }
   // Keep edits and any in-flight receipt in this component. An old proof
@@ -486,11 +487,11 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
     return null
   }
   const refreshError = read.error || (review ? grants.error : undefined)
-  const conflictMessage = missingCode === "invitation"
+  const missingMessage = missingCode === "invitation"
     ? t("No invitation code was received. Check the member. If an invitation is pending, choose New invitation to replace it.")
     : missingCode === "enrollment"
       ? t("No enrollment code was received. Check Projects. If enrollment is pending, choose New enrollment code to replace it.")
-      : t("The server changed. Review the latest details and try again.")
+      : undefined
   if (!version && (read.pending || read.error)) {
     return (
       <Dialog title={title} close={close} busy={busy}>
@@ -609,8 +610,8 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
         </div>}
         {refreshError && <button type="button" className="pt-link" onClick={channel.refresh}>{refreshError} · {t("Retry")}</button>}
         {proofRequired && !conflict && !refreshError && !grants.error && (!edit || review) && <KeyField key={changed.length} label={t("Your member key")} value={proof} onChange={setProof} />}
-        {conflict ? <Problem problem={{ message: conflictMessage, requestId: error?.requestId }} />
-          : error && <Problem problem={error} />}
+        {missingMessage ? <Problem problem={{ message: missingMessage, requestId: error?.requestId }} />
+          : <AdminProblem stale={conflict} failure={error} />}
         {review && workChanged && !accessChanged && (
           <button type="button" className="pt-link" disabled={busy || unavailable} onClick={() => {
             setProof(""); setError(undefined); setReviewed(latestImpact)

@@ -4072,6 +4072,7 @@ export const JA: Record<string, string> = {
   "Retry key sign-in": "鍵でのログインを再試行",
   "Current permissions": "現在の権限",
   "Proposed permissions": "変更後の権限",
+  "This change may already be saved. Check the latest settings before making another change.": "この変更はすでに保存されている可能性があります。次の変更を行う前に現在の設定を確認してください。",
   "Project changes · {0}": "変更するプロジェクト · {0}",
   "Undo": "元に戻す",
   "Set up projects": "プロジェクトを設定",

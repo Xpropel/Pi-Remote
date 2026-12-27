@@ -5412,6 +5412,94 @@ test("a project owner change waits for the latest access list and cannot use pro
   await noCredentials(page)
 })
 
+test("a lost permission response distinguishes an unconfirmed change from a rejected edit", async ({ page }) => {
+  const f = await setup()
+  const project = await f.project("Studio")
+  const member = await f.member("Artist")
+  const path = f.api + "admin/members/" + member.member.id
+  let attempts = 0
+  await page.route(path, async route => {
+    if (route.request().method() !== "PATCH") return route.continue()
+    // Drop the first request before the service sees it. Lose only the
+    // response to the second. Neither outcome should start another write.
+    if (++attempts === 2) expect((await route.fetch()).status()).toBe(200)
+    return route.abort("failed")
+  })
+  await page.setViewportSize({ width: 360, height: 740 })
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await button(page, "Manage members").click()
+  await page.getByRole("button", { name: /Artist/ }).click()
+  await dialog(page).getByRole("checkbox", { name: "Start sessions" }).check()
+  await confirm(page, "Review changes")
+  const proof = field(page, "Your member key")
+  const submit = button(page, "Apply changes")
+  const alert = dialog(page).getByRole("alert")
+  await proof.fill(f.owner.key)
+  const read = await holdTeamRead(page, path + "/grants**")
+  try {
+    await submit.click()
+    await read.started
+    await expect(alert).toContainText("This change may already be saved")
+    await expect(proof).toHaveValue("")
+    await expect(submit).toBeDisabled()
+    await expect(dialog(page)).toContainText("Proposed permissions · View conversations · Send messages · Start sessions")
+    expect(attempts).toBe(1)
+  } finally { read.resume() }
+  expect((await member.call("projects")).total).toBe(0)
+  await proof.fill(f.owner.key)
+  await submit.click()
+  await expect(proof).toHaveCount(0)
+  await expect(alert).toContainText("This change may already be saved")
+  await expect(alert).not.toContainText("The server changed")
+  await expect(submit).toBeDisabled()
+  await confirm(page, "Cancel")
+  await page.getByRole("button", { name: /Artist/ }).click()
+  await expect(dialog(page).getByRole("checkbox", { name: "Start sessions" })).toBeChecked()
+  const reader = await f.login(member.key)
+  expect((await reader.call("projects/" + project.id)).project.bits).toBe(7)
+  expect(attempts).toBe(2)
+  await noCredentials(page)
+})
+
+test("unconfirmed owner changes lock Save until current project access is read", async ({ page }) => {
+  const f = await setup({ requireAdminProof: false })
+  const project = await f.project("Studio")
+  const target = await f.member("Contact")
+  await f.owner.edit(target.member.id, { [project.id]: 1 })
+  const path = f.api + "admin/projects/" + project.id
+  let attempts = 0
+  await page.route(path, async route => {
+    if (route.request().method() !== "PATCH") return route.continue()
+    if (++attempts === 2) expect((await route.fetch()).status()).toBe(200)
+    return route.abort("failed")
+  })
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await button(page, "Manage members").click()
+  await button(page, "Projects").click()
+  const access = page.getByRole("button", { name: /Project access.*Studio/ })
+  await access.click()
+  await dialog(page).getByRole("radio", { name: /Contact/ }).check()
+  const save = button(page, "Save")
+  const updates = await holdTeamRead(page, f.api + "admin/projects")
+  try {
+    await save.click()
+    await expect(dialog(page).getByRole("alert")).toContainText("This change may already be saved")
+    await updates.started
+    await expect(save).toBeDisabled()
+    expect(attempts).toBe(1)
+  } finally { updates.resume() }
+  await save.click()
+  await expect(dialog(page).getByRole("alert")).toContainText("This change may already be saved")
+  await expect(access).toContainText("Project owner · Contact")
+  await expect(save).toBeDisabled()
+  await confirm(page, "Cancel")
+  expect((await f.owner.call("projects/" + project.id)).project.owner.id).toBe(target.member.id)
+  expect(attempts).toBe(2)
+  await noCredentials(page)
+})
+
 test("a missing reset or registration response requires checking the affected record before issuing another code", async ({ page }) => {
   const f = await setup()
   const member = await f.member("Remove old key")
