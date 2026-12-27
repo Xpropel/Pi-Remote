@@ -319,6 +319,165 @@ test("Android long-press menu opens on the session list and closes with Escape",
   await expect(card).toBeHidden()
 })
 
+for (const mode of ["list", "drawer"] as const) {
+  test("the " + mode + " action card keeps keyboard focus through updates and closes one layer at a time", async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: "reduce" })
+    const host = await connectToList(page, "light", false, mode)
+    const row = page.locator('[data-pi-row-key="weekly"]').first()
+    const sidebar = page.getByRole("dialog", { name: "Sidebar" })
+    if (mode === "drawer") {
+      await row.click()
+      await page.getByRole("button", { name: /Open sidebar/ }).click()
+      await expect(sidebar).toBeVisible()
+    }
+    await row.press("Shift+F10")
+    const card = page.locator(".pm-longpress-card")
+    const pin = card.getByRole("button", { name: "Pin", exact: true })
+    const last = card.getByRole("button", { name: "Delete", exact: true })
+    await expect(pin).toBeFocused()
+    await page.keyboard.press("Shift+Tab")
+    await expect(last).toBeFocused()
+    await page.keyboard.press("Tab")
+    await expect(pin).toBeFocused()
+    await page.keyboard.press("Tab")
+    const rename = card.getByRole("button", { name: "Rename", exact: true })
+    await expect(rename).toBeFocused()
+    if (mode === "drawer") {
+      host.event({ type: "message_end", message: { role: "assistant", content: "Update behind the card", timestamp: Date.now() } })
+      await expect(page.getByText("Update behind the card", { exact: true })).toBeAttached()
+      await expect(rename).toBeFocused()
+    }
+    await page.keyboard.press("Escape")
+    await expect(card).toHaveCount(0)
+    await expect(row).toBeFocused()
+    if (mode === "drawer") {
+      await expect(sidebar).toBeVisible()
+      await page.keyboard.press("Escape")
+      await expect(sidebar).toHaveCount(0)
+      await expect(page.getByRole("button", { name: /Open sidebar/ })).toBeFocused()
+    }
+  })
+}
+
+test("the phone action card stays inside a resized viewport and its last action remains reachable", async ({ page }) => {
+  await connectToList(page, "dark", true)
+  const row = page.locator('[data-pi-row-key="weekly"]').first()
+  await row.press("Shift+F10")
+  const card = page.locator(".pm-longpress-card")
+  await expect(card).toBeVisible()
+  await page.setViewportSize({ width: 520, height: 260 })
+  const bounds = () => card.evaluate(element => {
+    const rect = element.getBoundingClientRect()
+    return rect.top >= 15 && rect.bottom <= window.innerHeight - 15
+  })
+  await expect.poll(bounds).toBe(true)
+  await page.keyboard.press("Shift+Tab")
+  const last = card.getByRole("button", { name: "Delete", exact: true })
+  await expect(last).toBeFocused()
+  await expect(last).toBeInViewport({ ratio: 0.95 })
+  await page.keyboard.press("Escape")
+  await expect(card).toHaveCount(0)
+  await expect(row).toBeFocused()
+})
+
+test("Chromium touch input opens the drawer without taking scrolling away from chat or code", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" })
+  const host = await connectToList(page, "dark", false, "drawer")
+  await page.locator('[data-pi-row-key="weekly"]').first().tap()
+  await expect(page.getByText("Message 29", { exact: true })).toBeInViewport()
+  // Synthetic pointer events bypass Chromium's touch-action arbitration.
+  // A native swipe can be cancelled by the browser before pointerup.
+  const input = await page.context().newCDPSession(page)
+  const swipe = async (x: number, y: number, dx: number, dy: number) => {
+    const point = (t: number) => [{ x: x + dx * t, y: y + dy * t, id: 1 }]
+    await input.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: point(0) })
+    for (const t of [.1, .3, .5, .8, 1]) {
+      await input.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: point(t) })
+    }
+    await input.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] })
+  }
+  try {
+    const drawer = page.getByRole("dialog", { name: "Sidebar" })
+    const top = () => page.locator(scroller).evaluate(el => el.scrollTop)
+    const start = await top()
+    await swipe(16, 250, 0, 140)
+    await expect.poll(top).toBeLessThan(start - 20)
+    await expect(drawer).toHaveCount(0)
+    host.replaceHistory("```\n" + "0123456789".repeat(40) + "\n```")
+    const code = page.locator('[data-pi-part="code-block"] div:has(> code)').first()
+    await expect(code).toBeInViewport()
+    const bounds = (await code.boundingBox())!
+    await swipe(bounds.x + bounds.width - 40, bounds.y + bounds.height / 2, -160, 0)
+    await expect.poll(() => code.evaluate(el => el.scrollLeft)).toBeGreaterThan(20)
+    await expect(drawer).toHaveCount(0)
+    await swipe(16, 370, 110, 4)
+    await expect(drawer).toBeVisible()
+  } finally {
+    await input.detach()
+  }
+})
+
+test("a drawer edge swipe requires one uninterrupted horizontal pointer gesture", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" })
+  await connectToList(page, "dark", false, "drawer")
+  await page.locator('[data-pi-row-key="weekly"]').first().click()
+  const shell = page.locator(".pm-mobile-shell")
+  const drawer = page.getByRole("dialog", { name: "Sidebar" })
+  const pointer = (type: string, x: number, y: number, pointerId = 1) => shell.dispatchEvent(type,
+    { pointerType: "touch", pointerId, isPrimary: true, clientX: x, clientY: y })
+  await pointer("pointerdown", 16, 125)
+  await pointer("pointercancel", 30, 130)
+  await pointer("pointerup", 130, 125)
+  await expect(drawer).toHaveCount(0)
+  await pointer("pointerdown", 16, 125)
+  await pointer("pointerup", 130, 125, 2)
+  await expect(drawer).toHaveCount(0)
+  await pointer("pointerdown", 16, 125)
+  await pointer("pointermove", 31, 240)
+  await pointer("pointerup", 130, 125)
+  await expect(drawer).toHaveCount(0)
+  await pointer("pointerdown", 16, 125)
+  await pointer("pointerup", 130, 135)
+  await expect(drawer).toBeVisible()
+})
+
+for (const mode of ["list", "drawer"] as const) {
+  test("touch holds in the " + mode + " cancel on scroll and leave keyboard activation working", async ({ page }) => {
+    await page.clock.install()
+    await page.emulateMedia({ reducedMotion: "reduce" })
+    await connectToList(page, "dark", true, mode)
+    const row = page.locator('[data-pi-row-key="weekly"]').first()
+    const drawer = page.getByRole("dialog", { name: "Sidebar" })
+    if (mode === "drawer") {
+      await row.click()
+      await page.getByRole("button", { name: /Open sidebar/ }).click()
+      await expect(drawer).toBeVisible()
+    }
+    const card = page.locator(".pm-longpress-card")
+    const touch = (type: string, y = 120, primary = true) => row.dispatchEvent(type, {
+      pointerType: "touch", pointerId: primary ? 1 : 2, isPrimary: primary, clientX: 50, clientY: y,
+    })
+    for (const cancel of ["pointermove", "pointercancel", "pointerdown"]) {
+      await touch("pointerdown")
+      await touch(cancel, 160, cancel !== "pointerdown")
+      await page.clock.runFor(550)
+      await expect(card).toHaveCount(0)
+      await touch("pointerup")
+    }
+    await touch("pointerdown")
+    await page.clock.runFor(550)
+    await expect(card).toBeVisible()
+    // Platforms can omit click after a long press. The next Enter must be
+    // a fresh activation, not a suppressed pointer release.
+    await touch("pointerup")
+    await page.keyboard.press("Escape")
+    await expect(row).toBeFocused()
+    await page.keyboard.press("Enter")
+    await expect(drawer).toHaveCount(0)
+    await expect(page.locator(header)).toBeVisible()
+  })
+}
+
 test("the Android overlay does not change the mobile web conversation", async ({ page }) => {
   await openConversation(page, "light", false)
   const top = await page.locator(header).boundingBox()

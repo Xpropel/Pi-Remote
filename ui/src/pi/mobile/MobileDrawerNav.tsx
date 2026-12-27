@@ -389,13 +389,14 @@ function DrawerSessionRow({
         onClickCapture={(event) => {
           if (!suppressClickRef.current) return
           suppressClickRef.current = false
+          if (event.detail === 0) return // Keyboard or assistive activation
           event.preventDefault()
           event.stopPropagation()
         }}
         onPointerDown={(event) => {
-          if (event.pointerType === "mouse") return
           clearTimer()
           suppressClickRef.current = false
+          if (event.pointerType === "mouse" || !event.isPrimary || event.button !== 0) return
           originRef.current = { x: event.clientX, y: event.clientY }
           const rect = event.currentTarget.getBoundingClientRect()
           timerRef.current = window.setTimeout(() => {

@@ -90,11 +90,13 @@ export function SwipeRow({
         data-pressed={pressed ? "" : undefined}
         data-menu-open={menuOpen ? "" : undefined}
         onPointerDown={(event) => {
-          if (event.pointerType === "mouse" && event.button !== 0) return
-          if (shouldSuppressPenSwipe(event.pointerType)) return
-          pressOrigin.current = { x: event.clientX, y: event.clientY }
           clickSuppress.current = false
           longPressFired.current = false
+          if (!event.isPrimary || event.button !== 0 || shouldSuppressPenSwipe(event.pointerType)) {
+            endPress()
+            return
+          }
+          pressOrigin.current = { x: event.clientX, y: event.clientY }
           setPressed(true)
           startLongPress()
         }}
@@ -108,15 +110,12 @@ export function SwipeRow({
         }}
         onPointerUp={endPress}
         onPointerCancel={endPress}
-        onPointerLeave={() => {
-          setPressed(false)
-          cancelLongPress()
-        }}
-        onClick={() => {
+        onPointerLeave={endPress}
+        onClick={(event) => {
           endPress()
           if (clickSuppress.current) {
             clickSuppress.current = false
-            return
+            if (event.detail !== 0) return
           }
           onOpen(session.key)
         }}

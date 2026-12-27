@@ -962,7 +962,7 @@
   corner-shape: squircle;
   background: transparent;
   cursor: pointer;
-  touch-action: pan-y;
+  touch-action: pan-y pinch-zoom;
   user-select: none;
   -webkit-user-select: none;
   -webkit-touch-callout: none;
@@ -1455,7 +1455,10 @@
   position: absolute;
   display: flex;
   flex-direction: column;
-  width: min(256px, calc(100vw - 32px));
+  width: min(256px, calc(100% - 32px));
+  max-height: calc(100% - 32px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 6px 6px 10px;
   border: 1px solid rgba(255, 255, 255, 0.085);
   border-radius: 26px;
@@ -1473,6 +1476,7 @@
   box-shadow: 0 18px 44px rgba(0, 0, 0, 0.18), 0 2px 10px rgba(0, 0, 0, 0.06);
 }
 .pm-longpress-meta {
+  flex: none;
   padding: 12px 16px 6px;
   overflow: hidden;
   white-space: nowrap;
@@ -1483,6 +1487,7 @@
   line-height: calc(19px + var(--pm-lh));
 }
 .pm-longpress-actions {
+  flex: none;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -1816,6 +1821,11 @@
 }
 
 /* B0 integration additions: shell assembly / chat slot / long-press hint / drawer device menu */
+/* Let edge swipes finish before Chromium treats them as a horizontal pan.
+ * Inner code/table scroll containers retain their own touch behavior. */
+.pm-mobile-shell[data-pi-mobile-mode="drawer"] .pm-session-host [data-pi-scroller] {
+  touch-action: pan-y pinch-zoom;
+}
 /* Height comes solely from host (root 100dvh): avoid min-height: 100vh which exceeds visual height with mobile URL bars and pushes composer offscreen */
 /* Root also carries data-pi-sidebar, whose token sheet sets --sb-bg: override back to full-page background */
 .pi-mobile.pm-mobile-shell {
