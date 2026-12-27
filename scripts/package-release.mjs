@@ -29,7 +29,7 @@ export function releasePath(name) {
   if (/(?:^|\/)(?:\.|node_modules\/|logs\/|backup\/)/.test(name)) return false
   if (/^ui\/(?:src|public|vendor)\/.+\.(?:tsx?|css|js|svg|html|png|ico|webmanifest)$/.test(name)) return true
   if (/^ui\/vendor\/(?:more|beautifului)\/[\w-]+\.json$/.test(name)) return true
-  if (/(?:^|\/)data\//.test(name)) return false
+  if (/(?:^|\/)data\//.test(name) || name.endsWith(".d.mts")) return false
   return /^(?:relay|team)\/.+\.(?:[cm]?js|mts)$/.test(name) ||
     /^protocol\/(?:.+\.(?:md|mts|cjs)|personal-v5\.schema\.json|v5\.json)$/.test(name) ||
     /^DOC\/.+\.md$/.test(name) ||

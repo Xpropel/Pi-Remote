@@ -8,12 +8,23 @@ const path = require("node:path");
 const { dataSchema, DATA_PROTOCOL } = require("./personal.mts");
 
 const { commands, sealedRoomCommands } = require("./v5.json");
-const source = fs.readFileSync(path.join(__dirname, "personal.mts"), "utf8").replaceAll("\r\n", "\n") +
-  "\nexport const SEALED_ROOM_COMMANDS = " + JSON.stringify(sealedRoomCommands, null, 2) + " as const\n" +
-  "export const ADMIN_ROOM_COMMANDS = " + JSON.stringify(commands.room.admin) + " as const\n" +
-  "export const ADMIN_DEVICE_COMMANDS = " + JSON.stringify(commands.device.admin) + " as const\n";
+const lists = {
+  SEALED_ROOM_COMMANDS: sealedRoomCommands,
+  ADMIN_ROOM_COMMANDS: commands.room.admin,
+  ADMIN_DEVICE_COMMANDS: commands.device.admin,
+};
+const source = fs.readFileSync(path.join(__dirname, "personal.mts"), "utf8").replaceAll("\r\n", "\n") + "\n" +
+  Object.entries(lists).map(([name, values]) =>
+    "export const " + name + " = " + JSON.stringify(values, null, name === "SEALED_ROOM_COMMANDS" ? 2 : 0) + " as const\n"
+  ).join("");
 const banner = "// Generated from protocol/personal.mts and v5.json by protocol/build-data.cjs.\n";
 const generated = banner + source;
+// Preserve narrowing from the canonical predicates for checkJs callers.
+// This declaration is for development only. The relay still runs standalone.
+const declaration = banner + 'export * from "../../protocol/personal.mjs"\n' +
+  Object.entries(lists).map(([name, values]) =>
+    "export declare const " + name + ": readonly " + JSON.stringify(values) + "\n"
+  ).join("");
 // Load the TypeScript parser once at build time. Starting a local relay,
 // worker or attach process must never pay for a TypeScript compiler.
 const { stripTypeScriptTypes } = require("node:module");
@@ -21,6 +32,7 @@ const runtime = banner + stripTypeScriptTypes(source).replace(/[ \t]+$/gm, "").r
 
 const files = new Map([
   ["../relay/api/contract.mjs", runtime],
+  ["../relay/api/contract.d.mts", declaration],
   ["../deploy/lib/contract.generated.mjs", runtime],
   ["../ui/src/relay/data/contract.generated.ts", generated],
   ["personal-v" + DATA_PROTOCOL + ".schema.json", JSON.stringify(dataSchema(), null, 2) + "\n"],
