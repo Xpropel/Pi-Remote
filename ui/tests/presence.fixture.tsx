@@ -1,4 +1,6 @@
-import { StrictMode, useState } from "react"
+import { StrictMode, useLayoutEffect, useRef, useState } from "react"
+import { useRelaySwitchSync } from "../src/relay/useRelaySwitchSync"
+import { LEGACY_STYLE_EVENT, LEGACY_STYLE_KEY } from "../src/pi/model/legacyStyle"
 import { createRoot } from "react-dom/client"
 import { useCompletionBadge, type BadgeRelay } from "../src/chat/composer/faviconBadge"
 import { PiLiveCapsule } from "../src/components/pi/shell/PiLiveCapsule"
@@ -73,8 +75,34 @@ export function ClosedPalette() {
   return <><CommandPaletteContainer {...props} /><span>Ready</span></>
 }
 
-Object.assign(window, { intervals })
+const reports: string[] = []
+const persisted: unknown[] = []
+const roster = [{ id: "a" }, { id: "b" }]
+function SwitchReports() {
+  const [room, change] = useState("a")
+  const [login, reset] = useState("1")
+  const current = useRef(room)
+  useLayoutEffect(() => { current.current = room }, [room])
+  const { switchSyncView: view, adoptedSwitches, noteSwitchReport, retireSwitches } = useRelaySwitchSync(room, current, roster, login)
+  const snapshot = [login, room, view.mode, view.approvalGateEnabled, adoptedSwitches?.approvalGateEnabled].join("|")
+  useLayoutEffect(() => { reports.push(snapshot) })
+  const report = (target: string, enabled: boolean) => noteSwitchReport(target, { switches: {
+    dialogRemoteAnswer: !enabled, askUserEnabled: !enabled, approvalGate: { enabled, tier: enabled ? "list" : "high-risk" },
+  } })
+  return <>
+    <button onClick={() => change(room === "a" ? "b" : "a")}>Room</button>
+    <button onClick={() => reset("2")}>Login</button>
+    <button onClick={() => report(room, true)}>Enabled</button>
+    <button onClick={() => report(room, false)}>Disabled</button>
+    <button onClick={() => report("a", false)}>Late from A</button>
+    <button onClick={() => retireSwitches(new Set([room]))}>Revoke</button>
+    <output id="switches">{snapshot}</output>
+  </>
+}
+
+Object.assign(window, { intervals, reports, persisted })
+window.addEventListener(LEGACY_STYLE_EVENT, () => persisted.push(JSON.parse(localStorage.getItem(LEGACY_STYLE_KEY) ?? "{}")))
 const scenario = location.search.slice(1)
 createRoot(document.getElementById("root")!).render(
-  <StrictMode>{scenario === "activity" ? <Activity /> : scenario === "closed" ? <ClosedPalette /> : <Presence />}</StrictMode>,
+  <StrictMode>{scenario === "switches" ? <SwitchReports /> : scenario === "activity" ? <Activity /> : scenario === "closed" ? <ClosedPalette /> : <Presence />}</StrictMode>,
 )

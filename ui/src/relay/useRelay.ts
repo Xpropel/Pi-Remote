@@ -870,7 +870,8 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
     switchSyncView,
     adoptedSwitches,
     noteSwitchReport,
-  } = useRelaySwitchSync(roomId, roomRef, rooms)
+    retireSwitches,
+  } = useRelaySwitchSync(roomId, roomRef, rooms, loginId)
 
   const {
     applySchedulesSnapshot,
@@ -2032,12 +2033,10 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
           if (item.titleEnc && (expired.has(item.roomId) || (item.deviceId && retired.has(item.deviceId)))) ciphertexts.add(item.titleEnc)
         }
         retireRoomCrypto(expired, ciphertexts)
+        retireSwitches(expired)
         let tracker = roomTurnTrackerRef.current
         for (const roomId of expired) {
           channel.retireRoom(roomId)
-          dialogSyncRef.current.delete(roomId)
-          gateSyncRef.current.delete(roomId)
-          askSyncRef.current.delete(roomId)
           retractNoticeStack('room:' + roomId)
           tracker = forgetRoomTurnEnd(tracker, roomId)
         }
@@ -3054,7 +3053,7 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
     dataClient, profiles, models, mcp, library, checks, clearPendingFiles, clearPendingImages, profileStore, phoneEntry, outboxRef, navSync, traffic, bindDisconnect, clearConnectionHandlers, scheduleOffline, cancelOffline, takePendingRooms, completeRoomSwitch, resync, sendResync, channel, dispatch, finishTurn, resetTurn, purgeOutbox, targetUrl, commandTarget, relayId, acceptLogin, forgetLogin, loginSession, roomCommandKey, setToken, setAdminToken, keyAuthBlockedFpRef, identityCoreRef, resetLoginCrypto,
     commitFlight, draftHydratedRef, draftOwnerRef, setDraft, setNotice, startTurn, retractNoticeStack,
     resetHistoryRead, clearLazyTimers, applySnapshotModel, applySchedulesSnapshot, settleAction, clearRoom, resetRoomSwitch, wakeRoomKeyWaiters, deferEncSnapshot,
-    preview, noteCleanup, captureDraft, ensureIdentityReady, noteRoomsCrypto, retireRoomCrypto, dialogSyncRef, gateSyncRef, askSyncRef, syncIdentityState, roomCryptoEntryOf, deferEncRoomEvent,
+    preview, noteCleanup, captureDraft, ensureIdentityReady, noteRoomsCrypto, retireRoomCrypto, retireSwitches, syncIdentityState, roomCryptoEntryOf, deferEncRoomEvent,
     noteDecryptFailures, noteRoomKeyInfo, noteRoomCryptoStatus, cryptoDrainRef, roomCryptoRef, noteFileCapped, awaitRoomKey, enqueueRoomCryptoTask, terminalHistoryPendingRef,
   ])
 
@@ -3184,7 +3183,7 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
   // and computers. Neither a storage event nor another device's report
   // can authorize a write. Only the user's settings action reaches here.
   const updateSwitches = useCallback((patch: Partial<PiSettingsPrefs>) => {
-    if (!roomId || roomId !== roomRef.current || lazySessionRef.current || !onlineRef.current ||
+    if (switchSyncView.mode !== "device" || !roomId || roomId !== roomRef.current || lazySessionRef.current || !onlineRef.current ||
         !authedRef.current || wsRef.current?.readyState !== WebSocket.OPEN || draftKey !== draftOwnerRef.current) return
     const target = commandTarget(roomId)
     if (!target) return
@@ -3214,7 +3213,7 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
       const tier = patch.approvalGateTier ?? level
       push(gateSyncRef, String(enabled) + "|" + tier, { type: "approval_gate_switch", enabled, tier })
     }
-  }, [roomId, draftKey, draftOwnerRef, commandTarget, sendAction, setNotice, dialogSyncRef, askSyncRef, gateSyncRef])
+  }, [roomId, switchSyncView.mode, draftKey, draftOwnerRef, commandTarget, sendAction, setNotice, dialogSyncRef, askSyncRef, gateSyncRef])
 
   const clearPending = useCallback((deviceId: string, keepResolved = false) => {
     // Start cancelled / timed out: drop entry from resolvedArmingAt since no room_list will settle it (append-only, UI low-risk).
