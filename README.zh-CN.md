@@ -476,7 +476,7 @@ node test/labs/transcript-browser.mjs --cpu 2 --rows 900 --shape tools --rounds 
 node test/labs/team-browser.mjs --cpu 2 --shape markdown --rounds 3
 ```
 
-构建网页后，运行 `node test/labs/personal-link.mjs`，用 Chromium 批准电脑配对，验证设备密钥登录，再取消另一条申请。安装 Pi 后，`node test/labs/personal-pi.mjs` 会在两个真实的 Pi 会话之间切换，检查草稿能否恢复，并验证本机测试模型只收到当前会话的内容。两者都使用临时配置。[团队版验证](DOC/team-api.md#storage-and-verification)覆盖共享会话、权限与长对话。
+构建网页后，运行 `node test/labs/personal-link.mjs`，用 Chromium 批准电脑配对，验证设备密钥登录，再取消另一条申请。安装 Pi 后，`node test/labs/personal-pi.mjs` 会通过本机测试模型发送五条消息，切换真实 Pi 会话、复制最新回复并从较早回复创建分支，然后检查草稿恢复、上下文和用量总计。两者都使用临时配置。[团队版验证](DOC/team-api.md#storage-and-verification)覆盖共享会话、权限与长对话。
 
 ---
 

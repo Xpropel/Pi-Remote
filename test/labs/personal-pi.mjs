@@ -185,13 +185,64 @@ try {
   assert.equal(rooms.sessions.find(s => s.id === fresh.sessionId)?.messageCount, 2)
   await page.reload()
   await answer.nth(1).waitFor()
-  assert.equal(await answer.count(), 2)
+  const answersAfterReload = await answer.count()
+  assert.equal(answersAfterReload, 2)
   assert.equal(model.requests.length, 3)
+
+  // Exercise the actual reply actions too. The latest answer creates
+  // a clone. An earlier answer forks only through the selected message.
+  const actions = page.locator('[data-cw-id="pi-reply-fork"]:visible')
+  const ids = new Set([room, fresh.sessionId])
+  const cloneText = "Continue the latest copy"
+  for (const latest of [true, false]) {
+    const text = latest ? cloneText : "Continue the earlier branch"
+    await actions.nth(latest ? 1 : 0).click()
+    await until(() => {
+      const id = live()?.id
+      return id && !ids.has(id)
+    }, "new branch registration")
+    const branch = live().id
+    ids.add(branch)
+    await follow(branch, "")
+    const inherited = latest ? 2 : 1
+    await answer.nth(inherited - 1).waitFor()
+    assert.equal(await answer.count(), inherited)
+    assert.equal((await rpc("get_state")).sessionId, branch)
+    await input.fill(text)
+    await input.press("Enter")
+    const count = latest ? 4 : 5
+    await until(() => model.requests.length === count, "branch model request")
+    const context = JSON.stringify(model.requests.at(-1).messages)
+    assert.ok(context.includes(sent) && context.includes(text))
+    assert.equal(context.includes(draft), latest)
+    assert.equal(context.includes(cloneText), latest)
+    assert.ok(!context.includes(other))
+    await answer.nth(inherited).waitFor()
+    await until(() => !live()?.busy && relay.index.getSession("admin", device, branch)?.messageCount ===
+      2 * (inherited + 1), "complete branch index")
+    assert.equal((await rpc("switch_session", { sessionPath: original.sessionFile })).cancelled, false)
+    await follow(room, "")
+    await answer.nth(1).waitFor()
+    assert.equal(await answer.count(), 2)
+  }
+  const all = await viewer.call("sessions.list", target)
+  assert.deepEqual(new Set(all.sessions.map(s => s.id)), ids)
+  const report = await viewer.call("usage.get", { ...target, force: true })
+  assert.notEqual(report.snapshotId, usage.snapshotId)
+  const revalidated = await viewer.call("usage.get", { ...target, ifSnapshotId: report.snapshotId })
+  assert.equal(revalidated.unchanged, true)
+  assert.equal(revalidated.snapshot, undefined)
+  const totals = report.snapshot.summary.totals
+  assert.equal(model.requests.length, 5)
+  assert.equal(totals.sessions, ids.size)
+  assert.equal(totals.tokens, model.requests.length * 140)
+  assert.equal(totals.messagesUser, model.requests.length)
+  assert.equal(totals.messagesAssistant, model.requests.length)
   assert.deepEqual(errors, [])
   console.log(JSON.stringify({
-    room: true, requests: model.requests.length, answersAfterReload: await answer.count(),
-    catalog: rooms.total, bodyMatches: hits.results.length, usage: true, models: models.models.length,
-    projectRestriction: true, sessionSwitches: 2, draftRestored: true, browserErrors: errors.length,
+    room: true, requests: model.requests.length, answersAfterReload,
+    catalog: all.total, bodyMatches: hits.results.length, usage: totals.tokens, models: models.models.length,
+    projectRestriction: true, sessionSwitches: 6, draftRestored: true, browserErrors: errors.length,
   }))
 } finally {
   await browser?.close()

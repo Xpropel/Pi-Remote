@@ -87,6 +87,82 @@ test("basic counting: user counts role=user only; assistant usage counts tokens/
   } finally { fs.rmSync(root, { recursive: true, force: true }) }
 })
 
+test("usage counts real Pi turns once across a fork, a nested copy and an appended reply", async t => {
+  const root = mkTemp(), cachePath = path.join(root, "cache.json")
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const day = 86_400_000
+  const original = [msg("user", SESSION_DAY + 1),
+    msg("assistant", SESSION_DAY + 2, { model: "source", usage: usageOf(140, 123, 17) })]
+  const first = writeSession(root, "source", [sessionRow(), ...original])
+  const branchDay = SESSION_DAY + day
+  const next = [msg("user", branchDay + 1),
+    msg("assistant", branchDay + 2, { model: "branch", usage: usageOf(25, 20, 5) })]
+  const branch = writeSession(root, "branch", [
+    { ...sessionRow(branchDay), id: "branch", parentSession: first },
+    { type: "model_change", timestamp: new Date(SESSION_DAY).toISOString() },
+    ...original, ...next,
+  ])
+  const cloneDay = SESSION_DAY + 2 * day
+  const copy = writeSession(root, "copy", [
+    { ...sessionRow(cloneDay), id: "copy", parentSession: branch },
+    ...original, ...next,
+  ])
+  const options = { sessionRoot: root, cachePath, now: cloneDay + 100 }
+  for (const warm of [false, true]) {
+    const { snapshot, diagnostics } = await scanUsage(options)
+    assert.equal(snapshot.summary.totals.tokens, 165)
+    assert.equal(snapshot.summary.totals.sessions, 3)
+    assert.deepEqual(snapshot.days.map(d => [d.sessions, d.messages.user, d.messages.assistant, d.tokens.total]),
+      [[1, 1, 1, 140], [1, 1, 1, 25], [1, 0, 0, 0]])
+    assert.deepEqual(snapshot.summary.models.map(m => [m.model, m.tokens]), [["source", 140], ["branch", 25]])
+    assert.equal(diagnostics.cacheHitFiles, warm ? 3 : 0)
+    assert.equal(diagnostics.errors, 0)
+    assert.ok(!fs.readFileSync(cachePath, "utf8").includes(first))
+  }
+  const reply = [msg("user", cloneDay + 1), msg("assistant", cloneDay + 2, { usage: usageOf(19) })]
+  fs.appendFileSync(copy, reply.map(m => JSON.stringify(m) + "\n").join(""))
+  const refresh = await scanUsage(options)
+  assert.equal(refresh.diagnostics.parsedFiles, 1)
+  assert.equal(refresh.snapshot.summary.totals.tokens, 184)
+  assert.equal(refresh.snapshot.summary.totals.messagesUser, 3)
+  assert.equal(refresh.snapshot.summary.totals.messagesAssistant, 3)
+  assert.deepEqual(refresh.snapshot.days.at(-1).tokens, { total: 19, input: 19, output: 0, cacheRead: 0, cacheWrite: 0 })
+
+  // The previous format counted inherited rows again. Never reuse even a
+  // correctly stamped record written with that counting rule.
+  const cache = JSON.parse(fs.readFileSync(cachePath, "utf8"))
+  cache.v = 4
+  fs.writeFileSync(cachePath, JSON.stringify(cache))
+  assert.equal((await scanUsage(options)).diagnostics.parsedFiles, 3)
+})
+
+test("usage excludes only pre-creation copies, never later work or ordinary backdated records", async t => {
+  const root = mkTemp()
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const reply = (when, units) => msg("assistant", when, { id: "repeated", usage: usageOf(units) })
+  const older = SESSION_DAY - 1000
+  const copied = reply(older, 80)
+  writeSession(root, "plain", [sessionRow(), copied])
+  writeSession(root, "fork", [
+    { ...sessionRow(), id: "branch", parentSession: "/unavailable/parent.jsonl" },
+    copied,
+    // At the creation instant, the stored entry is new even if the model
+    // registered an earlier timestamp in the inner message.
+    { ...reply(older, 20), timestamp: new Date(SESSION_DAY).toISOString() },
+    reply(older, 4),
+  ])
+  writeSession(root, "unknown-time", [
+    { ...sessionRow(), id: "branch2", parentSession: "missing.jsonl" },
+    { ...reply(older, 6), timestamp: undefined },
+  ])
+  const { snapshot } = await scanUsage({ sessionRoot: root, now: SESSION_DAY + 1000 })
+  assert.equal(snapshot.summary.totals.tokens, 110)
+  assert.equal(snapshot.summary.totals.messagesAssistant, 4)
+  assert.equal(snapshot.summary.totals.sessions, 3)
+  assert.equal(snapshot.coverage.errors, 0)
+  assert.ok(!JSON.stringify(snapshot).includes("unavailable/parent"))
+})
+
 test("usage labels keep model identifiers without copying credentials or local model paths into reports or cache", async t => {
   const root = mkTemp(), cachePath = path.join(root, "cache.json")
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
@@ -939,7 +1015,8 @@ test("the first large usage scan batches small logs off-thread and closes its re
   const n = 1100
   for (let i = 0; i < n; i++) {
     writeSession(root, "room-" + i, [
-      { ...sessionRow(january), id: "room-" + i },
+      { ...sessionRow(january), id: "room-" + i, ...(i % 2 && { parentSession: "earlier.jsonl" }) },
+      ...(i % 2 ? [msg("user", january - 2), msg("assistant", january - 1, { usage: usageOf(140) })] : []),
       msg("user", july, { content: "Local note" }),
       msg("assistant", july, { model: i % 2 ? "half" : "other", usage: usageOf(3) }),
     ])
@@ -996,6 +1073,7 @@ test("the first large usage scan batches small logs off-thread and closes its re
   assert.equal(first.snapshot.coverage.truncated, false)
   assert.equal(first.snapshot.summary.totals.messagesUser, n + 1)
   assert.equal(first.snapshot.summary.totals.tokens, n * 3 + 11)
+  assert.equal(first.snapshot.days[0].tokens.total, 0, "worker skips an inherited prefix too")
   assert.deepEqual(first.snapshot.days.map(day => [day.date, day.sessions, day.messages.user]),
     [["2026-01-14", n + 1, 0], ["2026-07-15", 0, n + 1]])
   const second = await scanUsage(options)

@@ -37,6 +37,7 @@ The request timeout is 8 seconds. The scanner aims to finish within 75% of that 
 
 - `v` is `usage.activity.v1`. This tag identifies the report format within protocol 5.
 - Days are in ascending order. Use the computer's timezone when interpreting dates. `summary.totals` covers the 30 days through the computer's generation date. The relay verifies totals, streaks, peak dates and counts against daily rows.
+- A fork or clone counts as a new session on its creation day. Pi keeps the original entry times when copying history. In a file with a `parentSession` header the scanner skips the opening sequence of user and assistant entries written strictly before the child was created. New work counts normally, including the first entry with an equal or missing write time. The scanner uses entry times for this boundary and message times for daily totals. It never follows the parent path. Removing the original from the shared history also removes its contribution.
 - `coverage.files` must equal the sum of `parsedFiles`, `cacheHitFiles` and `skippedFiles`. If files were skipped, errors occurred or the scan was truncated, a viewer can inspect the partial report. It cannot replace the last complete offline copy.
 - The live conversation footer has a different source. Pi's `contextUsage.percent` uses percentage points, where 100 means full.
 

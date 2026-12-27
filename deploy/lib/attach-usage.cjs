@@ -23,7 +23,8 @@ const MAX_FILE_BYTES = 256 * 1024 * 1024;
 const MAX_LINE_BYTES = 8 * 1024 * 1024;
 const MAX_CACHE_BYTES = 16 * 1024 * 1024;
 const MAX_MODELS_PER_FILE = 1024;
-const CACHE_VERSION = 4;
+// Version 4 included inherited turns in the counters of each copy.
+const CACHE_VERSION = 5;
 const DELTA_LIMIT = 256 * 1024;
 const WORKER_THRESHOLD = 1024;
 const SMALL_LOG = 16 * 1024;
@@ -44,6 +45,10 @@ const object = value => value !== null && typeof value === "object" && !Array.is
 const sum = (a, b) => Math.min(Number.MAX_SAFE_INTEGER, a + b);
 const hash = value => createHash("sha256").update(JSON.stringify(value)).digest("base64url");
 const two = n => String(n).padStart(2, "0");
+
+function timestamp(value) {
+  return typeof value === "number" ? value : typeof value === "string" ? Date.parse(value) : NaN;
+}
 
 function localDay(ms) {
   const date = new Date(ms);
@@ -87,17 +92,27 @@ async function contribution(item, today, signal, deadline, workerRead = false) {
   const modelNames = new Set();
   let lastPair, lastKey;
   let sessionDay = "", errors = 0;
+  let inheritedBefore = null;
   const run = await scanRows(item, { signal, deadline, workerRead, maxLineBytes: MAX_LINE_BYTES, skipImageData: true }, row => {
     if (!object(row)) { errors++; return; }
     const header = row.type === "session";
     const message = row.message;
     if (!header && (row.type !== "message" || (message?.role !== "user" && message?.role !== "assistant"))) return;
-    const time = (header ? undefined : message.timestamp) ?? row.timestamp;
-    const day = localDay(typeof time === "number" ? time : Date.parse(typeof time === "string" ? time : ""));
+    // Pi writes copied branch entries with their original entry times.
+    // Only skip a leading prefix that strictly predates this child. An
+    // equal/missing timestamp or a late provider clock is not proof of
+    // inheritance. Never open a path supplied by the parentSession field.
+    if (!header && inheritedBefore !== null) {
+      if (timestamp(row.timestamp) < inheritedBefore) return;
+      inheritedBefore = null;
+    }
+    const time = timestamp(header ? row.timestamp : message.timestamp ?? row.timestamp);
+    const day = localDay(time);
     if (!day || day > today) { errors++; return; }
     if (header) {
-      if (!sessionDay) sessionDay = day;
-      else errors++;
+      if (sessionDay) { errors++; return; }
+      sessionDay = day;
+      if (typeof row.parentSession === "string" && row.parentSession.trim()) inheritedBefore = time;
       return;
     }
     const activity = bucket(days, day);
