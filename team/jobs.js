@@ -50,6 +50,27 @@ function live(db, job) {
   return job.approver && job.approver !== job.member && allowed(db, job.approver, job.approver_rev, job.project, "approve");
 }
 
+// Many reviews can share an author or conversation. Check each eligible
+// name and title once, then share the matching sequence numbers between
+// the page and count. Intermediate rows contain no prompts or feedback.
+function taskSearch(filter, section, query) {
+  if (section === "reviews" && query.q) {
+    const author = search(query, ["m.name"]), thread = search(query, ["t.title"]);
+    const prefix = `WITH pending AS NOT MATERIALIZED (
+        SELECT j.seq,j.member,j.thread FROM jobs j INDEXED BY approval_page WHERE ${filter.where}
+      ), matching AS MATERIALIZED (
+        SELECT seq FROM pending WHERE member IN (
+          SELECT m.id FROM members m WHERE m.id IN (SELECT member FROM pending)${author.sql}
+        ) OR thread IN (
+          SELECT t.id FROM threads t WHERE t.id IN (SELECT thread FROM pending) AND t.deleted IS NULL${thread.sql}
+        )
+      ) `;
+    return { prefix, where: "j.seq IN matching", args: [...filter.args, ...author.args, ...thread.args] };
+  }
+  const match = search(query, ["t.title"]);
+  return { prefix: "", where: filter.where + match.sql, args: query.q ? [...filter.args, ...match.args] : filter.args };
+}
+
 class TeamStore extends Projects {
   history(actor, id, query = {}) {
     const { thread } = this.thread(actor, id);
@@ -199,21 +220,24 @@ class TeamStore extends Projects {
     }
     // Search only metadata already visible in this section. Keep prompts
     // and private rejection reasons out of both filtering and counting.
-    const match = search(query, section === "reviews" ? ["m.name", "t.title"] : ["t.title"]);
-    const args = query.q ? [...filter.args, ...match.args] : filter.args;
+    const { prefix, args, where } = taskSearch(filter, section, query);
     const source = `FROM jobs j${index} JOIN members m ON j.member=m.id JOIN threads t ON t.id=j.thread
-      WHERE t.deleted IS NULL AND ${filter.where}${match.sql}`;
+      WHERE t.deleted IS NULL AND ${where}`;
     const result = page(this.db, actor, query, {
-      kind: "tasks", target, args, source,
+      kind: "tasks", target, args, source, prefix,
       fields: `j.seq,j.id,j.member AS memberId,j.thread AS threadId,j.state,j.revision,j.due,j.created,j.updated,j.issue,
         substr(j.prompt,1,${limits.taskPreviewBytes}) AS preview,length(CAST(j.prompt AS BLOB)) AS promptBytes,
-        m.name AS author,t.title,j.rejection_reason`,
+        m.name AS author,t.title,j.rejection_reason` + (prefix ? ",(SELECT count(*) FROM matching) AS matchTotal" : ""),
     });
-    const total = !query.before && !query.after && !result.page.next ? result.items.length
-      : query.q ? this.db.one("SELECT count(*) AS n " + source, ...args).n : this.taskCount(filter, index);
+    let total = result.items.length;
+    if (query.before || query.after || result.page.next) {
+      // A moved cursor can return no rows while earlier matches still exist.
+      if (!query.q) total = this.taskCount(filter, index);
+      else total = result.items[0]?.matchTotal ?? this.db.one(prefix + "SELECT count(*) AS n " + source, ...args).n;
+    }
     return {
       ...result, projectId, total,
-      items: result.items.map(({ rejection_reason, ...row }) => ({
+      items: result.items.map(({ rejection_reason, matchTotal, ...row }) => ({
         ...row, own: row.memberId === actor.id, preview: sliceUtf8Start(row.preview, limits.taskPreviewBytes),
         ...(section === "history" && row.state === "rejected" && rejection_reason ? { rejectionReason: rejection_reason } : {}),
       })),

@@ -1801,6 +1801,51 @@ test("task filters match permitted titles and review authors across pages and bi
   await read(fresh, "history", { ...history, before: rejected.page.next }, 400);
 });
 
+test("review search checks each eligible name and title once for the first page and total", t => {
+  const { searchKey } = require("../team/protocol/models.mjs");
+  const setup = seed(t, 1200);
+  const db = openTeam(setup.dir);
+  try {
+    const store = new TeamStore(db);
+    const owner = store.session(store.login({ key: setup.first.key }).session);
+    const ticket = store.invite(owner, {
+      proof: setup.first.key, name: "Zoë", operationId: randomUUID(),
+      initialGrants: { [setup.projectId]: { ownerId: owner.id, projectRevision: 1, bits: 3 } },
+    });
+    const { key } = store.join({ name: ticket.name, code: ticket.code });
+    const author = store.session(store.login({ key }).session);
+    db.run("UPDATE threads SET title='Équipe' WHERE id=?", setup.thread(1));
+    const submit = (actor, n) => store.submit(actor, setup.thread(n), {
+      message: "Private request", operationId: randomUUID(), projectRevision: 1,
+    });
+    const jobs = Array.from({ length: 63 }, () => submit(author, 1));
+    submit(author, 2);
+    submit(owner, 3);
+    db.db.exec("ANALYZE");
+    const checks = [];
+    db.db.function("team_lower", { deterministic: true, directOnly: true }, value => {
+      checks.push(value);
+      return searchKey(value);
+    });
+    const read = (q, before) => store.taskPage(owner, setup.projectId, "reviews", { q, before });
+    const page = read("ÉQUIPE");
+    assert.equal(page.total, 63);
+    assert.equal(page.items.length, 40);
+    assert.deepEqual(checks.sort(), ["Session 2", "Zoë", "Équipe"].sort());
+    const next = read("ÉQUIPE", page.page.next);
+    assert.equal(next.total, 63);
+    assert.deepEqual(ids([...page.items, ...next.items]), ids(jobs).reverse());
+    assert.equal(read("zoë").total, 64);
+    assert.equal(read("Unrelated").total, 0);
+    for (const item of next.items) store.decide(owner, item.id, {
+      operationId: randomUUID(), action: "reject", taskRevision: 1, projectRevision: 1,
+    });
+    const emptied = read("ÉQUIPE", page.page.next);
+    assert.equal(emptied.total, 40);
+    assert.equal(emptied.items.length, 0);
+  } finally { db.close(); }
+});
+
 test("filtered history reads and counts use the current project and membership revisions after ANALYZE", t => {
   const setup = seed(t, 1);
   const db = openTeam(setup.dir);
