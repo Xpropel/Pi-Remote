@@ -32,6 +32,7 @@ export type SessionPageState = {
   olderCursor?: string
   expanded?: boolean
   loading: boolean
+  loadingMore: boolean
   error?: string
   searchVersion: number
 }
@@ -76,6 +77,7 @@ export class SessionLibrary {
         accessRevision: entry.accessRevision,
         loaded: entry.window?.sessions.length ?? 0, total: page?.total ?? 0,
         hasMore: !!page?.nextCursor, loading: !!entry.active,
+        loadingMore: !!entry.active && (entry.active.mode === "more" || !!entry.wantMore),
         ...(entry.expanded && { expanded: true }),
         ...(page?.nextCursor && { olderCursor: page.nextCursor }),
         ...(entry.error && { error: entry.error.message }),
@@ -165,8 +167,12 @@ export class SessionLibrary {
   readonly more = (deviceId: string) => {
     const entry = this.libraries.get(deviceId)
     if (!entry?.window?.page.nextCursor || entry.active?.mode === "more") return
+    // Refreshing a loaded page must not cancel a click in progress.
+    // Expose the single queued request until it runs against the new cursor.
+    if (entry.active && entry.wantMore) return
     entry.wantMore = true
-    this.start(entry)
+    if (entry.active) this.publish()
+    else this.start(entry)
   }
 
   readonly retry = (deviceId: string) => {
@@ -197,6 +203,7 @@ export class SessionLibrary {
       if (entry.active !== flight) return
       if (mode === "more" && window.sessions.length > (cached?.sessions.length ?? 0)) entry.expanded = true
       entry.window = redactWindow(window, purgedIdsOf(this.purged, deviceId))
+      if (!entry.window.page.nextCursor) entry.wantMore = false
       entry.visible = this.visible(deviceId, entry.window.sessions)
     }, error => {
       if (entry.active !== flight) return

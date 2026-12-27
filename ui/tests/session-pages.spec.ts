@@ -1194,3 +1194,46 @@ test.describe("phone session actions", () => {
     })
   }
 })
+
+test("a background list refresh between pointer down and up keeps the request for older sessions", async ({ page }) => {
+  const host = await library(page)
+  const more = page.locator("[data-load-older-sessions]:visible").first()
+  let release: (() => void) | undefined
+  let continuations = 0
+  try {
+    await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, client => {
+      const server = client.connectToServer()
+      client.onMessage(raw => {
+        const frame = JSON.parse(String(raw))
+        if (frame.type === "query" && frame.op === "sessions.list") {
+          if (frame.params.cursor) continuations++
+          if (frame.params.ifRevision && !release) {
+            release = () => server.send(raw)
+            return
+          }
+        }
+        server.send(raw)
+      })
+    })
+    await host.login()
+    const folder = page.locator('.sb-wsrow-main[aria-expanded="false"]').first()
+    if (await folder.isVisible()) await folder.click()
+    await more.hover()
+    await page.mouse.down()
+    await host.rename(258, "Moved while pressed")
+    await expect.poll(() => !!release).toBe(true)
+    await expect(more).toHaveAttribute("aria-busy", "true")
+    await page.mouse.up()
+    expect(continuations).toBe(0)
+    release!()
+    await expect(more).toContainText("200 / 259")
+    await expect(more).toBeEnabled()
+    expect(continuations).toBe(1)
+    await more.click()
+    await expect(more).toHaveCount(0)
+    expect(continuations).toBe(2)
+  } finally {
+    await page.close()
+    await host.close()
+  }
+})

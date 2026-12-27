@@ -24,12 +24,12 @@ export function OlderSessions({ data, actions }: { data: PiSidebarData; actions:
       type="button"
       className="pi-older-sessions"
       data-load-older-sessions=""
-      disabled={sessionPage.loading || !data.online}
+      disabled={sessionPage.loadingMore || !data.online}
       aria-busy={sessionPage.loading}
       onClick={() => actions.loadMoreSessions?.(selectedDeviceId)}
     >
       <ChevronDownIcon size={14} />
-      <span>{sessionPage.loading ? t("Loading sessions…") : t("Load older sessions")}</span>
+      <span>{sessionPage.loadingMore ? t("Loading sessions…") : t("Load older sessions")}</span>
       <span className="pi-older-count" aria-live="polite">{sessionPage.loaded} / {sessionPage.total}</span>
     </button>
   )
