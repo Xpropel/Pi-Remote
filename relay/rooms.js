@@ -1080,7 +1080,13 @@ class Rooms {
     // every switch to the bridge defaults.
     this.accountSwitches = { dialogRemoteAnswer: undefined, askUserEnabled: undefined };
     this.accountSwitchesByAccount = new Map();
+    /** @type {(accountId?: string) => ReturnType<typeof import("./devices").buildDeviceList>} */
     this.deviceSnapshot = () => [];
+    /** @type {((deviceId: string) => string) | undefined} */
+    this.deviceAccountOf = undefined;
+    /** @type {(() => Iterable<{readyState: number, _state?: {accountId?: string}, _deviceId: string, _lastDeviceRoster?: string | null}>) | undefined} */
+    this.deviceConns = undefined;
+    this.deviceCounts = () => ({ online: 0, total: 0, unavailable: false });
     // Phase 4 T-1: account ackFp consensus lookup (acktrack.knownAckFp),
     // injected by server.js like deviceSnapshot; null = no live consensus
     // source, the derivation then relies on sealed-room meta evidence only.
@@ -1628,7 +1634,11 @@ class Rooms {
     releaseSnapshot(room);
   }
   /** Only the public roster and its aggregate counts use this predicate.
-   * Eviction has additional persistence and teardown requirements. */
+   * Eviction has additional persistence and teardown requirements.
+   * @param {{id: string, accountId?: string, deviceId?: string | null, sealing?: boolean, online?: boolean, viewers: {size: number}, lastActivity?: number}} room
+   * @param {number} cutoff
+   * @param {boolean} includeOffline
+   */
   _listed(room, cutoff, includeOffline) {
     if (room.sealing || this.cleanup?.has(room.accountId || DEFAULT_ACCOUNT, room.deviceId || UNREGISTERED_DEVICE, room.id)) return false;
     if (room.online) return true;

@@ -250,8 +250,8 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
         pathname = new URL(request.url, "http://127.0.0.1").pathname;
       } catch {}
       if (pathname === "/healthz") {
-        const health = healthBody(rooms, relayContext.startedAt, config.serverName, relayContext.relayId);
-        if (config.personalAccess && config.lanPolicy !== "private-subnet" && config.lanPolicy !== "off") health.lanReady = lan.ready();
+        const reportLan = config.personalAccess && config.lanPolicy !== "private-subnet" && config.lanPolicy !== "off";
+        const health = healthBody(rooms, relayContext.startedAt, config.serverName, relayContext.relayId, reportLan ? lan.ready() : undefined);
         const body = JSON.stringify(health);
         const baseSecurityHeaders = config.securityHeaders === false ? {} : {
           "X-Content-Type-Options": "nosniff",

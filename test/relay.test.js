@@ -1901,6 +1901,7 @@ test("health room counts skip session projection for both GET and HEAD", async t
   }
   const lookup = t.mock.method(relay.rooms, "sessionLookup");
   const schedule = t.mock.method(relay.rooms, "schedulesOf");
+  const devices = t.mock.method(relay.rooms, "deviceSnapshot");
   const url = `http://127.0.0.1:${relay.viewerPort}/healthz`;
   const body = await (await fetch(url)).json();
   assert.deepEqual(body.rooms, { online: 40, total: 80 });
@@ -1910,6 +1911,7 @@ test("health room counts skip session projection for both GET and HEAD", async t
   assert.equal(await head.text(), "");
   assert.equal(lookup.mock.callCount(), 0);
   assert.equal(schedule.mock.callCount(), 0);
+  assert.equal(devices.mock.callCount(), 0);
 });
 
 test("GET /healthz: unauthenticated, returns counts and version only without room names, paths, or device names", async (t) => {

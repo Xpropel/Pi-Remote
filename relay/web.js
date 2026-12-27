@@ -7,7 +7,6 @@ const { makeWebEncoding } = require("./webEncoding");
 const PROTOCOL = require("./protocol.json");
 const { log } = require("./util");
 const { RELAY_VERSION } = require("./wire");
-const { UNREGISTERED_DEVICE } = require("./devices");
 
 const WEB_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -284,15 +283,17 @@ function makeServeWeb(webRoot, options = {}) {
   };
 }
 
-/** GET /healthz body: counts, version, and non-secret relayId only, never room names, paths, or device names */
-function healthBody(rooms, startedAt, serverName, relayId) {
+/**
+ * Public counts and listener information. Never include roster entries or local diagnostic flags.
+ * @param {Pick<import("./rooms").Rooms, "listedCounts" | "deviceCounts" | "viewers">} rooms
+ * @param {number} startedAt
+ * @param {string} [serverName]
+ * @param {string} [relayId]
+ * @param {boolean} [lanReady]
+ */
+function healthBody(rooms, startedAt, serverName, relayId, lanReady) {
   const roomCounts = rooms.listedCounts();
-  let devices = [];
-  try {
-    devices = rooms.deviceSnapshot().filter((device) => device.id !== UNREGISTERED_DEVICE);
-  } catch (rosterError) {
-    log("healthz failed to read device roster:", rosterError.message);
-  }
+  const { online, total } = rooms.deviceCounts();
   return {
     ok: true,
     proto: PROTOCOL.proto,
@@ -301,8 +302,9 @@ function healthBody(rooms, startedAt, serverName, relayId) {
     ...(serverName ? { serverName } : null),
     ...(relayId ? { relayId } : null),
     rooms: roomCounts,
-    devices: { online: devices.filter((device) => device.online).length, total: devices.length },
+    devices: { online, total },
     viewers: rooms.viewers.size,
+    ...(lanReady === undefined ? null : { lanReady }),
   };
 }
 

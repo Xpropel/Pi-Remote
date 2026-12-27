@@ -620,6 +620,16 @@ class AccountIndex {
     return { ok: true, stale: false, row };
   }
 
+  /**
+   * Access membership without exposing mutable rows or sorting a roster.
+   * @param {string} accountId
+   * @returns {Pick<ReadonlySet<string>, "size" | "has">}
+   */
+  deviceMembership(accountId) {
+    const rows = this._map(this._devicesFile(accountId));
+    return { size: rows.size, has: id => rows.has(id) };
+  }
+
   listDevices(accountId) {
     const rows = [...this._map(this._devicesFile(accountId)).values()];
     rows.sort((left, right) => (Number(right.lastAttachAt) || 0) - (Number(left.lastAttachAt) || 0) || String(left.id).localeCompare(String(right.id)));

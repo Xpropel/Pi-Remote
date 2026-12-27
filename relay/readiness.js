@@ -75,7 +75,8 @@ function serveReadiness(request, response, channel, config, context) {
     return true;
   }
   const info = { product: PRODUCT, proto: PROTO, instance: context.instance, channel,
-    localPort: context.localPort, viewerPort: context.viewerPort, lanReady: !!context.lanAddress };
+    localPort: context.localPort, viewerPort: context.viewerPort, lanReady: !!context.lanAddress,
+    ...(context.deviceListUnavailable?.() ? { deviceListUnavailable: true } : {}) };
   // Optional diagnostic, independent of instance and access checks.
   const pressure = context.viewerPressure?.();
   if (pressure?.stalled) info.viewerStall = true;
@@ -139,6 +140,7 @@ async function channelStatus(cfg, root, channel, timeout) {
     return { state: "different" };
   }
   return { state: "verified", instance: info.instance, lanReady: info.lanReady,
+    deviceListUnavailable: info.deviceListUnavailable === true,
     metadataPending: info.metadataPending === true, credentialsPending: info.credentialsPending === true,
     cachePressure: info.cachePressure === true, viewerStall: info.viewerStall === true, viewerLimited: info.viewerLimited === true };
 }
@@ -166,6 +168,7 @@ async function inspectRelay(config, { root = ROOT, timeout = 1200, web = true } 
   return { ...states, state: "ready", webReady, lanReady: viewer.lanReady,
     ...(local.viewerStall && viewer.viewerStall ? { viewerStall: true } : {}),
     ...(local.viewerLimited && viewer.viewerLimited ? { viewerLimited: true } : {}),
+    ...(local.deviceListUnavailable && viewer.deviceListUnavailable ? { deviceListUnavailable: true } : {}),
     ...(local.metadataPending && viewer.metadataPending ? { metadataPending: true } : {}),
     ...(local.credentialsPending && viewer.credentialsPending ? { credentialsPending: true } : {}),
     ...(local.cachePressure && viewer.cachePressure ? { cachePressure: true } : {}) };

@@ -10,7 +10,7 @@ const path = require("node:path");
 const WebSocket = require("ws");
 const crypto = require("node:crypto");
 const { startRelay, loadConfig, commandTimeoutMs, normalizePlatform, normPath, cwdAllowed, cleanProjects, requestSource } = require("../relay/server.js");
-const { buildDeviceList } = require("../relay/devices.js");
+const { buildDeviceList, deviceCounts, UNREGISTERED_DEVICE } = require("../relay/devices.js");
 const { safeKey, AccountIndex } = require("../relay/index.js");
 const PROTOCOL = require("../relay/protocol.json");
 
@@ -1149,6 +1149,31 @@ test("device roster firstSeenAt: legacy row upgrade falls back to pairedAt || la
   assert.equal(idx.getDeviceRow("admin", "old-paired").firstSeenAt, 50, "legacy row uses pairedAt");
   idx.upsertDevice("admin", { id: "old-attach", name: "Legacy", platform: "linux", lastAttachAt: 900, updatedAt: 900 }, 900);
   assert.equal(idx.getDeviceRow("admin", "old-attach").firstSeenAt, 70, "falls back to lastAttachAt when pairedAt is 0/missing");
+});
+
+test("device counts match the viewer roster without projecting registrations or special entries", () => {
+  const rows = [{ id: "live" }, { id: "saved" }, { id: UNREGISTERED_DEVICE }];
+  const devices = new Map([
+    ["live", { online: true }],
+    ["local", { online: true }],
+    ["other", { accountId: "other", online: true }],
+    ["offline", { accountId: "admin", online: false }],
+    [UNREGISTERED_DEVICE, { online: true }],
+  ]);
+  const rooms = { map: new Map([["a", { online: true }]]) };
+  for (const account of ["admin", "other"]) {
+    const index = { listDevices: () => account === "admin" ? rows : [], hasDeviceToken: () => false };
+    const expected = buildDeviceList(index, devices, rooms, account).filter(row => row.id !== UNREGISTERED_DEVICE);
+    const membership = { deviceMembership(id) {
+      assert.equal(id, account);
+      return new Set(index.listDevices().map(row => row.id));
+    } };
+    assert.deepEqual(deviceCounts(membership, devices, account), {
+      online: expected.filter(row => row.online).length, total: expected.length, unavailable: false,
+    });
+  }
+  const unavailable = { deviceMembership() { throw new Error("read failure"); } };
+  assert.deepEqual(deviceCounts(unavailable, devices), { online: 2, total: 3, unavailable: true });
 });
 
 test("buildDeviceList: emits firstSeenAt, falls back to pairedAt || lastAttachAt without fabricating now", () => {

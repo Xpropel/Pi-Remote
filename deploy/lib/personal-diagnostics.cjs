@@ -286,7 +286,10 @@ async function checkPorts(add, root, pair, window, inspect) {
       add("history", "warn", "viewer_limit", "A reply or session exceeded the viewer connection limit in the past five minutes.",
         "Read the full session in Pi. If you reduced viewerMaxBufferBytes, check its value in relay/config.json.");
     }
-    if (result.state === "ready" && result.credentialsPending && !registrationFailure) {
+    if (result.state === "ready" && result.deviceListUnavailable && !registrationFailure) {
+      add("device_list", "fail", "device_list_unavailable", "The running relay cannot read the registered computer list.",
+        "Keep the original records. Check access to the data folder and restore any missing files from a verified backup before pairing again.");
+    } else if (result.state === "ready" && result.credentialsPending && !registrationFailure) {
       add("registration_files", "fail", "registration_pending", "The relay cannot confirm its active registrations.",
         "Check whether a synchronization tool replaced local data. Restore the last verified files and check again before changing access.");
     }

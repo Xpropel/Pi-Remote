@@ -36,7 +36,7 @@ const { LOG_DIR, DEFAULT_CONFIG, loadConfig, normalizeAccount } = require("./con
 const { RELAY_VERSION, send } = require("./wire");
 const { PAIR_FAIL_WINDOW_MS, requestSource } = require("./pairing");
 const { commandTimeoutMs, pruneDedupe } = require("./commands");
-const { normalizePlatform, normPath, cwdAllowed, cleanProjects, buildDeviceList } = require("./devices");
+const { normalizePlatform, normPath, cwdAllowed, cleanProjects, buildDeviceList, deviceCounts } = require("./devices");
 const { Rooms, shrinkImagesDeep } = require("./rooms");
 const { ackTrackerOf } = require("./acktrack");
 const { ContentKeys } = require("./contentKeys");
@@ -105,7 +105,9 @@ function closeHttpServer(server) {
  */
 function startRelay(overrides = {}, onFatalChannel) {
   let dataDirLock = null;
-  let store, index;
+  /** @type {AccountIndex | undefined} */
+  let startupIndex;
+  let store;
   try {
     const config = { ...DEFAULT_CONFIG, ...overrides };
     require("./access").validateAccess(config);
@@ -133,7 +135,8 @@ function startRelay(overrides = {}, onFatalChannel) {
     }
     const rooms = new Rooms(config);
     const devices = new Map();
-    index = new AccountIndex(config.accountsDir);
+    const index = new AccountIndex(config.accountsDir);
+    startupIndex = index;
     index.checkCredentials(normalizeAccount(config.accountId));
     const localSharing = localPolicy(index, config);
     rooms.sharedTarget = entry => sharedTarget(index, rooms, entry);
@@ -141,6 +144,7 @@ function startRelay(overrides = {}, onFatalChannel) {
     rooms.sessionLookup = (accountId, deviceId, sessionId) => {
       try { return index.getSession(accountId, deviceId, sessionId); } catch { return null; }
     };
+    rooms.deviceCounts = () => deviceCounts(index, devices, normalizeAccount(config.accountId));
     rooms.deviceSnapshot = (accountId) => {
       if (accountId === undefined) return buildDeviceList(index, devices, rooms, normalizeAccount(config.accountId));
       if (typeof accountId !== "string" || !accountId) return [];
@@ -244,6 +248,7 @@ function startRelay(overrides = {}, onFatalChannel) {
       index,
       devices,
       viewerPressure: () => recentViewerPressure(rooms.viewerBudget),
+      deviceListUnavailable: () => rooms.deviceCounts().unavailable,
       cachePressure: () => store.cachePressure(),
       pairCodes: new Map(),
       pairFailures: new Map(),
@@ -475,7 +480,7 @@ function startRelay(overrides = {}, onFatalChannel) {
     });
   } catch (startError) {
     return Promise.resolve(store?.close()).catch(error => log("Store cleanup failed:", error.message)).then(() => {
-      try { index?.release(); }
+      try { startupIndex?.release(); }
       finally { releaseDataDirLock(dataDirLock); }
       throw startError;
     });

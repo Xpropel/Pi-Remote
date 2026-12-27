@@ -96,6 +96,31 @@ function firstSeenOf(indexRow, memoryRecord) {
   return 0;
 }
 
+/**
+ * Count the same registrations and in-memory additions as buildDeviceList.
+ * A failed read still leaves the live devices available. Only the verified
+ * local diagnostic should report the reduced view.
+ * @param {Pick<import("./index").AccountIndex, "deviceMembership">} index
+ * @param {ReadonlyMap<string, {online?: boolean, accountId?: string}>} devices
+ * @param {string} accountId
+ */
+function deviceCounts(index, devices, accountId = DEFAULT_ACCOUNT) {
+  let saved;
+  try { saved = index.deviceMembership(accountId); }
+  catch { saved = null; }
+  let total = saved ? saved.size - Number(saved.has(UNREGISTERED_DEVICE)) : 0;
+  let online = 0;
+  for (const [id, device] of devices) {
+    if (id === UNREGISTERED_DEVICE) continue;
+    if (!saved?.has(id)) {
+      if ((device.accountId || DEFAULT_ACCOUNT) !== accountId) continue;
+      total++;
+    }
+    if (device.online) online++;
+  }
+  return { online, total, unavailable: !saved };
+}
+
 function buildDeviceList(index, devices, rooms, accountId = DEFAULT_ACCOUNT) {
   let rows = [];
   try {
@@ -222,4 +247,4 @@ function buildDeviceList(index, devices, rooms, accountId = DEFAULT_ACCOUNT) {
   return out;
 }
 
-module.exports = { UNREGISTERED_DEVICE, MAX_DEVICE_NAME, normalizePlatform, normPath, canonicalCwd, cwdAllowed, underRoots, cleanProjects, blankDevice, roomListForDevice, boundAccount, buildDeviceList };
+module.exports = { UNREGISTERED_DEVICE, MAX_DEVICE_NAME, normalizePlatform, normPath, canonicalCwd, cwdAllowed, underRoots, cleanProjects, blankDevice, roomListForDevice, boundAccount, buildDeviceList, deviceCounts };

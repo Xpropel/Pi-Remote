@@ -692,6 +692,22 @@ test("port change updates the device URL and viewer hint atomically without chan
   assert.deepEqual(JSON.parse(fs.readFileSync(cfg)), { ...initial, localPort: 8701, viewerPort: 8702 });
 });
 
+test("personal diagnostics identify a temporary computer directory failure even when the service is running", async t => {
+  const { root, env, setup } = fixture(t);
+  setup();
+  const { diagnose } = require("../deploy/lib/personal-diagnostics.cjs");
+  const probe = async unavailable => diagnose({
+    root, env, nodeReady: true, inspectPi, probeTailscale: () => null,
+    inspect: async () => ({ state: "ready", webReady: true, deviceListUnavailable: unavailable }),
+  });
+  const report = await probe(true);
+  assert.equal(report.checks.find(item => item.id === "ports")?.status, "ok");
+  assert.equal(report.checks.find(item => item.code === "device_list_unavailable")?.status, "fail");
+  assert.equal(report.ok, false);
+  const restored = await probe(false);
+  assert.ok(!restored.checks.some(item => item.code === "device_list_unavailable"));
+});
+
 test("personal diagnostics collect separate failures without copying user values, writing files or running an installer", async t => {
   const { root, env, agent, run, commands, setup } = fixture(t);
   setup();

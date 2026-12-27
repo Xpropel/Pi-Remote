@@ -218,6 +218,8 @@ Run `npm run personal -- --diagnose` from this directory. It works before the fi
 2. For damaged dependencies, web assets or an outdated extension, run `npm run personal` and restart Pi. A stopped service is normal before starting Pi. Check for a manual pause if it stays offline.
 3. Run the diagnostic again. Send a short message in Pi and confirm a reply in the browser.
 
+A successful `/healthz` response means the relay is running. If the computer list suddenly looks empty, run `npm run personal -- --diagnose`. The local check distinguishes an empty list from an unreadable one (`device_list_unavailable`). Keep the original records and check the data folder before pairing again. Repeat the check after restoring access.
+
 For help, use `npm run --silent personal -- --diagnose --json` to print a summary. Exit code 1 means a blocking issue, 0 means no blocking issues. From the browser, use **Settings → About → Export diagnostics** or **Settings → Device → Diagnostics → Copy diagnostics**. Review the summary before sharing. Names, identifiers, paths, raw logs, credentials and message text are omitted. Local screens, raw log files and the detailed device command `node deploy/attach.cjs --doctor` can contain private information.
 
 #### Memory during long sessions

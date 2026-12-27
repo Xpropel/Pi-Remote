@@ -1321,6 +1321,37 @@ test("serialized snapshot budget respects UTF-8, LRU, oversize replies, expiry a
   rooms.dispose();
 });
 
+test("local diagnostics distinguish an empty computer list from a read failure and recovery", async t => {
+  const { inspectRelay } = require("../relay/readiness.js");
+  const relay = await boot({ localHost: "127.0.0.1", viewerHost: "127.0.0.1", persistTranscripts: false });
+  t.after(async () => { await relay.close(); fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true }); });
+  const cfg = { ...relay.cfg, localPort: relay.localPort, viewerPort: relay.viewerPort };
+  const inspect = () => inspectRelay(cfg, { web: false });
+  const read = async () => {
+    const res = await fetch(`http://127.0.0.1:${relay.viewerPort}/healthz`);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.ok, true);
+    assert.ok(!("deviceListUnavailable" in body));
+    assert.ok(!JSON.stringify(body).includes("private-marker"));
+    return body.devices;
+  };
+  assert.equal((await inspect()).deviceListUnavailable, undefined);
+  assert.deepEqual(await read(), { online: 0, total: 0 });
+  relay.index.upsertDevice("admin", { id: "old", name: "private-marker", platform: "linux" });
+  assert.deepEqual(await read(), { online: 0, total: 1 });
+  const file = relay.index._devicesFile("admin");
+  fs.renameSync(file, file + ".saved");
+  const affected = await inspect();
+  assert.equal(affected.state, "ready");
+  assert.equal(affected.deviceListUnavailable, true);
+  assert.ok(!JSON.stringify(affected).includes("private-marker"));
+  assert.deepEqual(await read(), { online: 0, total: 0 });
+  fs.renameSync(file + ".saved", file);
+  assert.equal((await inspect()).deviceListUnavailable, undefined);
+  assert.deepEqual(await read(), { online: 0, total: 1 });
+});
+
 test("local diagnostics report retained pressure only for a verified listener pair and clear after release", async t => {
   const { inspectRelay } = require("../relay/readiness.js");
   const relay = await boot({ localHost: "127.0.0.1", viewerHost: "127.0.0.1", persistTranscripts: false, cacheTotalMaxBytes: 1 });
