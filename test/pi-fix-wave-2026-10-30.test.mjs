@@ -286,3 +286,32 @@ test("inbox surface: desktop and phone route the inbox view and feed the sidebar
   assert.match(read("ui/src/pi/mobile/useMobileSidebarData.ts"), /useSessionSidebar/)
   assert.match(read("ui/src/pi/hooks/useSessionSidebar.ts"), /inboxCount: inbox\.length/)
 })
+
+test("one folder menu sort preserves scope, newest spelling and the five most recent entries", () => {
+  const pc = {
+    platform: "windows", projects: ["C:\\Fixed", "C:\\Work\\Gone"], browseRoots: ["C:\\Work"],
+  }
+  const sessions = [
+    "C:\\Work\\gone\\", "C:\\Workspace\\other", "C:\\WORK\\ONE", "c:/work/one/",
+    "C:\\Work\\two", "C:\\Work\\three", "C:\\Work\\four", "C:\\Work\\five", "C:\\Work\\six",
+  ].map((cwd, i) => ({ cwd, updatedAt: 100 - i }))
+  const frozen = sessions.map(x => ({ ...x }))
+  const excluded = new Set(["c:/work/gone"])
+  const { recent, knownFolders } = folderBrowser.folderMenuOf(pc, sessions, excluded)
+  assert.deepEqual(recent, ["C:\\WORK\\ONE", "C:\\Work\\two", "C:\\Work\\three", "C:\\Work\\four", "C:\\Work\\five"])
+  assert.deepEqual(knownFolders, ["C:\\Fixed", ...recent, "C:\\Work\\six"])
+  assert.deepEqual(sessions, frozen)
+})
+
+test("large project histories keep Linux case distinctions and exclude every busy folder", () => {
+  const projects = Array.from({ length: 3000 }, (_, i) => "/work/" + i)
+  const pc = { ...device, projects, browseRoots: ["/src"], platform: "linux" }
+  const sessions = projects.map((cwd, i) => ({ cwd, updatedAt: i }))
+  const rooms = projects.slice(1).map(cwd => ({ deviceId: pc.id, cwd, online: true, lastActivity: 42 }))
+  assert.equal(newSession.newSessionDefaultsOf({
+    selectedDeviceId: pc.id, devices: [pc], rooms, sessionsByDevice: { [pc.id]: sessions },
+  }).folder, "/work/0")
+  assert.deepEqual(newSession.recentFoldersOf([
+    { cwd: "/src/Area", updatedAt: 5 }, { cwd: "/src/area", updatedAt: 10 }, { cwd: "/src/Area/", updatedAt: 12 },
+  ], pc), ["/src/Area/", "/src/area"])
+})

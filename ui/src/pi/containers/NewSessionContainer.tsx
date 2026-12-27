@@ -13,10 +13,10 @@ import { usePiStatic } from "@/components/pi/shared/layers"
 import { cn } from "@/lib/utils"
 import { useNow } from "@/pi/hooks/useNow"
 import { usePiSettingsPrefs } from "@/pi/hooks/usePiSettingsPrefs"
-import { browseAccessOf, initialBrowsePathOf, knownFoldersOf } from "@/pi/model/folderBrowser"
+import { browseAccessOf, folderMenuOf, initialBrowsePathOf } from "@/pi/model/folderBrowser"
 import { modelContextWindowOf, modelExplainerOf, modelPillName } from "@/pi/model/models"
-import { deviceScopeLabel, folderForDevice, newSessionDefaultsOf, offlineReasonOf, recentFoldersOf, runningRoomOf, sessionCountsOf, startingText } from "@/pi/model/newSession"
-import { useMissingFolders } from "@/pi/model/folderExistence"
+import { deviceScopeLabel, folderForDevice, newSessionDefaultsOf, offlineReasonOf, runningRoomOf, sessionCountsOf, startingText } from "@/pi/model/newSession"
+import { useFolderProbe, useMissingFolders } from "@/pi/model/folderExistence"
 import { clearSessionLaunching, markSessionLaunching } from "@/pi/model/sessionLaunch"
 import { rememberMobileSettingsPage, rememberSettingsPage } from "@/pi/settings/rememberPage"
 import { HARNESS_START_TIMEOUT_MS, SESSION_ONLINE_WATCH_MS, pendingStartHint } from "@/relay/devices"
@@ -85,18 +85,19 @@ function useSelection(relay: Relay, state: NewState) {
   const provisional = useMemo(() => newSessionDefaultsOf(defaultsInput), [defaultsInput])
   const auto = state.auto && relay.devices.some((d) => d.id === state.auto?.deviceId) ? state.auto : null
   const device = relay.devices.find((d) => d.id === (state.deviceId ?? auto?.deviceId ?? provisional.deviceId)) ?? null
-  // F3: probe the folder that would be preselected; folders proven missing
-  // on the device are excluded and the defaults are recomputed without them.
-  const provisionalFolder = folderForDevice(device, state.folder ?? auto?.folder ?? provisional.folder)
-  const missing = useMissingFolders(relay, device, provisionalFolder)
-  const defaults = missing.size ? newSessionDefaultsOf(defaultsInput, missing) : provisional
-  // Frozen folder proven missing: release it and recompute from filtered defaults (NewComposer re-freezes afterward)
-  const autoFolder = auto?.folder && !missing.has(auto.folder) ? auto.folder : null
-  const folder = missing.size ? folderForDevice(device, state.folder ?? autoFolder ?? defaults.folder, missing) : provisionalFolder
-  const sessions = device ? (relay.sessionsByDevice[device.id] ?? []) : []
-  // P9 C: folders scoped to this device -- recent, allowlist + recent (deduped), scope label, and browse capability
-  const recent = device ? recentFoldersOf(sessions, device, 5, missing) : []
-  const knownFolders = device ? knownFoldersOf(device, sessions, missing) : []
+  const missing = useMissingFolders(relay, device)
+  const folder = useMemo(() => {
+    if (!missing.size) return folderForDevice(device, state.folder ?? auto?.folder ?? provisional.folder)
+    const defaults = newSessionDefaultsOf(defaultsInput, missing)
+    const autoFolder = auto?.folder && !missing.has(auto.folder) ? auto.folder : null
+    return folderForDevice(device, state.folder ?? autoFolder ?? defaults.folder, missing)
+  }, [device, state.folder, auto, provisional, defaultsInput, missing])
+  useFolderProbe(relay, device, folder)
+  const sessions = device ? relay.sessionsByDevice[device.id] : undefined
+  const { recent, knownFolders } = useMemo(
+    () => device ? folderMenuOf(device, sessions ?? [], missing) : { recent: [], knownFolders: [] },
+    [device, sessions, missing],
+  )
   const scopeLabel = device ? deviceScopeLabel(device, relay.devices) : ""
   const browse = browseAccessOf(device)
   return { device, folder, recent, knownFolders, scopeLabel, browse, liveRooms, askOnly: prefs.newSessionMode === "ask" }

@@ -1,4 +1,5 @@
 import { StrictMode, useRef, useState } from "react"
+import { Folders } from "./folders.fixture"
 import { createRoot } from "react-dom/client"
 import {
   AGENT_STATUS_MARKERS, AgentStatusMarker, Sidebar, SidebarNavRow,
@@ -168,6 +169,7 @@ export function Layout() {
     {view === "dock" && <TabletTabletopDock
       onSendKey={(data, key) => shortcuts.push(key + "=" + data)}
       onSlashCommand={command => shortcuts.push(command)} />}
+    {view === "folders" && <Folders />}
     {view === "head" && <SessionTitle />}
     {view === "kit" && <KitSamples />}
     {view === "settings" && <Preferences />}

@@ -80,6 +80,15 @@ export function knownFoldersOf(
   sessions: readonly Pick<SessionEntry, "cwd" | "updatedAt">[],
   exclude?: ReadonlySet<string>,
 ): string[] {
+  return folderMenuOf(device, sessions, exclude).knownFolders
+}
+
+/** Build both picker sections from one sorted history. */
+export function folderMenuOf(
+  device: Pick<Device, "projects" | "browseRoots" | "platform">,
+  sessions: readonly Pick<SessionEntry, "cwd" | "updatedAt">[],
+  exclude?: ReadonlySet<string>,
+) {
   // F3: folders proven missing on the device are not offered in the picker.
   const excluded = exclude && exclude.size ? new Set([...exclude].map((path) => pathKeyOf(path, device.platform))) : null
   const out: string[] = []
@@ -92,8 +101,9 @@ export function knownFoldersOf(
     out.push(path)
   }
   for (const path of device.projects || []) push(path)
-  for (const path of recentFoldersOf(sessions, device, Infinity, exclude)) push(path)
-  return out
+  const recent = recentFoldersOf(sessions, device, Infinity, exclude)
+  for (const path of recent) push(path)
+  return { recent: recent.slice(0, 5), knownFolders: out }
 }
 
 /** Search filter (D11: filters known folders client-side only, never searches by name on device): substring match on directory name and full path */
