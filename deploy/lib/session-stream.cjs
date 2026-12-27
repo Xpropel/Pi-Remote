@@ -366,10 +366,11 @@ function* scan(file, observed, options) {
   let retained, first, priorRows = 0;
   let entries = [], byId = new Map();
   const labels = new Map();
-  let header, leafId = null, name = "", lineNo = 0;
+  let header, leafId = null, name = "", lineNo = 0, excerpt = false;
+  const decoder = strict ? new TextDecoder("utf-8", { fatal: true }) : null;
   const consume = (bytes, offset) => {
     lineNo++;
-    const raw = (strict ? new TextDecoder("utf-8", { fatal: true }).decode(bytes) : bytes.toString("utf8")).trim();
+    const raw = (decoder ? decoder.decode(bytes) : bytes.toString("utf8")).trim();
     if (!raw) return;
     let value;
     try { value = JSON.parse(raw); } catch { /* Report line number only. */ }
@@ -403,14 +404,19 @@ function* scan(file, observed, options) {
     if (type === "message" && value.message) {
       const m = value.message;
       entry.message = { role: m.role, provider: m.provider, modelId: m.modelId || m.model, thinkingLevel: m.thinkingLevel };
-      if (m.role === "user" || m.role === "assistant") {
-        if (!strict && bytes.length >= CHUNK && Array.isArray(m.content) && m.content.some(b => b?.type === "image")) {
+      if (!strict && (m.role === "user" || m.role === "assistant")) {
+        if (bytes.length >= CHUNK && Array.isArray(m.content) && m.content.some(b => b?.type === "image")) {
           entry[position].images = imageSpans(bytes);
         }
         const text = clipPreview(textOf(m).trim(), perMessage);
         entry.chars = text.length;
-        // A substring can retain its entire backing string.
-        if (text && m.role === "user") entry.summary = Buffer.from(clipPreview(text, 80)).toString();
+        // Only one excerpt is displayed. A different active branch
+        // can reread its first question by position. Keep a detached
+        // excerpt for large records to avoid decoding them twice.
+        if (text && m.role === "user" && (!excerpt || bytes.length >= CHUNK)) {
+          entry.summary = Buffer.from(clipPreview(text, 80)).toString();
+          excerpt = true;
+        }
       }
     }
     entries.push(entry);
@@ -443,14 +449,15 @@ function* scan(file, observed, options) {
       const data = Buffer.allocUnsafe(Math.min(CHUNK, stat.size - pos));
       const n = fs.readSync(fd, data, 0, data.length, pos);
       if (!n) throw new Error("Unexpected end of session file");
+      const block = n === data.length ? data : data.subarray(0, n);
       if (hash) {
-        hash.update(n === data.length ? data : data.subarray(0, n));
+        hash.update(block);
         if (!pos && n === CHUNK) first = hash.copy().digest("hex");
       }
       last = data[n - 1];
       let line = 0;
       while (line < n) {
-        const delimiter = data.subarray(0, n).indexOf(10, line);
+        const delimiter = block.indexOf(10, line);
         const end = delimiter < 0 ? n : delimiter;
         const part = data.subarray(line, end);
         span += part.length;
@@ -461,6 +468,9 @@ function* scan(file, observed, options) {
         span = 0;
         line = end + 1;
         start = pos + line;
+        // As with the small-file parser, give dense records a chance
+        // to meet the scheduler's time budget within a single chunk.
+        if (lineNo % 128 === 0) yield;
       }
       pos += n;
       // Allow another request or a cancellation during a large image record.

@@ -214,6 +214,35 @@ test("image-heavy entries use verified byte ranges only for previews; strict/raw
   assert.deepEqual(library.readArchive(file).messages.map(m => m.text), frames.at(-1).session.messages.map(m => m.text));
 });
 
+test("a dense scan can stop inside a chunk and does not copy every question into the index", async t => {
+  const { ctl, file, cwd, frames, row } = fixture(t, { small: true });
+  const lines = [record({ type: "session", id, cwd, version: 3 })];
+  for (let i = 0; i < 2000; i++) {
+    lines.push(record(message("side" + i, i ? "side" + (i - 1) : null, "user", marker + i)));
+  }
+  lines.push(record(message("question", null, "user", "Selected first question")));
+  lines.push(record(message("tool", "question", "toolResult", "x".repeat(stream.LARGE))));
+  lines.push(record(message("answer", "tool", "assistant", "Selected answer")));
+  fs.writeFileSync(file, lines.join(""));
+  const stat = fs.statSync(file);
+  let seen = 0;
+  const options = { textOf: m => { seen++; return m.content; }, clipPreview: (text, max) => text.slice(0, max), perMessage: 8000 };
+  await assert.rejects(stream.collectAsync(stream.scan(file, stat, options), () => false, 0), /superseded/);
+  assert.ok(seen > 0 && seen <= 128, "check cancellation before completing a dense chunk");
+  const parsed = stream.collect(stream.scan(file, stat, options));
+  assert.equal(parsed.entries.filter(entry => entry.summary).length, 1);
+  seen = 0;
+  const strict = stream.collect(stream.scan(file, stat, { ...options, strict: true }));
+  assert.equal(seen, 0, "a strict disk edit does not need display excerpts");
+  assert.equal(strict.entries.length, 2003);
+  await ctl.publishLibrary();
+  assert.equal(row().messageCount, 2);
+  assert.equal(row().firstMessage, "Selected first question");
+  await preview(ctl, id);
+  assert.deepEqual(frames.at(-1).session.messages.map(m => m.id), ["question", "answer"]);
+  assert.equal(JSON.stringify(frames).includes(marker), false);
+});
+
 test("a canceled read, revoked project, changed key or disconnected window never reuses earlier access", async t => {
   const { ctl, cwd, file, frames, append, warm, hint } = fixture(t);
   await warm();
