@@ -116,6 +116,7 @@ function finishWaiter(waiter) {
 // command records. Never let a large write response turn a retry into a new write.
 const DEDUPE_RESULT_MAX_BYTES = 256 * 1024;
 const DEDUPE_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+const DEDUPE_ENTRY_MAX = 2000;
 const EVICTED_RESULT = {
   ok: false,
   code: "result_unknown",
@@ -263,17 +264,14 @@ function pruneDedupe(rooms, config) {
   }
   // Only evict completed entries: zero waiters does not mean the command finished (it may still run
   // after a viewer disconnects), and evicting an in-flight entry would let a retry execute twice (audit relay mid-8).
-  while (rooms.dedupe.size > 2000) {
-    let evicted = false;
-    for (const [dedupeKey, entry] of rooms.dedupe) {
-      if (!entry.done) continue;
-      if (entry.waiters && entry.waiters.length) continue;
-      rooms.dedupe.delete(dedupeKey);
-      if (rooms.commandWaiters.get(entry.wireId) === entry) rooms.commandWaiters.delete(entry.wireId);
-      evicted = true;
-      break;
-    }
-    if (!evicted) break;
+  // One host disconnect can finish many commands behind another
+  // host's pending requests. Keep the insertion-order cursor moving.
+  if (rooms.dedupe.size <= DEDUPE_ENTRY_MAX) return;
+  for (const [dedupeKey, entry] of rooms.dedupe) {
+    if (!entry.done || entry.waiters.length) continue;
+    rooms.dedupe.delete(dedupeKey);
+    if (rooms.commandWaiters.get(entry.wireId) === entry) rooms.commandWaiters.delete(entry.wireId);
+    if (rooms.dedupe.size <= DEDUPE_ENTRY_MAX) break;
   }
 }
 

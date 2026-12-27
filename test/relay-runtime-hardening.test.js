@@ -408,6 +408,30 @@ test("relay mid-8: dedupe eviction drops completed entries only and retains wait
   assert.equal(rooms.dedupe.has(ROOM + "|get_state|abc|old0"), false);
 });
 
+test("a burst of completed commands is evicted in a bounded pass past pending work on other hosts", () => {
+  let visited = 0;
+  class CountedMap extends Map {
+    *[Symbol.iterator]() {
+      for (const pair of super[Symbol.iterator]()) {
+        visited++;
+        yield pair;
+      }
+    }
+  }
+  const rooms = { dedupe: new CountedMap(), commandWaiters: new Map() };
+  const now = Date.now();
+  for (let i = 0; i < 2200; i++) {
+    const entry = { wireId: "request-" + i, at: now, done: i >= 2050, waiters: i === 2050 ? [{}] : [] };
+    rooms.dedupe.set(i, entry);
+    rooms.commandWaiters.set(entry.wireId, entry);
+  }
+  pruneDedupe(rooms, { dedupeTtlMs: 600000 });
+  assert.equal(rooms.dedupe.size, 2051);
+  assert.equal(rooms.commandWaiters.size, 2051);
+  assert.ok(rooms.dedupe.has(0) && rooms.dedupe.has(2050) && !rooms.dedupe.has(2199));
+  assert.ok(visited <= 3 * 2200, "avoid rescanning in-flight requests for every eviction, visited " + visited);
+});
+
 /* ---------------- relay low-10: dedupe key binds command and args ---------------- */
 
 test("relay low-10: reusing dedupeKey with different command or args does not replay previous result", async (t) => {
