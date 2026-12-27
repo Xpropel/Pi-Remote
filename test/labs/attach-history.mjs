@@ -151,14 +151,19 @@ async function history(kind, bytes) {
       frames.length = 0
     }
     const measurements = []
+    const footprint = () => (ctl.libraryIndexes?.bytes || 0) + (ctl.libraryIndexes?.scratch?.byteLength || 0)
     measurements.push(await sample("initial", 1, null, () => ctl.publishLibrary()))
     assert.equal(rowOf()?.messageCount, initialMessages)
     measurements.push(await sample("firstPreview", 1, null, read))
+    const firstPreviewIndexBytes = footprint()
+    assert.ok(firstPreviewIndexBytes <= 8 * MiB)
     measurements.push(await sample("firstChange", 1, append, hint))
     measurements.push(await sample("secondChange", 1, append, hint))
     const repetitions = long ? 12 : bytes <= MiB ? 41 : 7
     measurements.push(await sample("append", repetitions, append, hint))
     measurements.push(await sample("preview", 5, null, read))
+    const previewIndexBytes = footprint()
+    assert.ok(previewIndexBytes <= 8 * MiB)
     measurements.push(await sample("rewriteThenAppend", 1, () => rewriteAndGrow(file, append), hint))
     assert.ok(rowOf().firstMessage.startsWith("question 1"), "prefix change must be visible")
     measurements.push(await sample("appendAfterRewrite", 3, append, hint))
@@ -166,7 +171,8 @@ async function history(kind, bytes) {
     const scratchBytes = ctl.libraryIndexes?.scratch?.byteLength || 0
     assert.ok(indexBytes + scratchBytes <= 8 * MiB)
     if (kind === "short") assert.equal(indexBytes + scratchBytes, 0)
-    console.log(JSON.stringify({ kind, bytes, fileBytes, initialMessages, indexBytes, scratchBytes, measurements }))
+    console.log(JSON.stringify({ kind, bytes, fileBytes, initialMessages, indexBytes, scratchBytes,
+      firstPreviewIndexBytes, previewIndexBytes, measurements }))
   } finally {
     ctl?.shutdown()
     fs.rmSync(home, { recursive: true, force: true })

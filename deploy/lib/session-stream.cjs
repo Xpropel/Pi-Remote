@@ -158,7 +158,7 @@ function stringsCost(fields) {
 
 // Construct a checkpoint without modifying the one another caller may
 // be using. Only commit() adopts the IDs from a completed continuation.
-function checkpoint(file, stamp, next) {
+function checkpoint(file, stamp, next, previewOnly) {
   const { parsed, stat, digest, first, retained, linear } = next;
   const { id, cwd, timestamp, parentSession } = parsed.header;
   const header = { type: "session", id, cwd, timestamp, parentSession };
@@ -172,7 +172,9 @@ function checkpoint(file, stamp, next) {
     // Dense medium previews read sequentially. Keep just the active
     // totals and IDs for the next append. Retain no raw message objects.
     if (!retained?.linear) rows = 0;
-    for (const key of byId.keys()) {
+    // A static preview has no prefix digest and cannot authorize
+    // append reuse. Its selected offsets need no ID set for the rest.
+    for (const key of previewOnly ? [] : byId.keys()) {
       rows += 96 + 2 * key.length;
       if (key.length > 4096 || rows + base > INDEX_LIMIT) return;
     }
@@ -235,6 +237,31 @@ class SessionIndexes {
       if (!this.entries.size) this.scratch = null;
     }
   }
+  // A dense log may not fit a complete offset map. After an explicit
+  // preview keep only its active tail and the first question's position.
+  // Never displace another index for a preview or retain message text.
+  rememberPreview(entry, selected, available) {
+    if (!selected || !entry.linear || entry.preview || selected.count !== entry.linear.messageCount) return;
+    let cost = 256;
+    if (cost + selected.entries.length * 512 > available) return;
+    const point = row => {
+      cost += 512 + (row[position].images?.length || 0) * 96 + stringsCost([row.id, row.timestamp]);
+      return { type: "message", id: row.id, timestamp: row.timestamp, chars: row.chars,
+        message: { role: row.message.role }, [position]: row[position] };
+    };
+    const entries = [];
+    let firstUser;
+    for (const row of selected.entries) {
+      const meta = point(row);
+      if (cost > available) return;
+      if (row === selected.firstUser) firstUser = meta;
+      entries.push(meta);
+    }
+    if (!firstUser && selected.firstUser) firstUser = point(selected.firstUser);
+    if (cost > available) return;
+    entry.preview = { entries, firstUser };
+    entry.weight += cost;
+  }
   begin(file, previousStamp, stamp, batch = 0) {
     const existing = this.entries.get(file);
     const prior = existing?.stamp === previousStamp ? existing : null;
@@ -248,14 +275,26 @@ class SessionIndexes {
       // An older preview can finish after this file was replaced or
       // removed. Its in-memory checkpoint must not replace a newer one.
       if (!index.next || this.entries.get(file) !== existing) return;
-      const entry = checkpoint(file, stamp, index.next);
+      if (index.unchanged && prior?.linear) {
+        const before = prior.weight;
+        this.rememberPreview(prior, index.preview, INDEX_LIMIT - this.bytes);
+        this.bytes += prior.weight - before;
+        if (this.bytes + CHUNK > INDEX_LIMIT) this.scratch = null;
+        return;
+      }
+      const entry = checkpoint(file, stamp, index.next, index.unchanged);
       index.weight = entry?.weight ?? INDEX_LIMIT + 1;
       if (!entry) return;
+      if (entry.linear && index.unchanged) {
+        if (!existing && this.entries.size >= INDEX_FILES) return;
+        this.rememberPreview(entry, index.preview, INDEX_LIMIT - this.bytes + (existing?.weight || 0) - entry.weight);
+        if (!entry.preview) return;
+      }
       if (batch && !existing && (entry.linear || entry.stat.size <= LARGE) &&
           !this.canLearn(file, entry.weight, batch)) return;
       const scratch = this.scratch;
       this.delete(file);
-      if (entry.linear) {
+      if (entry.linear && !index.unchanged) {
         // Move the verified ID set only once the previous slot is retired.
         const ids = index.next.retained?.linear?.ids ?? new Set();
         for (const key of index.next.parsed.byId.keys()) ids.add(key);

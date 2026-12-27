@@ -114,7 +114,6 @@ function prepareIndex(ctl, record, tag, version, live) {
   if (!record || record.generation !== ctl.manifestBatch?.generation || record.contentTag !== tag ||
       ctl.uncertainSessions.has(record.id)) return;
   const medium = record.row.sizeBytes <= LARGE;
-  if (!medium && version === record.stamp && ctl.libraryIndexes?.entries.get(record.file)?.linear) return;
   if (medium && version === record.stamp) {
     // A sequential preview is cheaper than reopening each short entry
     // in a dense medium file. Never build an index merely for this read.

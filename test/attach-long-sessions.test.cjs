@@ -826,7 +826,7 @@ test("a changed identity file blocks the old selection at delivery even without 
   assert.ok(!JSON.stringify(frames).includes(marker));
 });
 
-test("a live history too large for offsets retains only IDs, restores branches and still previews from disk", async t => {
+test("a dense history learns only visible positions on demand, rereads selected messages and resets on a branch switch", async t => {
   const { openAckJson } = require("../deploy/lib/attach-launch.cjs");
   const { ctl, frames, file, cwd, append, row, hint } = fixture(t, { small: true });
   const key = crypto.randomBytes(32);
@@ -842,6 +842,29 @@ test("a live history too large for offsets retains only IDs, restores branches a
   await ctl.publishLibrary();
   assert.equal(row().messageCount, n);
   assert.equal(ctl.libraryIndexes, null);
+  const received = () => {
+    const { ct, firstMessage, ...archive } = frames.at(-1).session;
+    return { ...archive, firstMessage: openAckJson(key, firstMessage.ct), ...openAckJson(key, ct) };
+  };
+  const checkRepeat = async name => {
+    const expected = received();
+    assert.equal(expected.firstMessage, marker);
+    assert.equal(expected.messageCount, row().messageCount);
+    assert.equal((expected.omitted || 0) + expected.messages.length, expected.messageCount);
+    const reads = countReads(t);
+    await preview(ctl, id, name);
+    const bytes = reads();
+    assert.ok(bytes > 0 && bytes < fs.statSync(file).size * 0.6, "only read the selected records and first question");
+    assert.deepEqual(received(), expected);
+    assert.ok(!JSON.stringify(ctl.libraryIndexes.entries.get(file)).includes(marker));
+    assert.ok(ctl.libraryIndexes.bytes + (ctl.libraryIndexes.scratch?.length || 0) <= 8 * 1024 * 1024);
+  };
+  await preview(ctl, id, "static");
+  await checkRepeat("static-repeat");
+  const initial = ctl.libraryIndexes.entries.get(file);
+  assert.equal(initial.digest, undefined);
+  assert.equal(initial.linear.ids, undefined, "a static preview has no verified append prefix");
+  assert.ok(initial.preview.entries.length < n);
   append(message("active", "m" + (n - 1), "user", "new question"));
   await hint();
   const before = row();
@@ -864,10 +887,21 @@ test("a live history too large for offsets retains only IDs, restores branches a
   assert.ok(read() >= fs.statSync(file).size);
   assert.equal(openAckJson(key, frames.at(-1).session.ct).messages.at(-1).text, "final response");
   assert.ok(ctl.libraryIndexes.entries.get(file) === cached);
+  await checkRepeat("live-repeat");
   append({ type: "leaf", leafId: "m1" });
   await hint();
   assert.equal(row().messageCount, 2);
   assert.equal(row().lastModel, undefined);
   assert.equal(ctl.libraryIndexes.entries.get(file).linear.entryCount, n + 4);
+  await preview(ctl, id, "other-branch");
+  assert.deepEqual(openAckJson(key, frames.at(-1).session.ct).messages.map(m => m.id), ["m0", "m1"]);
+  await checkRepeat("branch-repeat");
+  append(message("latest", "m1", "user", "continue this branch"));
+  await preview(ctl, id, "stale");
+  assert.equal(frames.at(-1).code, "session_switched");
+  await hint();
+  await preview(ctl, id, "updated");
+  assert.deepEqual(received().messages.map(m => m.id), ["m0", "m1", "latest"]);
+  await checkRepeat("updated-repeat");
   assert.ok(!JSON.stringify(frames).includes(marker));
 });

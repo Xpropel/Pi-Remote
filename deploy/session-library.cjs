@@ -318,7 +318,12 @@ function* archiveSteps(file, options) {
   let parsed;
   const index = options.index;
   const learn = options.metadataOnly && index?.startLinear && stat.size <= stream.LARGE;
-  if ((index && !learn) || stat.size > stream.LARGE) {
+  const preview = !options.metadataOnly && index?.unchanged && !options.admit &&
+    budget === TEXT_BUDGET && perMessage === PER_MESSAGE;
+  const cached = preview && index.prior?.preview &&
+    stream.sameVersion(stat, index.prior.stat) ? index.prior : null;
+  if (cached) parsed = cached.parsed;
+  else if ((index && !learn) || stat.size > stream.LARGE) {
     parsed = yield* stream.scan(file, stat, { strict: false, textOf, clipPreview, perMessage,
       index, admit: options.admit, metadataOnly: options.metadataOnly, preview: !options.metadataOnly });
     if (!parsed) return null;
@@ -337,12 +342,12 @@ function* archiveSteps(file, options) {
   }
   const next = index?.next;
   const previous = next?.retained?.linear;
-  const branch = previous ? entries : yield* buildActiveBranch(entries, { byId, leafId });
-  const models = modelState(branch, previous?.models);
+  const branch = cached ? cached.preview.entries : previous ? entries : yield* buildActiveBranch(entries, { byId, leafId });
+  const models = cached ? cached.linear.models : modelState(branch, previous?.models);
   const { lastModel, lastThinkingLevel } = models;
   const messages = [];
-  let messageCount = previous?.messageCount || 0, firstMessage = null;
-  let firstUser;
+  let messageCount = cached ? cached.linear.messageCount - branch.length : previous?.messageCount || 0;
+  let firstMessage = null, firstUser = cached?.preview.firstUser;
   if (previous?.hasFirstUser) index.sameExcerpt = true;
   for (const entry of branch) {
     if (entry?.type !== "message" || !entry.message) continue;
@@ -361,9 +366,10 @@ function* archiveSteps(file, options) {
   if (next) {
     // The active totals can stand in for the prefix only when its
     // parent chain reaches a real root and the selected leaf is known.
-    const compact = options.metadataOnly && (previous ||
+    const compact = options.metadataOnly ? (previous ||
       (index.batch && stream.SessionIndexes.exceedsBudget(entries.length)) ||
-      (stat.size <= stream.LARGE && stream.SessionIndexes.sequentialPreview(messageCount)));
+      (stat.size <= stream.LARGE && stream.SessionIndexes.sequentialPreview(messageCount))) :
+      preview && stat.size > stream.LARGE && stream.SessionIndexes.exceedsBudget(entries.length);
     if (compact && (previous || (branch[0]?.parentId === null &&
         byId.get(leafId) === branch.at(-1) && hasTreeEntries(branch)))) {
       const entryCount = (previous?.entryCount || 0) + entries.length;
@@ -432,10 +438,15 @@ function* archiveSteps(file, options) {
       stream.check(fd, stat);
     }
   } finally { if (fd !== null) fs.closeSync(fd); }
+  if (parsed.streamed && preview && !cached && (index.prior?.linear || next?.linear) &&
+      !stream.SessionIndexes.exceedsBudget(kept.length)) {
+    index.preview = { count: messageCount, firstUser, entries: messages.slice(start).map(item => item.entry) };
+  }
+  const omitted = messageCount - kept.length;
   return {
     ...metadata,
-    truncated: start > 0,
-    omitted: start,
+    truncated: omitted > 0,
+    omitted,
     messages: kept,
   };
 }
