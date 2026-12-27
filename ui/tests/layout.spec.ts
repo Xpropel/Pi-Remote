@@ -60,7 +60,8 @@ for (const mode of ["list", "drawer"]) {
     await expect(trigger).toHaveAttribute("aria-expanded", "false")
     await expect(trigger).toBeFocused()
     await trigger.click()
-    await page.locator("#exit").click()
+    if (mode === "drawer") await page.getByRole("button", { name: "Close sidebar" }).click()
+    else await page.locator("#exit").click()
     await expect.poll(() => page.evaluate(() => Reflect.get(window, "dismissals"))).toEqual([true, false, true, false])
     if (mode === "drawer") await expect(page.getByRole("dialog")).toHaveCount(0)
   })
@@ -196,4 +197,63 @@ test("only an open session info card queries the current branch", async ({ page 
   await page.getByText("Finish turn 3").click()
   await expect(page.getByText("Finish turn 4")).toBeVisible()
   expect(await calls()).toEqual(["get_git_branch", "get_git_branch"])
+})
+
+for (const mode of ["probe", "preset"]) {
+  test(mode + " measures the safe area once and keeps the observer through theme changes", async ({ page }) => {
+    await page.addInitScript(() => {
+      const counts = { attached: 0, detached: 0 }
+      Object.assign(window, { counts })
+      window.ResizeObserver = class extends ResizeObserver {
+        private probe = false
+        override observe(element: Element, options?: ResizeObserverOptions) {
+          if (element.hasAttribute("data-pi-safe-probe")) {
+            this.probe = true
+            counts.attached++
+          }
+          super.observe(element, options)
+        }
+        override disconnect() {
+          if (this.probe) counts.detached++
+          super.disconnect()
+        }
+      }
+    })
+    await page.goto("http://127.0.0.1/?" + mode)
+    const probe = page.locator("[data-pi-safe-probe]")
+    await expect(probe).toHaveCount(1)
+    await probe.evaluate(el => { el.style.height = "42px" })
+    await expect(page.locator("#frame")).toHaveText("product-42-240")
+    await page.getByRole("button", { name: "Theme" }).click()
+    await expect(page.locator("html")).toHaveAttribute("data-pi-theme", "dark")
+    const counts = () => page.evaluate(() => Reflect.get(window, "counts"))
+    expect(await counts()).toEqual({ attached: 1, detached: 0 })
+    await page.evaluate(() => document.getElementById("exit")!.click())
+    await expect(probe).toHaveCount(0)
+    expect(await counts()).toEqual({ attached: 1, detached: 1 })
+  })
+}
+
+test("safe area follows rotation when ResizeObserver is unavailable", async ({ page }) => {
+  await page.addInitScript(() => { Reflect.deleteProperty(window, "ResizeObserver") })
+  await page.goto("http://127.0.0.1/?probe")
+  await page.locator("[data-pi-safe-probe]").evaluate(el => {
+    el.style.height = "36px"
+    window.dispatchEvent(new Event("resize"))
+  })
+  await expect(page.locator("#frame")).toHaveText("product-36-240")
+})
+
+test("tabletop shortcuts preserve terminal control sequences and slash commands", async ({ page }) => {
+  await page.goto("http://127.0.0.1/?dock")
+  for (const key of ["esc", "tab", "ctrl-c", "up", "down", "left", "right", "enter"]) {
+    await page.locator(`[data-pi-tabletop-key="${key}"]`).click()
+  }
+  for (const command of ["/status", "/compact", "/diff", "/model"]) {
+    await page.getByRole("button", { name: command }).click()
+  }
+  expect(await page.evaluate(() => Reflect.get(window, "shortcuts"))).toEqual([
+    "esc=\u001b", "tab=\t", "ctrl-c=\u0003", "up=\u001b[A", "down=\u001b[B", "left=\u001b[D",
+    "right=\u001b[C", "enter=\r", "/status", "/compact", "/diff", "/model",
+  ])
 })

@@ -1,4 +1,4 @@
-import { StrictMode, useState } from "react"
+import { StrictMode, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
 import {
   AGENT_STATUS_MARKERS, AgentStatusMarker, Sidebar, SidebarNavRow,
@@ -17,12 +17,14 @@ import { MobileDrawerNav } from "../src/pi/mobile/MobileDrawerNav"
 import { MobileListHome } from "../src/pi/mobile/MobileListHome"
 import { SettingsColorDots, SettingsHoverTitle } from "../src/pi/settings/ui"
 import { useDualPaneDrawer } from "../src/pi/hooks/useSidebarDrawer"
+import { PiHeadlessRoot, usePiFrame, usePiRootGeometry } from "../src/pi/headless"
+import { TabletTabletopDock } from "../src/pi/tablet/TabletTabletopDock"
 import { useFormFactor } from "../src/pi/tablet/useFormFactor"
 
 const view = location.search.slice(1)
 const widths: number[] = []
 const dismissals: boolean[] = []
-
+const shortcuts: string[] = []
 
 const branchQueries: string[] = []
 const queryBranch = async (name: string) => {
@@ -30,7 +32,26 @@ const queryBranch = async (name: string) => {
   return { branch: "stable-" + branchQueries.length, detached: false }
 }
 
-Object.assign(window, { widths, dismissals, branchQueries })
+Object.assign(window, { widths, dismissals, branchQueries, shortcuts })
+
+function FrameValues() {
+  const { mode, safeTop, keyboardH } = usePiFrame()
+  return <output id="frame">{mode}-{safeTop}-{keyboardH}</output>
+}
+
+function MeasuredLayout() {
+  const [dark, toggle] = useState(false)
+  const ref = useRef<HTMLDivElement>(null)
+  const props = {
+    viewport: "phone", theme: dark ? "dark" : "light",
+    device: { height: 508, layoutHeight: 844, offsetTop: 96, keyboard: true },
+  } as const
+  const preset = usePiRootGeometry({ ...props, device: view === "preset" ? props.device : undefined })
+  return <PiHeadlessRoot {...props} {...(view === "preset" ? preset : { probeRef: ref })}>
+    <button onClick={() => toggle(!dark)}>Theme</button>
+    <FrameValues />
+  </PiHeadlessRoot>
+}
 
 function SessionTitle() {
   const [seq, complete] = useState(1)
@@ -114,6 +135,10 @@ export function Layout() {
     <button id="exit" onClick={() => setOpen(false)}>Leave</button>
     <button id="collapse" onClick={() => collapse(true)}>Collapse</button>
     <output id="metrics">{snapshot.width}-{formFactor}</output>
+    {(view === "probe" || view === "preset") && open && <MeasuredLayout />}
+    {view === "dock" && <TabletTabletopDock
+      onSendKey={(data, key) => shortcuts.push(key + "=" + data)}
+      onSlashCommand={command => shortcuts.push(command)} />}
     {view === "head" && <SessionTitle />}
     {view === "kit" && <KitSamples />}
     {view === "settings" && <Preferences />}

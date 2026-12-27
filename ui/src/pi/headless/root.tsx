@@ -1,7 +1,6 @@
-import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react"
-import type { PiLayout, PiTheme } from "@/components/pi/shared/viewport"
-import { PiFrameContext, type PiDeviceFrame } from "./frame"
-import { piRootGeometry, type PiRootGeometry } from "./geometry"
+import { useLayoutEffect, type CSSProperties, type ReactNode } from "react"
+import { PiFrameContext } from "./frame"
+import { usePiRootGeometry, type PiHeadlessRootOptions } from "./usePiRootGeometry"
 import { usePiPrivacy } from "./privacyContext"
 
 /**
@@ -26,48 +25,12 @@ import { usePiPrivacy } from "./privacyContext"
  * }
  * ```
  *
- * Calls usePiRootGeometry internally (probe + geometry); cursor PiRoot already computes it once and may pass `geometry` / `probeRef` to reuse
- * without rendering a duplicate probe or remeasuring (internal hook ref stays detached, one no-op effect).
+ * PiRoot passes an existing geometry and probe ref. A standalone shell can omit both.
  */
-
-export interface PiHeadlessRootOptions {
-  viewport: PiLayout
-  theme: PiTheme
-  /** Keyboard flag for stage screens (phone layout only); product mode reads device.keyboard */
-  keyboard?: boolean
-  /** Viewport frame in product mode; omit for stage mode (dev gallery) */
-  device?: PiDeviceFrame
-}
-
-/**
- * Measured top safe area + root geometry in product mode. Pure behavior hook: returns no JSX and touches no className/style.
- * Caller (PiHeadlessRoot or cursor PiRoot) renders the probe element; see `data-pi-safe-probe` in PiHeadlessRoot for ref and style.
- */
-export function usePiRootGeometry(options: PiHeadlessRootOptions): { geometry: PiRootGeometry; probeRef: RefObject<HTMLDivElement | null> } {
-  const { viewport, theme, keyboard = false, device } = options
-  const product = device != null
-  const probeRef = useRef<HTMLDivElement>(null)
-  const [safeTop, setSafeTop] = useState(0)
-  useLayoutEffect(() => {
-    const el = probeRef.current
-    if (!product || !el) return
-    const read = () => setSafeTop(Math.round(el.getBoundingClientRect().height))
-    read()
-    const ro = new ResizeObserver(read)
-    ro.observe(el)
-    return () => ro.disconnect()
-  }, [product, theme, viewport])
-  const geometry = useMemo(() => piRootGeometry({ viewport, keyboard, device, safeTop }), [viewport, keyboard, device, safeTop])
-  return { geometry, probeRef }
-}
 
 export interface PiHeadlessRootProps extends PiHeadlessRootOptions {
   /** Variant marker on root node (sets data-pi-ui; existing cursor UI = "cursor") */
   ui?: string
-  /** Precomputed geometry (passed by cursor PiRoot to avoid double measurement); omit to compute internally */
-  geometry?: PiRootGeometry
-  /** Probe ref paired with geometry; omit to create internally */
-  probeRef?: RefObject<HTMLDivElement | null>
   /** Visual class names (the shell's own CSS / Tailwind; headless itself emits no class names) */
   className?: string
   /** Extra inline styles (cursor uses it for --cw-pi-* vars; other variants rarely need it) */
@@ -76,10 +39,8 @@ export interface PiHeadlessRootProps extends PiHeadlessRootOptions {
 }
 
 export function PiHeadlessRoot(props: PiHeadlessRootProps) {
-  const { viewport, theme, ui = "cursor", keyboard = false, device, geometry: presetGeometry, probeRef: presetProbeRef, className, style, children } = props
-  const internal = usePiRootGeometry({ viewport, theme, keyboard, device })
-  const geometry = presetGeometry ?? internal.geometry
-  const probeRef = presetProbeRef ?? internal.probeRef
+  const { viewport, theme, ui = "cursor", className, style, children } = props
+  const { geometry, probeRef } = usePiRootGeometry(props)
   const product = geometry.product
   // Privacy mode (P13 host consumer): Settings writes only local pref, host root sets data-pi-privacy; redaction is CSS-only, data stays untouched.
   const privacy = usePiPrivacy()
