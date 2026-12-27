@@ -51,12 +51,17 @@ function localPi(marker) {
       return success("check", { model });
     }
     if (type === "set_auto_retry") {
+      if (mode === "wrong-command") return send({ type: "response", command: "get_state", id: "init", success: true });
       success("init");
       if (mode === "duplicate") success("init");
       return;
     }
     if (type !== "prompt") return;
     fs.appendFileSync(calls, mode + "\n");
+    if (mode === "large-log") process.stdout.write("log".repeat(5 * 1024 * 1024) + "\n");
+    if (mode === "broken-stream") {
+      process.stdout.write('{"type":"message_update","partial":"' + "x".repeat(13 * 1024 * 1024) + '"}\n');
+    }
     if (mode === "bad-part") return complete([text("partial"), null]);
     if (mode === "bad-text") return complete([text({})]);
     if (mode === "large") return complete([text("x".repeat(100000)), text("y".repeat(100000))]);
@@ -192,4 +197,79 @@ test("malformed Pi content fails only its own job and non-event output cannot st
     ["failed", "invalid_result"], ["failed", "invalid_result"],
     ["failed", "response_too_large"], ["failed", "response_too_large"], ["done", null], ["done", null],
   ]);
+});
+
+test("worker discards huge log lines, bounds a single RPC event and remains usable after rejecting malformed work", async t => {
+  const result = await runWorker(t, ["wrong-command", "large-log", "broken-stream", "next"]);
+  assert.deepEqual(result.calls, ["large-log", "broken-stream", "next"]);
+  assert.deepEqual(result.replies, ["Reply large-log", "Reply next"]);
+  assert.deepEqual(result.states, [
+    ["failed", "invalid_result"], ["done", null], ["failed", "response_too_large"], ["done", null],
+  ]);
+});
+
+test("the Pi stream reader preserves split Unicode, CRLF, a final unterminated event and the exact byte budget", async () => {
+  const { readPiEvents } = require("../team/pi-events.js");
+  const { PassThrough } = require("node:stream");
+  const entry = { type: "message_update", text: "🙂 文" };
+  const one = Buffer.from(JSON.stringify(entry));
+  const input = Buffer.concat([Buffer.from("  \t\n\r\nnoise\nnull\n{not-json}\n "), one, Buffer.from("\r\n"), one]);
+  for (const width of [1, 2, 7, 128]) {
+    const events = [], errors = [];
+    const stream = new PassThrough();
+    readPiEvents(stream, event => events.push(event), error => errors.push(error), one.length);
+    const closed = once(stream, "close");
+    for (let start = 0; start < input.length; start += width) stream.write(input.subarray(start, start + width));
+    stream.end();
+    await closed;
+    assert.deepEqual(events, [entry, entry]);
+    assert.deepEqual(errors, []);
+    assert.equal(stream.listenerCount("data"), 0);
+  }
+  const stream = new PassThrough();
+  const events = [], errors = [];
+  readPiEvents(stream, event => events.push(event), error => errors.push(error), one.length - 1);
+  for (const byte of one) stream.write(Buffer.from([byte]));
+  assert.deepEqual(errors, ["response_too_large"], "notice overflow before a newline or EOF");
+  stream.end("\n{}\n");
+  assert.deepEqual(events, []);
+});
+
+test("Pi event assembly reuses memory across large, small and split multi-byte records", async () => {
+  const { readPiEvents } = require("../team/pi-events.js");
+  const { PassThrough } = require("node:stream");
+  const lines = [
+    { text: "a".repeat(65525) + "🙂" + "z".repeat(180000) },
+    { text: "界" }, { text: "q".repeat(65525) }, { text: "" }, { text: "x".repeat(130000) },
+  ];
+  const stream = new PassThrough();
+  const events = [], errors = [];
+  readPiEvents(stream, event => events.push(event), error => errors.push(error));
+  const closed = once(stream, "close");
+  const bytes = Buffer.from(lines.map(line => JSON.stringify(line)).join("\n"));
+  for (let start = 0; start < bytes.length; start += 8191) stream.write(bytes.subarray(start, start + 8191));
+  stream.end();
+  await closed;
+  assert.equal(errors.length, 0);
+  assert.deepEqual(events, lines);
+  assert.equal(stream.listenerCount("error"), 0);
+});
+
+test("a Pi stream failure stops delivery once even if another fragment is queued", () => {
+  const { readPiEvents } = require("../team/pi-events.js");
+  const { PassThrough } = require("node:stream");
+  for (const mode of ["consumer", "pipe", "stop"]) {
+    const stream = new PassThrough();
+    const errors = [];
+    let seen = 0;
+    const stop = readPiEvents(stream, () => {
+      seen++;
+      if (mode === "consumer") throw new Error("private payload");
+      stop();
+    }, issue => errors.push(issue));
+    if (mode === "pipe") stream.emit("error", new Error("unavailable"));
+    stream.end("{}\n{}\n");
+    assert.equal(seen, mode === "pipe" ? 0 : 1);
+    assert.deepEqual(errors, mode === "stop" ? [] : ["invalid_result"]);
+  }
 });

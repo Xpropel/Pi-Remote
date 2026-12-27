@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { spawn, spawnSync } = require("node:child_process");
-const { createInterface } = require("node:readline");
+const { RPC_BYTES, readPiEvents } = require("./pi-events");
 const { findPiPackageDir, findOnPath, piUpgradeAvailable, PI_PACKAGE_NAME } = require("../deploy/lib/attach-sysops.cjs");
 const { nvmNodeBins } = require("../deploy/lib/attach-env.cjs");
 const { privateDir } = require("./database");
@@ -203,7 +203,7 @@ function preparePi(dir, selected) {
   const args = [entry, ...flags, "--provider", provider, "--model", model];
   const request = { type: "get_available_models", id: "models" };
   const probe = spawnSync(process.execPath, args, {
-    ...options, stdio: ["pipe", "pipe", "ignore"], timeout: 15000, maxBuffer: 12 * 1024 * 1024, encoding: "utf8",
+    ...options, stdio: ["pipe", "pipe", "ignore"], timeout: 15000, maxBuffer: RPC_BYTES, encoding: "utf8",
     input: JSON.stringify(request) + "\n",
   });
   check(probe.status === 0 && !probe.error, "pi_check_failed");
@@ -223,13 +223,16 @@ function preparePi(dir, selected) {
 }
 
 function runPi({ args, dir, provider, model }, job, onText, signal) {
+  if (signal.aborted) return Promise.resolve({ state: "interrupted" });
   return new Promise(resolve => {
     const proc = spawn(process.execPath, args, piOptions(dir));
     let guarded = false, phase = "check";
     let answer, result, usage, stopTimer, cutoff = false, size = 0;
     const rpc = body => proc.stdin.write(JSON.stringify(body) + "\n");
+    let stopReading = () => {};
     const finish = (state, text, issue) => {
       if (result) return;
+      stopReading();
       result = { state, text, issue, ...(state === "done" && cutoff ? { stopReason: "length" } : {}) };
       if (state === "done" && usage) result.usage = usage;
       if (state !== "done") {
@@ -244,23 +247,22 @@ function runPi({ args, dir, provider, model }, job, onText, signal) {
     proc.stdin.on("error", () => finish("failed"));
     proc.on("error", () => finish("failed"));
     proc.on("close", () => {
+      stopReading();
       signal.removeEventListener("abort", abort);
       clearTimeout(stopTimer);
       resolve(result || { state: "failed" });
     });
     signal.addEventListener("abort", abort, { once: true });
     if (signal.aborted) return abort();
-    const lines = createInterface({ input: proc.stdout });
-    lines.on("line", line => {
+    stopReading = readPiEvents(proc.stdout, event => {
       if (result) return;
-      let event;
-      try { event = JSON.parse(line); } catch { return; }
-      if (!event || typeof event !== "object") return;
       if (promptReady(event)) {
         guarded = true;
         return;
       }
       if (event.type === "response") {
+        const expected = event.id === "check" ? "get_state" : event.id === "init" ? "set_auto_retry" : event.id === "turn" ? "prompt" : undefined;
+        if (expected && event.command !== undefined && event.command !== expected) return invalid();
         if (event.success !== true || event.data?.disposition === "handled") return finish("failed");
         if (event.id === "check") {
           // Check each new process too. A successful offline probe does
@@ -318,7 +320,7 @@ function runPi({ args, dir, provider, model }, job, onText, signal) {
         if (Buffer.byteLength(answer) > RESPONSE_BYTES) return finish("failed", undefined, "response_too_large");
         finish("done", answer);
       }
-    });
+    }, issue => finish("failed", undefined, issue));
     rpc({ id: "check", type: "get_state" });
   });
 }
