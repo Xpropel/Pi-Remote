@@ -221,8 +221,9 @@ function execute(context, req, limiter) {
     check(context.host.id === context.params.projectId, "bad_key", 401);
   }
   if (spec.surface === "member" || spec.surface === "admin") {
-    const actor = context.actor = store.session(/^Bearer (\S+)$/.exec(req.headers.authorization || "")?.[1]);
+    const actor = store.session(/^Bearer (\S+)$/.exec(req.headers.authorization || "")?.[1]);
     check(actor, "unauthorized", 401);
+    context.actor = actor;
     if (spec.surface === "admin") requireAdmin(actor);
     const guarded = operation === "deleteThread" || operation === "revokeLogin" ||
       (spec.surface === "admin" && mutation(spec));

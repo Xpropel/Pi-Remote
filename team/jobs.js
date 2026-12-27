@@ -6,21 +6,44 @@ const { check, exact, text, requestId, opaqueId, permits, digest, matches } = re
 
 const { page, search } = require("./pages");
 const { recordUsage } = require("./usage");
-const { hasTeamCredential, historyStates, limits, prompt, reply, retrySource } = require("./protocol/models.mjs");
+const {
+  activeStates, hasTeamCredential, historyStates, limits, prompt, reply, retrySource, taskState, taskStatus, taskIssue,
+} = require("./protocol/models.mjs");
+const { integer, label, optionalInteger, optionalLabel, flag } = require("./rows");
+
+/**
+ * @typedef {import("./request.mjs").Actor} Actor
+ * @typedef {import("./request.mjs").Host} Host
+ * @typedef {import("./request.mjs").Effects} Effects
+ * @typedef {ReturnType<typeof import("./database").openTeam>} Database
+ * @typedef {import("./rows").Row} Row
+ * @typedef {import("./protocol/models.mjs").TaskSection} TaskSection
+ * @typedef {import("./protocol/contract.mjs").Result<"submitTask">} Receipt
+ * @typedef {import("./protocol/contract.mjs").Result<"messages">["items"][number]} Message
+ * @typedef {import("./protocol/contract.mjs").Query<"active" | "history">} TaskFilter
+ * @typedef {{where: string, args: (string | number)[]}} Criteria
+ * @typedef {{state: "done" | "failed" | "interrupted", text?: string, stopReason?: "length",
+ *   issue?: NonNullable<import("./protocol/models.mjs").TaskItem["issue"]>, usage?: import("./usage").Metering}} Completion
+ * @typedef {{changedJob?: import("./request.mjs").JobChange, member?: string}} Dispatch
+ */
 const { promptBytes: PROMPT_BYTES, responseBytes: RESPONSE_BYTES, contextBytes: CONTEXT_BYTES } = limits;
 const MISSED_AFTER = 15 * 60_000;
+/** @param {number | null} due @param {number} now */
 const overdue = (due, now) => due != null && due < now - MISSED_AFTER;
 const missedWhere = "due IS NOT NULL AND due<? AND state IN ('queued','approval')";
 
+/** @param {string} str @param {number} maxBytes */
 function sliceUtf8Start(str, maxBytes) {
   if (maxBytes <= 0) return "";
-  const buf = Buffer.from(str, "utf8");
-  if (buf.length <= maxBytes) return str;
-  let end = maxBytes;
-  while (end > 0 && (buf[end] & 0xc0) === 0x80) end--;
-  return buf.subarray(0, end).toString("utf8");
+  if (str.length * 3 <= maxBytes || (str.length <= maxBytes && Buffer.byteLength(str) <= maxBytes)) return str;
+  // Buffer.write never writes part of a UTF-8 character. A short prefix
+  // should not require a buffer the size of the entire model response.
+  const buf = Buffer.allocUnsafe(maxBytes);
+  const end = buf.write(str, 0, maxBytes, "utf8");
+  return buf.toString("utf8", 0, end);
 }
 
+/** @param {string} body @param {number} maxBytes */
 function fitContextBody(body, maxBytes) {
   const marker = "\n...[truncated]";
   const markerBytes = Buffer.byteLength(marker);
@@ -31,29 +54,53 @@ function fitContextBody(body, maxBytes) {
 // The per-task random seed stays in SQLite. A reviewer must retrieve the
 // complete prompt under their own current authority. Signing in again can
 // recover the same confirmation and decision receipt after a lost response.
+/** @param {string} seed @param {Actor} actor @param {string} task @param {number} revision */
 function reviewConfirmation(seed, actor, task, revision) {
   return createHmac("sha256", Buffer.from(seed, "hex"))
     .update(JSON.stringify([actor.id, actor.revision, task, revision]))
     .digest("hex").slice(0, 32);
 }
 
+/**
+ * @param {Database} db
+ * @param {string} id
+ * @param {number} revision
+ * @param {string} project
+ * @param {import("./protocol/models.mjs").Right} right
+ */
 function allowed(db, id, revision, project, right) {
   const grant = db.one(`SELECT g.bits FROM members m JOIN grants g ON g.member=m.id
     WHERE m.id=? AND m.revision=? AND m.active=1 AND m.key_hash IS NOT NULL AND g.project=?`, id, revision, project);
-  return grant && permits(grant.bits, right);
+  return !!grant && permits(integer(grant.bits), right);
 }
+/** @param {Row} row */
+function jobIdentity(row) {
+  return {
+    project: label(row.project), project_rev: integer(row.project_rev), member: label(row.member), member_rev: integer(row.member_rev),
+    thread: label(row.thread), due: optionalInteger(row.due),
+  };
+}
+
+/** @param {Row} row */
+function dispatchIdentity(row) {
+  return { ...jobIdentity(row), approver: optionalLabel(row.approver), approver_rev: optionalInteger(row.approver_rev) };
+}
+
+/** @param {Database} db @param {ReturnType<typeof dispatchIdentity>} job */
 function live(db, job) {
   const workspace = db.one(`SELECT p.approval FROM projects p JOIN threads t ON t.project=p.id
     WHERE p.id=? AND p.revision=? AND p.active=1 AND p.host_hash IS NOT NULL AND t.id=? AND t.deleted IS NULL`,
     job.project, job.project_rev, job.thread);
   if (!workspace || !allowed(db, job.member, job.member_rev, job.project, job.due ? "schedule" : "prompt")) return false;
-  if (!workspace.approval) return true;
-  return job.approver && job.approver !== job.member && allowed(db, job.approver, job.approver_rev, job.project, "approve");
+  if (!flag(workspace.approval)) return true;
+  return job.approver !== null && job.approver_rev !== null && job.approver !== job.member &&
+    allowed(db, job.approver, job.approver_rev, job.project, "approve");
 }
 
 // Many reviews can share an author or conversation. Check each eligible
 // name and title once, then share the matching sequence numbers between
 // the page and count. Intermediate rows contain no prompts or feedback.
+/** @param {Criteria} filter @param {TaskSection} section @param {TaskFilter} query */
 function taskSearch(filter, section, query) {
   if (section === "reviews" && query.q) {
     const author = search(query, ["m.name"]), thread = search(query, ["t.title"]);
@@ -72,7 +119,64 @@ function taskSearch(filter, section, query) {
   return { prefix: "", where: filter.where + match.sql, args: query.q ? [...filter.args, ...match.args] : filter.args };
 }
 
+/** @param {Row} row @returns {Message} */
+function messageRow(row) {
+  const { role, stopReason } = row;
+  check(role === "assistant" || role === "user", "unavailable", 503);
+  check(stopReason === null || stopReason === "length", "unavailable", 503);
+  return {
+    seq: integer(row.seq), role, author: label(row.author), body: label(row.body),
+    created: integer(row.created), taskId: label(row.taskId),
+    ...(stopReason ? { stopReason } : {}),
+  };
+}
+
+/**
+ * Select the fields returned by a task list explicitly. A count or
+ * private feedback column in the SQL projection never passes through.
+ * @param {Row} row
+ * @param {string} member
+ * @param {TaskSection} section
+ * @returns {import("./protocol/models.mjs").TaskItem}
+ */
+function listedTask(row, member, section) {
+  const { state, issue } = row;
+  check(listedState(state) && taskIssue.is(issue), "unavailable", 503);
+  const memberId = label(row.memberId);
+  return {
+    seq: integer(row.seq), id: label(row.id), memberId, threadId: label(row.threadId), state,
+    revision: integer(row.revision), due: optionalInteger(row.due), created: integer(row.created),
+    updated: optionalInteger(row.updated), issue, preview: sliceUtf8Start(label(row.preview), limits.taskPreviewBytes),
+    promptBytes: integer(row.promptBytes), author: label(row.author), title: label(row.title), own: memberId === member,
+    ...(section === "history" && memberId === member && state === "rejected" && row.rejection_reason
+      ? { rejectionReason: label(row.rejection_reason) } : {}),
+  };
+}
+
+/** @type {ReadonlySet<string>} */
+const listed = new Set([...activeStates, ...historyStates]);
+/** @param {unknown} value @returns {value is import("./protocol/models.mjs").TaskItem["state"]} */
+function listedState(value) {
+  return typeof value === "string" && listed.has(value);
+}
+
+/** @param {unknown} value */
+function stateOf(value) {
+  check(taskState.is(value), "unavailable", 503);
+  return value;
+}
+
+/** @param {Row | undefined} row */
+function queueHead(row) {
+  if (row) return { id: label(row.id), seq: integer(row.seq), ready: integer(row.ready) };
+}
+
 class TeamStore extends Projects {
+  /**
+   * @param {Actor} actor
+   * @param {string} id
+   * @param {import("./protocol/contract.mjs").Query<"messages">} [query]
+   */
   history(actor, id, query = {}) {
     const { thread } = this.thread(actor, id);
     const { before, after, since } = query;
@@ -87,14 +191,15 @@ class TeamStore extends Projects {
     const sizes = this.db.all("SELECT octet_length(body) AS bytes" + range, id, lower, upper, limits.page + 1);
     let count = 0, remaining = limits.historyBytes;
     for (const row of sizes) {
-      if (count === limits.page || row.bytes > remaining) break;
-      remaining -= row.bytes;
+      const bytes = integer(row.bytes);
+      check(bytes > 0 && bytes <= RESPONSE_BYTES, "unavailable", 503);
+      if (count === limits.page || bytes > remaining) break;
+      remaining -= bytes;
       count++;
     }
     const more = count < sizes.length;
     const items = count ? this.db.all("SELECT seq,role,author,body,created,job AS taskId,stop_reason AS stopReason" +
-      range, id, lower, upper, count) : [];
-    for (const row of items) if (row.stopReason == null) delete row.stopReason;
+      range, id, lower, upper, count).map(messageRow) : [];
     if (!forward) items.reverse();
     const first = items[0], last = items.at(-1);
     const newer = forward ? more : before && last &&
@@ -103,11 +208,17 @@ class TeamStore extends Projects {
       this.db.one("SELECT 1 FROM messages WHERE thread=? AND seq<? LIMIT 1", id, first.seq);
     const running = this.db.one("SELECT id FROM jobs WHERE thread=? AND state='running'", id);
     return {
-      thread: { id, projectId: thread.project, title: thread.title }, items, running: running?.id ?? null,
-      page: { next: older ? String(first.seq) : null, previous: newer ? String(last.seq) : null },
+      thread: { id, projectId: thread.project, title: thread.title }, items, running: running ? label(running.id) : null,
+      page: { next: older && first ? String(first.seq) : null, previous: newer && last ? String(last.seq) : null },
     };
   }
 
+  /**
+   * @param {Actor} actor
+   * @param {string} threadId
+   * @param {import("./protocol/contract.mjs").Body<"submitTask">} body
+   * @param {Effects} [outcome]
+   */
   submit(actor, threadId, body, outcome = {}) {
     exact(body, ["message","operationId","due","projectRevision","retryOf","replacePending"]);
     const due = body.due ?? null;
@@ -115,7 +226,8 @@ class TeamStore extends Projects {
     requestId(body.operationId);
     check(prompt.is(body.message), "bad_message");
     check(!hasTeamCredential(body.message), "private_content");
-    const retry = body.retryOf, replacement = body.replacePending;
+    const retry = "retryOf" in body ? body.retryOf : undefined;
+    const replacement = "replacePending" in body ? body.replacePending : undefined;
     check(retry === undefined || retrySource.is(retry));
     check(replacement === undefined || (retry === undefined && retrySource.is(replacement)));
     const original = retry ?? replacement;
@@ -137,7 +249,7 @@ class TeamStore extends Projects {
       if (prior) {
         check(prior.fingerprint === fingerprint && prior.member_rev === actor.revision && prior.project_rev === project.revision, "conflict", 409);
         outcome.replayed = true;
-        return { id: prior.id, state: prior.state, revision: prior.revision };
+        return { id: label(prior.id), state: stateOf(prior.state), revision: integer(prior.revision) };
       }
       const now = Date.now();
       if (original) {
@@ -147,9 +259,9 @@ class TeamStore extends Projects {
         check(source.revision === original.taskRevision, "conflict", 409);
         if (replacement) {
           check((source.state === "queued" || source.state === "approval") && source.dispatched === null &&
-            !overdue(source.due, now), "conflict", 409);
+            !overdue(optionalInteger(source.due), now), "conflict", 409);
           check(source.due === null || permits(project.bits, "schedule"), "forbidden", 403);
-        } else check(historyStates.includes(source.state), "conflict", 409);
+        } else check(historyStates.some(state => state === source.state), "conflict", 409);
       }
       check(!due || due > now, "past_due");
       if (replacement) {
@@ -159,7 +271,8 @@ class TeamStore extends Projects {
         this.db.audit(actor.id, "cancel", replacement.taskId);
       }
       const count = this.db.one("SELECT count(*) AS n FROM jobs WHERE member=? AND state IN ('queued','approval','running')", actor.id);
-      check(count.n < limits.active, "queue_full", 409);
+      check(integer(count?.n) < limits.active, "queue_full", 409);
+      /** @type {Receipt["state"]} */
       const state = project.approval ? "approval" : "queued";
       const id = opaqueId();
       // A truncated list item must not be sufficient to approve unseen text.
@@ -177,6 +290,7 @@ class TeamStore extends Projects {
     });
   }
 
+  /** @param {Actor} actor @param {Pick<Host, "id" | "revision">} project @param {TaskSection} section */
   taskFilter(actor, project, section) {
     const base = "j.project=? AND j.project_rev=?";
     const args = [project.id, project.revision, actor.id];
@@ -188,22 +302,31 @@ class TeamStore extends Projects {
     };
   }
 
+  /** @param {Criteria} filter @param {string} [index] */
   taskCount({ where, args }, index = "") {
     // Deleting a thread marks every job 'deleted' in the same transaction.
-    return this.db.one(`SELECT count(*) AS n FROM jobs j${index} WHERE ${where}`, ...args).n;
+    return integer(this.db.one(`SELECT count(*) AS n FROM jobs j${index} WHERE ${where}`, ...args)?.n);
   }
 
   // Status-only projection. The composer never needs the queued text.
+  /** @param {Actor} actor @param {string} projectId */
   taskSummary(actor, projectId) {
     const project = this.project(actor, projectId);
     const { where, args } = this.taskFilter(actor, project, "active");
     const pending = this.db.all(`SELECT j.id,j.thread AS threadId,j.state,j.revision FROM jobs j WHERE ${where}
       ORDER BY (j.state='running') DESC,j.seq DESC`, ...args);
+    check(pending.every(taskStatus.is), "unavailable", 503);
     const reviews = permits(project.bits, "approve") ? this.taskCount(this.taskFilter(actor, project, "reviews")) : 0;
     const history = this.taskCount(this.taskFilter(actor, project, "history"));
     return { projectId, pending, total: pending.length + reviews + history, reviews, history };
   }
 
+  /**
+   * @param {Actor} actor
+   * @param {string} projectId
+   * @param {TaskSection} section
+   * @param {TaskFilter} [query]
+   */
   taskPage(actor, projectId, section, query = {}) {
     check(["active", "reviews", "history"].includes(section));
     const project = this.project(actor, projectId, section === "reviews" ? "approve" : "view");
@@ -238,50 +361,56 @@ class TeamStore extends Projects {
     if (query.before || query.after || result.page.next) {
       // A moved cursor can return no rows while earlier matches still exist.
       if (!query.q) total = this.taskCount(filter, index);
-      else total = result.items[0]?.matchTotal ?? this.db.one(prefix + "SELECT count(*) AS n " + source, ...args).n;
+      else total = integer(result.items[0]?.matchTotal ?? this.db.one(prefix + "SELECT count(*) AS n " + source, ...args)?.n);
     }
-    return {
-      ...result, projectId, total,
-      items: result.items.map(({ rejection_reason, matchTotal, ...row }) => ({
-        ...row, own: row.memberId === actor.id, preview: sliceUtf8Start(row.preview, limits.taskPreviewBytes),
-        ...(section === "history" && row.state === "rejected" && rejection_reason ? { rejectionReason: rejection_reason } : {}),
-      })),
-    };
+    const items = result.items.map(row => listedTask(row, actor.id, section));
+    return { page: result.page, projectId, total, items };
   }
 
+  /** @param {Actor} actor @param {string} id */
   task(actor, id) {
     const row = this.db.one(`SELECT id,member,member_rev,project_rev,project AS projectId,thread AS threadId,
       state,revision,created,dispatched,due,updated,issue FROM jobs WHERE id=? AND state!='deleted'`, id);
     check(row, "missing", 404);
-    const { project } = this.thread(actor, row.threadId);
+    const threadId = label(row.threadId);
+    const { project } = this.thread(actor, threadId);
     const author = row.member === actor.id && row.member_rev === actor.revision;
     const reviewer = row.state === "approval" && row.member !== actor.id && permits(project.bits, "approve");
-    check(row.project_rev === project.revision && (author || reviewer), "missing", 404);
+    check(row.projectId === project.id && row.project_rev === project.revision && (author || reviewer), "missing", 404);
+    check(taskIssue.is(row.issue), "unavailable", 503);
     return {
-      id, projectId: row.projectId, threadId: row.threadId, state: row.state, revision: row.revision,
-      created: row.created, dispatched: row.dispatched, due: row.due, updated: row.updated, issue: row.issue,
+      id, projectId: project.id, threadId, state: stateOf(row.state), revision: integer(row.revision),
+      created: integer(row.created), dispatched: optionalInteger(row.dispatched), due: optionalInteger(row.due),
+      updated: optionalInteger(row.updated), issue: row.issue,
     };
   }
 
+  /** @param {Actor} actor @param {string} taskId @param {number} revision */
   taskPrompt(actor, taskId, revision) {
     const task = this.task(actor, taskId);
     check(task.revision === revision, "conflict", 409);
     const row = this.db.one("SELECT member,prompt,review_id,rejection_reason FROM jobs WHERE id=?", taskId);
-    check(row.prompt, "missing", 404);
+    check(row && row.prompt, "missing", 404);
     return {
-      taskId, revision, projectId: task.projectId, threadId: task.threadId, prompt: row.prompt,
-      reviewId: row.member === actor.id || !row.review_id ? null : reviewConfirmation(row.review_id, actor, taskId, revision),
-      ...(task.state === "rejected" && row.member === actor.id && row.rejection_reason ? { rejectionReason: row.rejection_reason } : {}),
+      taskId, revision, projectId: task.projectId, threadId: task.threadId, prompt: label(row.prompt),
+      reviewId: row.member === actor.id || !row.review_id ? null : reviewConfirmation(label(row.review_id), actor, taskId, revision),
+      ...(task.state === "rejected" && row.member === actor.id && row.rejection_reason ? { rejectionReason: label(row.rejection_reason) } : {}),
     };
   }
 
+  /**
+   * @param {Actor} actor
+   * @param {string} id
+   * @param {import("./protocol/contract.mjs").Body<"decideTask">} body
+   * @param {Effects} [outcome]
+   */
   decide(actor, id, body, outcome = {}) {
     exact(body, ["action","operationId","taskRevision","projectRevision","reviewId","rejectionReason"]);
     requestId(body.operationId);
     const own = body.action === "cancel" || body.action === "dismiss";
     check(own || ["approve","reject"].includes(body.action));
     let rejection = null;
-    if (body.rejectionReason !== undefined) {
+    if ("rejectionReason" in body && body.rejectionReason !== undefined) {
       check(body.action === "reject");
       rejection = text(body.rejectionReason, limits.rejectionUnits);
     }
@@ -291,12 +420,13 @@ class TeamStore extends Projects {
     return this.db.write(() => {
       // Fresh decisions and lost-receipt retries need the revision and
       // review marker, never another copy of the prompt or feedback.
-      const job = this.db.one(`SELECT member,member_rev,project,project_rev,thread,state,due,revision,review_id
+      const row = this.db.one(`SELECT member,member_rev,project,project_rev,thread,state,due,revision,review_id
         FROM jobs WHERE id=?`, id);
-      check(job, "missing", 404);
+      check(row, "missing", 404);
+      const job = { ...jobIdentity(row), state: label(row.state), revision: integer(row.revision), review_id: optionalLabel(row.review_id) };
       if (own) check(job.member === actor.id && job.member_rev === actor.revision, "missing", 404);
       const { project } = this.thread(actor, job.thread, own ? (job.due ? "schedule" : "prompt") : "approve");
-      check(project.revision === job.project_rev, "missing", 404);
+      check(project.id === job.project && project.revision === job.project_rev, "missing", 404);
       if (!own) check(job.member !== actor.id, "self_approval", 403);
       // A lost reply may be retried after dispatch, another action or a
       // restart. Only replay the same decision under the same authority.
@@ -311,14 +441,16 @@ class TeamStore extends Projects {
         // sweep. Running turns and committed receipts have no such deadline.
         if (job.state === "queued" || job.state === "approval") check(!overdue(job.due, Date.now()), "conflict", 409);
       }
+      const reviewId = "reviewId" in body ? body.reviewId : undefined;
       if (!own && job.review_id) {
         const marker = reviewConfirmation(job.review_id, actor, id, body.taskRevision);
-        check(matches(body.reviewId, marker), "review_required", 409);
-      } else check(body.reviewId === undefined);
+        check(matches(reviewId, marker), "review_required", 409);
+      } else check(reviewId === undefined);
       if (prior) {
         outcome.replayed = true;
-        return { id, state: prior.state, revision: prior.task_rev + 1 };
+        return { id, state: stateOf(prior.state), revision: integer(prior.task_rev) + 1 };
       }
+      /** @type {Receipt["state"]} */
       let state;
       if (own) {
         if (body.action === "dismiss") {
@@ -356,6 +488,7 @@ class TeamStore extends Projects {
       this.expire({ collectAffected: false });
     });
   }
+  /** @param {{collectAffected?: boolean}} [options] */
   expire({ collectAffected = true } = {}) {
     // An idle tick needs one read and no write reservation. Check the same
     // three deadlines used below. The writer evaluates them again after
@@ -392,13 +525,14 @@ class TeamStore extends Projects {
 
   // Read the head of two ordered indexes. ORDER BY coalesce(due,created)
   // makes SQLite sort every ready task on every poll of an idle worker.
+  /** @param {Host} host */
   candidate(host) {
-    const immediate = this.db.one(`SELECT id,created AS ready,seq FROM jobs INDEXED BY immediate_queue
-      WHERE project=? AND state='queued' AND due IS NULL ORDER BY created,seq LIMIT 1`, host.id);
+    const immediate = queueHead(this.db.one(`SELECT id,created AS ready,seq FROM jobs INDEXED BY immediate_queue
+      WHERE project=? AND state='queued' AND due IS NULL ORDER BY created,seq LIMIT 1`, host.id));
     // An overdue job awaiting its expiry audit cannot block later work.
     const now = Date.now();
-    const scheduled = this.db.one(`SELECT id,due AS ready,seq FROM jobs INDEXED BY job_queue
-      WHERE project=? AND state='queued' AND due BETWEEN ? AND ? ORDER BY due,seq LIMIT 1`, host.id, now - MISSED_AFTER, now);
+    const scheduled = queueHead(this.db.one(`SELECT id,due AS ready,seq FROM jobs INDEXED BY job_queue
+      WHERE project=? AND state='queued' AND due BETWEEN ? AND ? ORDER BY due,seq LIMIT 1`, host.id, now - MISSED_AFTER, now));
     if (!immediate) return scheduled;
     if (!scheduled) return immediate;
     return immediate.ready < scheduled.ready ||
@@ -408,32 +542,39 @@ class TeamStore extends Projects {
   // Called synchronously on the host's acknowledgement of an offer. The caller
   // forwards the payload in the same turn, without yielding between authorization
   // and handoff. Nothing identifying the conversation is in the offer.
+  /** @param {Host} host @param {string} jobId @param {Dispatch} [outcome] */
   dispatch(host, jobId, outcome = {}) {
     return this.db.write(() => {
       if (!this.validHost(host)) return null;
-      const job = this.db.one("SELECT * FROM jobs WHERE project=? AND id=? AND state='queued'", host.id, jobId);
+      const queued = this.db.one(`SELECT member,member_rev,approver,approver_rev,project,project_rev,thread,due,prompt
+        FROM jobs WHERE project=? AND id=? AND state='queued'`, host.id, jobId);
+      if (!queued) return null;
+      const job = dispatchIdentity(queued);
       const now = Date.now();
-      if (!job || (job.due && job.due > now)) return null;
+      if (job.due !== null && job.due > now) return null;
       const expired = overdue(job.due, now);
       if (expired || !live(this.db, job)) {
         const state = expired ? "missed" : "blocked";
         this.db.run("UPDATE jobs SET state=? WHERE id=?", state, jobId);
         this.db.audit(null, state, jobId);
-        outcome.changedJob = { project: job.project, member: job.member, state: job.state };
+        outcome.changedJob = { project: job.project, member: job.member, state: "queued" };
         return null;
       }
       // Pre-upgrade queues may already contain pasted credentials. Keep
       // such a request available for its author to edit or dismiss, and
       // never dispatch it or add it to the shared conversation.
-      if (hasTeamCredential(job.prompt)) {
+      const message = label(queued.prompt);
+      if (hasTeamCredential(message)) {
         this.db.run("UPDATE jobs SET state='failed' WHERE id=?", jobId);
         this.db.audit(null, "private_content", jobId);
-        outcome.changedJob = { project: job.project, member: job.member, state: job.state };
+        outcome.changedJob = { project: job.project, member: job.member, state: "queued" };
         return null;
       }
       if (this.db.one("SELECT 1 FROM jobs WHERE project=? AND state='running'", host.id)) return null;
       const author = this.db.one("SELECT name FROM members WHERE id=?", job.member);
+      /** @type {import("./pi-turn").Run["history"]} */
       const history = [];
+      /** @type {Set<string>} */
       const answered = new Set();
       let size = 0;
       // A dispatched prompt remains visible in the shared transcript even
@@ -447,34 +588,39 @@ class TeamStore extends Projects {
             SELECT 1 FROM messages r WHERE r.job=m.job AND r.role='assistant'
           ) THEN m.body END AS body
         FROM messages m WHERE m.thread=? ORDER BY m.seq DESC LIMIT 24`, job.thread)) {
-        if (row.body === null || hasTeamCredential(row.body)) continue;
-        if (row.role === "assistant") answered.add(row.job);
-        else if (!answered.has(row.job)) continue;
-        const rowBytes = Buffer.byteLength(row.body);
+        if (row.body === null) continue;
+        const body = label(row.body), task = label(row.job);
+        if (hasTeamCredential(body)) continue;
+        const { role } = row;
+        if (role === "assistant") answered.add(task);
+        else if (role !== "user" || !answered.has(task)) continue;
+        const rowBytes = Buffer.byteLength(body);
         if (size + rowBytes > CONTEXT_BYTES) {
-          if (history.length === 0) {
-            history.push({ role: row.role, body: fitContextBody(row.body, CONTEXT_BYTES) });
-          }
+          if (!history.length) history.push({ role, body: fitContextBody(body, CONTEXT_BYTES) });
           break;
         }
         size += rowBytes;
-        history.push({ role: row.role, body: row.body });
+        history.push({ role, body });
       }
       this.db.run("UPDATE jobs SET state='running',dispatched=? WHERE id=?", now, jobId);
       this.db.run("INSERT INTO messages(thread,job,role,author,body,created) VALUES(?,?,'user',?,?,?)",
-        job.thread, jobId, author.name, job.prompt, now);
+        job.thread, jobId, label(author?.name), message, now);
       this.db.run("UPDATE threads SET updated=? WHERE id=?", now, job.thread);
       this.db.audit(job.member, "dispatch", jobId);
       outcome.member = job.member;
-      return { taskId: job.id, threadId: job.thread, message: job.prompt, projectRevision: host.revision, history: history.reverse() };
+      return { taskId: jobId, threadId: job.thread, message, projectRevision: host.revision, history: history.reverse() };
     });
   }
+  /** @param {Host} host @param {string} id */
   running(host, id) {
-    const job = this.db.one(`SELECT id,member,member_rev,approver,approver_rev,project,project_rev,thread,due
+    const row = this.db.one(`SELECT member,member_rev,approver,approver_rev,project,project_rev,thread,due
       FROM jobs WHERE id=? AND project=? AND state='running'`, id, host.id);
-    return job && this.validHost(host) && live(this.db, job) ? job : null;
+    if (!row || !this.validHost(host)) return null;
+    const job = dispatchIdentity(row);
+    return live(this.db, job) ? { id, ...job } : null;
   }
 
+  /** @param {Host} host @param {string} id @param {Completion} result */
   finish(host, id, { state, text: response, stopReason, issue, usage }) {
     check(["done","failed","interrupted"].includes(state));
     check(stopReason === undefined || (state === "done" && stopReason === "length"));

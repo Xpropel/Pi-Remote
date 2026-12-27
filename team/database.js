@@ -219,16 +219,28 @@ class TeamDatabase {
   }
   // The hot path rechecks live grants, credentials and jobs. Cache compiled
   // SQL only. Rows and authority are deliberately never cached here.
-  /** @param {string} sql */
-  statement(sql) {
-    let statement = this.statements.get(sql);
+  /**
+   * Array projections use a separate cache entry. Changing the return
+   * mode of a shared statement would affect the next object query.
+   * @param {string} sql
+   * @param {readonly string[]} [columns]
+   */
+  statement(sql, columns) {
+    const key = columns ? JSON.stringify(columns) + "\0" + sql : sql;
+    let statement = this.statements.get(key);
     if (!statement) {
       if (this.statements.size >= 128) {
         const oldest = this.statements.keys().next();
         if (!oldest.done) this.statements.delete(oldest.value);
       }
       statement = this.db.prepare(sql);
-      this.statements.set(sql, statement);
+      if (columns && typeof statement.setReturnArrays === "function" && typeof statement.columns === "function") {
+        const actual = statement.columns();
+        check(actual.length === columns.length && actual.every((column, i) => column.name === columns[i]),
+          "unavailable", 503);
+        statement.setReturnArrays(true);
+      }
+      this.statements.set(key, statement);
     }
     return statement;
   }
@@ -236,6 +248,15 @@ class TeamDatabase {
   one(sql, ...args) { return this.statement(sql).get(...args); }
   /** @param {string} sql @param {...SqlValue} args */
   all(sql, ...args) { return this.statement(sql).all(...args); }
+  /**
+   * @param {readonly string[]} columns
+   * @param {string} sql
+   * @param {...SqlValue} args
+   * @returns {(import("node:sqlite").SQLOutputValue[] | import("./rows").Row)[]}
+   */
+  projected(columns, sql, ...args) {
+    return this.statement(sql, columns).all(...args);
+  }
   /** @param {string} sql @param {...SqlValue} args */
   iterate(sql, ...args) { return this.statement(sql).iterate(...args); }
   /** @param {string} sql @param {...SqlValue} args */

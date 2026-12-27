@@ -83,6 +83,48 @@ function seed(t, count, busy = false) {
   } finally { db.close(); }
 }
 
+test("incomplete directory rows never turn a missing field into a real account or project status", t => {
+  const setup = seed(t, 1);
+  const db = openTeam(setup.dir);
+  try {
+    const store = new TeamStore(db);
+    const actor = store.session(store.login({ key: setup.first.key }).session);
+    const all = db.all, projected = db.projected;
+    for (const [field, read] of [
+      ["active", () => store.members(actor)],
+      ["activated", () => store.members(actor)],
+      ["enrolled", () => store.devices(actor)],
+      ["approval", () => store.projects(actor)],
+      ["reviews", () => store.projects(actor)],
+    ]) {
+      const member = field === "active" || field === "activated";
+      const broken = t.mock.method(db, member ? "projected" : "all", function (...args) {
+        const rows = (member ? projected : all).apply(this, args);
+        if (rows[0]) delete rows[0][Array.isArray(rows[0]) ? args[0].indexOf(field) : field];
+        return rows;
+      });
+      assert.throws(read, { code: "unavailable", status: 503 }, field);
+      broken.mock.restore();
+      assert.equal(read().items.length, 1);
+    }
+  } finally { db.close(); }
+});
+
+test("context previews preserve complete UTF-8 characters at each byte boundary", () => {
+  const { fitContextBody } = require("../team/jobs");
+  const marker = "\n...[truncated]";
+  const text = "中🙂aé".repeat(128);
+  for (let limit = 0; limit <= 256; limit++) {
+    const suffix = limit <= marker.length ? "" : marker;
+    let expected = "";
+    for (const character of text) {
+      if (Buffer.byteLength(expected + character) > limit - suffix.length) break;
+      expected += character;
+    }
+    assert.equal(fitContextBody(text, limit), expected + suffix, "byte limit " + limit);
+  }
+});
+
 test("bounded project and transcript reads keep prompts private until requested", async t => {
   const seeded = seed(t, 1200, true);
   const { owner, anonymous } = await service(t, seeded);
@@ -1604,9 +1646,9 @@ test("refreshing a full page of older activity checks its continuation without r
     const first = read();
     assert.equal(first.items.length, 40);
     assert(first.page.next);
-    const reads = t.mock.method(db, "all");
+    const reads = t.mock.method(db, "projected");
     assert.deepEqual(read(), first);
-    const [sql, ...args] = reads.mock.calls.at(-1).arguments;
+    const [, sql, ...args] = reads.mock.calls.at(-1).arguments;
     const plan = db.db.prepare("EXPLAIN QUERY PLAN " + sql).all(...args);
     assert(plan.some(row => row.detail.includes("SEARCH a USING INTEGER PRIMARY KEY")));
     assert(!JSON.stringify([...store.auditWindows]).includes(query.q));

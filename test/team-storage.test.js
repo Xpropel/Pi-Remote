@@ -668,6 +668,47 @@ test("a failed v3 upgrade changes no table, then v5 preserves grants, credential
   } finally { clean.close(); }
 });
 
+test("array reads validate SQLite column order without changing cached object queries", t => {
+  const profile = fixture(t);
+  const db = openTeam(profile.dir);
+  cleanup(t, () => db.close());
+  const sql = "SELECT id,name,version FROM team";
+  const row = db.team();
+  assert.deepEqual({ ...db.one(sql) }, row);
+  const object = db.statement(sql);
+  const columns = ["id", "name", "version"];
+  const projected = db.projected(columns, sql);
+  if (typeof object.setReturnArrays === "function" && typeof object.columns === "function") {
+    assert.deepEqual(projected, [[row.id, row.name, row.version]]);
+    assert.throws(() => db.projected(["name", "id", "version"], sql), { code: "unavailable", status: 503 });
+  }
+  assert.equal(db.statement(sql), object);
+  assert.deepEqual({ ...db.all(sql)[0] }, row);
+  assert.deepEqual(db.projected(columns, sql), projected);
+});
+
+test("array and named audit reads agree for nulls, related names, filters and both page directions", t => {
+  const profile = fixture(t);
+  const db = openTeam(profile.dir);
+  cleanup(t, () => db.close());
+  const store = new TeamStore(db);
+  const actor = store.session(store.login({ key: profile.first.key }).session);
+  db.write(() => {
+    for (let n = 0; n < 90; n++) db.audit(n % 2 ? actor.id : null, "login", actor.id, n % 3 ? actor.id : null);
+  });
+  const first = store.auditPage(actor, { q: "Owner" });
+  const second = store.auditPage(actor, { q: "Owner", before: first.page.next });
+  assert(first.page.next && second.page.previous);
+  assert.equal(second.items[0].relatedMember, "Owner");
+  const members = store.members(actor);
+  const all = t.mock.method(db, "projected", (columns, sql, ...args) => db.all(sql, ...args));
+  assert.deepEqual(store.members(actor), members);
+  assert.deepEqual(store.auditPage(actor, { q: "Owner" }), first);
+  assert.deepEqual(store.auditPage(actor, { q: "Owner", before: first.page.next }), second);
+  assert.deepEqual(store.auditPage(actor, { q: "Owner", after: second.page.previous }), first);
+  assert.equal(all.mock.callCount(), 4);
+});
+
 test("idle expiry is read-only and checks pending claims independently of invitation deadlines", t => {
   const setup = fixture(t);
   const db = openTeam(setup.dir);

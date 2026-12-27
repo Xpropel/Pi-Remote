@@ -1,18 +1,31 @@
 "use strict";
-const { Membership, projectInfo, grantedProject } = require("./members");
+const { Membership, projectInfo } = require("./members");
 const { check, exact, requestId, text, opaqueId, digest, secretHash } = require("./access");
 const { page, search } = require("./pages");
-const { id } = require("./protocol/models.mjs");
+const { id, snapshot, thread: threadSchema } = require("./protocol/models.mjs");
+const { integer, label, optionalLabel } = require("./rows");
 const { sharedFiles, snapshotName, snapshotInfo, snapshotChanges, FILE_LIMIT, TOTAL_LIMIT } = require("./shared-files");
 
+/**
+ * @typedef {import("./request.mjs").Actor} Actor
+ * @typedef {import("./request.mjs").Host} Host
+ * @typedef {import("./request.mjs").Effects} Effects
+ * @typedef {import("./rows").Row} Row
+ * @typedef {import("./protocol/models.mjs").Right} Right
+ * @typedef {Pick<Host, "id" | "device" | "name" | "revision">} Registration
+ */
+
 class Projects extends Membership {
+  /** @param {string} issuer @param {Registration | Row} project */
   registration(issuer, project) {
+    const id = label(project.id);
     return {
-      id: project.id, name: project.name, device: project.device,
-      version: this.db.team().version, projectRevision: project.revision,
-      ...this.issueCode(issuer, project.id, "enrollment"),
+      id, name: label(project.name), device: label(project.device),
+      version: this.db.team().version, projectRevision: integer(project.revision),
+      ...this.issueCode(issuer, id, "enrollment"),
     };
   }
+  /** @param {Actor} actor @param {import("./protocol/contract.mjs").Body<"registerProject">} body */
   propose(actor, body) {
     exact(body, ["version","proof","device","name"]);
     return this.db.write(() => {
@@ -28,6 +41,11 @@ class Projects extends Membership {
       return this.registration(actor.id, { id, name, device, revision: 1 });
     });
   }
+  /**
+   * @param {Actor} actor
+   * @param {string} id
+   * @param {import("./protocol/contract.mjs").Body<"renewProject">} body
+   */
   renewProject(actor, id, body) {
     exact(body, ["version","proof","projectRevision"]);
     return this.db.write(() => {
@@ -40,6 +58,12 @@ class Projects extends Membership {
       return this.registration(actor.id, p);
     });
   }
+  /**
+   * @param {Actor} actor
+   * @param {string} id
+   * @param {import("./protocol/contract.mjs").Body<"replaceHost">} body
+   * @param {Effects} [outcome]
+   */
   resetHost(actor, id, body, outcome = {}) {
     exact(body, ["version", "proof", "projectRevision"]);
     return this.db.write(() => {
@@ -53,11 +77,12 @@ class Projects extends Membership {
       this.unbind(id, false, outcome);
       this.bump();
       this.db.audit(actor.id, "reset_host", id);
-      return this.registration(actor.id, { ...p, revision: p.revision + 1 });
+      return this.registration(actor.id, { ...p, revision: integer(p.revision) + 1 });
     });
   }
+  /** @param {string} id @param {boolean} revoke @param {Effects} outcome */
   unbind(id, revoke, outcome) {
-    outcome.revoked = new Set(this.db.all("SELECT member FROM grants WHERE project=?", id).map(g => g.member));
+    outcome.revoked = new Set(this.db.all("SELECT member FROM grants WHERE project=?", id).map(g => label(g.member)));
     check(this.db.run("UPDATE projects SET host_hash=NULL,owner=NULL,active=?,revision=revision+1 WHERE id=? AND active=1",
       revoke ? 0 : 1, id).changes, "missing", 404);
     this.db.run("DELETE FROM invitations WHERE kind=? AND subject=?", "enrollment", id);
@@ -67,6 +92,12 @@ class Projects extends Membership {
     this.db.run(`UPDATE jobs SET state=CASE WHEN state='running' THEN 'interrupted' ELSE 'blocked' END,prompt=''
       WHERE project=? AND state IN ('queued','approval','running')`, id);
   }
+  /**
+   * @param {Actor} actor
+   * @param {string} id
+   * @param {import("./protocol/contract.mjs").Body<"removeProject">} body
+   * @param {Effects} [outcome]
+   */
   removeProject(actor, id, body, outcome = {}) {
     exact(body, ["version","proof","projectRevision"]);
     return this.db.write(() => {
@@ -82,6 +113,12 @@ class Projects extends Membership {
   }
   // Ownership identifies a contact. It never creates a grant, changes a
   // credential, replaces a worker or bypasses the ordinary permission checks.
+  /**
+   * @param {Actor} actor
+   * @param {string} projectId
+   * @param {import("./protocol/contract.mjs").Body<"assignOwner">} body
+   * @param {Effects} [outcome]
+   */
   assignOwner(actor, projectId, body, outcome = {}) {
     exact(body, ["version","proof","projectRevision","ownerId"]);
     return this.db.write(() => {
@@ -91,26 +128,29 @@ class Projects extends Membership {
       this.checkRevision(project, body.projectRevision);
       let owner = null;
       if (body.ownerId !== null) {
-        owner = this.db.one(`SELECT m.id,m.name FROM members m JOIN grants g ON g.member=m.id
+        const row = this.db.one(`SELECT m.id,m.name FROM members m JOIN grants g ON g.member=m.id
           WHERE m.id=? AND m.active=1 AND m.key_hash IS NOT NULL AND g.project=? AND (g.bits&1)=1`, body.ownerId, projectId);
-        check(owner, "invalid_owner", 409);
+        check(row, "invalid_owner", 409);
+        owner = { id: label(row.id), name: label(row.name) };
       }
       if (project.owner !== body.ownerId) {
         this.db.run("UPDATE projects SET owner=? WHERE id=?", body.ownerId, projectId);
         this.bump();
-        this.db.audit(actor.id, owner ? "assign_owner" : "clear_owner", projectId, owner?.id ?? project.owner);
+        this.db.audit(actor.id, owner ? "assign_owner" : "clear_owner", projectId, owner?.id ?? optionalLabel(project.owner));
       } else outcome.unchanged = true;
       return { projectId, owner };
     });
   }
+  /** @param {string} code */
   findRegistration(code) {
     const hash = secretHash("enrollment", this.id, code);
     const p = hash && this.db.one(`SELECT p.*, m.name AS operator FROM invitations i JOIN projects p ON i.subject=p.id
       JOIN members m ON m.id=i.issuer WHERE i.hash=? AND i.kind='enrollment' AND i.expires>?
       AND p.active=1 AND p.host_hash IS NULL AND m.active=1 AND m.role='admin' AND m.key_hash IS NOT NULL`, hash, Date.now());
     check(p, "bad_invite", 401);
-    return { project: projectInfo(p), operator: p.operator };
+    return { project: projectInfo(p), operator: label(p.operator) };
   }
+  /** @param {import("./protocol/contract.mjs").Body<"enrollHost">} body @param {Effects} [outcome] */
   enroll(body, outcome = {}) {
     exact(body, ["code","projectId","approval","files","grantOwner","hostKey"]);
     check(typeof body.approval === "boolean" && typeof body.grantOwner === "boolean");
@@ -119,50 +159,63 @@ class Projects extends Membership {
       check(ticket.subject === body.projectId, "bad_invite", 401);
       const project = this.db.one("SELECT * FROM projects WHERE id=? AND active=1 AND host_hash IS NULL", ticket.subject);
       check(project, "bad_invite", 401);
+      const info = projectInfo(project);
       const files = sharedFiles(body.files);
       // The worker must persist its key locally before committing this code.
       const key = body.hostKey;
       check(secretHash("host", this.id, key), "invalid_host");
       check(!this.db.one("SELECT 1 FROM projects WHERE host_hash=?", digest(key)), "invalid_host");
-      this.db.run("UPDATE projects SET host_hash=?,approval=? WHERE id=?", digest(key), Number(body.approval), project.id);
+      this.db.run("UPDATE projects SET host_hash=?,approval=? WHERE id=?", digest(key), Number(body.approval), info.id);
       for (const file of files) {
-        this.db.run("INSERT INTO files VALUES(?,?,?,?)", opaqueId(), project.id, file.name, file.content);
+        this.db.run("INSERT INTO files VALUES(?,?,?,?)", opaqueId(), info.id, file.name, file.content);
       }
       // A worker can grant only the administrator who requested this
       // registration. The operator cannot nominate a different identity.
       if (body.grantOwner) {
-        this.db.run("INSERT INTO grants VALUES(?,?,127)", ticket.issuer, project.id);
-        this.db.run("UPDATE projects SET owner=? WHERE id=?", ticket.issuer, project.id);
-        this.db.audit(null, "host_grant", project.id, ticket.issuer);
-        this.db.audit(null, "assign_owner", project.id, ticket.issuer);
+        this.db.run("INSERT INTO grants VALUES(?,?,127)", ticket.issuer, info.id);
+        this.db.run("UPDATE projects SET owner=? WHERE id=?", ticket.issuer, info.id);
+        this.db.audit(null, "host_grant", info.id, ticket.issuer);
+        this.db.audit(null, "assign_owner", info.id, ticket.issuer);
         outcome.granted = ticket.issuer;
       }
       this.bump();
-      this.db.audit(null, "enroll", project.id);
-      return { project: { ...projectInfo(project), approval: body.approval } };
+      this.db.audit(null, "enroll", info.id);
+      return { project: { ...info, approval: body.approval } };
     });
   }
+  /** @param {unknown} key */
   host(key) {
     const hash = secretHash("host", this.id, key);
     const p = hash && this.db.one("SELECT * FROM projects WHERE host_hash=? AND active=1", hash);
-    check(p, "bad_key", 401);
+    check(p && hash, "bad_key", 401);
     return { ...projectInfo(p), hash };
   }
+  /** @param {Host} host */
   validHost(host) {
     return !!this.db.one("SELECT 1 FROM projects WHERE id=? AND active=1 AND revision=? AND host_hash=?", host.id, host.revision, host.hash);
   }
+  /** @param {Host} host */
   snapshotRevision(host) {
     // Each published set has a durable audit record in the same transaction.
     // Its server-generated request ID distinguishes even two empty sets
     // separated by a publication. Older databases may lack request IDs.
     const last = this.db.one(`SELECT seq,request_id FROM audit WHERE target=?
       AND action IN ('enroll','publish_files') ORDER BY seq DESC LIMIT 1`, host.id);
-    return last?.request_id ?? digest(JSON.stringify([host.id, host.revision, last?.seq ?? 0])).slice(0, 32);
+    return (last && optionalLabel(last.request_id)) ?? digest(JSON.stringify([host.id, host.revision, last?.seq ?? 0])).slice(0, 32);
   }
+  /** @param {Host} host */
   snapshotRows(host) {
     check(this.validHost(host), "bad_key", 401);
-    return this.db.all("SELECT id,name,content FROM files WHERE project=? ORDER BY name", host.id);
+    return this.db.all("SELECT id,name,content FROM files WHERE project=? ORDER BY name", host.id)
+      .map(row => ({ id: label(row.id), name: label(row.name), content: label(row.content) }));
   }
+  /** @param {string} project */
+  snapshotList(project) {
+    const files = this.db.all("SELECT id,name FROM files WHERE project=? ORDER BY name", project);
+    check(files.every(snapshot.is), "unavailable", 503);
+    return files;
+  }
+  /** @param {Host} host */
   hostSnapshots(host) {
     const rows = this.snapshotRows(host);
     return {
@@ -170,6 +223,11 @@ class Projects extends Membership {
       files: rows.map(row => ({ id: row.id, ...snapshotInfo(row) })),
     };
   }
+  /**
+   * @param {Host} host
+   * @param {import("./protocol/contract.mjs").Body<"publishSnapshots">} body
+   * @param {Effects} [outcome]
+   */
   publishSnapshots(host, body, outcome = {}) {
     exact(body, ["projectRevision", "snapshotRevision", "files"]);
     check(id.is(body.snapshotRevision));
@@ -197,8 +255,7 @@ class Projects extends Membership {
         }
         this.db.audit(null, "publish_files", host.id);
         const content = new Map(files.map(file => [file.name, file.content]));
-        published = this.db.all("SELECT id,name FROM files WHERE project=? ORDER BY name", host.id)
-          .map(file => ({ ...file, content: content.get(file.name) }));
+        published = this.snapshotList(host.id).map(file => ({ ...file, content: label(content.get(file.name)) }));
       }
       return {
         project: projectInfo(host), snapshotRevision: this.snapshotRevision(host), changed: change.changed,
@@ -206,11 +263,17 @@ class Projects extends Membership {
       };
     });
   }
+  /** @param {Actor} actor @param {string} id */
   details(actor, id) {
     const p = this.project(actor, id);
-    const files = p.bits & 8 ? this.db.all("SELECT id,name FROM files WHERE project=? ORDER BY name", id) : [];
-    return { project: { ...grantedProject(p), reviewerAvailable: this.reviewerAvailable(actor, p) }, files };
+    const files = p.bits & 8 ? this.snapshotList(id) : [];
+    return { project: { ...p, reviewerAvailable: this.reviewerAvailable(actor, p) }, files };
   }
+  /**
+   * @param {Actor} actor
+   * @param {string} projectId
+   * @param {import("./protocol/contract.mjs").Query<"threads">} [query]
+   */
   threads(actor, projectId, query = {}) {
     const p = this.project(actor, projectId);
     const filter = search(query, ["t.title"]);
@@ -219,19 +282,29 @@ class Projects extends Membership {
       source: "FROM threads t WHERE t.project=? AND t.deleted IS NULL" + filter.sql,
       args: [projectId, ...filter.args],
     });
-    return { projectId, ...result };
+    const { items } = result;
+    check(items.every(threadSchema.is), "unavailable", 503);
+    return { projectId, page: result.page, items };
   }
+  /** @param {Actor} actor @param {string} project @param {string} id */
   file(actor, project, id) {
     this.project(actor, project, "files");
     const file = this.db.one("SELECT name,content FROM files WHERE id=? AND project=?", id, project);
     check(file, "missing", 404);
-    return { projectId: project, id, ...file };
+    return { projectId: project, id, name: label(file.name), content: label(file.content) };
   }
 
+  /** @param {Row | {revision: number}} project @param {number} expected */
   checkRevision(project, expected) {
     check(Number.isSafeInteger(expected) && expected > 0);
     check(project.revision === expected, "conflict", 409);
   }
+  /**
+   * @param {Actor} actor
+   * @param {string} project
+   * @param {import("./protocol/contract.mjs").Body<"createThread">} body
+   * @param {Effects} [outcome]
+   */
   start(actor, project, body, outcome = {}) {
     exact(body, ["title", "operationId", "projectRevision"]);
     const request = requestId(body.operationId);
@@ -245,7 +318,7 @@ class Projects extends Membership {
         check(prior.deleted == null && prior.project === project && prior.title === title &&
           prior.member_rev === actor.revision && prior.project_rev === current.revision, "conflict", 409);
         outcome.replayed = true;
-        return { projectId: project, id: prior.id, title };
+        return { projectId: project, id: label(prior.id), title };
       }
       const id = opaqueId();
       const now = Date.now();
@@ -256,12 +329,20 @@ class Projects extends Membership {
       return { projectId: project, id, title };
     });
   }
+  /** @param {Actor} actor @param {string} id @param {Right} [action] */
   thread(actor, id, action = "view") {
-    const thread = this.db.one("SELECT * FROM threads WHERE id=? AND deleted IS NULL", id);
-    check(thread, "missing", 404);
+    const row = this.db.one("SELECT project,title FROM threads WHERE id=? AND deleted IS NULL", id);
+    check(row, "missing", 404);
+    const thread = { id, project: label(row.project), title: label(row.title) };
     const project = this.project(actor, thread.project, action);
     return { thread, project };
   }
+  /**
+   * @param {Actor} actor
+   * @param {string} id
+   * @param {import("./protocol/contract.mjs").Body<"deleteThread">} body
+   * @param {Effects} [outcome]
+   */
   removeThread(actor, id, body, outcome = {}) {
     exact(body, ["proof", "projectRevision", "operationId"]);
     const request = requestId(body.operationId);
@@ -271,7 +352,7 @@ class Projects extends Membership {
         JOIN threads t ON t.id=r.thread WHERE r.member=? AND r.request=?`, actor.id, request);
       if (prior) {
         check(prior.thread === id, "conflict", 409);
-        const project = this.project(actor, prior.project, "delete");
+        const project = this.project(actor, label(prior.project), "delete");
         this.checkRevision(project, body.projectRevision);
         check(prior.member_rev === actor.revision && prior.project_rev === project.revision, "conflict", 409);
         outcome.replayed = true;
@@ -280,8 +361,9 @@ class Projects extends Membership {
       const { project } = this.thread(actor, id, "delete");
       this.checkRevision(project, body.projectRevision);
       outcome.project = project.id;
-      outcome.affected = this.db.all(`SELECT DISTINCT member,state FROM jobs WHERE thread=?
+      const affected = this.db.all(`SELECT DISTINCT member,state FROM jobs WHERE thread=?
         AND state IN ('queued','approval','running','interrupted','failed','rejected','missed')`, id);
+      outcome.affected = affected.map(row => ({ member: label(row.member), state: label(row.state) }));
       this.db.run("UPDATE threads SET deleted=?,title='' WHERE id=?", Date.now(), id);
       this.db.run("DELETE FROM messages WHERE thread=?", id);
       this.db.run("UPDATE jobs SET state='deleted',prompt='',rejection_reason=NULL WHERE thread=?", id);
