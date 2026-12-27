@@ -182,10 +182,12 @@ describe("M-6: editing draft is invalidated once item leaves pending", () => {
 describe("source contract: M-2 wiring and M-6 row behavior", () => {
   const composer = code(read("ui/src/pi/containers/ComposerContainer.tsx"))
 
-  test("change counts use incremental cache (no full-history diff every batch)", () => {
-    assert.match(composer, /const \[changesCache\] = useState\(createChangesCache\)/)
-    assert.match(composer, /const changes = useMemo\(\(\) => changesOfSessionCached\(items, changesCache\), \[items, changesCache\]\)/)
-    assert.doesNotMatch(composer, /changesOfSession\(items\)/)
+  test("only the visible change counters derive edits, never the message composer", () => {
+    const pane = code(read("ui/src/pi/containers/PaneContainer.tsx"))
+    const phone = code(read("ui/src/pi/containers/PhoneApp.tsx"))
+    assert.doesNotMatch(composer, /changesOfSession|createChangesCache/)
+    assert.match(pane, /changesOfSessionCached\(items, changesCache\)/)
+    assert.match(phone, /items && changesOfSessionCached\(items, changesCache\)/)
   })
 
   test("@ candidates scan history only when draft contains @ (no full scan per streaming frame)", () => {

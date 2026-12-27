@@ -3735,6 +3735,9 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
     if (!roomId) return
     void cancelOutboxEntry(roomId, cid)
   }, [cancelOutboxEntry])
+  // Keep the empty room bucket stable across streaming text updates.
+  const schedules = useMemo(() => roomId && !lazySession ? (schedulesByRoom[roomId] ?? []) : [],
+    [schedulesByRoom, roomId, lazySession])
   const outbox = useMemo(() => {
     const selected = lazySession ?? rooms.find(room => room.id === roomId && roomDeviceId(room) === selectedDeviceId)
     const target = roomTarget(selected, relayId)
@@ -4761,7 +4764,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
     inbox: previewInbox,
     dismissInbox,
     /** Schedules (D-§3): active room list / full bucketed map / create and cancel (relay-local commands). */
-    schedules: roomId && !lazySession ? (schedulesByRoom[roomId] ?? []) : [],
+    schedules,
     schedulesByRoom,
     createSchedule,
     cancelSchedule,

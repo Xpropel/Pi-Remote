@@ -35,7 +35,6 @@ import { hapticImpact, hapticSelection, hapticWarning } from "@/platform/haptics
 import { useSettingsEffectiveBool } from "@/pi/settings/pages/settingsWriteHooks"
 import { rememberMobileSettingsPage, rememberSettingsPage } from "@/pi/settings/rememberPage"
 import { useTranscriptStick } from "@/pi/hooks/useTranscriptStick"
-import { changesOfSessionCached, createChangesCache } from "@/components/pi/composer/sessionChanges"
 import { mentionPathsIn } from "@/components/pi/composer/mentionInline"
 import { sharedSendNowLock } from "@/components/pi/composer/queueGuard"
 import { composerTriggerOf, slashMenuGroups } from "@/pi/model/composerInput"
@@ -46,7 +45,7 @@ import { SLASH_BUILTINS_COPY } from "@/pi/model/slashBuiltins"
 import { slashBrowseGroupsOf, slashBuiltinRows, slashResourceOf } from "@/pi/model/slashMenu"
 import { toolWeightOf } from "@/pi/model/toolWeight"
 import { subagentsOf } from "@/pi/model/transcriptView"
-import { queueSectionsOf, queueSummary, trayItemsOf, type PiQueueSection, type PiTrayInput } from "@/pi/model/tray"
+import { queueSectionsOf, queueSummary, trayItemsOf, type PiQueueSection } from "@/pi/model/tray"
 import { compactionNumbersOf, compactionResultText } from "@/relay/compactionResult"
 import { normalizeSendImageMime, toolDisplayState } from "@/relay/transcript"
 import { contextReadout } from "@/relay/contextUsage"
@@ -244,7 +243,7 @@ function deviceOf(relay: Relay): { name: string; online: boolean; platform?: str
 }
 
 /** Three queue panel sections → PiQueuePanel remote / host / outbox */
-function queuePanelData(relay: Relay, sections: PiQueueSection[]) {
+function queuePanelData(sections: PiQueueSection[]) {
   const local = sections.find((s) => s.kind === "local")
   const host: { steering: CHostMessage[]; followUp: CHostMessage[] } = { steering: [], followUp: [] }
   for (const item of local?.kind === "local" ? local.items : []) {
@@ -260,7 +259,7 @@ function queuePanelData(relay: Relay, sections: PiQueueSection[]) {
           items: outboxSection.items,
         }
       : null
-  return { remote: relay.remoteQueue, host, outbox }
+  return { host, outbox }
 }
 
 /** Queue actions shared by the desktop tray and phone sheet. */
@@ -270,8 +269,19 @@ function useQueue(relay: Relay) {
   const editor = useQueueEditor(relay)
   const linkOk = relay.authed && relay.browserOnline
   const deviceOnline = deviceOf(relay)?.online ?? true
-  const sections = queueSectionsOf(relay.remoteQueue.items, relay.queue, relay.outbox, linkOk, deviceOnline)
-  const data = queuePanelData(relay, sections)
+  const { remoteQueue, queue, outbox, schedules } = relay
+  // A streamed text delta does not change either queue. Retain the
+  // displayed rows, but always bind edit and send actions to this render.
+  const data = useMemo(() => {
+    const sections = queueSectionsOf(remoteQueue.items, queue, outbox, linkOk, deviceOnline)
+    const panel = queuePanelData(sections)
+    const armed = schedules.filter(s => s.state === "armed").length
+    const held = schedules.filter(s => s.state === "held").length
+    const review = (panel.outbox?.items.filter(item => item.status === "failed").length ?? 0) + held
+    const count = remoteQueue.items.filter(i => i.status === "pending").length +
+      queue.steering.length + queue.followUp.length + (panel.outbox?.items.length ?? 0) + armed + held
+    return { ...panel, remote: remoteQueue, count, armed, review }
+  }, [remoteQueue, queue, outbox, schedules, linkOk, deviceOnline])
   const fail = (error: unknown) => relay.notify(commandErrorText(error, t("Queue operation failed")), "bad")
   // Per-id in-flight lock for "Send now" (UI perf M-6): rapid clicks send only one frame until previous resolves/fails.
   // F4: the in-transcript queued-bubble actions share this same lock instance.
@@ -288,12 +298,6 @@ function useQueue(relay: Relay) {
       ? (input: ScheduleCreateInput) => relay.createSchedule(input, relay.roomId)
       : undefined,
     scheduleSegment: (relay.sendMode === "follow_up" ? "follow_up" : "steer") as "steer" | "follow_up",
-    count:
-      relay.remoteQueue.items.filter((i) => i.status === "pending").length +
-      relay.queue.steering.length +
-      relay.queue.followUp.length +
-      (data.outbox?.items.length ?? 0) +
-      relay.schedules.filter((s) => s.state === "armed" || s.state === "held").length,
     ...editor,
     onAction: (id: string, action: "send-now" | "edit" | "cancel") => {
       if (action === "cancel") void relay.queueCancel(id).catch(fail)
@@ -785,9 +789,6 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
 
   /* ---------- tray ---------- */
   const items = relay.transcript.items
-  // Change count (keeps incremental cache contract; change stats are directly accessible in top floating bar)
-  const [changesCache] = useState(createChangesCache)
-  const changes = useMemo(() => changesOfSessionCached(items, changesCache), [items, changesCache])
   const liveOnline = linkOk && (device?.online ?? true)
   const liveKey = relay.transcript.liveKey
   const { agentState, busy } = relay
@@ -804,36 +805,30 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
   const menuId = ui.menu?.id
   const sheetId = ui.sheet?.id
   useQueueEditRequest(!phone && menuId === C_IDS.queue ? ui.menu?.arg : undefined, queue, () => act.openMenu({ id: C_IDS.queue }))
-  const armedScheduleCount = queue.schedules.filter((s) => s.state === "armed").length
-  const hasQueuePanelItems = queue.count > 0 || armedScheduleCount > 0 || Boolean(queue.editing)
-  const trayInput: PiTrayInput & { scheduled?: typeof queue.schedules } = {
-    taskProgress: relay.taskProgress,
-    taskList: liveOnline ? relay.taskList : [],
-    subagents: liveOnline && relay.busy ? activeSubagents : 0,
-    remoteQueue: relay.remoteQueue.items,
-    localQueue: relay.queue,
-    outbox: relay.outbox,
-    terminals: liveOnline ? relay.terminalItems : [],
-    changes,
-    scheduled: queue.schedules,
+  const hasQueuePanelItems = queue.count > 0 || Boolean(queue.editing)
+  const { taskProgress, taskList, remoteQueue, queue: localQueue, outbox, terminalItems, schedules } = relay
+  const deviceOnline = device?.online ?? true
+  const subagents = liveOnline && busy ? activeSubagents : 0
+  const pills = useMemo(() => trayItemsOf({
+    taskProgress,
+    taskList: liveOnline ? taskList : [],
+    subagents,
+    remoteQueue: remoteQueue.items,
+    localQueue,
+    outbox,
+    terminals: liveOnline ? terminalItems : [],
+    scheduled: schedules,
     linkOk,
-    deviceOnline: device?.online ?? true,
-  }
-  const tray: PiTrayItem[] = trayItemsOf(trayInput).map((item) => {
+    deviceOnline,
+  }), [taskProgress, taskList, liveOnline, subagents, remoteQueue, localQueue, outbox, terminalItems, schedules, linkOk, deviceOnline])
+  const tray: PiTrayItem[] = pills.map(item => {
     const active =
       item.kind === "tasks"
-        ? phone
-          ? sheetId === PI_UI_IDS.tasks
-          : menuId === PI_UI_IDS.tasks
+        ? (phone ? sheetId : menuId) === PI_UI_IDS.tasks
         : item.kind === "queue"
-          ? phone
-            ? sheetId === C_IDS.queue
-            : menuId === C_IDS.queue
-          : item.kind === "subagents"
-            ? false
-            : !phone && ui.pane === item.kind
-    const shown = item.kind === "changes" ? { ...item, label: "Changes" } : item
-    return active ? { ...shown, active: true } : shown
+          ? (phone ? sheetId : menuId) === C_IDS.queue
+          : item.kind === "terminal" && !phone && ui.pane === "terminal"
+    return active ? { ...item, active: true } : item
   })
   const hasTasksPill = tray.some((item) => item.kind === "tasks")
   useEffect(() => {
@@ -1378,8 +1373,7 @@ export function ComposerSheets(p: PiContainerProps) {
   const now = useNow(sheetId === C_IDS.queue ? 1000 : 0)
   const isStatic = usePiStatic()
   const modelData = useModelData(relay, sheetId === C_IDS.model)
-  const armedScheduleCount = queue.schedules.filter((s) => s.state === "armed").length
-  const hasQueuePanelItems = queue.count > 0 || armedScheduleCount > 0 || Boolean(queue.editing)
+  const hasQueuePanelItems = queue.count > 0 || Boolean(queue.editing)
   useEffect(() => {
     if (hasQueuePanelItems || isStatic) return
     if (sheetId === C_IDS.queue) act.closeSheet()
@@ -1444,7 +1438,7 @@ export function ComposerSheets(p: PiContainerProps) {
     sheet = (
       <PiSheet
         title={t("Queue")}
-        subtitle={queueSummary(queue.count, (queue.outbox?.items.filter(item => item.status === "failed").length ?? 0) + queue.schedules.filter(s => s.state === "held").length, armedScheduleCount) || undefined}
+        subtitle={queueSummary(queue.count, queue.review, queue.armed) || undefined}
         size="half"
         bodyClassName="px-4"
         onOpenChange={onOpenChange}
