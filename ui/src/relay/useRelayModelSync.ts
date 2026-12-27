@@ -34,7 +34,7 @@ export interface UseRelayModelSyncDeps {
   lazyPendingModelRef: MutableRefObject<LazyPendingModel | null>
   lazyCatalogRef: MutableRefObject<{ deviceId: string; items: LazyCatalogItem[] } | null>
   archivesRef: MutableRefObject<Map<string, ArchiveSession>>
-  archiveTick: number
+  archiveIndex: ReadonlyMap<string, ArchiveSession>
   sessionsByDevice: Record<string, SessionEntry[]>
   library: SessionLibrary
   profiles: ComputerProfiles
@@ -68,7 +68,7 @@ export function useRelayModelSync(deps: UseRelayModelSyncDeps) {
     lazyPendingModelRef,
     lazyCatalogRef,
     archivesRef,
-    archiveTick,
+    archiveIndex,
     sessionsByDevice,
     library,
     profiles,
@@ -261,7 +261,7 @@ export function useRelayModelSync(deps: UseRelayModelSyncDeps) {
       if (lazyCatalogRef.current && !live.has(lazyCatalogRef.current.deviceId)) lazyCatalogRef.current = null
     }
     hydrateActiveSessionModel()
-  }, [archiveTick, sessionsByDevice, lazySession, roomId, authed, devices, hydrateActiveSessionModel, lazyCatalogRef])
+  }, [archiveIndex, sessionsByDevice, lazySession, roomId, authed, devices, hydrateActiveSessionModel, lazyCatalogRef])
 
   useEffect(() => models.observe(deviceId => {
     deviceModelsInFlightRef.current.delete(deviceId)

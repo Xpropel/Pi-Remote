@@ -68,7 +68,9 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
   const lazy = relay.lazySession && relay.lazySession.id === roomId ? relay.lazySession : null
 
   // Unloaded session (session-archived): local archive pushed from device; shows only the first message card if absent
-  const archive = lazy && liveItems.length === 0 ? relay.sessionArchive(lazy.id) : null
+  const previewId = liveItems.length === 0 ? lazy?.id : undefined
+  const sessionArchive = relay.sessionArchive
+  const archive = useMemo(() => previewId ? sessionArchive(previewId) : null, [previewId, sessionArchive])
   const lazyFirst = lazy && !archive && lazy.firstMessage ? lazy.firstMessage : null
   const lazyId = lazy?.id ?? null
   const fallbackItems = useMemo<Item[]>(
@@ -119,15 +121,8 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
   // Append unsent messages from page outbox at stream tail (P5.6, §1.12: gray "Waiting to reconnect" under card; replaced by same-cid bubble on replay)
   const outbox = relay.outbox
   const outboxItems = useMemo(() => outboxItemsOf(outbox, liveItems), [outbox, liveItems])
-  // Unchanged items return the same object reference. Entire derivation is memoized by input identity (UI perf M-1):
-  // 1s clock ticks leave transcript untouched and must not remap tens of thousands of items (`source` also feeds itemsRef, so list its three inputs directly).
-  const piItems = useMemo(
-    () => piItemsOf(liveItems.length > 0 ? liveItems : (archiveItems ?? fallbackItems), observed),
-    // archiveItems comes from relay.sessionArchive() (external store map), so React Compiler treats it as mutable and skips optimizing this component;
-    // this memo is purely identity-based with unchanged runtime semantics, so suppress safely
-    // eslint-disable-next-line react/preserve-manual-memoization
-    [liveItems, archiveItems, fallbackItems, observed],
-  )
+  // Clock ticks and updates to an inactive source must not remap a long history.
+  const piItems = useMemo(() => piItemsOf(source, observed), [source, observed])
   const items = useMemo(() => (outboxItems.length > 0 ? [...piItems, ...outboxItems] : piItems), [piItems, outboxItems])
 
   // F4: mark the bubbles that are remote-queue entries still waiting to be

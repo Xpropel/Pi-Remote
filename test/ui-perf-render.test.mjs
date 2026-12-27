@@ -78,7 +78,12 @@ describe("medium-1: source contracts (message-level memo + container derived cac
 
   test("container derives piItems / items via useMemo and stabilizes openImage via useCallback", () => {
     assert.match(container, /const piItems = useMemo\(/)
-    assert.match(container, /\[liveItems, archiveItems, fallbackItems, observed\]/)
+    assert.match(container, /const source = liveItems\.length > 0 \? liveItems : \(archiveItems \?\? fallbackItems\)/)
+    assert.match(container, /useMemo\(\(\) => piItemsOf\(source, observed\), \[source, observed\]\)/)
+    assert.match(container, /\[previewId, sessionArchive\]/)
+    const relay = code(read("ui/src/relay/useRelay.ts"))
+    assert.match(relay, /useMemo\(\(\) => archiveView\(activeArchive\), \[activeArchive\]\)/)
+    assert.match(relay, /if \(sessionId === previewSessionId\) return activeArchiveView/)
     assert.match(container, /const items = useMemo\(\(\) => \(outboxItems\.length > 0 \? \[\.\.\.piItems, \.\.\.outboxItems\] : piItems\), \[piItems, outboxItems\]\)/)
     assert.match(container, /const openImage = useCallback<PiOpenImage>\(/)
   })

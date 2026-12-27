@@ -14,7 +14,7 @@ import { CommandChannel, payloadLimitMessage, type CodedError } from "./commands
 import { clearHidden, readDeletedSessions, withoutDeletedRooms } from "./deletedSessions"
 import { composerFactsOf } from "./composerFacts"
 import { sessionTitleOf } from "./titleText"
-import { archiveView, rememberSessionArchive, touchSessionArchive, type ArchiveSession } from "./sessionArchive"
+import { archiveView, rememberSessionArchive, selectedArchiveSession, touchSessionArchive, type ArchiveSession } from "./sessionArchive"
 import { archiveKeysOf, removalTargetOf, withoutRemovedRooms, type SessionRemoved } from "./sessionRemoved"
 import {
   COPY,
@@ -317,7 +317,9 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
   const ackSettledGenRef = useRef(0)
   const roomKeyCacheRef = useRef(new RoomKeyCache())
   const archivesRef = useRef(new Map<string, ArchiveSession>())
-  const [archiveTick, setArchiveTick] = useState(0)
+  // Publish a shallow snapshot of the bounded LRU only on writes. Rendering
+  // reads immutable entries without mutating recency or copying messages.
+  const [archiveIndex, setArchiveIndex] = useState<ReadonlyMap<string, ArchiveSession>>(() => new Map())
   const [authed, setAuthed] = useState(false)
   const [status, setStatus] = useState(t("Not connected"))
   /** This token has connected before: later disconnects count as "reconnecting" (show offline banner instead of initial loader) */
@@ -991,7 +993,7 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
   const storePreview = useCallback((deviceId: string, session: ArchiveSession) => {
     const clearedAt = lazySessionRef.current?.clearedAt
     rememberSessionArchive(archivesRef.current, `${deviceId}\n${session.id}`, { ...session, clearedAt })
-    setArchiveTick(n => n + 1)
+    setArchiveIndex(new Map(archivesRef.current))
   }, [])
   const { preview, previewStatus, retrySessionPreview } = useSessionPreview(
     dataClient, library, wsRef, authed, server, lazySession, lazySessionRef, decryptArchive, storePreview,
@@ -1057,7 +1059,7 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
     rememberModel, applyThinkingEvent, applyModelSelectEvent, applySnapshotModel, applyCommandModelResult,
   } = useRelayModelSync({
     authed, authedRef, devices, devicesRef, roomsRef, roomId, roomRef, selectedDeviceRef,
-    lazySession, lazySessionRef, lazyPendingModelRef, lazyCatalogRef, archivesRef, archiveTick,
+    lazySession, lazySessionRef, lazyPendingModelRef, lazyCatalogRef, archivesRef, archiveIndex,
     sessionsByDevice, library, profiles, thinkingLevelRef, setModel, setModelMeta, setThinkingLevel, models,
   })
 
@@ -2013,7 +2015,7 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
         for (const key of archivesRef.current.keys()) {
           if (retired.has(key.slice(0, key.indexOf("\n")))) archivesRef.current.delete(key)
         }
-        setArchiveTick(n => n + 1)
+        setArchiveIndex(new Map(archivesRef.current))
         const ciphertexts = new Set<string>()
         for (const room of roomsRef.current) {
           if (!expired.has(room.id)) continue
@@ -2256,7 +2258,7 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
     function discardPreviews(removed: SessionRemoved) {
       preview.forget(removed.deviceId, removed.ids)
       for (const key of archiveKeysOf(removed.deviceId, removed.ids)) archivesRef.current.delete(key)
-      setArchiveTick(n => n + 1)
+      setArchiveIndex(new Map(archivesRef.current))
     }
 
     // Broadcasts and verified answers to sessions.check have exactly the
@@ -2335,7 +2337,7 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
       }).map(([id]) => id)
       if (obsolete.length) {
         for (const key of archiveKeysOf(deviceId, obsolete)) archivesRef.current.delete(key)
-        setArchiveTick(n => n + 1)
+        setArchiveIndex(new Map(archivesRef.current))
       }
       const lazy = lazySessionRef.current
       const active = lazy?.id || roomRef.current
@@ -2484,7 +2486,7 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
               channel.dispose(t("Connection closed"))
               clearRoom()
               archivesRef.current.clear()
-              setArchiveTick(n => n + 1)
+              setArchiveIndex(new Map(archivesRef.current))
             }
             library.reset()
           }
@@ -3003,7 +3005,7 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
         dispatch({ type: "reset" })
       } else library.reset()
       archivesRef.current.clear()
-      setArchiveTick(n => n + 1)
+      setArchiveIndex(new Map(archivesRef.current))
       authedRef.current = false
       setAuthed(false)
       setEverConnected(false)
@@ -3355,7 +3357,7 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
     setDraft("")
     // Session archive cache / draft baseline belong to this login: clear on logout (UI relay M-4)
     archivesRef.current.clear()
-    setArchiveTick((n) => n + 1)
+    setArchiveIndex(new Map(archivesRef.current))
     clearTabDrafts()
     clearDraftImages()
     resetDraftBaseline()
@@ -4638,6 +4640,22 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
     () => resolveLazySessionWithCache(lazySession, sessionsByDevice),
     [lazySession, sessionsByDevice],
   )
+  const activeArchive = selectedArchiveSession(archiveIndex, resolvedLazySession, previewStatus)
+  const activeArchiveView = useMemo(() => archiveView(activeArchive), [activeArchive])
+  const previewDeviceId = resolvedLazySession?.deviceId
+  const previewSessionId = resolvedLazySession?.id
+  useEffect(() => {
+    if (!activeArchive || !previewDeviceId) return
+    const key = `${previewDeviceId}\n${activeArchive.id}`
+    if (archivesRef.current.get(key) === activeArchive) touchSessionArchive(archivesRef.current, key)
+  }, [activeArchive, previewDeviceId, archiveIndex])
+
+  const sessionArchive = useCallback((sessionId: string) => {
+    if (!sessionId) return null
+    if (sessionId === previewSessionId) return activeArchiveView
+    return selectedDeviceId ? archiveView(archiveIndex.get(`${selectedDeviceId}\n${sessionId}`)) : null
+  }, [previewSessionId, activeArchiveView, archiveIndex, selectedDeviceId])
+
   // Keep the original selection and the tab's reload record in sync with
   // renames and moves. Generations keep a removed file separate from its replacement.
   useEffect(() => {
@@ -4751,15 +4769,7 @@ export function useRelay(landing?: RelayLanding, phoneEntry?: { deviceId?: strin
     previewStatus,
     retrySessionPreview,
     /** Local archive text for unloaded sessions. Pushed by attach after device connects. */
-    sessionArchive: (sessionId: string) => {
-      if (archiveTick < 0) return null
-      const selected = resolvedLazySession?.id === sessionId ? resolvedLazySession : null
-      const deviceId = selected?.deviceId ?? selectedDeviceRef.current
-      if (!deviceId || !sessionId || (selected && previewStatus?.state === "unavailable" &&
-          ["not_found", "crypto_required", "invalid_response", "access_changed", "session_outside_root"].includes(previewStatus.code || ""))) return null
-      // touch: reading bumps LRU position so the currently viewed archive is not evicted.
-      return archiveView(touchSessionArchive(archivesRef.current, `${deviceId}\n${sessionId}`))
-    },
+    sessionArchive,
     lazySend,
     roomId,
     /** P9 B: active session purged with no sibling session -> container opens new-session page (one-shot signal). */

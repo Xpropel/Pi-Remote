@@ -89,6 +89,21 @@ export function archiveToItems(messages: ArchiveMessage[]): Item[] {
   return items
 }
 
+/** Select only the authorized generation. A temporary transport failure can
+ * retain an existing preview, but a revoked or replaced file cannot. */
+export function selectedArchiveSession(
+  snapshot: ReadonlyMap<string, ArchiveSession>,
+  target: { deviceId: string; id: string; clearedAt?: number } | null,
+  status: { state: string; code?: string } | null,
+): ArchiveSession | undefined {
+  if (!target?.deviceId || !target.id) return
+  if (status?.state === "unavailable" &&
+    ["not_found", "crypto_required", "invalid_response", "access_changed", "session_outside_root"].includes(status.code || "")) return
+  const session = snapshot.get(`${target.deviceId}\n${target.id}`)
+  if (session?.id !== target.id || (session.clearedAt ?? 0) !== (target.clearedAt ?? 0)) return
+  return session
+}
+
 export function archiveView(session: ArchiveSession | undefined): SessionArchiveView | null {
   if (!session || !Array.isArray(session.messages)) return null
   const items = archiveToItems(session.messages)

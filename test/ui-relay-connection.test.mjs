@@ -13,6 +13,7 @@ import { emptyRoomTurnTracker, roomTurnEndsOf, seedRoomTurnEnds } from "../ui/sr
 import {
   SESSION_ARCHIVE_MAX_ENTRIES,
   rememberSessionArchive,
+  selectedArchiveSession,
   touchSessionArchive,
 } from "../ui/src/relay/sessionArchive.ts"
 import { isViaTunnelHostname, TUNNEL_COPY } from "../ui/src/relay/devices.ts"
@@ -215,6 +216,27 @@ test("session archive LRU cache: evicts oldest, touch refreshes position, overwr
   rememberSessionArchive(map, "dev\\ns9", archiveOf("s9"), 0)
   assert.equal(map.size, 1)
   assert.equal(map.has("dev\\ns9"), true)
+})
+
+test("archive reads keep one immutable selection across unrelated updates and reject retired versions", () => {
+  const a = { ...archiveOf("same"), clearedAt: 8 }
+  const b = { ...archiveOf("same"), clearedAt: 8 }
+  const index = new Map([["a\nsame", a], ["b\nsame", b]])
+  const target = { id: "same", deviceId: "a", clearedAt: 8 }
+  assert.equal(selectedArchiveSession(index, target, null), a)
+  const next = new Map(index)
+  next.set("c\nother", archiveOf("other"))
+  assert.equal(selectedArchiveSession(next, target, { state: "loading" }), a)
+  assert.equal(selectedArchiveSession(next, { ...target, deviceId: "b" }, null), b)
+  assert.equal(selectedArchiveSession(next, { ...target, clearedAt: 9 }, null), undefined)
+  assert.equal(selectedArchiveSession(next, null, null), undefined)
+  assert.equal(selectedArchiveSession(next, target, { state: "unavailable", code: "device_offline" }), a)
+  for (const code of ["not_found", "crypto_required", "invalid_response", "access_changed", "session_outside_root"]) {
+    assert.equal(selectedArchiveSession(next, target, { state: "unavailable", code }), undefined)
+  }
+  assert.deepEqual([...next.keys()], ["a\nsame", "b\nsame", "c\nother"])
+  next.clear()
+  assert.equal(selectedArchiveSession(next, target, null), undefined)
 })
 
 test("wiring: session_archive uses LRU/touch/clear; branch reads invalidated on snapshot/room change", () => {
