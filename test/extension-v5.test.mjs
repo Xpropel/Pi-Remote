@@ -1583,6 +1583,54 @@ test("abort barrier belongs to its original session and never clears a later roo
   } finally { quiet(bridge); }
 });
 
+test("a stop response during a manager handoff cannot replace the new editor's draft", async () => {
+  const { bridge, sent } = wired();
+  try {
+    bridge.watchDelivery("waiting", "stop-handoff");
+    bridge.noteQueuedInput({ text: "waiting", streamingBehavior: "steer" });
+    const { editor, sets } = armAbortEditor(bridge, { before: "draft", after: "waiting\n\ndraft" });
+    let active = bridge.roomId;
+    bridge.ctx.sessionManager = { getSessionId: () => active };
+    const abort = bridge.ctx.abort;
+    const gate = Promise.withResolvers();
+    bridge.ctx.abort = () => { abort(); return gate.promise; };
+    const stopped = bridge.cmdAbort();
+    active = "other";
+    gate.resolve();
+    await assert.rejects(stopped, { code: "session_switched" });
+    assert.deepEqual(sets, []);
+    assert.equal(editor.text, "waiting\n\ndraft");
+    assert.equal(events(sent, "remote_message_failed").length, 0);
+  } finally { quiet(bridge); }
+});
+
+test("an old interrupt wait is retired by a room switch and cannot unlock the next room's interrupt", async () => {
+  const { bridge, delivered, setIdle } = wiredBusy();
+  const old = Promise.withResolvers(), current = Promise.withResolvers();
+  try {
+    const first = await bridge.cmdSendLike("steer", { message: "first", cid: "first" });
+    bridge.ctx.abort = () => old.promise;
+    let verdict;
+    const firstSend = bridge.cmdQueueSend({ id: first.queueId }).catch(e => { verdict = e.code; });
+    assert.equal(bridge.remoteQueueInterrupting, true);
+    bridge.bindSession({ ...bridge.ctx, sessionManager: { sessionId: "other" }, abort: () => current.promise });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(bridge.remoteQueueInterrupting, false);
+    assert.equal(verdict, "session_switched");
+    const next = await bridge.cmdSendLike("steer", { message: "next", cid: "next" });
+    const nextSend = bridge.cmdQueueSend({ id: next.queueId });
+    old.resolve();
+    await firstSend;
+    assert.equal(bridge.remoteQueueInterrupting, true);
+    assert.equal(delivered.length, 0);
+    setIdle(true);
+    current.resolve();
+    assert.equal((await nextSend).ok, true);
+    assert.equal(bridge.remoteQueueInterrupting, false);
+    assert.deepEqual(delivered.map(item => item.content), ["next"]);
+  } finally { old.resolve(); current.resolve(); quiet(bridge); }
+});
+
 test("abort barrier prevents concurrent injection and reports a host that never became idle", async t=>{
   t.mock.timers.enable({apis:["Date","setTimeout"]});
   const {bridge,delivered}=wiredBusy();

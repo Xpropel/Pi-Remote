@@ -567,21 +567,28 @@ export async function bridgeCmdQueueSend(bridge: any, args: any) {
     if (!bridge.ctx || typeof bridge.ctx.abort !== "function") {
       throw new RemoteError("unsupported", "Interrupt is not supported in the current context; cannot send immediately");
     }
-    bridge.remoteQueueInterrupting = true;
+    // A session switch can retire this wait before Pi resolves abort().
+    // The old waiter must never clear a later room's interrupt.
+    let retire!: () => void;
+    const retired = new Promise<void>(resolve => { retire = resolve; });
+    bridge.retireQueueInterrupt = retire;
     try {
       bridge.noteTurnStopped("remote");
       const r = bridge.ctx.abort();
-      if (r && typeof r.then === "function") await r;
+      if (r && typeof r.then === "function") await Promise.race([r, retired]);
       const t0 = Date.now();
-      let idle = false;
-      while (Date.now() - t0 < 10000) {
+      while (bridge.retireQueueInterrupt === retire && item.status === "pending" && !item.canceled &&
+          bridge.remoteQueue.includes(item) && !queuedSessionError(bridge, item)) {
+        if (Date.now() - t0 >= 10000) {
+          throw new RemoteError("busy", "Interrupting the current operation timed out; the message is still pending. Please try again later.");
+        }
+        let idle;
         try { idle = typeof bridge.ctx.isIdle === "function" ? bridge.ctx.isIdle() : true; } catch { idle = true; }
         if (idle) break;
         await new Promise((res) => setTimeout(res, 150));
       }
-      if (!idle) throw new RemoteError("busy", "Interrupting the current operation timed out; the message is still pending. Please try again later.");
     } finally {
-      bridge.remoteQueueInterrupting = false;
+      if (bridge.retireQueueInterrupt === retire) bridge.retireQueueInterrupt = null;
     }
   }
   // During the abort wait, the item may have been canceled (queue_cancel jumps the queue) or failed by stop/session switch:
@@ -627,6 +634,8 @@ export function bridgeFlushRemoteQueue(bridge: any, kind: "turn_end" | "settled"
 /** Session end/switch: buffers do not cross sessions. Fail old pending items and emit failure frames for those with cid. */
 export function bridgeResetRemoteQueueForSession(bridge: any, error: string, code: string, room?: string | null) {
   bridge.pendingStop = null;
+  bridge.retireQueueInterrupt?.();
+  bridge.retireQueueInterrupt = null;
   bridge.failAllPendingRemoteQueue(error, code, room);
   if (bridge.remoteQueue.length) {
     bridge.remoteQueue = [];
@@ -893,12 +902,15 @@ export function bridgeHandBackAbortedQueue(bridge: any, snap: { pending: boolean
  *  Wait is capped at 10s (relay gives abort a 20s timeout).
  *  TUI abort restores queued items into the editor; remote queued items must be handed back after abort returns. */
 export async function bridgeCmdAbort(bridge: any) {
+  if (!checkSessionBinding(bridge)) throw new RemoteError("session_switched");
   if (!bridge.ctx || typeof bridge.ctx.abort !== "function") throw new RemoteError("unsupported", "abort is not supported in the current context");
   if (bridge.pendingStop) throw new RemoteError("busy", STOP_IN_PROGRESS);
   const room = bridge.roomId;
+  const session = bridge.sessionRevision;
   const stop = Symbol();
   const deadline = Date.now() + 10000;
-  const current = () => bridge.pendingStop === stop && bridge.roomId === room;
+  const current = () => bridge.pendingStop === stop && bridge.roomId === room &&
+    session === bridge.sessionRevision && checkSessionBinding(bridge);
   bridge.pendingStop = stop;
   try {
     const snap = bridge.captureAbortQueue();

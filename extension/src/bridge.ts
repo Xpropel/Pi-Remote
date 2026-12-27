@@ -416,8 +416,9 @@ export class Bridge {
   /** Explicit stop is scoped to one session and excludes new injections until idle. */
   private pendingStop: symbol | null = null;
 
-  /** Send-now aborts the current run first; prevent agent_settled from batch-injecting other pending items meanwhile. */
-  private remoteQueueInterrupting = false;
+  /** A send-now interrupt belongs to the room that requested it. */
+  private retireQueueInterrupt: (() => void) | null = null;
+  private get remoteQueueInterrupting() { return this.retireQueueInterrupt !== null; }
 
   /** Image-address wait window for live message_end: pi emits the extension event before appendMessage, so entryId isn't available yet.
    *  Only pauses frames whose projection contains an omitted image; after persistence, reads back the branch to attach the real entry address before sending.
