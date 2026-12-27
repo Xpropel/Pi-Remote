@@ -1,5 +1,5 @@
 import { emptyData, viewerHello } from "./personalFrames"
-import { expect, test, type Page } from "@playwright/test"
+import { expect, test, type Page, type Request } from "@playwright/test"
 import { createRequire } from "node:module"
 import { join } from "node:path"
 import { writeFileSync } from "node:fs"
@@ -5769,6 +5769,24 @@ for (const newer of ["session", "grant"] as const) {
     await context.setOffline(true)
     await expect(page.getByText(/Connection lost/)).toBeVisible()
     const project = f.api + "projects/" + p.id
+    const resume = async () => {
+      await context.setOffline(false)
+      await expect.poll(() => held).toBe(true)
+      // Mobile browsers may restore connectivity and visibility separately.
+      // The transport is open, but no current subscription is confirmed yet.
+      let reads = 0
+      const count = (req: Request) => {
+        if (req.method() === "GET" && req.url().startsWith(project)) reads++
+      }
+      page.on("request", count)
+      await page.evaluate(async () => {
+        document.dispatchEvent(new Event("visibilitychange"))
+        for (let i = 0; i < 4; i++) await new Promise(requestAnimationFrame)
+      })
+      page.off("request", count)
+      expect(reads).toBe(0)
+      expect(held).toBe(true)
+    }
     if (newer === "session") {
       await f.owner.remove(old.id)
       let failures = 0
@@ -5776,8 +5794,7 @@ for (const newer of ["session", "grant"] as const) {
         await route.abort("failed")
         failures++
       }, { times: 2 })
-      await context.setOffline(false)
-      await expect.poll(() => held).toBe(true)
+      await resume()
       await button(page, "Other session").click()
       // The other draft must survive a temporary failure fetching the
       // still-authorized project, including the subsequent manual retry.
@@ -5793,8 +5810,7 @@ for (const newer of ["session", "grant"] as const) {
       const ticket = await f.owner.call("admin/projects/" + p.id + "/replacements", {
         ...await f.owner.guard(), projectRevision: p.revision,
       })
-      await context.setOffline(false)
-      await expect.poll(() => held).toBe(true)
+      await resume()
       await f.enroll({ projectId: p.id, code: ticket.code, approval: false, grantOwner: true })
       const gate = await holdTeamRead(page, project)
       try {

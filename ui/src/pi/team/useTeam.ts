@@ -205,14 +205,16 @@ export function useTeamChannel(
   }, [project, thread, admin, devices, preview])
 
   useEffect(() => {
-    let stopped = false, retry = 400, lastFrame = Date.now()
+    let stopped = false, subscribed = false, retry = 400, lastFrame = 0
     let timer: number | undefined
     let current: WebSocket | undefined
     function connect() {
       if (stopped || !client.active) return
+      subscribed = false
+      lastFrame = Date.now()
       const socket = current = new WebSocket(client.origin.replace(/^http/, "ws") + sockets.viewer)
       let phase: "hello" | "auth" | "ready" = "hello"
-      let seq = 0, watchId = 0, first = true
+      let seq = 0, watchId = 0
       let timeout = window.setTimeout(() => socket.close(), 12000)
       const schedule = () => {
         window.clearTimeout(timeout)
@@ -270,8 +272,8 @@ export function useTeamChannel(
                 removed(active.thread)
               } else revoke(active.project)
             } else setConfirmed(active)
-            if (first) {
-              first = false
+            if (!subscribed) {
+              subscribed = true
               retry = 400
               setDisconnected(false)
               setConnected(true)
@@ -317,7 +319,10 @@ export function useTeamChannel(
       if (document.hidden || stopped || !client.active) return
       if (current?.readyState === WebSocket.OPEN) {
         if (Date.now() - lastFrame > 75000) current.close()
-        else refresh()
+        // Visibility can return just after the online event. Until the
+        // current socket confirms its first selection, HTTP would still
+        // read the prior grant. That confirmation already refreshes once.
+        else if (subscribed) refresh()
       } else if (!current || current.readyState === WebSocket.CLOSED) {
         clearTimeout(timer)
         connect()
