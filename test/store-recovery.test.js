@@ -326,6 +326,67 @@ test("prewarming verifies the checkpoint before skipping a segmented room", asyn
   exact(store, messages);
 });
 
+test("restoring long checkpoint ranges only materializes the newest superseded IDs", t => {
+  const { open, file } = fixture(t);
+  const store = open({ supersededMax: 4 });
+  for (const ranges of [
+    [[1, 100000], [100010, 100011]],
+    [[100010, 100011], [6, 100000], [1, 10], [1, 10]],
+  ]) {
+    const room = store._newRoom(id, file(".jsonl"));
+    const initial = store._statePayload(room);
+    const record = {
+      ...initial,
+      rev: "legacy",
+      maxSeq: 100015,
+      superseded: ranges,
+      pending: [1, 7, 99999, 100005, 100010, 100015].map(seq => ({ seq, text: String(seq) })),
+    };
+    assert.equal(store._stateRecValid(record), null);
+    const original = JSON.stringify(record);
+    let ids = room.superseded;
+    let peak = 0;
+    Object.defineProperty(room, "superseded", {
+      get() { return ids; },
+      set(value) { peak = Math.max(peak, value.size); ids = value; },
+    });
+    store._applyStateRec(room, record);
+    assert.deepEqual([...room.superseded], [99999, 100000, 100010, 100011]);
+    assert.deepEqual(room.pendingRemotes.map(row => row.seq), [100005, 100015]);
+    assert.equal(JSON.stringify(record), original, "do not mutate reusable segment states");
+    assert.ok(peak <= 4, "the room must never hold the entire historical set");
+  }
+});
+
+test("prewarm keeps a pending echo when a smaller recovery window replaces an older checkpoint", async t => {
+  const { open, file } = fixture(t);
+  const prior = open({ segmentMaxBytes: 0, cacheSize: 2, supersededMax: 20 });
+  for (let seq = 1; seq <= 13; seq++) {
+    const text = "send-" + seq;
+    prior.record(id, { type: "remote_message", text, at: seq, cid: text });
+    if (seq <= 12) prior.markRemoteFailed(id, text, text);
+  }
+  assert.ok(prior._writeCheckpoint(prior.rooms.get(id)));
+  const lastRow = () => JSON.parse(fs.readFileSync(file(".jsonl"), "utf8").trimEnd().split("\n").at(-1));
+  assert.deepEqual(lastRow().superseded, [[1, 12]]);
+  const tail = msg(14, 1500);
+  write(prior, [tail]);
+  await prior.close();
+
+  const options = { segmentMaxBytes: 0, cacheSize: 2, supersededMax: 4, ckptIntervalBytes: 1 };
+  const store = open({ ...options, prewarm: true, prewarmMinBytes: 1024 });
+  await store.prewarmReady();
+  assert.ok(store._prewarmed.has(id));
+  assert.deepEqual(lastRow().superseded, [[9, 12]]);
+  for (const active of [store, open(options)]) {
+    assert.equal((await ready(active)).seq, 14);
+    assert.deepEqual(active.tailHashes(id), [hashOf(tail)]);
+    assert.deepEqual(active.rooms.get(id).pendingRemotes.map(row => row.cid), ["send-13"]);
+    assert.deepEqual([...active.rooms.get(id).superseded], [9, 10, 11, 12]);
+    await active.close();
+  }
+});
+
 test("a short backward read must not truncate complete messages before the torn tail", t => {
   const { open, file } = fixture(t);
   const room = { id, file: file(".jsonl") };

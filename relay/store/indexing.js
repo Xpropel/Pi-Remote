@@ -27,7 +27,6 @@ const {
   sha1,
   packSeqs,
   packedSeqsValid,
-  unpackSeqs,
   cleanCid,
   cleanToolMeta,
   safeRoomId,
@@ -40,7 +39,7 @@ const {
   remoteJson,
 } = require("./codec");
 
-const { noteHash, validHashes, loadHashes, boundManifest, pendingBytes } = require("./recovery");
+const { noteHash, validHashes, loadHashes, restoreSuperseded, boundManifest, pendingBytes } = require("./recovery");
 
 const { currentFiles, saveOpenMetadata, syncReplayed } = require("./cold-open");
 const { rememberBytes } = require("./active-file");
@@ -858,8 +857,7 @@ const indexingMethods = {
 
   /** Load aggregate state fields onto a room without touching room.ckpt (shared by manifest entries and checkpoints). */
   _applyStateRec(room, record) {
-    const superseded = unpackSeqs(record.superseded, record.maxSeq);
-    if (!superseded) throw new Error("invalid or oversized superseded ranges"); // Defense in depth: _readCheckpoint validates first
+    const superseded = restoreSuperseded(record, this.supersededMax);
     const pending = [];
     for (const storedPending of record.pending) {
       if (superseded.has(storedPending.seq)) continue;
@@ -879,8 +877,7 @@ const indexingMethods = {
     room.firstMsgHash = record.firstHash == null ? null : record.firstHash;
     room._hashTail = loadHashes(record);
     room.lastMsgHash = record.lastHash == null ? null : record.lastHash;
-    room.superseded = superseded;
-    this._trimSuperseded(room, true); // Trim older checkpoints exceeding the current superseded cap
+    room.superseded = superseded.ids;
     room.pendingRemotes = pending;
     room.toolMetas = new Map();
     for (const storedToolMeta of record.toolMetas) {

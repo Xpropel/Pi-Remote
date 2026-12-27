@@ -125,26 +125,27 @@ function packSeqs(supersededSet) {
   return packed;
 }
 
-/** Validate packed superseded structure and bounds without allocating a Set; maxSeq rejects out-of-range seqs.
- *  Mirrors packSeqs splitting rules: checkpoints written here always pass; oversized/corrupt entries fall back to full scan. */
-function packedSeqsValid(packed, maxSeq = Infinity) {
+/** Validate packed superseded ranges before allocating a Set. A smaller
+ *  maxCount lets a reader select its recovery window. The format's hard
+ *  limits still apply to the complete checkpoint. */
+function packedSeqsValid(packed, maxSeq = Infinity, maxCount = SEQ_UNPACK_MAX) {
   if (!Array.isArray(packed)) return false;
   let total = 0;
   for (const range of packed) {
     if (!Array.isArray(range) || range.length !== 2) return false;
     const [rangeStart, rangeEnd] = range;
-    if (!Number.isInteger(rangeStart) || !Number.isInteger(rangeEnd) || rangeStart <= 0 || rangeEnd < rangeStart || rangeEnd > maxSeq) return false;
+    if (!Number.isSafeInteger(rangeStart) || !Number.isSafeInteger(rangeEnd) || rangeStart <= 0 || rangeEnd < rangeStart || rangeEnd > maxSeq) return false;
     const rangeLength = rangeEnd - rangeStart + 1;
     if (rangeLength > SEQ_RANGE_MAX) return false;
     total += rangeLength;
-    if (total > SEQ_UNPACK_MAX) return false;
+    if (total > SEQ_UNPACK_MAX || total > maxCount) return false;
   }
   return true;
 }
 
 /** Expand packed superseded ranges; returns null if invalid or oversize (caller falls back to full scan). */
-function unpackSeqs(packed, maxSeq = Infinity) {
-  if (!packedSeqsValid(packed, maxSeq)) return null;
+function unpackSeqs(packed, maxSeq = Infinity, maxCount = SEQ_UNPACK_MAX) {
+  if (!packedSeqsValid(packed, maxSeq, maxCount)) return null;
   const expanded = new Set();
   for (const [rangeStart, rangeEnd] of packed) for (let sequenceNumber = rangeStart; sequenceNumber <= rangeEnd; sequenceNumber++) expanded.add(sequenceNumber);
   return expanded;

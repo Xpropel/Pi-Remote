@@ -2,7 +2,7 @@
 /** Recovery metadata is optional. Store a few recent alignment anchors
  * separately so a single large response never forces whole messages
  * into each checkpoint and each sealed segment's manifest. */
-const { hashOf, HMAC_HEX_RE, CKPT_TAIL_HASHES } = require("./codec");
+const { hashOf, HMAC_HEX_RE, CKPT_TAIL_HASHES, packedSeqsValid, unpackSeqs } = require("./codec");
 const MANIFEST_STATE_BYTES = 4 * 1024 * 1024;
 const MAX_MANIFEST_READ = 8 * 1024 * 1024;
 const sizes = new WeakMap();
@@ -37,6 +37,52 @@ function loadHashes(record) {
     } catch { break; }
   }
   return out.reverse();
+}
+
+// A legacy checkpoint can cover millions of settled echoes. Keep only
+// the newest IDs in memory, but test pending rows against the full history
+// so an older settled echo cannot be restored as a pending send.
+function restoreSuperseded(record, limit) {
+  let ranges = record.superseded;
+  const all = unpackSeqs(ranges, record.maxSeq, limit);
+  if (all) return { ids: all, has: seq => all.has(seq) };
+  if (!packedSeqsValid(ranges, record.maxSeq)) throw new Error("invalid or oversized superseded ranges");
+  // The writer produces sorted, disjoint ranges. Preserve the old Set
+  // semantics for overlapping or out-of-order ranges without mutating a
+  // manifest entry that may be serialized again.
+  if (ranges.some(([start], i) => i && start <= ranges[i - 1][1])) {
+    const ordered = [];
+    let last = 0;
+    for (const [start, end] of ranges.slice().sort((a, b) => a[0] - b[0])) {
+      if (end <= last) continue;
+      ordered.push([Math.max(start, last + 1), end]);
+      last = end;
+    }
+    ranges = ordered;
+  }
+  let first = ranges.length;
+  let left = limit;
+  while (first > 0 && left > 0) {
+    const [start, end] = ranges[--first];
+    left -= end - start + 1;
+  }
+  // Overlaps alone can exceed the packed count. Preserve the original
+  // insertion order when the distinct IDs all fit.
+  const trimmed = first > 0 || left < 0;
+  const tail = trimmed ? ranges.slice(first) : record.superseded;
+  if (left < 0) tail[0] = [tail[0][0] - left, tail[0][1]];
+  const ids = unpackSeqs(tail, record.maxSeq);
+  function has(seq) {
+    if (!trimmed) return ids.has(seq);
+    let lo = 0, hi = ranges.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (ranges[mid][1] < seq) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo < ranges.length && ranges[lo][0] <= seq;
+  }
+  return { ids, has };
 }
 
 // Avoid building a second multi-megabyte string for a state that is
@@ -74,4 +120,4 @@ function boundManifest(entries) {
   }
 }
 
-module.exports = { noteHash, validHashes, loadHashes, boundManifest, pendingBytes, MAX_MANIFEST_READ };
+module.exports = { noteHash, validHashes, loadHashes, restoreSuperseded, boundManifest, pendingBytes, MAX_MANIFEST_READ };
