@@ -42,11 +42,12 @@ function commandProtection(keys, viewer, room, frame, meta) {
       if (meta && !canSend(keys, viewer, room)) return { code: "crypto_required" };
       if (typeof args?.id !== "string" || !args.id ||
           (meta && (!/^rq_[a-f0-9]{12}$/.test(args.id) || Object.keys(args).length !== 1))) {
-        return { code: "bad_args" };
+        // Plaintext write policy takes precedence over argument errors.
+        return meta ? { code: "bad_args" } : undefined;
       }
-      const { accountId, deviceId, instance, epoch, generation } = room;
+      const { accountId, deviceId, instance, epoch, generation, hostRevision } = room;
       const cancelCid = room.remoteQueue?.items?.find(item => item.id === args.id && item.status === "pending")?.cid;
-      return { cancelId: args.id, cancelCid, accountId, deviceId, instance, epoch, generation };
+      return { cancelId: args.id, cancelCid, accountId, deviceId, instance, epoch, generation, hostRevision };
     }
     return undefined;
   }
@@ -93,7 +94,8 @@ function cancelReply(entry, frame, grant) {
   const { room, local, encrypted } = entry;
   if (frame.id !== entry.wireId || typeof frame.ok !== "boolean" ||
       ((encrypted || frame.room !== undefined) && frame.room !== room.id)) return safeFailure("invalid_response");
-  if (room.local !== local || grant.accountId !== room.accountId || grant.deviceId !== room.deviceId ||
+  if (room.local !== local || grant.hostRevision !== room.hostRevision ||
+      grant.accountId !== room.accountId || grant.deviceId !== room.deviceId ||
       grant.instance !== room.instance || grant.epoch !== room.epoch || grant.generation !== room.generation) {
     return safeFailure("result_unknown");
   }

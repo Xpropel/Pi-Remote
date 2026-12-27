@@ -1733,6 +1733,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             // registration updates the room in place.
             const previousOwner = { id: rid, deviceId: room.deviceId, accountId: room.accountId };
             const wasOffline = !room.online && !room.local;
+            const copyChanged = !!existing && (room.deviceId !== (claimedDevice || null) || room.accountId !== resolvedRoomAccount);
             if (socket._room) discardMigration(socket._room.id, socket);
             if (room.local && room.local !== socket) {
               discardMigration(room.id, room.local);
@@ -1740,6 +1741,13 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               try {
                 room.local.close(4009, "replaced by new local connection");
               } catch {}
+            }
+            // A legacy connection may reuse both its socket and its
+            // instance ID for a different computer. Empty the old
+            // queue for current viewers before changing its owner.
+            if (copyChanged) {
+              clearActive(room);
+              broadcastClearedSessionState(room);
             }
             // Same socket switching to another room: take the old room offline so it doesn't linger online
             if (socket._room && socket._room !== room) {
@@ -1764,7 +1772,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             }
             // A host replacement can occur without an offline roster.
             // A fresh, public tag invalidates browser-side acknowledgments.
-            if (room.local !== socket || !room.hostRevision) room.hostRevision = crypto.randomBytes(8).toString("hex");
+            if (copyChanged || room.local !== socket || !room.hostRevision) room.hostRevision = crypto.randomBytes(8).toString("hex");
             livePreview.reset(room);
             room.local = socket;
             room.lastLocal = socket;
@@ -1803,11 +1811,13 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             const generation = Number(frame.room && frame.room.generation) || 0;
             if (generation) room.generation = generation;
             const sameInstance = instance ? room.instance === instance : true;
-            if (instance && room.instance && room.instance !== instance) {
-              log("extension instance replaced:", room.id, room.instance, "->", instance);
+            const instanceChanged = instance && room.instance && room.instance !== instance;
+            if (instanceChanged || copyChanged) {
+              if (instanceChanged) log("extension instance replaced:", room.id, room.instance, "->", instance);
               // A-2: broadcast null if clearing an unread summary so connected trackers drop the old state
-              const keepSchedules = wasOffline && previousOwner.deviceId === room.deviceId &&
-                previousOwner.accountId === room.accountId;
+              // An offline shell restored solely for a timer has no
+              // process identity. Leave that timer bound to its owner.
+              const keepSchedules = wasOffline && (!instanceChanged || !copyChanged);
               if (clearSessionState(room, { keepSchedules, scheduleTarget: previousOwner })) broadcastRoomAttention(rooms, room, config);
             }
             const epochChanged = epoch && room.epoch && epoch !== room.epoch && sameInstance;

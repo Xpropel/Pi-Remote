@@ -633,7 +633,40 @@ test("legacy queue cancellation replies settle a scheduled message without an ex
   v.close();
 });
 
-for (const problem of ["status", "item", "room", "copy", "epoch", "reused", "delivered"]) {
+for (const instance of ["unchanged", undefined]) {
+  test("a different computer cannot inherit cached queue items when the host instance is " + (instance || "omitted"), async t => {
+    const relay = await boot({ scheduleTickMs: 60000 });
+    t.after(async () => {
+      await relay.close();
+      fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true });
+    });
+    const host = client(relay.localPort);
+    await host.opened;
+    host.send({ type: "auth", proto: 5, role: "local", token: LOCAL_TOKEN });
+    await host.type("auth_result");
+    const register = async deviceId => {
+      host.send({ type: "room_register", room: { id: R1, cwd: "/tmp", deviceId, instance, epoch: 1 } });
+      await host.type("room_registered");
+    };
+    await register("desktop");
+    const original = relay.rooms.peek(R1).hostRevision;
+    const item = { id: "q", segment: "steer", text: "desktop only", status: "pending", cid: "old" };
+    host.send({ type: "event", room: R1, event: { type: "remote_queue_state", rev: 1, items: [item] } });
+    await register("desktop");
+    assert.equal(relay.rooms.peek(R1).remoteQueue.items[0].cid, "old");
+    assert.equal(relay.rooms.peek(R1).hostRevision, original);
+    const { v } = await viewer(relay, CAPS);
+    v.send({ type: "subscribe", room: R1 });
+    const prior = await v.type("room_event", f => f.event?.type === "remote_queue_state");
+    assert.equal(prior.event.items[0].cid, "old");
+    await register("laptop");
+    assert.equal(relay.rooms.peek(R1).remoteQueue, null);
+    assert.notEqual(relay.rooms.peek(R1).hostRevision, original);
+    await v.type("room_event", f => f.event?.type === "remote_queue_state" && !f.event.items.length);
+  });
+}
+
+for (const problem of ["status", "item", "room", "copy", "epoch", "reopened", "reused", "delivered"]) {
   test("a stale or malformed queue reply cannot confirm cancellation: " + problem, async t => {
     const relay = await boot({ scheduleTickMs: 60000 });
     t.after(async () => {
@@ -649,7 +682,8 @@ for (const problem of ["status", "item", "room", "copy", "epoch", "reused", "del
     await host.type("room_registered");
     v.send({ type: "command", id: "cancel", room: R1, command: "queue_cancel", args: { id: item.id } });
     const cancel = await host.type("command", f => f.command === "queue_cancel");
-    if (problem === "copy" || problem === "epoch") {
+    if (problem === "copy" || problem === "epoch" || problem === "reopened") {
+      if (problem === "reopened") host.send({ type: "room_closed", room: R1 });
       host.send({ type: "room_register", room: {
         id: R1, deviceId: problem === "copy" ? "laptop" : "desktop", cwd: "/tmp",
         epoch: problem === "epoch" ? 2 : 1, instance: "inst-desktop",

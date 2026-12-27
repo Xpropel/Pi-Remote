@@ -1243,7 +1243,8 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
                 return;
               }
             }
-            if (!cmdEnc && !validPlainApproval(roomCmdName, frame.args)) {
+            if (!cmdEnc && (!validPlainApproval(roomCmdName, frame.args) ||
+                (roomCmdName === "queue_cancel" && !extra.protection))) {
               send(socket, ackFrame(origId, false, { room: room.id, code: "bad_args", error: PROTOCOL.errors.bad_args.message }), config);
               return;
             }

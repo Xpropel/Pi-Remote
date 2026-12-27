@@ -1531,7 +1531,7 @@ test("activation errors after binding both channels release the data lease and a
 });
 
 // Hold just one outbound journal flush. No artificial delay on unrelated I/O.
-for (const scenario of ["order", "switch", "readonly", "stop", "write-error"]) {
+for (const scenario of ["order", "switch", "reopened", "switch-back", "readonly", "stop", "write-error"]) {
   test("delivery during a slow journal flush preserves scope and order: " + scenario, async t => {
     const relay = await boot();
     const host = await localRoom(relay);
@@ -1591,8 +1591,18 @@ for (const scenario of ["order", "switch", "readonly", "stop", "write-error"]) {
         host.send({ type: "room_register", room: { id: ROOM, epoch: 2, instance: "inst-" + ROOM } });
         await host.type("room_registered");
       }
+      if (scenario === "reopened" || scenario === "switch-back") {
+        if (scenario === "reopened") host.send({ type: "room_closed", room: ROOM });
+        else {
+          host.send({ type: "room_register", room: { id: "elsewhere", epoch: 1, instance: "elsewhere" } });
+          await host.type("room_registered");
+        }
+        host.send({ type: "room_register", room: { id: ROOM, epoch: 1, instance: "inst-" + ROOM } });
+        await host.type("room_registered");
+      }
       release();
-      const failure = await v.type("ack", f => f.id === "first");
+      const failure = await v.wait(f => f.id === "first");
+      assert.equal(failure.type, "ack");
       assert.equal(failure.ok, false);
       assert.equal(failure.code, scenario === "write-error" ? "busy" : "session_switched");
     }
