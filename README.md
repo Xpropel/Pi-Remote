@@ -62,13 +62,14 @@ Pi-Remote now ships with **native Android and iOS Capacitor apps** alongside the
 
 <p>
   <img src="https://img.shields.io/badge/Android%2016-API%2036%20Live%20Updates-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android 16 Live Updates">
-  <img src="https://img.shields.io/badge/Fluid%20Cloud-4--Stage%20Capsule-0EA5E9?style=flat-square" alt="Fluid Cloud">
+  <img src="https://img.shields.io/badge/Fluid%20Cloud-Live%20Status-0EA5E9?style=flat-square" alt="Fluid Cloud">
   <img src="https://img.shields.io/badge/Build-Zero%20Docker%20APK-475569?style=flat-square" alt="Zero Docker APK">
 </p>
 
-- **Live Updates & Fluid Cloud (Android 16 / API 36)** — Live status capsule (`Working` / `Thinking` / `Running` / `Worked`), 3-node task progress cards, live thinking preview, provider brand badges, and background keep-alive settings to prevent OS throttling.
+- **Live Updates & Fluid Cloud (Android 16 / API 36)** show progress and signal when Pi needs a reply or confirmation. By default, the lock screen shows only status and progress. In **Settings → Notifications**, you can allow details for the current verified, unencrypted session. Switching sessions or disconnecting turns details off.
+- **Background updates** depend on the device’s power settings. Requesting a battery optimization exemption is optional and may increase power use.
 - **Multi-Server Profiles & Deep Links** — Save and switch between multiple relays (LAN, Cloudflare Tunnel, or self-hosted servers), with QR scanning and `pi-remote://` deep links.
-- **Native File Downloads** — Files opened from model replies can be saved straight to `Download/Pi-Remote/` via the built-in `PiFileSaverPlugin`.
+- **File downloads** go to `Download/Pi-Remote/` on Android 10 and newer. Earlier versions use the app’s own downloads folder. The app keeps existing files when names collide.
 
 ### iOS App (`ios/`)
 
@@ -85,14 +86,17 @@ Pi-Remote now ships with **native Android and iOS Capacitor apps** alongside the
 ### Building Mobile Apps Locally (No Docker Required)
 
 ```bash
-# Prerequisites: Node >= 22.18, UI dependencies installed
-npm install
-npm --prefix ui install
+# From the repository root with Node.js >= 22.18
+npm ci
+npm --prefix ui ci
 
 # Build the Android APK with JDK 21, Android SDK 36 and Build Tools 35.0.0
 # Local debug output is dist/Pi-Remote-v<version>-android-debug.apk
 npm run build:android -- --check
 npm run build:android
+
+# To test alongside the main installation, use this debug variant instead
+npm run build:android -- --parallel
 
 # Build unsigned iOS IPA on macOS (requires Xcode; pass --simulator for iOS Simulator)
 # Output: dist/Pi-Remote-v<version>-ios-unsigned.ipa

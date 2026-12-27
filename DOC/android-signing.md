@@ -27,6 +27,8 @@ npm run build:android -- --release
 node scripts/sign-android.mjs --check-unsigned
 ```
 
+To try a debug build alongside the main app, run `npm run build:android -- --parallel`. This produces `dist/Pi-Remote-v<version>-android-parallel-debug.apk` with the label **Pi-Remote Parallel** and ID `com.piremote.app.parallel`. The parallel debug and parallel release variants share that ID. If a parallel build already exists with a different signer, keep it installed and use a separate test device or emulator for validation.
+
 Regular builds use the committed Android and PWA artwork. After changing the icon design, run `node scripts/generate-app-icons.mjs --android-only` and review the resulting images. This command leaves the iOS catalog alone.
 
 The `--check` command reads local prerequisites without changing project files or starting Gradle. The first build downloads the pinned Gradle distribution and build dependencies. The builder checks the package ID, version and build mode before replacing the APK in `dist/`. Local debug builds also verify the debug signature. The command repackages the APK from current inputs so incremental updates cannot leave unused space behind. It reuses the Gradle compilation cache.

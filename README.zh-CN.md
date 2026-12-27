@@ -62,13 +62,14 @@ Pi-Remote 通过 [pi](https://github.com/earendil-works/pi) 官方扩展 API 接
 
 <p>
   <img src="https://img.shields.io/badge/Android%2016-API%2036%20Live%20Updates-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android 16 Live Updates">
-  <img src="https://img.shields.io/badge/%E6%B5%81%E4%BD%93%E4%BA%91-%E5%9B%9B%E9%98%B6%E6%AE%B5%E5%AE%9E%E6%97%B6%E8%83%B6%E5%9B%8A-0EA5E9?style=flat-square" alt="流体云">
+  <img src="https://img.shields.io/badge/%E6%B5%81%E4%BD%93%E4%BA%91-%E5%AE%9E%E6%97%B6%E7%8A%B6%E6%80%81-0EA5E9?style=flat-square" alt="流体云">
   <img src="https://img.shields.io/badge/%E6%9E%84%E5%BB%BA-%E9%9B%B6%20Docker%20%E6%9C%AC%E5%9C%B0%20APK-475569?style=flat-square" alt="零 Docker APK">
 </p>
 
-- **Android 16 Live Updates / 流体云实时状态胶囊**：内置 `LiveUpdateService` 与 `PiLiveUpdatePlugin`，支持 `Working` / `Thinking` / `Running` / `Worked` 四阶段胶囊展示、3 节点任务进度卡、实时思考摘要、模型厂商图标徽标以及后台保活引导，避免系统切后台后冻结状态。
+- **Android 16 实时更新与流体云** 会显示任务进度，并在需要回复或确认时提醒你。锁屏默认只显示状态和进度。对于当前已验证且未加密的会话，可在**设置 → 通知**中允许显示详情。切换会话或断开连接后，详情会自动关闭。
+- **后台更新** 受设备省电策略影响。你可以按需申请电池优化豁免，这可能增加耗电。
 - **多服务器管理与深链扫码**：支持同时配置并切换多台中转服务器（局域网、Cloudflare 隧道或自建云服务器），支持扫码配对与 `pi-remote://` 深链直达。
-- **原生文件下载**：查看远程文件时可通过内置 `PiFileSaverPlugin` 直接保存到系统 `Download/Pi-Remote/` 目录。
+- **文件下载** 在 Android 10 及以上版本会保存到 `Download/Pi-Remote/`，旧版 Android 会保存到应用专属的下载目录。同名下载会保留原文件。
 
 ### iOS 版（`ios/`）
 
@@ -85,14 +86,17 @@ Pi-Remote 通过 [pi](https://github.com/earendil-works/pi) 官方扩展 API 接
 ### 本地一键构建手机 App（无需 Docker）
 
 ```bash
-# 前置准备：Node >= 22.18，先安装依赖
-npm install
-npm --prefix ui install
+# 使用 Node.js 22.18 或更高版本，在项目根目录安装依赖
+npm ci
+npm --prefix ui ci
 
 # 构建 Android APK（需要 JDK 21、Android SDK 36 和 Build Tools 35.0.0）
 # 本地调试包位于 dist/Pi-Remote-v<version>-android-debug.apk
 npm run build:android -- --check
 npm run build:android
+
+# 如需与主应用并存，改用此命令构建并行调试版
+npm run build:android -- --parallel
 
 # 在 macOS 上构建 iOS 未签名 IPA（需安装 Xcode；加 --simulator 构建模拟器版）
 # 产物：dist/Pi-Remote-v<version>-ios-unsigned.ipa
