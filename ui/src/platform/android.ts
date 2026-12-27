@@ -398,6 +398,15 @@ export async function nativeFireNotification(title: string, body: string, tag: s
   }
 }
 
+// Capacitor can return the same launch intent for the life of the webview.
+// A newer scan, explicit form edit or mode choice owns that visit. Keep only
+// the eligibility bit here, never the key or URL itself.
+let acceptLaunchLink = true
+
+export function dismissNativeLaunchLink() {
+  acceptLaunchLink = false
+}
+
 /**
  * Subscribe to Android hardware/gesture Back button, foreground resume, and
  * deep-link opens (`pi-remote://...`). Returns an async-safe cleanup callback.
@@ -410,6 +419,8 @@ export function attachAndroidAppListeners(handlers: {
 }): () => void {
   if (!isNativeApp()) return () => {}
   let disposed = false
+  if (!handlers.onDeepLink) dismissNativeLaunchLink()
+  let readingLaunch = false
   let lastRootBackAt = 0
   const handles: Array<{ remove: () => Promise<void> }> = []
   let iosEdgeBackHandler: (() => void) | null = null
@@ -426,8 +437,33 @@ export function attachAndroidAppListeners(handlers: {
       const { App } = await import("@capacitor/app")
       if (disposed) return
 
+      // Register independently. A slow keyboard or Back bridge must not
+      // keep the listener for a freshly opened link from reaching the app.
+      const keep = async (registration: Promise<{ remove: () => Promise<void> }>) => {
+        try {
+          const handle = await registration
+          if (disposed) await handle.remove()
+          else handles.push(handle)
+        } catch {
+          /* this plugin event is unavailable */
+        }
+      }
+
+      if (handlers.onDeepLink) {
+        void keep(App.addListener("appUrlOpen", ({ url }) => {
+          if (disposed || !url) return
+          dismissNativeLaunchLink()
+          handlers.onDeepLink?.(url)
+        }))
+      }
+      if (handlers.onResume) {
+        void keep(App.addListener("appStateChange", ({ isActive }) => {
+          if (!disposed && isActive) handlers.onResume?.()
+        }))
+      }
       if (isAndroidNative()) {
-        const backHandle = await App.addListener("backButton", () => {
+        void keep(App.addListener("backButton", () => {
+          if (disposed) return
           if (handlers.onBack()) {
             lastRootBackAt = 0
             return
@@ -439,50 +475,19 @@ export function attachAndroidAppListeners(handlers: {
           }
           lastRootBackAt = now
           handlers.onExitWarn?.()
-        })
-        if (disposed) {
-          void backHandle.remove()
-          return
-        }
-        handles.push(backHandle)
+        }))
       }
-
       if (isIosNative()) {
-        try {
-          const { Keyboard } = await import("@capacitor/keyboard")
-          if (!disposed) {
-            await Keyboard.setAccessoryBarVisible({ isVisible: false })
-          }
-        } catch {
-          /* ignore keyboard plugin error */
-        }
+        void import("@capacitor/keyboard").then(({ Keyboard }) => {
+          if (!disposed) return Keyboard.setAccessoryBarVisible({ isVisible: false })
+        }).catch(() => {})
       }
-
-      if (handlers.onResume) {
-        const stateHandle = await App.addListener("appStateChange", ({ isActive }) => {
-          if (isActive) handlers.onResume?.()
-        })
-        if (disposed) {
-          void stateHandle.remove()
-          return
-        }
-        handles.push(stateHandle)
-      }
-
-      if (handlers.onDeepLink) {
-        const urlHandle = await App.addListener("appUrlOpen", ({ url }) => {
-          if (url) handlers.onDeepLink?.(url)
-        })
-        if (disposed) {
-          void urlHandle.remove()
-          return
-        }
-        handles.push(urlHandle)
-
+      if (handlers.onDeepLink && acceptLaunchLink) {
+        readingLaunch = true
         const launch = await App.getLaunchUrl()
-        if (!disposed && launch?.url) {
-          handlers.onDeepLink(launch.url)
-        }
+        if (disposed || !acceptLaunchLink) return
+        dismissNativeLaunchLink()
+        if (launch?.url) handlers.onDeepLink(launch.url)
       }
     } catch {
       /* ignore plugin init failure */
@@ -491,6 +496,7 @@ export function attachAndroidAppListeners(handlers: {
 
   return () => {
     disposed = true
+    if (readingLaunch) dismissNativeLaunchLink()
     if (iosEdgeBackHandler && typeof window !== "undefined") {
       window.removeEventListener("pi:ios-edge-back", iosEdgeBackHandler)
       iosEdgeBackHandler = null

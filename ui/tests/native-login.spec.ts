@@ -1,0 +1,111 @@
+import { expect, test, type Page } from "@playwright/test"
+
+const link = (port: number) =>
+  "pi-remote://connect?" + new URLSearchParams({ url: "http://127.0.0.1:" + port, token: "local-viewer-fixture" })
+
+async function nativeLogin(page: Page, delayBack = false) {
+  const sockets: string[] = []
+  const errors: string[] = []
+  page.on("pageerror", err => errors.push(err.message))
+  await page.routeWebSocket(/.*/, socket => { sockets.push(socket.url()) })
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.addInitScript(delayBack => {
+    const events: Array<(data: { url: string }) => void> = []
+    const ready = new Promise<{ url?: string }>(resolve => Reflect.set(window, "finishLaunch", resolve))
+    let launches = 0
+    Object.assign(window, {
+      androidBridge: { postMessage() {} },
+      events,
+      launches: () => launches,
+      Capacitor: {
+        PluginHeaders: [{ name: "App", methods: [
+          { name: "addListener", rtype: "callback" }, { name: "removeListener", rtype: "promise" },
+          { name: "getLaunchUrl", rtype: "promise" },
+        ] }],
+        nativeCallback(plugin: string, name: string, opts: { eventName: string }, cb: (data: { url: string }) => void) {
+          if (plugin === "App" && name === "addListener") {
+            if (opts.eventName === "appUrlOpen") events.push(cb)
+            if (delayBack && opts.eventName === "backButton") {
+              return new Promise(resolve => Reflect.set(window, "finishBack", () => resolve(opts.eventName)))
+            }
+          }
+          return opts.eventName
+        },
+        async nativePromise(plugin: string, name: string) {
+          if (plugin === "App" && name === "getLaunchUrl") {
+            launches++
+            return ready
+          }
+          return {}
+        },
+      },
+    })
+  }, delayBack)
+  await page.goto("/")
+  const address = page.getByLabel("Relay server address", { exact: true })
+  const token = page.getByLabel("Viewer token", { exact: true })
+  await expect(address).toBeVisible()
+  await expect.poll(() => page.evaluate(() => Reflect.get(window, "launches")())).toBe(1)
+  async function deliver(source: "launch" | number, port: number) {
+    await page.evaluate(({ source, url }) => {
+      const target = source === "launch" ? Reflect.get(window, "finishLaunch") : Reflect.get(window, "events")[source]
+      target({ url })
+      return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    }, { source, url: link(port) })
+  }
+  return { deliver, sockets, errors, address, token }
+}
+
+test("an untouched native login still accepts its initial connection link", async ({ page }) => {
+  const { deliver, sockets, errors } = await nativeLogin(page)
+  await deliver("launch", 7798)
+  await expect.poll(() => sockets).toEqual(["ws://127.0.0.1:7798/"])
+  expect(errors).toEqual([])
+})
+
+test("a newer open event takes precedence over the unresolved initial link", async ({ page }) => {
+  const { deliver, sockets, errors } = await nativeLogin(page)
+  await deliver(0, 7799)
+  await expect.poll(() => sockets).toEqual(["ws://127.0.0.1:7799/"])
+  await deliver("launch", 7798)
+  expect(sockets).toEqual(["ws://127.0.0.1:7799/"])
+  expect(errors).toEqual([])
+})
+
+test("editing login details retires the initial link without disabling later scans", async ({ page }) => {
+  const { deliver, sockets, errors, address, token } = await nativeLogin(page)
+  await address.fill("127.0.0.1:7766")
+  await token.fill("manual-value")
+  await deliver("launch", 7798)
+  await expect(address).toHaveValue("127.0.0.1:7766")
+  await expect(token).toHaveValue("manual-value")
+  expect(sockets).toEqual([])
+  await deliver(0, 7799)
+  await expect.poll(() => sockets).toEqual(["ws://127.0.0.1:7799/"])
+  expect(errors).toEqual([])
+})
+
+test("mode switches cannot replay an initial link or retired native callback", async ({ page }) => {
+  const { deliver, sockets, errors, token } = await nativeLogin(page)
+  await page.getByRole("button", { name: "Team", exact: true }).click()
+  const personal = page.getByRole("button", { name: "Personal", exact: true })
+  await expect(personal).toHaveAttribute("aria-pressed", "false")
+  await deliver("launch", 7798)
+  await personal.click()
+  await page.waitForFunction(() => Reflect.get(window, "events").length > 1)
+  await deliver(0, 7797)
+  expect(await page.evaluate(() => Reflect.get(window, "launches")())).toBe(1)
+  await expect(token).toHaveValue("")
+  expect(sockets).toEqual([])
+  await deliver(1, 7799)
+  await expect.poll(() => sockets).toEqual(["ws://127.0.0.1:7799/"])
+  expect(errors).toEqual([])
+})
+
+test("a pending Android Back registration cannot block the initial link", async ({ page }) => {
+  const { deliver, sockets, errors } = await nativeLogin(page, true)
+  await deliver("launch", 7798)
+  await expect.poll(() => sockets).toEqual(["ws://127.0.0.1:7798/"])
+  await page.evaluate(() => Reflect.get(window, "finishBack")())
+  expect(errors).toEqual([])
+})

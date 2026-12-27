@@ -23,7 +23,7 @@ import {
   relayDisplayHostFromUrl,
   type RelayServerProfile,
 } from "@/relay/relayEndpoint"
-import { nativeHapticConfirm, nativeHapticTap, nativeHapticWarn, nativePickAndScanQrPhoto, nativeReadClipboardText } from "@/platform/android"
+import { dismissNativeLaunchLink, nativeHapticConfirm, nativeHapticTap, nativeHapticWarn, nativePickAndScanQrPhoto, nativeReadClipboardText } from "@/platform/android"
 import type { PiContainerProps } from "./types"
 import { t, tpl } from "../../i18n/index.ts"
 
@@ -58,12 +58,14 @@ export function LoginContainer(props: PiContainerProps) {
   // different login. Only the latest interaction can supply credentials.
   const read = useRef<AbortController | null>(null)
   const cancelRead = () => {
+    if (native) dismissNativeLaunchLink()
     if (!read.current) return
     read.current.abort()
     read.current = null
     setQrDecoding(false)
   }
   const beginRead = (album: boolean) => {
+    if (native) dismissNativeLaunchLink()
     read.current?.abort()
     const controller = new AbortController()
     read.current = controller
