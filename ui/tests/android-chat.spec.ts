@@ -23,6 +23,7 @@ async function connectToList(
   }, { native, theme, mobileNav })
   const sends: { message: string; cid: string }[] = []
   let connection!: WebSocketRoute
+  const originals: ((data: string) => void)[] = []
   let closed = false
   await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, ws => {
     if (closed) return
@@ -56,6 +57,12 @@ async function connectToList(
           send({ type: "ack", room, id, ok: true, data: { disposition: "queued" } })
           return
         }
+        if (frame.command === "get_image") {
+          const { entryId, blockIndex } = frame.args
+          originals.push(data => send({ type: "ack", room, id, ok: true,
+            data: { entryId, blockIndex, data, mimeType: "image/png" } }))
+          return
+        }
         if (frame.command === "get_entries" && history) {
           const data = history.read(frame.args)
           history.reply(() => send({ type: "ack", room, id, ok: true, data }))
@@ -72,6 +79,7 @@ async function connectToList(
   let seq = 0
   return {
     sends,
+    originals,
     close: () => { closed = true; return connection.close() },
     replaceHistory: (content: string | object[]) => connection.send(JSON.stringify({
       type: "snapshot", room: "weekly", rev: "replacement", seq: 0, busy: false,
@@ -210,6 +218,54 @@ test("a replacement history cannot inherit the last live thinking duration from 
   await expect(page.getByText("Restored", { exact: true })).toBeVisible()
   await expect(thought).toContainText("Thought")
   await expect(thought).not.toContainText("5s")
+})
+
+const pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVQYV2NgYAAAAAMAASsJTYQAAAAASUVORK5CYII="
+function imageEntry(text: string, omitted: boolean) {
+  return { role: "user", timestamp: 1700000000000, content: [
+    { type: "text", text },
+    { type: "image", mimeType: "image/png", entryId: "photo", blockIndex: 1,
+      ...(omitted ? { omitted: true, omittedBytes: 240000 } : { data: pixel }) },
+  ] }
+}
+
+async function openImageChat(page: Page, omitted: boolean) {
+  const history = historyFixture(0, 0)
+  history.snapshot = () => [imageEntry("First image", omitted)]
+  const host = await connectToList(page, "light", true, "list", history)
+  await page.locator('[data-pi-row-key="weekly"]').first().click()
+  await expect(page.getByText("First image", { exact: true })).toBeVisible()
+  return host
+}
+
+test("replacing history dismisses an open image from the previous branch", async ({ page }) => {
+  const host = await openImageChat(page, false)
+  await page.getByRole("button", { name: "View image", exact: true }).click()
+  const image = page.locator('[data-pi-part="lightbox-image"]')
+  await expect(image).toBeVisible()
+  host.replaceHistory("Different branch")
+  await expect(image).toHaveCount(0)
+  await expect(page.getByText("Different branch", { exact: true })).toBeVisible()
+  expect(host.sends).toEqual([])
+})
+
+test("a delayed original cannot fill the same image slot on a new branch", async ({ page }) => {
+  const host = await openImageChat(page, true)
+  const load = page.getByText("Load original", { exact: true })
+  const open = page.locator('[data-pi-part="image-open"]')
+  await load.click()
+  await expect.poll(() => host.originals.length).toBe(1)
+  host.replaceHistory([imageEntry("Another image", true)])
+  await expect(page.getByText("Another image", { exact: true })).toBeVisible()
+  await expect(load).toBeVisible()
+  await load.click()
+  await expect.poll(() => host.originals.length).toBe(2)
+  host.originals[0](pixel)
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  await expect(open).toHaveCount(0)
+  host.originals[1](pixel)
+  await expect(open).toHaveCount(1)
+  expect(host.sends).toEqual([])
 })
 
 test("returning to the command log catches up a running timer and a finished result stays fixed", async ({ page }) => {

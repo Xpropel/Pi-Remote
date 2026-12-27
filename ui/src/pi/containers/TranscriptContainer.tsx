@@ -193,9 +193,11 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
   )
   const expanded = useMemo(() => JSON.parse(expandedKey) as string[], [expandedKey])
 
-  // Fetch original image (get_image): tracks loading state per entryId + blockIndex; clears on session switch
-  const [loads, setLoads] = useState<{ room: string; map: Record<string, PiImageLoad> }>(() => ({ room: owner, map: {} }))
-  const loadMap = loads.room === owner ? loads.map : EMPTY_LOADS
+  // A branch replacement can reuse both the room name and image locator.
+  // Retire the bytes and pending reads together on a fresh history.
+  const [loads, setLoads] = useState<{ session: string; map: Record<string, PiImageLoad> }>(() => ({ session: sessionKey, map: EMPTY_LOADS }))
+  if (loads.session !== sessionKey) setLoads({ session: sessionKey, map: EMPTY_LOADS })
+  const loadMap = loads.session === sessionKey ? loads.map : EMPTY_LOADS
   const { getImage, captureDraft } = relay
   const loadImage = useCallback(
     (image: PiImagePart) => {
@@ -203,17 +205,23 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
       if (!ref) return
       const key = imageKey(ref)
       const selection = captureDraft()
-      const put = (state: PiImageLoad) =>
-        selection.active() && setLoads((cur) => ({ room: owner, map: { ...(cur.room === owner ? cur.map : {}), [key]: state } }))
-      put({ phase: "loading" })
-      void loadRemoteImage(ref, (r) => getImage(r.entryId, r.blockIndex)).then((state) => put(state))
+      const pending: PiImageLoad = { phase: "loading" }
+      const put = (state: PiImageLoad) => {
+        if (!selection.active()) return
+        setLoads(cur => {
+          if (cur.session !== sessionKey || (state !== pending && cur.map[key] !== pending)) return cur
+          return { session: sessionKey, map: { ...cur.map, [key]: state } }
+        })
+      }
+      put(pending)
+      void loadRemoteImage(ref, r => getImage(r.entryId, r.blockIndex)).then(put)
     },
-    [getImage, owner, captureDraft],
+    [getImage, sessionKey, captureDraft],
   )
 
   // Lightbox: which image group/index and clicked element (focus restores on close); portaled to clicked image's PiRoot (covers shell, inherits theme & safe-area vars)
   const [lightbox, setLightbox] = useState<{
-    room: string
+    session: string
     images: readonly PiImagePart[]
     index: number
     opener: HTMLElement | null
@@ -221,11 +229,11 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
   } | null>(null)
   // Keep lightbox callback stable: passed as a PiTranscript prop into every message's memo check (UI perf M-1)
   const openImage = useCallback<PiOpenImage>(
-    (images, index, el) => setLightbox({ room: owner, images, index, opener: el, root: el.closest<HTMLElement>("[data-pi-root]") }),
-    [owner, setLightbox],
+    (images, index, el) => setLightbox({ session: sessionKey, images, index, opener: el, root: el.closest<HTMLElement>("[data-pi-root]") }),
+    [sessionKey, setLightbox],
   )
-  // Session changed: close previous session's lightbox
-  const lightboxShown = lightbox && lightbox.room === owner ? lightbox : null
+  const lightboxShown = lightbox?.session === sessionKey ? lightbox : null
+  if (lightbox && !lightboxShown) setLightbox(null)
 
   const itemsRef = useRef(source)
   const pinned = useRef<readonly Item[] | null>(null)
@@ -246,7 +254,7 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
   useLayoutEffect(() => {
     handlers.current = { owner, relay, retrySend, legacy }
   }, [owner, relay, retrySend, legacy])
-  const scope = JSON.stringify([relay.relayUrl, owner])
+  const scope = JSON.stringify([relay.relayUrl, sessionKey])
   const [picker, setChoices] = useState<{ scope: string; paths: string[] } | null>(null)
   if (picker && picker.scope !== scope) setChoices(null)
   const actions = useMemo<PiTranscriptActions>(
