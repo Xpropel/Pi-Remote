@@ -360,3 +360,24 @@ test("only known string error codes and bounded retry delays reach the viewer", 
   assert.equal(failure(ref, "busy", Infinity).error.retryAfterMs, undefined)
   assert.equal(failure(ref, "result_unknown", 100).error.retryAfterMs, undefined)
 })
+
+test("joined reads validate one shared body while preserving each ID, byte limit and operation", () => {
+  const { socket, messages } = wireReplies()
+  const op = "sessions.get"
+  const data = { deviceId, revision, session: { ...row, name: '资料 "a" 📄' } }
+  const batch = { op, value: data }
+  const first = { op, id: "a" }
+  const second = { op, id: "long-second" }
+  const next = { ...data, session: { ...row, name: "Changed" } }
+  const expected = ref => ({ ...ref, type: "result", ok: true, data })
+  const bytes = Buffer.byteLength(JSON.stringify(expected(first)))
+  assert.ok(respond(socket, first, { viewerMaxBufferBytes: bytes }, data, "result", batch))
+  assert.ok(!respond(socket, second, { viewerMaxBufferBytes: bytes }, data, "result", batch))
+  assert.ok(respond(socket, second, {}, data, "result", batch))
+  assert.ok(respond(socket, second, {}, next, "result", batch))
+  const different = { id: "a", op: "usage.get" }
+  assert.ok(!respond(socket, different, {}, data, "result", batch))
+  assert.deepEqual(messages, [expected(first), failure(second, "payload_too_large"), expected(second),
+    { ...expected(second), data: next }, failure(different, "server_error")])
+  for (const message of messages) assert.ok(browser.isResultFrame(message))
+})

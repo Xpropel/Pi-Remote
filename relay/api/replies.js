@@ -11,6 +11,7 @@ const { errorFrame, prepareText, send, sendPrepared } = require("../wire");
  * @typedef {{ id: string, op: QueryOp | MutationOp }} Reference
  * @typedef {{ id?: unknown, op?: unknown } | null | undefined} Incoming
  * @typedef {"result" | "update"} ReplyType
+ * @typedef {{readonly op: QueryOp, readonly value: unknown, prefix?: ReturnType<typeof prepareText>}} ReplyBatch
  */
 
 class ReadFailure extends Error {
@@ -66,9 +67,23 @@ function dataBudget(ref, config) {
   return (config.viewerMaxBufferBytes || DEFAULT_CONFIG.viewerMaxBufferBytes) - envelope;
 }
 
-/** @param {ReturnType<typeof success>} frame */
-function encode(frame) {
+/**
+ * A batch lives only for the synchronous delivery of one query result.
+ * The body is identical across readers but IDs and byte limits are not.
+ * @param {ReturnType<typeof success>} frame @param {ReplyBatch} [batch]
+ */
+function encode(frame, batch) {
   try {
+    if (batch && frame.type === "result" && batch.op === frame.op && batch.value === frame.data) {
+      if (!requestId.is(frame.id)) return null;
+      if (!batch.prefix) {
+        if (!isResultFrame(frame)) return null;
+        const body = JSON.stringify({ ...frame, id: undefined });
+        batch.prefix = prepareText(body.slice(0, -1) + ',"id":');
+      }
+      const suffix = JSON.stringify(frame.id) + "}";
+      return { data: batch.prefix.data + suffix, bytes: batch.prefix.bytes + Buffer.byteLength(suffix) };
+    }
     const valid = frame.type === "result" ? isResultFrame(frame) || isMutationResult(frame) : isUpdateFrame(frame);
     return valid ? prepareText(JSON.stringify(frame)) : null;
   } catch {
@@ -81,9 +96,10 @@ function encode(frame) {
  * Only a successful data delivery establishes a live subscription. Sending
  * a fallback error retires that reader, even when the error itself fits.
  * @param {Outbound} socket @param {Reference} ref @param {WireLimits} config @param {unknown} data @param {ReplyType} [type]
+ * @param {ReplyBatch} [batch]
  */
-function respond(socket, ref, config, data, type = "result") {
-  const payload = encode(success(ref, data, type));
+function respond(socket, ref, config, data, type = "result", batch) {
+  const payload = encode(success(ref, data, type), batch);
   if (payload && payload.bytes <= (config.viewerMaxBufferBytes || DEFAULT_CONFIG.viewerMaxBufferBytes)) {
     return sendPrepared(socket, payload, config);
   }

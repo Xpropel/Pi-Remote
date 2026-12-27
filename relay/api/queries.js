@@ -17,7 +17,7 @@ const { log } = require("../util");
 
 /**
  * @import { QueryFrame, MutationFrame } from "./contract.mjs"
- * @import { Reference } from "./replies"
+ * @import { Reference, ReplyBatch } from "./replies"
  * @typedef {QueryFrame | MutationFrame} Request
  * @typedef {MutationFrame<"inbox.read" | "inbox.dismiss">} InboxRequest
  * @typedef {import("../wire").Outbound & {
@@ -38,7 +38,7 @@ const { log } = require("../util");
  *   operations: import("./operations").Operations, source: string
  * }} Services
  * @typedef {Reference & {deviceId?: string | null, cancel: () => void, deferred?: true}} Pending
- * @typedef {Pending & {reply: (data: unknown) => void, fail: (code: string) => void}} Reader
+ * @typedef {Pending & {reply: (data: unknown, batch?: ReplyBatch) => void, fail: (code: string) => void}} Reader
  */
 
 /** @param {Request} frame @returns {frame is InboxRequest} */
@@ -156,10 +156,10 @@ class ViewerQueries {
     /** @type {Reader} */
     const reader = {
       op, id, deviceId: "deviceId" in frame.params ? frame.params.deviceId : undefined, cancel() {},
-      reply(data) {
+      reply(data, batch) {
         if (pending.get(id) !== reader) return;
         pending.delete(id);
-        respond(socket, ref, scope.config, data);
+        respond(socket, ref, scope.config, data, "result", batch);
       },
       fail(code) {
         if (pending.get(id) !== reader) return;

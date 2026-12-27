@@ -197,7 +197,14 @@ class UsageBroker {
       const finish = () => this.pending.get(key) === job && this.pending.delete(key);
       const complete = (entry, reason) => {
         if (!finish()) return;
-        for (const [peer, match] of readers) peer.reply(response(deviceId, entry, reason, match));
+        // Share only the full report of this scan, never an individual
+        // reader's conditional response or bytes across grants.
+        const batch = entry && readers.size > 1
+          ? { op: "usage.get", value: response(deviceId, entry, reason) } : null;
+        for (const [peer, match] of readers) {
+          if (batch && match !== entry.snapshotId) peer.reply(batch.value, batch);
+          else peer.reply(response(deviceId, entry, reason, match));
+        }
       };
       job = {
         readers,
