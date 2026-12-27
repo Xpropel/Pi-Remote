@@ -762,6 +762,24 @@ test("diagnostics still print shareable JSON when a required local module is mis
   assert.equal(res.stdout.includes("pi personal"), false);
 });
 
+test("folder summaries distinguish one listed project from an empty list without printing private paths", t => {
+  const { root, env } = fixture(t);
+  const { describeFolders } = require("../deploy/lib/personal-folders.cjs");
+  const exact = PI_REMOTE_PROJECTS => describeFolders(root, {
+    PI_REMOTE_PROJECTS, PI_REMOTE_SESSION_ACCESS: "projects", PI_REMOTE_BROWSE_ROOTS: "off",
+  }, env).message;
+  const one = exact(root);
+  assert.match(one, /1 launch folder is configured/);
+  assert.match(one, /limited to 1 exact project folder\./);
+  assert.match(one, /Subfolders require their own entries/);
+  assert.ok(!one.includes(root));
+  assert.match(exact(""), /No sessions or usage are shared/);
+  const ordinary = describeFolders(root, { PI_REMOTE_PROJECTS: root, PI_REMOTE_BROWSE_ROOTS: root }, env);
+  assert.match(ordinary.message, /1 folder and its subfolders/);
+  assert.match(ordinary.message, /shared from all projects/);
+  assert.ok(!ordinary.message.includes(root));
+});
+
 test("personal workspace selection validates before install, preserves credentials and supports exact folders", async t => {
   const { root, setup, commands, logs } = fixture(t);
   const first = path.join(root, "Folder 一"), second = path.join(root, "Folder two");
@@ -773,7 +791,7 @@ test("personal workspace selection validates before install, preserves credentia
   assert.equal(commands.length, 0);
   assert.equal(fs.existsSync(envFile), false);
   assert.equal(fs.existsSync(relayFile), false);
-  assert.ok(logs.some(line => line.includes("Browse roots 2")));
+  assert.ok(logs.some(line => line.includes("2 folders and their subfolders")));
   for (const bad of [["--workspace=missing"], ["--workspace="], ["--workspace=a;b"], ["--workspace", "--projects-only"], ["--check", ...args]]) {
     assert.throws(() => setup(bad));
   }

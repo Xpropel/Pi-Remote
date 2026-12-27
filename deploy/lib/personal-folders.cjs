@@ -93,15 +93,19 @@ function describeFolders(root, vars, env) {
     (limited && shared !== directories.length) ||
     (projects && splitProjects(projects).length && !directories.length) ||
     (enabled && (!roots.length || configured.length > BROWSE_ROOTS_MAX || configured.some(unavailable)));
-  const count = "Launch folders " + directories.length + ". " +
-    (limited ? "Shared sessions and usage limited to " + shared + " exact project folders. " :
-      "Sessions and usage shared from all projects. ");
-  if (problem) return { status: "warn", code: "unavailable", message: count + "Some configured folders cannot be used. Check their paths and permissions.", action: NEXT };
+  const listed = directories.length === 1 ? "1 launch folder is configured." :
+    directories.length ? directories.length + " launch folders are configured." : "No launch folders are configured.";
+  const sharing = !limited ? "Sessions and usage are shared from all projects." :
+    !shared ? "No sessions or usage are shared." :
+    "Sessions and usage are limited to " + shared + (shared === 1 ? " exact project folder." : " exact project folders.");
+  const count = listed + " " + sharing;
+  if (problem) return { status: "warn", code: "unavailable", message: count + " Some configured folders cannot be used. Check their paths and permissions.", action: NEXT };
   if (limited) return { status: "info", code: "projects",
-    message: count + (shared ? "Subfolders require their own entries." : "No sessions are shared.") };
-  if (!enabled) return { status: "info", code: "exact", message: count + "Folder browsing is off. Remote starts use listed folders only." };
-  if (!browse) return { status: "info", code: "home", message: count + "The browser can also open folders under this user’s home directory." };
-  return { status: "info", code: "roots", message: count + "Browse roots " + roots.length + ". Remote starts include their subfolders." };
+    message: shared ? count + " Subfolders require their own entries." : count };
+  if (!enabled) return { status: "info", code: "exact", message: count + " Folder browsing is off. Remote starts use listed folders only." };
+  if (!browse) return { status: "info", code: "home", message: count + " The browser can also open folders under this user’s home directory." };
+  const scope = roots.length === 1 ? "1 folder and its subfolders" : roots.length + " folders and their subfolders";
+  return { status: "info", code: "roots", message: count + " Remote starts are allowed in " + scope + "." };
 }
 
 function reportFolders(root, vars, env, write) {
