@@ -6,7 +6,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 const _prevNav = Object.getOwnPropertyDescriptor(globalThis, "navigator")
 Object.defineProperty(globalThis, "navigator", { value: { languages: ["en-US"], language: "en-US" }, configurable: true })
-let attentionCountByDevice, attentionCountOf, attentionForRoom, attentionItemsOf, attentionRoomTitle, emptyRoomTurnTracker, forgetRoomTurnEnd, roomAttentionSeedOf, roomTurnEndsOf, roomTurnSeedsOf, seedRoomTurnEnds, trackRoomEventEdge, trackRoomListEdges, trackRoomOfflineEdge
+let attentionCountByDevice, attentionCountOf, attentionForRoom, attentionItemsOf, attentionRoomTitle, emptyRoomTurnTracker, forgetRoomTurnEnd, forgetRoomTurnEnds, roomAttentionSeedOf, roomTurnEndsOf, roomTurnSeedsOf, seedRoomTurnEnds, trackRoomEventEdge, trackRoomListEdges, trackRoomOfflineEdge
 let attentionDotOf, parseRooms, dialogStatusPhrase, roomEventPhrase, roomStatusLine, cleanSessionTitleText, truncateCodePoints, SESSION_TITLE_MAX
 try {
   ;({
@@ -17,6 +17,7 @@ try {
     attentionRoomTitle,
     emptyRoomTurnTracker,
     forgetRoomTurnEnd,
+    forgetRoomTurnEnds,
     roomAttentionSeedOf,
     roomTurnEndsOf,
     roomTurnSeedsOf,
@@ -656,4 +657,40 @@ test("a ledger-aware roster never announces completion based on a falling busy f
   assert.equal(seeded.ends.get("other").at, 170)
   const legacy = trackRoomListEdges(busy, [room("other", { busy: false })], "active", 200)
   assert.equal(legacy.ends.size, 1)
+})
+
+test("a repeated or reordered busy roster preserves the tracker until an actual edge or removal", () => {
+  const before = trackRoomListEdges(emptyRoomTurnTracker(), roomsWith(false), "room-a", 1, true)
+  const same = trackRoomListEdges(before, roomsWith(false).reverse(), "room-a", 2, true)
+  assert.equal(same, before)
+  const fewer = trackRoomListEdges(before, [room("room-a", { busy: false })], "room-a", 3, true)
+  assert.notEqual(fewer, before)
+  assert.equal(fewer.busy.has("room-b"), false)
+  assert.equal(before.busy.has("room-b"), true)
+  const replaced = trackRoomListEdges(before, [room("other", { busy: true }), room("room-a", { busy: false })], "room-a", 4, true)
+  assert.deepEqual([...replaced.busy].sort(), [["other", true], ["room-a", false]])
+  assert.deepEqual([...before.busy], [["room-a", false], ["room-b", false]])
+})
+
+test("bulk retirement preserves newer receipts and other rooms without copying unrelated turn state", () => {
+  const initial = trackRoomListEdges(emptyRoomTurnTracker(), roomsWith(true), "", 1, true)
+  const seeded = seedRoomTurnEnds(initial, [
+    { roomId: "room-a", kind: "done", at: 20 },
+    { roomId: "room-b", kind: "error", at: 10 },
+    { roomId: "other", kind: "done", at: 30 },
+  ], "")
+  assert.equal(seeded.busy, initial.busy)
+  assert.equal(initial.ends.size, 0)
+  const older = { roomId: "room-a", at: 19 }
+  assert.equal(forgetRoomTurnEnds(seeded, [older, "missing"]), seeded)
+  const next = forgetRoomTurnEnds(seeded, [older, { roomId: "room-b", at: 10 }, "room-b"])
+  assert.deepEqual([...next.ends.keys()], ["room-a", "other"])
+  assert.equal(next.ends.get("other"), seeded.ends.get("other"))
+  assert.equal(next.seq, seeded.seq)
+  for (const k of ["busy", "aborted", "errored"]) assert.equal(next[k], seeded[k])
+  const cleared = forgetRoomTurnEnds(next, new Set(["room-a", "other"]))
+  assert.equal(cleared.ends.size, 0)
+  assert.equal(next.ends.size, 2)
+  assert.equal(seeded.ends.size, 3)
+  assert.equal(forgetRoomTurnEnd(next, "room-a").busy, seeded.busy)
 })

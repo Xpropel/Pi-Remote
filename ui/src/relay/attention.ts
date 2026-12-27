@@ -401,12 +401,14 @@ export function trackRoomListEdges(
   now = Date.now(),
   hasLedger = false,
 ): RoomTurnTracker {
-  const draft = draftOf(tracker)
+  let draft: RoomTurnDraft | undefined
   const seen = new Set<string>()
   for (const room of rooms) {
     if (!room || !room.id) continue
     seen.add(room.id)
-    const prev = draft.busy.get(room.id)
+    const prev = (draft ?? tracker).busy.get(room.id)
+    if (prev === room.busy) continue
+    draft ??= draftOf(tracker)
     if (prev === undefined) draft.busy.set(room.id, room.busy)
     else if (prev && !room.busy) {
       // The inbox and room_attention carry the authoritative result.
@@ -420,14 +422,19 @@ export function trackRoomListEdges(
       settle(draft, room.id, currentRoomId, now)
     } else if (!prev && room.busy) rise(draft, room.id)
   }
-  for (const roomId of [...draft.busy.keys()]) {
+  // Every ID in seen now has a baseline. Only a larger map can
+  // contain a vanished room, including a replacement of equal size.
+  const busy = (draft ?? tracker).busy
+  if (busy.size === seen.size) return draft ?? tracker
+  for (const roomId of busy.keys()) {
     if (seen.has(roomId)) continue
+    draft ??= draftOf(tracker)
     draft.busy.delete(roomId)
     draft.errored.delete(roomId)
     draft.aborted.delete(roomId)
     draft.ends.delete(roomId)
   }
-  return draft
+  return draft ?? tracker
 }
 
 /** Minimal shape for an other-room event frame (compatible with useRelay room_event.event). */
@@ -515,12 +522,29 @@ export function trackRoomOfflineEdge(tracker: RoomTurnTracker, roomId: string): 
   return draft
 }
 
-/** Clear on enter: once the user enters the room, drop its unread record so it won't resurrect on leave. */
+/** A withdrawn scope clears all of its results. An inbox removal only
+ * clears receipts up to its own timestamp. Copy the result table at most
+ * once, even for a device with thousands of conversations. */
+export function forgetRoomTurnEnds(
+  tracker: RoomTurnTracker,
+  removals: Iterable<string | { roomId: string; at: number }>,
+): RoomTurnTracker {
+  if (!tracker.ends.size) return tracker
+  let ends: Map<string, AttentionTurnEnd> | undefined
+  for (const removal of removals) {
+    const id = typeof removal === "string" ? removal : removal.roomId
+    const prior = (ends ?? tracker.ends).get(id)
+    if (!prior || (typeof removal !== "string" && !(prior.at <= removal.at))) continue
+    ends ??= new Map(tracker.ends)
+    ends.delete(id)
+    if (!ends.size) break
+  }
+  return ends ? { ...tracker, ends } : tracker
+}
+
+/** Clear on enter without altering the busy baseline or pending markers. */
 export function forgetRoomTurnEnd(tracker: RoomTurnTracker, roomId: string): RoomTurnTracker {
-  if (!roomId || !tracker.ends.has(roomId)) return tracker
-  const draft = draftOf(tracker)
-  draft.ends.delete(roomId)
-  return draft
+  return roomId && tracker.ends.has(roomId) ? forgetRoomTurnEnds(tracker, [roomId]) : tracker
 }
 
 /* ── relay turn-summary seeds (R3-1 recovery channel) ────────────────────────
@@ -575,16 +599,17 @@ export function seedRoomTurnEnds(
   seeds: readonly RoomTurnSeed[],
   currentRoomId: string,
 ): RoomTurnTracker {
-  let draft: RoomTurnDraft | null = null
+  let ends: Map<string, AttentionTurnEnd> | undefined
+  let seq = tracker.seq
   for (const seed of seeds) {
     if (!seed || !seed.roomId || seed.roomId === currentRoomId) continue
     if (seed.kind !== "done" && seed.kind !== "error") continue
-    const prev = (draft ?? tracker).ends.get(seed.roomId)
+    const prev = (ends ?? tracker.ends).get(seed.roomId)
     // First arrival / equal timestamp wins; overwrite only when relay provides a strictly newer settle time.
     if (prev && prev.at >= seed.at) continue
-    if (!draft) draft = draftOf(tracker)
-    draft.seq += 1
-    draft.ends.set(seed.roomId, { seq: draft.seq, at: seed.at, roomId: seed.roomId, error: seed.kind === "error" })
+    ends ??= new Map(tracker.ends)
+    seq += 1
+    ends.set(seed.roomId, { seq, at: seed.at, roomId: seed.roomId, error: seed.kind === "error" })
   }
-  return draft ?? tracker
+  return ends ? { ...tracker, ends, seq } : tracker
 }

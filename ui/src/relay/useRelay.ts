@@ -75,6 +75,7 @@ import {
 import {
   emptyRoomTurnTracker,
   forgetRoomTurnEnd,
+  forgetRoomTurnEnds,
   roomAttentionSeedOf,
   roomTurnEndsOf,
   roomTurnSeedsOf,
@@ -397,9 +398,10 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
   const roomTurnTrackerRef = useRef<RoomTurnTracker>(emptyRoomTurnTracker())
   /** Tracker commit: skip state update when reference is unchanged (no edge), keeping high-frequency streams quiet. */
   const commitRoomTurnTracker = (next: RoomTurnTracker) => {
-    if (next === roomTurnTrackerRef.current) return
+    const previous = roomTurnTrackerRef.current
+    if (next === previous) return
     roomTurnTrackerRef.current = next
-    setRoomTurnEnds(roomTurnEndsOf(next))
+    if (next.ends !== previous.ends) setRoomTurnEnds(roomTurnEndsOf(next))
   }
   const [activity, setActivity] = useState("")
   const { autoRetry, setAutoRetry, clearRetryFallback, markNativeAutoRetry, hasPendingRetryFallback, scheduleFallbackRetry } = useRelayAutoRetry(setActivity)
@@ -410,6 +412,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
   const pushNotice = noticeStack.push
   const clearNoticeStack = noticeStack.clear
   const retractNoticeStack = noticeStack.retract
+  const retireRoomNotices = noticeStack.retireRooms
   const wsRef = useRef<WebSocket | null>(null)
   const authedRef = useRef(false)
   /** Route notices by stable code without altering copy or matching. */
@@ -1974,9 +1977,9 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
       if (expired.size || retired.size || ownerChanged || unverified) {
         for (const room of roomsRef.current) if (retired.has(roomDeviceId(room))) expired.add(room.id)
         if (withdraw && id) expired.add(id)
+        dataClient.retireHistories(retired)
+        channel.retireAccess(retired, expired)
         for (const deviceId of retired) {
-          dataClient.retireHistory(deviceId)
-          channel.retireHistory(deviceId)
           preview.forget(deviceId)
           clearPendingRef.current(deviceId)
         }
@@ -2001,13 +2004,8 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
         }
         retireRoomCrypto(expired, ciphertexts)
         retireSwitches(expired)
-        let tracker = roomTurnTrackerRef.current
-        for (const roomId of expired) {
-          channel.retireRoom(roomId)
-          retractNoticeStack('room:' + roomId)
-          tracker = forgetRoomTurnEnd(tracker, roomId)
-        }
-        commitRoomTurnTracker(tracker)
+        retireRoomNotices(expired)
+        commitRoomTurnTracker(forgetRoomTurnEnds(roomTurnTrackerRef.current, expired))
       }
       if (!withdraw) return false
       if (id) {
@@ -2062,11 +2060,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
       let tracker = trackRoomListEdges(roomTurnTrackerRef.current, list, roomRef.current, Date.now(), true)
       tracker = seedRoomTurnEnds(tracker, roomTurnSeedsOf(rawRooms), roomRef.current)
       tracker = seedRoomTurnEnds(tracker, inboxTurnSeedsOf(entries), roomRef.current)
-      for (const { roomId, at } of parseRemovedTurnKeys(removed)) {
-        const prior = tracker.ends.get(roomId)
-        if (prior && prior.at <= at) tracker = forgetRoomTurnEnd(tracker, roomId)
-      }
-      commitRoomTurnTracker(tracker)
+      commitRoomTurnTracker(forgetRoomTurnEnds(tracker, parseRemovedTurnKeys(removed)))
       if (!applySchedulesSnapshot(rawRooms)) {
         schedulesRef.current = EMPTY_SCHEDULES
         setSchedulesByRoom(EMPTY_SCHEDULES)
@@ -3009,7 +3003,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
     })
   }, [
     tokenRef, setAuthError, dataClient, profiles, models, mcp, library, checks, clearPendingFiles, clearPendingImages, profileStore, phoneEntry, outboxRef, navSync, traffic, bindDisconnect, connection, scheduleOffline, cancelOffline, onOffline, takePendingRooms, completeRoomSwitch, resync, sendResync, channel, dispatch, finishTurn, resetTurn, purgeOutbox, targetUrl, commandTarget, relayId, acceptLogin, forgetLogin, loginSession, roomCommandKey, setToken, setAdminToken, keyAuthBlockedFpRef, identityCoreRef, resetLoginCrypto,
-    commitFlight, draftHydratedRef, draftOwnerRef, setDraft, setNotice, startTurn, retractNoticeStack,
+    commitFlight, draftHydratedRef, draftOwnerRef, setDraft, setNotice, startTurn, retractNoticeStack, retireRoomNotices,
     resetHistoryRead, clearLazyTimers, applySnapshotModel, applySchedulesSnapshot, settleAction, clearRoom, resetRoomSwitch, wakeRoomKeyWaiters, deferEncSnapshot,
     preview, noteCleanup, captureDraft, ensureIdentityReady, noteRoomsCrypto, retireRoomCrypto, retireSwitches, syncIdentityState, roomCryptoEntryOf, deferEncRoomEvent,
     noteDecryptFailures, noteRoomKeyInfo, noteRoomCryptoStatus, cryptoDrainRef, roomCryptoRef, noteFileCapped, awaitRoomKey, enqueueRoomCryptoTask, terminalHistoryPendingRef,

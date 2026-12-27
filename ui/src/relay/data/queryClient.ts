@@ -111,16 +111,22 @@ export class QueryClient {
     }
   }
 
-  /** Drop one device's history work before publishing an access change.
-   * A queued read must not start while earlier jobs are being removed. */
   retireHistory(deviceId: string) {
-    this.usage.clear(deviceId)
-    this.preview.retire(deviceId)
+    this.retireHistories(new Set([deviceId]))
+  }
+
+  /** Do not pump a queued read between withdrawals in the same roster. */
+  retireHistories(deviceIds: ReadonlySet<string>) {
+    if (!deviceIds.size) return
     const pumping = this.pumping
     this.pumping = true
     try {
+      for (const id of deviceIds) {
+        this.usage.clear(id)
+        this.preview.retire(id)
+      }
       for (const job of this.jobs.values()) {
-        if (!("accessRevision" in job.params) || job.params.deviceId !== deviceId) continue
+        if (!("accessRevision" in job.params) || !deviceIds.has(job.params.deviceId)) continue
         this.withdraw(job)
         job.readers.reject(new RelayError("access_changed", t("Session access changed. Review the list and try again.")))
       }

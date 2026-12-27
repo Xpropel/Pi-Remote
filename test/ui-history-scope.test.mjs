@@ -313,7 +313,7 @@ test("an address moving to another computer retires in-flight commands even outs
   const lookup = channel.command("gone", "get_state")
   const same = channel.command("same", "get_state")
   const [first, second, third] = sent
-  for (const room of changed) channel.retireRoom(room)
+  channel.retireAccess(new Set(), changed)
   await assert.rejects(prompt, { code: "result_unknown" })
   await assert.rejects(lookup, { code: "access_changed" })
   assert.equal(channel.ack({ id: first.id, ok: true }), false)
@@ -359,4 +359,42 @@ test("a phone link resolves one row without changing the page and cannot restore
   library.roster([limited, laptop], desk.id)
   success(previous, resolved)
   await assert.rejects(interrupted, { name: "AbortError" })
+})
+
+test("one withdrawal stops both device and room work without making another device's queued work stale", async t => {
+  const { sent, channel, socket } = transport(t)
+  channel.attach(socket, id => ({ deviceId: id === "gone" ? "desk" : "main", accountId: "home", enc: false }))
+  const write = channel.command("gone", "prompt", { cid: "pending", message: "One request" })
+  const read = channel.command("changed", "get_state")
+  const other = channel.command("keep", "get_state")
+  const [first, second, third] = sent
+  const rejected = [
+    assert.rejects(write, { code: "result_unknown" }),
+    assert.rejects(read, { code: "access_changed" }),
+  ]
+  channel.retireAccess(new Set(["desk"]), new Set(["changed"]))
+  await Promise.all(rejected)
+  assert.equal(channel.ack({ id: first.id, ok: true }), false)
+  assert.equal(channel.ack({ id: second.id, ok: true }), false)
+  assert.equal(channel.ack({ id: third.id, ok: true, data: "kept" }), true)
+  assert.equal(await other, "kept")
+  assert.equal(sent.length, 3)
+})
+
+test("retiring several device searches in one step never starts the next withdrawn reader", async t => {
+  const { sent, client, success } = transport(t)
+  const retired = new Set(["desk", "studio"])
+  const jobs = Array.from({ length: 10 }, (_, i) => assert.rejects(
+    client.query("sessions.search", { deviceId: i % 2 ? "studio" : "desk", query: "read " + i, accessRevision: A }),
+    { code: "access_changed" },
+  ))
+  const other = client.query("usage.get", { deviceId: "other", accessRevision: A })
+  assert.equal(sent.length, 4)
+  client.retireHistories(retired)
+  await Promise.all(jobs)
+  assert.equal(sent.length, 5)
+  assert.equal(sent[4].params.deviceId, "other")
+  success(sent[4], { available: false, reason: "no_data", deviceId: "other" })
+  assert.equal((await other).reason, "no_data")
+  assert.equal(client.size, 0)
 })

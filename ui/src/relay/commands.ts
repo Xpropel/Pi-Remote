@@ -335,15 +335,12 @@ export class CommandChannel {
 
   /** A policy change retires all device work. A sent write may already
    * have committed, so the browser cannot treat it as safe to repeat. */
-  retireHistory(deviceId: string) {
+  retireAccess(devices: ReadonlySet<string>, rooms: ReadonlySet<string>) {
+    if (!devices.size && !rooms.size) return
     for (const pending of this.pending.values()) {
-      if (pending.deviceId === deviceId) this.retire(pending)
-    }
-  }
-
-  retireRoom(room: string) {
-    for (const pending of this.pending.values()) {
-      if (pending.room === room) this.retire(pending)
+      if ((pending.deviceId && devices.has(pending.deviceId)) || (pending.room && rooms.has(pending.room))) {
+        this.retire(pending)
+      }
     }
   }
 
