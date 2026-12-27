@@ -1017,14 +1017,7 @@ test("replacing a host invalidates only its drafts even when access is immediate
   await expect(field(page, "Message")).toHaveValue("Keep this draft")
 })
 
-test("a reviewer can replay a lost approval receipt while live updates are delayed", async ({ page }) => {
-  const f = await setup()
-  const p = await f.project("Review", true)
-  const t = await f.owner.start(p.id, { title: "Discussion" })
-  const member = await f.member("Author")
-  await f.owner.edit(member.member.id, { [p.id]: 3 })
-  const author = await f.login(member.key)
-  const job = await author.submit(t.id, { operationId: crypto.randomUUID(), message: "One approval" })
+async function delayTeamChanges(page: Page) {
   // Keep the stale row visible, as on a phone receiving the HTTP result
   // before its live updates resume. Authentication and watch remain real.
   await page.routeWebSocket("**/team/v2/events", client => {
@@ -1033,17 +1026,108 @@ test("a reviewer can replay a lost approval receipt while live updates are delay
       if (JSON.parse(String(raw)).type !== "change") client.send(raw)
     })
   })
+}
+
+test("a reviewer can replay a lost approval receipt while live updates are delayed", async ({ page }) => {
+  const f = await setup()
+  const p = await f.project("Review", true)
+  const t = await f.owner.start(p.id, { title: "Discussion" })
+  const member = await f.member("Author")
+  await f.owner.edit(member.member.id, { [p.id]: 3 })
+  const author = await f.login(member.key)
+  const job = await author.submit(t.id, { operationId: crypto.randomUUID(), message: "One approval" })
+  await delayTeamChanges(page)
   const expectRetry = await loseFirstReceipt(page, f.api + "tasks/" + job.id + "/decisions")
   await page.goto(f.base)
   await login(page, f.owner.key)
   await page.getByRole("button", { name: /Workspace/ }).click()
   await page.getByRole("button", { name: /Tasks 1/ }).click()
   await confirm(page, "Approve")
-  await expect(dialog(page).getByRole("alert")).toBeVisible()
+  await expect(dialog(page).getByRole("alert")).toContainText("No confirmation received")
+  await expect(button(page, "Reject")).toBeDisabled()
+  await expect(button(page, "Add a reason")).toBeDisabled()
   await confirm(page, "Approve")
   await expect(dialog(page)).toContainText("No pending tasks")
   expectRetry()
   expect((await author.summary(p.id)).pending).toMatchObject([{ id: job.id, state: "queued" }])
+})
+
+test("a phone retry after a lost rejection preserves the exact private reason and full review", async ({ page }) => {
+  const f = await setup()
+  const p = await f.project("Desk", true)
+  const thread = await f.owner.start(p.id, { title: "Release" })
+  const member = await f.member("Author")
+  await f.owner.edit(member.member.id, { [p.id]: 3 })
+  const writer = await f.login(member.key)
+  const job = await writer.submit(thread.id, { message: "Release details ".repeat(52) + "End" })
+  await delayTeamChanges(page)
+  const url = f.api + "tasks/" + job.id + "/decisions"
+  const check = await loseFirstReceipt(page, url)
+  const sends: { action: string; rejectionReason: string; reviewId: string }[] = []
+  page.on("request", req => { if (req.url() === url) sends.push(req.postDataJSON()) })
+  await page.setViewportSize({ width: 360, height: 740 })
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await page.getByRole("button", { name: /Workspace/ }).click()
+  await button(page, "Tasks 1").click()
+  await confirm(page, "View full request")
+  await confirm(page, "Add a reason")
+  const reason = field(page, "Rejection reason")
+  const note = "Reschedule the rollout."
+  await reason.fill(note)
+  await confirm(page, "Reject")
+  await expect(dialog(page).getByRole("alert")).toContainText("No confirmation received")
+  await expect(reason).not.toBeEditable()
+  await expect(reason).toHaveValue(note)
+  await expect(button(page, "Discard reason")).toBeDisabled()
+  await expect(button(page, "Approve")).toBeDisabled()
+  await expect(button(page, "Reject")).toBeInViewport({ ratio: 1 })
+  expect(sends).toHaveLength(1)
+  await confirm(page, "Reject")
+  await expect(dialog(page)).toContainText("No pending tasks")
+  check()
+  expect(sends[0]).toMatchObject({ action: "reject", rejectionReason: note })
+  expect(sends[0].reviewId).toBeTruthy()
+  expect(sends[1]).toEqual(sends[0])
+  expect((await writer.call("projects/" + p.id + "/tasks/history")).items).toMatchObject([{ rejectionReason: note }])
+  expect(JSON.stringify(await f.owner.call("admin/audit"))).not.toContain(note)
+  await noCredentials(page)
+})
+
+test("an unconfirmed cancellation can be checked without repeating the action", async ({ page }) => {
+  const f = await setup()
+  const p = await f.project("Desk")
+  const thread = await f.owner.start(p.id, { title: "Launch" })
+  const job = await f.owner.submit(thread.id, { message: "Cancel this" })
+  for (let i = 0; i < 10; i++) await f.owner.submit(thread.id, { message: "Later request " + i })
+  await delayTeamChanges(page)
+  let calls = 0
+  const committed = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+  await page.route(f.api + "tasks/" + job.id + "/decisions", async route => {
+    calls++
+    expect((await route.fetch()).status()).toBe(200)
+    committed.resolve()
+    await release.promise
+    return route.abort("failed")
+  })
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await page.getByRole("button", { name: /Workspace/ }).click()
+  await button(page, "Tasks 11").click()
+  const list = dialog(page).getByRole("region", { name: "My active tasks" })
+  const row = list.locator(".pt-task").filter({ hasText: "Cancel this" })
+  try {
+    await row.getByRole("button", { name: "Cancel" }).click()
+    await committed.promise
+    await list.evaluate(el => { el.scrollTop = 0 })
+  } finally { release.resolve() }
+  await expect(row.getByRole("alert")).toContainText("No confirmation received")
+  await expect(row.getByRole("button", { name: "Edit request" })).toBeDisabled()
+  expect(await list.evaluate(el => el.scrollTop)).toBe(0)
+  await confirm(page, "Refresh")
+  await expect(row).toHaveCount(0)
+  await expect(list).toContainText("My active tasks · 10")
+  expect(calls).toBe(1)
 })
 
 test("a late creation receipt from a replaced host cannot redirect another project's draft", async ({ page }) => {

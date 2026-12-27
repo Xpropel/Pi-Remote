@@ -760,6 +760,7 @@
 
 .pt-task-actions { flex-wrap: wrap; }
 .pt-task-actions .pt-link { min-height: 44px; }
+.pt-decision-check .pt-link { min-height: 44px; flex-shrink: 0; max-width: 42%; }
 .pt-revision {
   display: grid;
   gap: 3px;

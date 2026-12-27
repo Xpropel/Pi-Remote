@@ -2,13 +2,13 @@ import { memo, useLayoutEffect, useMemo, useRef, useState, type RefObject } from
 import { Check, X } from "lucide-react"
 import { getLanguage, t } from "@/i18n/index"
 import {
-  describe, has, problemOf, TeamError, type Decision, type Granted, type Pending, type SessionRef, type TaskSection as Section,
+  describe, has, problemOf, rejectedWrite, TeamError, type Decision, type Granted, type Pending, type SessionRef, type TaskSection as Section,
   type TaskSummary, type TeamClient, type TeamProblem,
 } from "./api"
 import { Problem } from "./controls"
 import { taskMatches } from "./contract"
 import { sharedInput } from "./sharedInput"
-import type { Result } from "./generated/contract"
+import type { Body, Result } from "./generated/contract"
 import { activeStates, hasTeamCredential, historyStates, limits, searchKey } from "./generated/models"
 import { draftLimitMessage, taskIssues, taskNames } from "./labels"
 import { useListReturn, usePager, type ListPlace } from "./Pager"
@@ -219,6 +219,17 @@ const TaskCard = memo(function TaskCard({ item, client, project, current, refres
   const [reason, explain] = useState<string | null>(detail?.explain ? "" : null)
   const [confirming, confirmDismissal] = useState(false)
   const [problem, setProblem] = useState<TeamProblem>()
+  const [unconfirmed, setUnconfirmed] = useState<Body<"decideTask">>()
+  const locked = busy || !!unconfirmed
+  const notice = useRef<HTMLDivElement>(null)
+  const buttons = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    // Keep the actions in reach when the notice appears above them. A late
+    // response must not pull a reviewer back from a different card.
+    const y = notice.current?.getBoundingClientRect().top
+    const view = notice.current?.closest(".pt-task-list")?.getBoundingClientRect()
+    if (view && y !== undefined && y >= view.top && y < view.bottom) buttons.current?.scrollIntoView({ block: "nearest" })
+  }, [problem])
   const write = useViewAction(client)
   const long = item.promptBytes > limits.taskPreviewBytes
   const separate = long || item.preview.split(/\r\n|[\r\n\u2028\u2029]/, 9).length > 8
@@ -226,20 +237,25 @@ const TaskCard = memo(function TaskCard({ item, client, project, current, refres
   const waiting = (separate || !!detail) && !complete
   const sensitive = hasTeamCredential(complete?.prompt ?? item.preview)
   const needsPrompt = waiting && !item.own
+  const blocked = (action: Decision) => busy || needsPrompt || !current || problem?.privateText ||
+    (!!unconfirmed && action !== unconfirmed.action) || (sensitive && action === "approve") ||
+    (reason !== null && (action !== "reject" || !reason.trim()))
   const decide = async (action: Decision) => {
-    if (busy || needsPrompt || !current || problem?.privateText || (sensitive && action === "approve")) return
-    if (reason !== null && (action !== "reject" || !reason.trim())) return
+    if (blocked(action)) return
+    // The receipt binds the reviewer, task revision and private reason.
+    // Preserve the exact decision until its outcome is known or this row
+    // is replaced by a fresh review.
+    const body = unconfirmed ?? {
+      action, operationId: item.id + "_" + item.revision + "_" + action,
+      taskRevision: item.revision, projectRevision: project.revision,
+      ...(complete?.reviewId ? { reviewId: complete.reviewId } : {}),
+      ...(reason ? { rejectionReason: reason.trim() } : {}),
+    }
     setBusy(true)
     setProblem(undefined)
     try {
-      // A retry of a lost response reuses the same decision and snapshot.
-      // A newer state requires a fresh decision on the updated row.
-      await write("decideTask", { taskId: item.id }, {
-        action, operationId: item.id + "_" + item.revision + "_" + action,
-        taskRevision: item.revision, projectRevision: project.revision,
-        ...(complete?.reviewId ? { reviewId: complete.reviewId } : {}),
-        ...(reason ? { rejectionReason: reason.trim() } : {}),
-      })
+      await write("decideTask", { taskId: item.id }, body)
+      setUnconfirmed(undefined)
       if (action === "dismiss" && !client.drafts.get(item.threadId).retry?.replacePending) {
         client.drafts.cancelRevision(item.threadId, item.id)
       }
@@ -247,7 +263,14 @@ const TaskCard = memo(function TaskCard({ item, client, project, current, refres
       completed?.()
     } catch (err) {
       if (err instanceof TeamError && [403, 404, 409].includes(err.status)) refresh()
-      setProblem(problemOf(err))
+      const uncertain = !rejectedWrite(err)
+      setUnconfirmed(uncertain ? body : undefined)
+      const issue = problemOf(err)
+      if (uncertain) {
+        const message = t("No confirmation received. Retry the same request to check its status.")
+        issue.message = err instanceof TeamError ? issue.message + " " + message : message
+      }
+      setProblem(issue)
     } finally { setBusy(false) }
   }
   const pending = active(item)
@@ -257,7 +280,7 @@ const TaskCard = memo(function TaskCard({ item, client, project, current, refres
   const editable = item.own && !waiting && item.state !== "running" && has(project.bits, "prompt") &&
     (!pending || item.due === null || has(project.bits, "schedule"))
   const edit = () => {
-    if (busy || !current || !editable) return
+    if (locked || !current || !editable) return
     const status = client.drafts.revise(project.id, project.revision, item, complete?.prompt ?? item.preview)
     if (status === "ready") showThread()
     else setProblem({ message: status === "limit" ? draftLimitMessage() : status === "busy" ? t("Request in progress") : status === "other"
@@ -265,7 +288,7 @@ const TaskCard = memo(function TaskCard({ item, client, project, current, refres
       : t("This request changed. Open Tasks to check its current status.") })
   }
   const editAction = editable && (
-    <button type="button" className="pt-action" disabled={busy || !current} onClick={edit}>{t("Edit request")}</button>
+    <button type="button" className="pt-action" disabled={locked || !current} onClick={edit}>{t("Edit request")}</button>
   )
   return (
     <div className="pt-task pt-stack compact">
@@ -300,31 +323,36 @@ const TaskCard = memo(function TaskCard({ item, client, project, current, refres
         <div className="pt-stack compact">
           <label className="pt-field">
             {t("Rejection reason")}
-            <input type="text" value={reason} autoComplete="off" disabled={busy} maxLength={limits.rejectionUnits}
+            <input type="text" value={reason} autoComplete="off" disabled={busy} readOnly={!!unconfirmed} maxLength={limits.rejectionUnits}
               {...sharedInput(explain, setProblem)} />
           </label>
           <small>{t("The requester will see this reason until they dismiss the task.")}</small>
-          <button className="pt-link pt-note-toggle" disabled={busy} onClick={() => {
+          <button className="pt-link pt-note-toggle" disabled={locked} onClick={() => {
             explain(null)
             setProblem(undefined)
           }}>{t("Discard reason")}</button>
         </div>
       ) : !needsPrompt && (
-        <button className="pt-link pt-note-toggle" disabled={busy || !current}
+        <button className="pt-link pt-note-toggle" disabled={locked || !current}
           data-list-row={item.id} onClick={event => detail ? explain("") : show?.(item, event.currentTarget, true)}>{t("Add a reason")}</button>
       ))}
-      {problem && <Problem problem={problem} />}
+      {problem && (unconfirmed ? (
+        <div ref={notice} className="pt-row pt-decision-check">
+          <Problem problem={problem} />
+          <button className="pt-link" disabled={busy || !current} onClick={refresh}>{t("Refresh")}</button>
+        </div>
+      ) : <Problem problem={problem} />)}
       {confirming && <small>{t("Remove this task, its saved request and any rejection reason from your history?")}</small>}
-      <div className="pt-row pt-task-actions">
+      <div className="pt-row pt-task-actions" ref={buttons}>
         {item.own ? pending ? (
           <>
-            <button className="pt-link" disabled={busy || !current} onClick={() => void decide("cancel")}>{t("Cancel")}</button>
+            <button className="pt-link" disabled={blocked("cancel")} onClick={() => void decide("cancel")}>{t("Cancel")}</button>
             {editAction}
           </>
         ) : confirming ? (
           <>
-            <button className="pt-link" disabled={busy} onClick={() => confirmDismissal(false)}>{t("Cancel")}</button>
-            <button className="pt-action destructive" disabled={busy || !current} onClick={() => void decide("dismiss")}>{t("Dismiss")}</button>
+            <button className="pt-link" disabled={locked} onClick={() => confirmDismissal(false)}>{t("Cancel")}</button>
+            <button className="pt-action destructive" disabled={blocked("dismiss")} onClick={() => void decide("dismiss")}>{t("Dismiss")}</button>
           </>
         ) : (
           <>
@@ -333,9 +361,9 @@ const TaskCard = memo(function TaskCard({ item, client, project, current, refres
           </>
         ) : (
           <>
-            <button className="pt-action" disabled={busy || !current || needsPrompt || problem?.privateText || (reason !== null && !reason.trim())}
+            <button className="pt-action" disabled={blocked("reject")}
               onClick={() => void decide("reject")}><X size={16} />{t("Reject")}</button>
-            <button className="pt-action primary" disabled={busy || !current || needsPrompt || sensitive || reason !== null}
+            <button className="pt-action primary" disabled={blocked("approve")}
               onClick={() => void decide("approve")}><Check size={16} />{t("Approve")}</button>
           </>
         )}
