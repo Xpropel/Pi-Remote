@@ -257,6 +257,48 @@ test("a missed schedule takes an explicit new instant and rechecks schedule righ
   assert.equal((await f.owner.summary(p.id)).history, 0);
 });
 
+test("a late decision cannot replace a missed schedule between expiry checks", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const { f, p, thread, reviewer } = await approval(t);
+  const due = now + 1000;
+  const schedule = message => f.owner.submit(thread.id, { message, due });
+  const dispatched = await schedule("Running");
+  const queued = await schedule("Approved");
+  const pending = await schedule("Pending");
+
+  now = due + 15 * 60000;
+  await reviewer.decide(dispatched.id, { action: "approve" });
+  const worker = await f.connect(p.key, true);
+  await claim(worker, dispatched);
+  const approve = { action: "approve", operationId: randomUUID() };
+  const accepted = await reviewer.decide(queued.id, approve);
+  assert.equal(accepted.state, "queued");
+
+  // The scheduled dispatch window closes one millisecond later. Leave
+  // the timer paused so the decisions run before the next sweep.
+  now++;
+  await reviewer.decide(pending.id, { action: "reject", rejectionReason: "Late" }, 409);
+  await reviewer.decide(pending.id, { action: "approve" }, 409);
+  await f.owner.decide(pending.id, { action: "cancel" }, 409);
+  await f.owner.decide(queued.id, { action: "cancel", taskRevision: accepted.revision }, 409);
+  assert.deepEqual(await reviewer.decide(queued.id, approve), accepted);
+  const running = await state(f.owner, dispatched);
+  assert.equal((await f.owner.decide(running.id, { action: "cancel", taskRevision: running.revision })).state, "interrupted");
+  await worker.wait("abort");
+  await finish(worker, dispatched, { state: "interrupted" });
+  t.mock.timers.tick(1000);
+  for (const task of [pending, queued]) {
+    assert.equal((await state(f.owner, task)).state, "missed");
+    const log = await f.owner.call("admin/audit?q=" + task.id);
+    assert.equal(log.items.filter(row => row.action === "missed").length, 1);
+  }
+  assert.deepEqual(await reviewer.decide(queued.id, approve), accepted);
+  assert.equal((await reviewer.summary(p.id)).reviews, 0);
+  assert.equal((await f.owner.summary(p.id)).history, 3);
+});
+
 test("preserve prompt whitespace and bind the receipt and full review to the exact UTF-8 input", async t => {
   const { f, p, thread, reviewer } = await approval(t);
   const message = "\n    if ready:\r\n        print('安排')  \r\n" + " ".repeat(500) + "\n";

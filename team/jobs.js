@@ -9,6 +9,7 @@ const { recordUsage } = require("./usage");
 const { hasTeamCredential, historyStates, limits, prompt, reply, retrySource } = require("./protocol/models.mjs");
 const { promptBytes: PROMPT_BYTES, responseBytes: RESPONSE_BYTES, contextBytes: CONTEXT_BYTES } = limits;
 const MISSED_AFTER = 15 * 60_000;
+const overdue = (due, now) => due != null && due < now - MISSED_AFTER;
 
 function sliceUtf8Start(str, maxBytes) {
   if (maxBytes <= 0) return "";
@@ -124,7 +125,7 @@ class TeamStore extends Projects {
         check(source.revision === original.taskRevision, "conflict", 409);
         if (replacement) {
           check((source.state === "queued" || source.state === "approval") && source.dispatched === null &&
-            (source.due === null || source.due >= now - MISSED_AFTER), "conflict", 409);
+            !overdue(source.due, now), "conflict", 409);
           check(source.due === null || permits(project.bits, "schedule"), "forbidden", 403);
         } else check(historyStates.includes(source.state), "conflict", 409);
       }
@@ -274,6 +275,9 @@ class TeamStore extends Projects {
           prior.task_rev === body.taskRevision && prior.rejection_hash === fingerprint, "conflict", 409);
       } else {
         check(job.revision === body.taskRevision && (own || job.state === "approval"), "conflict", 409);
+        // A late decision must not win the race with the periodic expiry
+        // sweep. Running turns and committed receipts have no such deadline.
+        if (job.state === "queued" || job.state === "approval") check(!overdue(job.due, Date.now()), "conflict", 409);
       }
       if (!own && job.review_id) {
         const marker = reviewConfirmation(job.review_id, actor, id, body.taskRevision);
@@ -360,8 +364,9 @@ class TeamStore extends Projects {
       const job = this.db.one("SELECT * FROM jobs WHERE project=? AND id=? AND state='queued'", host.id, jobId);
       const now = Date.now();
       if (!job || (job.due && job.due > now)) return null;
-      if (!live(this.db, job) || (job.due && job.due < now - MISSED_AFTER)) {
-        const state = job.due && job.due < now - MISSED_AFTER ? "missed" : "blocked";
+      const expired = overdue(job.due, now);
+      if (expired || !live(this.db, job)) {
+        const state = expired ? "missed" : "blocked";
         this.db.run("UPDATE jobs SET state=? WHERE id=?", state, jobId);
         this.db.audit(null, state, jobId);
         outcome.changedJob = { project: job.project, member: job.member, state: job.state };
