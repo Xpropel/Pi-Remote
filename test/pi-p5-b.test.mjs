@@ -50,6 +50,8 @@ const M = 60 * S
 
 describe("model/turnError.ts: human-readable turn error mapping (stream-errors, D18)", () => {
   test("overloaded_error maps to friendly message while raw text stays in detail", () => {
+    assert.equal(turnErrorKindOf("constructor"), null)
+    assert.equal(turnErrorKindOf("toString"), null)
     assert.deepEqual(turnErrorOf("error", "overloaded_error"), { text: "Error in this turn:Model provider is busy", error: true, detail: "overloaded_error" })
   })
   test("extracts error kind from raw payload with status code, hiding JSON", () => {

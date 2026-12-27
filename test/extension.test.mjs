@@ -52,6 +52,65 @@ test("mirrorMessages: keeps full branch path (including custom/summary/compactio
   assert.deepEqual(out.map((m) => m.role), ["user", "custom", "branchSummary", "compactionSummary"])
 })
 
+test("provider diagnostics are masked on live, final and mirrored messages without changing Pi history", () => {
+  const text = "401 Authorization: Bearer example-diagnostic-value\nhttps://example.invalid/path?token=link-value"
+  const content = Object.freeze([{ type: "text", text: "Keep code with token=sample as written" }])
+  const message = Object.freeze({ role: "assistant", stopReason: "error", errorMessage: text, content })
+  const entry = Object.freeze({ type: "message", id: "a", message })
+  const check = diagnostic => {
+    assert.match(diagnostic, /401/)
+    assert.doesNotMatch(diagnostic, /example-diagnostic-value|link-value/)
+  }
+  for (const event of [
+    { type: "message_end", message }, { type: "message_start", message }, { type: "turn_end", message },
+  ]) {
+    const projected = ext.projectEvent(event)
+    check(projected.message.errorMessage)
+    assert.equal(projected.message.content, content)
+  }
+  check(ext.projectEvent({ type: "entry_appended", entry }).entry.message.errorMessage)
+  check(ext.projectEvent({ type: "message_update", assistantMessageEvent: { type: "error", error: message } })
+    .assistantMessageEvent.error.errorMessage)
+  check(ext.projectEvent({ type: "message_update", assistantMessageEvent: { type: "error", error: text } })
+    .assistantMessageEvent.error)
+  for (const [type, key] of [["auto_retry_start", "errorMessage"], ["auto_retry_end", "finalError"], ["compaction_end", "errorMessage"]]) {
+    check(ext.projectEvent({ type, [key]: text })[key])
+  }
+  const mirrored = ext.mirrorMessages([entry, message])
+  for (const output of mirrored) {
+    check(output.errorMessage)
+    assert.equal(output.content, content)
+  }
+  const unchanged = { role: "assistant", stopReason: "stop", content }
+  assert.equal(ext.mirrorMessages([unchanged])[0], unchanged)
+  assert.equal(ext.projectEvent({ type: "message_end", message: unchanged }).message, unchanged)
+  assert.equal(message.errorMessage, text)
+})
+
+test("the Pi extension and browser only infer retries for transient provider failures", () => {
+  for (const [diagnostic, retryable] of [
+    ["fetch failed (Proxy response (403) !== 200 when HTTP Tunneling)", false],
+    ["CONNECT tunnel failed, response 407", false],
+    ["fetch failed", true],
+    ["503 temporarily unavailable", true],
+    ["429 insufficient_quota", false],
+    ["429 Too Many Requests", true],
+    ["401 invalid_api_key", false],
+    ["maximum context length exceeded", false],
+  ]) {
+    const bridge = new ext.Bridge()
+    bridge.roomId = "A"
+    bridge.connected = true
+    bridge.authed = true
+    bridge.ws = { bufferedAmount: 0, send() {}, close() {} }
+    bridge.forward({ type: "message_end", message: {
+      role: "assistant", content: [], stopReason: "error", errorMessage: diagnostic,
+    } })
+    assert.equal(!!bridge.pendingRetryError, retryable, diagnostic)
+    bridge.stop()
+  }
+})
+
 test("projectEvent: turn_end omits O(session) context and replaces large images without mutating source objects", () => {
   const image = { type: "image", mimeType: "image/png", data: bigPng }
   const message = { role: "assistant", content: [{ type: "text", text: "hi" }] }

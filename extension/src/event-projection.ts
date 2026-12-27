@@ -1,3 +1,4 @@
+import { redactDiagText } from "./diag";
 import { compactHistoryMessage } from "./message-view";
 import * as crypto from "node:crypto";
 import { FORWARD_RAW, FRAME_MAX_BYTES, HEAVY_FIELD_CHARS, IMAGE_MAX_CHARS, PARTIAL_TAIL_CHARS, PROTOCOL } from "./constants";
@@ -96,6 +97,35 @@ export function projectNotifyEvent(event: any): any {
   return null;
 }
 
+// Provider failures can echo headers or signed URLs. Filter only the
+// diagnostic fields on the wire copy. Never rewrite Pi's session objects,
+// user text, model output, or tool data.
+function providerDiagnostics(value: any): any {
+  if (!value || typeof value !== "object" ||
+      (value.errorMessage == null && value.finalError == null)) return value;
+  let out = value;
+  for (const key of ["errorMessage", "finalError"]) {
+    const field = value[key];
+    if (field == null) continue;
+    const text = typeof field === "string" ? redactDiagText(field) : "Provider error";
+    if (field !== text) {
+      if (out === value) out = { ...value };
+      out[key] = text;
+    }
+  }
+  return out;
+}
+
+function projectedAssistant(message: any): any {
+  return message?.role === "assistant" ? providerDiagnostics(message) : message;
+}
+
+function projectedEntry(entry: any): any {
+  if (entry?.type !== "message") return entry;
+  const message = projectedAssistant(entry.message);
+  return message === entry.message ? entry : { ...entry, message };
+}
+
 function stripPartial(event: any): any {
   if (!event || event.type !== "message_update" || !event.assistantMessageEvent) return event;
   const ame = event.assistantMessageEvent;
@@ -103,6 +133,11 @@ function stripPartial(event: any): any {
   for (const k of Object.keys(ame)) {
     if (k !== "partial") cleanAme[k] = ame[k];
   }
+  if (ame.type === "error") {
+    if (typeof ame.error === "string") cleanAme.error = redactDiagText(ame.error);
+    else if (ame.error) cleanAme.error = providerDiagnostics(ame.error);
+  }
+  if (ame.type === "done" && ame.message) cleanAme.message = projectedAssistant(ame.message);
   return { type: "message_update", usage: event.usage, assistantMessageEvent: cleanAme };
 }
 
@@ -375,6 +410,7 @@ export function addressEntryImages(entry: any): any {
 /** Mirrored message: add addresses only when message.content is the exact original entry content array
  *  (context_edit / synthetic messages build new arrays whose indices do not match get_image). */
 function addressMirroredMessage(message: any, entry: any): any {
+  message = projectedAssistant(message);
   const entryId = entry && typeof entry.id === "string" ? entry.id : "";
   if (!entryId || !message || typeof message !== "object" || !Array.isArray(message.content)) return message;
   const raw = entryAddressableBlocks(entry);
@@ -420,7 +456,7 @@ export function addressProjectedFrame(frame: any, rawContent: any[], entryId: st
 
 /** Raw entry: add addressing fields before image shrinking (shrinkDeep spread preserves them). */
 export function shrinkEntryDeep(entry: any): any {
-  return shrinkDeep(addressEntryImages(entry));
+  return shrinkDeep(addressEntryImages(projectedEntry(entry)));
 }
 
 /** Heavy field summary: {omitted:true, kind, length?, chars}. */
@@ -518,6 +554,11 @@ export function projectEvent(event: any): any {
   if (!event || typeof event !== "object") return event;
   const t = event.type;
   switch (t) {
+    case "auto_retry_start":
+    case "auto_retry_end":
+    case "session_compact_failed":
+    case "compaction_end":
+      return capHeavyFields(shrinkDeep(providerDiagnostics(event)), []);
     case "model_select":
       // Registry objects can carry live headers and provider credentials.
       return { type: t, model: toModel(event.model), previousModel: toModel(event.previousModel), source: event.source };
@@ -530,12 +571,12 @@ export function projectEvent(event: any): any {
         const chars = typeof m.content === "string" ? m.content.length : safeLen(m.content);
         return { type: t, message: { role: "system", timestamp: m.timestamp, chars, omitted: true } };
       }
-      const sm = shrinkDeep(m);
+      const sm = shrinkDeep(projectedAssistant(m));
       return sm === m ? event : { ...event, message: sm };
     }
     case "entry_appended": {
       // This event carries an entry id: attach entryId/blockIndex before shrinking images.
-      const entry = event.entry ? addressEntryImages(event.entry) : event.entry;
+      const entry = event.entry ? addressEntryImages(projectedEntry(event.entry)) : event.entry;
       const out = entry === event.entry ? event : { ...event, entry };
       return capHeavyFields(shrinkDeep(out), []);
     }
@@ -546,7 +587,8 @@ export function projectEvent(event: any): any {
         const v = event[k];
         if (k === "context") out.context = summarizeContext(v);
         else if (k === "entries" && Array.isArray(v)) out.entries = { omitted: true, kind: "array", length: v.length };
-        else if (k === "message" || k === "toolResults") out[k] = shrinkDeep(v);
+        else if (k === "message") out[k] = shrinkDeep(projectedAssistant(v));
+        else if (k === "toolResults") out[k] = shrinkDeep(v);
         else out[k] = v;
       }
       return capHeavyFields(out, ["message", "toolResults"]);

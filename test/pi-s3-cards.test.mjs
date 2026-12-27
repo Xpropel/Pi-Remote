@@ -1,3 +1,4 @@
+import { entryCopyText } from "../ui/src/chat/entryCopy.ts"
 // S3 round 2: cards in stream (code block, diff card, terminal card) share one geometry; unlabeled code block,
 // terminal card collapse on completion, running -> done transitions (no jump, thinking timer, collapse when done); s3-markdown fixture
 // S3 round 3: failed terminal card expansion (liveExpandedOf); human-readable error line (status -> reason, raw in detail); retried turn folding
@@ -179,6 +180,20 @@ describe("human-readable error lines: status -> short reason, raw body in detail
     assert.equal(e.text, "Error in this turn:API key is invalid or expired (401)")
     assert.equal(e.error, true)
     assert.equal(e.detail, '401:\n{\n  "message": "Incorrect API key provided",\n  "type": "invalid_api_key"\n}')
+  })
+  test("older provider errors are masked before both short text and expandable details are rendered", () => {
+    for (const raw of [
+      "Authorization: Bearer example-diagnostic-value",
+      '401: {"message":"Invalid api key","apiKey":"example-diagnostic-value"}',
+      "fetch failed for https://example.invalid/path?token=example-diagnostic-value",
+    ]) {
+      const entry = { type: "message", message: { role: "assistant", content: [], errorMessage: raw } }
+      assert.doesNotMatch(entryCopyText(entry), /example-diagnostic-value/)
+      assert.equal(entryCopyText({ ...entry, message: { ...entry.message, content: raw } }), raw)
+      const shown = err(raw)
+      assert.equal(shown.error, true)
+      assert.doesNotMatch(JSON.stringify(shown), /example-diagnostic-value/)
+    }
   })
   test("429 distinguishes rate limit vs quota; 5xx maps error / unavailable / busy / timeout", () => {
     assert.equal(err("429 You exceeded your current quota, please check your plan and billing details.").text, "Error in this turn:Insufficient account quota (429)")

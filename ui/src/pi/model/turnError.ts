@@ -1,6 +1,6 @@
 /**
  * Turn end reason -> one-line message in stream (design §3.4 stream-errors, D18; PLAN 5.4 lane b). Pure functions loaded directly by node --test.
- * Errors read plainly: "This turn failed: <short reason> (<HTTP status>)"; raw service message goes in detail (expanded via "Details" in stream), never raw JSON inline.
+ * Errors read plainly: "This turn failed: <short reason> (<HTTP status>)"; masked service message goes in detail (expanded via "Details" in stream), never raw JSON inline.
  * pi's AssistantMessage.errorMessage has several formats (pi-ai formatProviderError, provider SDKs):
  * - Error type itself: "overloaded_error";
  * - Status code + raw body: `529 {"type":"error","error":{"type":"overloaded_error",...}}`, `401: {"message":"Incorrect API key provided",...}`,
@@ -12,6 +12,7 @@
  */
 
 /** Recognized error reason -> localized text (short reason shown inline) */
+import { redactDiagnosticText } from "../../relay/diagnosticText.ts"
 import { t, tpl } from "../../i18n/index.ts"
 import { httpStatusOf, turnErrorKindOf } from "../../relay/providerFailure.generated.ts"
 export { httpStatusOf, turnErrorKindOf }
@@ -81,18 +82,18 @@ function providerMessageOf(body: unknown): string | null {
   if (typeof body !== "object" || body === null) return null
   const b = body as { error?: unknown; message?: unknown; detail?: unknown }
   const nested = typeof b.error === "object" && b.error !== null ? (b.error as { message?: unknown }).message : undefined
-  for (const m of [nested, b.message, b.error, b.detail]) if (typeof m === "string" && m.trim()) return m.trim()
+  for (const m of [nested, b.message, b.error, b.detail]) if (typeof m === "string" && m.trim()) return redactDiagnosticText(m).trim()
   return null
 }
 
-/** Details: raw text with error body pretty-printed as indented JSON for readability */
+/** Details: masked text with error body pretty-printed as indented JSON for readability */
 function detailOf(raw: string): string {
   const json = jsonBodyOf(raw)
   if (!json) return raw
   return [json.head, JSON.stringify(json.body, null, 2), json.tail].filter(Boolean).join("\n")
 }
 
-/** text = inline line; detail = expandable raw text (provided only on error when inline text doesn't print it verbatim) */
+/** text = inline line; detail = expandable diagnostic text (provided only on error when inline text doesn't print it verbatim) */
 export type PiTurnEnd = { text: string; error: boolean; detail?: string }
 /** Raw text for AbortSignal / AbortError (DOMException, undici, pi's own format) */
 const ABORT_MESSAGE = /^(?:(?:this |the )?operation (?:was )?aborted|request was aborted|aborterror|aborted)\.?$/i
@@ -132,7 +133,7 @@ const COPY_EN: TurnErrorCopy = {
 function resolveTurnError(stopReason: string | null | undefined, errorMessage: string | null | undefined, copy: TurnErrorCopy): PiTurnEnd | null {
   switch (stopReason) {
     case "error": {
-      const raw = typeof errorMessage === "string" ? errorMessage.trim() : ""
+      const raw = typeof errorMessage === "string" ? redactDiagnosticText(errorMessage).trim() : ""
       if (!raw || UNKNOWN_MESSAGE.test(raw)) return { text: `${copy.prefix}${copy.unknown}`, error: true }
       // On user interrupt (queued "Send immediately" = abort then send), pi 1.3 sometimes records the interrupted model call as stopReason "error"
       // with AbortSignal text as errorMessage. That is a stop, not an error (D18)
