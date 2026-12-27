@@ -89,7 +89,7 @@ const handlers = {
     return { ...data, project: online(live, data.project) };
   },
   projectMembers: ({ store, actor, params, query }) => store.projectMembers(actor, params.projectId, query),
-  assignOwner: ({ store, actor, params, body }) => store.assignOwner(actor, params.projectId, body),
+  assignOwner: ({ store, actor, params, body, outcome }) => store.assignOwner(actor, params.projectId, body, outcome),
   grants: ({ store, actor, params, query, live }) => presence(live, store.grants(actor, params.memberId, query)),
   grant({ store, actor, params, live }) {
     const data = store.grant(actor, params.memberId, params.projectId);

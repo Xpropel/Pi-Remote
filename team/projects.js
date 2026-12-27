@@ -130,7 +130,7 @@ class Projects extends Membership {
   }
   // Ownership identifies a contact. It never creates a grant, changes a
   // credential, replaces a worker or bypasses the ordinary permission checks.
-  assignOwner(actor, projectId, body) {
+  assignOwner(actor, projectId, body, outcome = {}) {
     exact(body, ["version","proof","projectRevision","ownerId"]);
     return this.db.write(() => {
       this.guard(actor, body);
@@ -147,7 +147,7 @@ class Projects extends Membership {
         this.db.run("UPDATE projects SET owner=? WHERE id=?", body.ownerId, projectId);
         this.bump();
         this.db.audit(actor.id, owner ? "assign_owner" : "clear_owner", projectId, owner?.id ?? project.owner);
-      }
+      } else outcome.unchanged = true;
       return { projectId, owner };
     });
   }

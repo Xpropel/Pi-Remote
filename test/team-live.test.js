@@ -527,6 +527,31 @@ test("a failed result and failed disconnect transaction recover without a repeat
   assert.equal(audit.filter(entry => entry.action === "interrupted").length, 1);
 });
 
+test("an unchanged project contact leaves open directories and project views alone", async t => {
+  const f = await service(t);
+  const project = await f.project("Contacts");
+  const path = "admin/projects/" + project.id;
+  const home = await f.connect(f.owner.session);
+  const detail = await f.connect(f.owner.session);
+  const admin = await f.connect(f.owner.session);
+  const watch = () => Promise.all([
+    home.watch(), detail.watch(project.id), admin.watch(null, null, { administration: true }),
+  ]);
+  await watch();
+  const owner = f.owner.member.id;
+  for (const [ownerId, changed] of [[owner, false], [null, true], [null, false], [owner, true]]) {
+    const guard = await f.owner.guard();
+    const update = await f.owner.exchange(path, { ...guard, ownerId, projectRevision: 1 }, 200, "PATCH");
+    assert.equal(update.data.owner?.id ?? null, ownerId);
+    await watch();
+    const resources = [home, detail, admin].map(peer => peer.frames.splice(0).map(row => row.resource));
+    assert.deepEqual(resources, changed ? [["projects"], ["project"], ["directory"]] : [[], [], []]);
+    assert.equal((await f.owner.guard()).version, guard.version + Number(changed));
+    assert.equal((await f.owner.call("admin/audit?q=" + update.requestId)).items.length, Number(changed));
+  }
+  await f.owner.call(path, { ...await f.owner.guard(), proof: "invalid", ownerId: owner, projectRevision: 1 }, 403, "PATCH");
+});
+
 test("resubmitting unchanged permissions preserves logins, active work, directory revision and audit", async t => {
   const f = await service(t);
   const p = await f.project("Workstation");
