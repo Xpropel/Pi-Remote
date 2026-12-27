@@ -85,6 +85,20 @@ function safeFailure(code) {
 // Each reply is bound to the original request, including late replies.
 // Never cache a copied plaintext body or raw exception in the dedupe map.
 function commandReply(entry, frame, store, config) {
+  const message = MESSAGE_COMMANDS.has(entry.command);
+  // The send journal releases an ID on a definitive negative result.
+  // A malformed reply, a different target or a positive result we
+  // cannot safely return gives no such assurance. Older plaintext
+  // hosts may omit the room and rely on the exact wire ID alone.
+  if (message && (frame.id !== entry.wireId || typeof frame.ok !== "boolean" ||
+      ((frame.room !== undefined || entry.protection?.binding) && frame.room !== entry.room.id))) {
+    return safeFailure("result_unknown");
+  }
+  const result = protectedReply(entry, frame, store, config);
+  return message && frame.ok && result?.ok === false ? safeFailure("result_unknown") : result;
+}
+
+function protectedReply(entry, frame, store, config) {
   const grant = entry.protection;
   if (grant?.terminal) return terminalReply(entry, frame, store);
   if (grant?.plain) {

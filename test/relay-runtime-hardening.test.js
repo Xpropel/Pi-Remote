@@ -1035,6 +1035,41 @@ test("pending cid blocks a second send from another tab before and after queue a
   assert.equal(host.frames.filter(f => f.type === "command" || f.type === "message").length, 3);
 });
 
+for (const [problem, result] of [
+  ["a missing status", { room: ROOM }],
+  ["a non-boolean status", { room: ROOM, ok: "false" }],
+  ["a different room", { room: "other-room", ok: false, code: "room_offline" }],
+]) {
+  test("a host reply with " + problem + " cannot confirm or release a message ID", async t => {
+    const relay = await boot();
+    t.after(async () => { await relay.close(); fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true }); });
+    const host = await localRoom(relay);
+    const first = await authedViewer(relay);
+    const second = await authedViewer(relay);
+    const request = { type: "command", room: ROOM, command: "prompt", args: { message: "once", cid: "uncertain" } };
+    first.send({ ...request, id: "first" });
+    const original = await host.type("command");
+    host.send({ type: "command_result", id: original.id, ...result });
+    const ack = await first.type("ack");
+    second.send({ ...request, command: "steer", id: "again" });
+    const retry = await second.wait(frame => frame.id === "again");
+    assert.equal(retry.type, "ack", "another tab cannot forward a possibly executed request");
+    assert.equal(retry.code, "result_unknown");
+    assert.equal(ack.ok, false);
+    assert.equal(ack.code, "result_unknown");
+    assert.equal(host.frames.filter(frame => frame.type === "command").length, 1);
+    await relay.close();
+    const restarted = await boot({ dataDir: relay.cfg.dataDir });
+    try {
+      const reconnected = await localRoom(restarted);
+      const client = await authedViewer(restarted);
+      client.send({ ...request, id: "restored" });
+      assert.equal((await client.wait(frame => frame.id === "restored")).code, "result_unknown");
+      assert.equal(reconnected.frames.some(frame => frame.type === "command"), false);
+    } finally { await restarted.close(); }
+  });
+}
+
 test("a failed handoff leaves its cid usable by a later successful attempt", async (t) => {
   const relay = await boot();
   t.after(async () => { await relay.close(); fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true }); });

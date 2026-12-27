@@ -185,6 +185,25 @@ test("unsealed arguments never reach a keyed computer and mixed or unbound repli
   assert.ok(!JSON.stringify([...relay.rooms.dedupe.values()].map(entry => entry.result)).includes(marker));
 });
 
+test("an unusable positive reply to a sealed message cannot release its delivery reservation", async t => {
+  const { host, viewer, request, receive, call, result, reply } = await setup(t);
+  const args = { cid: random(), message: random() };
+  const frame = request("prompt", args);
+  const pending = call(frame);
+  const wire = await receive(frame);
+  const other = request("prompt", { message: random(), cid: random() });
+  reply(wire, result(other, { disposition: "queued" }));
+  const ack = await pending;
+  const retry = request("steer", args);
+  viewer.send(retry);
+  const response = await viewer.wait(f => f.id === retry.id);
+  assert.equal(response.type, "ack");
+  assert.equal(response.code, "result_unknown");
+  assert.equal(ack.code, "result_unknown");
+  assert.equal(ack.data, undefined);
+  assert.equal(host.frames.filter(f => f.type === "command").length, 1);
+});
+
 test("a pending first snapshot carries its room key, and confirmed empty rooms need no additional resend", async t => {
   const { host, viewer, relay, pointer } = await setup(t, true, {
     persistTranscripts: false, resendSnapshotWaitMs: 40, snapshotCacheTtlMs: 1,
