@@ -45,6 +45,45 @@ async function setup(page: Page, phone: boolean) {
 
 for (const phone of [false, true]) {
   const screen = phone ? "phone" : "desktop"
+  test((phone ? "Android" : screen) + " retains the filtered model and focus across a catalog edit", async ({ page }) => {
+    if (phone) {
+      await page.addInitScript(() => {
+        Object.defineProperty(window, "androidBridge", { value: { postMessage() {} } })
+        localStorage.setItem("pi_remote_relay_active_url_v1", "ws://" + location.host + "/")
+      })
+    }
+    const host = await setup(page, phone)
+    try {
+      await expect(page.locator("html")).toHaveAttribute("data-pi-platform", phone ? "android" : "web")
+      const local = host.body.locator('[data-settings-provider="local"]')
+      await local.locator("button[aria-expanded]").click()
+      await expect(local.locator("[data-model-id]")).toHaveCount(50)
+      const search = local.getByRole("searchbox", { name: "Search models" })
+      await search.fill("model-80")
+      const row = local.locator('[data-model-id="model-80"]')
+      const edit = row.getByRole("button", { name: "Edit" })
+      await edit.press("Enter")
+      const modal = page.locator(".settings-modal:visible")
+      await modal.getByLabel("Display name (optional)").fill("Daily model")
+      await modal.getByRole("button", { name: "Save", exact: true }).click()
+      await expect(modal).toHaveCount(0)
+      await expect.poll(() => host.data().providers.local.models[80].name).toBe("Daily model")
+      await expect(search).toHaveValue("model-80")
+      await expect(row).toContainText("Daily model")
+      await expect(local.locator("[data-model-id]")).toHaveCount(1)
+      await expect(edit).toBeFocused()
+      await expect(edit).toBeInViewport()
+      expect(host.count("models.list")).toBe(3)
+      const second = host.body.locator('[data-settings-provider="second"]')
+      await second.locator("button[aria-expanded]").click()
+      await expect(second.getByRole("searchbox", { name: "Search models" })).toHaveValue("")
+      await expect(second.locator('[data-model-id="other"]')).toBeVisible()
+      expect(host.count("models.list")).toBe(4)
+      expect(host.count("models.update")).toBe(1)
+      expect(host.count("models.discover")).toBe(0)
+    } finally { await host.close() }
+  })
+
   test(`${screen} opens provider summaries without loading every model and pages through the selected provider`, async ({ page }) => {
     const host = await setup(page, phone)
     try {

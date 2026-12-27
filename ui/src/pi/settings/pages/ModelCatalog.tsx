@@ -194,6 +194,7 @@ function CatalogEditor({ dialog, onClose }: { dialog: Editor; onClose: () => voi
 }
 
 type DetailProps = Settings & {
+  data: ReturnType<typeof useModelPage>
   source: CatalogSource
   revision: string
   provider: ProviderInfo
@@ -202,8 +203,7 @@ type DetailProps = Settings & {
   refresh: () => void
 }
 
-function ProviderDetail({ source, revision, provider, canEdit, open, writer, configured, thinking, refresh }: DetailProps) {
-  const data = useModelPage(source, provider.id)
+function ProviderDetail({ source, revision, provider, data, canEdit, open, writer, configured, thinking, refresh }: DetailProps) {
   const catalog = data.page?.models ?? []
   const stale = !!data.page && data.page.revision !== revision
   const [pending, setPending] = useState(false)
@@ -296,14 +296,43 @@ function Providers({ source, children, ...settings }: Settings & { source: Catal
   const data = useProviderPage(source)
   const [expanded, setExpanded] = useState<string | null>(null)
   const [editor, setEditor] = useState<Editor | null>(null)
+  const root = useRef<HTMLDivElement>(null)
+  const returnTo = useRef<{ provider: string; model: string } | null>(null)
   const revision = data.page?.revision
+  const providers = data.page?.providers ?? []
+  // The detail rows disappear while a new revision loads. Keep the search
+  // in the computer's catalog, and read only once the provider is confirmed.
+  const present = expanded && providers.some(provider => provider.id === expanded)
+  const models = useModelPage(present ? source : null, expanded ?? undefined)
+  const toggle = (id: string) => {
+    returnTo.current = null
+    models.setText("")
+    setExpanded(id === expanded ? null : id)
+  }
   const canEdit = !!revision && relay.adminAccess !== "required" && !settings.writer.saving
   const open = (dialog: Opened) => {
     if (revision && canEdit) setEditor({ ...dialog, source, revision })
   }
-  const providers = data.page?.providers ?? []
+  const close = () => {
+    if (editor?.kind === "model" && editor.initial) {
+      returnTo.current = { provider: editor.provider.id, model: editor.initial.id }
+    }
+    setEditor(null)
+  }
+  useLayoutEffect(() => {
+    if (editor || data.loading || models.loading) return
+    const prior = returnTo.current
+    returnTo.current = null
+    if (!prior || prior.provider !== expanded || document.activeElement !== document.body) return
+    // The dialog's original opener may have unmounted. If the edit moved
+    // the model out of the results, keep the search reachable.
+    const target = root.current?.querySelector<HTMLElement>(`[data-model-id="${CSS.escape(prior.model)}"] button`) ??
+      root.current?.querySelector<HTMLElement>('.catalog-detail input[type="search"]') ??
+      root.current?.querySelector<HTMLElement>('input[type="search"]')
+    target?.focus()
+  }, [editor, expanded, data.loading, models.loading])
   return (
-    <div className="model-catalog" data-model-catalog="">
+    <div ref={root} className="model-catalog" data-model-catalog="">
       <div className="catalog-actions">
         <button className="catalog-btn" type="button" disabled={!canEdit} onClick={() => open({ kind: "provider" })}>
           <Plus size={15} aria-hidden="true" />{t("Add provider")}
@@ -325,7 +354,7 @@ function Providers({ source, children, ...settings }: Settings & { source: Catal
         return (
           <div key={provider.id} className="catalog-provider" data-settings-provider={provider.id}>
             <button type="button" className="catalog-choice" aria-expanded={active}
-              onClick={() => setExpanded(active ? null : provider.id)}>
+              onClick={() => toggle(provider.id)}>
               <ProviderIcon provider={provider.id} model={provider.name} size={19} />
               <span className="catalog-title">
                 <strong>{provider.name || provider.id}</strong>
@@ -335,14 +364,14 @@ function Providers({ source, children, ...settings }: Settings & { source: Catal
               {active ? <ChevronDown size={16} aria-hidden="true" /> : <ChevronRight size={16} aria-hidden="true" />}
             </button>
             {active && revision && (
-              <ProviderDetail key={revision} source={source} provider={provider} revision={revision}
+              <ProviderDetail key={revision} source={source} provider={provider} revision={revision} data={models}
                 canEdit={canEdit} open={open} refresh={data.reload} {...settings} />
             )}
           </div>
         )
       })}
       <PageStatus data={data} />
-      {editor && <CatalogEditor dialog={editor} onClose={() => setEditor(null)} />}
+      {editor && <CatalogEditor dialog={editor} onClose={close} />}
     </div>
   )
 }

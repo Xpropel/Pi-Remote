@@ -310,7 +310,8 @@ test("mobile data authenticity: model / extensions / approval drop fake fallback
   assert.match(catalog, /ModelConfigModal/)
   assert.match(catalog, /disabled=\{data\.loading\} onClick=\{data\.reload\}/)
   assert.match(catalog, /useProviderPage\(source\)/)
-  assert.match(catalog, /useModelPage\(source, provider\.id\)/)
+  assert.match(catalog, /providers\.some\(provider => provider\.id === expanded\)/)
+  assert.match(catalog, /useModelPage\(present \? source : null, expanded \?\? undefined\)/)
   assert.doesNotMatch(modelPage.replace(/\/\*[\s\S]*?\*\//g, ""), /relay\.modelMeta|relay\.thinkingLevel|claude-sonnet-4-5/)
   assert.doesNotMatch(modelPage.replace(/\/\*[\s\S]*?\*\//g, ""), /fallbackModel|currentThinking/)
 
