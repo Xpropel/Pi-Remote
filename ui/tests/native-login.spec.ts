@@ -205,3 +205,51 @@ for (const saveData of [false, true]) {
     expect(errors).toEqual([])
   })
 }
+
+for (const overlay of ["delayed", "unsupported"]) {
+  test("Android login follows the current theme when overlay setup is " + overlay, async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.emulateMedia({ colorScheme: "light" })
+    await page.routeWebSocket(/.*/, socket => socket.close())
+    await page.addInitScript(overlay => {
+      const bars = { overlays: 0, style: "", color: "", canvas: "" }
+      Object.assign(window, {
+        androidBridge: { postMessage() {} },
+        bars,
+        Capacitor: {
+          PluginHeaders: [{ name: "StatusBar", methods: ["setStyle", "setBackgroundColor", "setOverlaysWebView"]
+            .map(name => ({ name, rtype: "promise" })) }],
+          Plugins: { PiSystemUi: { setTheme({ theme }: { theme: string }) { bars.canvas = theme } } },
+          async nativePromise(plugin: string, method: string, args: { style: string; color: string }) {
+            if (plugin !== "StatusBar") return {}
+            if (method === "setOverlaysWebView") {
+              bars.overlays++
+              if (overlay === "unsupported") throw new Error("Overlay unavailable")
+              if (bars.overlays === 1) await new Promise(resolve => Reflect.set(window, "finishOverlay", resolve))
+            }
+            if (method === "setStyle") bars.style = args.style
+            if (method === "setBackgroundColor") bars.color = args.color
+            return {}
+          },
+        },
+      })
+    }, overlay)
+    await page.goto("/")
+    await expect(page.getByLabel("Viewer token", { exact: true })).toBeVisible()
+    const bars = () => page.evaluate(() => Reflect.get(window, "bars"))
+    await expect.poll(bars).toMatchObject({ overlays: 1 })
+    await page.emulateMedia({ colorScheme: "dark" })
+    await expect(page.locator("html")).toHaveAttribute("data-pi-theme", "dark")
+    const expected = { style: "DARK", color: "#111111", canvas: "dark" }
+    await expect.poll(bars).toMatchObject(expected)
+    if (overlay === "delayed") {
+      await page.evaluate(async () => {
+        Reflect.get(window, "finishOverlay")()
+        await new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done())))
+      })
+      expect(await bars()).toMatchObject(expected)
+    }
+    await page.emulateMedia({ colorScheme: "light" })
+    await expect.poll(bars).toMatchObject({ style: "LIGHT", color: "#F5F6F8", canvas: "light" })
+  })
+}

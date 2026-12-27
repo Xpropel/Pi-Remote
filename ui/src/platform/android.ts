@@ -257,32 +257,46 @@ export async function nativePickAndScanQrPhoto(): Promise<{
   }
 }
 
+let statusBarRevision = 0
+
+async function syncAndroidCanvas(theme: "light" | "dark") {
+  const cap = (
+    globalThis as {
+      Capacitor?: { Plugins?: { PiSystemUi?: { setTheme?: (opts: { theme: "light" | "dark" }) => Promise<void> | void } } }
+    }
+  ).Capacitor
+  await cap?.Plugins?.PiSystemUi?.setTheme?.({ theme })
+}
+
+async function syncNativeBars(theme: "light" | "dark", revision: number) {
+  const { StatusBar, Style } = await import("@capacitor/status-bar")
+  if (revision !== statusBarRevision) return
+  if (isAndroidNative()) {
+    // Android queues these in order on the UI thread. An unsupported or slow
+    // overlay reply must not block styling or trigger stale writes later.
+    await Promise.allSettled([
+      StatusBar.setOverlaysWebView({ overlay: false }),
+      StatusBar.setStyle({ style: theme === "dark" ? Style.Dark : Style.Light }),
+      StatusBar.setBackgroundColor({ color: theme === "dark" ? "#111111" : "#F5F6F8" }),
+    ])
+  } else if (isIosNative()) {
+    await StatusBar.setOverlaysWebView({ overlay: true })
+    if (revision !== statusBarRevision) return
+    await StatusBar.setStyle({ style: theme === "dark" ? Style.Dark : Style.Light })
+    const { Keyboard, KeyboardStyle } = await import("@capacitor/keyboard")
+    if (revision !== statusBarRevision) return
+    await Keyboard.setStyle({ style: theme === "dark" ? KeyboardStyle.Dark : KeyboardStyle.Light })
+  }
+}
+
 /** Sync native status bar (and iOS keyboard theme) with the active light/dark theme. */
 export async function nativeSyncStatusBar(theme: "light" | "dark"): Promise<void> {
   if (!isNativeApp()) return
-  try {
-    const { StatusBar, Style } = await import("@capacitor/status-bar")
-    if (isAndroidNative()) {
-      await StatusBar.setOverlaysWebView({ overlay: false })
-      await StatusBar.setStyle({ style: theme === "dark" ? Style.Dark : Style.Light })
-      await StatusBar.setBackgroundColor({ color: theme === "dark" ? "#111111" : "#F5F6F8" })
-      const cap = (
-        globalThis as {
-          Capacitor?: { Plugins?: { PiSystemUi?: { setTheme?: (opts: { theme: "light" | "dark" }) => Promise<void> | void } } }
-        }
-      ).Capacitor
-      if (cap?.Plugins?.PiSystemUi?.setTheme) {
-        await cap.Plugins.PiSystemUi.setTheme({ theme })
-      }
-    } else if (isIosNative()) {
-      await StatusBar.setOverlaysWebView({ overlay: true })
-      await StatusBar.setStyle({ style: theme === "dark" ? Style.Dark : Style.Light })
-      const { Keyboard, KeyboardStyle } = await import("@capacitor/keyboard")
-      await Keyboard.setStyle({ style: theme === "dark" ? KeyboardStyle.Dark : KeyboardStyle.Light })
-    }
-  } catch {
-    /* ignore unsupported environments */
-  }
+  // The Android edge-to-edge canvas is available even without the StatusBar plugin.
+  await Promise.allSettled([
+    syncNativeBars(theme, ++statusBarRevision),
+    isAndroidNative() ? syncAndroidCanvas(theme) : undefined,
+  ])
 }
 
 /** Light haptic tap (ticks: segmented control, switch, QR scan, PTY key). */
