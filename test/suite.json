@@ -269,6 +269,7 @@
     "test/ui-room-commands.test.mjs",
     "test/ui-session-files.test.mjs",
     "test/ui-sync.test.mjs",
+    "test/ui-tool-turns.test.mjs",
     "test/ui-usage-robustness.test.mjs",
     "test/ui-ux-upgrade-v230.test.mjs",
     "test/ui-viewer-identity-r1.test.mjs",
