@@ -3060,7 +3060,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
     busyRef.current = !!room?.busy
     if (!resume) {
       const targetDeviceId = (room ? roomDeviceId(room) : null) ?? selectedDeviceRef.current
-      seedSessionModel(id, targetDeviceId, { fetchIfMissing: !room?.online })
+      seedSessionModel(id, targetDeviceId, { rowHint: room, fetchIfMissing: !room.online })
       setQueue({ steering: [], followUp: [] })
       // Clear remote queue on room switch so prior session's pending items never leak into the new session.
       remoteQueueRef.current = emptyRemoteQueue()

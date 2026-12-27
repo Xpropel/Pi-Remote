@@ -17,8 +17,16 @@ import {
 } from "./lazySession"
 import { createRoomReplyOrder, type CurrentField } from "./roomReplies"
 import type { SessionLibrary } from "./data/sessionLibrary.ts"
-import type { ArchiveSession } from "./sessionArchive"
+import { selectedArchiveSession, type ArchiveSession } from "./sessionArchive.ts"
 import type { AgentMessage } from "./transcript"
+
+type ModelRow = {
+  id: string
+  deviceId?: string
+  clearedAt?: number
+  lastModel?: SessionModelCandidate
+  lastThinkingLevel?: string
+}
 
 export interface UseRelayModelSyncDeps {
   authed: boolean
@@ -133,10 +141,17 @@ export function useRelayModelSync(deps: UseRelayModelSyncDeps) {
     (
       sessionId: string,
       deviceId: string | null,
-      rowHint?: { lastModel?: SessionModelCandidate; lastThinkingLevel?: string } | null,
+      rowHint?: ModelRow | null,
     ): ResolvedSessionModel => {
-      const archive = deviceId ? archivesRef.current.get(`${deviceId}\n${sessionId}`) : undefined
-      const known = deviceId ? (library.snapshot().sessionsByDevice[deviceId] ?? []).find((s) => s.id === sessionId) : undefined
+      const listed = deviceId ? library.snapshot().sessionsByDevice[deviceId]?.find(row => row.id === sessionId) : undefined
+      const hint = rowHint?.id === sessionId && (!rowHint.deviceId || rowHint.deviceId === deviceId) ? rowHint : undefined
+      const target = hint ?? roomsRef.current.find(room => room.id === sessionId && roomDeviceId(room) === deviceId) ?? listed
+      // Reused IDs can have an older archive and an older paged row.
+      // Both model and thinking must belong to the selected generation.
+      const known = (listed?.clearedAt ?? 0) === (target?.clearedAt ?? 0) ? listed : undefined
+      const archive = deviceId && target ? selectedArchiveSession(archivesRef.current, {
+        deviceId, id: sessionId, clearedAt: target.clearedAt,
+      }, null) : undefined
       const cached = deviceId ? deviceModelsRef.current.get(deviceId) : undefined
       const profile = deviceId ? profiles.current(deviceId) : undefined
       const configured = profile?.defaultModel && profile.defaultProvider
@@ -147,15 +162,15 @@ export function useRelayModelSync(deps: UseRelayModelSyncDeps) {
         staged: lazyPendingModelRef.current,
         archiveModel: parseSessionModel(archive?.lastModel),
         archiveThinking: archive?.lastThinkingLevel ?? null,
-        rowModel: parseSessionModel(rowHint?.lastModel ?? known?.lastModel),
-        rowThinking: rowHint?.lastThinkingLevel ?? known?.lastThinkingLevel ?? null,
+        rowModel: parseSessionModel(hint?.lastModel ?? known?.lastModel),
+        rowThinking: hint?.lastThinkingLevel ?? known?.lastThinkingLevel ?? null,
         defaultModel: configured ?? cached?.defaultModel ?? null,
         defaultThinking: profile?.defaultThinkingLevel ?? "",
         catalog: cached?.catalog,
         available: cached?.available,
       })
     },
-    [archivesRef, lazyPendingModelRef, profiles, library],
+    [archivesRef, lazyPendingModelRef, profiles, library, roomsRef],
   )
 
   const ensureDeviceModels = useCallback(
@@ -195,7 +210,7 @@ export function useRelayModelSync(deps: UseRelayModelSyncDeps) {
     (
       sessionId: string,
       deviceId: string | null,
-      opts?: { rowHint?: { lastModel?: SessionModelCandidate; lastThinkingLevel?: string } | null; fetchIfMissing?: boolean },
+      opts?: { rowHint?: ModelRow | null; fetchIfMissing?: boolean },
     ) => {
       replyOrder.reset()
       const resolved = resolveSessionModelFor(sessionId, deviceId, opts?.rowHint)
@@ -235,7 +250,7 @@ export function useRelayModelSync(deps: UseRelayModelSyncDeps) {
     const activeRoom = !lazy ? roomsRef.current.find((r) => r.id === activeId) : null
     const activeDeviceId = lazy?.deviceId || (activeRoom ? roomDeviceId(activeRoom) : null) || selectedDeviceRef.current
     if (!activeDeviceId) return
-    const resolved = resolveSessionModelFor(activeId, activeDeviceId, lazy)
+    const resolved = resolveSessionModelFor(activeId, activeDeviceId, lazy ?? activeRoom)
     if (resolved.source !== "none") {
       applyResolvedModel(resolved)
     } else if (authedRef.current && !deviceModelsRef.current.has(activeDeviceId)) {

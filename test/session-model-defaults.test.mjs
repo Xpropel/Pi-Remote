@@ -351,16 +351,62 @@ test("Settings ModelPage: newly added custom models under a configured provider 
   assert.ok(choices.some((c) => c.key === "xing/glm-5.3"), "newly added custom model must appear in Default Model choices");
 });
 
-test("Source contracts: useRelay hydrates existing/fallback models and NewSessionContainer applies configured default model on new rooms", () => {
-  const useRelaySrc = fs.readFileSync(path.resolve("ui/src/relay/useRelay.ts"), "utf8");
-  assert.match(useRelaySrc, /useRelayModelSync\(/);
-  assert.match(useRelaySrc, /seedSessionModel\(/);
+test("model and thinking hydration respect the selected copy, explicit choices and the current device default", async () => {
+  const ui = createRequire(new URL("../ui/package.json", import.meta.url));
+  const { createElement } = ui("react");
+  const { renderToStaticMarkup } = ui("react-dom/server");
+  const loader = createJiti(import.meta.url, { interopDefault: false, alias: { "@": path.resolve("ui/src") } });
+  const { useRelayModelSync } = await loader.import(path.resolve("ui/src/relay/useRelayModelSync.ts"));
+  const id = "report", deviceId = "desktop";
+  const model = modelId => ({ provider: "local", modelId });
+  const old = { id, deviceId, lastModel: model("old-row"), lastThinkingLevel: "high" };
+  const latest = { id, deviceId, clearedAt: 200 };
+  const archive = { id, messages: [], lastModel: model("old-preview"), lastThinkingLevel: "max" };
+  const roomsRef = { current: [latest] };
+  const key = deviceId + "\n" + id;
+  const archivesRef = { current: new Map([[key, archive]]) };
+  const lazyPendingModelRef = { current: null }, lazyCatalogRef = { current: null };
+  let controls, listed = old;
+  const updates = [];
+  const requested = [];
+  function Harness() {
+    controls = useRelayModelSync({
+      roomsRef, archivesRef, lazyPendingModelRef, lazyCatalogRef, thinkingLevelRef: { current: "" },
+      devicesRef: { current: [{ id: deviceId, online: true }] }, authedRef: { current: true },
+      library: { snapshot: () => ({ sessionsByDevice: { [deviceId]: [listed] } }) },
+      profiles: { current: () => ({ defaultModel: "configured", defaultProvider: "local", defaultThinkingLevel: "medium" }) },
+      models: { async available(id) { requested.push(id); return { available: [], models: [] }; } },
+      setModel() {}, setModelMeta(value) { updates.push(value.modelId); }, setThinkingLevel() {},
+    });
+    return null;
+  }
+  renderToStaticMarkup(createElement(Harness));
+  function check(hint, expected, thinking, fetchIfMissing = false) {
+    const selected = controls.seedSessionModel(id, deviceId, { rowHint: hint, fetchIfMissing });
+    assert.equal(selected.modelMeta.modelId, expected);
+    assert.equal(selected.thinkingLevel, thinking);
+    assert.equal(updates.at(-1), expected);
+  }
+  check({ ...latest, lastModel: model("new-row"), lastThinkingLevel: "low" }, "new-row", "low");
+  check(latest, "configured", "medium");
+  check(undefined, "configured", "medium");
+  listed = { ...latest, lastModel: model("current"), lastThinkingLevel: "low" };
+  check(undefined, "current", "low");
+  archivesRef.current.set(key, { ...archive, clearedAt: 200, lastModel: model("current-preview") });
+  check(latest, "current-preview", "max");
+  roomsRef.current = [{ ...old, deviceId: "another" }];
+  check(undefined, "current-preview", "max");
+  lazyPendingModelRef.current = { sessionId: id, model: { ...model("manual"), name: "Manual" }, thinkingLevel: "low" };
+  check(latest, "manual", "low", true);
+  check(latest, "manual", "low", true);
+  assert.deepEqual(requested, [deviceId], "reuse an in-flight lookup");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(lazyCatalogRef.current.deviceId, deviceId);
+  check(latest, "manual", "low", true);
+  assert.deepEqual(requested, [deviceId], "a valid empty catalog is a cached answer");
+});
 
-  const modelSyncSrc = fs.readFileSync(path.resolve("ui/src/relay/useRelayModelSync.ts"), "utf8");
-  assert.match(modelSyncSrc, /resolveInitialSessionModel\(/);
-  assert.match(modelSyncSrc, /models\.observe\(/);
-  assert.match(modelSyncSrc, /models\.available\(deviceId/);
-
+test("new conversations and both settings layouts wire the configured default model", () => {
   const newSessionSrc = fs.readFileSync(path.resolve("ui/src/pi/containers/NewSessionContainer.tsx"), "utf8");
   assert.match(newSessionSrc, /const defaultModel = useDeviceDefaultModel\(relay, device\?\.id \?\? null\)/);
   assert.match(newSessionSrc, /defaultModel: state\.model \? null : defaultModel/);
