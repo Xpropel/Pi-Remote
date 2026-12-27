@@ -449,6 +449,7 @@ For browser workflows, install Playwright Chromium once. Build the production UI
 ```bash
 npm --prefix ui exec -- playwright install chromium
 npm --prefix ui run build
+npm --prefix ui run check:browser
 npm --prefix ui run test:queue
 npm --prefix ui run test:i18n
 npm --prefix ui run test:team
@@ -463,9 +464,17 @@ node test/labs/relay-interface.mjs
 node test/labs/session-window.mjs
 node --expose-gc test/labs/relay-archive.mjs 5000 32 64
 node --expose-gc test/labs/relay-roster.mjs 250 40
+node --expose-gc test/labs/transcript-batches.mjs
 ```
 
 The viewer directory check counts registry reads with 100 connected identities and 2,000 registrations. The history check follows 18,000 messages through repeated appends, a preview and a rewrite. To compare revisions, run both commands with a second v5 checkout as the last argument. Install its dependencies first. Compare CPU time and peak memory alongside the first and last response times.
+
+The transcript batch lab checks that streaming fragments produce the same reply as individual updates. With Chromium installed and the UI built, the two browser labs below measure separate personal and team workloads using disposable loopback services. Compare the same workload on the same machine. Each reports long tasks, frame intervals and input latency over two animation frames. The personal lab also checks the final answer and the unsent draft.
+
+```bash
+node test/labs/transcript-browser.mjs --cpu 2 --rows 900 --shape tools --rounds 3
+node test/labs/team-browser.mjs --cpu 2 --shape markdown --rounds 3
+```
 
 After building the UI, run `node test/labs/personal-link.mjs` to approve a computer in Chromium, sign in with the saved device key and cancel a separate request. With Pi installed, `node test/labs/personal-pi.mjs` sends one message through a real Pi process using a local test model. Both use temporary profiles. The [team checks](DOC/team-api.md#storage-and-verification) cover shared sessions, permissions and long conversations.
 

@@ -449,6 +449,7 @@ npm test
 ```bash
 npm --prefix ui exec -- playwright install chromium
 npm --prefix ui run build
+npm --prefix ui run check:browser
 npm --prefix ui run test:queue
 npm --prefix ui run test:i18n
 npm --prefix ui run test:team
@@ -463,9 +464,17 @@ node test/labs/relay-interface.mjs
 node test/labs/session-window.mjs
 node --expose-gc test/labs/relay-archive.mjs 5000 32 64
 node --expose-gc test/labs/relay-roster.mjs 250 40
+node --expose-gc test/labs/transcript-batches.mjs
 ```
 
 第一个脚本统计 100 个在线身份、2,000 条登记记录下的文件核验次数。第二个脚本用 18,000 条合成消息测试连续追加、预览和重写。需要对照版本时，在这两条命令末尾追加另一个已安装依赖的 v5 工作目录。请结合 CPU 时间、内存峰值、首条和末条响应时间比较。
+
+流式消息测试会比较批量处理和逐条处理的结果。安装 Chromium 并构建网页后，以下脚本使用临时本地服务，分别测量个人和团队模式下的长任务、帧间隔和输入后两个动画帧的耗时。比较版本时请使用同一台机器和相同的测试参数。个人模式脚本还会核对最终回复和未发送的草稿。
+
+```bash
+node test/labs/transcript-browser.mjs --cpu 2 --rows 900 --shape tools --rounds 3
+node test/labs/team-browser.mjs --cpu 2 --shape markdown --rounds 3
+```
 
 构建网页后，运行 `node test/labs/personal-link.mjs`，用 Chromium 批准电脑配对，验证设备密钥登录，再取消另一条申请。安装 Pi 后，`node test/labs/personal-pi.mjs` 会通过真实的 Pi 进程向本机测试模型发送一条消息。两者都使用临时配置。[团队版验证](DOC/team-api.md#storage-and-verification)覆盖共享会话、权限与长对话。
 

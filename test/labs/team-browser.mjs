@@ -7,6 +7,7 @@ import { performance } from "node:perf_hooks"
 import { setTimeout as wait } from "node:timers/promises"
 import { parseArgs } from "node:util"
 import { gzipSync } from "node:zlib"
+import { p95, profile, round } from "../helpers/browser-measure.mjs"
 import { fixture, service } from "../helpers/team.js"
 import { openTeam } from "../../team/database.js"
 import { limits } from "../../team/protocol/models.mjs"
@@ -28,8 +29,6 @@ assert(["markdown", "code", "plain", "unicode"].includes(shape))
 const viewport = { width: 390, height: 844 }
 const tidy = []
 const t = { after: fn => tidy.push(fn) }
-const round = n => Number(n.toFixed(1))
-const p95 = a => a.length ? round([...a].sort((x, y) => x - y)[Math.floor((a.length - 1) * 0.95)]) : 0
 
 function seed() {
   const profile = fixture(t)
@@ -83,65 +82,13 @@ function pieces() {
   return fragments
 }
 
-async function profile(page) {
-  const cdp = await page.context().newCDPSession(page)
-  await cdp.send("Emulation.setCPUThrottlingRate", { rate })
-  await cdp.send("Performance.enable")
-  if (latency) {
-    await cdp.send("Network.enable")
-    await cdp.send("Network.emulateNetworkConditions", {
-      offline: false, latency, downloadThroughput: 3 * 1024 * 1024, uploadThroughput: 1024 * 1024,
-    })
-  }
-  const metrics = async () => Object.fromEntries((await cdp.send("Performance.getMetrics")).metrics.map(m => [m.name, m.value]))
-  await page.addInitScript(() => {
-    const sample = window.__measurement = { start: 0, long: [], frames: [], inputs: [] }
-    new PerformanceObserver(list => {
-      for (const entry of list.getEntries()) if (entry.startTime >= sample.start) sample.long.push(entry.duration)
-    }).observe({ type: "longtask", buffered: true })
-    const frame = ts => {
-      if (sample.last) sample.frames.push(ts - sample.last)
-      sample.last = ts
-      requestAnimationFrame(frame)
-    }
-    requestAnimationFrame(frame)
-    document.addEventListener("input", () => {
-      const start = performance.now()
-      requestAnimationFrame(() => requestAnimationFrame(() => {
-        if (start >= sample.start) sample.inputs.push(performance.now() - start)
-      }))
-    })
-  })
-  const measure = async (action, boot = false) => {
-    const before = await metrics()
-    if (!boot) await page.evaluate(() => Object.assign(window.__measurement,
-      { start: performance.now(), last: null, frames: [], inputs: [], long: [] }))
-    await action()
-    const sample = await page.evaluate(async () => {
-      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
-      const { start, long, frames, inputs } = window.__measurement
-      return { long, frames, inputs, elapsed: performance.now() - start, elements: document.getElementsByTagName("*").length }
-    })
-    const after = await metrics()
-    return {
-      elapsedMs: round(sample.elapsed), taskMs: round(1000 * (after.TaskDuration - before.TaskDuration)),
-      scriptMs: round(1000 * (after.ScriptDuration - before.ScriptDuration)),
-      layoutMs: round(1000 * (after.LayoutDuration - before.LayoutDuration)), heapMiB: round(after.JSHeapUsedSize / 1048576),
-      longTasks: sample.long.length, maxLongMs: Math.max(0, ...sample.long),
-      blockingMs: round(sample.long.reduce((sum, n) => sum + Math.max(0, n - 50), 0)), elements: sample.elements,
-      frameP95Ms: p95(sample.frames), ...(sample.inputs.length ? { inputTwoFramesP95Ms: p95(sample.inputs) } : {}),
-    }
-  }
-  return { measure, cdp }
-}
-
 async function trial(browser, f, index) {
   const page = await browser.newPage({ viewport, isMobile: true, hasTouch: true, serviceWorkers: "block", locale: "en-US" })
   try {
     await page.route("**/*", route => new URL(route.request().url()).origin === f.base ? route.continue() : route.abort())
     const errors = []
     page.on("pageerror", error => errors.push(error.name))
-    const { cdp, measure } = await profile(page)
+    const { cdp, measure } = await profile(page, { rate, latency })
     const button = name => page.getByRole("button", { name, exact: typeof name === "string" })
     const field = name => page.getByLabel(name, { exact: true })
     const out = { index }
