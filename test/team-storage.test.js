@@ -10,7 +10,7 @@ const { createTeam, openTeam, backupTeam, restoreTeam } = require("../team/datab
 const { cleanupTeam } = require("../team/cleanup");
 const { TeamStore, CONTEXT_BYTES } = require("../team/jobs");
 const { startTeamServer } = require("../team/server");
-const { permits, checkedMask, issue } = require("../team/access");
+const { permits, checkedMask, issue, opaqueId } = require("../team/access");
 
 // Produce the original on-disk shape without opening a second live writer.
 function asVersion4(db, feedback = false) {
@@ -674,6 +674,40 @@ test("offline cleanup binds state and exact UTC boundaries, skips uncertain ages
     assert.equal(saved.one("SELECT count(*) AS n FROM jobs WHERE prompt!='' AND project_rev=2").n, 4);
     assert.equal(saved.one("SELECT count(*) AS n FROM jobs WHERE prompt!='' AND state IN ('approval','queued','running')").n, 3);
   } finally { saved.close(); }
+});
+
+test("cleanup selects obsolete history before reading task text sizes in sequence order", t => {
+  const { DatabaseSync } = require("node:sqlite");
+  const { dir, first } = fixture(t);
+  const db = openTeam(dir);
+  try {
+    db.write(() => {
+      const project = opaqueId(), thread = opaqueId();
+      db.run("INSERT INTO projects(id,device,name,active,revision) VALUES(?,'Device','Name',1,2)", project);
+      db.run("INSERT INTO threads(id,project,title,created,updated) VALUES(?,?,'Title',1,1)", thread, project);
+      db.run(`WITH RECURSIVE tasks(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM tasks WHERE i<1000)
+        INSERT INTO jobs(id,request,fingerprint,member,member_rev,project,project_rev,thread,prompt,created,state,rejection_reason)
+        SELECT printf('%032x',i),printf('%032x',i),'sample',?,1,?,CASE WHEN i=1 THEN 2 ELSE 1 END,?,
+          CASE WHEN i<3 THEN '原文' ELSE '' END,i,CASE WHEN i<=3 THEN 'rejected' ELSE 'done' END,
+          CASE WHEN i=3 THEN 'Note 💬' END FROM tasks`, first.member, project, thread);
+    });
+  } finally { db.close(); }
+
+  const prepare = DatabaseSync.prototype.prepare;
+  let plan;
+  const reads = t.mock.method(DatabaseSync.prototype, "prepare", function (sql) {
+    if (sql.includes("j.fingerprint")) plan = prepare.call(this, "EXPLAIN QUERY PLAN " + sql).all('["rejected"]', null, null);
+    return prepare.call(this, sql);
+  });
+  const filter = { states: ["rejected"] };
+  const preview = cleanupTeam(dir, filter);
+  reads.mock.restore();
+  assert.equal(preview.tasks, 2);
+  assert.equal(preview.textBytes, Buffer.byteLength("原文Note 💬"));
+  assert(plan.some(row => row.detail.includes("history_page")));
+  assert(!plan.some(row => row.detail.includes("TEMP B-TREE FOR ORDER BY")));
+  assert.equal(cleanupTeam(dir, { ...filter, confirm: preview.confirmation }).tasks, 2);
+  assert.equal(cleanupTeam(dir).confirmation, null);
 });
 
 test("a failed offline cleanup audit rolls back every change and leaves the earlier records usable", async t => {

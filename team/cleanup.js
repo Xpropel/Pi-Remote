@@ -13,10 +13,15 @@ const { historyStates } = require("./protocol/models.mjs");
 // A role, key or device change advances the corresponding revision. No
 // future grant can make an older revision readable again. Do not infer
 // irreversibility just because a grant or worker is currently absent.
-const candidates = " FROM jobs j JOIN members m ON m.id=j.member JOIN projects p ON p.id=j.project " +
-  "WHERE j.state IN (SELECT value FROM json_each(?)) AND (? IS NULL OR j.updated<?) " +
-  "AND (j.member_rev<m.revision OR j.project_rev<p.revision) " +
-  "AND (j.prompt!='' OR coalesce(j.rejection_reason,'')!='')";
+// Select obsolete IDs using the revisions in the partial history index.
+// The outer lookup keeps confirmation order without sorting task metadata.
+const candidates = ` WHERE j.seq IN (
+  SELECT h.seq FROM jobs h INDEXED BY history_page
+  JOIN members m ON m.id=h.member JOIN projects p ON p.id=h.project
+  WHERE h.state IN ('interrupted','failed','rejected','missed')
+    AND (h.member_rev<m.revision OR h.project_rev<p.revision)
+) AND j.state IN (SELECT value FROM json_each(?)) AND (? IS NULL OR j.updated<?)
+  AND (octet_length(j.prompt)>0 OR octet_length(j.rejection_reason)>0)`;
 
 function selection(before, states = historyStates) {
   check(Array.isArray(states) && states.length && states.length === new Set(states).size &&
@@ -58,7 +63,8 @@ function plan(db, identity, filter) {
   let tasks = 0, textBytes = 0;
   const rows = db.prepare("SELECT j.seq,j.id,j.fingerprint,j.state,j.revision,j.updated," +
     "j.member_rev,j.project_rev,m.revision AS member,p.revision AS project," +
-    "length(CAST(j.prompt AS BLOB))+coalesce(length(CAST(j.rejection_reason AS BLOB)),0) AS bytes" +
+    "octet_length(j.prompt)+coalesce(octet_length(j.rejection_reason),0) AS bytes " +
+    "FROM jobs j JOIN members m ON m.id=j.member JOIN projects p ON p.id=j.project" +
     candidates + " ORDER BY j.seq");
   for (const row of rows.iterate(...filter.bindings)) {
     hash.update(JSON.stringify(row));
@@ -97,8 +103,7 @@ function cleanupTeam(dir, { before, states, confirm } = {}) {
       return writer.write(() => {
         const current = plan(writer.db, identity, filter);
         check(current.confirmation === confirm, "stale_cleanup");
-        const changed = writer.run("UPDATE jobs SET prompt='',rejection_reason=NULL WHERE seq IN (SELECT j.seq" +
-          candidates + ")", ...filter.bindings);
+        const changed = writer.run("UPDATE jobs AS j SET prompt='',rejection_reason=NULL" + candidates, ...filter.bindings);
         check(changed.changes === current.tasks, "stale_cleanup");
         writer.audit(null, "clear_private_tasks");
         return { status: "cleared", before: current.before, states: current.states, tasks: current.tasks,
