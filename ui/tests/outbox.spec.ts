@@ -45,12 +45,13 @@ async function open(context: BrowserContext, first: Page, gate?: ReconnectGate, 
       } else if (msg.type === "query") {
         send(emptyData(msg))
       } else if (msg.type === "subscribe") {
-        send({ type: "subscribed", id, room, online: true, busy: false })
-        send({ type: "snapshot", room, rev: "initial", seq: 0, busy: false, messages: [], truncated: false })
+        send({ type: "subscribed", id, room: msg.room, online: true, busy: false })
+        send({ type: "snapshot", room: msg.room, rev: "initial", seq: 0, busy: false, messages: [], truncated: false })
       } else if (msg.type === "command") {
+        const target = msg.room ?? room
         if (probe && msg.command === "get_commands") {
           probe.resources = true
-          return send({ type: "ack", room, id, ok: true, data: { commands: [
+          return send({ type: "ack", room: target, id, ok: true, data: { commands: [
             { name: "inspect", source: "extension" }, { name: "rubric", source: "prompt" },
           ] } })
         }
@@ -59,11 +60,11 @@ async function open(context: BrowserContext, first: Page, gate?: ReconnectGate, 
           return
         }
         const cid = msg.args?.cid
-        const answer = () => send({ type: "ack", id, room, ok: true, data: { disposition: "queued", settings: {}, available: [] } })
+        const answer = () => send({ type: "ack", id, room: target, ok: true, data: { disposition: "queued", settings: {}, available: [] } })
         if (!cid) return answer()
         gate?.receivedOn.push(connection)
         received.push({ text: msg.args.message, id: cid })
-        const deliver = () => send({ type: "room_event", room, event: { type: "remote_message_delivered", cid, at: Date.now() } })
+        const deliver = () => send({ type: "room_event", room: target, event: { type: "remote_message_delivered", cid, at: Date.now() } })
         if (received.length % 2) { deliver(); answer() }
         else { answer(); deliver() }
       } else if (msg.type === "ping") send({ type: "pong" })
@@ -119,6 +120,124 @@ test("multiple offline pages never overwrite each other, even with Web Locks una
   await expect.poll(() => saved(page), { timeout: 15000 }).toEqual([])
   expect(sent.map(item => item.text)).toEqual(ordered)
   expect(new Set(sent.map(item => item.id)).size).toEqual(ordered.length)
+})
+
+async function openPeer(context: BrowserContext) {
+  const peer = await context.newPage()
+  await peer.goto("/")
+  await expect(box(peer)).toBeVisible()
+  return peer
+}
+
+// Deliver a real storage event between selecting text and inserting its
+// replacement. The writer uses the normal draft debounce and storage key.
+async function publishDraft(writer: Page, reader: Page, text: string) {
+  await reader.evaluate(expected => {
+    delete document.body.dataset.peerDraft
+    const received = (event: StorageEvent) => {
+      if (event.key !== "pi_remote_drafts_v1" || !event.newValue?.includes(expected)) return
+      window.removeEventListener("storage", received)
+      requestAnimationFrame(() => requestAnimationFrame(() => { document.body.dataset.peerDraft = "received" }))
+    }
+    window.addEventListener("storage", received)
+  }, text)
+  await box(writer).fill(text)
+  await expect(reader.locator("body")).toHaveAttribute("data-peer-draft", "received")
+}
+
+test("a storage update before the first keystroke cannot prefix a different tab's offline send", async ({ page, context }) => {
+  const sent = await open(context, page)
+  const peer = await openPeer(context)
+  await context.setOffline(true)
+  await box(peer).selectText()
+  await publishDraft(page, peer, "Page 0 draft")
+  await expect(box(peer)).toBeFocused()
+  await peer.keyboard.insertText("Page 3 message")
+  await box(peer).press("Enter")
+  await expect(box(peer)).toHaveValue("")
+  expect(await saved(peer)).toEqual(["Page 3 message"])
+  await expect(box(page)).toHaveValue("Page 0 draft")
+  expect(sent).toEqual([])
+  await context.setOffline(false)
+  await expect.poll(() => saved(peer)).toEqual([])
+  expect(sent.map(item => item.text)).toEqual(["Page 3 message"])
+  await expect(box(page)).toHaveValue("Page 0 draft")
+})
+
+test("a focused editor catches up on blur but preserves a replacement in its own tab", async ({ page, context }) => {
+  await open(context, page)
+  const peer = await openPeer(context)
+  await box(peer).focus()
+  await publishDraft(page, peer, "First shared copy")
+  await publishDraft(page, peer, "Latest shared copy")
+  await expect(box(peer)).toHaveValue("")
+  await box(peer).blur()
+  await expect(box(peer)).toHaveValue("Latest shared copy")
+  // A peer may have sent the shared message. Its withdrawal must still
+  // clear an untouched copy before another Enter can send it again.
+  await box(peer).focus()
+  await box(page).fill("")
+  await expect(box(peer)).toHaveValue("")
+  await box(peer).blur()
+  await publishDraft(page, peer, "Shared while idle")
+  await expect(box(peer)).toHaveValue("Shared while idle")
+  await box(peer).selectText()
+  await publishDraft(page, peer, "Newer shared copy")
+  await peer.keyboard.insertText("Replacement in this tab")
+  await expect(box(peer)).toHaveValue("Replacement in this tab")
+  await box(peer).blur()
+  await expect.poll(() => peer.evaluate(() => sessionStorage.getItem("pi_remote_tab_drafts_v1"))).toContain("Replacement in this tab")
+  await peer.reload()
+  await expect(box(peer)).toHaveValue("Replacement in this tab")
+  await expect(box(page)).toHaveValue("Newer shared copy")
+})
+
+test("a peer save before and during IME composition leaves the committed text intact", async ({ page, context }) => {
+  const sent = await open(context, page)
+  const peer = await openPeer(context)
+  await box(peer).focus()
+  const input = await context.newCDPSession(peer)
+  try {
+    await publishDraft(page, peer, "Writer before composition")
+    await input.send("Input.imeSetComposition", { text: "pinyin", selectionStart: 6, selectionEnd: 6 })
+    await expect(box(peer)).toHaveValue("pinyin")
+    await publishDraft(page, peer, "Writer during composition")
+    await expect(box(peer)).toHaveValue("pinyin")
+    await input.send("Input.insertText", { text: "拼音" })
+    await expect(box(peer)).toHaveValue("拼音")
+    await box(peer).blur()
+    await expect.poll(() => peer.evaluate(() => sessionStorage.getItem("pi_remote_tab_drafts_v1"))).toContain("拼音")
+    await expect(box(page)).toHaveValue("Writer during composition")
+    expect(sent).toEqual([])
+  } finally {
+    await input.detach()
+  }
+})
+
+test("a deferred shared draft cannot follow the editor into another room", async ({ page, context }) => {
+  const probe: ReceiptProbe = { requests: [], resources: false }
+  await open(context, page, undefined, probe)
+  const peer = await openPeer(context)
+  await box(peer).focus()
+  await publishDraft(page, peer, "Draft in the first room")
+  await expect(box(peer)).toHaveValue("")
+  const other = "other-room"
+  probe.send!({ type: "update", op: "roster", data: {
+    kind: "snapshot", rosterRev: 2, inbox: [], cleanupPending: false,
+    devices: [{ ...historyGrant, id: deviceId, name: "Local device", online: true, platform: "linux" }],
+    rooms: [room, other].map(id => ({
+      id, enc: 0, name: id, label: id, busy: false, online: true, deviceId, accountId: "admin", cwd: "/work",
+    })),
+  } })
+  // Switch without blurring first, as a keyboard shortcut would do.
+  await peer.locator('[data-pi-row-key="other-room"]').first().evaluate(el => (el as HTMLElement).click())
+  await expect.poll(() => peer.evaluate(() => sessionStorage.getItem("pi_room"))).toBe(other)
+  await box(peer).blur()
+  await expect(box(peer)).toHaveValue("")
+  await box(peer).fill("Draft in the other room")
+  await expect.poll(() => peer.evaluate(() => localStorage.getItem("pi_remote_drafts_v1"))).toContain("Draft in the other room")
+  await expect(box(page)).toHaveValue("Draft in the first room")
+  expect(probe.requests).toEqual([])
 })
 
 test("a successful write request followed by a transaction abort leaves the input untouched", async ({ page, context }) => {

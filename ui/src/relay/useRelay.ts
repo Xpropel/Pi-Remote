@@ -472,7 +472,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
     setNotice({ text: t("Another tab edited this draft. Your version stays in this tab."), tone: "warn" })
   }, [setNotice])
   const {
-    draft, draftKey, setDraft, setDraftTracked, captureDraft, holdQueuedDraft, setDraftOwner, draftRef, draftOwnerRef, draftHydratedRef, persistDraftNow, resetDraftBaseline,
+    draft, draftKey, setDraft, setDraftTracked, setDraftFocused, captureDraft, holdQueuedDraft, setDraftOwner, draftRef, draftOwnerRef, draftHydratedRef, persistDraftNow, resetDraftBaseline,
   } = useRelayDrafts(roomId, selectionNonce, noteDraftConflict)
   /**
    * Cids of optimistic bubbles sent by this tab (UI low-risk: queue-sync scanned 10k transcript items per frame).
@@ -4824,6 +4824,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
     captureDraft,
     dropSentPendingFiles,
     setDraft: setDraftTracked,
+    setDraftFocused,
     /** Fork restore: survives regardless of whether command ack or new room subscribe lands first (see restoreDraftAfterSwitch). */
     restoreDraftAfterSwitch,
     /** Busy delivery mode (default auto) and optional persistence. */

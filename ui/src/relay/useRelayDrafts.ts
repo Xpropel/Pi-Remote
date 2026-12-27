@@ -21,9 +21,12 @@ export function useRelayDrafts(roomId: string, selectionNonce: number, onConflic
   // Page lifecycle handlers and rapid room switches can run before React commits.
   // Update the current text synchronously for edits, remote adoption and clears.
   const draftRef = useRef(draft)
+  const focused = useRef(false)
+  const deferred = useRef("")
   const [actions] = useState(createDraftActions)
   const setDraftOwner = useCallback((id: string) => {
     if (id === draftOwnerRef.current) return
+    deferred.current = ""
     actions.switched()
     mode.current = id && readRoomDraft(id, tab) ? "separate" : "shared"
     draftOwnerRef.current = id
@@ -34,6 +37,7 @@ export function useRelayDrafts(roomId: string, selectionNonce: number, onConflic
     return { ...action, read: () => action.active() ? draftRef.current : null }
   }, [actions])
   const setDraft = useCallback((value: string) => {
+    deferred.current = ""
     actions.edited()
     draftRef.current = value
     setDraftState(value)
@@ -110,36 +114,57 @@ export function useRelayDrafts(roomId: string, selectionNonce: number, onConflic
     }
   }, [actions, persistDraftNow, setDraft, tab])
   const resetDraftBaseline = useCallback(() => {
+    deferred.current = ""
     draftBaseRef.current = ""
     mode.current = "shared"
     draftBaseOwnerRef.current = ""
   }, [])
 
+  const receiveDraft = useCallback((remote: string) => {
+    const key = draftOwnerRef.current
+    if (!key || !draftHydratedRef.current || saving.current?.unchanged()) return
+    // Ignore delayed events for a value that has already changed again.
+    if (mode.current === "separate" || remote !== readRoomDraft(key)) return
+    if (mode.current === "editing" && draftRef.current.trim() &&
+        remote !== draftRef.current && remote !== draftBaseRef.current) {
+      isolate(key, draftRef.current)
+      return
+    }
+    const merged = reconcileRemoteDraft(draftRef.current, draftBaseRef.current, remote)
+    // Focus and selection can precede the first input or IME event. A
+    // replacement here would move the caret and prefix the next message.
+    // Keep the old baseline so a local edit still detects the conflict.
+    // Clear untouched copies immediately when another tab sends or erases.
+    if (merged.adopt && remote && focused.current) {
+      deferred.current = remote
+      return
+    }
+    deferred.current = ""
+    draftBaseRef.current = merged.base
+    if (merged.adopt) {
+      mode.current = "shared"
+      setDraft(merged.draft)
+    }
+  }, [isolate, setDraft])
+
+  const setDraftFocused = useCallback((next: boolean) => {
+    focused.current = next
+    if (next || !deferred.current) return
+    const remote = deferred.current
+    deferred.current = ""
+    receiveDraft(remote)
+  }, [receiveDraft])
+
   useEffect(() => {
-    // Another tab updated drafts: refresh matching room draft (outbox and online/offline are already listened to in useRelayOutbox)
     const onStorage = (event: StorageEvent) => {
       if (event.key === null || event.key === DRAFTS_STORAGE_KEY) {
         const key = draftOwnerRef.current
-        if (!key || !draftHydratedRef.current || saving.current?.unchanged()) return
-        const remote = roomDraftFromRaw(event.newValue, key)
-        // Ignore delayed events for a value that has already changed again.
-        if (mode.current === "separate" || remote !== readRoomDraft(key)) return
-        if (mode.current === "editing" && draftRef.current.trim() &&
-            remote !== draftRef.current && remote !== draftBaseRef.current) {
-          isolate(key, draftRef.current)
-          return
-        }
-        const merged = reconcileRemoteDraft(draftRef.current, draftBaseRef.current, remote)
-        draftBaseRef.current = merged.base
-        if (merged.adopt) {
-          mode.current = "shared"
-          setDraft(merged.draft)
-        }
+        receiveDraft(roomDraftFromRaw(event.newValue, key))
       }
     }
     window.addEventListener("storage", onStorage)
     return () => window.removeEventListener("storage", onStorage)
-  }, [isolate, setDraft])
+  }, [receiveDraft])
 
   // Draft persistence baseline (cross-tab sync): align base to stored value whenever owner room changes.
   // Different input/restore vs base -> unsaved local edit; identical -> restore only, skip rewrite.
@@ -181,6 +206,6 @@ export function useRelayDrafts(roomId: string, selectionNonce: number, onConflic
   }, [persistDraftNow])
 
   return {
-    draft, draftKey, setDraft, setDraftTracked, captureDraft, holdQueuedDraft, setDraftOwner, draftRef, draftOwnerRef, draftHydratedRef, persistDraftNow, resetDraftBaseline,
+    draft, draftKey, setDraft, setDraftTracked, setDraftFocused, captureDraft, holdQueuedDraft, setDraftOwner, draftRef, draftOwnerRef, draftHydratedRef, persistDraftNow, resetDraftBaseline,
   }
 }

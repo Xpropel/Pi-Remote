@@ -137,6 +137,7 @@ function defaults(): Relay {
     captureDraft: () => ({ active: () => true, unchanged: () => true, read: () => "" }),
     dropSentPendingFiles: noop,
     setDraft: noop,
+    setDraftFocused: noop,
     restoreDraftAfterSwitch: noop,
     sendMode: "auto",
     setSendMode: noop,

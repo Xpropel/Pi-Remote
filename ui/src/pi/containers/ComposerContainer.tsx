@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type PointerEvent, type ReactNode } from "react"
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type FocusEvent, type PointerEvent, type ReactNode } from "react"
 import { GhostIconButton } from "@/components/kit"
 import { Mic, MicOff, X } from "@/components/kit/icons"
 import { PiSpinner } from "@/components/pi/shared/PiSpinner"
@@ -752,6 +752,13 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
   const slash = useSlashCommands(p, resources)
   const attach = useAttach(p)
   const queue = useQueue(relay)
+  const { setDraftFocused } = relay
+  const onDraftFocus = (event: FocusEvent<HTMLDivElement>) => {
+    if (!isStatic && event.target.matches('[data-cw-id="pi-composer-input"]')) setDraftFocused(event.type === "focus")
+  }
+  useLayoutEffect(() => {
+    if (!isStatic) return () => setDraftFocused(false)
+  }, [isStatic, setDraftFocused])
   const openModelConfigure = () => {
     act.closeMenu()
     // Land on the settings model page; the desktop and mobile rememberers
@@ -1203,6 +1210,8 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
         state={state}
         onDragOver={onDockDragOver}
         onDrop={onDockDrop}
+        onFocusCapture={onDraftFocus}
+        onBlurCapture={onDraftFocus}
         approval={<ApprovalContainer {...p} />}
         blockedBy={ui.blockedBy}
         draft={draft}
