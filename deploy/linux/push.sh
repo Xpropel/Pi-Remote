@@ -58,6 +58,7 @@ kit_files=(
   deploy/lib/local-qr.cjs
   deploy/lib/diagnostic-text.cjs
   deploy/lib/storage-diagnostics.cjs
+  deploy/lib/runtime-archive.cjs
   deploy/lib/window-control.cjs
   deploy/lib/local-config.cjs
   deploy/lib/sync-profile.cjs
@@ -138,6 +139,11 @@ if [ -n "$dir" ]; then
     */./* | */../* | / | //*) die "--dir cannot be / or contain . or .. segments: $dir" ;;
   esac
   dir=${dir%/}
+fi
+# A release ships the locked dependency. Source trees can use the
+# device registry as before. Recovery never needs the package or npm.
+if [ "$action" = install ] && { [ -e "$root/deploy/runtime-ws.tgz" ] || [ -L "$root/deploy/runtime-ws.tgz" ]; }; then
+  kit_files+=(deploy/runtime-ws.tgz)
 fi
 for f in "${kit_files[@]}"; do
   [ ! -L "$root/$f" ] && [ -f "$root/$f" ] && [ -s "$root/$f" ] || die "Missing ${root}/${f} (or file is empty). Stopped without connecting to the server."
@@ -226,7 +232,18 @@ publisher=$staging/deploy/linux/publish-kit.cjs
 node "$publisher" recover "$staging" "$dir"
 if [ "$action" = recover ]; then echo "OK done $want $dir"; exit 0; fi
 if ! command -v npm >/dev/null; then echo "FAIL no_npm"; exit 1; fi
-if ! (cd "$staging" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund --loglevel=error >/dev/null); then
+if ! (cd "$staging" && node -e '
+  const { execFileSync } = require("node:child_process");
+  const { installRuntime } = require("./deploy/lib/runtime-archive.cjs");
+  const run = (cwd, args) => execFileSync("npm", [...args, "--loglevel=error"], {
+    cwd, stdio: ["ignore", "ignore", "inherit"],
+  });
+  try { installRuntime(process.cwd(), process.cwd(), run, () => {}); }
+  catch (error) {
+    if (/runtime archive/i.test(error.message)) console.error(error.message);
+    process.exitCode = 1;
+  }
+'); then
   echo "FAIL npm_ci $dir"
   exit 1
 fi
@@ -318,7 +335,7 @@ while IFS= read -r line; do
     "FAIL no_flock") red "  Install flock from util-linux on the Linux device." ;;
     "FAIL no_node") red "  Node 22.18 or later is required. Check the device account's SSH PATH and nvm installation." ;;
     "FAIL no_npm") red "  Install npm on the device with Node 22.18 or later." ;;
-    "FAIL npm_ci "*) red "  Dependency installation failed. Check registry access and free space on the device." ;;
+    "FAIL npm_ci "*) red "  Dependency installation failed. Check the release archive, available disk space and, for source installs, registry access." ;;
     FAIL*) red "  $line" ;;
     *) echo "  $line" ;;
   esac

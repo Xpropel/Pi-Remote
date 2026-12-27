@@ -768,6 +768,10 @@ esac
     fs.writeFileSync(path.join(bin, "scp"), "#!/bin/sh\nexit 91\n", { mode: 0o755 });
     fs.writeFileSync(path.join(bin, "npm"), `#!/bin/sh
 echo "npm $* @ $PWD" >> '${calls}'
+if [ "$1" = cache ]; then
+  [ "$2" = add ] && [ "$3" = ./ws.tgz ] && [ -s "$3" ] && [ ! -e .env ]
+  exit $?
+fi
 [ "$1" = ci ] && [ ! -e .env ] && [ "\${SIMULATE:-}" != npm ] || exit 1
 ln -s '${path.join(REPO, "node_modules")}' node_modules
 `, { mode: 0o755 });
@@ -964,6 +968,39 @@ function releaseFixture(t) {
   const recover = () => box.run([...args, "--recover"], { SIMULATE: "npm" });
   return { ...box, args, target, store, file, push, recover };
 }
+
+test("a device release uses its locked offline package and rejects damaged input before updating the device", {
+  skip: process.platform !== "linux",
+}, t => {
+  const kit = releaseFixture(t);
+  const file = path.join(kit.repo, "deploy/runtime-ws.tgz");
+  const manifest = path.join(kit.repo, "package-lock.json");
+  const lock = JSON.parse(fs.readFileSync(manifest, "utf8"));
+  const content = Buffer.from("offline device package");
+  lock.packages["node_modules/ws"].integrity = "sha512-" + require("node:crypto").createHash("sha512").update(content).digest("base64");
+  fs.writeFileSync(manifest, JSON.stringify(lock));
+  fs.writeFileSync(file, content);
+  const installed = kit.push();
+  assert.equal(installed.status, 0, installed.stdout + installed.stderr);
+  const calls = installed.calls.split("\n").filter(line => line.startsWith("npm "));
+  assert.equal(calls.length, 2);
+  assert.match(calls[0], /^npm cache add \.\/ws\.tgz /);
+  assert.match(calls[1], /^npm ci --omit=dev /);
+  for (const call of calls) {
+    assert.match(call, / --offline /);
+    assert.match(call, / --ignore-scripts /);
+  }
+  assert.equal(fs.existsSync(kit.file("ws.tgz")), false);
+  assert.equal(fs.existsSync(kit.file(".runtime-cache")), false);
+  const before = fs.readFileSync(kit.file(".pi-remote-kit.json"));
+  fs.writeFileSync(file, "truncated");
+  const invalid = kit.push();
+  assert.notEqual(invalid.status, 0);
+  assert.match(invalid.stdout + invalid.stderr, /runtime archive/i);
+  assert.deepEqual(invalid.calls.split("\n").filter(line => line.startsWith("npm ")), calls);
+  assert.deepEqual(fs.readFileSync(kit.file(".pi-remote-kit.json")), before);
+  assert.equal(kit.recover().status, 0);
+});
 
 test("device pushes fail closed on an interrupted SSH channel, unavailable dependencies, or an active device update", {
   skip: process.platform !== "linux",

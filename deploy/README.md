@@ -179,6 +179,8 @@ copy for review.
 
 Use the SSH alias for the regular Linux user who runs Pi. Set up `deploy/known_hosts` as described above. The remote computer needs Bash, GNU coreutils, tar, `flock`, Node 22.18 or later and npm. Use a separate installation directory for the kit. Keep project files, server data and full source checkouts elsewhere.
 
+For a device with no npm registry access, run the push command from an extracted device release. It carries the original `ws` archive. The installer checks the archive against the lockfile and uses a temporary offline cache before activating the new version. If the archive is damaged, extract a fresh release. Recovery works without npm.
+
 If the SSH login path has no Node executable, the installer checks the device user’s nvm versions
 using the same selection as `device.sh`.
 

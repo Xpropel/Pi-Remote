@@ -51,7 +51,7 @@ function readArchive(file, spec) {
 function installRuntime(root, stage, run, write) {
   const file = path.join(root, archivePath);
   const common = ["--ignore-scripts", "--no-audit", "--no-fund"];
-  const ci = ["ci", "--omit=dev", "--include=prod", ...common];
+  const ci = ["ci", "--omit=dev", ...common, "--include=prod"];
   if (!fs.lstatSync(file, { throwIfNoEntry: false })) {
     write("Installing the locked relay dependency…");
     run(stage, [...ci, "--prefer-offline"]);
