@@ -1,6 +1,7 @@
 "use strict";
 
 const { WebSocket, WebSocketServer } = require("ws");
+const { closeAll, closeChannel } = require("./lifecycle");
 const { check, TeamError, permits } = require("./access");
 const { hasTeamCredential, limits, required, VERSION } = require("./protocol/models.mjs");
 const {
@@ -716,13 +717,17 @@ class TeamLive {
   }
 
   close() {
+    if (this.closing) return this.closing;
     this.closed = true;
     clearInterval(this.tick);
     clearInterval(this.heartbeat);
     for (const peer of this.hosts.values()) retire(peer.turn);
     this.disconnectAll();
-    this.events.close();
-    this.workers.close();
+    this.hosts.clear();
+    this.viewers.clear();
+    this.interruptions.clear();
+    this.closing = closeAll(() => closeChannel(this.events), () => closeChannel(this.workers));
+    return this.closing;
   }
 }
 

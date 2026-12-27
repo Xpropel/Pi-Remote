@@ -8,7 +8,7 @@ const fs = require("node:fs");
 const { once } = require("node:events");
 const path = require("node:path");
 const { makeServeWeb } = require("../relay/web");
-const { acquireDataDirLock, releaseDataDirLock } = require("../relay/dirLock");
+const { serviceLifetime } = require("./lifecycle");
 const { check, opaqueId, TeamError } = require("./access");
 const { openTeam, privateDir } = require("./database");
 const { TeamStore } = require("./jobs");
@@ -271,25 +271,16 @@ async function startTeamServer({ dir, host = "127.0.0.1", port = 8443, tls, publ
   check(typeof trustProxy === "boolean" && typeof requireAdminProof === "boolean");
   const canonical = publicOrigin && serverOrigin(publicOrigin);
   const allowed = originPolicy(tls, publicOrigin, allowedOrigins);
-  const locks = acquireDataDirLock(privateDir(dir));
   const webRoot = path.resolve(__dirname, "../web");
   const serve = makeServeWeb(webRoot, { securityHeaders: false });
   const webCsp = makeWebCspBuilder(webRoot, canonical, allowedOrigins, tls);
   const limiter = authLimit({ trustProxy, max: rateLimitMax, windowMs: rateLimitWindowMs });
-  let db, live, server, closing;
-  const close = () => closing ||= (async () => {
-    live?.close();
-    if (server?.listening) {
-      const drained = new Promise(resolve => server.close(resolve));
-      server.closeAllConnections();
-      await drained;
-    }
-    try { db?.close(); } finally { releaseDataDirLock(locks); }
-  })();
+  const lifetime = serviceLifetime(privateDir(dir));
+  const { close, resources } = lifetime;
   try {
-    db = openTeam(dir);
+    const db = resources.db = openTeam(dir);
     const store = new TeamStore(db, { requireAdminProof });
-    live = new TeamLive(store, limiter);
+    const live = resources.live = new TeamLive(store, limiter);
     const handler = async (req, res) => {
       if (securityHeaders !== false) {
         res.setHeader("X-Content-Type-Options", "nosniff");
@@ -343,7 +334,7 @@ async function startTeamServer({ dir, host = "127.0.0.1", port = 8443, tls, publ
         }
         const limit = ["enrollHost", "publishSnapshots"].includes(context.operation) ? 2400 * 1024 : 200 * 1024;
         context.body = req.method === "GET" ? null : await readBody(req, limit);
-        check(!closing, "unavailable", 503);
+        check(!lifetime.closing, "unavailable", 503);
         reply(res, 200, db.withinRequest(context.requestId, () => execute(context, req, limiter)));
       } catch (err) {
         const error = err instanceof TeamError ? err : new TeamError("unavailable", 503);
@@ -370,21 +361,26 @@ async function startTeamServer({ dir, host = "127.0.0.1", port = 8443, tls, publ
         }
       }
     };
-    server = tls ? https.createServer({ minVersion: "TLSv1.2", ...tls }, handler) : http.createServer(handler);
+    const server = resources.server = tls ? https.createServer({ minVersion: "TLSv1.2", ...tls }, handler) : http.createServer(handler);
     server.requestTimeout = 30_000;
     server.headersTimeout = 15_000;
     server.on("upgrade", (req, socket, head) => {
       const worker = req.url === sockets.worker;
-      if (closing || (!worker && req.url !== sockets.viewer) || !allowed(req) ||
+      if (lifetime.closing || (!worker && req.url !== sockets.viewer) || !allowed(req) ||
           (worker && req.headers.origin !== undefined) || req.headers["sec-websocket-protocol"]) return socket.destroy();
       live.accept(req, socket, head, worker);
     });
     server.listen(port, host);
     await once(server, "listening");
     store.reconcile();
-    return { port: server.address().port, close };
+    const address = server.address();
+    check(address && typeof address !== "string", "unavailable", 503);
+    return { port: address.port, close };
   } catch (error) {
-    await close();
+    try { await close(); }
+    catch (failure) {
+      throw new AggregateError([error, failure], "Team startup and shutdown failed", { cause: error });
+    }
     throw error;
   }
 }

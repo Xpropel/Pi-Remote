@@ -240,6 +240,7 @@
     "test/team-contract.test.mjs",
     "test/team-host.test.js",
     "test/team-invitation.test.js",
+    "test/team-lifecycle.test.js",
     "test/team-live.test.js",
     "test/team-retry.test.js",
     "test/team-server.test.js",
