@@ -151,7 +151,7 @@ function makeServeWeb(webRoot, options = {}) {
    * and block symlinks inside webRoot from escaping to external files (M-2).
    * isIndexFallback=true marks the SPA fallback index.html: if it is missing, return 404 instead of recursing.
    */
-  function sendFile(request, response, file, pathname, isIndexFallback) {
+  function sendFile(request, response, file, pathname, isIndexFallback, retried = false) {
     fs.realpath(file, (realErr, realFile) => {
       if (realErr) {
         if (isNotFound(realErr)) {
@@ -203,7 +203,13 @@ function makeServeWeb(webRoot, options = {}) {
             "Cache-Control": cacheable ? "public, max-age=31536000, immutable" : "no-cache",
             ...missingSecurityHeaders(response, currentSecurityHeaders()),
           };
-          if (serveEncoded(request, response, realFile, fileStat, headers, sendStatus)) return;
+          // Deploying or unlinking an older hard-linked build can change
+          // the descriptor during compression. Resolve the original asset
+          // once more, including root checks and a fresh validator.
+          const recheck = cacheable && !retried
+            ? () => sendFile(request, response, file, pathname, isIndexFallback, true)
+            : undefined;
+          if (serveEncoded(request, response, realFile, fileStat, headers, sendStatus, recheck)) return;
           if (request.method === "HEAD") {
             response.writeHead(200, { ...headers, "Content-Length": fileStat.size });
             response.end();

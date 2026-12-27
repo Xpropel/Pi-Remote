@@ -378,3 +378,60 @@ test("concurrent cold requests share one compression job per representation", as
   }
   assert.equal(open.mock.calls.filter(c => c.arguments[0] === fs.realpathSync(file)).length, 1);
 });
+
+test("a deployment racing the first compressed request revalidates the asset before replying", async t => {
+  const { gunzipSync } = require("node:zlib");
+  const asset = "assets/updated-20a2bac1.js";
+  const headers = { "Accept-Encoding": "gzip" };
+  const original = "const a = 1;\n".repeat(140);
+  const changed = "window.current = true;\n".repeat(140);
+  const target = fs.realpathSync(write(asset, original));
+  const previous = await request("/" + asset, "HEAD", headers);
+  const open = fs.promises.open;
+  let attempts = 0;
+  t.mock.method(fs.promises, "open", (file, ...args) => {
+    if (file === target && ++attempts === 1) write(asset, changed);
+    return open(file, ...args);
+  });
+  const result = await request("/" + asset, "GET", headers);
+  assert.equal(result.status, 200);
+  assert.equal(attempts, 2);
+  assert.equal(result.headers["content-encoding"], "gzip");
+  assert.notEqual(result.headers.etag, previous.headers.etag);
+  assert.equal(gunzipSync(result.bytes).toString(), changed);
+  assert.equal((await request("/" + asset, "GET", { ...headers, "If-None-Match": result.headers.etag })).status, 304);
+  const hit = await request("/" + asset, "GET", headers);
+  assert.equal(hit.headers.etag, result.headers.etag);
+  assert.deepEqual(hit.bytes, result.bytes);
+  assert.equal(attempts, 2);
+});
+
+test("a repeatedly changing asset cannot spin the compression queue or poison its cache", async t => {
+  const { brotliDecompressSync } = require("node:zlib");
+  const asset = "assets/flapping-b544f000.css";
+  const headers = { "Accept-Encoding": "br" };
+  const css = "body { background: white; }\n".repeat(400);
+  const target = fs.realpathSync(write(asset, css));
+  const open = fs.promises.open;
+  let attempts = 0;
+  const churn = t.mock.method(fs.promises, "open", async (file, ...args) => {
+    const handle = await open(file, ...args);
+    if (file === target) {
+      attempts++;
+      const stat = handle.stat.bind(handle);
+      let checks = 0;
+      t.mock.method(handle, "stat", async () => {
+        if (++checks === 2) fs.appendFileSync(file, " ");
+        return stat();
+      });
+    }
+    return handle;
+  });
+  const busy = await request("/" + asset, "GET", headers);
+  assert.equal(busy.status, 503);
+  assert.equal(attempts, 2);
+  churn.mock.restore();
+  const latest = await request("/" + asset, "GET", headers);
+  assert.equal(latest.status, 200);
+  assert.equal(brotliDecompressSync(latest.bytes).toString(), css + "  ");
+});

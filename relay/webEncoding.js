@@ -53,11 +53,13 @@ function matches(raw, tag) {
 
 // Files enter the cache only when both observations of the same open
 // descriptor agree with the path that passed the server's realpath check.
+// A changed descriptor returns null. Aborts and I/O failures are not retried.
 async function encode(job) {
   const fd = await fs.promises.open(job.file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
   try {
     const before = await fd.stat();
-    if (!before.isFile() || stamp(before) !== job.stamp || job.controller.signal.aborted) return;
+    if (!before.isFile() || job.controller.signal.aborted) return;
+    if (stamp(before) !== job.stamp) return null;
     const codec = job.coding === "br" ? zlib.createBrotliCompress({
       params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4, [zlib.constants.BROTLI_PARAM_SIZE_HINT]: before.size },
     }) : zlib.createGzip({ level: 3 });
@@ -67,7 +69,7 @@ async function encode(job) {
       async source => { for await (const chunk of source) chunks.push(chunk); },
       { signal: job.controller.signal },
     );
-    if (stamp(await fd.stat()) !== job.stamp) return;
+    if (stamp(await fd.stat()) !== job.stamp) return null;
     return Buffer.concat(chunks);
   } finally { await fd.close(); }
 }
@@ -110,7 +112,7 @@ function makeWebEncoding() {
     }
   }
 
-  return function serveEncoded(req, res, file, stat, headers, sendStatus) {
+  return function serveEncoded(req, res, file, stat, headers, sendStatus, recheck) {
     if (res.destroyed || res.writableEnded) return true;
     const compressible = /^(?:text\/(?:javascript|css|html)|image\/svg\+xml)\b/.test(headers["Content-Type"]);
     const eligible = compressible && stat.size >= 1024 && stat.size <= MAX_SOURCE;
@@ -156,6 +158,7 @@ function makeWebEncoding() {
       finish(bytes) {
         res.off("close", close);
         if (res.destroyed || res.writableEnded) return;
+        if (bytes === null && recheck) return recheck();
         if (!bytes) return sendStatus(res, 503);
         res.writeHead(200, { ...headers, "Content-Encoding": coding, "Content-Length": bytes.length });
         res.end(bytes);
