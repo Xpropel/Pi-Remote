@@ -15,7 +15,21 @@ const FIRST_PREVIEW_MS = 8;
 const PREVIEW_MS = 25;
 const PREVIEW_SIZES = [4 * 1024, 16 * 1024, 64 * 1024, limits.responseBytes];
 const HANDSHAKE_MS = 15_000;
-const EXPIRY_WARNING_AFTER = 3;
+const WARNING_AFTER = 3;
+
+// Report a prolonged maintenance failure once for the whole service.
+// Only static messages reach the log, never the error or affected IDs.
+function delayReporter(warning, resolved) {
+  let failures = 0;
+  return delayed => {
+    if (delayed) {
+      if (++failures === WARNING_AFTER) console.warn(warning);
+    } else {
+      if (failures >= WARNING_AFTER) console.warn(resolved);
+      failures = 0;
+    }
+  };
+}
 
 // Both fanout paths resolve the same current authority. A single recipient
 // can use the login index directly without preparing a JSON collection.
@@ -81,7 +95,12 @@ class TeamLive {
     this.events = new WebSocketServer({ ...options, maxPayload: 2048 });
     this.workers = new WebSocketServer({ ...options, maxPayload: limits.responseBytes * 6 + 1024 });
     this.heartbeat = setInterval(() => this.ping(), 25_000);
-    let expiryFailures = 0;
+    const reportExpiry = delayReporter(
+      "[team] Task and invitation expiry is delayed. Check disk space and database write access. Retrying.",
+      "[team] Task and invitation expiry has resumed.");
+    const reportDisconnects = delayReporter(
+      "[team] Worker disconnect recovery is delayed. Check disk space and database write access. Retrying.",
+      "[team] Pending worker disconnects have been resolved.");
     this.tick = setInterval(() => {
       let expired;
       try { expired = store.expire({ collectMissed: this.viewers.size > 0 }); }
@@ -89,20 +108,16 @@ class TeamLive {
         // Retry a rolled-back SQLite sweep next tick. Credentials and
         // dispatch check deadlines independently of this maintenance.
         if (error?.code !== "ERR_SQLITE_ERROR" || store.db.db.isTransaction) return this.disconnectAll();
-        // Report each prolonged outage once, without the SQLite error or any team data.
-        if (++expiryFailures === EXPIRY_WARNING_AFTER) {
-          console.warn("[team] Task and invitation expiry is delayed. Check disk space and database write access. Retrying.");
-        }
       }
       try {
+        reportExpiry(!expired);
         if (expired) {
-          if (expiryFailures >= EXPIRY_WARNING_AFTER) console.warn("[team] Task and invitation expiry has resumed.");
-          expiryFailures = 0;
           if (expired.invitations) this.admin("directory");
           else if (expired.missed.length) this.admin("workload");
           this.affected(expired.missed);
         }
         for (const project of this.interruptions.keys()) this.recoverTurn(project);
+        reportDisconnects(this.interruptions.size > 0);
         this.pump();
       } catch { this.disconnectAll(); }
     }, 1000);

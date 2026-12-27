@@ -496,17 +496,21 @@ test("a failed expiry audit retries without interrupting an unrelated worker", a
 });
 
 test("a failed result and failed disconnect transaction recover without a repeated dispatch or another project's outage", async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
   const setup = fixture(t);
   const db = openTeam(setup.dir);
   try {
-    // Open the gate through an ordinary administrator operation after the
-    // two writes fail. No second writer or production fault switch is needed.
+    // Release each project's failed writes through an ordinary administrator
+    // operation. No second writer or production fault switch is needed.
     db.db.exec("CREATE TRIGGER transient BEFORE INSERT ON audit " +
-      "WHEN new.action IN ('done','interrupted') AND NOT EXISTS (SELECT 1 FROM members WHERE name='Recovered') " +
+      "WHEN new.action IN ('done','interrupted') AND EXISTS (SELECT 1 FROM jobs j JOIN projects p ON p.id=j.project " +
+      "WHERE j.id=new.target AND p.device!='Other' AND NOT EXISTS (SELECT 1 FROM members WHERE name='Resume '||p.device)) " +
       "BEGIN SELECT RAISE(ABORT,'temporary storage failure'); END");
   } finally { db.close(); }
   const f = await service(t, setup);
-  const p = await f.project("Recovery"), isolated = await f.project("Other");
+  const notices = [];
+  t.mock.method(console, "warn", (...args) => notices.push(args));
+  const p = await f.project("Recovery"), stalled = await f.project("Stalled"), isolated = await f.project("Other");
   const viewer = await f.connect(f.owner.session);
   await viewer.watch(p.id);
   const independent = await f.connect(isolated.key, true);
@@ -520,7 +524,27 @@ test("a failed result and failed disconnect transaction recover without a repeat
   const replacement = await f.connect(p.key, true);
   assert.equal((await f.owner.call("tasks/" + first.id)).state, "running");
   assert.equal((await f.owner.call("projects/" + p.id)).project.online, false);
-  await f.owner.invite("Recovered");
+  const second = await f.connect(stalled.key, true);
+  const another = await f.owner.start(stalled.id, { title: "Interrupted" });
+  const interrupted = await f.owner.submit(another.id, { message: "No replay" });
+  await claim(second, interrupted.id);
+  second.ws.close();
+  await second.closed;
+  const returned = await f.connect(stalled.key, true);
+  const tick = () => t.mock.timers.tick(1000);
+  tick();
+  tick();
+  assert.deepEqual(notices, []);
+  for (let i = 0; i < 5; i++) tick();
+  assert.equal(notices.length, 1);
+  assert.match(notices[0][0], /worker disconnect.*delayed/i);
+  const healthy = await f.owner.start(isolated.id, { title: "Independent" });
+  const task = await f.owner.submit(healthy.id, { message: "Keep working" });
+  await claim(independent, task.id);
+  assert.equal((await finish(independent, task.id, "Done")).disposition, "committed");
+
+  await f.owner.invite("Resume Recovery");
+  tick();
   await claim(replacement, next.id);
   const stopped = await f.owner.call("tasks/" + first.id);
   assert.equal(stopped.state, "interrupted");
@@ -533,6 +557,24 @@ test("a failed result and failed disconnect transaction recover without a repeat
   const audit = (await f.owner.call("admin/audit?q=" + first.id)).items;
   assert.equal(audit.filter(entry => entry.action === "dispatch").length, 1);
   assert.equal(audit.filter(entry => entry.action === "interrupted").length, 1);
+  for (let i = 0; i < 4; i++) tick();
+  assert.equal(notices.length, 1);
+  assert.equal((await f.owner.call("projects/" + stalled.id)).project.online, false);
+  await f.owner.invite("Resume Stalled");
+  tick();
+  tick();
+  assert.equal((await f.owner.call("tasks/" + interrupted.id)).issue, "worker_disconnected");
+  assert.equal((await f.owner.call("projects/" + stalled.id)).project.online, true);
+  assert(!returned.frames.some(frame => frame.type === "offer"));
+  assert.equal(notices.length, 2);
+  assert.match(notices[1][0], /worker disconnect.*resolved/i);
+  for (const args of notices) {
+    assert.equal(args.length, 1);
+    for (const value of ["temporary storage failure", "Cannot repeat", p.device, p.id, p.key, first.id,
+      stalled.device, stalled.id, stalled.key, interrupted.id, f.owner.key, f.owner.session, setup.dir]) {
+      assert(!args[0].includes(value));
+    }
+  }
 });
 
 test("an unchanged project contact leaves open directories and project views alone", async t => {
