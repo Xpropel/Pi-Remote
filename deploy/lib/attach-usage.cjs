@@ -91,30 +91,34 @@ async function contribution(item, today, signal, deadline, workerRead = false) {
   const days = {}, models = {};
   const modelNames = new Set();
   let lastPair, lastKey;
-  let sessionDay = "", errors = 0;
+  let sessionDay = null, errors = 0;
   let inheritedBefore = null;
   const run = await scanRows(item, { signal, deadline, workerRead, maxLineBytes: MAX_LINE_BYTES, skipImageData: true }, row => {
     if (!object(row)) { errors++; return; }
-    const header = row.type === "session";
+    if (row.type === "session") {
+      // A scan can cross midnight while Pi creates a fork. The first
+      // header still separates copied turns even when the session date
+      // is in the future. A malformed header also consumes this slot.
+      if (sessionDay !== null) { errors++; return; }
+      const created = timestamp(row.timestamp);
+      sessionDay = localDay(created);
+      if (!sessionDay) { errors++; return; }
+      if (typeof row.parentSession === "string" && row.parentSession.trim()) inheritedBefore = created;
+      if (sessionDay > today) errors++;
+      return;
+    }
     const message = row.message;
-    if (!header && (row.type !== "message" || (message?.role !== "user" && message?.role !== "assistant"))) return;
+    if (row.type !== "message" || (message?.role !== "user" && message?.role !== "assistant")) return;
     // Pi writes copied branch entries with their original entry times.
     // Only skip a leading prefix that strictly predates this child. An
     // equal/missing timestamp or a late provider clock is not proof of
     // inheritance. Never open a path supplied by the parentSession field.
-    if (!header && inheritedBefore !== null) {
+    if (inheritedBefore !== null) {
       if (timestamp(row.timestamp) < inheritedBefore) return;
       inheritedBefore = null;
     }
-    const time = timestamp(header ? row.timestamp : message.timestamp ?? row.timestamp);
-    const day = localDay(time);
+    const day = localDay(timestamp(message.timestamp ?? row.timestamp));
     if (!day || day > today) { errors++; return; }
-    if (header) {
-      if (sessionDay) { errors++; return; }
-      sessionDay = day;
-      if (typeof row.parentSession === "string" && row.parentSession.trim()) inheritedBefore = time;
-      return;
-    }
     const activity = bucket(days, day);
     activity.messages[message.role]++;
     const usage = message.usage;
@@ -150,14 +154,14 @@ async function contribution(item, today, signal, deadline, workerRead = false) {
   // contribution. Stable malformed lines are counted in coverage.
   if (run.bytes < item.size || (run.partial && performance.now() >= deadline)) return null;
   sessionDay ||= Object.keys(days).sort()[0];
-  if (sessionDay) bucket(days, sessionDay).sessions++;
+  if (sessionDay && sessionDay <= today) bucket(days, sessionDay).sessions++;
   const totalErrors = errors + run.invalid + run.discarded;
   return {
     revision: item.stamp, size: item.size, days, models,
     errors: totalErrors,
     ...(totalErrors && { invalid: run.invalid, discarded: run.discarded }),
     // A future-dated log can become valid tomorrow without another write.
-    ...(errors && { checkedDay: today }),
+    ...(errors && { checkedDay: today, branchDayChecked: true }),
   };
 }
 
@@ -233,8 +237,14 @@ function validEntry(item, entry, today, checked) {
   // Earlier readers could miss a BOM-prefixed header or discard an
   // image-bearing message across chunks. Recheck old partial records
   // once, keeping the healthy counters even for a large installation.
-  if (entry.errors && (!count(entry.invalid) || !count(entry.discarded) ||
-      entry.invalid + entry.discarded > entry.errors)) return false;
+  if (entry.errors) {
+    if (!count(entry.invalid) || !count(entry.discarded)) return false;
+    const unreadable = entry.invalid + entry.discarded;
+    if (unreadable > entry.errors) return false;
+    // Early v5 readers could count a future fork's copied turns. Revisit
+    // only entries with row errors, leaving the healthy cache intact.
+    if (unreadable < entry.errors && (entry.checkedDay !== today || entry.branchDayChecked !== true)) return false;
+  }
   for (const [date, stats] of Object.entries(entry.days)) {
     if (!checked.dates.has(date)) {
       if (!/^\d{4}-\d\d-\d\d$/.test(date) || date > today || shiftDay(date, 0) !== date) return false;

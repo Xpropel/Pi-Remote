@@ -163,6 +163,74 @@ test("usage excludes only pre-creation copies, never later work or ordinary back
   assert.ok(!JSON.stringify(snapshot).includes("unavailable/parent"))
 })
 
+test("usage excludes copied turns across midnight and repairs only the affected v5 cache entry", async t => {
+  const root = mkTemp(), cachePath = path.join(root, "cache.json")
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const midnight = new Date(2026, 9, 21).getTime()
+  const now = midnight - 1
+  const turns = [msg("user", now - 2), msg("assistant", now - 1, { usage: usageOf(140) })]
+  const source = writeSession(root, "parent", [sessionRow(now - 3), ...turns])
+  writeSession(root, "child", [{ ...sessionRow(midnight), id: "child", parentSession: source }, ...turns])
+  const options = { sessionRoot: root, cachePath, now, memo: {} }
+  const verify = ({ snapshot }) => {
+    assert.equal(snapshot.summary.totals.tokens, 140)
+    assert.equal(snapshot.summary.totals.messagesUser, 1)
+    assert.equal(snapshot.summary.totals.messagesAssistant, 1)
+    assert.equal(snapshot.summary.totals.sessions, 1)
+    assert.equal(snapshot.coverage.errors, 1)
+    assert.equal(snapshot.coverage.truncated, true)
+  }
+  verify(await scanUsage(options))
+  const warm = await scanUsage(options)
+  verify(warm)
+  assert.equal(warm.diagnostics.cacheHitFiles, 2)
+
+  // Older v5 scans ignored the future header, then counted the copied
+  // turns and inferred another session on the parent day.
+  const cache = JSON.parse(fs.readFileSync(cachePath, "utf8"))
+  const [key, child] = Object.entries(cache.files).find(([, row]) => row.errors)
+  const parent = Object.values(cache.files).find(row => !row.errors)
+  cache.files[key] = {
+    revision: child.revision, size: child.size, days: parent.days, models: parent.models,
+    errors: 1, invalid: 0, discarded: 0, checkedDay: localDayKey(now),
+  }
+  fs.writeFileSync(cachePath, JSON.stringify(cache))
+  const repaired = await scanUsage(options)
+  verify(repaired)
+  assert.equal(repaired.diagnostics.parsedFiles, 1)
+  assert.equal(repaired.diagnostics.cacheHitFiles, 1)
+  assert.equal((await scanUsage(options)).diagnostics.cacheHitFiles, 2)
+  const next = await scanUsage({ ...options, now: midnight })
+  assert.equal(next.diagnostics.parsedFiles, 1)
+  assert.equal(next.snapshot.coverage.errors, 0)
+  assert.equal(next.snapshot.coverage.truncated, false)
+  assert.deepEqual(next.snapshot.days.map(day => [day.date, day.sessions, day.tokens.total]),
+    [[localDayKey(now), 1, 140], [localDayKey(midnight), 1, 0]])
+})
+
+test("usage trusts only the first session header for a branch boundary", async t => {
+  const root = mkTemp()
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const midnight = new Date(2026, 9, 21).getTime()
+  const now = midnight - 1
+  const parentSession = "not-a-readable-source.jsonl"
+  const reply = tokens => msg("assistant", now - 10, { usage: usageOf(tokens) })
+  writeSession(root, "future", [
+    { ...sessionRow(midnight), parentSession }, sessionRow(now), reply(100),
+    { ...reply(7), timestamp: new Date(midnight).toISOString() },
+  ])
+  writeSession(root, "invalid", [
+    { ...sessionRow(now), timestamp: "invalid", parentSession },
+    { ...sessionRow(now), parentSession }, reply(3),
+  ])
+  const { snapshot } = await scanUsage({ sessionRoot: root, now })
+  assert.equal(snapshot.coverage.errors, 4)
+  assert.equal(snapshot.coverage.truncated, true)
+  assert.equal(snapshot.summary.totals.tokens, 10)
+  assert.equal(snapshot.summary.totals.messagesAssistant, 2)
+  assert.equal(snapshot.summary.totals.sessions, 1)
+})
+
 test("usage labels keep model identifiers without copying credentials or local model paths into reports or cache", async t => {
   const root = mkTemp(), cachePath = path.join(root, "cache.json")
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
