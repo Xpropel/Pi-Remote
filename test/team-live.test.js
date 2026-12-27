@@ -385,6 +385,47 @@ test("a failed initial queue read releases the worker slot for a fresh process",
   assert.equal(JSON.parse((await offered)[0]).taskId, task.id);
 });
 
+test("an idle worker's queue failure leaves other projects streaming and queued receipts valid", async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const f = await service(t);
+  const idle = await f.project("Idle"), active = await f.project("Active");
+  const pending = await f.owner.start(idle.id, { title: "Queue" });
+  const thread = await f.owner.start(active.id, { title: "Stream" });
+  const first = await f.connect(idle.key, true);
+  const worker = await f.connect(active.key, true);
+  const viewer = await f.connect(f.owner.session);
+  await viewer.watch(active.id, thread.id);
+  const { id: taskId } = await f.owner.submit(thread.id, { message: "Live" });
+  await claim(worker, taskId);
+  const candidate = TeamStore.prototype.candidate;
+  let unavailable = true;
+  t.mock.method(TeamStore.prototype, "candidate", function (host) {
+    if (unavailable && host.id === idle.id) throw new Error("queue unavailable");
+    return candidate.call(this, host);
+  });
+
+  t.mock.timers.tick(1000);
+  const idleCode = await first.closed;
+  worker.send({ type: "progress", taskId, offset: 0, text: "答" });
+  assert.equal(await Promise.race([viewer.closed, viewer.wait("progress").then(row => row.text)]), "答");
+  assert.equal(idleCode, 1011);
+
+  unavailable = false;
+  const second = await f.connect(idle.key, true);
+  unavailable = true;
+  const body = { message: "Once", operationId: opaqueId() };
+  const queued = await f.owner.submit(pending.id, body);
+  assert.equal(await second.closed, 1011);
+  assert.equal((await finish(worker, taskId, "Answer")).disposition, "committed");
+  assert.deepEqual(await f.owner.submit(pending.id, body), queued);
+  unavailable = false;
+  const replacement = await f.connect(idle.key, true);
+  assert.equal((await claim(replacement, queued.id)).message, "Once");
+  await finish(replacement, queued.id, "Done");
+  assert.deepEqual((await f.owner.history(pending.id)).items.map(row => row.body), ["Once", "Done"]);
+  assert.equal(viewer.ws.readyState, WebSocket.OPEN);
+});
+
 test("a failed expiry audit retries without interrupting an unrelated worker", async t => {
   let now = Date.now();
   t.mock.method(Date, "now", () => now);

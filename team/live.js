@@ -530,11 +530,16 @@ class TeamLive {
   }
 
   pump(project) {
-    if (project) {
-      const peer = this.hosts.get(project);
-      if (peer) this.advance(peer);
-    } else {
-      for (const peer of this.hosts.values()) this.advance(peer);
+    const workers = project ? [this.hosts.get(project)] : this.hosts.values();
+    for (const peer of workers) {
+      if (!peer) continue;
+      try { this.advance(peer); }
+      catch {
+        // Fail closed for this worker. Other projects independently check
+        // their current host, task and permissions before sending anything.
+        retire(peer.turn);
+        peer.socket.close(1011);
+      }
     }
   }
 
