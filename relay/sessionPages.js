@@ -127,8 +127,8 @@ function sessionList(request, { accountId, index, rooms, config, tokens }) {
   const page = end => ({ ...response, revision, total, truncated: end < total, nextCursor: end < total ? revision + "." + end : null });
   const history = rooms.sessionChanges;
   const unchanged = params.ifRevision === revision;
+  if (unchanged) history.touch(revision);
   if (unchanged && view.pageEnds.has(count)) {
-    if (params.loaded <= total) history.remember(accountId, deviceId, view, params.loaded);
     return { kind: "unchanged", ...page(view.pageEnds.get(count)) };
   }
   if (!unchanged && params.loaded) {
@@ -136,7 +136,7 @@ function sessionList(request, { accountId, index, rooms, config, tokens }) {
     if (result) {
       const changed = { kind: "changes", ...page(result.end), changes: result.changes };
       if (Buffer.byteLength(JSON.stringify(changed)) <= budget) {
-        history.remember(accountId, deviceId, view, result.end);
+        history.remember(accountId, deviceId, view, result);
         return changed;
       }
     }
@@ -157,7 +157,7 @@ function sessionList(request, { accountId, index, rooms, config, tokens }) {
     sessions.push(row);
   }
   const end = start + sessions.length;
-  history.remember(accountId, deviceId, view, end);
+  if (!unchanged) history.remember(accountId, deviceId, view, { start, end });
   if (!start) view.pageEnds.set(count, end);
   return unchanged ? { kind: "unchanged", ...page(end) } : { kind: "page", ...page(end), sessions };
 }

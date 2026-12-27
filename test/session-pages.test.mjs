@@ -290,6 +290,71 @@ test("changes require a served prefix in the same account and computer and small
   assert.ok(evicted.sessions && !evicted.changes)
 })
 
+test("revalidation and a distant search cursor cannot establish a list prefix that was never served", async t => {
+  const { relay, query, rows } = await setup(t, 110)
+  const base = await query({ limit: 3 })
+  const history = relay.rooms.sessionChanges
+  const matches = await query({ query: "notes", limit: 40 })
+  const distant = await query({ cursor: matches.nextCursor, limit: 1 })
+  assert.equal(distant.sessions[0].id, rows[40].id)
+  assert.equal(history.count, 3)
+  for (const limit of [3, 100]) {
+    const result = await query({ limit, ifRevision: base.revision, loaded: 90 })
+    assert.equal(result.kind, "unchanged")
+    assert.equal(history.count, 3)
+  }
+  assert.ok(relay.index.applyManifest("admin", "pc", { sessions: [{ ...rows[0], name: "Updated" }] }).ok)
+  const fallback = await query({ limit: 3, ifRevision: base.revision, loaded: 90 })
+  assert.equal(fallback.kind, "page")
+  const served = await query({ limit: 3, ifRevision: base.revision, loaded: 3 })
+  assert.deepEqual(mergeChanges(base.sessions, served), fallback.sessions)
+})
+
+test("two viewers refreshing different depths read each new identity from SQLite only once", async t => {
+  const { relay, query, rows, connect } = await setup(t, 121)
+  const peer = readIndex(await connect(activeCaps))
+  const base = await query()
+  const edited = { ...rows[40], name: "Moved", updatedAt: 150000 }
+  assert.ok(relay.index.applyManifest("admin", "pc", { sessions: [edited] }).ok)
+  const tags = t.mock.method(relay.index.sessionCatalog("admin", "pc"), "tags")
+  const refresh = (read, loaded) => read({ ifRevision: base.revision, loaded })
+  const first = await refresh(query, 50)
+  const full = await refresh(peer, rows.length)
+  const shorter = await refresh(query, 20)
+  const expected = mergeChanges(base.sessions, full)
+  assert.equal(expected[0].id, edited.id)
+  assert.deepEqual(mergeChanges(base.sessions.slice(0, 50), first), expected.slice(0, 50))
+  assert.deepEqual(mergeChanges(base.sessions.slice(0, 20), shorter), expected.slice(0, 20))
+  assert.deepEqual(tags.mock.calls.map(call => call.arguments.slice(0, 2)), [[0, 50], [50, 71]])
+  assert.equal(relay.rooms.sessionChanges.count, 2 * rows.length)
+})
+
+test("interrupted pages and over-budget changes never extend retained history beyond the reply", async t => {
+  const { relay, query, rows } = await setup(t, 14, { viewerMaxBufferBytes: 4800 })
+  const history = relay.rooms.sessionChanges
+  const first = await query({ limit: 7 })
+  const store = relay.index.sessionCatalog("admin", "pc")
+  const read = store.tags
+  const blocked = t.mock.method(store, "tags", function* (...args) {
+    for (const row of read.apply(this, args)) {
+      yield row
+      throw new Error("interrupted catalog read")
+    }
+  })
+  assert.equal((await query({ cursor: first.nextCursor })).code, "server_error")
+  blocked.mock.restore()
+  assert.equal(history.windows.get(first.revision).items.length, first.sessions.length)
+  const last = await query({ cursor: first.nextCursor })
+  assert.equal(last.nextCursor, null)
+  assert.equal(history.count, rows.length)
+  const edit = { ...rows.at(-1), name: "字".repeat(2000) }
+  assert.ok(relay.index.applyManifest("admin", "pc", { sessions: [edit] }).ok)
+  const fallback = await query({ limit: 7, ifRevision: first.revision, loaded: rows.length })
+  assert.equal(fallback.kind, "page")
+  assert.equal(history.windows.get(fallback.revision).items.length, fallback.sessions.length)
+  assert.equal(history.count, rows.length + fallback.sessions.length)
+})
+
 test("only paged readers near the connection budget receive a bounded refill hint", async t => {
   const { sessionList } = await import("../relay/sessionPages.js")
   const { relay } = await setup(t, 7)
