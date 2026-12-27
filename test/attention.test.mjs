@@ -6,13 +6,14 @@ import test from "node:test"
 import assert from "node:assert/strict"
 const _prevNav = Object.getOwnPropertyDescriptor(globalThis, "navigator")
 Object.defineProperty(globalThis, "navigator", { value: { languages: ["en-US"], language: "en-US" }, configurable: true })
-let attentionCountByDevice, attentionCountOf, attentionForRoom, attentionItemsOf, attentionRoomTitle, emptyRoomTurnTracker, forgetRoomTurnEnd, forgetRoomTurnEnds, roomAttentionSeedOf, roomTurnEndsOf, roomTurnSeedsOf, seedRoomTurnEnds, trackRoomEventEdge, trackRoomListEdges, trackRoomOfflineEdge
+let attentionCountByDevice, attentionCountOf, attentionForRoom, indexRoomAttention, attentionItemsOf, attentionRoomTitle, emptyRoomTurnTracker, forgetRoomTurnEnd, forgetRoomTurnEnds, roomAttentionSeedOf, roomTurnEndsOf, roomTurnSeedsOf, seedRoomTurnEnds, trackRoomEventEdge, trackRoomListEdges, trackRoomOfflineEdge
 let attentionDotOf, parseRooms, dialogStatusPhrase, roomEventPhrase, roomStatusLine, cleanSessionTitleText, truncateCodePoints, SESSION_TITLE_MAX
 try {
   ;({
     attentionCountByDevice,
     attentionCountOf,
     attentionForRoom,
+    indexRoomAttention,
     attentionItemsOf,
     attentionRoomTitle,
     emptyRoomTurnTracker,
@@ -693,4 +694,27 @@ test("bulk retirement preserves newer receipts and other rooms without copying u
   assert.equal(next.ends.size, 2)
   assert.equal(seeded.ends.size, 3)
   assert.equal(forgetRoomTurnEnd(next, "room-a").busy, seeded.busy)
+})
+
+test("indexed attention preserves first-match urgency across device copies, missing device IDs and offline notices", () => {
+  const items = [
+    { kind: "device-offline", roomId: "work", deviceId: "desk" },
+    { kind: "waiting", roomId: "work", deviceId: "laptop" },
+    { kind: "error", roomId: "work", deviceId: "desk" },
+    { kind: "done", roomId: "work", deviceId: null },
+    { kind: "done", roomId: "work", deviceId: "phone" },
+    { kind: "error", roomId: "work", deviceId: "desk" },
+    { kind: "error", roomId: "other", deviceId: "phone" },
+    { kind: "done", roomId: "", deviceId: null },
+  ]
+  for (let i = 0; i <= items.length; i++) {
+    for (const sample of [items.slice(i), items.slice(0, i).reverse(), [...items.slice(i), ...items.slice(0, i)]]) {
+      const lookup = indexRoomAttention(sample)
+      for (const id of ["work", "other", "", "absent"]) {
+        for (const device of [undefined, "", "desk", "laptop", "phone", "unseen"]) {
+          assert.equal(lookup(id, device), attentionForRoom(sample, id, device))
+        }
+      }
+    }
+  }
 })

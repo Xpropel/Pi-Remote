@@ -25,7 +25,7 @@ export function sidebarSessionsOf(
 ): PiDeviceListedSession[] {
   return devices.flatMap(device => {
     const list = device.id === selected?.deviceId ? selected.rows :
-      mergeDeviceSessions(device, [...rooms], [...(sessionsByDevice[device.id] ?? [])])
+      mergeDeviceSessions(device, rooms, sessionsByDevice[device.id] ?? [])
     return list.map(row => ({ ...row, deviceId: device.id }))
   })
 }

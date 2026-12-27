@@ -157,7 +157,7 @@ interface BodyHitOpenRelay {
 export function openBodySearchHit(relay: BodyHitOpenRelay, hit: PiPaletteBodyHit, onOpened: () => void) {
   const device = relay.devices.find(d => d.id === hit.deviceId)
   if (!device || device.id !== relay.selectedDeviceId || historyRevision(device) !== hit.accessRevision) return
-  const merged = mergeDeviceSessions(device, [...relay.rooms], [...(relay.sessionsByDevice[hit.deviceId] ?? [])])
+  const merged = mergeDeviceSessions(device, relay.rooms, relay.sessionsByDevice[hit.deviceId] ?? [])
   const listed = merged.find(x => x.id === hit.id)
   if (listed && ((listed.clearedAt ?? 0) !== hit.clearedAt ||
       (listed.path && !samePath(listed.path, hit.session, device.platform)) ||

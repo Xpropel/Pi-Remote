@@ -323,6 +323,36 @@ export function attentionForRoom(items: readonly AttentionItem[], roomId: string
     (!deviceId || !item.deviceId || item.deviceId === deviceId)) ?? null
 }
 
+export type AttentionLookup = (roomId: string, deviceId?: string) => AttentionItem | null
+
+/** Index the first applicable signal once per list. A signal without a
+ * device applies to all remaining copies, preserving the input priority. */
+export function indexRoomAttention(items: readonly AttentionItem[]): AttentionLookup {
+  if (!items.length) return () => null
+  type Signals = { first: AttentionItem; fallback?: AttentionItem; others?: Map<string, AttentionItem> }
+  const byRoom = new Map<string, Signals>()
+  for (const item of items) {
+    if (!item.roomId || item.kind === "device-offline") continue
+    const signals = byRoom.get(item.roomId)
+    if (!signals) {
+      byRoom.set(item.roomId, { first: item })
+    } else if (signals.first.deviceId && !signals.fallback && item.deviceId !== signals.first.deviceId) {
+      if (!item.deviceId) signals.fallback = item
+      else {
+        signals.others ??= new Map()
+        if (!signals.others.has(item.deviceId)) signals.others.set(item.deviceId, item)
+      }
+    }
+  }
+  return (roomId, deviceId) => {
+    const signals = byRoom.get(roomId)
+    if (!signals) return null
+    const { first } = signals
+    if (!deviceId || !first.deviceId || deviceId === first.deviceId) return first
+    return signals.others?.get(deviceId) ?? signals.fallback ?? null
+  }
+}
+
 /* ── Other-room turn edge tracking (B-1 fix) ────────────────────────────────
  * Other-room frames are normally dropped by useRelay's room filter, so turnEnd only fires for the active room.
  * useRelay feeds this tracker before filtering, using two existing signals (no new protocol frames):

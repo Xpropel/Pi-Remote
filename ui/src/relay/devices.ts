@@ -770,7 +770,7 @@ export function parseSessionList(raw: unknown): SessionEntry[] {
  *  title semantics (tracks parent renames naturally); parent present & deleted -> "Source session deleted".
  *  If parent is absent, check completeness (C-3): when truncated (listTruncated, relay caps at recent 200/batch),
  *  parent may simply be omitted, so show neutral "Source session not in current list" instead of falsely claiming deleted. */
-function withSessionLineage(rows: ListedSession[], sessions: SessionEntry[], listTruncated = false, platform?: string | null): ListedSession[] {
+function withSessionLineage(rows: ListedSession[], sessions: readonly SessionEntry[], listTruncated = false, platform?: string | null): ListedSession[] {
   if (!sessions.some(session => session.parentSession)) return rows
   const byId = new Map(sessions.map(session => [session.id, session]))
   const byPath = new Map<string, SessionEntry>()
@@ -849,7 +849,7 @@ function sessionAliases(
 /** Live rooms first, indexed history by descending update time, then
  * recently closed rooms still awaiting their manifest. Offline devices
  * keep the indexed copy read-only. */
-export function mergeDeviceSessions(device: Device, rooms: RoomInfo[], sessions: SessionEntry[], listTruncated = false): ListedSession[] {
+export function mergeDeviceSessions(device: Device, rooms: readonly RoomInfo[], sessions: readonly SessionEntry[], listTruncated = false): ListedSession[] {
   const mine: RoomInfo[] = []
   const roomIds = new Set<string>()
   const liveRoomIds = new Set<string>()

@@ -2,7 +2,7 @@
  * Sidebar grouping (design §1.2, §3.3 session-list, §10; v1.2 D-07 / M-08, v1.3 R2-M-09). Single source of truth for product grouping:
  * since P3, piSessionGroups in adapters.ts delegates here where they overlap. Pure functions loaded directly by node --test.
  */
-import { attentionForRoom, type AttentionItem } from "../../relay/attention.ts"
+import { indexRoomAttention, type AttentionItem, type AttentionLookup } from "../../relay/attention.ts"
 import { baseName, pathKeyOf, type Device, type ListedSession } from "../../relay/devices.ts"
 import { rowMarkerOf, type PiRowMarkerKind } from "./rowMarker.ts"
 import { t, tpl } from "../../i18n/index.ts"
@@ -103,8 +103,8 @@ export function waitingTrailingText(answerable: boolean | undefined): string {
   return answerable === false ? t("Waiting for your reply on the computer") : t("Waiting for your response")
 }
 
-function rowOf(session: PiSidebarSession, device: PiSidebarDevice, attention: readonly AttentionItem[]): PiSidebarRow {
-  const item = attentionForRoom(attention, session.id, session.deviceId)
+function rowOf(session: PiSidebarSession, device: PiSidebarDevice, lookup: AttentionLookup): PiSidebarRow {
+  const item = lookup(session.id, session.deviceId)
   const row: PiSidebarRow = {
     id: session.id,
     title: session.title,
@@ -153,10 +153,14 @@ function attentionRowsOf(attention: readonly AttentionItem[], devices: readonly 
  * remainder goes into "More N". Otherwise a pending row past maxRows would stay hidden even after auto-expanding.
  */
 export function cappedGroupRows<T extends { id: string; deviceId?: string }>(sorted: readonly T[], maxRows: number, attention: readonly AttentionItem[]): T[] {
+  return visibleGroupRows(sorted, maxRows, indexRoomAttention(attention))
+}
+
+function visibleGroupRows<T extends { id: string; deviceId?: string }>(sorted: readonly T[], maxRows: number, lookup: AttentionLookup) {
   if (sorted.length <= maxRows) return [...sorted]
   return sorted.filter((session, index) => {
     if (index < maxRows) return true
-    const kind = attentionForRoom(attention, session.id, session.deviceId)?.kind
+    const kind = lookup(session.id, session.deviceId)?.kind
     return kind === "waiting" || kind === "error"
   })
 }
@@ -179,16 +183,18 @@ export function sidebarGroups(
   const { filter = null, grouping = "device", expanded = [], maxRows = PI_GROUP_ROWS, limit = PI_FLAT_LIMIT } = options
   const shown = filter ? devices.filter((x) => x.id === filter) : devices
   const attentionRows = attentionRowsOf(attention, devices)
+  const lookup = indexRoomAttention(attention)
 
   if (grouping === "flat") {
+    const byDevice = new Map(shown.map(device => [device.id, device]))
     const all = sessions
       .flatMap((session) => {
-        const device = shown.find((d) => d.id === session.deviceId)
+        const device = byDevice.get(session.deviceId)
         return device ? [{ session, device }] : []
       })
       .sort((a, b) => b.session.updatedAt - a.session.updatedAt)
     const rows = all.slice(0, limit).map(({ session, device }) => {
-      const row = rowOf(session, device, attention)
+      const row = rowOf(session, device, lookup)
       const where = groupHeaderOf(shown.length, filter, device, session.cwd)
       if (where) row.subtitle = device.online ? where : tpl`${where} · Disconnected`
       return row
@@ -238,13 +244,13 @@ export function sidebarGroups(
       mine.sort((a, b) => Number(b.online) - Number(a.online) || b.updatedAt - a.updatedAt)
       const key = sidebarGroupKey(device.id, cwd)
       const unfolded = open.has(key) && mine.length > maxRows
-      const visible = unfolded ? mine : cappedGroupRows(mine, maxRows, attention)
+      const visible = unfolded || mine.length <= maxRows ? mine : visibleGroupRows(mine, maxRows, lookup)
       const group: PiSidebarGroup = {
         key,
         label: groupHeaderOf(shown.length, filter, device, cwd) ?? "",
         deviceId: device.id,
         cwd,
-        rows: visible.map((x) => rowOf(x, device, attention)),
+        rows: visible.map((x) => rowOf(x, device, lookup)),
       }
       if (!device.online) group.offline = true
       if (mine.length > visible.length) group.more = mine.length - visible.length

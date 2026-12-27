@@ -1,9 +1,9 @@
 /**
  * Command palette (plan §7.3 command-palette, P5.5 line c; design G01 G07 B14). Pure functions, loaded directly by node --test.
  * Command group uses the 9 design commands (keycaps computed via shortcuts.ts); session group merges sessions across all devices (mergeDeviceSessions),
- * leading markers reflect real attention (attentionForRoom + rowMarkerOf), group label "device/dir".
+ * leading markers reflect real attention (indexRoomAttention + rowMarkerOf), group label "device/dir".
  */
-import { attentionForRoom, type AttentionItem } from "../../relay/attention.ts"
+import { indexRoomAttention, type AttentionItem } from "../../relay/attention.ts"
 import { baseName, mergeDeviceSessions, pathKeyOf, type Device, type ListedSession, type RoomInfo, type SessionEntry } from "../../relay/devices.ts"
 import type { BodySearchPage } from "../../shell/searchModel.ts"
 import { paletteMatches } from "./composerInput.ts"
@@ -56,21 +56,16 @@ export function paletteSessionsOf(input: {
   query?: string
   limit?: number
 }): PiPaletteSession[] {
-  const deviceById = new Map(input.devices.map((device) => [device.id, device]))
-  const tagged: (ListedSession & { deviceId: string })[] = []
-  for (const device of input.devices) {
-    for (const s of mergeDeviceSessions(device, [...input.rooms], [...(input.sessionsByDevice[device.id] ?? [])])) {
-      tagged.push({ ...s, deviceId: device.id })
-    }
-  }
+  const lookup = indexRoomAttention(input.attention)
   const rows: PiPaletteSession[] = []
-  for (const s of tagged) {
-    const { deviceId, ...row } = s
-    const device = deviceById.get(deviceId)
-    const group = `${device?.name ?? deviceId}/${baseName(s.cwd)}`
-    if (input.query && !paletteMatches(input.query, s.title, group, s.cwd, s.firstMessage)) continue
-    const marker = rowMarkerOf(attentionForRoom(input.attention, s.id, s.deviceId), s.busy, s.online, s.openable)
-    rows.push({ id: s.id, title: s.title, marker, group, deviceId, updatedAt: s.updatedAt ?? 0, row })
+  for (const device of input.devices) {
+    const deviceId = device.id
+    for (const row of mergeDeviceSessions(device, input.rooms, input.sessionsByDevice[deviceId] ?? [])) {
+      const group = `${device.name ?? deviceId}/${baseName(row.cwd)}`
+      if (input.query && !paletteMatches(input.query, row.title, group, row.cwd, row.firstMessage)) continue
+      const marker = rowMarkerOf(lookup(row.id, deviceId), row.busy, row.online, row.openable)
+      rows.push({ id: row.id, title: row.title, marker, group, deviceId, updatedAt: row.updatedAt ?? 0, row })
+    }
   }
   const current = (row: PiPaletteSession) => row.id === input.currentRoomId &&
     (!input.currentDeviceId || row.deviceId === input.currentDeviceId)
