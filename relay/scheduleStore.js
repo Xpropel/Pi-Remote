@@ -136,6 +136,10 @@ class ScheduleStore {
     /** Room keys awaiting a broadcast. @type {Set<string>} */
     this._dirtyRooms = new Set();
     /** @type {Set<string>} */
+    this._deferredRooms = new Set();
+    /** @type {WeakMap<Set<() => void>, Set<string>>} */
+    this._waiting = new WeakMap();
+    /** @type {Set<string>} */
     this._pendingReads = new Set();
     /** @type {Set<string>} */
     this._pendingWrites = new Set();
@@ -292,6 +296,12 @@ class ScheduleStore {
   get readPending() { return this._pendingReads.size > 0 || this._scanPending === true; }
 
   retryWrites() {
+    // Retry failed reads on the maintenance tick. Unrelated room
+    // changes must not repeatedly open a temporarily unreadable file.
+    if (this._deferredRooms.size) {
+      for (const key of this._deferredRooms) this._dirtyRooms.add(key);
+      this._deferredRooms.clear();
+    }
     for (const accountId of this._pendingReads) this._load(accountId);
     if (this._scanPending) this.primeAll();
     for (const accountId of this._pendingWrites) this._persist(accountId);
@@ -403,7 +413,36 @@ class ScheduleStore {
 
   /** @param {Entry} entry */
   _noteDirty(entry) {
-    this._dirtyRooms.add(`${entry.accountId}|${entry.roomId}`);
+    const key = `${entry.accountId}|${entry.roomId}`;
+    this._deferredRooms.delete(key);
+    this._dirtyRooms.add(key);
+  }
+
+  get hasDirtyRooms() { return this._dirtyRooms.size > 0; }
+
+  // Retain only the key. The next flush must resolve current coordinates,
+  // recipients and previews from scratch.
+  /** @param {string} key */
+  deferRoomUpdate(key) {
+    if (!this._dirtyRooms.has(key)) this._deferredRooms.add(key);
+  }
+
+  // Coalesce updates behind a single catalog transaction. Its owner
+  // invalidates the old read handle before resuming registered callbacks.
+  /** @param {string} key @param {Set<() => void>} barrier @param {() => void} resume */
+  afterCommit(key, barrier, resume) {
+    const waiting = this._waiting.get(barrier);
+    if (waiting) {
+      waiting.add(key);
+      return;
+    }
+    const keys = new Set([key]);
+    this._waiting.set(barrier, keys);
+    barrier.add(() => {
+      this._waiting.delete(barrier);
+      for (const name of keys) this._dirtyRooms.add(name);
+      resume();
+    });
   }
 
   /** Drain room keys (accountId|roomId) modified since the previous broadcast flush. */

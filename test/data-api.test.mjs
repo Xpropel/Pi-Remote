@@ -9,7 +9,7 @@ import WebSocket from "ws"
 import { AttachController } from "../deploy/attach.cjs"
 import { authenticate } from "../deploy/lib/attach-library.cjs"
 import { openDataRelay, sessionRows } from "./helpers/data-relay.mjs"
-import { observation, publisher } from "./helpers/catalog.cjs"
+import { observation, publisher, holdCatalogCommit } from "./helpers/catalog.cjs"
 import { isResultFrame, isUpdateFrame } from "../protocol/personal.mts"
 
 const deviceId = "pc"
@@ -229,6 +229,101 @@ test("scheduled messages bind every read, write and receipt to one copy of a ses
   assert.deepEqual((await phone.mutate("schedules.cancel", ref, { adminToken })).data, stop.data)
   assert.equal((await phone.mutate("schedules.create", body, options)).data.state, "retired")
   assert.equal(app.relay.schedule.store.armedCount(target.ifAccountId), 0)
+})
+
+test("a schedule update waits for a readable session generation while other rooms keep publishing", async t => {
+  const app = await fixture(t, { scheduleTickMs: 600000 })
+  const { rooms, schedule, index } = app.relay
+  const [restored, healthy] = sessionRows(2)
+  app.populate([restored, healthy], 2)
+  const generation = Date.now() - 5000
+  assert.ok(index.forgetSession("admin", deviceId, restored.id, generation))
+  assert.ok(index.applyManifest("admin", deviceId, { sessions: [restored] }).ok)
+  const catalog = index.sessionCatalog("admin", deviceId)
+  const session = catalog.read(restored.id)
+  assert.equal(session.clearedAt, generation)
+  const phone = await app.connect(["room.schedule"])
+  const params = { deviceId, ifAccountId: phone.auth.accountId, accessRevision: phone.grants.get(deviceId),
+    clearedAt: generation, roomId: restored.id }
+  const request = { ...params, text: "Review", kind: "every", intervalMs: 60000, segment: "steer" }
+  const created = await phone.mutate("schedules.create", request)
+  assert.equal(created.ok, true)
+  const update = msg => msg.type === "update" && msg.op === "schedules"
+  assert.equal((await phone.next(update)).data.clearedAt, generation)
+
+  // The write is durable. Only the session metadata lookup in the
+  // coalesced notification fails. A second change shares its flush.
+  const canceled = rooms.cancelSchedule(params.ifAccountId, created.data.id, true)
+  assert.equal(canceled.retireReason, "canceled")
+  const write = catalog.sql("UPDATE entries SET body=? WHERE id=?")
+  write.run("{}", restored.id)
+  const next = rooms.createSchedule(params.ifAccountId, { ...request, roomId: healthy.id, clearedAt: 0 })
+  assert.ok(next.entry)
+  await phone.next(msg => update(msg) && msg.data.roomId === healthy.id)
+  await roundTrip(phone)
+  assert.deepEqual(phone.messages.filter(update).map(msg => msg.data.clearedAt), [])
+  assert.equal((await phone.request("schedules.list", params)).ok, false)
+
+  write.run(JSON.stringify(session), restored.id)
+  schedule.tick()
+  const recovered = await phone.next(update)
+  assert.ok(isUpdateFrame(recovered))
+  assert.equal(recovered.data.roomId, restored.id)
+  assert.equal(recovered.data.clearedAt, generation)
+  assert.deepEqual(recovered.data.schedules, [canceled])
+  assert.deepEqual(await phone.call("schedules.list", params), recovered.data)
+  schedule.tick()
+  await new Promise(resolve => setImmediate(resolve))
+  await roundTrip(phone)
+  assert.ok(!phone.messages.some(update))
+})
+
+test("schedule updates join an active catalog commit and resume once without waiting for another timer tick", async t => {
+  const app = await fixture(t, { scheduleTickMs: 600000 })
+  const { relay } = app
+  const computer = await machine(app)
+  const rows = sessionRows(300)
+  const selected = rows.slice(0, 2)
+  for (const { id, cwd } of selected) {
+    Object.assign(relay.rooms.get(id), { accountId: "admin", deviceId, cwd, online: true })
+  }
+  await computer.publish(rows, { full: true })
+  const phone = await app.connect(["room.schedule"])
+  const params = { deviceId, ifAccountId: phone.auth.accountId, clearedAt: 0, accessRevision: phone.grants.get(deviceId) }
+  const update = msg => msg.type === "update" && msg.op === "schedules"
+  const entries = []
+  for (const row of selected) {
+    const created = await phone.mutate("schedules.create", {
+      ...params, roomId: row.id, text: row.name, kind: "every", intervalMs: 60000, segment: "steer",
+    })
+    assert.equal(created.ok, true)
+    entries.push(created.data)
+    await phone.next(update)
+  }
+  const hold = holdCatalogCommit(t, relay)
+  rows[2].fileRevision = "next"
+  const publication = computer.publish(rows, { full: true })
+  const expected = []
+  try {
+    await hold.ready(publication)
+    for (const { id } of entries) expected.push(relay.rooms.cancelSchedule(params.ifAccountId, id, true))
+    await new Promise(resolve => setImmediate(resolve))
+    relay.schedule.tick()
+    await new Promise(resolve => setImmediate(resolve))
+    await roundTrip(phone)
+    assert.ok(!phone.messages.some(update))
+    assert.equal(relay.rooms.catalogImports.committing.get(deviceId).size, 1)
+  } finally { hold.release() }
+  assert.ok((await publication).catalogDigest)
+  for (const canceled of expected) {
+    const msg = await phone.next(update)
+    assert.deepEqual(msg.data.schedules, [canceled])
+    assert.deepEqual(await phone.call("schedules.list", { ...params, roomId: canceled.roomId }), msg.data)
+  }
+  relay.schedule.tick()
+  await new Promise(resolve => setImmediate(resolve))
+  await roundTrip(phone)
+  assert.ok(!phone.messages.some(update))
 })
 
 test("a failed controller snapshot does not subscribe a reader to later directory updates", async t => {

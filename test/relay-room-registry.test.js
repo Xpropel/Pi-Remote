@@ -1540,3 +1540,33 @@ test("busy rooms share one bounded send cache and eviction leaves every durable 
   assert.equal(store.sendSnapshots.bytes, 0);
   assert.equal(store.sendSnapshots.entries.size, 0);
 });
+
+test("a schedule flush groups interested viewers once and skips idle ticks", async () => {
+  const store = new ScheduleStore(null);
+  const schedule = new ScheduleEngine({ store });
+  const rooms = makeRooms({ schedule });
+  const received = [[], [], [], []];
+  let checks = 0;
+  for (let i = 0; i < received.length; i++) {
+    rooms.viewers.add({
+      readyState: 1, bufferedAmount: 0, send: frame => received[i].push(frame),
+      _state: { accountId: i === 2 ? "secondary" : "admin", caps: {
+        has(cap) { checks++; return cap === "room.schedule" && i !== 3; },
+      } },
+    });
+  }
+  for (let i = 0; i < 90; i++) {
+    const accountId = i % 3 === 0 ? "secondary" : "admin";
+    const roomId = "changed-" + i;
+    shell(rooms, roomId, { accountId });
+    store._noteDirty({ accountId, roomId });
+  }
+  rooms._flushSchedule();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(received.map(items => items.length), [60, 60, 30, 0]);
+  assert.deepEqual(received[0], received[1]);
+  assert.ok(received[2].every(text => JSON.parse(text).data.accountId === "secondary"));
+  assert.equal(checks, received.length);
+  schedule.tick();
+  assert.equal(rooms._scheduleFlushScheduled, false);
+});

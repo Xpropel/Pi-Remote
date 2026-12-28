@@ -143,9 +143,9 @@ function startRelay(overrides = {}, onFatalChannel) {
     const localSharing = localPolicy(index, config);
     rooms.sharedTarget = entry => sharedTarget(index, rooms, entry);
     rooms.sessionPolicy = (accountId, deviceId) => index.sessionPolicy(accountId, deviceId);
-    rooms.sessionLookup = (accountId, deviceId, sessionId) => {
-      try { return index.getSession(accountId, deviceId, sessionId); } catch { return null; }
-    };
+    // A scheduling decision needs the exact session generation. Only
+    // optional roster previews may fall back to an empty response.
+    rooms.sessionLookup = (accountId, deviceId, sessionId) => index.getSession(accountId, deviceId, sessionId);
     rooms.sessionBatchLookup = (accountId, deviceId, ids) => {
       try { return index.sessionCatalog(accountId, deviceId).readMany(ids); } catch { return new Map(); }
     };

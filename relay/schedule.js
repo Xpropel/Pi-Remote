@@ -41,7 +41,8 @@ const INBOX_TITLES = {
 };
 
 /**
- * @import { Entry, Fields, Target, Retirement } from "./scheduleRecord"
+ * @import { Entry, Fields, Target, Retirement, InvalidInput } from "./scheduleRecord"
+ * @typedef {{entry: Entry} | InvalidInput} CreationResult
  * @import { Alert, InboxStore } from "./inbox"
  * @typedef {Target & {online?: boolean}} Room
  * @typedef {{ok: true, confirmed?: boolean, pending?: boolean, canceled?: boolean} |
@@ -148,7 +149,7 @@ class ScheduleEngine {
   /** Reconcile a viewer whose original create ack was
    * lost and whose host has since gone offline. Never create a room or
    * schedule here, even if retention expires during the retry.
-   * @param {string} accountId @param {unknown} raw */
+   * @param {string} accountId @param {unknown} raw @returns {CreationResult | null} */
   priorCreation(accountId, raw, now = this._now()) {
     if (!isRecord(raw)) return null;
     const key = cleanCid(raw.creationKey);
@@ -161,7 +162,7 @@ class ScheduleEngine {
   }
 
   /** Create a schedule: validate, enforce caps, persist. Returns { entry } or { code, error }.
-   * @param {string} accountId @param {unknown} raw */
+   * @param {string} accountId @param {unknown} raw @returns {CreationResult} */
   create(accountId, raw, now = this._now()) {
     const key = isRecord(raw) ? cleanCid(raw.creationKey) : null;
     const previous = key ? this.store.findCreation(accountId, key, now) : null;

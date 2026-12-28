@@ -1104,7 +1104,14 @@ class Rooms {
     this.inbox = null;
     this._inboxFlushScheduled = false;
     // Schedule engine (design D section 3): injected by server.js via bindSchedule
+    /** @type {import("./schedule").ScheduleEngine | null} */
     this.schedule = null;
+    /** @type {import("./receipts").DeliveryReceipts | undefined} */
+    this.receipts = undefined;
+    /** @type {import("./index").AccountIndex["getSession"] | undefined} */
+    this.sessionLookup = undefined;
+    /** @type {import("./sessionCleanup").MultiAccountCleanup | undefined} */
+    this.cleanup = undefined;
     this._scheduleFlushScheduled = false;
     this._inboxGrace = new Map(); // roomId -> timer for reconciling restored waiting entries
     this.inboxGraceMs = Number.isFinite(config.inboxResyncGraceMs) && config.inboxResyncGraceMs >= 0 ? config.inboxResyncGraceMs : 15000;
@@ -1319,7 +1326,8 @@ class Rooms {
    * relay/schedule.js owns timers and persistence; rooms wires host callbacks, attaches _scheduleRef,
    * includes schedules in room_list, broadcasts schedules update, and dispatches due prompts via commandWaiters. */
 
-  /** Wire the ScheduleEngine host callbacks and stamp existing rooms. */
+  /** Wire the ScheduleEngine host callbacks and stamp existing rooms.
+   * @param {import("./schedule").ScheduleEngine | null} engine */
   bindSchedule(engine) {
     this.schedule = engine || null;
     if (!this.schedule) return;
@@ -1327,7 +1335,9 @@ class Rooms {
       paused: () => this.cleanup?.unavailable === true,
       lookupReceipt: (entry, cid) => {
         if (this.peek(entry.roomId)?.replays?.events.has(cid)) return undefined;
-        return this.receipts ? this.receipts.lookup(entry, cid) : null;
+        if (!this.receipts || !entry.deviceId) return null;
+        const { accountId, deviceId, roomId, createdAt } = entry;
+        return this.receipts.lookup({ accountId, deviceId, roomId, createdAt }, cid);
       },
       restoreRoom: entry => this.restoreScheduledRoom(entry),
       peekRoom: (roomId) => this.peek(roomId),
@@ -1339,6 +1349,7 @@ class Rooms {
   }
   // Rebuild only the offline metadata needed to find/cancel an active
   // schedule after restart. Never infer that its device has reconnected.
+  /** @param {import("./scheduleRecord").Entry} entry */
   restoreScheduledRoom(entry) {
     if (this.cleanup?.has(entry.accountId, entry.deviceId, entry.roomId)) return null;
     if (!entry.deviceId || !safeId(entry.roomId) || this.disposed) return null;
@@ -1346,7 +1357,9 @@ class Rooms {
     if (!accountId) return null;
     const existing = this.peek(entry.roomId);
     if (existing) return existing.accountId === accountId ? existing : null;
-    const session = this.sessionLookup?.(accountId, entry.deviceId, entry.roomId);
+    let session;
+    try { session = this.sessionLookup?.(accountId, entry.deviceId, entry.roomId); }
+    catch { return null; }
     if (session?.deleted) return null;
     const room = this.get(entry.roomId, { activity: false });
     room.accountId = accountId;
@@ -1358,16 +1371,19 @@ class Rooms {
     this.broadcastRoomList();
     return room;
   }
+  /** @param {{_scheduleRef?: {engine: import("./schedule").ScheduleEngine}} | null} room */
   _stampScheduleRef(room) {
     if (this.schedule && room) room._scheduleRef = { engine: this.schedule };
   }
-  /** Outbound schedule list for a room (armed + retained terminal entries), or [] when disabled. */
+  /** Outbound schedule list for a room (armed + retained terminal entries), or [] when disabled.
+   * @param {import("./scheduleRecord").Target | null} room */
   schedulesOf(room) {
     if (!this.schedule || !room) return [];
     return this.schedule.store.listRoom(room.accountId || DEFAULT_ACCOUNT, room.id, undefined, room.deviceId || UNREGISTERED_DEVICE);
   }
   // Schedules contain plaintext. A previously allowed room can be migrated
   // or become read-only between creation and dispatch, including on restart.
+  /** @param {string} roomId */
   scheduleBlockReason(roomId) {
     if (this.cleanup?.holdsRoom(roomId)) return { code: "cleanup_pending", error: "The session was removed on the host. Relay cleanup is pending and will retry automatically." };
     if (this.peek(roomId)?.sealing || this._transcriptStore?.encInfo?.(roomId)) {
@@ -1378,73 +1394,89 @@ class Rooms {
     }
     return null;
   }
-  /** schedules.create command surface. */
+  /** schedules.create command surface.
+   * @param {string} accountId @param {import("./api/schedules").Creation} rawRequest
+   * @returns {import("./api/schedules").CreationReply} */
   createSchedule(accountId, rawRequest) {
     if (!this.schedule) return { code: "unsupported", error: "Scheduled messages are not enabled on this relay" };
     const blocked = this.scheduleBlockReason(rawRequest.roomId);
     if (blocked) return blocked;
     const outcome = this.schedule.create(accountId, rawRequest);
-    if (outcome.entry) return { entry: scheduleWireOf(outcome.entry) };
-    return outcome;
+    if ("code" in outcome) return outcome;
+    return { entry: scheduleWireOf(outcome.entry) };
   }
+  /** @param {string} accountId @param {import("./api/schedules").Creation} request
+   * @returns {import("./api/schedules").CreationReply | null | undefined} */
   previousSchedule(accountId, request) {
     const result = this.schedule?.priorCreation(accountId, request);
-    if (!result?.entry) return result;
+    if (!result || "code" in result) return result;
     const { deviceId, roomId } = result.entry;
     if (this.sessionLookup?.(accountId, deviceId, roomId)?.deleted) return null;
     return { entry: scheduleWireOf(result.entry) };
   }
-  /** schedules.cancel command surface. */
+  /** schedules.cancel command surface.
+   * @param {string} accountId @param {string} id */
   cancelSchedule(accountId, id, stopTimer = false) {
     if (!this.schedule) return null;
     const entry = this.schedule.cancel(accountId, id, undefined, stopTimer);
-    const previous = !entry && this.schedule.store.get(accountId, id);
+    if (entry) return "error" in entry ? entry : scheduleWireOf(entry);
+    const previous = this.schedule.store.get(accountId, id);
     if (previous?.retireReason === "canceled") {
       if (stopTimer) return scheduleWireOf(previous);
       return { code: "not_found", error: "This pending message has been canceled" };
     }
-    return entry && !entry.error ? scheduleWireOf(entry) : entry;
+    return null;
   }
-  /** schedules.list command surface. */
+  /** schedules.list command surface.
+   * @param {string} accountId @param {string} roomId */
   scheduleList(accountId, roomId) {
     if (!this.schedule) return [];
     return this.schedule.store.listRoom(accountId, roomId);
   }
   /** schedules.text command surface: one entry's full text on demand, answered
-   *  to the requesting viewer only (room lists carry just a preview). */
+   *  to the requesting viewer only (room lists carry just a preview).
+   * @param {string} accountId @param {string} id */
   scheduleText(accountId, id) {
     if (!this.schedule) return null;
     return this.schedule.textOf(accountId, id);
   }
   /** Drain dirty rooms and broadcast schedules update only to connections declaring room.schedule. */
   _flushSchedule() {
-    if (!this.schedule || this._scheduleFlushScheduled) return;
+    if (!this.schedule?.store.hasDirtyRooms || this._scheduleFlushScheduled) return;
     this._scheduleFlushScheduled = true;
     setImmediate(() => {
       this._scheduleFlushScheduled = false;
       if (this.disposed) return;
       if (!this.schedule) return;
-      const dirty = this.schedule.store.drainDirtyRooms();
+      const store = this.schedule.store;
+      const dirty = store.drainDirtyRooms();
+      if (!dirty.length || !this.viewers.size) return;
+      const watching = new Map();
+      for (const viewer of this.viewers) {
+        if (viewer.readyState !== 1 || !hasCap(viewer, "room.schedule")) continue;
+        const account = viewer._state?.accountId;
+        if (!account) continue;
+        const group = watching.get(account);
+        if (group) group.push(viewer);
+        else watching.set(account, [viewer]);
+      }
       for (const key of dirty) {
         const sep = key.indexOf("|");
         const accountId = key.slice(0, sep);
+        const recipients = watching.get(accountId);
+        if (!recipients) continue;
         const roomId = key.slice(sep + 1);
-        let frame;
-        for (const viewerConnection of this.viewers) {
-          if (!hasCap(viewerConnection, "room.schedule")) continue;
-          if (viewerConnection._state?.accountId !== accountId) continue;
-          if (!frame) {
-            try {
-              const data = changedSchedules(this, accountId, roomId);
-              if (!scheduleUpdate.is(data)) break;
-              frame = JSON.stringify({ type: "update", op: "schedules", data });
-            } catch {
-              // A storage or ownership error must never broadcast an
-              // older target's schedules to a newly selected computer.
-              break;
-            }
-          }
-          send(viewerConnection, frame, this.config);
+        let data;
+        try {
+          data = changedSchedules(this, accountId, roomId);
+        } catch {
+          store.deferRoomUpdate(key);
+          continue;
+        }
+        if (data && "barrier" in data) {
+          store.afterCommit(key, data.barrier, () => this._flushSchedule());
+        } else if (scheduleUpdate.is(data)) {
+          broadcast(recipients, { type: "update", op: "schedules", data }, this.config);
         }
       }
     });

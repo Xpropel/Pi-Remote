@@ -391,7 +391,7 @@ class DeliveryReceipts {
   // Read only the specific binding recorded by a timer. Never resolve a
   // timer from a live room with the same id on a different device.
   // undefined means that a retry is useful. null means no matching final.
-  /** @param {Target} entry @param {string} cid */
+  /** @param {Target & {createdAt?: number}} entry @param {string} cid */
   lookup(entry, cid) {
     if (!entry.deviceId || !cleanCid(cid)) return null;
     const removed = this.isDeleted ? this.isDeleted(entry) : false;
