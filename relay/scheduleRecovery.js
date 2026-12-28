@@ -5,24 +5,38 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { safeKey } = require("./index");
-const { sameRevision, writeMetadata } = require("./metadata");
+const { isRecord, hasEntries, sameRevision, writeMetadata } = require("./metadata");
+const { readScheduleText } = require("./scheduleFile");
 const { decodeTable } = require("./scheduleRecord");
 
+/** @returns {never} */
 function invalid() {
   throw Object.assign(new Error("Scheduled message records could not be verified."), { code: "INVALID_SCHEDULES" });
 }
 
+/** Keep the original rows when holding a recovery copy. The live
+ * decoder normalizes optional fields and drops disk-only properties.
+ * @param {unknown} value @param {string} file
+ * @returns {value is {v: 1, accountId: string, entries: Record<string, unknown>[]}} */
+function recoveryTable(value, file) {
+  return isRecord(value) && value.v === 1 && typeof value.accountId === "string" &&
+    !!value.accountId && path.basename(path.dirname(file)) === safeKey(value.accountId) &&
+    hasEntries(value) && value.entries.every(isRecord) && decodeTable(value.accountId, value, file) !== null;
+}
+
+/** @param {string} file */
 function tableAt(file) {
   const stat = fs.lstatSync(file);
   if (!stat.isFile() || stat.nlink !== 1) invalid();
-  const text = new TextDecoder("utf-8", { fatal: true }).decode(fs.readFileSync(file));
-  const table = JSON.parse(text);
-  if (table?.v !== 1 || !Array.isArray(table.entries) || typeof table.accountId !== "string" ||
-      !table.accountId || path.basename(path.dirname(file)) !== safeKey(table.accountId) ||
-      !decodeTable(table.accountId, table, file) || !sameRevision(stat, fs.lstatSync(file))) invalid();
+  /** @type {unknown} */
+  let table;
+  try { table = JSON.parse(readScheduleText(file, stat.size).text); }
+  catch { invalid(); }
+  if (!recoveryTable(table, file) || !sameRevision(stat, fs.lstatSync(file))) invalid();
   return { table, stat };
 }
 
+/** @param {string} file */
 function inspectSchedules(file) {
   const { table } = tableAt(file);
   let armed = 0, held = 0;
@@ -33,6 +47,7 @@ function inspectSchedules(file) {
   return { armed, held };
 }
 
+/** @param {string} accounts */
 function holdAfterRestore(accounts) {
   let count = 0;
   const at = Date.now();

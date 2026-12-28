@@ -187,4 +187,4 @@ function removedEntries(entries, isDeleted) {
   return removed;
 }
 
-module.exports = { readMetadata, hasEntries, writeMetadata, writeText, sameRevision, syncParent, syncDirectory, ensureParent, removedEntries };
+module.exports = { isRecord, readMetadata, hasEntries, writeMetadata, writeText, sameRevision, syncParent, syncDirectory, ensureParent, removedEntries };

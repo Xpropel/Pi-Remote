@@ -56,6 +56,8 @@ const STRICT = new Set([
   "relay/roster.js",
   "relay/scheduleFile.js",
   "relay/scheduleHandoff.js",
+  "relay/scheduleRecord.js",
+  "relay/scheduleRecovery.js",
   "relay/sendLedger.js",
   "relay/wire.js",
   "relay/viewerFlow.js",

@@ -13,6 +13,16 @@ function inspect(file) {
   return info;
 }
 
+/** Read exactly one complete UTF-8 copy, including the terminating
+ * newline when present. Recovery and normal startup must agree.
+ * @param {string} file @param {number | undefined} expected */
+function readScheduleText(file, expected) {
+  const bytes = fs.readFileSync(file);
+  if (bytes.length !== expected) throw new Error("Incomplete schedule table");
+  const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  return { bytes, text };
+}
+
 // A file sync or recovery tool may replace an entire account table. Keep
 // only its fingerprint alongside the live schedules. A changed revision
 // must match the accepted bytes before we write or authorize any send.
@@ -38,10 +48,9 @@ class ScheduleFile {
     try {
       const info = inspect(file);
       const raw = readMetadata(file, hasEntries, retry, path => {
-        const bytes = fs.readFileSync(path);
-        if (!info || bytes.length !== info.size) throw new Error("Incomplete schedule table");
+        const { bytes, text } = readScheduleText(path, info?.size);
         source.#accepted = { size: bytes.length, digest: hash("sha256", bytes) };
-        return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+        return text;
       });
       if (raw === undefined || Boolean(raw) !== Boolean(info) || !sameRevision(info, inspect(file))) return;
       source.#revision = info;
@@ -101,4 +110,4 @@ class ScheduleFile {
   }
 }
 
-module.exports = { ScheduleFile };
+module.exports = { ScheduleFile, readScheduleText };

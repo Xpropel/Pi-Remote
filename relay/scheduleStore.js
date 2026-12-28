@@ -214,22 +214,7 @@ class ScheduleStore {
     if (this.unavailable(accountId) || !this.current(accountId)) return false;
     const now = this._now();
     this._pruneBucket(bucket, now);
-    const payload = { v: 1, accountId, entries: [...bucket.values()].map((entry) => {
-      const record = persistOf(entry);
-      // Only the store needs a retry key. Never include it in lists, updates or acks.
-      if (entry.creationKey) record.creationKey = entry.creationKey;
-      if (entry.replaces) record.replaces = entry.replaces;
-      if (entry._accessRevision) record.accessRevision = entry._accessRevision;
-      // Disk only. A crash or a failed post-dispatch write must not replay a
-      // prompt that may already have reached the host.
-      if (entry._unconfirmedFire) record.unconfirmedFire = entry._unconfirmedFire;
-      if (entry._canceledFire === entry.firedCount + 1) record.canceledBeforeAck = true;
-      if (entry.firedCount && entry._canceledFire === entry.firedCount) record.lastCanceled = true;
-      if (entry.firedCount && entry._confirmedFire === entry.firedCount) record.lastConfirmed = true;
-      if (entry._firing?.handoff) record.handoff = entry._firing.handoff;
-      if (entry._firing) record.inFlight = true;
-      return record;
-    }) };
+    const payload = { v: 1, accountId, entries: [...bucket.values()].map(persistOf) };
     try {
       bucket.source.write(payload, progress);
     } catch (writeError) {

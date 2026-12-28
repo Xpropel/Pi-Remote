@@ -338,3 +338,47 @@ test("schedule validation cannot acknowledge fractional milliseconds or an inval
   const result = validateScheduleInput({ ...fields, kind: "once", at: end - 1 }, end - 2);
   assert.equal(result.fields.expireAt, end);
 });
+
+test("a recovery copy cannot truncate a table when a short read still parses as valid JSON", t => {
+  const { holdAfterRestore, inspectSchedules } = require("../relay/scheduleRecovery");
+  const w = makeWorld();
+  w.addRoom("copy");
+  createOnce(w, "copy", T0 + 100);
+  const table = w.store._file(ACCT);
+  const before = fs.readFileSync(table);
+  const read = fs.readFileSync;
+  const partial = t.mock.method(fs, "readFileSync", (file, ...args) =>
+    file === table ? before.subarray(0, -1) : read(file, ...args));
+  assert.throws(() => inspectSchedules(table), { code: "INVALID_SCHEDULES" });
+  assert.throws(() => holdAfterRestore(w.accountsDir), { code: "INVALID_SCHEDULES" });
+  partial.mock.restore();
+  assert.deepEqual(fs.readFileSync(table), before);
+  assert.equal(holdAfterRestore(w.accountsDir), 1);
+  assert.deepEqual(inspectSchedules(table), { armed: 0, held: 1 });
+});
+
+test("only the persisted schedule includes body, retry information and handoff markers", () => {
+  const { scheduleItem } = require("../relay/api/contract.mjs");
+  const w = makeWorld();
+  w.addRoom("preview");
+  const body = "📄".repeat(80) + "full message";
+  const key = "unique-creation-key";
+  const first = createOnce(w, "preview", T0 + 10, { text: body, creationKey: key });
+  createOnce(w, "preview", T0 + 10);
+  w.advance(10);
+  w.engine.tick();
+  const disk = JSON.parse(fs.readFileSync(w.store._file(ACCT), "utf8")).entries[0];
+  assert.equal(disk.text, body);
+  assert.equal(disk.id, first.id);
+  assert.equal(disk.creationKey, key);
+  assert.ok(disk.inFlight);
+  assert.ok(disk.handoff);
+  const [row] = w.store.listRoom(ACCT, "preview");
+  assert.ok(scheduleItem.is(row));
+  assert.equal(row.textPreview, "📄".repeat(60));
+  assert.equal(row.dispatching, true);
+  for (const field of ["text", "creationKey", "handoff", "inFlight", "accessRevision"]) {
+    assert.equal(Object.hasOwn(row, field), false);
+  }
+  assert.equal(w.engine.textOf(ACCT, first.id).text, body);
+});
