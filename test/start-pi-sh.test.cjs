@@ -483,7 +483,7 @@ test("wrapper-only signals reach the running Pi and supervised attach, including
 }, async t => {
   const { spawn } = require("node:child_process");
   const { once } = require("node:events");
-  const { setTimeout: pause } = require("node:timers/promises");
+  const { createInterface } = require("node:readline");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-signals-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const probe = path.join(root, "test child");
@@ -492,7 +492,7 @@ test("wrapper-only signals reach the running Pi and supervised attach, including
     'const fs = require("node:fs");',
     'if (process.env.RESTART && !fs.existsSync("once")) { fs.writeFileSync("once", "75"); process.exit(75); }',
     'for (const name of ["SIGHUP", "SIGTERM"]) process.on(name, () => { fs.writeFileSync("done", name); process.exit(0); });',
-    'process.stdin.once("data", chunk => fs.writeFileSync("ready", chunk));',
+    'process.stdin.on("data", chunk => process.stdout.write(chunk));',
     'setInterval(() => {}, 1000);',
   ].join("\n"), { mode: 0o700 });
   for (const platform of ["pi", "linux", "darwin"]) {
@@ -502,13 +502,15 @@ test("wrapper-only signals reach the running Pi and supervised attach, including
     const env = { HOME: root, PATH: process.env.PATH, PI_REMOTE_PI_ENV_FILE: path.join(root, "not-installed.env"),
       PI_REMOTE_PI_BIN: probe, PI_REMOTE_EXIT_FILE: path.join(root, "status") };
     if (supervisor) Object.assign(env, { RESTART: "1", PI_REMOTE_WINDOW_VALUES: "-" });
-    const launcher = spawn(supervisor ? "/bin/sh" : "/bin/bash", args, { env, cwd: root, detached: true, stdio: ["pipe", "ignore", "ignore"] });
+    const launcher = spawn(supervisor ? "/bin/sh" : "/bin/bash", args, { env, cwd: root, detached: true, stdio: ["pipe", "pipe", "ignore"] });
     const finish = once(launcher, "exit");
     try {
-      launcher.stdin.write("input");
-      const begun = Date.now();
-      while (!fs.existsSync(path.join(root, "ready")) && Date.now() - begun < 6000) await pause(30);
-      assert.equal(fs.readFileSync(path.join(root, "ready"), "utf8"), "input");
+      // A newly created marker can already exist before its first byte
+      // is written. Require the complete line echoed through the wrapper.
+      const output = createInterface({ input: launcher.stdout });
+      const ready = once(output, "line", { signal: AbortSignal.timeout(6000) });
+      launcher.stdin.write("input\n");
+      assert.equal((await ready)[0], "input");
       if (supervisor) assert.equal(fs.readFileSync(path.join(root, "once"), "utf8"), "75");
       launcher.kill(signal);
       const timedOut = setTimeout(() => { try { process.kill(-launcher.pid, "SIGKILL"); } catch {} }, 4000);
@@ -519,7 +521,7 @@ test("wrapper-only signals reach the running Pi and supervised attach, including
     } finally {
       try { process.kill(-launcher.pid, "SIGKILL"); } catch { /* already finished */ }
       await finish;
-      for (const name of ["once", "done", "ready", "status"]) fs.rmSync(path.join(root, name), { force: true });
+      for (const name of ["once", "done", "status"]) fs.rmSync(path.join(root, name), { force: true });
     }
   }
 });
