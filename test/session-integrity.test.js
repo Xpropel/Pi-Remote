@@ -4,7 +4,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { SessionCleanup } = require("../relay/sessionCleanup.js");
+const { SessionCleanup, MultiAccountCleanup } = require("../relay/sessionCleanup.js");
 const { DeliveryReceipts } = require("../relay/receipts.js");
 const { AccountIndex } = require("../relay/index.js");
 const { RoomStore } = require("../relay/store.js");
@@ -35,7 +35,9 @@ test("pending removal is account-scoped, validated as a whole and survives a new
   assert.ok(!saved.has("personal", "secondary", "my_notes"));
   assert.ok(!saved.has("other", "pc", "my_notes"));
   assert.ok(saved.finish("pc", ["my_notes"]));
-  assert.ok(saved.completedSince("pc", "my_notes", 0));
+  assert.equal(saved.holdsRoom("my_notes"), false);
+  assert.equal(saved.has("personal", "pc", "my_notes"), false);
+  assert.deepEqual(saved.pendingIds("personal", "pc"), ["x"]);
   const work = [];
   new SessionCleanup(root, "personal").retry((...args) => work.push(args));
   assert.deepEqual(work, [["personal", "pc", ["x"]]]);
@@ -58,6 +60,230 @@ test("a malformed cleanup file is preserved until it can be read safely", t => {
   const resumed = [];
   cleanup.retry((...args) => resumed.push(args));
   assert.deepEqual(resumed, [["admin", "pc", ["notes"]]]);
+});
+
+test("a missing cleanup read between two successful file checks is retried as unavailable", t => {
+  const root = fixture(t);
+  const original = new SessionCleanup(root, "personal");
+  assert.ok(original.begin("personal", "desk", ["notes"]));
+  const read = fs.readFileSync;
+  const fault = t.mock.method(fs, "readFileSync", (file, ...options) => {
+    if (file === original.file) throw Object.assign(new Error("Transient read"), { code: "ENOENT" });
+    return read(file, ...options);
+  });
+  const restoring = new SessionCleanup(root, "personal");
+  fault.mock.restore();
+  assert.equal(restoring.unavailable, true);
+  assert.equal(restoring.begin("personal", "desk", ["other"]), false);
+  const work = [];
+  restoring.retry((...args) => work.push(args));
+  assert.deepEqual(work, [["personal", "desk", ["notes"]]]);
+  assert.equal(restoring.unavailable, false);
+});
+
+for (const failure of ["missing", "replaced", "truncated"]) {
+  test("a cleanup journal " + failure + " after publication cannot confirm a removal", t => {
+    const root = fixture(t);
+    const cleanup = new SessionCleanup(root, "personal");
+    const rename = fs.renameSync;
+    const fault = t.mock.method(fs, "renameSync", (from, to) => {
+      rename(from, to);
+      if (to !== cleanup.file) return;
+      if (failure === "missing") fs.unlinkSync(to);
+      if (failure === "replaced") {
+        fs.writeFileSync(to + ".other", '{"v":1,"accountId":"personal","entries":[]}');
+        rename(to + ".other", to);
+      }
+      if (failure === "truncated") fs.truncateSync(to, 0);
+    });
+    const saved = cleanup.begin("personal", "desk", ["notes"]);
+    fault.mock.restore();
+    assert.equal(saved, false);
+    assert.equal(cleanup.dirty, true);
+    assert.ok(cleanup.holdsRoom("notes"));
+    if (failure !== "missing") {
+      const unrelated = fs.readFileSync(cleanup.file);
+      cleanup.retry(() => assert.fail("replaced work must never run"));
+      assert.deepEqual(fs.readFileSync(cleanup.file), unrelated);
+      fs.unlinkSync(cleanup.file);
+    }
+    const work = [];
+    cleanup.retry((...args) => work.push(args));
+    assert.deepEqual(work, [["personal", "desk", ["notes"]]]);
+    assert.ok(new SessionCleanup(root, "personal").holdsRoom("notes"));
+  });
+}
+
+test("a replaced cleanup journal blocks retries until the exact work is restored", t => {
+  const cleanup = new SessionCleanup(fixture(t), "personal");
+  assert.ok(cleanup.begin("personal", "desk", ["notes", "todo"]));
+  const expected = fs.readFileSync(cleanup.file, "utf8");
+  const other = expected.replace('"notes"', '"other"');
+  const replace = data => {
+    fs.writeFileSync(cleanup.file + ".next", data);
+    fs.renameSync(cleanup.file + ".next", cleanup.file);
+  };
+  replace(other);
+  const work = [];
+  cleanup.retry((...args) => work.push(args));
+  assert.deepEqual(work, []);
+  assert.equal(cleanup.begin("personal", "desk", ["todo"]), false);
+  assert.equal(fs.readFileSync(cleanup.file, "utf8"), other);
+  assert.ok(cleanup.holdsRoom("notes"));
+  replace(expected);
+  cleanup.retry((...args) => work.push(args));
+  assert.deepEqual(work, [["personal", "desk", ["notes", "todo"]]]);
+  assert.equal(cleanup.finish("desk", ["notes", "todo"]), true);
+  assert.equal(fs.existsSync(cleanup.file), false);
+});
+
+test("an unconfirmed cleanup journal removal keeps the affected rooms pending", t => {
+  const cleanup = new SessionCleanup(fixture(t), "personal");
+  assert.ok(cleanup.begin("personal", "desk", ["notes"]));
+  const unlink = fs.unlinkSync;
+  const fault = t.mock.method(fs, "unlinkSync", file => {
+    if (file !== cleanup.file) unlink(file);
+  });
+  const removed = cleanup.finish("desk", ["notes"]);
+  fault.mock.restore();
+  assert.equal(removed, false);
+  assert.ok(cleanup.holdsRoom("notes"));
+  const work = [];
+  cleanup.retry((...args) => work.push(args));
+  assert.deepEqual(work, [["personal", "desk", ["notes"]]]);
+  assert.ok(cleanup.finish("desk", ["notes"]));
+  assert.equal(fs.existsSync(cleanup.file), false);
+});
+
+test("a cleanup completion requires its account even when device and session names match", t => {
+  const root = fixture(t);
+  const journal = new MultiAccountCleanup(root, "one");
+  for (const account of ["one", "two"]) assert.ok(journal.begin(account, "desk", ["notes"]));
+  assert.equal(journal.finish("desk", ["notes"]), false);
+  assert.equal(journal.pending.size, 2);
+  assert.ok(journal.finish("desk", ["notes"], "one"));
+  const recovered = new MultiAccountCleanup(root, "one");
+  assert.equal(recovered.pending.size, 1);
+  assert.ok(recovered.holdsRoom("notes"));
+  const work = [];
+  recovered.retry((...args) => work.push(args));
+  assert.deepEqual(work, [["two", "desk", ["notes"]]]);
+  assert.ok(recovered.finish("desk", ["notes"], "two"));
+  assert.equal(recovered.holdsRoom("notes"), false);
+});
+
+test("a disappearing cleanup read during account discovery keeps the startup scan retryable", t => {
+  const root = fixture(t);
+  const journal = new SessionCleanup(root, "two");
+  assert.ok(journal.begin("two", "desk", ["notes"]));
+  const read = fs.readFileSync;
+  const fault = t.mock.method(fs, "readFileSync", (file, ...options) => {
+    if (file === journal.file) throw Object.assign(new Error("Sync incomplete"), { code: "ENOENT" });
+    return read(file, ...options);
+  });
+  const restoring = new MultiAccountCleanup(root, "one");
+  fault.mock.restore();
+  assert.equal(restoring.unavailable, true);
+  assert.ok(restoring.storageBacklog.reads > 0);
+  const work = [];
+  restoring.retry((...args) => work.push(args));
+  assert.equal(restoring.unavailable, false);
+  assert.deepEqual(work, [["two", "desk", ["notes"]]]);
+});
+
+for (const remaining of [true, false]) {
+  test("directory sync after cleanup " + (remaining ? "rewrite" : "unlink") + " retains pending work on failure", t => {
+    const root = fixture(t);
+    const journal = new SessionCleanup(root, "one");
+    const ids = remaining ? ["earlier", "later"] : ["earlier"];
+    assert.ok(journal.begin("one", "desk", ids));
+    const open = fs.openSync;
+    const failed = t.mock.method(fs, "openSync", (file, ...args) => {
+      if (file === path.dirname(journal.file)) throw Object.assign(new Error("No directory sync"), { code: "EIO" });
+      return open(file, ...args);
+    });
+    assert.equal(journal.finish("desk", ["earlier"]), false);
+    assert.equal(journal.dirty, true);
+    assert.equal(journal.pending.size, ids.length);
+    assert.ok(journal.holdsRoom("earlier"));
+    journal.retry(() => assert.fail("the directory is unavailable"));
+    failed.mock.restore();
+    const work = [];
+    journal.retry((...args) => work.push(args));
+    assert.equal(journal.dirty, false);
+    assert.deepEqual(work, [["one", "desk", ids]]);
+    const recovered = new SessionCleanup(root, "one");
+    assert.deepEqual(recovered.pendingIds("one", "desk"), ids);
+    assert.ok(recovered.finish("desk", ids));
+    assert.equal(new SessionCleanup(root, "one").pending.size, 0);
+  });
+}
+
+test("cleanup recovery reads each account once and keeps untouched devices out of the retry group", t => {
+  const root = fixture(t);
+  const seed = new MultiAccountCleanup(root, "one");
+  for (const account of ["one", "two"]) {
+    assert.ok(seed.begin(account, "desk", ["notes", "todo"]));
+    assert.ok(seed.begin(account, "laptop", ["notes"]));
+  }
+  const read = fs.readFileSync;
+  let reads = 0;
+  const counted = t.mock.method(fs, "readFileSync", (file, ...args) => {
+    if (String(file).endsWith("pending-removals.json")) reads++;
+    return read(file, ...args);
+  });
+  const restored = new MultiAccountCleanup(root, "one");
+  assert.equal(reads, 2);
+  const pending = restored.pending;
+  assert.equal(pending.size, 6);
+  const first = restored.pendingIds("one", "desk");
+  first.length = 0;
+  assert.deepEqual(restored.pendingIds("one", "desk"), ["notes", "todo"]);
+  assert.ok(restored.finish("desk", ["todo"], "one"));
+  assert.deepEqual(restored.pendingIds("one", "desk"), ["notes"]);
+  assert.deepEqual(restored.pendingIds("two", "desk"), ["notes", "todo"]);
+  const work = [];
+  restored.retry((account, device, ids) => {
+    work.push([account, device, ids.slice()]);
+    if (device === "laptop") assert.ok(restored.finish(device, ids, account));
+    ids.length = 0;
+  });
+  assert.equal(work.length, 4);
+  assert.equal(pending.size, 3);
+  assert.deepEqual(restored.pendingIds("one", "laptop"), []);
+  assert.deepEqual(restored.pendingIds("two", "desk"), ["notes", "todo"]);
+  assert.equal(reads, 2, "a verified unchanged journal uses its existing file identity");
+  counted.mock.restore();
+  for (const account of ["one", "two"]) assert.ok(restored.finish("desk", ["notes", "todo"], account));
+  const stat = t.mock.method(fs, "lstatSync");
+  for (let i = 0; i < 20; i++) restored.retry(() => assert.fail("no work remains"));
+  assert.equal(stat.mock.callCount(), 0, "no journal lookup while idle");
+  stat.mock.restore();
+});
+
+test("cleanup waits for the complete original journal if a partial rewrite is interrupted", t => {
+  const root = fixture(t);
+  const journal = new SessionCleanup(root, "one");
+  assert.ok(journal.begin("one", "desk", ["left", "right"]));
+  const prior = fs.readFileSync(journal.file);
+  const rename = fs.renameSync;
+  const blocked = t.mock.method(fs, "renameSync", (from, to) => {
+    if (to === journal.file) throw Object.assign(new Error("No space"), { code: "ENOSPC" });
+    return rename(from, to);
+  });
+  assert.equal(journal.begin("one", "laptop", ["later"]), false);
+  blocked.mock.restore();
+  fs.writeFileSync(journal.file, Buffer.from("incomplete"));
+  journal.retry(() => assert.fail());
+  assert.ok(journal.unavailable);
+  assert.equal(fs.readFileSync(journal.file, "utf8"), "incomplete");
+  fs.writeFileSync(journal.file, prior);
+  const work = [];
+  journal.retry((...args) => work.push(args));
+  assert.deepEqual(work, [["one", "desk", ["left", "right"]], ["one", "laptop", ["later"]]]);
+  assert.equal(journal.unavailable || journal.dirty, false);
+  const restored = new MultiAccountCleanup(root, "one");
+  assert.equal(restored.pending.size, 3);
 });
 
 test("failed unlink withholds confirmation, clears timers and invalidates old copies only on the target device", async t => {
