@@ -3,10 +3,22 @@
 const fs = require("node:fs");
 const { limits } = require("../protocol.json");
 
+/**
+ * @import { BigIntStats } from "node:fs"
+ * @import { StoreState } from "../store"
+ * @typedef {Pick<StoreState, "_closing" | "prewarm">} Owner
+ * @typedef {Pick<BigIntStats, "dev" | "ino" | "mtimeNs" | "ctimeNs">} Version
+ * @typedef {string[] | PackedNames} Names
+ * @typedef {{version: Version, names: Names, weight: number}} Entry
+ * @typedef {{version: BigIntStats, readers: Set<AbortSignal>, startup: boolean}} Scan
+ * @typedef {{dirs: Map<string, Entry>, pending: Map<string, Scan & {promise: Promise<string[]>}>, weight: number}} Index
+ */
+
 // One filename index for cold room probes, first opens and archive reads.
 // It contains no file contents, permissions or decisions about encryption.
 // A writer publishing, recovering, migrating or deleting files enumerates
 // the directory independently. Each reader still stats its selected files.
+/** @type {WeakMap<Owner, Index>} */
 const stores = new WeakMap();
 // One content page can touch an owned, a grouped and a pinned path
 // per room plus the shared unclassified and flat folders. Cycling through
@@ -14,23 +26,29 @@ const stores = new WeakMap();
 // authoritative when even one workspace has a large filename index.
 const maxDirs = limits.bodySearchFilesMax * 3 + 2;
 const maxWeight = 4 * 1024 * 1024;
+/** @type {{bigint: true}} */
 const statOptions = { bigint: true };
+/** @type {{bigint: true, throwIfNoEntry: false}} */
 const syncOptions = { ...statOptions, throwIfNoEntry: false };
 
+/** @param {BigIntStats | undefined} a @param {BigIntStats | undefined} b */
 function sameDirectory(a, b) {
   return !!a && !!b && a.isDirectory() && b.isDirectory() && sameVersion(a, b);
 }
 
+/** @param {Version} a @param {Version} b */
 function sameVersion(a, b) {
   return a.dev === b.dev && a.ino === b.ino && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 }
 
+/** @param {Owner} store */
 function cacheFor(store) {
   let index = stores.get(store);
   if (!index) stores.set(store, index = { dirs: new Map(), pending: new Map(), weight: 0 });
   return index;
 }
 
+/** @param {Index} index @param {string} dir */
 function discard(index, dir) {
   const found = index.dirs.get(dir);
   if (!found) return;
@@ -38,6 +56,7 @@ function discard(index, dir) {
   index.weight -= found.weight;
 }
 
+/** @param {Index} index @param {string} dir @param {BigIntStats} version */
 function cached(index, dir, version) {
   const saved = index.dirs.get(dir);
   if (!saved) return;
@@ -54,6 +73,7 @@ function cached(index, dir, version) {
 // overhead than in characters. Keep sorted text plus one offset per name.
 // No separators are needed, even for paths containing unusual characters.
 class PackedNames {
+  /** @param {string[]} names */
   constructor(names) {
     this.length = names.length;
     const offsets = new Uint32Array(names.length + 1);
@@ -63,6 +83,7 @@ class PackedNames {
     this.weight = offsets.byteLength + this.text.length * (/[^\u0000-\u00ff]/.test(this.text) ? 2 : 1);
   }
 
+  /** @param {number} i */
   at(i) {
     return i < this.length ? this.text.slice(this.offsets[i], this.offsets[i + 1]) : undefined;
   }
@@ -71,6 +92,7 @@ class PackedNames {
 // readdir commonly returns lexically sorted names. Reuse the array as a
 // binary search index instead of creating one entry and a sliced id per
 // sibling. Filesystem ordering can differ from JS (notably on Windows).
+/** @param {Owner} store @param {string} dir @param {BigIntStats} version @param {string[]} names */
 function remember(store, dir, version, names) {
   const base = 512 + dir.length * 2;
   let characters = 0, sorted = true;
@@ -82,6 +104,7 @@ function remember(store, dir, version, names) {
   const index = cacheFor(store);
   discard(index, dir);
   if (store._closing || !version.isDirectory() || !version.ino || !version.mtimeNs || !version.ctimeNs) return names;
+  /** @type {Names} */
   let retained = names;
   let weight = base + 32 * names.length + 2 * characters;
   if (weight > 256 * 1024 && base + characters + 4 * (names.length + 1) <= maxWeight) {
@@ -93,53 +116,98 @@ function remember(store, dir, version, names) {
   const { dev, ino, mtimeNs, ctimeNs } = version;
   index.dirs.set(dir, { names: retained, version: { dev, ino, mtimeNs, ctimeNs }, weight });
   index.weight += weight;
-  while (index.dirs.size > maxDirs || index.weight > maxWeight) discard(index, index.dirs.keys().next().value);
+  while (index.dirs.size > maxDirs || index.weight > maxWeight) {
+    const oldest = index.dirs.keys().next();
+    if (oldest.done) break;
+    discard(index, oldest.value);
+  }
   return names;
 }
 
-function lowerBound(names, target) {
-  let lo = 0, hi = names.length;
+/** @param {Names} names @param {string} target */
+function lowerBound(names, target, lo = 0) {
+  let hi = names.length;
   while (lo < hi) {
     const mid = lo + ((hi - lo) >> 1);
-    if (names.at(mid) < target) lo = mid + 1;
+    const value = names.at(mid);
+    if (value !== undefined && value < target) lo = mid + 1;
     else hi = mid;
   }
   return lo;
 }
 
+const stagingTags = [".migrate!", ".append!", ".incoming!"];
+
+// All staging tags sort before "/". One hidden file (for example
+// Finder metadata) should not add six binary searches to every lookup.
+/** @param {Names} names @param {string} id */
+function pendingMarker(names, id) {
+  for (let i = 0; i < 8; i++) {
+    const name = names.at(i);
+    if (name === undefined || name >= "/") return false;
+    for (const tag of stagingTags) {
+      if (!name.startsWith(tag)) continue;
+      const key = tag + id;
+      if (name === key || name.startsWith(key + "!")) return true;
+    }
+  }
+  // Bound work even when a directory has thousands of temporary files.
+  for (const tag of stagingTags) {
+    const key = tag + id;
+    const prefix = key + "!";
+    if (names.at(lowerBound(names, prefix))?.startsWith(prefix) ||
+        names.at(lowerBound(names, key)) === key) return true;
+  }
+  return false;
+}
+
 // A file like a.0001.jsonl is both the active file for "a.0001" and a
 // segment of "a". Resolve each id independently, preserving exact case.
 // null requires ordinary migration recovery or denies plaintext access.
+/** @param {Names} names @param {string} id @returns {string[] | null} */
 function selected(names, id) {
   if (!names.length) return [];
-  // All staging tags start with a dot, immediately before "/" in ASCII.
-  if (names.at(0) < "/") {
-    for (const tag of [".migrate!", ".append!", ".incoming!"]) {
-      const key = tag + id;
-      const prefix = key + "!";
-      if (names.at(lowerBound(names, prefix))?.startsWith(prefix) ||
-          names.at(lowerBound(names, key)) === key) return null;
-    }
-  }
-  const files = [];
-  for (const suffix of [".jsonl", ".index.json", ".ckpt.json"]) {
-    const name = id + suffix;
-    if (names.at(lowerBound(names, name)) === name) files.push(name);
-  }
+  if (pendingMarker(names, id)) return null;
   const prefix = id + ".";
+  // Segment and metadata names sort before the active transcript. In
+  // the common single-file case one lower bound answers every question.
+  const start = lowerBound(names, prefix + "0000.jsonl");
+  const first = names.at(start);
+  if (!first?.startsWith(prefix)) return [];
+  const active = prefix + "jsonl";
+  if (first === active) return [active];
+  if (first > active) return [];
+  const files = [];
   const end = prefix + ":";
-  for (let i = lowerBound(names, prefix + "0000.jsonl"); i < names.length; i++) {
-    const name = names.at(i);
-    if (name >= end) break;
-    if (name.length !== prefix.length + 10 || !/\.\d{4}\.jsonl$/.test(name)) continue;
-    // Avoid retaining the whole packed directory on a room's segment.
-    files.push(prefix + name.slice(-10, -6) + ".jsonl");
+  let index = start;
+  /** @type {string | undefined} */
+  let name = first;
+  while (name !== undefined && name < end) {
+    if (name.length === prefix.length + 10 && /\.\d{4}\.jsonl$/.test(name)) {
+      // Copy the room name rather than retaining a slice of a packed listing.
+      files.push(prefix + name.slice(-10, -6) + ".jsonl");
+    }
+    name = names.at(++index);
+  }
+  // Files from the same transcript are usually adjacent. Seek again
+  // only to skip another room with a shared prefix, such as room.extra.
+  for (const file of [prefix + "ckpt.json", prefix + "index.json", active]) {
+    if (name === undefined) break;
+    if (name < file) {
+      index = lowerBound(names, file, index + 1);
+      name = names.at(index);
+    }
+    if (name === file) {
+      files.unshift(file);
+      name = names.at(++index);
+    }
   }
   return files;
 }
 
 // A missing directory is common before the first write. An unverifiable
 // listing must take the original uncached layout and recovery path.
+/** @param {Owner} store @param {string} dir @param {string} id */
 function forRoom(store, dir, id) {
   try {
     const before = fs.lstatSync(dir, syncOptions);
@@ -155,12 +223,14 @@ function forRoom(store, dir, id) {
   } catch { return null; }
 }
 
+/** @param {Scan} job */
 function wanted(job) {
   if (job.startup) return true;
   for (const signal of job.readers) if (!signal.aborted) return true;
   return false;
 }
 
+/** @param {Owner} store @param {string} dir @param {Scan} job */
 async function scan(store, dir, job) {
   const { version } = job;
   const names = await fs.promises.readdir(dir);
@@ -177,6 +247,7 @@ async function scan(store, dir, job) {
 // Startup cleanup and archive privacy checks both need a fresh filename
 // array. Share only concurrent reads of the same directory version. A
 // startup walk never inherits the cancellation of a viewer request.
+/** @param {Owner} store @param {string} dir @param {BigIntStats} version @param {AbortSignal} [signal] */
 async function readNames(store, dir, version, signal) {
   const index = cacheFor(store);
   const pending = index.pending.get(dir);
@@ -185,18 +256,19 @@ async function readNames(store, dir, version, signal) {
     else pending.startup = true;
     return pending.promise;
   }
-  const job = { version, readers: new Set(signal ? [signal] : []), startup: !signal };
-  job.promise = scan(store, dir, job);
+  const request = { version, readers: new Set(signal ? [signal] : []), startup: !signal };
+  const job = Object.assign(request, { promise: scan(store, dir, request) });
   index.pending.set(dir, job);
   try { return await job.promise; }
   finally { if (index.pending.get(dir) === job) index.pending.delete(dir); }
 }
 
+/** @param {Owner} store @param {string} dir @param {AbortSignal} signal */
 async function forArchive(store, dir, signal) {
   let version;
   try { version = await fs.promises.lstat(dir, statOptions); }
   catch (error) {
-    if (error.code === "ENOENT") return { names: [] };
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return { names: [] };
     throw error;
   }
   if (!version.isDirectory()) throw new Error("Not a transcript directory");
@@ -207,6 +279,7 @@ async function forArchive(store, dir, signal) {
   return { version, names: await readNames(store, dir, version, signal) };
 }
 
+/** @param {Owner} store */
 function release(store) {
   stores.delete(store);
 }

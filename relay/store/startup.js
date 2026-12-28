@@ -10,8 +10,17 @@ const { MIGRATION_PAGE_FILE, CKPT_TMP_RE, CKPT_TMP_MAX_AGE_MS, safeRoomId } = re
 const { reserved } = require("./migration");
 const { sameDirectory, remember, readNames } = require("./roomDirectory");
 
+/**
+ * @import { BigIntStats } from "node:fs"
+ * @import { StoreState } from "../store"
+ * @typedef {{dir: string, level: number}} Directory
+ * @typedef {{id: string, dir: string | null, size: number, mtimeMs: number}} Candidate
+ */
+
+/** @type {{bigint: true}} */
 const statOptions = { bigint: true };
 
+/** @param {string} dir @param {string} name @param {number} cutoff @param {BigIntStats} parent */
 function cleanup(dir, name, cutoff, parent) {
   if (!name.endsWith(".tmp")) return false;
   const page = MIGRATION_PAGE_FILE.test(name);
@@ -29,6 +38,7 @@ function cleanup(dir, name, cutoff, parent) {
   } catch { return false; }
 }
 
+/** @param {StoreState} store @param {string} dir @param {number} level @param {Directory[]} dirs */
 async function list(store, dir, level, dirs) {
   const before = await fs.promises.lstat(dir, statOptions);
   if (!before.isDirectory() || store._closing) return;
@@ -56,9 +66,12 @@ async function list(store, dir, level, dirs) {
   return { names, before };
 }
 
+/** @this {StoreState} @returns {Promise<Candidate[]>} */
 async function prewarmCandidates() {
   const dirs = [{ dir: this.dir, level: 0 }];
+  /** @type {Map<string, Candidate>} */
   const rows = new Map();
+  /** @type {Set<string>} */
   const small = new Set();
   const cutoff = Date.now() - CKPT_TMP_MAX_AGE_MS;
   let work = 0, removed = 0;

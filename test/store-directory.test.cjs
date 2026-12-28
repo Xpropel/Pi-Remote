@@ -407,3 +407,56 @@ for (const prewarm of [true, false]) {
     assert.equal(maySee("private"), false);
   });
 }
+
+test("single transcripts and absent IDs need only one binary search in a large directory", () => {
+  const { selected } = require("../relay/store/roomDirectory");
+  const rows = Array.from({ length: 32768 }, (_, i) => "sample-" + String(i).padStart(5, "0") + ".jsonl");
+  for (const header of [[], [".DS_Store"], ["--workspace--", ".DS_Store", ".notes"]]) {
+    const names = header.concat(rows);
+    for (const present of [false, true]) {
+      let calls = 0;
+      const view = { length: names.length, at(index) { calls++; return names.at(index); } };
+      const key = present ? "sample-10562" : "sample-10562-missing";
+      assert.deepEqual(selected(view, key), present ? [key + ".jsonl"] : []);
+      assert.ok(calls <= 24, "one ordered lookup should suffice, observed " + calls);
+    }
+  }
+});
+
+test("adjacent segments, checkpoint and index reuse the same directory position", () => {
+  const { selected } = require("../relay/store/roomDirectory");
+  const files = [".jsonl", ".index.json", ".ckpt.json", ".0001.jsonl", ".0002.jsonl"].map(x => "room" + x);
+  const names = [...files, ...Array.from({ length: 16384 }, (_, i) => "w-" + i + ".jsonl")].sort();
+  let reads = 0;
+  const probe = { get length() { return names.length; }, at(index) { reads++; return names.at(index); } };
+  assert.deepEqual(selected(probe, "room"), files);
+  assert.ok(reads <= 28, "segments and neighboring metadata should take one lookup, observed " + reads);
+  // A long run of unrelated IDs with the same prefix should be skipped.
+  names.push(...Array.from({ length: 12000 }, (_, i) => "room.extra-" + i + ".jsonl"));
+  names.sort();
+  reads = 0;
+  assert.deepEqual(selected(probe, "room"), files);
+  assert.ok(reads <= 50, "sibling names should not force a linear scan");
+});
+
+test("metadata, pending markers and numbered files remain distinct in a shared directory", () => {
+  const { selected } = require("../relay/store/roomDirectory");
+  for (const tag of [".append!", ".migrate!", ".incoming!"]) {
+    for (const rest of ["", "!resume.tmp"]) {
+      for (const count of [0, 2, 50]) {
+        const names = Array.from({ length: count }, (_, i) => ".asset-" + i);
+        names.push(".DS_Store", ".note", "index.json", "room.jsonl", "room-long.jsonl",
+          "room.ckpt.json", "room.index.json", "room.0000.jsonl", "room.9999.jsonl",
+          "room.001.jsonl", "room.00000.jsonl", "room.0001.jsonl.tmp", tag + "room extra", tag + "room" + rest);
+        names.sort();
+        assert.equal(selected(names, "room"), null);
+        assert.deepEqual(selected(names, "room-long"), ["room-long.jsonl"]);
+        assert.deepEqual(selected(names, "room.9999"), ["room.9999.jsonl"]);
+        names.splice(names.indexOf(tag + "room" + rest), 1);
+        assert.deepEqual(selected(names, "room"), [
+          "room.jsonl", "room.index.json", "room.ckpt.json", "room.0000.jsonl", "room.9999.jsonl",
+        ]);
+      }
+    }
+  }
+});

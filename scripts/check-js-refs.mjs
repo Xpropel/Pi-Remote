@@ -80,6 +80,8 @@ const STRICT = new Set([
   "relay/store/pressure.js",
   "relay/store/recovery.js",
   "relay/store/reverse.js",
+  "relay/store/roomDirectory.js",
+  "relay/store/startup.js",
   "relay/store/tail.js",
   "relay/usage.js",
   "relay/util.js",
