@@ -2866,6 +2866,7 @@ export const KO: Record<string, string> = {
   "Battery optimization": "배터리 최적화",
   "An exemption may help updates arrive in the background. It can increase battery use.": "최적화에서 제외하면 백그라운드 업데이트에 도움이 되지만 배터리 사용량이 늘 수 있습니다.",
   "Exempt for this app": "이 앱은 제외됨",
+  "Battery settings": "배터리 설정",
   "Request exemption": "제외 요청",
   "Battery optimization is already off for this app.": "이 앱의 배터리 최적화가 이미 꺼져 있습니다.",
   "Open Android settings and select Pi-Remote to change this setting.": "Android 설정에서 Pi-Remote를 선택하여 이 설정을 변경하세요.",

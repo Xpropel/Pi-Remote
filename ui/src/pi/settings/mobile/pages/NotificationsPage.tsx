@@ -13,6 +13,7 @@ import {
   androidLiveUpdateClear,
   androidLiveUpdateGetStatus,
   androidLiveUpdateOpenSettings,
+  androidLiveUpdateOpenBatterySettings,
   androidLiveUpdateRequestBatteryOptimization,
   androidLiveUpdateRequestPermission,
   androidLiveUpdateRunDemo,
@@ -135,16 +136,28 @@ export function NotificationsPage() {
     })()
   }
 
-  const handleRequestBatteryKeepAlive = () => {
-    void (async () => {
-      const res = await androidLiveUpdateRequestBatteryOptimization()
+  const battery = useRef<symbol | null>(null)
+  const [openingBattery, setOpeningBattery] = useState(false)
+  useEffect(() => () => { battery.current = null }, [])
+  const batteryAction = liveStatus?.ignoringBatteryOptimizations ? t("Battery settings") : t("Request exemption")
+  const handleBattery = async () => {
+    if (!android || !liveStatus || battery.current) return
+    const ticket = Symbol()
+    battery.current = ticket
+    setOpeningBattery(true)
+    const res = liveStatus.ignoringBatteryOptimizations
+      ? await androidLiveUpdateOpenBatterySettings()
+      : await androidLiveUpdateRequestBatteryOptimization()
+    if (battery.current !== ticket) return
+    battery.current = null
+    setOpeningBattery(false)
+    if (res.alreadyIgnoring) {
       refreshLiveStatus()
-      if (res.alreadyIgnoring) {
-        act.notify(t("Battery optimization is already off for this app."))
-      } else if (!res.opened) {
-        act.notify(t("Open Android settings and select Pi-Remote to change this setting."), "warn")
-      }
-    })()
+      act.notify(t("Battery optimization is already off for this app."))
+    } else if (!res.opened) {
+      act.notify(t("Open Android settings and select Pi-Remote to change this setting."), "warn")
+    }
+    // Returning from Settings triggers the normal focus/visibility check.
   }
 
   const handleTestLiveUpdate = () => {
@@ -261,11 +274,12 @@ export function NotificationsPage() {
               label={ios ? t("Enable Live Activities") : t("Enable Live Updates")}
               onClick={handleOpenLiveSettings}
             />
-            {android && liveStatus && !liveStatus.ignoringBatteryOptimizations ? (
+            {android && liveStatus ? (
               <MobileActionButton
-                title={t("Request exemption")}
-                label={t("Request exemption")}
-                onClick={handleRequestBatteryKeepAlive}
+                title={batteryAction}
+                label={batteryAction}
+                onClick={() => void handleBattery()}
+                disabled={openingBattery}
               />
             ) : null}
             <MobileActionButton

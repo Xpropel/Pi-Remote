@@ -29,9 +29,12 @@ async function connect(page: Page, surface: Surface, privacyMode: boolean) {
     const cards: Card[] = []
     Object.assign(window, { cards, Capacitor: {
       PluginHeaders: [{ name: "PiLiveUpdate", methods:
-        ["requestPermission", "update", "clear", "getStatus", "runDemo"].map(name => ({ name, rtype: "promise" })) }],
+        ["requestPermission", "update", "clear", "getStatus", "runDemo", "requestBatteryOptimization", "openBatterySettings"].map(name => ({ name, rtype: "promise" })) }],
       async nativePromise(plugin: string, method: string, input: Record<string, unknown> = {}) {
         if (plugin !== "PiLiveUpdate") return {}
+        if (method === "requestBatteryOptimization" || method === "openBatterySettings") {
+          return Reflect.get(window, "batteryAction")?.(method) ?? { opened: false }
+        }
         const read = (window as Window & { readLiveStatus?: () => Promise<object> }).readLiveStatus
         if (method === "getStatus" && read) return read()
         if (method === "runDemo" && (window as Window & { rejectPreview?: boolean }).rejectPreview) {
@@ -449,4 +452,85 @@ test("another login to the same server cannot inherit the previous notification 
   await expect(second).toBeEnabled()
   await expect(second).not.toBeChecked()
   expect((await host.cards()).slice(before).some(card => card.sensitive || card.details || card.roomId)).toBe(false)
+})
+
+test("Android battery controls follow actual settings and do not repeat a pending system action", async ({ page }) => {
+  await begin(page, "android")
+  await page.evaluate(() => {
+    const history: string[] = []
+    let exempt = true
+    Object.assign(window, {
+      batteryCalls: history,
+      async readLiveStatus() {
+        return { supported: true, notificationGranted: true, canPostPromoted: true, ignoringBatteryOptimizations: exempt }
+      },
+      batteryAction(method: string) {
+        history.push(method)
+        return new Promise(resolve => Reflect.set(window, "finishBattery", (value: boolean) => {
+          exempt = value
+          resolve({ opened: true })
+        }))
+      },
+    })
+  })
+  await detailsControl(page)
+  const calls = () => page.evaluate(() => Reflect.get(window, "batteryCalls") as string[])
+  const request = page.getByRole("button", { name: "Request exemption", exact: true })
+  const manage = page.getByRole("button", { name: "Battery settings", exact: true })
+  await expect(page.getByText("Exempt for this app", { exact: true })).toBeVisible()
+  expect(await calls()).toEqual([])
+  await expect(request).toHaveCount(0)
+  const returnToApp = (value: boolean) => page.evaluate(value => {
+    Reflect.get(window, "finishBattery")(value)
+    window.dispatchEvent(new Event("focus"))
+  }, value)
+  await expect(manage).toBeEnabled()
+  await manage.click()
+  await expect(manage).toBeDisabled()
+  await manage.evaluate(el => (el as HTMLButtonElement).click())
+  await expect.poll(calls).toEqual(["openBatterySettings"])
+  await returnToApp(false)
+  await expect(page.getByText("System default", { exact: true })).toBeVisible()
+  await expect(request).toBeEnabled()
+  await request.click()
+  await expect(request).toBeDisabled()
+  await expect.poll(calls).toEqual(["openBatterySettings", "requestBatteryOptimization"])
+  await returnToApp(true)
+  await expect(manage).toBeEnabled()
+  expect(await calls()).toEqual(["openBatterySettings", "requestBatteryOptimization"])
+})
+
+test("a failed Android settings handoff remains retryable and a late failure stays on its own page", async ({ page }) => {
+  const errors: string[] = []
+  page.on("pageerror", error => errors.push(error.message))
+  await begin(page, "android")
+  await page.evaluate(() => {
+    Object.assign(window, {
+      async readLiveStatus() {
+        return { supported: true, notificationGranted: true, canPostPromoted: true, ignoringBatteryOptimizations: true }
+      },
+      batteryAction() {
+        return new Promise(resolve => Reflect.set(window, "endSettingsOpen", resolve))
+      },
+    })
+  })
+  await detailsControl(page)
+  const manage = page.getByRole("button", { name: "Battery settings", exact: true })
+  await manage.click()
+  await expect(manage).toBeDisabled()
+  await page.evaluate(() => Reflect.get(window, "endSettingsOpen")(null))
+  await expect(manage).toBeEnabled()
+  const notice = page.getByText("Open Android settings and select Pi-Remote to change this setting.", { exact: true })
+  await expect(notice.first()).toBeVisible()
+  await expect(notice.first()).toBeHidden()
+  await manage.click()
+  await expect(manage).toBeDisabled()
+  await page.getByRole("button", { name: /Back/ }).first().click()
+  await expect(manage).toHaveCount(0)
+  await page.evaluate(async () => {
+    Reflect.get(window, "endSettingsOpen")({ opened: false })
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+  })
+  await expect(notice).toHaveCount(0)
+  expect(errors).toEqual([])
 })

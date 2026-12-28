@@ -67,9 +67,9 @@ Pi-Remote now ships with **native Android and iOS Capacitor apps** alongside the
 </p>
 
 - **Live Updates & Fluid Cloud (Android 16 / API 36)** show progress and signal when Pi needs a reply or confirmation. By default, the lock screen shows only status and progress. In **Settings → Notifications**, you can allow details for the current verified, unencrypted session. Switching sessions or disconnecting turns details off.
-- **Background updates** depend on the device’s power settings. Requesting a battery optimization exemption is optional and may increase power use.
+- **Background updates** depend on the device’s power settings. In **Settings → Notifications**, use **Request exemption** if you need background updates. This can increase battery use. When an exemption is active, **Battery settings** takes you to Android to change it. The app checks the current setting when you return.
 - **Multi-Server Profiles & Deep Links** — Save and switch between multiple relays (LAN, Cloudflare Tunnel, or self-hosted servers), with QR scanning and `pi-remote://` deep links.
-- **File downloads** go to `Download/Pi-Remote/` on Android 10 and newer. Earlier versions use the app’s own downloads folder. The app keeps existing files when names collide.
+- **File downloads** go to `Download/Pi-Remote/` on Android 10 and newer. Earlier versions use the app’s own downloads folder. The app keeps existing files when names collide and shows the saved location. If Pi returns only part of a file or a live conversation, the downloaded name starts with `preview-`. Use the source on your computer for the full contents.
 
 ### iOS App (`ios/`)
 

@@ -60,6 +60,20 @@ public class PiLiveUpdatePlugin extends Plugin {
         return openSettings(context, new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + pkg)));
     }
 
+    private static boolean openBatteryList(Context ctx) {
+        return openSettings(ctx, new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            || openAppDetails(ctx, ctx.getPackageName());
+    }
+
+    // Managing an existing exemption must never trigger another request,
+    // even if the power policy has changed since the page was opened.
+    @PluginMethod
+    public void openBatterySettings(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("opened", openBatteryList(getContext()));
+        call.resolve(ret);
+    }
+
     @PluginMethod
     public void requestBatteryOptimization(PluginCall call) {
         Context ctx = getContext();
@@ -74,9 +88,7 @@ public class PiLiveUpdatePlugin extends Plugin {
         // Only the user's explicit request opens this system dialog.
         Intent request = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
         request.setData(Uri.parse("package:" + pkg));
-        boolean opened = openSettings(ctx, request)
-            || openSettings(ctx, new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-            || openAppDetails(ctx, pkg);
+        boolean opened = openSettings(ctx, request) || openBatteryList(ctx);
         JSObject ret = new JSObject();
         ret.put("opened", opened);
         ret.put("alreadyIgnoring", false);

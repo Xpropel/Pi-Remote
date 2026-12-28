@@ -863,6 +863,7 @@ interface PiLiveUpdateNative {
   getStatus(): Promise<LiveUpdateStatus>
   requestPermission(): Promise<{ granted: boolean; canPostPromoted: boolean }>
   openPromotionSettings(): Promise<{ opened: boolean }>
+  openBatterySettings?: () => Promise<{ opened: boolean }>
   requestBatteryOptimization?: () => Promise<{ opened: boolean; alreadyIgnoring?: boolean }>
   update(opts: LiveCardContent): Promise<{
     ok: boolean
@@ -1161,6 +1162,7 @@ function wrapNativePlugin(raw: PiLiveUpdateNative): PiLiveUpdateNative {
     getStatus: () => raw.getStatus(),
     requestPermission: () => raw.requestPermission(),
     openPromotionSettings: () => raw.openPromotionSettings(),
+    openBatterySettings: () => raw.openBatterySettings?.() ?? Promise.resolve({ opened: false }),
     requestBatteryOptimization: () =>
       typeof raw.requestBatteryOptimization === "function"
         ? raw.requestBatteryOptimization()
@@ -1213,12 +1215,24 @@ export async function androidLiveUpdateOpenSettings(): Promise<boolean> {
   }
 }
 
+export async function androidLiveUpdateOpenBatterySettings(): Promise<{ opened: boolean; alreadyIgnoring?: boolean }> {
+  if (!isAndroidNative()) return { opened: false }
+  const plugin = await getPlugin()
+  try {
+    const result = await plugin?.openBatterySettings?.()
+    return { opened: result?.opened === true }
+  } catch {
+    return { opened: false }
+  }
+}
+
 export async function androidLiveUpdateRequestBatteryOptimization(): Promise<{ opened: boolean; alreadyIgnoring?: boolean }> {
   if (!isAndroidNative()) return { opened: false }
   const plugin = await getPlugin()
   if (!plugin || typeof plugin.requestBatteryOptimization !== "function") return { opened: false }
   try {
-    return await plugin.requestBatteryOptimization()
+    const result = await plugin.requestBatteryOptimization()
+    return { opened: result?.opened === true, alreadyIgnoring: result?.alreadyIgnoring === true }
   } catch {
     return { opened: false }
   }

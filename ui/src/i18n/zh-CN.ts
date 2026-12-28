@@ -2866,6 +2866,7 @@ export const ZH_CN: Record<string, string> = {
   "Battery optimization": "电池优化",
   "An exemption may help updates arrive in the background. It can increase battery use.": "关闭电池优化可能有助于及时接收后台更新，也可能增加耗电。",
   "Exempt for this app": "此应用已豁免",
+  "Battery settings": "电池设置",
   "Request exemption": "申请豁免",
   "Battery optimization is already off for this app.": "此应用已关闭电池优化。",
   "Open Android settings and select Pi-Remote to change this setting.": "请打开 Android 系统设置，选择 Pi-Remote 后修改此设置。",

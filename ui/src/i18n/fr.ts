@@ -2866,6 +2866,7 @@ export const FR: Record<string, string> = {
   "Battery optimization": "Optimisation de la batterie",
   "An exemption may help updates arrive in the background. It can increase battery use.": "Une exception peut faciliter les mises à jour en arrière-plan et augmenter la consommation.",
   "Exempt for this app": "Exception pour cette application",
+  "Battery settings": "Réglages de la batterie",
   "Request exemption": "Demander une exception",
   "Battery optimization is already off for this app.": "L’optimisation de la batterie est déjà désactivée pour cette application.",
   "Open Android settings and select Pi-Remote to change this setting.": "Ouvrez les paramètres Android et sélectionnez Pi-Remote pour modifier ce réglage.",

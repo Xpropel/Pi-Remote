@@ -2866,6 +2866,7 @@ export const JA: Record<string, string> = {
   "Battery optimization": "バッテリーの最適化",
   "An exemption may help updates arrive in the background. It can increase battery use.": "最適化の対象外にするとバックグラウンドで更新を受け取りやすくなりますが、電池の消費が増える場合があります。",
   "Exempt for this app": "このアプリは対象外",
+  "Battery settings": "バッテリー設定",
   "Request exemption": "対象外にする",
   "Battery optimization is already off for this app.": "このアプリのバッテリーの最適化はすでにオフです。",
   "Open Android settings and select Pi-Remote to change this setting.": "Android の設定で Pi-Remote を選択して変更してください。",
