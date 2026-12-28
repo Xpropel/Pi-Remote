@@ -64,6 +64,53 @@ function fixture(t) {
   return { ctl, root, cwd, folder, custom, write, frames, candidates, request, search };
 }
 
+test("overlapping searches normalize a visible message once and leave non-message rows alone", async t => {
+  const { ctl, write, search } = fixture(t);
+  const visible = "Workspace-Mark a \t\r\n   \u2009Mixed 文本 İ📍";
+  const hidden = "Workspace-Mark private a Mixed";
+  write("work", [
+    message("seen", visible),
+    message("seen2", [{ type: "text", text: "Workspace-Mark a " }, { type: "text", text: "Mixed 文本 İ📍" }], "assistant"),
+    message("tool", hidden, "toolResult"),
+    message("secret", [{ type: "thinking", text: hidden }], "assistant"),
+  ]);
+  await ctl.publishLibrary();
+  let folded = 0;
+  const lower = String.prototype.toLowerCase;
+  const observe = t.mock.method(String.prototype, "toLowerCase", function() {
+    if (this.startsWith("Workspace-Mark ")) folded++;
+    return lower.call(this);
+  });
+  let first, second;
+  try { [first, second] = await Promise.all([search("a \t mixed"), search("İ📍")]); }
+  finally { observe.mock.restore(); }
+  for (const result of [first, second]) {
+    assert.equal(result.data.results.length, 1);
+    assert.equal(result.data.results[0].matchCount, 2);
+    assert.deepEqual(result.data.results[0].snippets, ["seen", "seen2"].map(entryId =>
+      ({ entryId, text: "Workspace-Mark a Mixed 文本 İ📍" })));
+  }
+  assert.equal(folded, 2);
+  assert.equal(ctl.contentReads.size, 0);
+  assert.equal((await search("Workspace-Mark")).data.results[0].matchCount, 2);
+});
+
+test("device search agrees with whitespace folding for every ECMAScript whitespace character", async t => {
+  const { ctl, write, search } = fixture(t);
+  const spaces = [];
+  for (let code = 0; code <= 0xffff; code++) {
+    const char = String.fromCharCode(code);
+    if (/\s/.test(char)) spaces.push(char);
+  }
+  const rows = spaces.map((space, i) => message("row-" + i, "İa" + space + "β" + space + " \t" + space + "中"));
+  write("unicode", [...rows, message("narrow", "İa\u200bβ\u200b中")]);
+  await ctl.publishLibrary();
+  const [all, only] = await Promise.all([search("İa β 中"), search("İa\u200bβ")]);
+  assert.equal(all.data.results[0].matchCount, spaces.length);
+  for (const row of all.data.results[0].snippets) assert.equal(row.text, "İa β 中");
+  assert.deepEqual(only.data.results[0].snippets, [{ text: "İa\u200bβ\u200b中", entryId: "narrow" }]);
+});
+
 test("message excerpts preserve original spelling and include a full hit when lowercasing expands characters", async t => {
   const { ctl, write, search } = fixture(t);
   const original = "İstanbul 📑 Index.ts — ExportReport()";

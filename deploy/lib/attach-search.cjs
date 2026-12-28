@@ -19,7 +19,7 @@ const BUDGET_MS = 8000;
 
 /**
  * @import { ContentSearch, ContentHit, ContentPage, CatalogPage } from "./contract.generated.mjs"
- * @import { Report, Visit, Source, ScanOptions } from "./attach-rows.cjs"
+ * @import { Report, Source, ScanOptions } from "./attach-rows.cjs"
  * @typedef {ContentSearch["files"][number]} Candidate
  * @typedef {Source & {id: string, project: string, row: CatalogPage["sessions"][number]}} Session
  * @typedef {{socket: unknown, controller: AbortController, offered: ReadonlySet<string>}} Read
@@ -30,6 +30,8 @@ const BUDGET_MS = 8000;
  * @typedef {ReturnType<typeof history.forRecords> & {allowed?: ReadonlyMap<string, string>}} Scope
  * @typedef {ReturnType<typeof contentMode>} Mode
  * @typedef {ScanOptions & {signal: AbortSignal, deadline: number, maxBytes: number}} Options
+ * @typedef {ReturnType<typeof prepareText>} Prepared
+ * @typedef {(entry: unknown, bytes: number, prepared?: Prepared) => boolean | void} Visit
  * @typedef {{visit: Visit, stop: number}} Matcher
  * @typedef {{socket: unknown, batch: Controller["manifestBatch"], selection: ReturnType<typeof history.selection>,
  *   abort: AbortController, readers: Set<Matcher>, deadline: number, pending: Promise<Report>}} Shared
@@ -97,6 +99,18 @@ function visibleText(message) {
   return text;
 }
 
+/** @param {unknown} message */
+function prepareText(message) {
+  let text = visibleText(message);
+  if (!text) return null;
+  const partial = text.length > limits.bodySearchEntryTextMax;
+  if (partial) text = clip(text, 0, limits.bodySearchEntryTextMax);
+  // Match one or more whitespace characters without rewriting a single
+  // ordinary space between words. Keep the offsets in normalized text.
+  text = text.replace(/\s{2,}|[^\S ]/g, " ");
+  return { text, lower: text.toLowerCase(), partial };
+}
+
 /** @param {Controller} ctl @param {Candidate} file @param {Scope | null} scope @param {Mode} mode */
 function resolve(ctl, file, scope, mode) {
   const found = authorized(ctl, scope, file.id, file.fileRevision, mode);
@@ -138,11 +152,14 @@ async function readRows(ctl, record, options, visit) {
     const leave = () => { if (opening.get(record)?.readers === readers) opening.delete(record); };
     let first = true;
     const pending = scanRows(record, { ...options, signal: abort.signal }, (row, bytes) => {
+      // Only the current row is shared. Each search retains its own
+      // match count, excerpts, byte limit and stopping position.
+      const prepared = !first && readers.size > 1 && object(row) && row.type === "message" ? prepareText(row.message) : undefined;
       if (first) { first = false; leave(); }
       let more = false;
       for (const reader of readers) {
         if (reader.stop) continue;
-        if (reader.visit(row, bytes) === false) reader.stop = bytes;
+        if (reader.visit(row, bytes, prepared) === false) reader.stop = bytes;
         else more = true;
       }
       return more;
@@ -179,7 +196,7 @@ async function scanOne(ctl, record, file, needle, scope, options) {
   /** @type {ContentHit["snippets"]} */
   const snippets = [];
   let matchCount = 0, header = false, invalid = false, partial = false;
-  const report = await readRows(ctl, record, options, entry => {
+  const report = await readRows(ctl, record, options, (entry, _bytes, prepared) => {
     if (!header) {
       if (!object(entry) || entry.type !== "session" || entry.id !== row.id) return false;
       // A project-scoped catalog publishes the pinned workspace spelling.
@@ -193,14 +210,10 @@ async function scanOne(ctl, record, file, needle, scope, options) {
     if (!object(entry)) return;
     if (entry.type === "session") { invalid = true; return false; }
     if (entry.type !== "message") return;
-    let text = visibleText(entry.message);
-    if (text.length > limits.bodySearchEntryTextMax) {
-      text = clip(text, 0, limits.bodySearchEntryTextMax);
-      partial = true;
-    }
-    if (!text) return;
-    text = text.replace(/\s+/g, " ");
-    const lower = text.toLowerCase();
+    const body = prepared === undefined ? prepareText(entry.message) : prepared;
+    if (!body) return;
+    if (body.partial) partial = true;
+    const { text, lower } = body;
     const at = lower.indexOf(needle);
     if (at < 0) return;
     matchCount++;
