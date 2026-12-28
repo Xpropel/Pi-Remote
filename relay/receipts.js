@@ -6,7 +6,7 @@ const { hash } = require("node:crypto");
 const { safeKey } = require("./index");
 const { UNREGISTERED_DEVICE } = require("./devices");
 const { readMetadata, sameRevision, syncDirectory, writeMetadata } = require("./metadata");
-const { SendLedger, fileOf: ledgerFile, expiredLedger } = require("./sendLedger");
+const { SendLedger, SendSnapshots, fileOf: ledgerFile, expiredLedger } = require("./sendLedger");
 const { cleanCid } = require("./store");
 const { sameDirectory } = require("./store/roomDirectory");
 const { fileErrorCode, log } = require("./util");
@@ -240,6 +240,7 @@ class DeliveryReceipts {
   constructor(accountsDir, { now = Date.now, isDeleted, onSaved, onStateChange, deferSweep = false } = {}) {
     this.dir = accountsDir;
     this.now = now;
+    this.sendSnapshots = new SendSnapshots();
     this.onSaved = onSaved;
     this.onStateChange = onStateChange;
     this.isDeleted = isDeleted;
@@ -454,7 +455,7 @@ class DeliveryReceipts {
     const now = this.now();
     const final = record.finalFrames.get(cid);
     if (room.replays?.events.has(cid) || (final && now - final.at < FINAL_FRAMES_TTL_MS)) return { state: "final" };
-    const ledger = record.ledger ??= new SendLedger(record.file, FINAL_FRAMES_TTL_MS);
+    const ledger = record.ledger ??= new SendLedger(record.file, FINAL_FRAMES_TTL_MS, this.sendSnapshots);
     const claim = ledger.claim(cid, now, defer);
     if ("ready" in claim && claim.ready) {
       const current = () => this.bound.get(room) === record && !record.deleted && this._unchanged(record) &&
@@ -616,6 +617,7 @@ class DeliveryReceipts {
   }
 
   *_sweepSteps() {
+    this.sendSnapshots.clear();
     for (const [file, ref] of this.records) {
       const record = ref.deref();
       if (record) record.ledger?.sweep(this.lastSweep);

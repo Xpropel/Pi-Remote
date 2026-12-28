@@ -10,7 +10,7 @@ const { fileErrorCode, log } = require("./util");
 
 /**
  * @typedef {{at: number}} Claim
- * @typedef {{size: number, rowCount: number, digest: string, claim: Claim | null, staged: fs.Stats}} Update
+ * @typedef {{body: string, rowCount: number, digest: string, claim: Claim | null, staged: fs.Stats}} Update
  * @typedef {{state: "failed" | "unknown" | "duplicate" | "full"} |
  *   {state: "reserved", ready?: Promise<boolean>, onResult: (result: {ok: boolean, code?: string}) => void}} Reservation
  */
@@ -43,9 +43,49 @@ function expiredLedger(file, size, cutoff) {
   return rows.every(line => Math.abs(readRow(line)[1]) <= cutoff);
 }
 
+// The whole relay shares one log's worth of encoded ASCII rows. The
+// object returned by stat after a successful install is the cache key,
+// so a replacement or a different room cannot reuse the snapshot.
+// Entries never own a ledger, room or socket.
+class SendSnapshots {
+  constructor() {
+    /** @type {Map<fs.Stats, string>} */
+    this.entries = new Map();
+    this.bytes = 0;
+  }
+
+  /** @param {fs.Stats | undefined} revision */
+  take(revision) {
+    const body = revision && this.entries.get(revision);
+    if (body && revision) {
+      this.entries.delete(revision);
+      this.bytes -= body.length;
+    }
+    return body;
+  }
+
+  /** @param {fs.Stats} revision @param {string} body */
+  remember(revision, body) {
+    // Small rooms cost little to re-encode. Keep space for busy ones.
+    if (body.length < 4096 || body.length > MAX_BYTES) return;
+    this.take(revision);
+    for (const key of this.entries.keys()) {
+      if (this.bytes + body.length <= MAX_BYTES) break;
+      this.take(key);
+    }
+    this.entries.set(revision, body);
+    this.bytes += body.length;
+  }
+
+  clear() {
+    this.entries.clear();
+    this.bytes = 0;
+  }
+}
+
 class SendLedger {
-  /** @param {string} file @param {number} ttl */
-  constructor(file, ttl) {
+  /** @param {string} file @param {number} ttl @param {SendSnapshots} [snapshots] */
+  constructor(file, ttl, snapshots = new SendSnapshots()) {
     this.file = fileOf(file);
     this.scope = path.basename(path.dirname(path.dirname(file))) + "/" + path.basename(file);
     this.ttl = ttl;
@@ -56,6 +96,7 @@ class SendLedger {
     this.rows = 0;
     this.bytes = 0;
     this.syncing = false;
+    this.snapshots = snapshots;
     this.loaded = false;
     this.warning = false;
     /** @type {Map<string, Claim>} */
@@ -77,6 +118,7 @@ class SendLedger {
   _load(now) {
     const info = this._stat();
     if (this.loaded && sameRevision(info, this.revision)) return;
+    this.snapshots.take(this.revision);
     const body = info ? fs.readFileSync(this.file, "utf8") : "";
     if (!sameRevision(info, this._stat())) throw new Error("send ledger changed during read");
     // Keep a complete last row even without its newline. Only a strict
@@ -134,6 +176,7 @@ class SendLedger {
   }
 
   _compact() {
+    this.snapshots.take(this.revision);
     const tmp = this.file + "." + crypto.randomUUID() + ".tmp";
     try {
       const body = Array.from(this.current, ([digest, claim]) => lineFor(digest, claim.at)).join("");
@@ -177,18 +220,21 @@ class SendLedger {
       const priorRevision = this._stat();
       if (!sameRevision(this.revision, priorRevision)) throw new Error("send ledger changed before append");
       ensureParent(this.file);
-      const rows = [];
-      let rowCount = 0;
-      for (const [key, claim] of this.current) {
-        if (at < 0 && key === digest) continue;
-        rows.push(lineFor(key, claim.at));
-        rowCount++;
+      const replacing = this.current.has(digest);
+      const rowCount = this.current.size - Number(replacing) + Number(at > 0);
+      let body;
+      const previous = this.snapshots.take(this.revision);
+      if (previous && at > 0 && !replacing && this.current.size === this.rows) {
+        body = previous + lineFor(digest, at);
+      } else {
+        const rows = [];
+        for (const [key, prior] of this.current) {
+          // An expired ID can be reused before the next periodic sweep.
+          if (key !== digest) rows.push(lineFor(key, prior.at));
+        }
+        if (at > 0) rows.push(lineFor(digest, at));
+        body = rows.join("");
       }
-      if (at > 0) {
-        rows.push(lineFor(digest, at));
-        rowCount++;
-      }
-      const body = rows.join("");
       const size = Buffer.byteLength(body);
       tmp = this.file + "." + crypto.randomUUID() + ".tmp";
       const flags = fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0);
@@ -196,7 +242,7 @@ class SendLedger {
       if (size) fs.appendFileSync(fd, body);
       const staged = fs.fstatSync(fd);
       if (staged.size !== size) throw new Error("short ledger append");
-      const update = { size, rowCount, digest, claim, staged };
+      const update = { body, rowCount, digest, claim, staged };
       if (!defer) {
         const open = fd;
         fd = null;
@@ -237,12 +283,14 @@ class SendLedger {
       throw new Error("saved send ledger unavailable");
     }
     this.revision = saved;
+    return saved;
   }
 
   /** @param {Update} update */
-  _installed({ size, rowCount, digest, claim, staged }) {
+  _installed({ body, rowCount, digest, claim, staged }) {
+    let installed;
     try {
-      this._confirmInstall(staged);
+      installed = this._confirmInstall(staged);
     } catch (error) {
       // The rename succeeded. This request was either never dispatched
       // or explicitly rejected. Reconcile only this claim when the
@@ -253,7 +301,8 @@ class SendLedger {
       }
       throw error;
     }
-    this.bytes = size;
+    this.bytes = staged.size;
+    this.snapshots.remember(installed, body);
     this.rows = rowCount;
     this.warning = false;
   }
@@ -359,6 +408,7 @@ class SendLedger {
 
   /** @param {number} now */
   sweep(now) {
+    this.snapshots.take(this.revision);
     if (!this.loaded || this.syncing) return;
     this._prune(now);
     if (this.current.size === this.rows) return;
@@ -367,6 +417,7 @@ class SendLedger {
   }
 
   clear() {
+    this.snapshots.take(this.revision);
     this.loaded = false;
     this.revision = undefined;
     this.bytes = 0;
@@ -376,4 +427,4 @@ class SendLedger {
   }
 }
 
-module.exports = { SendLedger, fileOf, expiredLedger, MAX_CLAIMS };
+module.exports = { SendLedger, SendSnapshots, fileOf, expiredLedger, MAX_CLAIMS };

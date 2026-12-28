@@ -1504,3 +1504,39 @@ test("a changed verdict drops its deferred confirmation without losing an unrela
   assert.deepEqual(confirmed, [["second", "remote_message_unknown"]]);
   assert.equal(store.canAcknowledge(room, { cid: "first", eventType: "remote_message_failed" }), true);
 });
+
+test("busy rooms share one bounded send cache and eviction leaves every durable handoff intact", async t => {
+  const { store, room } = handoffs(t);
+  const { fileOf, SendLedger } = require("../relay/sendLedger");
+  await store.sweeping;
+  const now = store.now();
+  const entries = [];
+  for (let i = 0; i < 24; i++) {
+    const target = { ...room, id: "busy-" + i };
+    store.attach(target);
+    const name = store._file(target.accountId, target.deviceId, target.id);
+    const source = new SendLedger(name, FINAL_FRAMES_TTL_MS);
+    const body = Array.from({ length: 600 }, (_, j) => JSON.stringify([source._digest("old-" + i + "-" + j), now]) + "\n").join("");
+    fs.mkdirSync(path.dirname(name), { recursive: true });
+    const file = fileOf(name);
+    fs.writeFileSync(file, body);
+    const claim = store.reserveSend(target, "first", true);
+    assert.equal(await claim.ready, true);
+    entries.push({ target, name, file, before: fs.readFileSync(file, "utf8") });
+  }
+  assert.ok(store.sendSnapshots.bytes > 0);
+  assert.ok(store.sendSnapshots.bytes <= 512 * 1024);
+  assert.ok(store.sendSnapshots.entries.size < entries.length);
+  for (const [i, { target, name, file, before }] of entries.entries()) {
+    assert.equal(store.reserveSend(target, "second").state, "reserved");
+    assert.ok(fs.readFileSync(file, "utf8").startsWith(before));
+    const resumed = new SendLedger(name, FINAL_FRAMES_TTL_MS);
+    for (const cid of ["first", "second", "old-" + i + "-599"]) {
+      assert.equal(resumed.claim(cid, now + 1).state, "duplicate");
+    }
+    assert.equal(resumed.claim("old-" + ((i + 1) % entries.length) + "-599", now + 2).state, "reserved");
+  }
+  await store.sweep();
+  assert.equal(store.sendSnapshots.bytes, 0);
+  assert.equal(store.sendSnapshots.entries.size, 0);
+});

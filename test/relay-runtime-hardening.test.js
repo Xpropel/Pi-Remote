@@ -2147,3 +2147,58 @@ for (const mode of ["synchronous", "asynchronous", "compaction"]) {
     assert.equal(fs.readdirSync(dir).length, 1);
   });
 }
+
+test("SendLedger appends a burst without re-encoding settled rows and rechecks them after replacement", async t => {
+  const { SendLedger } = require("../relay/sendLedger");
+  const dir = tmpDir("pi-ledger-append-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const open = () => new SendLedger(path.join(dir, "room.json"), 600000);
+  const ledger = open();
+  const now = Date.now();
+  const known = Array.from({ length: 200 }, (_, i) => [ledger._digest("prior-" + i), now - i]);
+  fs.writeFileSync(ledger.file, known.map(row => JSON.stringify(row) + "\n").join(""));
+  const first = ledger.claim("queued", now);
+  assert.equal(first.state, "reserved");
+  let encodedAgain = 0;
+  const native = JSON.stringify;
+  const track = t.mock.method(JSON, "stringify", (value, ...rest) => {
+    if (Array.isArray(value) && value.length === 2 && value[0] === known[0][0]) encodedAgain++;
+    return native(value, ...rest);
+  });
+  for (let i = 1; i <= 20; i++) {
+    const next = ledger.claim("next-" + i, now + i, i % 2 === 0);
+    assert.equal(next.state, "reserved");
+    if (next.ready) assert.ok(await next.ready);
+  }
+  track.mock.restore();
+  assert.equal(encodedAgain, 0);
+  const outside = open();
+  assert.equal(outside.claim("also-saved", now + 30).state, "reserved");
+  assert.equal(ledger.claim("after-restore", now + 40).state, "reserved");
+  first.onResult({ ok: false, code: "rejected" });
+  assert.equal(ledger.claim("after-release", now + 50).state, "reserved");
+  const resumed = open();
+  for (const cid of ["prior-0", "prior-199", "next-1", "next-20", "also-saved", "after-restore", "after-release"]) {
+    assert.equal(resumed.claim(cid, now + 60).state, "duplicate", cid);
+  }
+  assert.equal(resumed.claim("queued", now + 60).state, "reserved");
+});
+
+test("SendLedger writes a single row on ID reuse and drops expired rows after a sweep", async t => {
+  const { SendLedger } = require("../relay/sendLedger");
+  const dir = tmpDir("pi-ledger-reuse-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const ledger = new SendLedger(path.join(dir, "room.json"), 600000);
+  const now = Date.now();
+  const old = ledger.claim("repeat", now);
+  for (let i = 0; i < 120; i++) assert.equal(ledger.claim("old-" + i, now + 1).state, "reserved");
+  const fresh = ledger.claim("repeat", now + 600000, true);
+  assert.equal(await fresh.ready, true);
+  old.onResult({ ok: false, code: "offline" });
+  const rows = () => fs.readFileSync(ledger.file, "utf8").trimEnd().split("\n").map(line => JSON.parse(line));
+  assert.equal(rows().length, 121);
+  assert.equal(rows().filter(([id]) => id === ledger._digest("repeat")).length, 1);
+  ledger.sweep(now + 600001);
+  assert.equal(ledger.claim("next", now + 600002).state, "reserved");
+  assert.deepEqual(rows(), [[ledger._digest("repeat"), now + 600000], [ledger._digest("next"), now + 600002]]);
+});
