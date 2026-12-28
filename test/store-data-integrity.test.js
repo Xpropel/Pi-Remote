@@ -678,6 +678,115 @@ test("storage outage: bound failed batches across rooms, preserve generation and
   await reopened.close();
 });
 
+test("storage outage: a retry cannot advance the last good checkpoint over discarded records", async t => {
+  const dir = tmpDir();
+  const opts = { ...FAST, segmentMaxBytes: 0, retryMaxBytes: 4800, ckptMinBytes: 1, ckptIntervalBytes: 1 };
+  const store = new RoomStore(dir, opts);
+  const ids = Array.from({ length: 8 }, (_, i) => "r" + i);
+  const pointer = id => fs.readFileSync(path.join(dir, id + ".ckpt.json"));
+  const message = n => user("row-" + n + "x".repeat(96), n + 1);
+  t.after(async () => { await store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  for (const id of ids) store.seedOrMerge(id, [message(0)]);
+  const saved = new Map(ids.map(id => [id, pointer(id)]));
+  const failed = t.mock.method(store, "_appendBatch", () => ({ ok: false, writtenLines: 0 }));
+  for (const id of ids) store.record(id, end(message(1)));
+  store.flushAll();
+  for (let i = 2; i <= 30; i++) for (const id of ids) store.record(id, end(message(i)));
+  failed.mock.restore();
+  store.flushAll();
+  assert.equal(store.retryingRooms, 0);
+  assert.equal(store._retryBytes, 0);
+  const counts = new Map();
+  for (const id of ids) {
+    const room = store.rooms.get(id);
+    const count = assertCleanJsonl(room.file).filter(r => r.k === "msg").length;
+    assert.ok(room.dropped > 0 && count > 1);
+    assert.equal(count + room.dropped, 31);
+    assert.equal(store.snapshot(id).items.length, 31, "keep the live copy usable");
+    assert.deepEqual(pointer(id), saved.get(id));
+    assert.equal(store._writeCheckpoint(room), false);
+    counts.set(id, count);
+  }
+  // The next generation can checkpoint normally.
+  const reset = ids.pop();
+  assert.ok(store.reset(reset));
+  store.seedOrMerge(reset, [message(42)]);
+  assert.notDeepEqual(pointer(reset), saved.get(reset));
+  await store.close();
+
+  const reopened = new RoomStore(dir, opts);
+  try {
+    assert.deepEqual(reopened.recent(reset).messages, [message(42)]);
+    for (const id of ids) {
+      const info = reopened.info(id);
+      assert.ok(info.historyIncomplete && info.indexFailed);
+      assert.equal(info.msgCount, counts.get(id));
+      const snap = reopened.snapshot(id, { since: { rev: info.rev, seq: 1 } });
+      assert.ok(snap.truncated && !snap.delta && snap.historyIncomplete);
+      const base = { rev: info.rev, count: info.msgCount, hash: info.lastHash };
+      assert.deepEqual(reopened.appendMessages(id, base, [message(31)]), { ok: false, reason: "history_incomplete" });
+      assert.deepEqual(pointer(id), saved.get(id));
+    }
+  } finally { await reopened.close(); }
+});
+
+test("storage outage: rotation after a lost batch keeps segment offsets without hiding a gap", async t => {
+  const dir = tmpDir();
+  const opts = { ...FAST, cacheSize: 2, segmentMaxBytes: 700, retryMaxBytes: 550 };
+  const store = new RoomStore(dir, opts);
+  t.after(async () => { await store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const put = n => store.record("notes", end(asst("y".repeat(120), n + 1)));
+  for (let i = 0; i < 6; i++) { put(i); store.flushAll(); }
+  const room = store.rooms.get("notes");
+  const prefix = room.segs.length;
+  assert.ok(prefix > 0);
+  const failed = t.mock.method(store, "_appendBatch", () => ({ ok: false, writtenLines: 0 }));
+  put(6);
+  store.flushAll();
+  for (let i = 7; i < 16; i++) put(i);
+  failed.mock.restore();
+  const rebuild = t.mock.method(store, "_rebuildSegState");
+  store.flushAll();
+  for (let i = 16; i < 24; i++) { put(i); store.flushAll(); }
+  assert.ok(room.dropped > 0 && room.segs.length > prefix + 1);
+  assert.equal(rebuild.mock.callCount(), 0, "a full rescan cannot restore the discarded records");
+  const { segments } = JSON.parse(fs.readFileSync(path.join(dir, "notes.index.json")));
+  assert.equal(segments.length, room.segs.length);
+  assert.ok(segments[prefix - 1].state, "the previous valid prefix is still usable");
+  assert.ok(segments.slice(prefix).every(e => e.bytes && e.events && e.state === null));
+  const expected = room.msgCount - room.dropped;
+  await store.close();
+  const reopened = new RoomStore(dir, { ...opts, syncScanMaxBytes: 0 });
+  try {
+    assert.ok(reopened.info("notes").indexing);
+    await reopened.whenIndexed("notes");
+    const result = reopened.info("notes");
+    assert.ok(result.historyIncomplete && result.indexFailed);
+    assert.equal(result.msgCount, expected);
+    assert.equal(reopened.snapshot("notes").items.length, expected);
+  } finally { await reopened.close(); }
+});
+
+test("aggregate cache: complete retries without segmentation become evictable after fsync", async t => {
+  const dir = tmpDir();
+  const store = new RoomStore(dir, { ...FAST, segmentMaxBytes: 0, cacheTotalMaxBytes: 16 });
+  t.after(async () => { await store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const ids = Array.from({ length: 12 }, (_, i) => "job" + i);
+  const failed = t.mock.method(store, "_appendBatch", () => ({ ok: false, writtenLines: 0 }));
+  for (const id of ids) store.record(id, end(user(id)));
+  store.flushAll();
+  await store.settleCache();
+  assert.equal(store.retryingRooms, ids.length);
+  assert.equal(store.rooms.size, ids.length);
+  failed.mock.restore();
+  store.flushAll();
+  await store.settleCache();
+  assert.equal(store.retryingRooms, 0);
+  assert.equal(store.cacheStats().evicted, ids.length);
+  assert.equal(store.cacheStats().residentBytes, 0);
+  for (const id of ids) assert.deepEqual(store.recent(id).messages, [user(id)]);
+});
+
 test("storage outage: large individual messages force a byte-bounded batch before the record threshold", async t => {
   const dir = tmpDir();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

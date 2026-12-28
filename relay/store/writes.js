@@ -11,7 +11,7 @@ const { rememberBytes, prepareAppend, openForAppend, stageFirstBatch, scheduleRe
 const removal = require("./removal");
 const { sourceProblem } = require("./migration");
 const { visitReverse, snapshotReadLimit } = require("./reverse");
-const { noteHash } = require("./recovery");
+const { canSaveState, noteHash } = require("./recovery");
 const fs = require("node:fs");
 const { defineMethods } = require("./methods");
 const path = require("node:path");
@@ -393,9 +393,10 @@ const writeMethods = defineMethods({
   /** Snapshot in-memory state after a clean flush so it matches disk exactly when sealing the segment
    *  (letting cold opens skip sealed segments). After partial writes, _diskStateStale triggers _rebuildSegState. */
   _captureDiskState(room) {
-    // Never capture state from partially indexed rooms (missing tail would masquerade as complete disk state on seal).
-    if (!this.persist || this.segmentMaxBytes <= 0 || room.fileCapped || room._indexFailed || room.indexPartial) return;
-    room._diskState = this._statePayload(room, true);
+    if (!this.persist || !canSaveState(room)) return;
+    // A successful retry also clears the eviction barrier for single-file
+    // rooms, which have no need for a segment snapshot.
+    room._diskState = this.segmentMaxBytes > 0 ? this._statePayload(room, true) : null;
     room._diskStateStale = false;
   },
 
@@ -409,6 +410,7 @@ const writeMethods = defineMethods({
     let indexContext = this._newIndexCtx();
     indexContext = this._scanVirtual(scratch, 0, indexContext);
     this._finishIndex(scratch, indexContext);
+    if (!canSaveState(scratch)) return null;
     if (!scratch.rev) scratch.rev = room.rev;
     return this._statePayload(scratch);
   },
@@ -452,13 +454,16 @@ const writeMethods = defineMethods({
     const nextSegmentNumber = (Number.isInteger(prevNum) && prevNum >= 0 ? prevNum : room.segs.length) + 1;
     const name = `${room.id}.${String(nextSegmentNumber).padStart(4, "0")}.jsonl`;
     const dest = path.join(room.dir, name);
-    const state = !room._diskStateStale && room._diskState ? room._diskState : this._rebuildSegState(room);
+    // A known gap cannot be fixed by rescanning every earlier segment.
+    // The manifest can preserve the segment's location without a state.
+    let state = null;
+    if (canSaveState(room)) state = !room._diskStateStale && room._diskState ? room._diskState : this._rebuildSegState(room);
     const entry = {
       file: name,
       bytes: size,
       events: room._segLines >= 0 ? room._segLines : this._countLines(room.file),
       firstSeq: room._segFirstSeq || 0,
-      lastSeq: room._segLastSeq || state.maxSeq || 0,
+      lastSeq: room._segLastSeq || state?.maxSeq || 0,
       state,
     };
     if (fs.existsSync(dest) || !sameVersion(room._fileStamp, fileStamp(room.file))) return false;
@@ -612,6 +617,7 @@ const writeMethods = defineMethods({
     const previous = room.dropped || 0;
     room.dropped = previous + removed;
     if (!previous) {
+      room._diskState = null;
       console.error("[store] retry buffer full, oldest records no longer persisted:", room.id);
       this._notifyCapState(room);
     }

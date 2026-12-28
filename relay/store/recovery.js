@@ -7,6 +7,13 @@ const MANIFEST_STATE_BYTES = 4 * 1024 * 1024;
 const MAX_MANIFEST_READ = 8 * 1024 * 1024;
 const sizes = new WeakMap();
 
+// A successful retry only writes the retained suffix. Once the retry
+// buffer drops rows, the live view can no longer stand in for the file.
+// Keep earlier recovery points and let readers scan forward from them.
+function canSaveState(room) {
+  return !room.dropped && !room.fileCapped && !room._indexFailed && !room.indexPartial;
+}
+
 function noteHash(room, hash) {
   if (!room.firstMsgHash) room.firstMsgHash = hash;
   room.lastMsgHash = hash;
@@ -120,4 +127,4 @@ function boundManifest(entries) {
   }
 }
 
-module.exports = { noteHash, validHashes, loadHashes, restoreSuperseded, boundManifest, pendingBytes, MAX_MANIFEST_READ };
+module.exports = { canSaveState, noteHash, validHashes, loadHashes, restoreSuperseded, boundManifest, pendingBytes, MAX_MANIFEST_READ };

@@ -497,6 +497,7 @@ const layoutMethods = defineMethods({
     const entries = layout.sealed.map(() => null);
     let base = null;
     let covered = 0;
+    let maxMessages = 0;
     for (let segmentIndex = 0; segmentIndex < layout.sealed.length; segmentIndex++) {
       const segment = layout.sealed[segmentIndex];
       covered += segment.bytes;
@@ -512,8 +513,16 @@ const layoutMethods = defineMethods({
         lastSeq: Number.isInteger(manifestSegment.lastSeq) && manifestSegment.lastSeq >= 0 ? manifestSegment.lastSeq : 0,
         state: null,
       };
+      // One JSONL row can add at most one message. Older retries could
+      // save the in-memory count after losing buffered rows. Accumulate
+      // across trimmed states, treating missing or zero counts as unknown.
+      maxMessages += entry.events || Infinity;
       if (manifestSegment.state?.rev === data.rev && !this._stateRecValid(manifestSegment.state)) {
+        if (manifestSegment.state.msgCount > maxMessages) {
+          return { entries, base, encMeta, countMismatch: true };
+        }
         entry.state = manifestSegment.state;
+        maxMessages = entry.state.msgCount;
         base = { state: manifestSegment.state, end: covered, upto: segmentIndex };
       }
       entries[segmentIndex] = entry;
@@ -595,7 +604,10 @@ const layoutMethods = defineMethods({
     // unavailable and prevent all subsequent manifest replacements.
     if (manifest.rebuild) return { kind: "none", end: 0, checkpoint: null, entries: manifest.entries, encMeta: null };
     if (covered) return null;
-    if (!prewarm) checkpoint = this._readCheckpoint(roomId, layout, { quiet });
+    // A later checkpoint can contain the same inflated count. Fall back
+    // to the last consistent segment and let the log establish any gap.
+    if (manifest.countMismatch) checkpoint = null;
+    else if (!prewarm) checkpoint = this._readCheckpoint(roomId, layout, { quiet });
     const checkpointEnd = checkpoint ? checkpoint.end : -1;
     const manifestEnd = manifest.base ? manifest.base.end : -1;
     if (manifest.base && manifestEnd >= checkpointEnd) {

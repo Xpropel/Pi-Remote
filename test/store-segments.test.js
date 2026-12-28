@@ -128,6 +128,82 @@ test("cold open scans only active segment: zero bytes read from sealed segments 
   }
 });
 
+for (const checkpoint of [false, true]) {
+  test("a legacy manifest cannot skip a lost message" + (checkpoint ? " via a later checkpoint" : ""), async t => {
+    const dir = tmpDir();
+    const opts = { segmentMaxBytes: 2048, ckptMinBytes: 1024 * 1024 };
+    const store = openStore(dir, opts);
+    const n = 35;
+    recordMany(store, n);
+    if (checkpoint) assert.ok(store._writeCheckpoint(store.rooms.get("r1")));
+    await store.close();
+
+    // Reproduce an old retry: the first queued line was lost, but the
+    // cached counts and later checkpoints still include the full batch.
+    const file = path.join(dir, "r1.index.json");
+    const manifest = JSON.parse(fs.readFileSync(file));
+    const segment = manifest.segments[1];
+    const target = path.join(dir, segment.file);
+    const body = fs.readFileSync(target);
+    const cut = body.indexOf(10) + 1;
+    const lost = JSON.parse(body.subarray(0, cut));
+    assert.equal(lost.seq, segment.firstSeq);
+    fs.writeFileSync(target, body.subarray(cut));
+    segment.bytes -= cut;
+    segment.events--;
+    segment.firstSeq++;
+    if (checkpoint) {
+      // Older states may already have been trimmed by the manifest limit.
+      segment.state = null;
+      const pointer = path.join(dir, "r1.ckpt.json");
+      const stored = JSON.parse(fs.readFileSync(pointer));
+      stored.off -= cut;
+      fs.writeFileSync(pointer, JSON.stringify(stored));
+    }
+    fs.writeFileSync(file, JSON.stringify(manifest));
+    const inventory = () => roomFiles(dir, "r1").map(name => [name, fs.readFileSync(name)]);
+    const original = inventory();
+    const expected = Array.from({ length: n }, (_, i) => msg(i).message).filter(m => m.timestamp !== lost.m.timestamp);
+    for (const asyncOpen of [false, true]) {
+      const reader = openStore(dir, { ...opts, syncScanMaxBytes: asyncOpen ? 0 : 1024 * 1024 });
+      try {
+        const scan = t.mock.method(reader, asyncOpen ? "_scanRangeAsync" : "_scanChunksSync");
+        reader.info("r1");
+        await reader.whenIndexed("r1");
+        const info = reader.info("r1");
+        assert.ok(info.historyIncomplete && info.indexFailed);
+        assert.equal(info.msgCount, expected.length);
+        assert.equal(scan.mock.calls[0].arguments[1], target, "use the last valid prefix");
+        const snap = reader.snapshot("r1", { since: { rev: info.rev, seq: lost.seq } });
+        assert.ok(snap.truncated && !snap.delta && snap.historyIncomplete);
+        assert.deepEqual(snap.items.map(item => JSON.parse(item)), expected);
+        const base = { rev: info.rev, count: info.msgCount, hash: info.lastHash };
+        assert.deepEqual(reader.appendMessages("r1", base, [msg(n).message]), { ok: false, reason: "history_incomplete" });
+      } finally { await reader.close(); }
+      assert.deepEqual(inventory(), original, "reopening must leave the incomplete transcript untouched");
+    }
+  });
+}
+
+test("unknown legacy event counts do not force reads of healthy sealed segments", async t => {
+  const dir = tmpDir();
+  const opts = { segmentMaxBytes: 2048, ckptMinBytes: 1024 * 1024 };
+  const store = openStore(dir, opts);
+  recordMany(store, 35);
+  await store.close();
+  const file = path.join(dir, "r1.index.json");
+  const manifest = JSON.parse(fs.readFileSync(file));
+  delete manifest.segments[1].events;
+  manifest.segments[2].events = 0;
+  fs.writeFileSync(file, JSON.stringify(manifest));
+  const reader = openStore(dir, opts);
+  try {
+    const scan = t.mock.method(reader, "_scanChunksSync");
+    assert.equal(reader.info("r1").msgCount, 35);
+    assert.deepEqual(scan.mock.calls.map(call => call.arguments[1]), [path.join(dir, "r1.jsonl")]);
+  } finally { await reader.close(); }
+});
+
 test("corrupt manifest degrades to full rescan without losing data and rebuilds manifest", () => {
   const dir = tmpDir();
   const opts = { segmentMaxBytes: 2048, ckptMinBytes: 1024 * 1024 * 1024, ckptIntervalBytes: 1024 * 1024 * 1024 };

@@ -40,7 +40,7 @@ const {
   remoteJson,
 } = require("./codec");
 
-const { noteHash, validHashes, loadHashes, restoreSuperseded, boundManifest, pendingBytes } = require("./recovery");
+const { canSaveState, noteHash, validHashes, loadHashes, restoreSuperseded, boundManifest, pendingBytes } = require("./recovery");
 
 const { currentFiles, saveOpenMetadata, syncReplayed } = require("./cold-open");
 const { rememberBytes } = require("./active-file");
@@ -836,6 +836,7 @@ const indexingMethods = defineMethods({
     if (!segment) return;
     const firstSeq = indexContext.firstSeq;
     this._finishIndex(room, indexContext);
+    if (!canSaveState(room)) return;
     const previousEntry = room._manifestEntries[segIdx] || {};
     room._manifestEntries[segIdx] = {
       file: segment.name,
@@ -1277,12 +1278,12 @@ const indexingMethods = defineMethods({
   /**
    * Write a checkpoint only after enough growth since the previous checkpoint.
    * @param {{rev: string | null, _writeFailures: number, _isolated?: boolean, _ckptWriting?: boolean, _indexFailed: boolean,
-   *   fileCapped: boolean, seq: number, msgCount: number, sealedBytes: number, file: string, ckpt?: {end: number} | null}} room
+   *   indexPartial: boolean, dropped: number, fileCapped: boolean, seq: number, msgCount: number, sealedBytes: number, file: string, ckpt?: {end: number} | null}} room
    * @param {{minBytes?: number}} [options]
    */
   _needsCheckpoint(room, options = {}) {
     const { minBytes = this.ckptMinBytes } = options;
-    if (!room.rev || this._closing || room._writeFailures || room._isolated || !this.persist || room._ckptWriting || room._indexFailed || room.fileCapped) return false;
+    if (!room.rev || this._closing || room._writeFailures || room._isolated || !this.persist || room._ckptWriting || !canSaveState(room)) return false;
     if (this._ckptCooling(room)) return false;
     if (!room.seq && !room.msgCount) return false;
     // Virtual size/interval across all segments.
@@ -1353,14 +1354,15 @@ const indexingMethods = defineMethods({
 
   /** Append a {k:"ckpt",...} line and update <room>.ckpt.json atomically only after fsync succeeds. */
   _writeCheckpoint(room) {
-    if (this._closing || room._writeFailures || room._isolated || !this.persist || room._ckptWriting || room._indexFailed || room.fileCapped) return false;
+    if (this._closing || room._writeFailures || room._isolated || !this.persist || room._ckptWriting || !canSaveState(room)) return false;
     if (this._ckptCooling(room)) return false; // Enforce cooldown even on direct internal/test calls
     if (!room.rev || (!room.seq && !room.msgCount)) return false;
     room._ckptWriting = true;
     try {
       // Flush pending writes first so the checkpoint covers persisted records.
       this._flush(room, { sync: true, allowCheckpoint: false });
-      if (room.buf.length || room._syncPending) return false; // Flush failed; do not checkpoint incomplete state
+      // A failed flush can also empty its buffer by reaching a limit.
+      if (room.buf.length || room._syncPending || room._writeFailures || !canSaveState(room)) return false;
       const data = this._checkpointData(room);
       if (!data) return false;
       const started = Date.now();
