@@ -136,6 +136,24 @@ test("a transient read failure after narrowing access retries the committed scop
   assert.equal(current.read(rows[0].id), null)
 })
 
+test("missing or incomplete catalog metadata keeps a cached view fenced until the next successful read", t => {
+  const { file, index } = fixture(t)
+  const target = indexed(0, 1)
+  assert.ok(index.applyManifest(account, device, { sessions: [target] }).ok)
+  const store = index.sessionCatalog(account, device)
+  const before = store.page(0, 1)
+  const state = store.sql("SELECT revision, total, proof, access FROM catalog")
+  const saved = state.get()
+  for (const invalid of [undefined, { ...saved, total: null }, { ...saved, revision: undefined }]) {
+    index.catalogs.invalidate(file)
+    const failed = t.mock.method(state, "get", () => invalid)
+    assert.throws(() => index.sessionCatalog(account, device), { code: "catalog_invalid" })
+    assert.throws(() => index.listSessions(account, device), { code: "catalog_invalid" })
+    failed.mock.restore()
+    assert.deepEqual(index.listSessions(account, device).sessions, before)
+  }
+})
+
 test("bulk cleanup skips retired rows in bounded reads and preserves replacement generations", t => {
   const { index } = fixture(t)
   const rows = Array.from({ length: 1100 }, (_, i) => indexed(i, 0))
@@ -291,6 +309,27 @@ test("the last committed catalog survives an interrupted writer with dirty pages
   } finally { db.close() }
 })
 
+test("legacy rows normalize before live catalog checks, including an older sealed first message", t => {
+  const { index, source } = fixture(t)
+  fs.mkdirSync(join(source, ".."), { recursive: true })
+  const sealed = { enc: 1, ct: "opaque" }
+  const records = [
+    { kind: "session", id: "one", updatedAt: 3, firstMessage: sealed },
+    { kind: "session", id: "one", updatedAt: 2, firstMessage: "earlier" },
+    { kind: "session", id: "retired", deleted: true, name: "stale" },
+  ]
+  fs.writeFileSync(source, records.map(row => JSON.stringify(row)).join("\n"), { mode: 0o600 })
+  const store = index.sessionCatalog(account, device)
+  assert.equal(store.total, 1)
+  const row = store.read("one")
+  assert.deepEqual(row.firstMessageEnc, sealed)
+  assert.equal(row.firstMessage, "")
+  assert.equal(row.name, "")
+  assert.equal(row.fileRevision, undefined)
+  assert.deepEqual(store.page(0, 2), [row])
+  assert.deepEqual(store.read("retired"), { kind: "session", id: "retired", deleted: true, updatedAt: 1 })
+})
+
 test("startup resumes after committing an imported catalog and refuses a changed import source", t => {
   const { file, source, index } = fixture(t)
   fs.mkdirSync(join(source, ".."), { recursive: true })
@@ -377,11 +416,48 @@ test("one unreadable roster preview does not hide valid records or removal marke
   assert.ok(index.applyManifest(account, device, { sessions: rows }).ok)
   assert.ok(index.forgetSession(account, device, rows[2].id, Date.now()))
   const store = index.sessionCatalog(account, device)
-  store.sql("UPDATE entries SET body=? WHERE id=?").run("{", rows[1].id)
-  const loaded = store.readMany(rows.map(row => row.id))
-  assert.equal(loaded.size, 3)
-  assert.deepEqual(loaded.get(rows[0].id), store.read(rows[0].id))
-  assert.equal(loaded.has(rows[1].id), false)
-  assert.equal(loaded.get(rows[2].id).deleted, true)
-  assert.deepEqual(loaded.get(rows[3].id), store.read(rows[3].id))
+  const bad = store.read(rows[1].id)
+  const update = store.sql("UPDATE entries SET body=? WHERE id=?")
+  const ids = rows.map(row => row.id)
+  const expected = store.readMany([ids[0], ids[2], ids[3]])
+  assert.equal(expected.size, 3)
+  assert.equal(expected.get(ids[2]).deleted, true)
+  for (const body of [
+    "{", "null", "{}", JSON.stringify(store.read(ids[3])),
+    JSON.stringify({ ...bad, updatedAt: bad.updatedAt + 1 }),
+    JSON.stringify({ ...bad, deleted: true }),
+    JSON.stringify({ ...bad, name: 42 }),
+    JSON.stringify({ ...bad, firstMessageEnc: { enc: 1, ct: "sealed" } }),
+  ]) {
+    update.run(body, bad.id)
+    assert.equal(store.readMany([bad.id]).size, 0)
+    assert.deepEqual(store.readMany(ids), expected)
+    assert.throws(() => store.read(bad.id), { code: "catalog_invalid" })
+    assert.throws(() => store.page(0, 1), { code: "catalog_invalid" })
+    assert.deepEqual(store.page(1, 2).map(row => row.id), [ids[3], ids[0]])
+  }
+  update.run(JSON.stringify(bad), bad.id)
+  assert.deepEqual(store.readMany([bad.id]).get(bad.id), bad)
+  assert.equal(store.read("absent"), null)
+  const prototype = Object.getPrototypeOf(update)
+  for (const [method, keys] of [["get", [bad.id]], ["iterate", ids]]) {
+    const failed = t.mock.method(prototype, method, () => { throw new Error("simulated database read failure") })
+    assert.throws(() => store.readMany(keys), /simulated database read failure/)
+    failed.mock.restore()
+  }
+})
+
+test("a damaged live row cannot be counted again as a new observation", t => {
+  const { index } = fixture(t)
+  const manifest = { sessions: [indexed(0, 1)] }
+  assert.ok(index.applyManifest(account, device, manifest).ok)
+  const store = index.sessionCatalog(account, device)
+  const before = store.revision
+  store.sql("UPDATE entries SET body='null' WHERE id=?").run(manifest.sessions[0].id)
+  assert.deepEqual(index.applyManifest(account, device, manifest), {
+    ok: false, reason: "write_failed", cause: "catalog_invalid",
+  })
+  assert.equal(store.revision, before)
+  assert.equal(store.total, 1)
+  assert.equal(store.sql("SELECT total FROM catalog").get().total, 1)
 })

@@ -190,8 +190,10 @@ function startRelay(overrides = {}, onFatalChannel) {
       if (rooms.cleanup.unavailable) return undefined;
       try {
         const row = index.getSession(entry.accountId, entry.deviceId, entry.roomId);
+        if (row?.deleted) return true;
         const at = entry.createdAt ?? entry.at;
-        return row?.deleted === true || (row?.clearedAt > 0 && Number.isFinite(at) && at < row.clearedAt);
+        const clearedAt = row?.clearedAt ?? 0;
+        return clearedAt > 0 && Number.isFinite(at) && at < clearedAt;
       } catch { return undefined; }
     };
     const receipts = new DeliveryReceipts(config.accountsDir, {

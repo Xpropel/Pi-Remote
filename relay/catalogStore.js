@@ -2,8 +2,38 @@
 const { hash } = require("node:crypto");
 const { safeId } = require("./util");
 const { validate, allows, sourceChanged } = require("./sessionAccess");
-const { normalizeSession, tombstone, sameLibrary, observedPath } = require("./catalogRows");
-const { openDatabase, transaction, revision, putRows, unpack, prepareWriter, fileInfo, unavailable } = require("./catalogDatabase");
+const { normalizeSession, tombstone, sameLibrary, observedPath, validCount } = require("./catalogRows");
+const {
+  openDatabase, transaction, revision, putRows, unpack, liveSession, validState, prepareWriter, fileInfo, unavailable,
+} = require("./catalogDatabase");
+
+/**
+ * @import { DatabaseSync, StatementSync, SQLInputValue, SQLOutputValue } from "node:sqlite"
+ * @import { Observation, CatalogRow, LiveSession, Scope } from "./catalogRows"
+ * @import { SqlRow } from "./catalogDatabase"
+ * @import { ImportPayload, Summary } from "./catalogImports"
+ * @typedef {NonNullable<ImportPayload["policy"]> & {
+ *   origin?: string | null, sourceChanges?: true | readonly string[]
+ * }} Policy
+ * @typedef {Readonly<Pick<Observation, "id"> & Partial<Omit<Observation, "firstMessage">> & {
+ *   firstMessage?: Observation["firstMessage"] | Observation["firstMessageEnc"]
+ * }>} ManifestSession
+ * @typedef {{
+ *   sessions: readonly ManifestSession[], removed?: readonly string[], full?: boolean, truncated?: boolean,
+ *   updatedAt?: number, stamp?: string | null, replacementProof?: string | null,
+ *   beforeRemove?: (ids: string[]) => boolean, canRemove?: (id: string) => boolean,
+ *   allowRestore?: (row: ManifestSession) => boolean
+ * }} Manifest
+ * @typedef {{ok: false, reason: "cleanup_unavailable" | "bad_sessions" | "session_outside_root" |
+ *   "upload_required" | "restore_unavailable" | "session_in_use"}} Failure
+ * @typedef {Pick<Summary, "ok" | "written" | "tombstoned" | "restored" | "libraryChanged">} Changes
+ * @typedef {Omit<Summary, "revision"> & {rows: CatalogRow[], delta: number, stamp: string | null}} Plan
+ * @typedef {{id: string, modified: number}} SearchHit
+ * @typedef {{end: number, hits: SearchHit[], origin?: SearchHit & {start: number}}} SearchPage
+ * @typedef {{id: string, tag: string}} Tag
+ * @typedef {Pick<CatalogStore, "revision" | "total" | "read" | "readMany" | "page" | "scan" |
+ *   "tags" | "search" | "visibleTotal"> & {bind?: never, proof?: never}} EmptyCatalog
+ */
 
 // One index per computer, with bounded open file handles across profiles.
 // A hot device keeps statements and SQLite's page cache, never an
@@ -15,10 +45,12 @@ const TAG_BATCH = 1024;
 const ROSTER_BATCH = 256;
 
 // Match SQLite's binary id ordering (ids are restricted to ASCII).
+/** @param {LiveSession} a @param {LiveSession} b */
 function compare(a, b) {
   return b.updatedAt - a.updatedAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 }
 
+/** @param {LiveSession} row @param {number} length */
 function packed(row, length) {
   if (row.lastModel) Object.freeze(row.lastModel);
   if (row.firstMessageEnc) Object.freeze(row.firstMessageEnc);
@@ -30,6 +62,7 @@ const CLEANUP_BATCH = 512;
 // Retain only a digest of the last verified, exhaustive observation. Never
 // mark an absent file as seen just because the rest of the page matched.
 // Chunking bounds the transient UTF-8 buffer for large offline imports.
+/** @param {readonly ManifestSession[]} rows */
 function fingerprint(rows) {
   if (rows.length < 32 || !rows.every(row => row.fileRevision)) return null;
   let parts = "";
@@ -39,6 +72,7 @@ function fingerprint(rows) {
   return hash("sha256", parts);
 }
 
+/** @type {EmptyCatalog} */
 const empty = {
   revision: "empty", total: 0,
   read() { return null; },
@@ -49,11 +83,15 @@ const empty = {
   search(start) { return { end: start, hits: [] }; },
   visibleTotal() { return 0; },
 };
+/** @param {Failure["reason"]} reason @returns {Failure} */
 const missing = reason => ({ ok: false, reason });
 
+/** @param {readonly ManifestSession[]} rows @param {readonly string[]} removed */
 function invalid(rows, removed) {
   if (!Array.isArray(rows) || !Array.isArray(removed)) return true;
+  /** @type {Set<string>} */
   const seen = new Set();
+  /** @param {string} id */
   const check = id => {
     if (!safeId(id) || seen.has(id)) return true;
     seen.add(id);
@@ -62,11 +100,69 @@ function invalid(rows, removed) {
   return rows.some(row => check(row?.id)) || removed.some(check);
 }
 
+/** @param {unknown} value */
+function amount(value) {
+  if (!validCount(value)) throw unavailable("catalog_invalid");
+  return value;
+}
+
+/** @param {unknown} value */
+function sessionId(value) {
+  if (typeof value !== "string" || !safeId(value)) throw unavailable("catalog_invalid");
+  return value;
+}
+
+/** @param {SqlRow | undefined} row @returns {SearchHit} */
+function searchHit(row) {
+  return { id: sessionId(row?.id), modified: amount(row?.modified) };
+}
+
+/** @param {SqlRow | SQLOutputValue[]} row @returns {Tag} */
+function identity(row) {
+  const id = Array.isArray(row) ? row[0] : row.id;
+  const tag = Array.isArray(row) ? row[1] : row.tag;
+  if (typeof tag !== "string") throw unavailable("catalog_invalid");
+  return { id: sessionId(id), tag };
+}
+
+// A missing or damaged preview must not hide other names or tombstones
+// from the same device. SQLite read failures still abort the whole query.
+/** @param {Map<string, CatalogRow>} rows @param {SqlRow | undefined} record */
+function addPreview(rows, record) {
+  try {
+    const row = unpack(record);
+    if (row) rows.set(row.id, row);
+  } catch (error) {
+    if (!(error instanceof Error && "code" in error && error.code === "catalog_invalid")) throw error;
+  }
+}
+
+const visibleEntry = "SELECT id, modified, gone, body FROM entries WHERE id=? AND visible=1";
+
 class CatalogStore {
+  /** @type {ReturnType<typeof packed>[]} */
+  head = [];
+  headBytes = 0;
+  needsReload = false;
+  total = 0;
+  revision = "";
+  /** @type {string | null} */
+  access = null;
+  /** @type {string | null} */
+  proof = null;
+  /** @type {string | null} */
+  exhaustive = null;
+  /** @type {Policy | null} */
+  policy = null;
+
+  /** @param {string} file @param {DatabaseSync} db */
   constructor(file, db) {
     this.file = file;
-    this.identity = fileInfo(file);
+    const identity = fileInfo(file);
+    if (!identity) throw unavailable("catalog_changed");
+    this.identity = identity;
     this.db = db;
+    /** @type {Map<string, StatementSync>} */
     this.statements = new Map();
     this.writer = prepareWriter(this.db);
     this.reload();
@@ -86,6 +182,7 @@ class CatalogStore {
     this.db.close();
   }
 
+  /** @param {string} text */
   sql(text) {
     let statement = this.statements.get(text);
     if (!statement) this.statements.set(text, statement = this.db.prepare(text));
@@ -97,6 +194,7 @@ class CatalogStore {
   // Widening a scope can never revive a hidden session without a new
   // authenticated observation. If an intermediate policy was not applied
   // (e.g. a crash), refuse to infer the intersection across that gap.
+  /** @param {Policy | null} [policy] */
   bind(policy) {
     if (!policy) {
       if (this.access) throw unavailable("catalog_scope_missing");
@@ -114,7 +212,7 @@ class CatalogStore {
             const blocked = [];
             for (const row of this.sql(`SELECT id, json_extract(body,'$.cwd') AS cwd,
               json_extract(body,'$.fileRevision') AS source FROM entries WHERE visible=1 AND gone=0`).iterate()) {
-              if (!row.source || !allows(policy, row.cwd) || sourceChanged(policy, row.cwd)) blocked.push(row.id);
+              if (!row.source || !allows(policy, row.cwd) || sourceChanged(policy, row.cwd)) blocked.push(sessionId(row.id));
             }
             if (blocked.length) {
               this.sql("UPDATE entries SET visible=0 WHERE id IN (SELECT value FROM json_each(?))")
@@ -134,60 +232,63 @@ class CatalogStore {
     return this;
   }
 
+  /** @param {string} id */
   read(id) {
-    return unpack(this.sql("SELECT id, modified, gone, body FROM entries WHERE id=? AND visible=1").get(id));
+    return unpack(this.sql(visibleEntry).get(id));
   }
 
   // Bind the device once for this roster. A short list of primary keys
   // avoids a library scan and bounds the temporary SQLite input. Keep
   // visible deletion records so older file previews cannot reappear.
+  /** @param {readonly string[]} ids @returns {ReadonlyMap<string, CatalogRow>} */
   readMany(ids) {
+    /** @type {Map<string, CatalogRow>} */
     const rows = new Map();
     if (!ids.length) return rows;
     if (ids.length === 1) {
-      const row = this.read(ids[0]);
-      if (row) rows.set(ids[0], row);
+      addPreview(rows, this.sql(visibleEntry).get(ids[0]));
       return rows;
     }
     const query = this.sql(`SELECT id, modified, gone, body FROM entries
       WHERE id IN (SELECT value FROM json_each(?)) AND visible=1`);
     for (let start = 0; start < ids.length; start += ROSTER_BATCH) {
       const keys = JSON.stringify(ids.slice(start, start + ROSTER_BATCH));
-      for (const record of query.iterate(keys)) {
-        try { rows.set(record.id, unpack(record)); }
-        catch (error) {
-          // A malformed preview used to fail its own lookup. Preserve
-          // the rest of this device's names and deletion generations.
-          if (!(error instanceof SyntaxError)) throw error;
-        }
-      }
+      for (const record of query.iterate(keys)) addPreview(rows, record);
     }
     return rows;
   }
 
   // Used only to preserve deletion generations across a re-observation
   // and to reconcile relay-owned state. Never expose this through an API.
+  /** @param {string} id */
   stored(id) {
     return this.sql("SELECT id, modified, visible, gone, body FROM entries WHERE id=?").get(id);
   }
 
   // Read contiguous spans directly from the ordering index. A pending
   // cleanup is hidden in every view, including search and change sets.
+  /** @param {string} columns @param {string | null} [hidden] */
   _ordered(columns, hidden) {
     const exclude = hidden ? " AND id NOT IN (SELECT value FROM json_each(?))" : "";
     return this.sql(`SELECT ${columns} FROM entries WHERE visible=1 AND gone=0${exclude}
       ORDER BY modified DESC,id LIMIT ? OFFSET ?`);
   }
 
+  /**
+   * @param {string} columns @param {number} start @param {number} limit
+   * @param {string | null} [hidden] @returns {Iterable<SqlRow>}
+   */
   _span(columns, start, limit, hidden) {
     const query = this._ordered(columns, hidden);
     return hidden ? query.iterate(hidden, limit, start) : query.iterate(limit, start);
   }
 
+  /** @param {number} start @param {number} limit @param {string | null} [hidden] @returns {LiveSession[]} */
   page(start, limit, hidden) {
     return [...this.scan(start, limit, hidden)];
   }
 
+  /** @param {number} start @param {number} limit @param {string | null} [hidden] @returns {Iterable<LiveSession>} */
   *scan(start, limit, hidden) {
     // A device retains at most the beginning of its library. A cleanup
     // filter changes positions, so filtered reads always use the database.
@@ -199,10 +300,10 @@ class CatalogStore {
     // Reading body directly makes SQLite probe the primary table even
     // for skipped rows. Keep OFFSET on the covering recent index and
     // fetch the JSON only for the rows that reach this page.
-    const body = "(SELECT data.body FROM entries data WHERE data.id=entries.id) AS body";
+    const body = "id, modified, (SELECT data.body FROM entries data WHERE data.id=entries.id) AS body";
     for (const record of this._span(body, start, end - start, hidden)) {
-      const row = JSON.parse(record.body);
-      if (!hidden && start === this.head.length && start < HEAD_ROWS) {
+      const row = liveSession(record);
+      if (!hidden && start === this.head.length && start < HEAD_ROWS && typeof record.body === "string") {
         const item = packed(row, record.body.length);
         if (this.headBytes + item.bytes <= HEAD_BYTES) {
           this.head.push(item);
@@ -214,15 +315,16 @@ class CatalogStore {
     }
   }
 
+  /** @param {readonly CatalogRow[]} changed */
   refreshHead(changed) {
-    if (!this.head.length) return;
     const prior = this.head;
+    const last = prior.at(-1)?.row;
+    if (!last) return;
     this.head = [];
     this.headBytes = 0;
     if (changed.length > 16) return;
     // Keep only the known prefix. A row moving behind the old boundary
     // might now follow an unseen file. SQLite fills any resulting gap.
-    const last = prior.at(-1).row;
     const ids = new Set(changed.map(row => row.id));
     const candidates = prior.filter(item => !ids.has(item.row.id));
     for (const row of changed) {
@@ -237,12 +339,16 @@ class CatalogStore {
     }
   }
 
+  /** @param {number} start @param {number} limit @param {string | null} [hidden] @returns {Iterable<Tag>} */
   *tags(start, limit, hidden) {
     const query = this._ordered("id, tag", hidden);
     // Filter a pending cleanup once. Older SQLite bindings may only
     // expose object rows, in which case the iterator stays bounded too.
-    if (hidden) return yield* query.iterate(hidden, limit, start);
-    if (!query.setReturnArrays) return yield* query.iterate(limit, start);
+    if (hidden || !query.setReturnArrays) {
+      const rows = hidden ? query.iterate(hidden, limit, start) : query.iterate(limit, start);
+      for (const row of rows) yield identity(row);
+      return;
+    }
     // A wide change can abandon the comparison after one small page.
     // For sparse edits, amortize native calls without buffering the
     // entire window or any session body.
@@ -250,7 +356,7 @@ class CatalogStore {
     let count = Math.min(limit, HEAD_ROWS);
     while (count > 0) {
       const batch = query.all(count, start);
-      for (const [id, tag] of batch) yield { id, tag };
+      for (const row of batch) yield identity(row);
       if (batch.length < count) return;
       start += count;
       limit -= count;
@@ -261,18 +367,22 @@ class CatalogStore {
   // Find the largest affordable window on the compact ordering index.
   // In the common case SQLite returns one aggregate and only the actual
   // matches. No JS callback or object allocation per unmatched session.
+  /**
+   * @param {number} start @param {number} scan @param {string | null} hidden
+   * @param {string} needle @param {number} maxBytes @param {number} limit @returns {SearchPage}
+   */
   search(start, scan, hidden, needle, maxBytes, limit) {
     const exclude = hidden ? " AND id NOT IN (SELECT value FROM json_each(?))" : "";
     const range = `${exclude} ORDER BY modified DESC,id LIMIT ? OFFSET ?`;
     const extra = hidden ? [hidden] : [];
     const bounds = this.sql(`SELECT sum(weight) AS bytes, count(*) AS n FROM
       (SELECT weight FROM entries WHERE visible=1 AND gone=0 ${range})`).get(...extra, scan, start);
-    let size = bounds.n;
-    if (bounds.bytes > maxBytes) {
+    let size = amount(bounds?.n);
+    if (size && amount(bounds?.bytes) > maxBytes) {
       let bytes = 0;
       size = 0;
       for (const { weight } of this._span("weight", start, scan, hidden)) {
-        bytes += weight;
+        bytes += amount(weight);
         if (size && bytes > maxBytes) break;
         size++;
       }
@@ -282,7 +392,7 @@ class CatalogStore {
     // every earlier excerpt. Two seeks keep IDs ascending within each
     // timestamp while moving from newer timestamps to older ones.
     if (size && start >= 3 * scan) {
-      const first = this._ordered("modified, id", hidden).get(...extra, 1, start);
+      const first = searchHit(this._ordered("modified, id", hidden).get(...extra, 1, start));
       const hits = this.sql(`SELECT id, modified FROM (
         SELECT id, modified, words FROM terms WHERE modified=? AND id>=? ${exclude}
         UNION ALL
@@ -290,19 +400,21 @@ class CatalogStore {
         ORDER BY modified DESC,id LIMIT ?
       ) WHERE instr(words, ?) LIMIT ?`)
         .all(first.modified, first.id, ...extra, first.modified, ...extra, size, needle, limit + 1);
-      return { end: start + size, hits, origin: { start, ...first } };
+      return { end: start + size, hits: hits.map(searchHit), origin: { start, ...first } };
     }
     const hits = this.sql(`SELECT id, modified FROM
       (SELECT id, modified, words FROM terms WHERE 1 ${range})
       WHERE instr(words, ?) LIMIT ?`).all(...extra, size, start, needle, limit + 1);
-    return { end: start + size, hits };
+    return { end: start + size, hits: hits.map(searchHit) };
   }
 
+  /** @param {SearchHit} hit @param {string | null} [hidden] @param {SearchPage["origin"]} [origin] */
   position({ modified, id }, hidden, origin) {
     const exclude = hidden ? " AND id NOT IN (SELECT value FROM json_each(?))" : "";
     const extra = hidden ? [hidden] : [];
-    const count = (range, ...args) => this.sql(`SELECT count(*) AS n FROM entries
-      WHERE visible=1 AND gone=0 AND ${range} ${exclude}`).get(...args, ...extra).n;
+    /** @param {string} range @param {...SQLInputValue} args */
+    const count = (range, ...args) => amount(this.sql(`SELECT count(*) AS n FROM entries
+      WHERE visible=1 AND gone=0 AND ${range} ${exclude}`).get(...args, ...extra)?.n);
     // Only count unread positions from the known start to this hit.
     if (origin && origin.modified === modified) {
       return origin.start + count("modified=? AND id>=? AND id<?", modified, origin.id, id);
@@ -314,12 +426,14 @@ class CatalogStore {
     return newer + count("modified=? AND id<?", modified, id);
   }
 
+  /** @param {string | null} [hidden] */
   visibleTotal(hidden) {
     if (!hidden) return this.total;
-    return this.total - this.sql(`SELECT count(*) AS n FROM entries
-      WHERE visible=1 AND gone=0 AND id IN (SELECT value FROM json_each(?))`).get(hidden).n;
+    return this.total - amount(this.sql(`SELECT count(*) AS n FROM entries
+      WHERE visible=1 AND gone=0 AND id IN (SELECT value FROM json_each(?))`).get(hidden)?.n);
   }
 
+  /** @param {readonly CatalogRow[]} rows @param {number} delta @param {number} now @param {string | null} [proof] */
   commit(rows, delta, now, proof = null) {
     if (!rows.length) {
       if (proof && proof !== this.proof) {
@@ -341,6 +455,10 @@ class CatalogStore {
   // The background writer can stage a large batch while the main
   // connection serves the previous committed snapshot. The server must
   // still authorize cleanup and the same device before COMMIT.
+  /**
+   * @param {readonly CatalogRow[]} rows @param {number} delta @param {number} now
+   * @param {string} tag @param {string | null} [proof]
+   */
   stage(rows, delta, now, tag, proof = null) {
     const written = this.sql("UPDATE catalog SET total=total+?, revision=?, proof=? WHERE revision=?")
       .run(delta, tag, proof, this.revision);
@@ -358,6 +476,7 @@ class CatalogStore {
     // proof on every subsequent open until the metadata can be read.
     this.needsReload = true;
     const state = this.sql("SELECT revision, total, proof, access FROM catalog").get();
+    if (!validState(state)) throw unavailable("catalog_invalid");
     this.proof = state.proof;
     this.access = state.access;
     if (state.revision !== this.revision) {
@@ -370,6 +489,7 @@ class CatalogStore {
     this.needsReload = false;
   }
 
+  /** @param {readonly string[]} ids @param {number} at */
   forget(ids, at) {
     const unique = [...new Set(ids)];
     if (!unique.every(safeId)) return false;
@@ -389,13 +509,17 @@ class CatalogStore {
         // grant whose metadata still needs scrubbing without a recount.
         if (record.visible === null && this.policy?.fenced) continue;
         if (record.visible) delta--;
-        rows.push(tombstone(record.id, at, record));
+        rows.push(tombstone(sessionId(record.id), at, { clearedAt: record.clearedAt }));
       }
     }
     this.commit(rows, delta, at);
     return true;
   }
 
+  /**
+   * @param {Manifest} manifest @param {number} now @param {Scope | null} [scope]
+   * @returns {Failure | (Changes & {changed: LiveSession[]})}
+   */
   observe(manifest, now, scope) {
     const plan = this.plan(manifest, now, scope);
     if (!plan.ok) return plan;
@@ -403,10 +527,10 @@ class CatalogStore {
     if (result.tombstoned.length && manifest.beforeRemove?.(result.tombstoned) === false) return missing("cleanup_unavailable");
     this.commit(rows, delta, now, manifest.replacementProof);
     if (stamp && this.total === manifest.sessions.length) this.exhaustive = stamp;
-    result.changed = rows.filter(row => !row.deleted);
-    return result;
+    return { ...result, changed: rows.filter(row => !row.deleted) };
   }
 
+  /** @param {Manifest} manifest @param {number} now @param {Scope | null} [scope] @returns {Failure | Plan} */
   plan(manifest, now, scope) {
     const { sessions, removed = [] } = manifest;
     if (invalid(sessions, removed)) return missing("bad_sessions");
@@ -417,12 +541,19 @@ class CatalogStore {
       return { ok: true, written: 0, tombstoned: [], restored: [], libraryChanged: false, rows: [], delta: 0, stamp };
     }
     const fresh = this.total === 0 && !this.sql("SELECT 1 FROM entries LIMIT 1").get();
-    const changed = [], restored = [], deleted = [];
+    /** @type {CatalogRow[]} */
+    const changed = [];
+    /** @type {string[]} */
+    const restored = [];
+    /** @type {string[]} */
+    const deleted = [];
+    /** @type {Set<string>} */
     const seen = new Set();
     let delta = 0;
     let libraryChanged = false;
     // Stage only changed rows. The durable cleanup intent is written
     // before the SQLite transaction, so a crash cannot lose a deletion.
+    /** @param {string} id @param {CatalogRow | null} previous */
     const retire = (id, previous) => {
       if (previous?.deleted) return;
       if (previous) delta--;
@@ -460,12 +591,13 @@ class CatalogStore {
     if (full && sessions.length - delta < this.total) {
       // A full scan can prove absence at exactly the declared levels.
       // No transfer page, partial scan or arbitrary ancestor can do so.
-      for (const current of this.sql("SELECT id, body FROM entries WHERE visible=1 AND gone=0").iterate()) {
-        if (seen.has(current.id)) continue;
-        const previous = JSON.parse(current.body);
-        if (observedPath(scope, previous.path) && (!manifest.canRemove || manifest.canRemove(current.id))) {
-          retire(current.id, previous);
-        } else if (previous.active && (!manifest.canRemove || manifest.canRemove(current.id))) {
+      for (const current of this.sql("SELECT id, modified, body FROM entries WHERE visible=1 AND gone=0").iterate()) {
+        const id = sessionId(current.id);
+        if (seen.has(id)) continue;
+        const previous = liveSession(current);
+        if (observedPath(scope, previous.path) && (!manifest.canRemove || manifest.canRemove(id))) {
+          retire(id, previous);
+        } else if (previous.active && (!manifest.canRemove || manifest.canRemove(id))) {
           changed.push({ ...previous, active: false });
           libraryChanged = true;
         }
@@ -479,13 +611,26 @@ class CatalogStore {
 }
 
 class Catalogs {
-  constructor() { this.live = new Map(); }
+  /** @type {Map<string, CatalogStore>} */
+  live = new Map();
 
+  /** @param {string} file */
   invalidate(file) {
     const store = this.live.get(file);
     if (store) store.needsReload = true;
   }
 
+  /**
+   * @overload
+   * @param {string} file @param {string} account @param {string} device @param {true} create
+   * @returns {CatalogStore}
+   */
+  /**
+   * @overload
+   * @param {string} file @param {string} account @param {string} device @param {boolean} [create]
+   * @returns {CatalogStore | EmptyCatalog}
+   */
+  /** @param {string} file @param {string} account @param {string} device @param {boolean} [create] */
   open(file, account, device, create = false) {
     let store = this.live.get(file);
     if (store) {
@@ -499,9 +644,11 @@ class Catalogs {
     }
     this.live.set(file, store);
     if (this.live.size > MAX_OPEN) {
-      const first = this.live.keys().next().value;
-      this.live.get(first).close();
-      this.live.delete(first);
+      const first = this.live.entries().next();
+      if (!first.done) {
+        first.value[1].close();
+        this.live.delete(first.value[0]);
+      }
     }
     return store;
   }

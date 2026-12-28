@@ -842,6 +842,17 @@ class AccountIndex {
     return policy == null ? null : validatePolicy(policy);
   }
 
+  /**
+   * @overload
+   * @param {string} accountId @param {string} deviceId @param {true} create
+   * @returns {import("./catalogStore").CatalogStore}
+   */
+  /**
+   * @overload
+   * @param {string} accountId @param {string} deviceId @param {boolean} [create]
+   * @returns {import("./catalogStore").CatalogStore | import("./catalogStore").EmptyCatalog}
+   */
+  /** @param {string} accountId @param {string} deviceId @param {boolean} [create] */
   sessionCatalog(accountId, deviceId, create = false) {
     const account = this._accountId(accountId);
     const policy = this.sessionPolicy(account, deviceId);
