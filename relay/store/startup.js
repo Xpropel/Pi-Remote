@@ -8,6 +8,7 @@ const path = require("node:path");
 const { setImmediate: yieldTurn } = require("node:timers/promises");
 const { MIGRATION_PAGE_FILE, CKPT_TMP_RE, CKPT_TMP_MAX_AGE_MS, safeRoomId } = require("./codec");
 const { reserved } = require("./migration");
+const { numberedActiveId } = require("./fileNames");
 const { sameDirectory, remember, readNames } = require("./roomDirectory");
 
 /**
@@ -91,8 +92,9 @@ async function prewarmCandidates() {
       }
       if (name.endsWith(".tmp") && cleanup(dir, name, cutoff, before)) removed++;
       if (!this.prewarm || level === 1 || !name.endsWith(".jsonl")) continue;
-      const base = name.slice(0, -6);
-      const id = base.replace(/\.\d{4}$/, "");
+      const numbered = numberedActiveId(name);
+      const base = numbered ?? name.slice(0, -6);
+      const id = numbered ?? base.replace(/\.\d{4}$/, "");
       if (!safeRoomId(id)) continue;
       let stat;
       try { stat = fs.lstatSync(path.join(dir, name)); } catch { continue; }

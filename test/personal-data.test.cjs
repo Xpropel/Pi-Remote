@@ -592,6 +592,39 @@ test("container preflight catches misplaced and inconsistent catalogs including 
   check(1, /session catalog/);
 });
 
+test("offline verification and restore keep numbered room IDs distinct from parent segments", async t => {
+  const { RoomStore } = require("../relay/store");
+  const { rooms, backup, out, run, logs } = fixture(t);
+  const writer = new RoomStore(rooms, { persist: true, prewarm: false, segmentMaxBytes: 1400 });
+  const names = ["notes", "notes.0001", "notes.0001.0001", "notes.0000"];
+  try {
+    for (const id of names) {
+      for (let i = 0; i < 19; i++) {
+        writer.record(id, { type: "message_end", message: { role: "user", content: id + "/" + i + "📒".repeat(90), timestamp: i + 1 } });
+        if (i % 3 === 2) writer.flushAll();
+      }
+      writer.flushAll();
+    }
+  } finally { await writer.close(); }
+  const saved = run("--backup", backup);
+  const files = inventory(backup);
+  const report = run("--verify-backup", backup, "--check-history", "--expect", saved.sha256);
+  assert.equal(report.history.transcripts, names.length);
+  assert.equal(report.history.messages, names.length * 19);
+  assert.equal(report.history.needsReview, 0);
+  assert.ok(!logs.join("").includes("notes.0001"));
+  run("--restore-backup", backup, "--out", out);
+  assert.deepEqual(inventory(backup), files);
+  const restored = new RoomStore(join(out, "rooms"), { persist: true, prewarm: false });
+  try {
+    for (const id of names) {
+      const rows = restored.snapshot(id, { limit: 100, maxBytes: 1000000 }).items;
+      assert.deepEqual(rows.map(text => JSON.parse(text).content.split("📒")[0]),
+        Array.from({ length: 19 }, (_, i) => id + "/" + i));
+    }
+  } finally { await restored.close(); }
+});
+
 test("optional history checks stream real segments, checkpoints, echoes and sealed messages without changing the backup", async t => {
   const { RoomStore } = require("../relay/store");
   const { data, rooms, backup, run, logs, marker } = fixture(t);

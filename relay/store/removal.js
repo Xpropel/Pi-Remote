@@ -6,12 +6,15 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { fileErrorCode } = require("../util");
+const { numberedActiveId, segmentAlias } = require("./fileNames");
+const { ownsSegment } = require("./segmentOwnership");
 const { deviceSegment, safeRoomId, UNCLASSIFIED_SEG, FIRST_BATCH_FILE, MIGRATION_ARTIFACT, MIGRATION_PAGE_FILE } = require("./codec");
 
 /**
  * @import {Store} from "../store"
  * @import {Dirent, Stats} from "node:fs"
- * @typedef {Map<string, string[]>} RoomFiles
+ * @typedef {Map<string, string[] | null>} RoomFiles
+ * @import {SegmentSizes} from "./segmentOwnership"
  * @typedef {{deviceId?: string, recovering?: boolean}} Scope
  * @typedef {{file: string, stat: Stats}} Observation
  */
@@ -29,7 +32,7 @@ function fileOwner(name) {
   if (name.startsWith(".incoming!")) return MIGRATION_PAGE_FILE.exec(name)?.[1];
   if (name.startsWith(".append!")) return FIRST_BATCH_FILE.exec(name)?.[1];
   if (name.startsWith(".migrate!")) return MIGRATION_ARTIFACT.exec(name)?.[1];
-  return /^(.+?)\.(?:\d{4}\.jsonl|jsonl|(?:ckpt|index)\.json(?:\.\d+\.[0-9a-f]+\.tmp)?)$/.exec(name)?.[1];
+  return numberedActiveId(name) ?? /^(.+?)\.(?:\d{4}\.jsonl|jsonl|(?:ckpt|index)\.json(?:\.\d+\.[0-9a-f]+\.tmp)?)$/.exec(name)?.[1];
 }
 
 // A confirmed removal includes legacy flat and unclassified copies. A
@@ -53,11 +56,23 @@ function discover(store, ids, deviceId, recovering) {
     // Removing the last file is exactly when an unsynced unlink leaves
     // an empty directory. It still needs the durability check on restart.
     recovering?.add(dir);
+    /** @type {Map<string, SegmentSizes | null> | undefined} */
+    let manifests;
     for (const entry of entries) {
       if (entry.isDirectory()) continue;
       const id = fileOwner(entry.name);
-      if (!id || !ids.has(id)) continue;
+      if (!id) continue;
+      const alias = segmentAlias(entry.name, id);
+      const requested = ids.has(id);
+      if (!requested && (!alias || !ids.has(alias))) continue;
+      if (alias && !ownsSegment(manifests ??= new Map(), dir, id, entry.name)) {
+        if (requested) files.set(id, null);
+        if (ids.has(alias)) files.set(alias, null);
+        continue;
+      }
+      if (!requested) continue;
       const row = files.get(id);
+      if (row === null) continue;
       const file = path.join(dir, entry.name);
       if (row) row.push(file);
       else files.set(id, [file]);
@@ -106,6 +121,8 @@ function dropMany(store, roomIds, { deviceId, recovering } = {}) {
   const recheck = recovering ? new Set() : undefined;
   try { files = discover(store, ids, deviceId, recheck); }
   catch { return new Set(); }
+  for (const [id, paths] of files) if (paths === null) ids.delete(id);
+  if (!ids.size) return new Set();
   return removeKnown(store, ids, files, deviceId, recheck, true);
 }
 
@@ -125,23 +142,29 @@ function removeKnown(store, ids, files, deviceId, recheck, verify) {
     if (dirty.has(dir) || !inScope(store.dir, dir, deviceId)) continue;
     if (!affected.isDisjointFrom(ids)) dirty.set(dir, affected);
   }
+  /** @param {string} file @param {string} id */
+  function remove(file, id) {
+    try { fs.unlinkSync(file); }
+    catch (error) {
+      if (fileErrorCode(error) !== "ENOENT") done.delete(id);
+      return;
+    }
+    const dir = path.dirname(file);
+    const affected = dirty.get(dir);
+    if (!affected) dirty.set(dir, new Set([id]));
+    else if (!affected.has(id)) {
+      // Never add a local change to a shared recovery set.
+      if (store._pendingDropDirs.get(dir) === affected) dirty.set(dir, new Set(affected).add(id));
+      else affected.add(id);
+    }
+  }
   for (const id of ids) {
     release(store, id, deviceId);
-    for (const file of files.get(id) || []) {
-      try { fs.unlinkSync(file); }
-      catch (error) {
-        if (fileErrorCode(error) !== "ENOENT") done.delete(id);
-        continue;
-      }
-      const dir = path.dirname(file);
-      const affected = dirty.get(dir);
-      if (!affected) dirty.set(dir, new Set([id]));
-      else if (!affected.has(id)) {
-        // Never add a local change to a shared recovery set.
-        if (store._pendingDropDirs.get(dir) === affected) dirty.set(dir, new Set(affected).add(id));
-        else affected.add(id);
-      }
-    }
+    // A failed unlink still needs its manifest after restart.
+    const paths = files.get(id);
+    if (!paths) continue;
+    for (const file of paths) if (!file.endsWith(".index.json")) remove(file, id);
+    if (done.has(id)) for (const file of paths) if (file.endsWith(".index.json")) remove(file, id);
   }
   // A volume-wide failure can leave hundreds of directories with the
   // same work. Merge each prior set once, even across repeated retries.

@@ -9,6 +9,8 @@ const { replacementTarget, verifyTarget } = require("./active-file");
 const { stamp, sameVersion, fileStamp } = require("./pressure");
 const { reserved } = require("./migration");
 const { forRoom } = require("./roomDirectory");
+const { activeFileName, numberedActiveId } = require("./fileNames");
+const { knownPrefix } = require("./segmentOwnership");
 const { prewarmCandidates } = require("./startup");
 const { boundManifest, MAX_MANIFEST_READ } = require("./recovery");
 const fs = require("node:fs");
@@ -131,7 +133,7 @@ function matchesKeyProbe(store, probe, saved) {
 
 const layoutMethods = defineMethods({
   _file(roomId) {
-    return path.join(this._roomDir(roomId), `${roomId}.jsonl`);
+    return path.join(this._roomDir(roomId), activeFileName(roomId));
   },
 
   _ckptFile(roomId, dir) {
@@ -223,17 +225,23 @@ const layoutMethods = defineMethods({
 
   /** List all segment files for a room in dir (sealed segments sorted by number) plus metadata presence.
    *  Stats only, never reads contents; shared by cold open, prewarm, and migration. */
-  _layoutIn(roomId, dir) {
+  _layoutIn(roomId, dir, inspectLegacy = false) {
+    const active = activeFileName(roomId);
     const layout = {
       dir,
       sealed: [],        // [{segmentNumber, name, file, bytes}], ascending segment number
       sealedBytes: 0,
-      active: { file: path.join(dir, `${roomId}.jsonl`), size: 0, exists: false, ino: null, mtimeMs: null, stamp: null },
+      active: { file: path.join(dir, active), size: 0, exists: false, ino: null, mtimeMs: null, stamp: null },
       total: 0,
       exists: false,     // has an active segment or at least one sealed segment
       hasMeta: false,    // has checkpoint pointer or manifest (still locates the room if data files were removed)
     };
     const names = forRoom(this, dir, roomId) ?? roomFiles(dir, { roomId });
+    // Metadata inspection still considers the old ambiguous spelling.
+    // Never open a shorter room's sealed segment as this room's active log.
+    if (inspectLegacy && active !== roomId + ".jsonl" && !names.includes(active) && names.includes(roomId + ".jsonl")) {
+      layout.active.file = path.join(dir, roomId + ".jsonl");
+    }
     const segmentNameRe = new RegExp(`^${escapeRegExp(roomId)}\\.(\\d{4})\\.jsonl$`);
     const found = [];
     for (const name of names) {
@@ -264,6 +272,15 @@ const layoutMethods = defineMethods({
     } catch {}
     layout.total = layout.sealedBytes + layout.active.size;
     layout.exists = layout.active.exists || layout.sealed.length > 0;
+    layout.unclaimed = false;
+    if (!layout.active.exists && layout.sealed.length === 1) {
+      // A viewer can arrive after prewarm rotates the active file but
+      // before the index rename. Trust only the exact file just sealed.
+      const part = layout.sealed[0];
+      const rotating = this._indexJobs.get(roomId)?.staging?.segs[0];
+      const live = rotating?.file === part.file && sameVersion(rotating.stamp, part.stamp);
+      layout.unclaimed = !live && !knownPrefix(dir, roomId, part.name);
+    }
     return layout;
   },
 
@@ -403,7 +420,7 @@ const layoutMethods = defineMethods({
       let roomId = null;
       if (name.endsWith(".jsonl")) {
         const match = sealedSegmentRe.exec(name);
-        roomId = match ? match[1] : name.slice(0, -".jsonl".length);
+        roomId = numberedActiveId(name) ?? (match ? match[1] : name.slice(0, -".jsonl".length));
       } else if (name.endsWith(".ckpt.json")) roomId = name.slice(0, -".ckpt.json".length);
       else if (name.endsWith(".index.json")) roomId = name.slice(0, -".index.json".length);
       if (!roomId || !safeRoomId(roomId)) continue;
@@ -413,6 +430,8 @@ const layoutMethods = defineMethods({
     let moved = 0;
     for (const [roomId, files] of byRoom) {
       if (this.rooms.has(roomId) || this._indexJobs.has(roomId)) continue;
+      const parts = files.filter(name => name.endsWith(".jsonl") && name !== activeFileName(roomId));
+      if (parts.length === 1 && !files.includes(activeFileName(roomId)) && !knownPrefix(this.dir, roomId, parts[0])) continue;
       const destDir = this._groupedDir(this._locate(roomId));
       this._ensureRoomDir(destDir);
       let roomMoved = false;
@@ -706,7 +725,7 @@ const layoutMethods = defineMethods({
     const loaded = this.rooms.get(roomId);
     if (loaded) return encMetaOf(loaded.metaExtra);
     if (!this.persist || !safeRoomId(roomId)) return null;
-    const layout = this._layoutIn(roomId, this._roomDir(roomId));
+    const layout = this._layoutIn(roomId, this._roomDir(roomId), true);
     if (!layout.exists) return null;
     const first = layout.sealed.length ? layout.sealed[0] : null;
     const firstFile = first ? first.file : layout.active.file;

@@ -41,6 +41,189 @@ function roomFiles(dir, id) {
   return out.sort();
 }
 
+function conversation(store, id) {
+  return store.snapshot(id, LIMITS)?.items?.map(row => JSON.parse(row).content[0].text.split(":")[0]) ?? [];
+}
+
+function writeSeries(store, id, total) {
+  for (let i = 0; i < total; i++) {
+    store.record(id, end(user(id + "/" + i + ":" + "x".repeat(300), i + 1)));
+    if (i % 3 === 2) store.flushAll();
+  }
+  store.flushAll();
+  return Array.from({ length: total }, (_, n) => id + "/" + n);
+}
+
+for (const grouped of [false, true]) {
+  test("numbered room IDs stay independent of sealed segments through reload and removal " + (grouped ? "grouped" : "flat"), async t => {
+    const dir = tmpDir();
+    const open = () => {
+      const s = openStore(dir, { segmentMaxBytes: 2048 });
+      if (grouped) s.setLocator(() => ({ deviceId: "desk", cwd: "/work" }));
+      return s;
+    };
+    let s = open();
+    t.after(() => s.close());
+    const long = writeSeries(s, "topic.0001", 13);
+    const child = writeSeries(s, "topic.0001.0001", 1);
+    const short = writeSeries(s, "topic", 13);
+    const alternate = writeSeries(s, "topic.0000", 2);
+    await s.close();
+    s = open();
+    for (const [id, rows] of [["topic", short], ["topic.0001", long], ["topic.0001.0001", child], ["topic.0000", alternate]]) {
+      assert.deepEqual(conversation(s, id), rows);
+    }
+    assert.ok(s.drop("topic.0001"));
+    assert.equal(s.roomFileExists("topic.0001"), false);
+    await s.close();
+    s = open();
+    assert.equal(s.exists("topic.0001"), false);
+    assert.deepEqual(conversation(s, "topic"), short);
+    assert.deepEqual(conversation(s, "topic.0001.0001"), child);
+    assert.ok(s.drop("topic"));
+    await s.close();
+    s = open();
+    assert.equal(s.exists("topic"), false);
+    assert.deepEqual(conversation(s, "topic.0000"), alternate);
+    assert.deepEqual(conversation(s, "topic.0001.0001"), child);
+  });
+}
+
+test("the numbered room and parent each write an independent first batch in either order", async t => {
+  for (const order of [["note", "note.0001"], ["note.0001", "note"]]) {
+    const root = tmpDir();
+    const writer = openStore(root, { segmentMaxBytes: 2048 });
+    const first = writeSeries(writer, order[0], order[0] === "note" ? 15 : 1);
+    assert.equal(writer.exists(order[1]), false);
+    const second = writeSeries(writer, order[1], order[1] === "note" ? 15 : 1);
+    await writer.close();
+    const restored = openStore(root, { prewarm: true, prewarmMinBytes: 1 });
+    t.after(() => restored.close());
+    await restored.prewarmReady();
+    assert.deepEqual(conversation(restored, order[0]), first);
+    assert.deepEqual(conversation(restored, order[1]), second);
+  }
+});
+
+test("clearing an empty parent never reaps the only numbered room, including after flat migration", async t => {
+  const root = tmpDir();
+  const writer = openStore(root);
+  const expected = writeSeries(writer, "topic.0001", 1);
+  await writer.close();
+  const restored = openStore(root);
+  t.after(() => restored.close());
+  restored.setLocator(id => ({ deviceId: "desk", cwd: id === "topic.0001" ? "/long" : "/short" }));
+  assert.ok(restored.drop("topic"));
+  assert.deepEqual(conversation(restored, "topic.0001"), expected);
+  assert.ok(restored._file("topic.0001").includes("--long--"));
+  assert.ok(restored.drop("topic.0001"));
+  assert.deepEqual(roomFiles(root, "topic"), []);
+});
+
+for (const requested of ["first", "first.0001"]) {
+  test("a lone unmarked numbered file stays intact when asked to remove " + requested, async t => {
+    const root = tmpDir();
+    const writer = openStore(root);
+    writeSeries(writer, "first.0001", 1);
+    const before = writer._file("first.0001");
+    await writer.close();
+    const legacy = path.join(root, "first.0001.jsonl");
+    fs.renameSync(before, legacy);
+    const bytes = fs.readFileSync(legacy);
+    const reopened = openStore(root);
+    t.after(() => reopened.close());
+    assert.equal(reopened.drop(requested), false);
+    assert.deepEqual(fs.readFileSync(legacy), bytes);
+    assert.deepEqual(fs.readdirSync(root), ["first.0001.jsonl"]);
+  });
+}
+
+for (const action of ["move", "reset", "seed"]) {
+  test("unmarked standalone history survives a cold " + action + " of its shorter name", async t => {
+    const root = tmpDir();
+    const legacy = path.join(root, "topic.0001.jsonl");
+    const text = [JSON.stringify({ k: "meta", seq: 0, rev: "older" }),
+      JSON.stringify({ k: "msg", seq: 1, m: user("original", 10) })].join("\n") + "\n";
+    fs.writeFileSync(legacy, text);
+    const store = openStore(root);
+    t.after(() => store.close());
+    if (action === "move") {
+      store.setLocator(id => ({ deviceId: "desk", cwd: "/" + id }));
+    } else if (action === "reset") {
+      assert.equal(store.reset("topic"), false);
+    } else {
+      store.seedOrMerge("topic", [user("new", 20)]);
+      store.flushAll();
+    }
+    assert.equal(fs.readFileSync(legacy, "utf8"), text);
+    assert.equal(fs.existsSync(path.join(root, "topic.index.json")), false);
+  });
+}
+
+test("cold reads and prewarm do not adopt an unclaimed standalone numbered file as a shorter room", async t => {
+  const root = tmpDir();
+  const legacy = path.join(root, "topic.0001.jsonl");
+  const bytes = [JSON.stringify({ k: "meta", seq: 0, rev: "older" }),
+    JSON.stringify({ k: "msg", seq: 1, m: user("original", 10) })].join("\n") + "\n";
+  fs.writeFileSync(legacy, bytes);
+  const store = openStore(root, { prewarm: true, prewarmMinBytes: 1 });
+  t.after(() => store.close());
+  await store.prewarmReady();
+  assert.deepEqual(conversation(store, "topic"), []);
+  assert.ok(store.info("topic").historyIncomplete);
+  assert.equal(fs.readFileSync(legacy, "utf8"), bytes);
+  assert.equal(fs.existsSync(path.join(root, "topic.index.json")), false);
+});
+
+test("a mismatched segment index cannot authorize deletion and does not block unrelated cleanup", async t => {
+  const root = tmpDir();
+  const writer = openStore(root, { segmentMaxBytes: 2048 });
+  writeSeries(writer, "topic", 19);
+  writeSeries(writer, "other", 1);
+  await writer.close();
+  const index = path.join(root, "topic.index.json");
+  const saved = fs.readFileSync(index);
+  const segment = path.join(root, "topic.0001.jsonl");
+  const data = fs.readFileSync(segment);
+  const store = openStore(root);
+  t.after(() => store.close());
+  const doc = JSON.parse(saved);
+  fs.writeFileSync(index, JSON.stringify({ ...doc, room: "other" }));
+  assert.deepEqual([...store.dropMany(["topic", "other"])], ["other"]);
+  assert.deepEqual(fs.readFileSync(segment), data);
+  doc.segments[0].bytes++;
+  fs.writeFileSync(index, JSON.stringify(doc));
+  assert.equal(store.drop("topic"), false);
+  assert.deepEqual(fs.readFileSync(segment), data);
+  fs.writeFileSync(index, saved);
+  assert.ok(store.drop("topic"));
+});
+
+test("an interrupted segment unlink preserves the index for a later verified retry", async t => {
+  const root = tmpDir();
+  const writer = openStore(root, { segmentMaxBytes: 2048 });
+  writeSeries(writer, "recovery", 19);
+  await writer.close();
+  const index = path.join(root, "recovery.index.json");
+  const saved = fs.readFileSync(index);
+  const segment = path.join(root, "recovery.0001.jsonl");
+  const unlink = fs.unlinkSync;
+  const store = openStore(root);
+  const fault = t.mock.method(fs, "unlinkSync", file => {
+    if (file === segment) throw Object.assign(new Error("unavailable"), { code: "EIO" });
+    return unlink(file);
+  });
+  try { assert.equal(store.drop("recovery"), false); }
+  finally { fault.mock.restore(); }
+  assert.ok(fs.existsSync(segment));
+  assert.deepEqual(fs.readFileSync(index), saved);
+  await store.close();
+  const retry = openStore(root);
+  t.after(() => retry.close());
+  assert.ok(retry.drop("recovery", { recovering: true }));
+  assert.deepEqual(roomFiles(root, "recovery"), []);
+});
+
 test("small files stay unsegmented: only <id>.jsonl with no sealed segments or manifest", () => {
   const dir = tmpDir();
   const s = openStore(dir, { segmentMaxBytes: 4096 });

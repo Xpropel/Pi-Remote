@@ -4,6 +4,7 @@
 // only aggregate counts, never report paths, session IDs or message text.
 const { safeRoomId, CKPT_PAYLOAD_MAX_BYTES } = require("./store/codec");
 const { validRecordBody } = require("./store/recovery");
+const { numberedActiveId, activeFileName } = require("./store/fileNames");
 const utf8 = new TextDecoder("utf-8", { fatal: true });
 
 /**
@@ -124,9 +125,9 @@ function historyFolder(report, names) {
     if (!name.endsWith(".jsonl")) return;
     const stem = name.slice(0, -6);
     const suffix = /^(.+)\.(\d{4})$/.exec(stem);
-    const part = suffix && (files.has(suffix[1] + ".jsonl") || files.has(suffix[1] + ".index.json") ||
+    const part = suffix && (files.has(activeFileName(suffix[1])) || files.has(suffix[1] + ".index.json") ||
       files.has(suffix[1] + ".0001.jsonl"));
-    const id = suffix && part ? suffix[1] : stem;
+    const id = numberedActiveId(name) ?? (suffix && part ? suffix[1] : stem);
     if (!safeRoomId(id)) return;
     let room = rooms.get(id);
     if (!room) {

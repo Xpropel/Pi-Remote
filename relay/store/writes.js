@@ -220,9 +220,9 @@ const writeMethods = defineMethods({
     }
     if (!room.metaWritten) {
       room.metaWritten = true;
-      // When metaExtra is empty, output matches the legacy format byte-for-byte; extra fields (such as enc metadata) follow standard fields.
-      // reset() preserves metaExtra so subsequent generations keep carrying them (design section 5: reset must not strip enc).
-      const metadataRecord = { k: "meta", seq: 0, rev: room.rev, headTruncated: room.headTruncated || undefined };
+      // The first record survives a rotation interrupted before the
+      // manifest is published. The ID disambiguates a lone numbered file.
+      const metadataRecord = { k: "meta", seq: 0, rev: room.rev, room: room.id, headTruncated: room.headTruncated || undefined };
       if (room.metaExtra) Object.assign(metadataRecord, room.metaExtra);
       const metaLine = JSON.stringify(metadataRecord);
       room.metaLine = metaLine;
@@ -875,6 +875,7 @@ const writeMethods = defineMethods({
     if (room?._indexFailed) return this._isolateHistory(room);
     const dir = this._roomDir(roomId);
     const layout = this._layoutIn(roomId, dir);
+    if (layout.unclaimed) return false;
     const file = layout.active.file;
     try {
       // Clearing a generation also has one commit point. Until then all

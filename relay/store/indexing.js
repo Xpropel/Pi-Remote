@@ -9,6 +9,7 @@ const { entryJson, savedBytes, fileStamp } = require("./pressure");
  */
 const fs = require("node:fs");
 const { defineMethods } = require("./methods");
+const { activeFileName } = require("./fileNames");
 const { setImmediate: yieldTurn } = require("node:timers/promises");
 const path = require("node:path");
 const crypto = require("node:crypto");
@@ -227,7 +228,7 @@ const indexingMethods = defineMethods({
       _indexJob: null,   // In-flight index job (shared by constructor prewarm and first open)
       _journal: null,    // Queued writes during async indexing, replayed in order on settlement
       // ---- Segments / manifest ----
-      dir: null,         // Room directory (grouped dir or this.dir); file is always <dir>/<id>.jsonl (active segment)
+      dir: null,         // Room directory (grouped dir or this.dir); file names the active segment
       segs: [],          // Sealed segments [{n, name, file, bytes}], ascending; excludes active segment
       sealedBytes: 0,    // Total bytes in sealed segments = virtual offset base of the active segment
       _manifestEntries: [], // Manifest entries aligned with segs: {file, bytes, events, firstSeq, lastSeq, state|null}
@@ -275,6 +276,15 @@ const indexingMethods = defineMethods({
     const dir = this._roomDir(roomId, { create });
     const layout = this.persist ? this._layoutIn(roomId, dir) : null;
     const onDisk = !!(layout && layout.exists);
+    if (layout?.unclaimed) {
+      this._dropPrewarmed(roomId);
+      this._cancelIndexJob(roomId);
+      room = this._newRoom(roomId, layout.active.file);
+      room.dir = dir;
+      this._markIndexFailed(room, "unverified numbered file");
+      this.rooms.set(roomId, room);
+      return room;
+    }
     if (!create && !onDisk) {
       this._dropPrewarmed(roomId);
       return null;
@@ -307,7 +317,7 @@ const indexingMethods = defineMethods({
       return this._openRoomSync(roomId, layout, base);
     }
     this._dropPrewarmed(roomId);
-    room = this._newRoom(roomId, path.join(dir, `${roomId}.jsonl`));
+    room = this._newRoom(roomId, path.join(dir, activeFileName(roomId)));
     room.dir = dir;
     if (this.persist) this._ensureRoomDir(dir);
     room.dirSynced = false; // New file: sync directory entry after the first flush
@@ -444,7 +454,7 @@ const indexingMethods = defineMethods({
         // Preserve unknown fields (including enc/ackFp/rckWrap) verbatim for subsequent meta lines.
         const extra = {};
         for (const key of Object.keys(record)) {
-          if (key === "k" || key === "seq" || key === "rev" || key === "headTruncated") continue;
+          if (key === "k" || key === "seq" || key === "rev" || key === "room" || key === "headTruncated") continue;
           extra[key] = record[key];
         }
         room.metaExtra = Object.keys(extra).length ? extra : null;
@@ -1478,7 +1488,7 @@ const indexingMethods = defineMethods({
           const pinned = this._roomDirs.get(spec.id);
           if (pinned && spec.dir && spec.dir !== pinned) continue;
           const layout = this._layoutIn(spec.id, spec.dir || this._roomDir(spec.id));
-          if (!layout.exists || layout.total < this.prewarmMinBytes) continue;
+          if (!layout.exists || layout.unclaimed || layout.total < this.prewarmMinBytes) continue;
           const base = this._probeBase(spec.id, layout, { quiet: true, prewarm: true });
           if (!base || layout.total - base.end < this.prewarmMinBytes) {
             await new Promise(resolve => setImmediate(resolve));

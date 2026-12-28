@@ -277,6 +277,10 @@ The tool acquires both relay locks before copying. It checks registrations, the 
 
 The `pendingRemovals` count covers sessions whose removal Pi has already confirmed. A restored relay will finish cleaning up its own copies. It will not ask Pi to delete the files again. If a cleanup journal cannot be verified, keep the original `pending-removals.json` with its account directory and check for an interrupted copy before retrying.
 
+Keep all files in a transcript directory together. Ordinary logs use `<id>.jsonl`. If a session ID ends in a dot and four digits, its active log uses `<id>.~.jsonl`. For example, `notes.0001.~.jsonl` holds the latest messages for `notes.0001`, while `notes.0001.jsonl` can be a sealed segment of `notes`.
+
+Older installations could use the same filename for both. If the segment index is missing, belongs to a different room or gives a different byte count, explicit cleanup stays pending. Stop the relay and preserve the directory before making changes. Check the original Pi history and a verified backup for the matching log and `.index.json`. Avoid renaming or deleting a file on the strength of its name alone.
+
 The relay creates `accounts/operations.sqlite` on the first file or settings edit. A backup can contain a pending receipt. After recovery, check the current state on the computer before repeating an edit whose result is unknown. If verification reports damaged receipts or an outstanding journal, preserve the database and its journal together. Use a verified copy for recovery.
 
 Back up the original Pi sessions, Pi configuration, installation settings, private credentials and browser identities separately. Keep the release used to make the backup. A failed copy can contain private data. Keep it isolated and retry with a fresh destination. Never point the relay into the backup itself or remove an incomplete-restore marker.

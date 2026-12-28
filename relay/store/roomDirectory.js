@@ -2,6 +2,7 @@
 
 const fs = require("node:fs");
 const { limits } = require("../protocol.json");
+const { activeFileName } = require("./fileNames");
 
 /**
  * @import { BigIntStats } from "node:fs"
@@ -161,8 +162,8 @@ function pendingMarker(names, id) {
   return false;
 }
 
-// A file like a.0001.jsonl is both the active file for "a.0001" and a
-// segment of "a". Resolve each id independently, preserving exact case.
+// A legacy a.0001.jsonl is ambiguous. Include it in metadata checks for
+// either id, plus the distinct current active file for "a.0001".
 // null requires ordinary migration recovery or denies plaintext access.
 /** @param {Names} names @param {string} id @returns {string[] | null} */
 function selected(names, id) {
@@ -174,7 +175,7 @@ function selected(names, id) {
   const start = lowerBound(names, prefix + "0000.jsonl");
   const first = names.at(start);
   if (!first?.startsWith(prefix)) return [];
-  const active = prefix + "jsonl";
+  const active = activeFileName(id);
   if (first === active) return [active];
   if (first > active) return [];
   const files = [];
@@ -191,7 +192,9 @@ function selected(names, id) {
   }
   // Files from the same transcript are usually adjacent. Seek again
   // only to skip another room with a shared prefix, such as room.extra.
-  for (const file of [prefix + "ckpt.json", prefix + "index.json", active]) {
+  const targets = [prefix + "ckpt.json", prefix + "index.json", prefix + "jsonl"];
+  if (active !== targets[2]) targets.push(active);
+  for (const file of targets) {
     if (name === undefined) break;
     if (name < file) {
       index = lowerBound(names, file, index + 1);

@@ -358,6 +358,50 @@ test("retention never separates a migration from its active generation or expire
   for (const name of protectedFiles) assert.equal(fs.existsSync(name), true);
 });
 
+test("retention leaves a lone legacy numbered file when neither name has an owner", async t => {
+  const { sweepInBackground } = require("../relay/retention");
+  const { store, options, old } = retentionFixture(t);
+  await store.prewarmReady();
+  const legacy = old("uncertain.0001");
+  const other = old("other");
+  assert.equal(await sweepInBackground(options), 1);
+  assert.equal(fs.readFileSync(legacy, "utf8"), header);
+  assert.equal(fs.existsSync(other), false);
+});
+
+test("a stale index alone cannot make an orphaned numbered transcript eligible for expiry", async t => {
+  const { sweepInBackground } = require("../relay/retention");
+  const { store, options, old } = retentionFixture(t);
+  await store.prewarmReady();
+  const legacy = old("uncertain.0001");
+  const wrong = old("uncertain", "index.json");
+  const raw = JSON.stringify({ v: 1, room: "unrelated", segments: [{ file: "uncertain.0001.jsonl", bytes: Buffer.byteLength(header) }] });
+  fs.writeFileSync(wrong, raw);
+  assert.equal(await sweepInBackground(options), 0);
+  assert.equal(fs.readFileSync(legacy, "utf8"), header);
+  assert.equal(fs.readFileSync(wrong, "utf8"), raw);
+});
+
+test("aged numbered and regular rooms with independent active files expire separately", async t => {
+  const { sweepInBackground } = require("../relay/retention");
+  const { activeFileName } = require("../relay/store/fileNames");
+  const { store, dir, options, old, rooms } = retentionFixture(t);
+  await store.prewarmReady();
+  const parent = old("topic");
+  const part = old("topic", "0001.jsonl");
+  const child = join(dir, activeFileName("topic.0001"));
+  fs.writeFileSync(child, header);
+  fs.utimesSync(child, 1, 1);
+  rooms.map.set("topic.0001", { online: true, viewers: new Set() });
+  assert.equal(await sweepInBackground(options), 1);
+  assert.equal(fs.existsSync(parent), false);
+  assert.equal(fs.existsSync(part), false);
+  assert.equal(fs.readFileSync(child, "utf8"), header);
+  rooms.map.clear();
+  assert.equal(await sweepInBackground(options), 1);
+  assert.equal(fs.existsSync(child), false);
+});
+
 test("a background expiry pass never synchronously lists workspaces or loses later batches to its own changes", async t => {
   const { sweepInBackground } = require("../relay/retention");
   const { dir, store, options, old } = retentionFixture(t);
