@@ -1582,12 +1582,26 @@ test("message search reads short rows together and never loads a body beyond the
     });
     // Exercise the row and byte boundaries independently of machine speed.
     t.mock.method(performance, "now", () => 0);
+    const foldsAscii = db.one("SELECT 'a' LIKE 'A' AS folds").folds;
     const read = t.mock.method(db, "statement");
+    // Count actual text crossing into JS, including the separate read for
+    // a body larger than the remaining inline allowance.
+    let copied = 0;
+    const record = row => {
+      if (row?.body) copied += Buffer.byteLength(row.body);
+      return row;
+    };
+    const iterate = db.iterate.bind(db), one = db.one.bind(db);
+    t.mock.method(db, "iterate", function* (...args) {
+      for (const row of iterate(...args)) yield record(row);
+    });
+    t.mock.method(db, "one", (...args) => record(one(...args)));
     const request = { projectRevision: 1, term: "Boundary" };
     const scan = cursor => searchMessages(store, actor, thread, { ...request, cursor });
     const compact = scan();
     assert.equal(compact.scan.count, limits.searchRows);
     assert.equal(compact.page.next, null);
+    assert.equal(copied, foldsAscii ? 0 : compact.scan.bytes);
     assert(read.mock.calls.filter(call => call.arguments[0].includes("FROM messages")).length <= 3);
     const full = Math.floor(limits.searchBytes / limits.responseBytes);
     const tail = limits.searchBytes % limits.responseBytes;
@@ -1597,13 +1611,22 @@ test("message search reads short rows together and never loads a body beyond the
       add(301, marker + "a".repeat(tail - Buffer.byteLength(marker)));
       for (let i = 0; i < full; i++) add(302 + i, "b".repeat(limits.responseBytes));
     });
+    copied = 0;
     const large = scan();
+    assert.equal(copied, foldsAscii ? tail : large.scan.bytes);
     assert.equal(large.scan.bytes, limits.searchBytes);
     assert.equal(large.scan.count, full + 1);
     assert.equal(large.items.length, 1);
     assert.equal(large.items[0].prefix, "边界 ");
     assert.equal(large.items[0].newer, large.scan.last + 1);
     assert(large.page.next);
+    for (const term of ["边界", "找不到"]) {
+      copied = 0;
+      const result = searchMessages(store, actor, thread, { ...request, term });
+      assert.deepEqual(result.scan, large.scan);
+      assert.equal(copied, term === "边界" ? tail : 0);
+      assert.deepEqual(result.items.map(hit => hit.match), term === "边界" ? [term] : []);
+    }
     const earlier = scan(large.page.next);
     assert.equal(earlier.scan.first, large.scan.last - 1);
     assert.equal(earlier.items[0].suffix, " outside");
@@ -1624,6 +1647,36 @@ test("message search reads short rows together and never loads a body beyond the
     const queries = read.mock.calls.filter(call => call.arguments[0].includes("FROM messages")).length;
     assert(queries <= 3, `mixed search used ${queries} message queries`);
     assert.equal(scan(mixed.page.next).scan.first, large.scan.first);
+  } finally { db.close(); }
+});
+
+test("message search preserves Unicode case folding and literal punctuation at the original offsets", t => {
+  const { searchMessages } = require("../team/message-search");
+  const setup = seed(t, 1);
+  const db = openTeam(setup.dir);
+  try {
+    const store = new TeamStore(db);
+    const actor = store.session(store.login({ key: setup.first.key }).session);
+    const thread = setup.thread(1), job = setup.thread(501);
+    const text = "🧭 draftXXfinal • KELVIN ſTATION • ſK • draft%_FINAL • CAFÉ • 记录📝";
+    db.run(`INSERT INTO jobs(id,request,fingerprint,member,member_rev,project,project_rev,thread,prompt,created,state)
+      VALUES(?,?,?,?,1,?,1,?,'',?,'done')`, job, job, job, actor.id, setup.projectId, thread, Date.now());
+    db.run("INSERT INTO messages(thread,job,role,author,body,created) VALUES(?,?,'assistant','Pi',?,?)",
+      thread, job, text, Date.now());
+    const search = term => searchMessages(store, actor, thread, { projectRevision: 1, term }).items;
+    for (const [term, expected] of [
+      ["kelvin station", "KELVIN ſTATION"], ["sk", "ſK"], ["draft%_final", "draft%_FINAL"],
+      ["café", "CAFÉ"], ["记录📝", "记录📝"], ["%_", "%_"],
+    ]) {
+      const hits = search(term);
+      assert.equal(hits.length, 1, term);
+      assert.equal(hits[0].match, expected);
+      assert.equal(hits[0].offset, text.indexOf(expected));
+      assert.equal(hits[0].units, text.length);
+    }
+    assert.deepEqual(search("draft_Final"), []);
+    db.db.exec("PRAGMA case_sensitive_like=ON");
+    assert.equal(search("kelvin station")[0].match, "KELVIN ſTATION");
   } finally { db.close(); }
 });
 

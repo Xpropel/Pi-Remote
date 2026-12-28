@@ -71,23 +71,48 @@ function excerpt(body, found) {
   };
 }
 
+// A definite miss still counts toward both budgets and the next cursor.
+// Keep its text in SQLite. The original Unicode /iu pattern remains the
+// authority for matches, offsets and excerpts.
+/** @param {string} term */
+function bodyProjection(term) {
+  if (!/\p{Cased}/u.test(term)) {
+    return { sql: "CASE WHEN instr(body,?) THEN body ELSE '' END", args: [term] };
+  }
+  // SQLite LIKE folds ASCII. Never rely on it for non-ASCII characters
+  // or K/S, which also match the Kelvin sign and long s in Unicode. Use
+  // a literal fragment without LIKE wildcards, or skip the prefilter.
+  let anchor = "";
+  for (const part of term.split(/[KkSs%_\u0080-\uffff]/)) {
+    if (part.length > anchor.length) anchor = part;
+  }
+  if (anchor.length < 2) return { sql: "body", args: [] };
+  // A case-sensitive build of SQLite must fall back to the full text.
+  return { sql: "CASE WHEN 'a' LIKE 'A' AND body NOT LIKE ? THEN '' ELSE body END", args: ["%" + anchor + "%"] };
+}
+
 // Read short replies together with their sizes. Keep the inline threshold
 // within the remaining budget, restarting below the last row when it no
 // longer fits. Halving the tail still batches short rows and permits at
 // most one larger, separately fetched body per pass.
-/** @param {Reader} db @param {string} threadId @param {number} before */
-function* candidates(db, threadId, before) {
+/** @param {Reader} db @param {string} threadId @param {number} before @param {string} term */
+function* candidates(db, threadId, before, term) {
+  const { sql, args } = bodyProjection(term);
+  const query = `SELECT seq,role,author,created,job AS taskId,octet_length(body) AS bytes,
+    CASE WHEN octet_length(body)<=? THEN ${sql} END AS body
+    FROM messages WHERE thread=? AND seq<? ORDER BY seq DESC LIMIT ?`;
   let remaining = limits.searchBytes, rows = limits.searchRows;
   while (rows && remaining) {
     const inline = Math.min(limits.responseBytes, Math.ceil(remaining / 2));
-    for (const entry of db.iterate(`SELECT seq,role,author,created,job AS taskId,octet_length(body) AS bytes,
-      CASE WHEN octet_length(body)<=? THEN body END AS body
-      FROM messages WHERE thread=? AND seq<? ORDER BY seq DESC LIMIT ?`, inline, threadId, before, rows)) {
+    for (const entry of db.iterate(query, inline, ...args, threadId, before, rows)) {
       const { bytes, seq } = entry;
       check(typeof bytes === "number" && bytes > 0 && bytes <= limits.responseBytes &&
         typeof seq === "number" && seq < before, "unavailable", 503);
       if (bytes > remaining) return;
-      yield { entry, seq, bytes };
+      const text = entry.body ?? db.one(`SELECT ${sql} AS body FROM messages WHERE thread=? AND seq=?`,
+        ...args, threadId, seq)?.body;
+      check(typeof text === "string", "unavailable", 503);
+      yield { entry, seq, bytes, text };
       before = seq;
       remaining -= bytes;
       rows--;
@@ -119,14 +144,12 @@ function searchMessages(store, actor, threadId, body) {
   /** @type {Matches["items"]} */
   const items = [];
   const deadline = performance.now() + limits.searchMs;
-  for (const { entry, seq, bytes } of candidates(store.db, threadId, before)) {
-    const text = entry.body ?? store.db.one("SELECT body FROM messages WHERE thread=? AND seq=?", threadId, seq)?.body;
-    check(typeof text === "string", "unavailable", 503);
+  for (const { entry, seq, bytes, text } of candidates(store.db, threadId, before, body.term)) {
     scan.first ??= seq;
     scan.last = seq;
     scan.count++;
     scan.bytes += bytes;
-    const found = pattern.exec(text);
+    const found = text && pattern.exec(text);
     if (found && !hasTeamCredential(text)) {
       const { role, author, created, taskId } = entry;
       check((role === "user" || role === "assistant") && typeof author === "string" &&
