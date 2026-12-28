@@ -197,13 +197,15 @@ function savePair(root, config, envText, force) {
 /** @param {string} journal @param {string[]} files @param {(Buffer | null)[]} prior @param {Bytes[]} next */
 function saveChanges(journal, files, prior, next) {
   if (files.length !== prior.length || prior.length !== next.length || !files.length) throw new Error("Incomplete configuration update.");
+  // Check every destination before opening a recovery record. An editor
+  // may already have saved the last file while the first was being reviewed.
+  // Each publish still checks again immediately before replacing its file.
+  if (!files.every((file, i) => matches(file, prior[i]))) {
+    throw new Error("Files changed during setup. Review the current configuration and retry.");
+  }
   const after = next.map(digest);
   const changed = after.map((version, i) => tag(prior[i]) !== version);
-  const complete = () => files.every((file, i) => tag(readCurrent(file)) === after[i]);
-  if (!changed.some(Boolean)) {
-    if (!complete()) throw new Error("Files changed during setup. Review the current configuration.");
-    return;
-  }
+  if (!changed.some(Boolean)) return;
   const id = randomUUID();
   const pid = process.pid;
   const before = prior.map(s => s === null ? null : s.toString("base64"));
@@ -218,7 +220,9 @@ function saveChanges(journal, files, prior, next) {
       if (changed[i]) publish(files[i], next[i], prior[i], id);
       else if (!matches(files[i], prior[i])) throw new Error("Files changed during setup. Retry after checking the profile.");
     }
-    if (!complete()) throw new Error("Configuration changed during setup. Review the existing files.");
+    if (!files.every((file, i) => tag(readCurrent(file)) === after[i])) {
+      throw new Error("Configuration changed during setup. Review the existing files.");
+    }
   } catch (error) {
     restore(journal, files, change);
     throw error;

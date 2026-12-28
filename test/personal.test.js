@@ -174,6 +174,56 @@ for (const [part, slot] of [["recovery record", 1], ["relay settings", 2], ["dev
   });
 }
 
+for (const edit of ["changed", "appeared", "disappeared"]) {
+  test("setup starts no write if a later file " + edit + " since the review", t => {
+    const { root } = fixture(t);
+    const { saveChanges } = require("../deploy/lib/local-config.cjs");
+    const journal = path.join(root, "recovery.pending");
+    const files = [path.join(root, "one.cfg"), path.join(root, "two.cfg")];
+    fs.writeFileSync(files[0], "old");
+    if (edit !== "disappeared") fs.writeFileSync(files[1], "manual");
+    const reviewed = [Buffer.from("old"), edit === "appeared" ? null : Buffer.from("original")];
+    const write = t.mock.method(fs, "writeFileSync");
+    try {
+      assert.throws(() => saveChanges(journal, files, reviewed, ["new", "other"]), /changed|edited/i);
+      assert.equal(write.mock.callCount(), 0);
+    } finally { write.mock.restore(); }
+    assert.equal(fs.readFileSync(files[0], "utf8"), "old");
+    if (edit === "disappeared") assert.equal(fs.existsSync(files[1]), false);
+    else assert.equal(fs.readFileSync(files[1], "utf8"), "manual");
+    assert.equal(fs.existsSync(journal), false);
+  });
+}
+
+test("a port change can be retried immediately after another editor saved the device file", t => {
+  const { root, setup } = fixture(t);
+  setup();
+  const config = path.join(root, "relay/config.json");
+  const file = path.join(root, ".env");
+  const before = fs.readFileSync(config);
+  const content = fs.readFileSync(file, "utf8") + "\n# user's note\n";
+  const read = fs.readFileSync;
+  let saved = false;
+  const editor = t.mock.method(fs, "readFileSync", (name, ...options) => {
+    const result = read(name, ...options);
+    if (!saved && name === file) {
+      saved = true;
+      fs.writeFileSync(file, content);
+    }
+    return result;
+  });
+  const update = () => setup(["--ports=8701,8702"]);
+  try { assert.throws(update, /changed|edited/i); }
+  finally { editor.mock.restore(); }
+  assert.equal(saved, true);
+  assert.ok(fs.readFileSync(config).equals(before));
+  assert.equal(fs.readFileSync(file, "utf8"), content);
+  assert.equal(fs.existsSync(path.join(root, ".pi-remote-setup.pending")), false);
+  update();
+  assert.equal(JSON.parse(fs.readFileSync(config)).localPort, 8701);
+  assert.match(fs.readFileSync(file, "utf8"), /# user's note\n$/);
+});
+
 test("setup verifies the entire published configuration before clearing the recovery record", t => {
   const { root } = fixture(t);
   const { recoverChanges, saveChanges } = require("../deploy/lib/local-config.cjs");
