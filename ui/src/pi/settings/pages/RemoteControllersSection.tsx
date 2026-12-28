@@ -22,7 +22,8 @@ import {
   type RemoteControllerCategory,
 } from "@/relay/controllers"
 import { useNow } from "@/pi/hooks/useNow"
-import { isAndroidNative, nativeCopyText, nativeSaveFile } from "@/platform/android"
+import { nativeCopyText } from "@/platform/android"
+import { savePng } from "@/platform/download"
 import { useSettings } from "../useSettings"
 import { SettingsGroup, SettingsStatusDot } from "../ui"
 import { lastOnlineTextOf } from "./devicesLogic"
@@ -70,19 +71,6 @@ async function copyTextFallback(text: string): Promise<boolean> {
   } catch {
     return false
   }
-}
-
-function blobToBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => {
-      const result = typeof reader.result === "string" ? reader.result : ""
-      const idx = result.indexOf(",")
-      resolve(idx >= 0 ? result.slice(idx + 1) : result)
-    }
-    reader.onerror = () => reject(reader.error || new Error("read failed"))
-    reader.readAsDataURL(blob)
-  })
 }
 
 function useRemoteControllersData() {
@@ -158,38 +146,21 @@ function ControllerQrPanel({
     })
   }
 
-  const downloadQrImage = () => {
+  const downloadQrImage = async () => {
     if (!qrPayload || savingPng) return
     setSavingPng(true)
-    void renderQrToPngBlob(qrPayload, 640)
-      .then(async (blob) => {
-        if (!blob) {
-          onNotify(t("Failed to generate QR code image"))
-          return
-        }
-        if (isAndroidNative()) {
-          const base64 = await blobToBase64(blob)
-          const res = await nativeSaveFile({
-            name: "pi-remote-controller-qr.png",
-            mimeType: "image/png",
-            encoding: "base64",
-            data: base64,
-          })
-          if (res?.saved) onNotify(t("Saved QR code image — ready to share and scan on mobile"))
-          else onNotify(t("Failed to generate QR code image"))
-          return
-        }
-        const url = URL.createObjectURL(blob)
-        const anchor = document.createElement("a")
-        anchor.href = url
-        anchor.download = "pi-remote-controller-qr.png"
-        document.body.appendChild(anchor)
-        anchor.click()
-        document.body.removeChild(anchor)
-        window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-        onNotify(t("Saved QR code image — ready to share and scan on mobile"))
-      })
-      .finally(() => setSavingPng(false))
+    try {
+      const blob = await renderQrToPngBlob(qrPayload, 640)
+      if (!blob) {
+        onNotify(t("Failed to generate QR code image"))
+        return
+      }
+      const saved = await savePng(blob, "pi-remote-controller-qr.png")
+      if (!saved.ok) onNotify(t("Failed to export file, please retry"))
+      else if (!saved.shared) onNotify(t("Saved QR code image — ready to share and scan on mobile"))
+    } finally {
+      setSavingPng(false)
+    }
   }
 
   const clsPrefix = variant === "mobile" ? "sm-ctrl-qr" : "settings-ctrl-qr"

@@ -123,23 +123,22 @@ interface PiFileSaverBridge {
   saveFile(options: NativeSaveFileInput): Promise<NativeSaveFileResult>
 }
 
-let cachedFileSaver: PiFileSaverBridge | null | undefined
+let fileSaverLoad: Promise<PiFileSaverBridge | null> | undefined
 
-async function getFileSaverPlugin(): Promise<PiFileSaverBridge | null> {
-  if (!isAndroidNative()) return null
-  if (cachedFileSaver !== undefined) return cachedFileSaver
-  try {
-    const { registerPlugin } = await import("@capacitor/core")
-    const raw = registerPlugin<PiFileSaverBridge>("PiFileSaver")
-    // Wrap Capacitor's Proxy so returning from an async fn never triggers `then()` lookup.
-    cachedFileSaver = {
-      saveFile: (options) => raw.saveFile(options),
-    }
-    return cachedFileSaver
-  } catch {
-    cachedFileSaver = null
-    return null
-  }
+function getFileSaverPlugin(): Promise<PiFileSaverBridge | null> {
+  if (!isAndroidNative()) return Promise.resolve(null)
+  // Different exports can start while the first dynamic import is pending.
+  // Share registration, while each request still has its own result.
+  return fileSaverLoad ??= import("@capacitor/core")
+    .then(({ registerPlugin }) => {
+      const raw = registerPlugin<PiFileSaverBridge>("PiFileSaver")
+      // Do not return a raw Capacitor proxy from a promise (then lookup).
+      return { saveFile: (options: NativeSaveFileInput) => raw.saveFile(options) }
+    })
+    .catch(() => {
+      fileSaverLoad = undefined
+      return null
+    })
 }
 
 /**
@@ -203,7 +202,7 @@ export async function nativeShareFile(input: {
       encoding: input.encoding,
       mimeType: input.mimeType || "",
     })
-    return { handled: true, ok: res?.ok !== false, error: res?.error }
+    return { handled: true, ok: res?.ok === true, error: res?.error }
   } catch (err) {
     return { handled: true, ok: false, error: err instanceof Error ? err.message : String(err) }
   }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { saveDownload } from "../ui/src/platform/download.ts"
+import { saveDownload, savePng } from "../ui/src/platform/download.ts"
 import { downloadTextFile } from "../ui/src/pi/settings/pages/dataTools.ts"
 
 function environment(t, options = {}) {
@@ -86,4 +86,58 @@ test("native document export awaits the share bridge and never reports a browser
   }
   assert.deepEqual(urls, [])
   assert.deepEqual(clicks, [])
+})
+
+test("concurrent Android saves register the plugin once and resolve independently", async t => {
+  const files = []
+  const cap = {
+    PluginHeaders: [{ name: "PiFileSaver", methods: [{ name: "saveFile", rtype: "promise" }] }],
+    async nativePromise(plugin, method, file) {
+      assert.equal(plugin, "PiFileSaver")
+      assert.equal(method, "saveFile")
+      files.push(file.name)
+      return { saved: file.name !== "first.json" }
+    },
+  }
+  const saved = { Capacitor: globalThis.Capacitor, androidBridge: globalThis.androidBridge }
+  t.after(() => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete globalThis[key]
+      else globalThis[key] = value
+    }
+  })
+  const bridge = { Capacitor: cap, androidBridge: {} }
+  Object.assign(globalThis, bridge)
+  const { urls } = environment(t, bridge)
+  const warnings = t.mock.method(console, "warn", () => {})
+  const results = await Promise.all([downloadTextFile("first.json", "1"), downloadTextFile("second.json", "2")])
+  assert.deepEqual(results, [false, true])
+  assert.deepEqual(files.sort(), ["first.json", "second.json"])
+  assert.equal(warnings.mock.calls.filter(call => String(call.arguments[0]).includes("PiFileSaver")).length, 0)
+  assert.deepEqual(urls, [])
+})
+
+test("a browser image keeps the original Blob and a native image read failure can be retried", async t => {
+  const { urls, clicks } = environment(t)
+  const original = globalThis.FileReader
+  t.after(() => {
+    if (original === undefined) delete globalThis.FileReader
+    else globalThis.FileReader = original
+  })
+  const events = ["abort", "error", "load"]
+  globalThis.FileReader = class {
+    readAsDataURL() {
+      const event = events.shift()
+      this.result = "data:image/png;base64,"
+      this["on" + event]()
+    }
+  }
+  const blob = new Blob([Uint8Array.of(137, 80, 78, 71)], { type: "image/png" })
+  assert.equal((await savePng(blob, "public.png")).ok, true)
+  assert.equal(urls[0], blob)
+  assert.equal(events.length, 3)
+  window.androidBridge = {}
+  for (let i = 0; i < 3; i++) assert.equal((await savePng(blob, "next.png")).ok, false)
+  assert.equal(events.length, 0)
+  assert.deepEqual(clicks, ["public.png"])
 })

@@ -78,3 +78,50 @@ for (const phone of [false, true]) {
     } finally { await close() }
   })
 }
+
+for (const platform of ["android", "ios"] as const) {
+  test(platform + " sends an address-only image to the native saver and can retry a declined save", async ({ page }) => {
+    const downloads: string[] = []
+    page.on("download", download => downloads.push(download.suggestedFilename()))
+    await page.addInitScript(platform => {
+      const bridge = { postMessage() {} }
+      if (platform === "android") Object.defineProperty(window, "androidBridge", { value: bridge })
+      else Object.defineProperty(window, "webkit", { value: { messageHandlers: { bridge } } })
+      localStorage.setItem("pi_remote_relay_active_url_v1", "ws://" + location.host + "/")
+      const images: boolean[] = []
+      const save = (file: { mimeType: string; encoding: string; data: string }) => {
+        images.push(file.mimeType === "image/png" && file.encoding === "base64" &&
+          file.data.startsWith("iVBORw0KGgo") && file.data.length > 128)
+        return new Promise(resolve => Reflect.set(window, "finishImage", resolve))
+      }
+      Object.assign(window, { images, Capacitor: {
+        PluginHeaders: [{ name: "PiFileSaver", methods: [{ name: "saveFile", rtype: "promise" }] }],
+        Plugins: { PiFileShare: { shareFile: save } },
+        async nativePromise(plugin: string, method: string, file: Parameters<typeof save>[0]) {
+          if (plugin === "PiFileSaver" && method === "saveFile") return save(file)
+          return {}
+        },
+      } })
+    }, platform)
+    const { host, close } = await computer(page, true)
+    try {
+      host.relay.setPublicUrl("https://relay.example.invalid/")
+      await page.getByRole("button", { name: "Device", exact: true }).first().click()
+      const panel = page.locator('[data-sm-page="devices"]')
+      await panel.getByText("Add controller device", { exact: true }).first().click()
+      const qr = panel.locator("[data-controller-qr-panel]")
+      const image = qr.getByRole("img", { name: "Add controller device QR code" })
+      await expect.poll(async () => await image.getAttribute("src") === qrToSvgDataUrl("https://relay.example.invalid/")).toBe(true)
+      const images = () => page.evaluate(() => Reflect.get(window, "images") as boolean[])
+      for (const ok of [false, true]) {
+        await qr.getByRole("button", { name: "Save QR" }).click()
+        await expect.poll(async () => (await images()).length + downloads.length).toBe(ok ? 2 : 1)
+        expect(downloads).toEqual([])
+        await expect(qr.getByRole("button", { name: "Saving…" })).toBeDisabled()
+        await page.evaluate(ok => Reflect.get(window, "finishImage")({ ok, saved: ok }), ok)
+        await expect(qr.getByRole("button", { name: "Save QR" })).toBeEnabled()
+      }
+      expect(await images()).toEqual([true, true])
+    } finally { await close() }
+  })
+}

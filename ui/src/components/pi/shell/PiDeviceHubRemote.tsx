@@ -8,7 +8,8 @@ import { qrToSvgDataUrl, renderQrToPngBlob } from "@/lib/qrEncode"
 import { LocalAccessSteps } from "./LocalAccessSteps"
 import { useNow } from "@/pi/hooks/useNow"
 import { lastOnlineTextOf } from "@/pi/settings/pages/devicesLogic"
-import { isAndroidNative, nativeCopyText, nativeSaveFile } from "@/platform/android"
+import { nativeCopyText } from "@/platform/android"
+import { savePng } from "@/platform/download"
 import { hapticImpact, hapticSelection, hapticSuccess } from "@/platform/haptics"
 import {
   buildControllerAccessOptions,
@@ -63,19 +64,6 @@ async function copyText(text: string): Promise<boolean> {
   } catch {
     return false
   }
-}
-
-function blobToBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => {
-      const result = typeof reader.result === "string" ? reader.result : ""
-      const idx = result.indexOf(",")
-      resolve(idx >= 0 ? result.slice(idx + 1) : result)
-    }
-    reader.onerror = () => reject(reader.error || new Error("read failed"))
-    reader.readAsDataURL(blob)
-  })
 }
 
 export interface PiDeviceHubRemoteProps {
@@ -161,27 +149,9 @@ export function PiDeviceHubRemote({
         onNotify?.(t("Failed to generate QR code image"))
         return
       }
-      if (isAndroidNative()) {
-        const base64 = await blobToBase64(blob)
-        const res = await nativeSaveFile({
-          name: `pi-remote-join-${mode}.png`,
-          mimeType: "image/png",
-          encoding: "base64",
-          data: base64,
-        })
-        if (res?.saved) onNotify?.(t("Saved QR code image — ready to share and scan on mobile"))
-        else onNotify?.(t("Failed to generate QR code image"))
-        return
-      }
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement("a")
-      a.href = url
-      a.download = `pi-remote-join-${mode}.png`
-      document.body.appendChild(a)
-      a.click()
-      document.body.removeChild(a)
-      window.setTimeout(() => URL.revokeObjectURL(url), 4000)
-      onNotify?.(t("Saved QR code image — ready to share and scan on mobile"))
+      const saved = await savePng(blob, `pi-remote-join-${mode}.png`)
+      if (!saved.ok) onNotify?.(t("Failed to export file, please retry"))
+      else if (!saved.shared) onNotify?.(t("Saved QR code image — ready to share and scan on mobile"))
     } finally {
       setSavingPng(false)
     }
