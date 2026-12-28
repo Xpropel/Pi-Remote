@@ -138,6 +138,74 @@ test("idempotency covers concurrent duplicates, reordering, permission checks an
   assert.equal(second.requests.length, 0)
 })
 
+test("a system clock correction cannot expire a pending profile edit while another request starts", async t => {
+  const dirs = home(t)
+  const first = await ready(t, dirs, {}, false)
+  const { a, b, target, computer, ctl } = first
+  const initial = a.call("profile.read", target)
+  respond(ctl, await computer.next(msg => msg.type === "profile_read"))
+  const { revision: ifRevision } = await initial
+  const options = { idempotencyKey: randomUUID() }
+  const edit = { ...target, ifRevision, patch: { followUpMode: "all" } }
+  let now = Date.now()
+  t.mock.method(Date, "now", () => now)
+  const sent = a.mutate("profile.update", edit, options)
+  const paused = await computer.next(msg => msg.type === "profile_update")
+  now += 25 * 60 * 60 * 1000
+  const second = b.mutate("profile.update", { ...edit, patch: { hideThinkingBlock: true } })
+  const later = await computer.next(msg => msg.type === "profile_update")
+  respond(ctl, paused)
+  respond(ctl, later)
+  const [saved, conflict] = await Promise.all([sent, second])
+  assert.equal(saved.ok, true, saved.error?.code)
+  assert.equal(conflict.error.code, "revision_conflict")
+  assert.equal(JSON.parse(readFileSync(dirs.file)).followUpMode, "all")
+  await first.close()
+  const reopened = await ready(t, dirs)
+  // Exercise expiry on a new request before retrying the original.
+  const stale = await reopened.a.mutate("profile.update", edit)
+  assert.equal(stale.error.code, "revision_conflict")
+  const duplicate = await reopened.a.mutate("profile.update", edit, options)
+  assert.equal(duplicate.error.code, "already_applied")
+  assert.equal(reopened.requests.length, 1)
+})
+
+test("duplicate observers share one validated save response while a backwards clock discards its short-lived body", async t => {
+  const dirs = home(t)
+  const { a, b, target, computer, ctl, requests } = await ready(t, dirs, {}, false)
+  const initial = a.call("profile.read", target)
+  respond(ctl, await computer.next(msg => msg.type === "profile_read"))
+  const { revision: ifRevision } = await initial
+  const options = { idempotencyKey: randomUUID() }
+  const edit = { ...target, ifRevision, patch: { hideThinkingBlock: true } }
+  const observer = (peer, id) => peer.mutate("profile.update", edit, { ...options, id })
+  const first = observer(a, "one")
+  const pending = await computer.next(msg => msg.type === "profile_update")
+  const second = observer(b, "a-longer-request-id")
+  await b.call("roster.get")
+  const encoded = []
+  const stringify = JSON.stringify
+  const tracker = t.mock.method(JSON, "stringify", (frame, ...args) => {
+    if (frame?.type === "result" && frame.op === "profile.update" && frame.ok) encoded.push(frame.id)
+    return stringify(frame, ...args)
+  })
+  respond(ctl, pending)
+  const [left, right] = await Promise.all([first, second])
+  tracker.mock.restore()
+  assert.equal(left.id, "one")
+  assert.equal(right.id, "a-longer-request-id")
+  assert.ok(left.ok && right.ok)
+  assert.deepEqual(left.data, right.data)
+  assert.equal(encoded.length, 1)
+  assert.deepEqual((await observer(b, "same")).data, left.data)
+  const earlier = Date.now() - 60 * 60 * 1000
+  t.mock.method(Date, "now", () => earlier)
+  const receipt = await observer(a, "after-correction")
+  assert.equal(receipt.error?.code, "already_applied")
+  assert.ok(!("data" in receipt))
+  assert.equal(requests.filter(msg => msg.type === "profile_update").length, 1)
+})
+
 test("closed settings schema rejects ambiguous or overbroad writes on all three connections", async t => {
   const dirs = home(t)
   const { a, target, requests } = await ready(t, dirs)
@@ -234,4 +302,51 @@ test("a lost host receipt is unknown, not a second settings write after a restar
   const replay = await other.a.mutate("profile.update", params, options)
   assert.equal(replay.error.code, "result_unknown")
   assert.equal(other.requests.length, 0)
+})
+
+test("operation capacity survives other writers, rolled-back expiry and repeated saves near the limit", async t => {
+  const { DatabaseSync } = await import("node:sqlite")
+  const { Operations } = await import("../relay/api/operations.js")
+  const dirs = home(t)
+  const ops = new Operations(dirs.accountsDir)
+  t.after(() => ops.close())
+  const client = { _state: { accountId: "admin", auth: "token" } }
+  let serial = 0, writes = 0
+  function submit() {
+    const frame = { op: "profile.update", idempotencyKey: randomUUID(),
+      params: { deviceId: "pc", ifRevision: "a".repeat(32), patch: { followUpMode: "all" } } }
+    const reader = { reply() { writes++ }, fail: assert.fail }
+    ops.run(client, frame, reader, done => done.reply({ serial: ++serial }))
+  }
+  submit()
+  const counts = t.mock.method(ops.ledger.size, "get")
+  const sweeps = t.mock.method(ops.ledger.expire, "run")
+  for (let i = 0; i < 12; i++) submit()
+  assert.equal(counts.mock.callCount(), 0, "known free space does not require another full count")
+  assert.equal(sweeps.mock.callCount(), 0, "fresh entries need no deletion pass")
+  const writer = new DatabaseSync(ops.file)
+  t.after(() => writer.close())
+  writer.prepare(`WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<?)
+    INSERT INTO operations SELECT printf('row-%d',i),'done',?,'already_applied' FROM ids`).run(49999 - writes, Date.now() + 86400000)
+  const size = () => writer.prepare("SELECT count(*) AS n FROM operations").get().n
+  assert.equal(size(), 49999)
+  submit()
+  assert.equal(size(), 50000)
+  assert.throws(submit, { code: "busy" })
+  assert.equal(writes, 14)
+  writer.exec("BEGIN; DELETE FROM operations WHERE ref='row-2'; ROLLBACK")
+  assert.throws(submit, { code: "busy" })
+  writer.exec("UPDATE operations SET deadline=1 WHERE ref='row-1'")
+  const db = ops.ledger.db
+  db.exec("CREATE TEMP TRIGGER interrupted BEFORE INSERT ON operations BEGIN SELECT raise(ABORT,'interrupted'); END")
+  assert.throws(submit, /interrupted/)
+  assert.equal(size(), 50000)
+  assert.equal(writer.prepare("SELECT deadline FROM operations WHERE ref='row-1'").get().deadline, 1)
+  db.exec("DROP TRIGGER interrupted")
+  submit()
+  assert.equal(size(), 50000)
+  assert.throws(submit, { code: "busy" })
+  assert.equal(writes, 15)
+  assert.equal(serial, 15)
+  assert.equal(sweeps.mock.callCount(), 2, "only the failed and retried transaction have an expired row")
 })

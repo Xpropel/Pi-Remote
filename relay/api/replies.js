@@ -11,7 +11,7 @@ const { errorFrame, prepareText, send, sendPrepared } = require("../wire");
  * @typedef {{ id: string, op: QueryOp | MutationOp }} Reference
  * @typedef {{ id?: unknown, op?: unknown } | null | undefined} Incoming
  * @typedef {"result" | "update"} ReplyType
- * @typedef {{readonly op: QueryOp, readonly value: unknown, prefix?: ReturnType<typeof prepareText>}} ReplyBatch
+ * @typedef {{readonly op: Reference["op"], readonly value: unknown, prefix?: ReturnType<typeof prepareText>}} ReplyBatch
  */
 
 class ReadFailure extends Error {
@@ -68,7 +68,7 @@ function dataBudget(ref, config) {
 }
 
 /**
- * A batch lives only for the synchronous delivery of one query result.
+ * A batch lives only for the synchronous delivery of one result.
  * The body is identical across readers but IDs and byte limits are not.
  * @param {ReturnType<typeof success>} frame @param {ReplyBatch} [batch]
  */
@@ -77,7 +77,7 @@ function encode(frame, batch) {
     if (batch && frame.type === "result" && batch.op === frame.op && batch.value === frame.data) {
       if (!requestId.is(frame.id)) return null;
       if (!batch.prefix) {
-        if (!isResultFrame(frame)) return null;
+        if (!isResultFrame(frame) && !isMutationResult(frame)) return null;
         const body = JSON.stringify({ ...frame, id: undefined });
         batch.prefix = prepareText(body.slice(0, -1) + ',"id":');
       }
