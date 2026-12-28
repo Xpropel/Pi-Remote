@@ -33,8 +33,19 @@ const requireAdmin = actor => check(actor?.role === "admin", "forbidden", 403);
 /** @param {Row | undefined} row @returns {row is Row} */
 const enabledAdmin = row => !!(row?.active && row.key_hash && row.role === "admin");
 
+// Statistics from a one-project team can make SQLite scan all grants per
+// project, then every project per grant for the badge. Hint the selective
+// member lookup. Unary + keeps the broad IS NOT NULL test off the host
+// index so the join can look up one project by ID.
+const assignedProjects = `FROM projects p JOIN grants g ON g.project=p.id
+  WHERE unlikely(g.member=?) AND p.active=1 AND +p.host_hash IS NOT NULL`;
+// The administrator's full list includes projects without an assignment.
+const allProjects = `FROM projects p LEFT JOIN grants g INDEXED BY project_grants ON g.member=? AND g.project=p.id
+  WHERE p.active=1 AND p.host_hash IS NOT NULL`;
 const approveGrant = `(g.bits&${required.approve})=${required.approve}`;
-const reviewerSource = `FROM grants g JOIN members m ON m.id=g.member
+// Each project has its own set of grants. Check activation only for
+// candidate reviewers, even with stale estimates for the member count.
+const reviewerSource = `FROM grants g INDEXED BY review_grants CROSS JOIN members m ON unlikely(m.id=g.member)
   WHERE m.active=1 AND m.key_hash IS NOT NULL AND ${approveGrant}`;
 const deviceFields = projectFields + `,p.host_hash IS NOT NULL AS enrolled,i.expires,
   CASE WHEN p.approval=1 AND p.host_hash IS NOT NULL THEN
@@ -211,9 +222,7 @@ class Membership {
   }
   /** @param {{id: string}} actor @param {string} id @param {Right} [action] */
   project(actor, id, action = "view") {
-    const p = this.db.one(`SELECT ${projectFields},g.bits
-      FROM projects p JOIN grants g ON g.project=p.id
-      WHERE p.id=? AND g.member=? AND p.active=1 AND p.host_hash IS NOT NULL`, id, actor.id);
+    const p = this.db.one(`SELECT ${projectFields},g.bits ${assignedProjects} AND unlikely(p.id=?)`, actor.id, id);
     check(p && permits(integer(p.bits), "view"), "missing", 404);
     const grant = grantedProject(p);
     check(permits(grant.bits, action), "forbidden", 403);
@@ -221,9 +230,9 @@ class Membership {
   }
   /** @param {string} member */
   reviewerProjects(member) {
-    return new Set(this.db.all(`SELECT g.project ${reviewerSource} AND g.member=? AND EXISTS (
-      SELECT 1 FROM projects p WHERE p.id=g.project AND p.active=1 AND p.approval=1 AND p.host_hash IS NOT NULL
-    )`, member).map(row => label(row.project)));
+    return new Set(this.db.all(`SELECT g.project ${assignedProjects} AND ${reviewing} AND EXISTS (
+      SELECT 1 FROM members WHERE id=? AND active=1 AND key_hash IS NOT NULL
+    )`, member, member).map(row => label(row.project)));
   }
   /** @param {Actor} actor @param {{approval: boolean, bits: number, id: string}} project */
   reviewerAvailable(actor, project) {
@@ -237,8 +246,7 @@ class Membership {
   /** @param {Actor} actor @param {import("./protocol/contract.mjs").Query<"projects">} [query] */
   projects(actor, query = {}) {
     const filter = search(query, ["p.device", "p.name"]);
-    const visible = `FROM projects p JOIN grants g ON g.project=p.id
-      WHERE g.member=? AND p.active=1 AND p.host_hash IS NOT NULL AND (g.bits&1)=1`;
+    const visible = assignedProjects + " AND (g.bits&1)=1";
     const pending = query.reviews === "pending";
     const eligible = visible + (pending ? ` AND ${reviewing} AND EXISTS (SELECT 1 ${pendingReviews})` : "");
     const source = eligible + filter.sql;
@@ -299,8 +307,7 @@ class Membership {
   grant(actor, id, projectId) {
     const member = this.memberRow(actor, id);
     const row = this.db.one(`SELECT ${projectFields},coalesce(g.bits,0) AS bits
-      FROM projects p LEFT JOIN grants g ON g.member=? AND g.project=p.id
-      WHERE p.id=? AND p.active=1 AND p.host_hash IS NOT NULL`, id, projectId);
+      ${allProjects} AND unlikely(p.id=?)`, id, projectId);
     check(row, "missing", 404);
     return {
       version: this.db.team().version, member: memberEntry(member),
@@ -319,8 +326,7 @@ class Membership {
     const assigned = query.access === "granted";
     const result = page(this.db, actor, query, {
       kind: "projects", target: ["grants", id, integer(member.revision), assigned], fields: projectFields + ",coalesce(g.bits,0) AS bits",
-      source: `FROM projects p ${assigned ? "JOIN" : "LEFT JOIN"} grants g ON g.member=? AND g.project=p.id
-        WHERE p.active=1 AND p.host_hash IS NOT NULL` + (assigned && !member.active ? " AND 0" : "") + filter.sql,
+      source: (assigned ? assignedProjects : allProjects) + (assigned && !member.active ? " AND 0" : "") + filter.sql,
       args: [id, ...filter.args],
     });
     return {
@@ -352,8 +358,8 @@ class Membership {
     const row = this.db.one(`SELECT ${deviceFields},coalesce(mine.bits,0) AS bits,
       (SELECT version FROM audit WHERE target=p.id AND action IN ('register_project','renew_registration','reset_host')
         ORDER BY seq DESC LIMIT 1) AS issued
-      ${deviceSource} LEFT JOIN grants mine ON mine.project=p.id AND mine.member=?
-      WHERE p.id=? AND p.active=1`, actor.id, projectId);
+      ${deviceSource} LEFT JOIN grants mine INDEXED BY project_grants ON mine.project=p.id AND mine.member=?
+      WHERE unlikely(p.id=?) AND p.active=1`, actor.id, projectId);
     check(row, "missing", 404);
     const asOf = Date.now();
     const project = deviceEntry(row, asOf);
@@ -375,7 +381,7 @@ class Membership {
     const result = page(this.db, actor, query, {
       kind: "members", target: [projectId, integer(project.revision)],
       fields: "m.id,m.name,m.role,m.revision,m.created,g.bits",
-      source: `FROM grants g JOIN members m ON m.id=g.member
+      source: `FROM grants g INDEXED BY project_grants JOIN members m ON m.id=g.member
         WHERE g.project=? AND (g.bits&1)=1 AND m.active=1 AND m.key_hash IS NOT NULL` + filter.sql,
       args: [projectId, ...filter.args],
     });

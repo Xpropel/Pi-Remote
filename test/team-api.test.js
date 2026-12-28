@@ -738,13 +738,60 @@ test("a paginated home list counts matching projects and all review requests in 
       const thread = store.start(owner, project.id, { projectRevision: 1, title: "Review", operationId: randomUUID() });
       const submit = () => store.submit(owner, thread.id, { projectRevision: 1, operationId: randomUUID(), message: "Private" });
       submit();
-      if (!i) submit();
+      if (!i) {
+        submit();
+        // Statistics from a one-person installation survive directory growth.
+        db.db.exec("ANALYZE");
+      }
     }
     const ticket = store.invite(owner, { proof: setup.first.key, operationId: randomUUID(), name: "Reviewer", initialGrants });
     const { key } = store.join({ name: ticket.name, code: ticket.code });
     const reviewer = store.session(store.login({ key }).session);
-    db.db.exec("ANALYZE");
+    const pages = t.mock.method(db, "all");
     const counts = t.mock.method(db, "one");
+    const plan = reader => {
+      const [sql, ...args] = reader.mock.calls.at(-1).arguments;
+      return db.db.prepare("EXPLAIN QUERY PLAN " + sql).all(...args).map(row => row.detail).join("\n");
+    };
+    const byMember = reader => {
+      const steps = plan(reader);
+      assert.match(steps, /SEARCH g .*member=\?/);
+      assert.match(steps, /SEARCH p .*\(id=\?\)/);
+    };
+    const filter = { q: "ÉQUIPE", reviews: "pending" };
+    const page = store.projects(reviewer, filter);
+    assert.equal(page.total, 45);
+    assert.equal(page.reviews, 51);
+    byMember(pages);
+    byMember(counts);
+    const more = store.projects(reviewer, { ...filter, before: page.page.next });
+    assert.equal(more.items.length, 5);
+    assert.equal(more.reviews, 51);
+    assert.deepEqual(store.projects(reviewer, { ...filter, after: more.page.previous }).items, page.items);
+    assert.equal(store.project(reviewer, page.items[0].id).bits, 35);
+    byMember(counts);
+    assert.equal(store.reviewerProjects(reviewer.id).size, 50);
+    byMember(pages);
+    // A pending invitation can have a sparse assignment. It contributes
+    // no reviewer until activation, even when its grant includes approval.
+    const projectId = page.items[0].id;
+    const pending = store.invite(owner, { proof: setup.first.key, operationId: randomUUID(), name: "Pending",
+      initialGrants: { [projectId]: initialGrants[projectId] } });
+    assert.equal(store.reviewerProjects(pending.id).size, 0);
+    const granted = store.grants(owner, pending.id, { access: "granted" });
+    assert.deepEqual(ids(granted.items), [projectId]);
+    byMember(pages);
+    const all = store.grants(owner, pending.id);
+    assert.equal(all.items.length, 40);
+    assert.deepEqual(all.items.filter(p => p.bits), granted.items);
+    assert.match(plan(pages), /SEARCH g .*project=\?.*member=\?/);
+    assert.equal(store.projectMembers(owner, projectId).items.length, 2);
+    assert.match(plan(pages), /SEARCH g .*project=\?/);
+    assert(store.devices(owner).items.every(p => p.reviewers === (initialGrants[p.id].bits === 35 ? 2 : 1)));
+    assert.match(plan(pages), /SEARCH g .*project=\?/);
+    assert.match(plan(pages), /SEARCH m .*\(id=\?\)/);
+
+    db.db.exec("ANALYZE");
     for (const [query, total] of [
       [{}, 52], [{ reviews: "pending" }, 50], [{ q: "ÉQUIPE" }, 45], [{ q: "ÉQUIPE", reviews: "pending" }, 45],
       [{ q: "Bureau", reviews: "pending" }, 5], [{ q: "absent" }, 0],
