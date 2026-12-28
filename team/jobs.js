@@ -219,11 +219,6 @@ function stateOf(value) {
   return value;
 }
 
-/** @param {Row | undefined} row */
-function queueHead(row) {
-  if (row) return { id: label(row.id), seq: integer(row.seq), ready: integer(row.ready) };
-}
-
 class TeamStore extends Projects {
   /**
    * @param {Actor} actor
@@ -560,26 +555,27 @@ class TeamStore extends Projects {
       const affected = missed && collectAffected
         ? this.db.all("SELECT DISTINCT project,member,state " + source, cutoff)
           .map(row => ({ project: label(row.project), member: label(row.member), state: label(row.state) })) : [];
-      if (missed) this.db.run(`UPDATE jobs SET state='missed' WHERE ${missedWhere}`, cutoff);
+      // Early ANALYZE statistics can otherwise select a full history scan
+      // under the write lock even when just one scheduled task expired.
+      if (missed) this.db.run(`UPDATE jobs INDEXED BY due_jobs SET state='missed' WHERE ${missedWhere}`, cutoff);
       return { invitations, missed, affected };
     };
     return this.db.db.isTransaction ? apply() : this.db.write(apply);
   }
 
-  // Read the head of two ordered indexes. ORDER BY coalesce(due,created)
-  // makes SQLite sort every ready task on every poll of an idle worker.
+  // Merge two index-ordered queues in one read. The same sequence key
+  // breaks ties across immediate and scheduled tasks. Leave overdue work
+  // to expiry even if its last audit attempt rolled back.
   /** @param {Host} host */
   candidate(host) {
-    const immediate = queueHead(this.db.one(`SELECT id,created AS ready,seq FROM jobs INDEXED BY immediate_queue
-      WHERE project=? AND state='queued' AND due IS NULL ORDER BY created,seq LIMIT 1`, host.id));
-    // An overdue job awaiting its expiry audit cannot block later work.
     const now = Date.now();
-    const scheduled = queueHead(this.db.one(`SELECT id,due AS ready,seq FROM jobs INDEXED BY job_queue
-      WHERE project=? AND state='queued' AND due BETWEEN ? AND ? ORDER BY due,seq LIMIT 1`, host.id, now - MISSED_AFTER, now));
-    if (!immediate) return scheduled;
-    if (!scheduled) return immediate;
-    return immediate.ready < scheduled.ready ||
-      (immediate.ready === scheduled.ready && immediate.seq < scheduled.seq) ? immediate : scheduled;
+    const row = this.db.one(`SELECT id,created AS ready,seq FROM jobs INDEXED BY immediate_queue
+      WHERE project=? AND state='queued' AND due IS NULL
+      UNION ALL
+      SELECT id,due AS ready,seq FROM jobs INDEXED BY job_queue
+      WHERE project=? AND state='queued' AND due BETWEEN ? AND ?
+      ORDER BY ready,seq LIMIT 1`, host.id, host.id, now - MISSED_AFTER, now);
+    if (row) return { id: label(row.id), seq: integer(row.seq), ready: integer(row.ready) };
   }
 
   // Called synchronously on the host's acknowledgement of an offer. The caller

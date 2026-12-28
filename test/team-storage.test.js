@@ -745,17 +745,33 @@ test("scheduler compares indexed immediate and timed queue heads with a stable s
   const next = () => ({ projectRevision: 1, operationId: randomUUID() });
   const thread = store.start(owner, p.id, { ...next(), title: "Order" });
   const submit = due => store.submit(owner, thread.id, { ...next(), message: "Waiting", due });
-  const timed = submit(Date.now() + 60_000);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const timed = submit(now + 60_000);
+  db.db.exec("ANALYZE");
+  assert.equal(store.candidate(host), undefined);
   const immediate = submit();
   const later = submit();
-  const time = Date.now() - 1000;
+  const time = now - 1000;
   db.run("UPDATE jobs SET created=? WHERE id IN (?,?)", time, immediate.id, later.id);
+  const heads = t.mock.method(db, "one");
   assert.equal(store.candidate(host).id, immediate.id);
   db.run("UPDATE jobs SET due=? WHERE id=?", time, timed.id);
   assert.equal(store.candidate(host).id, timed.id);
   db.run("UPDATE jobs SET due=? WHERE id=?", time + 1, timed.id);
   assert.equal(store.candidate(host).id, immediate.id);
-  db.run("UPDATE jobs SET due=? WHERE id=?", time - 15 * 60_000, timed.id);
+  db.run("UPDATE jobs SET due=? WHERE id=?", now - 15 * 60_000, timed.id);
+  assert.equal(store.candidate(host).id, timed.id);
+  assert.equal(heads.mock.callCount(), 4);
+  const [sql, ...args] = heads.mock.calls.at(-1).arguments;
+  const plan = db.db.prepare("EXPLAIN QUERY PLAN " + sql).all(...args).map(row => row.detail);
+  assert(plan.some(detail => detail.includes("immediate_queue")));
+  assert(plan.some(detail => detail.includes("job_queue")));
+  assert(!plan.some(detail => detail.includes("TEMP B-TREE")));
+  heads.mock.restore();
+  assert.equal(store.expire().missed, 0);
+  now++;
+  assert.equal(store.candidate(host).id, immediate.id);
   const before = store.members(owner).items[0].impact;
   const expired = store.expire();
   assert.equal(expired.missed, 1);
@@ -766,6 +782,36 @@ test("scheduler compares indexed immediate and timed queue heads with a stable s
   assert.equal(store.task(owner, timed.id).state, "missed");
   assert.deepEqual(store.expire(), { invitations: 0, missed: 0, affected: [] });
   assert.deepEqual(store.auditPage(owner).items.filter(row => row.action === "missed").map(row => row.target), [timed.id]);
+});
+
+test("expiry updates only scheduled work when early planner statistics predate a large history", t => {
+  const setup = fixture(t);
+  const db = openTeam(setup.dir);
+  cleanup(t, () => db.close());
+  const store = new TeamStore(db);
+  db.db.exec(`INSERT INTO projects(id,device,name,active,revision,approval)
+      VALUES('one','Desk','Work',1,1,0),('two','Desk','Review',1,1,1);
+    INSERT INTO threads(id,project,title,created,updated)
+      SELECT id,id,name,1,1 FROM projects;
+    INSERT INTO jobs(id,request,fingerprint,member,member_rev,project,project_rev,thread,prompt,created,state)
+      SELECT 'first','first','sample',id,1,'one',1,'one','',1,'done' FROM members;
+    ANALYZE;
+    WITH RECURSIVE rows(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM rows WHERE i<1000)
+      INSERT INTO jobs(id,request,fingerprint,member,member_rev,project,project_rev,thread,prompt,created,state)
+      SELECT 'past'||i,'past'||i,'sample',id,1,'one',1,'one','Prior',1,'failed' FROM rows CROSS JOIN members;
+    INSERT INTO jobs(id,request,fingerprint,member,member_rev,project,project_rev,thread,prompt,created,state,due)
+      SELECT p.id,p.id,'sample',m.id,1,p.id,1,p.id,'Pending',1,iif(p.approval,'approval','queued'),2
+      FROM projects p CROSS JOIN members m;`);
+  const writes = t.mock.method(db, "run");
+  const expired = store.expire();
+  assert.equal(expired.missed, 2);
+  assert.deepEqual(expired.affected.map(row => row.state).sort(), ["approval", "queued"]);
+  const [sql, ...args] = writes.mock.calls.find(call => call.arguments[0].includes("SET state='missed'")).arguments;
+  const plan = db.db.prepare("EXPLAIN QUERY PLAN " + sql).all(...args);
+  assert(plan.some(row => row.detail.includes("SEARCH jobs USING INDEX due_jobs")));
+  assert.equal(db.one("SELECT count(*) AS n FROM jobs WHERE state='failed'").n, 1000);
+  assert.equal(db.one("SELECT count(*) AS n FROM jobs WHERE state='missed'").n, 2);
+  assert.equal(store.expire().missed, 0);
 });
 
 test("restart expires overdue work in SQLite and commits exactly one audit entry per missed request", async t => {
