@@ -221,7 +221,7 @@ function Workspace({ client, signOut, phone }: { client: TeamClient; signOut: ()
                 {pager.search(t("Search projects"))}
                 {pager.controls(home.data?.page, false)}
                 {!home.data ? !home.error && <p>{t("Loading…")}</p> : home.data.items.length ? (
-                  <div className="pt-card">
+                  <div className="pt-card" {...pager.results(t("Shared projects"))}>
                     {home.data.items.map(p => (
                       <button key={p.id} className="pt-item" data-list-row={p.id} onClick={event => {
                         rememberProject(event.currentTarget, event.detail === 0)

@@ -10,7 +10,9 @@ type Position = { before: string } | { after: string }
 export type ListPlace = {
   page: string; top: number; keyboard: boolean; rows: { id: string; offset: number }[]
 }
-export function useListReturn(page: string, ready: boolean, retainedRef?: RefObject<ListPlace | null>) {
+// A list that stays mounted can also pass the loaded page as its readiness
+// signal so the same restoration runs after a background reorder.
+export function useListReturn(page: string, ready: boolean | { items: unknown[] } | undefined, retainedRef?: RefObject<ListPlace | null>) {
   const frame = useRef<HTMLElement>(null)
   const localRef = useRef<ListPlace | null>(null)
   const placeRef = retainedRef ?? localRef
@@ -34,6 +36,29 @@ export function useListReturn(page: string, ready: boolean, retainedRef?: RefObj
         ? [{ id: row.dataset.listRow, offset: row.getBoundingClientRect().top - top }] : [])
     placeRef.current = { page, top: root.scrollTop, keyboard, rows }
   }
+  // If another session moves to the top, reuse the same three-row snapshot
+  // as phone navigation. A refresh of the leading session needs no layout.
+  function beforeRefresh(nextFirst?: string) {
+    const root = frame.current
+    if (!root || placeRef.current || !nextFirst) return
+    const first = root.querySelector<HTMLButtonElement>("button[data-list-row]")
+    if (!first || first.dataset.listRow === nextFirst || !root.scrollTop) return
+    const area = root.getBoundingClientRect()
+    const active = root.ownerDocument.activeElement
+    if (active instanceof HTMLButtonElement && root.contains(active) && active.matches("[data-list-row]:focus-visible")) {
+      const box = active.getBoundingClientRect()
+      if (box.top >= area.top && box.bottom <= area.bottom) return remember(active, true)
+    }
+    if (first.getBoundingClientRect().top >= area.top) return
+    const at = (y: number) => root.ownerDocument.elementFromPoint(area.left + area.width / 2, y)
+      ?.closest<HTMLButtonElement>("button[data-list-row]")
+    const center = area.top + area.height / 2
+    // The center can land in the narrow gap between two rows.
+    const row = at(center) ?? at(center + first.offsetHeight / 2)
+    if (!row || !root.contains(row)) return
+    const stable = row.dataset.listRow === nextFirst ? row.nextElementSibling ?? row.previousElementSibling : row
+    if (stable instanceof HTMLButtonElement) remember(stable, false)
+  }
   useLayoutEffect(() => {
     const root = frame.current
     const saved = placeRef.current
@@ -50,10 +75,11 @@ export function useListReturn(page: string, ready: boolean, retainedRef?: RefObj
     const first = matches[0]
     const nearest = matches.find(row => Math.abs(row.y - saved.top) < root.clientHeight)
     const target = saved.keyboard ? first : nearest ?? first
-    root.scrollTop = target?.y ?? saved.top
-    if (saved.keyboard) target?.node.focus({ preventScroll: true })
+    const nextTop = target?.y ?? saved.top
+    if (Math.abs(root.scrollTop - nextTop) >= 1) root.scrollTop = nextTop
+    if (saved.keyboard && target && target.node !== root.ownerDocument.activeElement) target.node.focus({ preventScroll: true })
   }, [page, ready, placeRef])
-  return { frame, remember }
+  return { frame, remember, beforeRefresh }
 }
 
 // Keep the source page as a fallback if the last visible row disappears.
@@ -63,10 +89,31 @@ export function usePager() {
   const [filter, setFilter] = useState("")
   const [resetId, setResetId] = useState(0)
   const position = pages.at(-1)
+  const list = useRef<HTMLDivElement>(null)
+  const pending = useRef<{ page: Position; keyboard: boolean } | null>(null)
+  useLayoutEffect(() => {
+    const move = pending.current
+    if (!move) return
+    if (move.page !== position) { pending.current = null; return }
+    const root = list.current
+    if (!root?.firstElementChild) return
+    pending.current = null
+    // A delayed page must not take focus from a filter or another view.
+    const doc = root.ownerDocument
+    if (doc.activeElement !== doc.body) return
+    // Land before the first control. Holding Enter must not open a project
+    // or a member editor just because a page button disappeared.
+    if (move.keyboard) root.focus({ preventScroll: true })
+    root.firstElementChild.scrollIntoView({ block: "nearest" })
+  })
   const commit = useCallback((value: string) => { setPages([]); setFilter(value) }, [])
   const reset = () => { commit(""); setResetId(id => id + 1) }
-  const visit = (next: Position) => setPages(old => [...old.slice(-1), next])
+  const visit = (next: Position, keyboard: boolean) => {
+    if (list.current) pending.current = { page: next, keyboard }
+    setPages(old => [...old.slice(-1), next])
+  }
   return {
+    results: (label: string) => ({ ref: list, tabIndex: -1, role: "group", "aria-label": label, "data-paged-list": "" }),
     query: { ...position, ...(filter ? { q: filter } : {}) },
     filter, position, reset, first: () => setPages([]),
     received: (result: { items: unknown[] }) => {
@@ -75,10 +122,10 @@ export function usePager() {
     search: (label: string) => <SearchField key={resetId} label={label} filter={filter} commit={commit} />,
     controls: (page?: Page, chronological = true) => (page?.previous || page?.next) ? (
       <div className="pt-pager">
-        {page.previous && <button type="button" className="pt-link" onClick={() => visit({ after: page.previous! })}>
+        {page.previous && <button type="button" className="pt-link" onClick={event => visit({ after: page.previous! }, event.detail === 0)}>
           {chronological ? t("Newer") : t("Previous page")}
         </button>}
-        {page.next && <button type="button" className="pt-link" onClick={() => visit({ before: page.next! })}>
+        {page.next && <button type="button" className="pt-link" onClick={event => visit({ before: page.next! }, event.detail === 0)}>
           {chronological ? t("Older") : t("Next page")}
         </button>}
       </div>

@@ -76,8 +76,11 @@ export function ProjectView({ client, project, channel, phone, thread, select, f
   const showSidebar = !phone || !thread
   const sessions = client.drafts.directory(client.resource("threads", { projectId }, pager.query), !pager.position && !pager.filter)
   const { data, error } = useTeamData(client, sessions,
-    channel.threads, { onData: pager.received, paused: !channel.connected || !showSidebar || (phone && inbox) })
-  const { frame: sidebarRef, remember: rememberSession } = useListReturn(JSON.stringify(pager.query), showSidebar && !!data)
+    channel.threads, { onData: page => {
+      beforeRefresh(page.items[0]?.id)
+      pager.received(page)
+    }, paused: !channel.connected || !showSidebar || (phone && inbox) })
+  const { frame: sidebarRef, remember: rememberSession, beforeRefresh } = useListReturn(JSON.stringify(pager.query), showSidebar && data)
   const summary = useTeamData(client, client.resource("summary", { projectId }), channel.tasks, { paused: !channel.connected })
   const taskError = summary.error
   const [panel, show] = useState<"create" | "work" | "usage" | FilePanel | undefined>(inbox ? "work" : undefined)
@@ -192,13 +195,17 @@ export function ProjectView({ client, project, channel, phone, thread, select, f
               {error && <button className="pt-link" onClick={channel.refresh}>{error} · {t("Retry")}</button>}
               {!data && !error && <p>{t("Loading…")}</p>}
               {data && !data.items.length && !pager.position && <p>{pager.filter ? t("No matching results") : t("No sessions yet")}</p>}
-              {data?.items.map(item => (
-                <SessionRow key={item.id} client={client} project={project} item={item} current={item.id === thread?.id}
-                  open={event => {
-                    if (phone) rememberSession(event.currentTarget, event.detail === 0)
-                    select(item)
-                  }} />
-              ))}
+              {!!data?.items.length && (
+                <div className="pt-stack compact" {...pager.results(t("Sessions"))}>
+                  {data.items.map(item => (
+                    <SessionRow key={item.id} client={client} project={project} item={item} current={item.id === thread?.id}
+                      open={event => {
+                        if (phone) rememberSession(event.currentTarget, event.detail === 0)
+                        select(item)
+                      }} />
+                  ))}
+                </div>
+              )}
             </div>
             {!!files.length && (
               <div className="pt-stack compact">

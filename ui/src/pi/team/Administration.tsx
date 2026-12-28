@@ -111,7 +111,7 @@ export function Administration({ client, self, channel, setup, openProject, veri
             {people.search(t("Search members"))}
             {people.controls(members.data?.page)}
             {members.data?.items.length === 0 && <p>{t("No matching results")}</p>}
-            <div className="pt-card">
+            <div className="pt-card" {...people.results(t("Members"))}>
               {members.data?.items.map(m => (
                 <div className="pt-admin-item" key={m.id}>
                   <button className="pt-item" disabled={checking} onClick={() => open({ type: "edit", member: m })}>
@@ -135,7 +135,7 @@ export function Administration({ client, self, channel, setup, openProject, veri
             <p>{t("Register one project per device workspace. The owner must confirm enrollment on that device.")}</p>
             {projects.search(t("Search projects"))}
             {projects.controls(devices.data?.page, false)}
-            <div className="pt-card">
+            <div className="pt-card" {...projects.results(t("Projects"))}>
               {devices.data?.items.length === 0 && <p className="pt-empty">{projects.filter ? t("No matching results") : t("No registered projects")}</p>}
               {devices.data?.items.map(project => (
                 <div className="pt-admin-item pt-project-entry" key={project.id}>

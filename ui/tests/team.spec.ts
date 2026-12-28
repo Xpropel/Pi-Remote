@@ -1210,6 +1210,53 @@ test("opening a task section reads only its prompt previews and keeps the other 
 })
 
 
+test("other session activity preserves the visible sidebar while keyboard focus follows a promoted session", async ({ page }) => {
+  const f = await setup()
+  const project = await f.project("Board")
+  const worker = await f.connect(project.key, true)
+  const sessions: { id: string }[] = []
+  for (let n = 0; n < 48; n++) sessions.push(await f.owner.start(project.id, { title: "Issue " + n }))
+  await page.setViewportSize({ width: 1120, height: 628 })
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await page.getByRole("button", { name: /Workspace/ }).click()
+  const side = page.locator(".pt-side")
+  const first = side.locator("[data-list-row]").first()
+  const answer = async (index: number) => {
+    const job = await f.owner.submit(sessions[index].id, { message: "Review " + index })
+    await worker.wait("offer")
+    worker.send({ type: "claim", taskId: job.id })
+    await worker.wait("run")
+    worker.send({ type: "result", state: "done", taskId: job.id, text: "New reply " + index })
+    await expect(first).toHaveAttribute("aria-label", "Issue " + index)
+  }
+  await button(page, "Issue 9").click()
+  const draft = field(page, "Message")
+  await draft.fill("Draft on another session")
+  const reading = button(page, "Issue 28")
+  await reading.evaluate(el => el.scrollIntoView({ block: "center" }))
+  const top = (await reading.boundingBox())!.y
+  await answer(9)
+  await expect(page.getByText("New reply 9", { exact: true })).toBeVisible()
+  for (let i = 0; i < 7; i++) await f.owner.start(project.id, { title: "New arrival " + i })
+  await expect(first).toHaveAttribute("aria-label", "New arrival 6")
+  await expect(reading).toBeInViewport({ ratio: 1 })
+  expect(Math.abs((await reading.boundingBox())!.y - top)).toBeLessThan(3)
+  await expect(draft).toBeFocused()
+  await expect(draft).toHaveValue("Draft on another session")
+
+  await button(page, "Issue 29").focus()
+  await page.keyboard.press("Tab")
+  await expect(reading).toBeFocused()
+  await answer(28)
+  await expect(reading).toBeFocused()
+  await expect(reading).toBeInViewport({ ratio: 1 })
+  await side.evaluate(el => { el.scrollTop = 0 })
+  await f.owner.start(project.id, { title: "Latest arrival" })
+  await expect(first).toHaveAttribute("aria-label", "Latest arrival")
+  expect(await side.evaluate(el => el.scrollTop)).toBe(0)
+})
+
 test("paging the session sidebar keeps separate drafts when new sessions arrive", async ({ page }) => {
   const f = await setup()
   const project = await f.project("Desktop")
@@ -1567,6 +1614,63 @@ test("a slow transcript coalesces live updates and preserves the earlier history
   await button(page, "Earlier messages").click()
   await expect(rows).toHaveCount(62)
   await expect(rows).toContainText(Array.from({ length: 31 }, (_, i) => ["Question " + (i + 1), "Answer " + (i + 1)]).flat())
+})
+
+test("paging short phone directories reveals the first row without activating it or stealing a new search", async ({ browser }) => {
+  const f = await setup()
+  const desk = await f.project("Device 000")
+  for (let i = 1; i < 43; i++) await f.project("Device " + String(i).padStart(3, "0"))
+  for (let i = 0; i < 43; i++) await f.owner.start(desk.id, { title: "Session " + i })
+  for (let i = 0; i < 42; i++) await f.owner.invite("Reader " + i)
+  const page = await browser.newPage({ viewport: { width: 320, height: 320 }, hasTouch: true, isMobile: true, serviceWorkers: "block" })
+  after.push(() => page.close())
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  const row = (name: RegExp) => page.getByRole("button", { name })
+  const keyboardPage = async (control: string, label: string, first: ReturnType<typeof row>) => {
+    const turn = button(page, control)
+    await expect(turn).toBeVisible()
+    expect((await turn.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+    await turn.press("Enter")
+    const list = page.getByRole("group", { name: label, exact: true })
+    await expect(list).toBeFocused()
+    await expect(first).toBeInViewport({ ratio: 1 })
+    await page.keyboard.press("Enter")
+    await expect(list).toBeFocused()
+    await page.keyboard.press("Tab")
+    await expect(first).toBeFocused()
+  }
+  await keyboardPage("Next page", "Shared projects", row(/Device 040/))
+  await button(page, "Previous page").tap()
+  const project = row(/Device 000/)
+  await expect(project).toBeInViewport({ ratio: 1 })
+  await project.tap()
+  await keyboardPage("Older", "Sessions", button(page, "Session 2"))
+  await button(page, "Newer").tap()
+  await expect(button(page, "Session 42")).toBeInViewport({ ratio: 1 })
+  await button(page, "Back").tap()
+  await button(page, "Manage members").tap()
+  await keyboardPage("Older", "Members", row(/^Reader 1\b/))
+  await button(page, "Newer").tap()
+  await expect(button(page, "Older")).toBeVisible()
+  const release = Promise.withResolvers<void>()
+  await page.route(url => url.pathname.endsWith("/admin/members") && url.searchParams.has("before"), async route => {
+    await release.promise
+    await route.continue()
+  }, { times: 1 })
+  const filter = field(page, "Search members")
+  try {
+    await button(page, "Older").press("Enter")
+    await expect(page.locator(".pt-admin").getByText("Loading…", { exact: true })).toBeVisible()
+    await filter.tap()
+  } finally {
+    release.resolve()
+  }
+  await expect(button(page, "Newer")).toBeVisible()
+  await expect(filter).toBeFocused()
+  await expect(filter).toBeInViewport()
+  await button(page, "Projects").tap()
+  await keyboardPage("Next page", "Projects", row(/Device 040/))
 })
 
 test("a phone administrator filters directories and edits grants across pages without overwriting unseen rights", async ({ page }) => {
