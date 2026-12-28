@@ -32,6 +32,8 @@ async function connect(page: Page, surface: Surface, privacyMode: boolean) {
         ["requestPermission", "update", "clear", "getStatus", "runDemo"].map(name => ({ name, rtype: "promise" })) }],
       async nativePromise(plugin: string, method: string, input: Record<string, unknown> = {}) {
         if (plugin !== "PiLiveUpdate") return {}
+        const read = (window as Window & { readLiveStatus?: () => Promise<object> }).readLiveStatus
+        if (method === "getStatus" && read) return read()
         if (method === "runDemo" && (window as Window & { rejectPreview?: boolean }).rejectPreview) {
           return { ok: false, reason: "service_unavailable" }
         }
@@ -215,6 +217,64 @@ async function detailsControl(page: Page) {
   await page.getByRole("button", { name: "Settings", exact: true }).click()
   await page.getByRole("button", { name: "Notifications", exact: true }).click()
   return page.getByRole("switch", { name: "Show details on the lock screen" })
+}
+
+test("returning from Android settings ignores a late status and reads once per visible frame", async ({ page }) => {
+  await begin(page, "android")
+  await page.evaluate(() => {
+    let pending: (() => void) | undefined, reads = 0
+    const state = { supported: true, notificationGranted: true, canPostPromoted: true, ignoringBatteryOptimizations: true }
+    Object.assign(window, {
+      readLiveStatus() {
+        reads++
+        if (reads === 1) return new Promise(resolve => {
+          pending = () => resolve({ ...state, notificationGranted: false, ignoringBatteryOptimizations: false })
+        })
+        return Promise.resolve(state)
+      },
+      releaseOldStatus() { pending?.() },
+      statusReads() { return reads },
+    })
+  })
+  const count = () => page.evaluate(() => (window as Window & { statusReads: () => number }).statusReads())
+  await detailsControl(page)
+  await expect.poll(count).toBe(1)
+  await page.evaluate(() => {
+    for (const hidden of [true, false]) {
+      Object.defineProperty(document, "hidden", { configurable: true, value: hidden })
+      document.dispatchEvent(new Event("visibilitychange"))
+      window.dispatchEvent(new Event("focus"))
+    }
+  })
+  const ready = page.getByText("Ready · Live Updates active", { exact: true })
+  await expect(ready).toBeVisible()
+  await page.evaluate(async () => {
+    ;(window as Window & { releaseOldStatus: () => void }).releaseOldStatus()
+    await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+  })
+  await expect(ready).toBeVisible({ timeout: 1500 })
+  await expect(page.getByText("Exempt for this app", { exact: true })).toBeVisible()
+  expect(await count()).toBe(2)
+})
+
+for (const platform of ["android", "ios"] as const) {
+  test(platform + " system permission can be checked again after the native status read fails", async ({ page }) => {
+    await begin(page, platform)
+    await page.evaluate(() => {
+      let failed = false
+      Object.assign(window, { async readLiveStatus() {
+        if (!failed) { failed = true; throw new Error("status unavailable") }
+        return { notificationGranted: true, supported: true, canPostPromoted: true }
+      } })
+    })
+    await detailsControl(page)
+    const retry = page.getByRole("button", { name: "Retry", exact: true })
+    await expect(retry).toBeVisible({ timeout: 2000 })
+    await expect(page.getByText("Unavailable", { exact: true })).toBeVisible()
+    await retry.click()
+    await expect(retry).toHaveCount(0)
+    await expect(page.getByText(platform === "android" ? "Ready · Live Updates active" : "Ready · Dynamic Island active")).toBeVisible()
+  })
 }
 
 test("an Android preview recovers after rejection and releases the button when real work resumes", async ({ page }) => {
