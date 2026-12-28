@@ -3988,6 +3988,7 @@ export const ZH_CN: Record<string, string> = {
   "The computer may have saved this change. Check the refreshed list before trying again.": "电脑可能已保存此更改。请核对刷新后的列表再决定是否重试。",
   "Choose a different name. Dashes and underscores count as the same character.": "请换个名称。连字符和下划线视为同一字符。",
   "Remove existing credentials on the computer before changing this connection.": "请先在电脑上移除现有凭据，再更改此连接。",
+  "These settings are too large to save remotely. Edit settings.json on the computer.": "这些设置的数据量过大，无法远程保存。请在电脑上编辑 settings.json。",
   "This change is too large.": "此次更改的数据量过大。",
   "Could not verify the MCP configuration. Check the computer and try again.": "无法验证 MCP 配置。请检查电脑后重试。",
   "Enter a unique name for each variable or header.": "请为每个变量或请求头填写不同的名称。",

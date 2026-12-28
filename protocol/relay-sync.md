@@ -255,6 +255,20 @@ The following table describes an ordinary request without the lookup flag.
 - `auth_result.prefs` is the current snapshot (`null` when no record exists). Connections that do not declare `prefs.sync` never receive
   `prefs_changed`, and `auth_result` omits `prefs`.
 
+### Device and workspace model settings
+
+`profile.update` replaces an entire `enabledModels` list or `modelThinkingLevels` map at the
+reviewed profile revision. To hide one model when no list exists, the viewer reads all
+available choices across providers at a single catalog revision. Later edits use the saved
+selection. A search result or a visible page alone cannot supply the initial list.
+
+Each selection accepts up to 4,096 entries. A qualified key can contain 120 provider
+characters, a slash and 160 model ID characters. A single `models.import` still accepts
+at most 200 models. The negotiated UTF-8 frame limit applies to the complete request,
+including its envelope. If a selection exceeds either limit, edit `settings.json` on
+the computer. The viewer never sends a truncated selection. The computer preserves an
+unrecognized selection when editing unrelated fields and declines to replace it remotely.
+
 ## 5. Usage and storage
 
 `usage.get` uses a viewer query ID. The relay assigns a separate `requestId` to each computer scan. The relay can share a single computer scan across viewers. The last cancellation withdraws the underlying read, and an obsolete response cannot populate the current cache. See [the activity contract](usage-activity.md).

@@ -2,7 +2,7 @@ import { memo, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, t
 import { ChevronDown, ChevronRight, Plus, RefreshCw, Search } from "lucide-react"
 import { ProviderIcon } from "@/components/pi/composer/ProviderIcon"
 import { getLanguage, t, tpl } from "../../../i18n/index.ts"
-import type { CatalogModel, ModelsData, ProviderInfo } from "../../../relay/data/contract.generated.ts"
+import { DATA_LIMITS, type CatalogModel, type ModelsData, type ProviderInfo } from "../../../relay/data/contract.generated.ts"
 import type { CatalogEdit } from "../../../relay/data/computerModels.ts"
 import { errorCode } from "../../../relay/devices.ts"
 import { useCommittedCallback } from "../../hooks/useCommittedCallback.ts"
@@ -13,7 +13,7 @@ import { importedModels, keySourceLabel, modelEdit, modelError, modelForm, provi
 import { catalogModelSpecsOf } from "./modelContextOptions.ts"
 import { MODEL_THINKING_LEVELS, toggledEnabledModelsOf } from "./modelData.ts"
 import { profileRestarts } from "./profileRestarts.ts"
-import { defaultModelPatch, enabledModelsPatch, modelThinkingLevelsPatch, settingsTargetOf } from "./settingsWrite.ts"
+import { defaultModelPatch, enabledModelsPatch, modelThinkingLevelsPatch, settingsSizeErrorText, settingsTargetOf } from "./settingsWrite.ts"
 import type { SettingsWriter } from "./settingsWriteHooks.ts"
 import { useComputerModels, useModelPage, useProviderPage, type CatalogSource } from "./useComputerModels.ts"
 import "./model.css"
@@ -296,7 +296,10 @@ function ProviderDetail({ source, revision, provider, data, canEdit, open, write
     const next = { ...thinking }
     if (value) next[key] = value
     else delete next[key]
-    void writer.save("modelThinkingLevels", modelThinkingLevelsPatch(next))
+    const patch = modelThinkingLevelsPatch(next)
+    if (!patch) return setError(settingsSizeErrorText())
+    setError("")
+    void writer.save("modelThinkingLevels", patch)
   })
   const select = useCommittedCallback(async (key: string, on: boolean) => {
     if (request.current || !writer.canWrite) return
@@ -309,15 +312,21 @@ function ProviderDetail({ source, revision, provider, data, canEdit, open, write
       if (!baseline) {
         // A provider page is not an allow-list. Fetch all available keys
         // once, on the first edit, to preserve other providers and pages.
-        const all = await source.client.available(source.target.deviceId, { signal: controller.signal })
+        const all = await source.client.available(source.target.deviceId, {
+          signal: controller.signal, maxChoices: DATA_LIMITS.modelSelection + (on ? 0 : 1),
+        })
         if (all.revision !== revision) throw new Error(t("The model catalog changed. Refresh before continuing."))
         baseline = all.available.map(item => item.provider + "/" + item.id)
       }
       if (controller.signal.aborted) return
       const next = toggledEnabledModelsOf([], baseline, key, on)
-      await writer.save("enabledModels", enabledModelsPatch(next))
+      const patch = enabledModelsPatch(next)
+      if (!patch) return setError(settingsSizeErrorText())
+      await writer.save("enabledModels", patch)
     } catch (reason) {
-      if (!controller.signal.aborted) setError(modelError(reason))
+      if (!controller.signal.aborted) {
+        setError(errorCode(reason) === "payload_too_large" ? settingsSizeErrorText() : modelError(reason))
+      }
     } finally {
       request.current = null
       if (!controller.signal.aborted) setPending(false)

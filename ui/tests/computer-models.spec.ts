@@ -11,10 +11,11 @@ async function android(page: Page) {
   })
 }
 
-async function setup(page: Page, phone: boolean) {
+async function setup(page: Page, phone: boolean, size = 81, prefix = "model-") {
   let root = ""
   const local = { baseUrl: "http://127.0.0.1:31000/v1", api: "openai-completions" }
-  const names = Array.from({ length: 81 }, (_, index) => "model-" + String(index).padStart(2, "0"))
+  const width = String(size - 1).length
+  const names = Array.from({ length: size }, (_, index) => prefix + String(index).padStart(width, "0"))
   const saved = randomUUID()
   const host = await notebook(page, phone, false, folder => {
     root = folder
@@ -49,6 +50,67 @@ async function setup(page: Page, phone: boolean) {
     throw error
   }
 }
+
+test("a catalog with more than two hundred models can hide one choice without dropping later providers", async ({ page }) => {
+  const host = await setup(page, false, 302)
+  try {
+    const local = host.body.locator('[data-settings-provider="local"]')
+    await local.locator("button[aria-expanded]").click()
+    const toggle = local.getByRole("switch", { name: "Enable model-001", exact: true })
+    await expect(toggle).toBeChecked()
+    await toggle.click()
+    await expect.poll(() => host.profile().enabledModels?.length).toBe(host.names.length)
+    const choices = [...host.names.map(id => "local/" + id), "second/other"]
+    expect(host.profile().enabledModels.slice().sort()).toEqual(choices.filter(id => id !== "local/model-001").sort())
+    await expect(toggle).not.toBeChecked()
+    await expect(toggle).toBeEnabled()
+    const reads = host.count("models.list")
+    await toggle.click()
+    await expect.poll(() => host.profile().enabledModels?.length).toBe(choices.length)
+    expect(host.profile().enabledModels.slice().sort()).toEqual(choices.sort())
+    await expect(toggle).toBeChecked()
+    expect(host.count("models.list")).toBe(reads)
+    expect(host.count("profile.update")).toBe(2)
+    expect(host.count("models.discover")).toBe(0)
+  } finally { await host.close() }
+})
+
+test("an oversized model selection leaves local settings unchanged and stops after the first choice page", async ({ page }) => {
+  const host = await setup(page, true, 4097)
+  try {
+    const local = host.body.locator('[data-settings-provider="local"]')
+    await local.locator("button[aria-expanded]").click()
+    const toggle = local.getByRole("switch", { name: "Enable model-0001", exact: true })
+    await toggle.click()
+    await expect(local.getByRole("alert")).toContainText("Edit settings.json on the computer.")
+    await expect(toggle).toBeChecked()
+    await expect(toggle).toBeEnabled()
+    expect(host.profile()).toEqual({ defaultProvider: "local", defaultModel: "model-0000" })
+    expect(host.count("models.list")).toBe(2)
+    expect(host.count("profile.update")).toBe(0)
+    expect(host.count("models.discover")).toBe(0)
+  } finally { await host.close() }
+})
+
+test("the negotiated byte limit also protects a shorter list with long multilingual model IDs", async ({ page }) => {
+  const host = await setup(page, false, 700, "模型".repeat(65))
+  try {
+    const local = host.body.locator('[data-settings-provider="local"]')
+    await local.locator("button[aria-expanded]").click()
+    const toggle = local.getByRole("switch", { name: "Enable " + host.names[1], exact: true })
+    await toggle.click()
+    await expect(page.getByText(/These settings are too large to save remotely/).first()).toBeVisible()
+    await expect(toggle).toBeChecked()
+    await expect(toggle).toBeEnabled()
+    expect(host.profile()).toEqual({ defaultProvider: "local", defaultModel: host.names[0] })
+    expect(host.count("profile.update")).toBe(0)
+    // The connection stays open. An unrelated edit still works.
+    await local.getByRole("combobox", { name: "Thinking level for " + host.names[1] }).selectOption("high")
+    await expect.poll(() => host.profile().modelThinkingLevels).toEqual({ ["local/" + host.names[1]]: "high" })
+    expect(host.count("profile.update")).toBe(1)
+    expect(host.count("models.discover")).toBe(0)
+  } finally { await host.close() }
+})
 
 for (const phone of [false, true]) {
   const screen = phone ? "phone" : "desktop"

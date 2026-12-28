@@ -3988,6 +3988,7 @@ export const FR: Record<string, string> = {
   "The computer may have saved this change. Check the refreshed list before trying again.": "L’ordinateur a peut-être enregistré cette modification. Vérifiez la liste actualisée avant de réessayer.",
   "Choose a different name. Dashes and underscores count as the same character.": "Choisissez un autre nom. Les tirets et les traits de soulignement sont considérés comme identiques.",
   "Remove existing credentials on the computer before changing this connection.": "Supprimez les identifiants existants sur l’ordinateur avant de modifier cette connexion.",
+  "These settings are too large to save remotely. Edit settings.json on the computer.": "Ces paramètres sont trop volumineux pour être enregistrés à distance. Modifiez settings.json sur l’ordinateur.",
   "This change is too large.": "Cette modification est trop volumineuse.",
   "Could not verify the MCP configuration. Check the computer and try again.": "Impossible de vérifier la configuration MCP. Vérifiez l’ordinateur et réessayez.",
   "Enter a unique name for each variable or header.": "Saisissez un nom unique pour chaque variable ou en-tête.",

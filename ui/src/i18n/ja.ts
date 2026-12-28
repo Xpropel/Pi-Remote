@@ -3988,6 +3988,7 @@ export const JA: Record<string, string> = {
   "The computer may have saved this change. Check the refreshed list before trying again.": "コンピューターに変更が保存されている可能性があります。再試行する前に更新後の一覧を確認してください。",
   "Choose a different name. Dashes and underscores count as the same character.": "別の名前を選んでください。ハイフンとアンダースコアは同じ文字として扱われます。",
   "Remove existing credentials on the computer before changing this connection.": "この接続を変更する前に、コンピューターで既存の認証情報を削除してください。",
+  "These settings are too large to save remotely. Edit settings.json on the computer.": "設定のデータ量が大きすぎるためリモートで保存できません。コンピューター上で settings.json を編集してください。",
   "This change is too large.": "変更内容が大きすぎます。",
   "Could not verify the MCP configuration. Check the computer and try again.": "MCP 設定を確認できませんでした。コンピューターを確認してから再試行してください。",
   "Enter a unique name for each variable or header.": "変数とヘッダーにはそれぞれ重複しない名前を入力してください。",

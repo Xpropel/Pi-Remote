@@ -8460,22 +8460,28 @@
         "max"
       ]
     },
+    "ModelSelector": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 281,
+      "pattern": "^(?!(?:__proto__|constructor|prototype)$)(?!.*[\\x00-\\x1f\\x7f])\\S(?:.*\\S)?$"
+    },
     "ModelList": {
       "type": "array",
       "items": {
-        "$ref": "#/$defs/ProfileKey"
+        "$ref": "#/$defs/ModelSelector"
       },
-      "maxItems": 200
+      "maxItems": 4096
     },
     "ModelLevels": {
       "type": "object",
       "propertyNames": {
-        "$ref": "#/$defs/ProfileKey"
+        "$ref": "#/$defs/ModelSelector"
       },
       "additionalProperties": {
         "$ref": "#/$defs/ThinkingLevel"
       },
-      "maxProperties": 200
+      "maxProperties": 4096
     },
     "ResourceList": {
       "type": "array",

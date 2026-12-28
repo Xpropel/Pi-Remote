@@ -80,6 +80,9 @@ export const DATA_LIMITS = {
   page: 200, changes: 100, search: 40, searchChars: 100, check: 200,
   mcpPage: 100, mcpBytes: 131072, mcpEditBytes: 92160,
   modelImport: 200, modelPage: 100, modelBytes: 262144,
+  // A saved selection spans multiple pages and providers. One qualified
+  // selector can include the longest provider, a slash and the longest ID.
+  modelSelection: 4096, modelSelectorChars: 120 + 1 + 160,
   requestId: 64, usageDays: 400, models: 8,
   minCatalogCheck: 256, catalogReplacements: 64, patchBytes: 98304, batchRows: 16384, batchParts: 128, removals: 200,
   inventoryRows: 262144, inventoryParts: 16384, sourceOverrides: 1024,
@@ -416,8 +419,9 @@ const profileTarget = { deviceId: sessionId, workspace: optional(workspace) }
 const profileKey = named("ProfileKey", text(1, 200, safeLabel))
 const thinking = named("ThinkingLevel", choices("off", "minimal", "low", "medium", "high", "xhigh", "max"))
 const delivery = choices("one-at-a-time", "all")
-const modelList = named("ModelList", list(profileKey, 200))
-const levels = named("ModelLevels", dictionary(profileKey, thinking, 200))
+const modelSelector = named("ModelSelector", text(1, DATA_LIMITS.modelSelectorChars, safeLabel))
+const modelList = named("ModelList", list(modelSelector, DATA_LIMITS.modelSelection))
+const levels = named("ModelLevels", dictionary(modelSelector, thinking, DATA_LIMITS.modelSelection))
 const resource = text(1, 500, safeLabel)
 const resources = named("ResourceList", list(resource, 200))
 const packages = named("Packages", list(oneOf(resource, object({

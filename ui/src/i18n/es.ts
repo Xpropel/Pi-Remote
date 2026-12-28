@@ -3988,6 +3988,7 @@ export const ES: Record<string, string> = {
   "The computer may have saved this change. Check the refreshed list before trying again.": "Puede que el equipo haya guardado el cambio. Revisa la lista actualizada antes de volver a intentarlo.",
   "Choose a different name. Dashes and underscores count as the same character.": "Elige otro nombre. Los guiones y los guiones bajos se consideran el mismo carácter.",
   "Remove existing credentials on the computer before changing this connection.": "Elimina las credenciales existentes en el equipo antes de cambiar esta conexión.",
+  "These settings are too large to save remotely. Edit settings.json on the computer.": "La configuración es demasiado grande para guardarla a distancia. Edita settings.json en el equipo.",
   "This change is too large.": "El cambio es demasiado grande.",
   "Could not verify the MCP configuration. Check the computer and try again.": "No se pudo verificar la configuración de MCP. Comprueba el equipo y vuelve a intentarlo.",
   "Enter a unique name for each variable or header.": "Escribe un nombre único para cada variable o cabecera.",

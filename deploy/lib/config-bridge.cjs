@@ -105,7 +105,10 @@ function applyProfilePatch(raw, flat) {
     const [top, child] = field.split(".");
     if (!child) {
       const prior = raw[top];
-      if (prior != null && (Array.isArray(prior) || attachIsObject(prior)) &&
+      // A newer Pi may store a selection in a different format. An
+      // omitted selection in the public profile is not an empty list.
+      const selection = top === "enabledModels" || top === "modelThinkingLevels";
+      if (prior != null && (selection || Array.isArray(prior) || attachIsObject(prior)) &&
           (!isSavedSettings({ piRemote: defaults, [top]: prior }) || privateProfileValue(prior))) {
         throw new AttachCommandError("bad_args", "Review this setting on the computer before replacing it");
       }

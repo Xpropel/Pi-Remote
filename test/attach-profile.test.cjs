@@ -396,3 +396,44 @@ test("large resource collections stay complete even when they exceed the short-l
   assert.deepEqual(read(), first);
   assert.equal(reads, 2);
 });
+
+test("large model selections round-trip on the device and in a workspace without changing import or resource limits", t => {
+  const { read, save, file, first, project, api } = fixture(t);
+  const key = "p".repeat(120) + "/" + "m".repeat(160);
+  const enabledModels = Array.from({ length: 4096 }, (_, i) => i ? "p/m" + i : key);
+  const modelThinkingLevels = Object.fromEntries(enabledModels.map(model => [model, "high"]));
+  const patch = { enabledModels, modelThinkingLevels };
+  for (const [target, location] of [[undefined, file], [first, project]]) {
+    const reply = save(read(target).revision, patch, target);
+    assert.deepEqual(reply.applied, patch);
+    assert.deepEqual(JSON.parse(fs.readFileSync(location)), patch);
+    const before = fs.readFileSync(location);
+    for (const change of [
+      { enabledModels: [...enabledModels, "another"] },
+      { enabledModels: [key + "a"] },
+      { modelThinkingLevels: { ...modelThinkingLevels, another: "high" } },
+      { modelThinkingLevels: { [key + "a"]: "high" } },
+    ]) refused(api.update(reply.revision, change, target), "bad_args");
+    assert.deepEqual(fs.readFileSync(location), before);
+  }
+  assert.equal(contract.isProfilePatch({ defaultModel: key, defaultProvider: "local" }), false);
+  assert.equal(contract.isProfilePatch({ skills: Array(201).fill("skill") }), false);
+  assert.equal(contract.DATA_LIMITS.modelImport, 200);
+});
+
+test("a model selection the editor cannot show survives unrelated changes and cannot be cleared blindly", t => {
+  const { read, save, file, api } = fixture(t);
+  for (const [field, value] of [
+    ["enabledModels", Array.from({ length: 4097 }, (_, i) => "local/m" + i)],
+    ["modelThinkingLevels", { "local/a": "future" }],
+    ["enabledModels", "managed"],
+    ["modelThinkingLevels", true],
+  ]) {
+    write(file, { [field]: value });
+    const state = read();
+    assert.equal(Object.hasOwn(state.settings, field), false);
+    refused(api.update(state.revision, { [field]: null }), "bad_args");
+    save(state.revision, { hideThinkingBlock: true });
+    assert.deepEqual(JSON.parse(fs.readFileSync(file)), { [field]: value, hideThinkingBlock: true });
+  }
+});

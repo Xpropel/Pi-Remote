@@ -1,5 +1,6 @@
 /** Profile display values, field mappers and error copy shared by both
  * personal settings views. Wire validation lives in the v5 data contract. */
+import { DATA_LIMITS } from "../../../relay/data/contract.generated.ts"
 import type { AdminAccess } from "../../../relay/adminAccess.ts"
 import type { ComputerProfiles } from "../../../relay/data/computerProfiles.ts"
 import { localizeServerMessage } from "../../../i18n/serverMessages.ts"
@@ -267,12 +268,12 @@ export function settingsOverlayTargetKey(target: SettingsOverlayTarget): string 
 
 const SETTINGS_FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"])
 
-function stringArrayOf(value: unknown, maxItems: number): string[] | null {
+function stringArrayOf(value: unknown, maxItems: number, maxChars = 200): string[] | null {
   if (!Array.isArray(value) || value.length > maxItems) return null
   const seen = new Set<string>()
   const out: string[] = []
   for (const item of value) {
-    const clean = nonEmptyText(item)
+    const clean = nonEmptyText(item, maxChars)
     if (!clean) return null
     if (!seen.has(clean)) {
       seen.add(clean)
@@ -283,7 +284,7 @@ function stringArrayOf(value: unknown, maxItems: number): string[] | null {
 }
 
 export function enabledModelsOf(value: unknown): string[] | null {
-  return stringArrayOf(value, 200)
+  return stringArrayOf(value, DATA_LIMITS.modelSelection, DATA_LIMITS.modelSelectorChars)
 }
 
 export function defaultToolsOf(value: unknown): string[] | null {
@@ -337,11 +338,11 @@ export function modelThinkingLevelsMapOf(value: unknown): Record<string, Setting
   const record = recordOf(value)
   if (!record) return null
   const keys = Object.keys(record)
-  if (keys.length > 200) return null
+  if (keys.length > DATA_LIMITS.modelSelection) return null
   const out: Record<string, SettingsThinkingLevel> = {}
   for (const rawKey of keys) {
     if (SETTINGS_FORBIDDEN_KEYS.has(rawKey)) return null
-    const cleanKey = nonEmptyText(rawKey)
+    const cleanKey = nonEmptyText(rawKey, DATA_LIMITS.modelSelectorChars)
     if (!cleanKey) return null
     const rawLevel = record[rawKey]
     if (rawLevel === null || rawLevel === undefined) continue
@@ -622,6 +623,10 @@ function errorTextOf(error: unknown): string {
   return typeof error === "string" ? error.trim() : ""
 }
 
+export function settingsSizeErrorText() {
+  return t("These settings are too large to save remotely. Edit settings.json on the computer.")
+}
+
 /** Relay / extension error -> display category. Never treat unknown errors as success. */
 export function settingsFailureOf(error: unknown): SettingsWriteFailure {
   const code = errorCodeOf(error)
@@ -640,6 +645,8 @@ export function settingsFailureOf(error: unknown): SettingsWriteFailure {
       return { kind: "offline", code, text: SETTINGS_WRITE_OFFLINE_TEXT, detail }
     case "admin_required":
       return { kind: "error", code, text: t("Check the admin token for this server and try again."), detail: "" }
+    case "payload_too_large":
+      return { kind: "error", code, text: settingsSizeErrorText(), detail: "" }
     case "bad_args":
       return { kind: "bad_args", code, text: t("Invalid setting value. Not written"), detail }
     case "internal":

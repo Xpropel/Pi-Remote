@@ -214,7 +214,7 @@ export class ComputerModels {
 
   /** Read configured choices only. A background label lookup needs at
    * most one page and may not treat missing items as unavailable. */
-  async available(deviceId: string, options: PageRead = {}) {
+  async available(deviceId: string, { maxChoices, ...options }: PageRead & { maxChoices?: number } = {}) {
     const target = { owner: this.owner, deviceId }
     const { current } = this.address(target)
     // Keep a private accumulator. A query result may be shared with the
@@ -233,6 +233,9 @@ export class ComputerModels {
       if (!current()) throw stale()
       if (previous) continuing(previous, page, available.length)
       verifyPage(page, deviceId, params, seen)
+      if (maxChoices !== undefined && page.total > maxChoices) {
+        throw new RelayError("payload_too_large", t("This change is too large."))
+      }
       const done = !page.nextCursor || options.background
       if (!previous && done) return { revision: page.revision, available: page.models, partial: !!page.nextCursor }
       available.push(...page.models)

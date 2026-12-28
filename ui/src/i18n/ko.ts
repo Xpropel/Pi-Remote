@@ -3988,6 +3988,7 @@ export const KO: Record<string, string> = {
   "The computer may have saved this change. Check the refreshed list before trying again.": "컴퓨터에 이미 저장되었을 수 있습니다. 다시 시도하기 전에 새로고침된 목록을 확인하세요.",
   "Choose a different name. Dashes and underscores count as the same character.": "다른 이름을 선택하세요. 하이픈과 밑줄은 같은 문자로 처리됩니다.",
   "Remove existing credentials on the computer before changing this connection.": "연결을 변경하기 전에 컴퓨터에서 기존 인증 정보를 삭제하세요.",
+  "These settings are too large to save remotely. Edit settings.json on the computer.": "설정 데이터가 너무 커서 원격으로 저장할 수 없습니다. 컴퓨터에서 settings.json을 편집하세요.",
   "This change is too large.": "변경 내용이 너무 큽니다.",
   "Could not verify the MCP configuration. Check the computer and try again.": "MCP 설정을 확인할 수 없습니다. 컴퓨터를 확인한 후 다시 시도하세요.",
   "Enter a unique name for each variable or header.": "변수 또는 헤더마다 고유한 이름을 입력하세요.",

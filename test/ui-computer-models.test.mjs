@@ -88,6 +88,18 @@ test("background choice labels read one page, an explicit selection resolves all
   assert.throws(() => extendCatalog(first, { ...last, models: first.models }), { code: "invalid_response" })
 })
 
+test("a selection bound stops after one page without limiting later chooser reads", async () => {
+  const first = { ...models, total: 2, nextCursor: cursor }
+  const last = { ...models, total: 2, models: [{ ...entry, id: "b" }] }
+  const ui = setup({ read: (_, params) => params.cursor ? last : first })
+  await assert.rejects(ui.models.available(deviceId, { maxChoices: 1 }), { code: "payload_too_large" })
+  assert.equal(ui.calls.length, 1)
+  assert.equal(Object.hasOwn(ui.calls[0].options, "maxChoices"), false)
+  assert.equal((await ui.models.available(deviceId, { maxChoices: 2 })).available.length, 2)
+  assert.equal(ui.calls.length, 3)
+  assert.equal((await ui.models.available(deviceId)).available.length, 2)
+})
+
 test("the explicit chooser visits model identities linearly and leaves shared pages intact", async () => {
   const total = 2403
   let visits = 0
