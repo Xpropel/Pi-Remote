@@ -149,6 +149,103 @@ test("a rejected device write leaves the entire prior configuration intact, even
   }
 });
 
+for (const [part, slot] of [["recovery record", 1], ["relay settings", 2], ["device settings", 3]]) {
+  test("a short write to the " + part + " preserves both previous configuration files", t => {
+    const { root } = fixture(t);
+    const { saveChanges } = require("../deploy/lib/local-config.cjs");
+    const journal = path.join(root, ".pi-remote-setup.pending");
+    const files = [path.join(root, "relay", "config.json"), path.join(root, ".env")];
+    const before = [Buffer.from('{"name":"original"}'), Buffer.from("NAME=original\n")];
+    const next = ['{"name":"updated"}', "NAME=updated\n"];
+    for (let i = 0; i < files.length; i++) fs.writeFileSync(files[i], before[i]);
+    const write = fs.writeFileSync;
+    let writes = 0;
+    const fault = t.mock.method(fs, "writeFileSync", (file, bytes, ...options) => {
+      if (typeof file === "number" && ++writes === slot) bytes = Buffer.from(bytes).subarray(0, 4);
+      return write(file, bytes, ...options);
+    });
+    try { assert.throws(() => saveChanges(journal, files, before, next), /incomplete|verif/i); }
+    finally { fault.mock.restore(); }
+    assert.ok(writes >= slot);
+    assert.deepEqual(files.map(file => fs.readFileSync(file)), before);
+    assert.equal(fs.existsSync(journal), false);
+    saveChanges(journal, files, before, next);
+    assert.deepEqual(files.map(file => fs.readFileSync(file, "utf8")), next);
+  });
+}
+
+test("setup verifies the entire published configuration before clearing the recovery record", t => {
+  const { root } = fixture(t);
+  const { recoverChanges, saveChanges } = require("../deploy/lib/local-config.cjs");
+  const journal = path.join(root, ".pi-remote-setup.pending");
+  const files = [path.join(root, "relay", "config.json"), path.join(root, ".env")];
+  const next = ['{"name":"new"}', "NAME=new\n"];
+  const link = fs.linkSync;
+  const fault = t.mock.method(fs, "linkSync", (from, to) => {
+    link(from, to);
+    if (to === files[1]) fs.writeFileSync(files[0], "manual change");
+  });
+  try { assert.throws(() => saveChanges(journal, files, [null, null], next), /edited|changed/); }
+  finally { fault.mock.restore(); }
+  assert.equal(fs.readFileSync(files[0], "utf8"), "manual change");
+  assert.ok(fs.existsSync(journal));
+  assert.throws(() => recoverChanges(journal, files), /edited|changed/);
+  fs.writeFileSync(files[0], next[0]);
+  assert.equal(recoverChanges(journal, files), true);
+  assert.equal(fs.existsSync(journal), false);
+  assert.deepEqual(files.map(file => fs.readFileSync(file, "utf8")), next);
+});
+
+test("an interrupted setup rejects a damaged recovery copy before changing any destination", t => {
+  const { root } = fixture(t);
+  const { recoverChanges, saveChanges } = require("../deploy/lib/local-config.cjs");
+  const journal = path.join(root, ".pi-remote-setup.pending");
+  const files = [path.join(root, "relay", "config.json"), path.join(root, ".env")];
+  const before = [Buffer.from('{"config":true}'), Buffer.from("NAME=old\n")];
+  const next = ['{"config":false}', "NAME=new\n"];
+  files.forEach((file, i) => fs.writeFileSync(file, before[i]));
+  const unlink = fs.unlinkSync;
+  const fault = t.mock.method(fs, "unlinkSync", file => {
+    if (file === journal) throw new Error("Interrupted cleanup");
+    unlink(file);
+  });
+  try { assert.throws(() => saveChanges(journal, files, before, next), /Interrupted cleanup/); }
+  finally { fault.mock.restore(); }
+  const record = JSON.parse(fs.readFileSync(journal, "utf8"));
+  fs.writeFileSync(files[1], before[1]);
+  for (const damaged of [
+    record.before[0].slice(0, -1) + "!",
+    Buffer.from('{"config":null}').toString("base64"),
+    record.before[0].slice(0, -4),
+    null,
+  ]) {
+    fs.writeFileSync(journal, JSON.stringify({ ...record, before: [damaged, record.before[1]] }));
+    assert.throws(() => recoverChanges(journal, files), /recovery record/i);
+    assert.equal(fs.readFileSync(files[0], "utf8"), next[0]);
+    assert.ok(fs.readFileSync(files[1]).equals(before[1]));
+    assert.ok(fs.existsSync(journal));
+  }
+  fs.writeFileSync(journal, JSON.stringify(record));
+  assert.equal(recoverChanges(journal, files), true);
+  assert.deepEqual(files.map(file => fs.readFileSync(file)), before);
+});
+
+test("setup keeps an unrelated recovery record that arrives during publication", t => {
+  const { root } = fixture(t);
+  const { saveChanges } = require("../deploy/lib/local-config.cjs");
+  const journal = path.join(root, "recovery.pending");
+  const files = [path.join(root, "one.cfg"), path.join(root, "two.cfg")];
+  const link = fs.linkSync;
+  const replace = t.mock.method(fs, "linkSync", (from, to) => {
+    link(from, to);
+    if (to === files[1]) fs.writeFileSync(journal, "replacement");
+  });
+  try { assert.throws(() => saveChanges(journal, files, [null, null], ["one", "two"]), /record changed/); }
+  finally { replace.mock.restore(); }
+  assert.equal(fs.readFileSync(journal, "utf8"), "replacement");
+  assert.deepEqual(files.map(file => fs.readFileSync(file, "utf8")), ["one", "two"]);
+});
+
 test("malformed templates and linked files are not overwritten during recovery", t => {
   const { root } = fixture(t);
   const original = fs.readFileSync(path.join(root, ".env.example"), "utf8");

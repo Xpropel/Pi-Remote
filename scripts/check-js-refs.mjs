@@ -34,6 +34,7 @@ const STRICT = new Set([
   "deploy/lib/attach-rows.cjs",
   "deploy/lib/attach-search.cjs",
   "deploy/lib/diagnostic-text.cjs",
+  "deploy/lib/local-config.cjs",
   "deploy/lib/personal-data.cjs",
   "deploy/lib/personal-runtime.cjs",
   "deploy/lib/runtime-archive.cjs",
