@@ -176,6 +176,8 @@ Use the configured viewer port if different. Look for `ok: true` and `proto: 5`.
 
 The offline check requires both directories and checks for live locks, unfinished restores, linked files, unreadable registrations, invalid transcript owner markers and outstanding journals. It compares SQLite ownership, row projections, totals and search records. An interrupted final activity line after a complete registration can produce a warning. An invalid authorization record fails the check. Preserve the original volume and inspect the problem privately.
 
+A nonzero pending removal count means Pi has already confirmed those removals. The restored relay retries local cleanup at startup. If a cleanup journal fails verification, keep the original volume and its account directories together until you have a verified copy.
+
 To roll back a data migration, use the matching previous service and clients with a separate recovery volume from the pre-upgrade backup. A code rollback alone cannot undo a storage migration. Retain newer data for reconciliation.
 
 ## Common commands

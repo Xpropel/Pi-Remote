@@ -10,7 +10,7 @@ const { inspectDataFile } = require("../../relay/inspectData.js");
 const { sameRevision } = require("../../relay/metadata.js");
 
 const ROOT = path.resolve(__dirname, "..", "..");
-const counts = { files: 0, bytes: 0, registries: 0, catalogs: 0, armedSchedules: 0, heldSchedules: 0 };
+const counts = { files: 0, bytes: 0, registries: 0, catalogs: 0, pendingRemovals: 0, armedSchedules: 0, heldSchedules: 0 };
 const warnings = new Set();
 const failures = new Set();
 let busy = false;
@@ -56,6 +56,9 @@ function checkLock(dir, label) {
 
 function inspect(relative, file) {
   switch (inspectDataFile(relative, file, counts)) {
+    case "invalid_cleanup":
+      failures.add("The relay cleanup journal is incomplete or belongs to another account. Preserve the original data.");
+      break;
     case "invalid_schedules":
       failures.add("A scheduled message table is invalid or belongs to another account.");
       break;
@@ -148,6 +151,9 @@ function main() {
   }
   console.log("[check] " + counts.files + " files, " + counts.bytes + " bytes, " +
     counts.registries + " registration files, " + counts.catalogs + " session catalogs.");
+  if (counts.pendingRemovals) {
+    console.log("[check] Pending relay removals " + counts.pendingRemovals + ". Local cleanup resumes on startup.");
+  }
   if (counts.armedSchedules || counts.heldSchedules) {
     console.log("[check] Schedules active " + counts.armedSchedules + ", held for review " + counts.heldSchedules + ".");
   }

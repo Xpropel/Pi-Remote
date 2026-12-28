@@ -30,6 +30,7 @@ const messages = {
   files: "A linked or unsupported data file was found. Use a private directory containing only regular files and folders.",
   owner: "Cannot verify the account that owns these transcripts. Keep the original profile binding.",
   credentials: "Registration records could not be verified. Keep the original files and run personal --diagnose.",
+  cleanup: "Cannot verify the relay cleanup journal. Preserve the original data and check the account directory.",
   schedules: "A scheduled message table is incomplete or belongs to another account. Preserve the original data.",
   operations: "Cannot verify operation receipts. Keep the original database and its journal together and use a verified backup.",
   catalog: "A session database is incomplete or cannot be verified. Keep the original database and any journal together.",
@@ -42,7 +43,7 @@ const messages = {
  * @typedef {keyof typeof messages} Failure
  * @typedef {{accounts: string, rooms: string}} Roots
  * @typedef {{files: number, directories: number, bytes: number, catalogs: number, registries: number,
- *   interrupted: number, armedSchedules: number, heldSchedules: number}} Counts
+ *   interrupted: number, pendingRemovals: number, armedSchedules: number, heldSchedules: number}} Counts
  * @typedef {Counts & {sha256: string}} Inventory
  * @typedef {Inventory & {format: string, createdAt: number, backupSha256?: string}} Report
  * @typedef {{createdAt: number, held?: boolean, validate?: boolean, history?: ReturnType<typeof historyReport>}} Inspection
@@ -231,7 +232,7 @@ function mirror(roots, dest, { held = false, validate = false, createdAt, versio
   const observe = (name, st) => versions?.update(JSON.stringify(
     [name, st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs, st.nlink],
   ) + "\n");
-  const stats = { files: 0, directories: 0, bytes: 0, catalogs: 0, registries: 0, interrupted: 0, armedSchedules: 0, heldSchedules: 0 };
+  const stats = { files: 0, directories: 0, bytes: 0, catalogs: 0, registries: 0, interrupted: 0, pendingRemovals: 0, armedSchedules: 0, heldSchedules: 0 };
   /** @param {string} dir @param {string} relative @param {number} level */
   function walk(dir, relative, level) {
     const before = fs.lstatSync(dir);
@@ -320,9 +321,9 @@ function verify(backup, expected, history) {
   const result = stableMirror(roots, null, { validate: true, createdAt: note.createdAt, history });
   if (!sameRevision(stat, fs.lstatSync(manifest))) fail("changed");
   for (const [key, value] of Object.entries(result)) {
-    // Earlier manifests lack these derived counts. Always recompute both
+    // Earlier manifests lack these derived counts. Always recompute them
     // from the verified contents before the recovered copy can be used.
-    if ((key === "armedSchedules" || key === "heldSchedules") && !Object.hasOwn(note, key)) continue;
+    if ((key === "armedSchedules" || key === "heldSchedules" || key === "pendingRemovals") && !Object.hasOwn(note, key)) continue;
     if (note[key] !== value) fail("integrity");
   }
   return { roots, result, createdAt: note.createdAt };
@@ -453,6 +454,8 @@ function run({ args, root, env, write }) {
         write("Recovered data SHA-256 " + report.sha256);
       } else write("SHA-256 " + report.sha256);
       if (history) describeHistory(history, write);
+      if (report.pendingRemovals) write("Pending relay removals " + report.pendingRemovals +
+        ". The restored relay will retry local cleanup without requesting another deletion from Pi.");
       if (report.armedSchedules) write(report.armedSchedules + " active schedules will be held for review on restore.");
       if (report.heldSchedules) write(report.heldSchedules + " schedules are on hold. Check past deliveries before scheduling again.");
       if (report.interrupted) write("An interrupted activity record was preserved. Run personal --diagnose before returning to service.");

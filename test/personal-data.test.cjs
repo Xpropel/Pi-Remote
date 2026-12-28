@@ -428,6 +428,72 @@ test("backup and restore check pending and committed operation receipts before p
   assert.ok(!logs.join(" ").includes(marker));
 });
 
+test("offline copies preserve pending relay cleanup and report counts without revealing individual sessions", t => {
+  const { accounts, data, backup, out, run, logs, marker } = fixture(t);
+  const { SessionCleanup } = require("../relay/sessionCleanup.js");
+  const before = new SessionCleanup(accounts, "personal");
+  assert.ok(before.begin("personal", "work-pc", [marker, "other-notes"]));
+  const files = inventory(data);
+  const created = run("--backup", backup, "--json");
+  assert.equal(created.pendingRemovals, 2);
+  assert.equal(run("--verify-backup", backup).pendingRemovals, 2);
+  assert.equal(run("--restore-backup", backup, "--out", out).pendingRemovals, 2);
+  assert.deepEqual(inventory(data), files);
+  assert.deepEqual(inventory(out), files);
+  const info = logs.join(" ") + fs.readFileSync(join(backup, "manifest.json"), "utf8");
+  assert.match(info, /pending relay removals/i);
+  for (const raw of [marker, "other-notes", "work-pc"]) assert.ok(!info.includes(raw));
+  const restored = new SessionCleanup(join(out, "accounts"), "personal");
+  assert.deepEqual(restored.pendingIds("personal", "work-pc"), [marker, "other-notes"]);
+  const file = join(backup, "manifest.json");
+  const manifest = JSON.parse(fs.readFileSync(file, "utf8"));
+  fs.writeFileSync(file, JSON.stringify({ ...manifest, pendingRemovals: 0 }));
+  assert.throws(() => run("--verify-backup", backup), { code: "integrity" });
+  // Existing snapshots acquired before this derived count still need
+  // the journal contents verified independently.
+  delete manifest.pendingRemovals;
+  fs.writeFileSync(file, JSON.stringify(manifest));
+  assert.equal(run("--verify-backup", backup).pendingRemovals, 2);
+});
+
+test("a damaged cleanup journal cannot pass backup, verification or restoration", t => {
+  const { home, accounts, backup, out, run, logs, marker } = fixture(t);
+  const { SessionCleanup } = require("../relay/sessionCleanup.js");
+  const ledger = new SessionCleanup(accounts, "personal");
+  assert.ok(ledger.begin("personal", "desk", ["notes"]));
+  const doc = JSON.parse(fs.readFileSync(ledger.file, "utf8"));
+  const destination = join(home, "incomplete");
+  fs.writeFileSync(ledger.file, marker);
+  assert.throws(() => run("--backup", destination), { code: "cleanup" });
+  assert.ok(!fs.existsSync(join(destination, "manifest.json")));
+  assert.equal(fs.readFileSync(ledger.file, "utf8"), marker);
+  fs.writeFileSync(ledger.file, JSON.stringify(doc));
+  assert.ok(run("--backup", backup).ok);
+  const archived = join(backup, "data", "accounts", safeKey("personal"), "pending-removals.json");
+  for (const invalid of [
+    { ...doc, accountId: "other" },
+    { ...doc, entries: [doc.entries[0], doc.entries[0]] },
+    { ...doc, entries: [{ ...doc.entries[0], at: -1 }] },
+  ]) {
+    fs.writeFileSync(archived, JSON.stringify(invalid));
+    assert.throws(() => run("--verify-backup", backup), { code: "cleanup" });
+    assert.throws(() => run("--restore-backup", backup, "--out", out), { code: "cleanup" });
+    assert.ok(!fs.existsSync(out));
+  }
+  assert.ok(!logs.join(" ").includes(marker));
+});
+
+test("container preflight counts pending relay removals and refuses a mismatched cleanup journal", t => {
+  const { accounts, check, marker } = preflight(t);
+  const { SessionCleanup } = require("../relay/sessionCleanup.js");
+  const ledger = new SessionCleanup(accounts, "private-account");
+  assert.ok(ledger.begin("private-account", "desk-private", [marker]));
+  check(0, /pending relay removals[^0-9]*1/i, "--offline");
+  const doc = JSON.parse(fs.readFileSync(ledger.file, "utf8"));
+  fs.writeFileSync(ledger.file, JSON.stringify({ ...doc, accountId: "another" }));
+  check(1, /cleanup journal/i, "--offline");
+});
+
 test("offline validation notices a directory in place of a required data file", t => {
   const { accounts, home, rooms, run } = fixture(t);
   const profile = join(accounts, safeKey("admin"));
@@ -436,6 +502,7 @@ test("offline validation notices a directory in place of a required data file", 
     [join(profile, "sessions", safeKey("desk") + ".sqlite"), "catalog"],
     [join(profile, "devices.jsonl"), "credentials"],
     [join(profile, "schedules.json"), "schedules"],
+    [join(profile, "pending-removals.json"), "cleanup"],
     [join(rooms, ".pi-remote-profile.json"), "owner"],
   ]) {
     fs.mkdirSync(file, { recursive: true });

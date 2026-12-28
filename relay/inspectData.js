@@ -4,6 +4,7 @@
 // construct a live index or open a catalog in read/write mode. Return
 // categories only, so an operator report cannot contain a private row.
 const { safeKey } = require("./index");
+const { inspectCleanupJournal } = require("./sessionCleanup");
 const { inspectOperations } = require("./operationLedger");
 const { readBinding } = require("./personalData");
 const { inspectCredentials } = require("./credentialFiles");
@@ -13,7 +14,7 @@ const rosters = new Map([["device-tokens.jsonl", "token"], ["viewers.jsonl", "vi
 /**
  * @param {string} relative
  * @param {string} file
- * @param {{armedSchedules: number, heldSchedules: number}} [counts]
+ * @param {{armedSchedules: number, heldSchedules: number, pendingRemovals: number}} [counts]
  */
 function inspectDataFile(relative, file, counts) {
   if (relative === "rooms/.pi-remote-profile.json") {
@@ -27,6 +28,13 @@ function inspectDataFile(relative, file, counts) {
   }
   if (/^accounts\/operations\.sqlite-(?:journal|wal|shm)$/.test(relative)) return "invalid_operations";
   const parts = relative.split("/");
+  if (parts.length === 3 && parts[2] === "pending-removals.json") {
+    try {
+      const pending = inspectCleanupJournal(file, parts[1]);
+      if (counts) counts.pendingRemovals += pending;
+      return "cleanup";
+    } catch { return "invalid_cleanup"; }
+  }
   if (parts.length === 3 && parts[2] === "schedules.json") {
     try {
       const { armed, held } = require("./scheduleRecovery").inspectSchedules(file);
