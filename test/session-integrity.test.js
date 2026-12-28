@@ -62,6 +62,25 @@ test("a malformed cleanup file is preserved until it can be read safely", t => {
   assert.deepEqual(resumed, [["admin", "pc", ["notes"]]]);
 });
 
+test("invalid UTF-8 cannot redirect pending cleanup to a replacement character", t => {
+  const root = fixture(t);
+  const original = new SessionCleanup(root, "personal");
+  assert.ok(original.begin("personal", "desk-办公室", ["notes"]));
+  const valid = fs.readFileSync(original.file);
+  const bytes = Buffer.from(valid);
+  bytes[bytes.indexOf("办公室")] = 0xfe;
+  fs.writeFileSync(original.file, bytes);
+  const restoring = new SessionCleanup(root, "personal");
+  assert.equal(restoring.unavailable, true);
+  restoring.retry(() => assert.fail("cannot clean an unverified device"));
+  assert.equal(restoring.begin("personal", "others", ["notes"]), false);
+  assert.ok(fs.readFileSync(original.file).equals(bytes));
+  fs.writeFileSync(original.file, valid);
+  const resumed = [];
+  restoring.retry((...args) => resumed.push(args));
+  assert.deepEqual(resumed, [["personal", "desk-办公室", ["notes"]]]);
+});
+
 test("a missing cleanup read between two successful file checks is retried as unavailable", t => {
   const root = fixture(t);
   const original = new SessionCleanup(root, "personal");

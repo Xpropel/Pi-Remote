@@ -1074,6 +1074,41 @@ test("receipt expiration checks stored timestamps as well as file times", async 
   for (const entry of [file, ledger]) assert.ok(fs.existsSync(entry));
 });
 
+test("receipt expiry leaves every file that the live reader could not verify", async t => {
+  const { DeliveryReceipts } = require("../relay/receipts");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-receipt-verify-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new DeliveryReceipts(dir, { deferSweep: true });
+  const old = Date.now() - FINAL_FRAMES_TTL_MS - 5000;
+  const row = { cid: "first", disposition: "delivered", at: old };
+  const table = entries => Buffer.from(JSON.stringify({ v: 1, entries }));
+  const malformed = table([{ ...row, note: "bad-byte" }]);
+  malformed[malformed.indexOf("bad-byte")] = 0xff;
+  const seed = (name, bytes) => {
+    const file = store._file("a", "device", name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, bytes);
+    fs.utimesSync(file, old / 1000, old / 1000);
+    return [file, bytes];
+  };
+  const [expired] = seed("expired", table([row]));
+  const retained = [
+    seed("duplicate", table([row, { ...row, disposition: "failed" }])),
+    seed("too-many", table(Array.from({ length: FINAL_FRAMES_MAX_PER_ROOM + 1 }, (_, i) => ({ ...row, cid: "msg-" + i })))),
+    seed("bad-encoding", malformed),
+    seed("recent", table([row, { ...row, cid: "second", at: Date.now() }])),
+  ];
+  if (process.platform !== "win32") {
+    const linked = seed("linked", table([row]));
+    fs.linkSync(linked[0], path.join(dir, "temporary-copy"));
+    retained.push(linked);
+  }
+  await store.sweep();
+  assert.equal(fs.existsSync(expired), false);
+  assert.equal(retained.filter(([file]) => fs.existsSync(file)).length, retained.length);
+  for (const [file, bytes] of retained) assert.ok(fs.readFileSync(file).equals(bytes));
+});
+
 test("receipt sweeping yields, stops on shutdown and leaves a concurrent replacement intact", async t => {
   const { DeliveryReceipts } = require("../relay/receipts");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-receipt-sweep-"));

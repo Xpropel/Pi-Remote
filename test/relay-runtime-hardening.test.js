@@ -2030,6 +2030,28 @@ test("metadata retries sync all newly created parent directories before publishi
   assert.deepEqual(events, ["published", path.dirname(file)], "a healthy existing tree only needs its normal rename sync");
 });
 
+test("metadata decoding rejects invalid bytes before validation and preserves genuine replacement characters", t => {
+  const { readMetadata } = require("../relay/metadata");
+  const root = tmpDir();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "metadata.json");
+  const doc = { v: 1, description: "� – 好" };
+  const good = Buffer.from(JSON.stringify(doc));
+  let checks = 0;
+  const validate = () => { checks++; return true; };
+  for (const sequence of [[0xff], [0xe2, 0x82], [0xed, 0xa0, 0x80]]) {
+    const start = good.indexOf("�");
+    const bytes = Buffer.concat([good.subarray(0, start), Buffer.from(sequence), good.subarray(start + 3)]);
+    fs.writeFileSync(file, bytes);
+    assert.equal(readMetadata(file, validate, true), undefined);
+    assert.ok(fs.readFileSync(file).equals(bytes));
+  }
+  assert.equal(checks, 0);
+  fs.writeFileSync(file, good);
+  assert.deepEqual(readMetadata(file, validate), doc);
+  assert.equal(checks, 1);
+});
+
 test("a missing dependency during validation cannot turn an existing metadata file into an absent one", t => {
   const { readMetadata, writeMetadata } = require("../relay/metadata");
   const root = tmpDir();

@@ -185,16 +185,22 @@ function validReceipt(row) {
     "at" in row && typeof row.at === "number" && Number.isSafeInteger(row.at) && row.at > 0;
 }
 
-/** @param {Record<string, unknown>} data @returns {data is {entries: Receipt[]}} */
+/** @param {Record<string, unknown>} data @returns {data is {v?: 1, entries: Receipt[]}} */
 function validReceiptTable(data) {
-  return Array.isArray(data.entries) && data.entries.length <= FINAL_FRAMES_MAX_PER_ROOM && data.entries.every(validReceipt);
+  if (!Array.isArray(data.entries) || data.entries.length > FINAL_FRAMES_MAX_PER_ROOM) return false;
+  const seen = new Set();
+  for (const row of data.entries) {
+    if (!validReceipt(row) || seen.has(row.cid)) return false;
+    seen.add(row.cid);
+  }
+  return true;
 }
 
 /** @param {string} file @param {number} size @param {number} cutoff */
 function expiredReceipts(file, size, cutoff) {
   if (size > MAX_RECEIPT_BYTES) return false;
-  const data = JSON.parse(fs.readFileSync(file, "utf8"));
-  return data?.v === 1 && Array.isArray(data.entries) && data.entries.every(/** @param {unknown} row */ row => validReceipt(row) && row.at <= cutoff);
+  const data = readMetadata(file, validReceiptTable, true);
+  return data?.v === 1 && data.entries.every(row => row.at <= cutoff);
 }
 
 /** @param {string} directory @param {fs.Stats} parent @param {string} name @param {number} cutoff */
@@ -202,7 +208,7 @@ function removeExpired(directory, parent, name, cutoff) {
   const file = path.join(directory, name);
   try {
     const info = fs.lstatSync(file);
-    if (!info.isFile() || info.mtimeMs > cutoff) return;
+    if (!info.isFile() || info.nlink !== 1 || info.mtimeMs > cutoff) return;
     if (!name.endsWith(".tmp")) {
       const expired = name.endsWith(".sends") ? expiredLedger : expiredReceipts;
       if (!expired(file, info.size, cutoff)) return;
@@ -355,10 +361,7 @@ class DeliveryReceipts {
     pruneFinalFrames(record, now);
     const prior = new Map(record.finalFrames);
     const entries = raw?.entries || [];
-    const seen = new Set();
     for (const e of entries) {
-      if (seen.has(e.cid)) return false;
-      seen.add(e.cid);
       const existing = prior.get(e.cid);
       if (!existing || now - e.at >= FINAL_FRAMES_TTL_MS || existing.disposition === e.disposition) continue;
       if (existing.disposition === "unknown") prior.delete(e.cid);

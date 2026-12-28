@@ -1,6 +1,7 @@
 "use strict";
 const fs = require("node:fs");
 const path = require("node:path");
+const { isUtf8 } = require("node:buffer");
 const { randomUUID } = require("node:crypto");
 const { fileErrorCode, log } = require("./util");
 
@@ -46,8 +47,19 @@ function isRecord(value) {
 function readMetadata(file, valid, retry = false, readText) {
   if (!file) return null;
   let text;
-  try { text = readText ? readText(file) : fs.readFileSync(file, "utf8"); }
-  catch (error) {
+  try {
+    if (readText) text = readText(file);
+    else {
+      // Lossy decoding can change a device ID while leaving valid JSON.
+      // A genuine replacement character in UTF-8 is still ordinary text.
+      const bytes = fs.readFileSync(file);
+      if (!isUtf8(bytes)) {
+        if (!retry) log("invalid metadata encoding; leaving it untouched:", file);
+        return undefined;
+      }
+      text = bytes.toString("utf8");
+    }
+  } catch (error) {
     if (fileErrorCode(error) === "ENOENT") return null;
     if (!retry) log("metadata unavailable; leaving it untouched:", file, fileErrorCode(error));
     return undefined;
