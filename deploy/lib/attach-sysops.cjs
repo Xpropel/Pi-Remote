@@ -400,6 +400,9 @@ function piBinaryProblem(file, platform = HOST_PLATFORM) {
  * Locate pi: PI_REMOTE_PI_BIN > PATH > common install locations (same order as start-pi.sh).
  * Returns { path, from }: when matched via PATH, path is the sentinel "pi" (already verified via spawn),
  * allowing doctor to distinguish an explicit path (must verify existence + execute bit) from a PATH command.
+ * @param {(file: string, args: string[], options: import("node:child_process").SpawnSyncOptionsWithStringEncoding) =>
+ *   Pick<import("node:child_process").SpawnSyncReturns<string>, "status" | "error">} [spawnSyncImpl]
+ * @param {NodeJS.ProcessEnv} [environ] @param {NodeJS.Platform} [platform]
  */
 function findPiInfo(spawnSyncImpl = spawnSync, environ = process.env, platform = HOST_PLATFORM) {
   const fromEnv = String((environ && environ.PI_REMOTE_PI_BIN) || "").trim();

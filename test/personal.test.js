@@ -1427,3 +1427,90 @@ test("server-only runtime setup shares the personal installer lock and never con
   assert.match(messages.join("\n"), /ready/);
   for (const file of [agent, lock, path.join(root, ".env"), path.join(root, "relay/config.json")]) assert(!fs.existsSync(file));
 });
+
+for (const repair of [false, true]) {
+  test("personal " + (repair ? "repair" : "first install") + " retries the verified runtime after a failed rename without npm", t => {
+    const { root, run, logs } = fixture(t);
+    const modules = path.join(root, "node_modules");
+    const target = repair ? path.join(modules, "ws") : modules;
+    if (repair) {
+      fs.mkdirSync(target, { recursive: true });
+      fs.writeFileSync(path.join(target, "package.json"), "{}");
+      fs.writeFileSync(path.join(modules, "other"), "untouched");
+    }
+    const write = text => logs.push(text);
+    const rename = fs.renameSync;
+    let interrupted = false;
+    const stub = t.mock.method(fs, "renameSync", (from, to) => {
+      if (to === target && !interrupted) {
+        interrupted = true;
+        throw Object.assign(Error("interrupted publication"), { code: "EIO" });
+      }
+      return rename(from, to);
+    });
+    try { assert.throws(() => prepareRuntime(root, run, write), /interrupted publication/); }
+    finally { stub.mock.restore(); }
+    assert.ok(interrupted);
+    if (repair) assert.equal(fs.readFileSync(path.join(target, "package.json"), "utf8"), "{}");
+    else assert.ok(!fs.existsSync(modules));
+    const offline = () => assert.fail("already verified, npm is offline");
+    assert.equal(prepareRuntime(root, offline, write), true);
+    assert.ok(runtimeReady(root, "8.22.0"));
+    assert.equal(prepareRuntime(root, offline, write), false);
+    assert.equal(logs.filter(text => /Recovered the verified relay dependency/.test(text)).length, 1);
+    const saved = fs.readdirSync(root).filter(name => name.startsWith(".personal-deps-"));
+    if (repair) {
+      assert.equal(saved.length, 1);
+      assert.equal(fs.readFileSync(path.join(modules, "other"), "utf8"), "untouched");
+      assert.equal(fs.readFileSync(path.join(root, saved[0], "previous-ws/package.json"), "utf8"), "{}");
+      assert.ok(!fs.existsSync(path.join(root, saved[0], "verified-ws")));
+    } else assert.deepEqual(saved, []);
+  });
+}
+
+test("runtime publication rechecks the exact package inputs before changing an installation", t => {
+  const { root, run } = fixture(t);
+  const target = path.join(root, "node_modules", "ws");
+  fs.mkdirSync(target, { recursive: true });
+  fs.writeFileSync(path.join(target, "package.json"), "{}");
+  const lock = path.join(root, "package-lock.json");
+  const update = (stage, args) => {
+    run(stage, args);
+    const current = JSON.parse(fs.readFileSync(lock, "utf8"));
+    current.packages["node_modules/ws"].version = "8.23.0";
+    fs.writeFileSync(lock, JSON.stringify(current));
+  };
+  assert.throws(() => prepareRuntime(root, update, () => {}), /changed/i);
+  assert.equal(fs.readFileSync(path.join(target, "package.json"), "utf8"), "{}");
+  assert.ok(!fs.readdirSync(root).some(name => name.startsWith(".personal-deps-")));
+});
+
+test("retry skips incomplete or outdated stages, restores a previous package and keeps unrelated files", t => {
+  const { root, run } = fixture(t);
+  const stage = fs.mkdtempSync(path.join(root, ".personal-deps-"));
+  const old = path.join(stage, "previous-ws");
+  fs.mkdirSync(old);
+  fs.writeFileSync(path.join(old, "private-note"), "keep");
+  fs.mkdirSync(path.join(root, "node_modules"));
+  for (const file of ["package.json", "package-lock.json"]) fs.copyFileSync(path.join(root, file), path.join(stage, file));
+  run(stage, ["ci"]);
+  const publish = () => prepareRuntime(root, () => { throw new Error("no connection"); }, () => {});
+  assert.throws(publish, /no connection/, "a partial stage is not a verified install");
+  const marker = path.join(stage, "verified-ws");
+  fs.writeFileSync(marker, "8.22.0");
+  const lock = path.join(stage, "package-lock.json");
+  fs.appendFileSync(lock, "\n");
+  assert.throws(publish, /no connection/, "even an equal version needs matching package inputs");
+  fs.copyFileSync(path.join(root, "package-lock.json"), lock);
+  const pkg = path.join(stage, "node_modules", "ws", "index.js");
+  const saved = fs.readFileSync(pkg);
+  fs.writeFileSync(pkg, "module.exports={}");
+  assert.throws(publish, /no connection/, "the candidate must still pass its runtime check");
+  fs.writeFileSync(pkg, saved);
+  fs.writeFileSync(path.join(stage, "other"), "saved outside the installation");
+  assert.equal(publish(), true);
+  assert.equal(fs.readFileSync(path.join(stage, "other"), "utf8"), "saved outside the installation");
+  assert.equal(fs.readFileSync(path.join(old, "private-note"), "utf8"), "keep");
+  assert.ok(!fs.existsSync(marker));
+  assert.ok(runtimeReady(root, "8.22.0"));
+});
