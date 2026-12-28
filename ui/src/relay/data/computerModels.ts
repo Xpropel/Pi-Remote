@@ -47,7 +47,7 @@ function verifyEndpoint(endpoint: string) {
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw invalidData()
 }
 
-function verifyPage(data: Page, deviceId: string, params: ModelFilter) {
+function verifyPage(data: Page, deviceId: string, params: ModelFilter, modelKeys?: Set<string>) {
   const rows = "models" in data ? data.models : data.providers
   const offset = params.cursor ? Number(params.cursor.split(".")[1]) : 0
   const end = offset + rows.length
@@ -55,9 +55,13 @@ function verifyPage(data: Page, deviceId: string, params: ModelFilter) {
       end > data.total || (end < data.total) !== !!data.nextCursor ||
       (data.nextCursor && (!rows.length || Number(data.nextCursor.split(".")[1]) !== end))) throw invalidData()
   if ("models" in data) {
-    assertUnique(data.models.map(identifier))
-    if (data.models.some(item => (params.provider && item.provider !== params.provider) ||
-        (params.availableOnly && !item.available))) throw invalidData()
+    const seen = modelKeys ?? new Set<string>()
+    for (const item of data.models) {
+      if ((params.provider && item.provider !== params.provider) || (params.availableOnly && !item.available)) throw invalidData()
+      const key = identifier(item)
+      if (seen.has(key)) throw invalidData()
+      seen.add(key)
+    }
   } else {
     assertUnique(data.providers.map(row => row.id))
     if (data.providers.some(item => item.availableCount > item.modelCount)) throw invalidData()
@@ -70,9 +74,18 @@ function verifyPage(data: Page, deviceId: string, params: ModelFilter) {
 
 /** A continuation must extend the same filtered snapshot. Never silently
  * splice results from an earlier login, another provider, or a rescan. */
-export function extendCatalog<T extends Page>(previous: T, page: T): T {
+function continuing(previous: Page, page: Page, loaded: number) {
   if (previous.revision !== page.revision || previous.deviceId !== page.deviceId ||
       previous.catalog !== page.catalog || previous.total !== page.total || !previous.nextCursor) throw stale()
+  const count = "models" in page ? page.models.length : page.providers.length
+  const end = loaded + count
+  if (Number(previous.nextCursor.split(".")[1]) !== loaded || !count || end > page.total ||
+      (end < page.total) !== !!page.nextCursor ||
+      (page.nextCursor && Number(page.nextCursor.split(".")[1]) !== end)) throw invalidData()
+}
+
+export function extendCatalog<T extends Page>(previous: T, page: T): T {
+  continuing(previous, page, "models" in previous ? previous.models.length : previous.providers.length)
   if ("providers" in previous && "providers" in page) {
     if (previous.availableCount !== page.availableCount) throw stale()
     const providers = [...previous.providers, ...page.providers]
@@ -204,14 +217,28 @@ export class ComputerModels {
   async available(deviceId: string, options: PageRead = {}) {
     const target = { owner: this.owner, deviceId }
     const { current } = this.address(target)
-    const filter = { availableOnly: true, limit: DATA_LIMITS.modelPage }
-    let page = await this.list(target, filter, options)
-    while (page.nextCursor && !options.background) {
+    // Keep a private accumulator. A query result may be shared with the
+    // settings view and must remain a single page. Validate each identity
+    // once, including duplicates spanning non-adjacent pages.
+    const seen = new Set<string>()
+    const available: CatalogModel[] = []
+    let previous: ModelsData<"models.list"> | undefined
+    for (;;) {
+      const params: QueryMap["models.list"]["params"] = {
+        deviceId, availableOnly: true, limit: DATA_LIMITS.modelPage,
+        ...(previous?.nextCursor && { cursor: previous.nextCursor }),
+      }
+      const page = await this.client.query("models.list", params, options)
+      if (options.signal?.aborted) throw new DOMException("Aborted", "AbortError")
       if (!current()) throw stale()
-      const next = await this.list(target, { ...filter, cursor: page.nextCursor }, options)
-      page = extendCatalog(page, next)
+      if (previous) continuing(previous, page, available.length)
+      verifyPage(page, deviceId, params, seen)
+      const done = !page.nextCursor || options.background
+      if (!previous && done) return { revision: page.revision, available: page.models, partial: !!page.nextCursor }
+      available.push(...page.models)
+      if (done) return { revision: page.revision, available, partial: false }
+      previous = page
     }
-    return { revision: page.revision, available: page.models, partial: !!page.nextCursor }
   }
 
   async discover(target: CatalogTarget, signal: AbortSignal) {

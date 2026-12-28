@@ -88,6 +88,53 @@ test("background choice labels read one page, an explicit selection resolves all
   assert.throws(() => extendCatalog(first, { ...last, models: first.models }), { code: "invalid_response" })
 })
 
+test("the explicit chooser visits model identities linearly and leaves shared pages intact", async () => {
+  const total = 2403
+  let visits = 0
+  const rows = Array.from({ length: total }, (_, i) => Object.freeze({
+    ...entry, provider: "service-" + (i % 3),
+    get id() { visits++; return "choice-" + Math.floor(i / 3) },
+  }))
+  const pages = []
+  const ui = setup({ read: (_, params) => {
+    const start = Number(params.cursor?.split(".")[1] ?? 0)
+    const end = Math.min(total, start + params.limit)
+    const page = Object.freeze({
+      ...catalog, total, models: Object.freeze(rows.slice(start, end)),
+      nextCursor: end === total ? null : "c".repeat(16) + "." + end,
+    })
+    pages.push(page)
+    return page
+  } })
+  const all = await ui.models.available(deviceId)
+  assert.equal(all.partial, false)
+  assert.equal(all.available.length, total)
+  assert.equal(pages.length, 25)
+  assert.equal(visits, total, "the chooser should visit each identity once")
+  assert.ok(all.available.every((row, i) => row === rows[i]))
+  assert.equal(pages[0].models.length, 100)
+  assert.equal(pages.at(-1).models.length, 3)
+})
+
+test("the explicit chooser rejects cross-page duplicates, displaced cursors and an aborted final reply", async () => {
+  const first = { ...models, total: 2, nextCursor: cursor }
+  const other = { ...entry, provider: "other" }
+  const tail = { ...models, total: 2, models: [other] }
+  const ui = setup({ read: (_, params) => params.cursor ? { ...tail, models: [entry] } : first })
+  await invalid(ui.models.available(deviceId))
+  assert.throws(() => extendCatalog({ ...first, nextCursor: cursor.replace(".1", ".2") }, tail),
+    { code: "invalid_response" })
+  assert.throws(() => extendCatalog(first, { ...tail, models: [] }), { code: "invalid_response" })
+  const controller = new AbortController()
+  const late = setup({ read: (_, params) => {
+    if (!params.cursor) return first
+    controller.abort()
+    return tail
+  } })
+  await assert.rejects(late.models.available(deviceId, { signal: controller.signal }), { name: "AbortError" })
+  assert.equal(late.calls.length, 2)
+})
+
 test("model replies must match the device, provider, availability and cursor position", async () => {
   let value = models
   const ui = setup({ read: () => value })
