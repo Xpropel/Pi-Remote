@@ -178,6 +178,12 @@ Rerun `npm run personal` after a failed installation. It keeps existing credenti
 - **Review browser or app access.** Open Settings → Device → Authorized viewers. If prompted, choose Manage viewers and enter the administrator token for this tab. Choose **Edit** to label a browser or change another viewer’s administrator rights. This affects the personal relay only. Check the name and key fingerprint before changing access. If its registration changes during review, check the refreshed list and confirm again. Revocation disconnects that identity. Copies of messages and keys already saved on the device remain there.
 - **Revoke a computer.** Use Device → Revoke and confirm. Check that it goes offline. This stops remote access for its current key and tokens. Local Pi stays running. Revoke does not delete past copies of data or keys.
 
+#### Choose models for new sessions and cycling
+
+In **Settings → Models & sessions**, choose a default for new sessions. Expand a provider to change the models Pi cycles through with **Ctrl+P**. Filtering the list keeps choices from other pages and providers. Leave at least one model selected. To return to all current and future models, choose **Use all available models** and confirm. This clears the saved selection and its rules while keeping the default model and separate thinking settings.
+
+Pi also accepts patterns such as `local/*:high` and short names that can match more than one provider. For those selections, use `/scoped-models` in Pi or edit `enabledModels` in `settings.json` on the computer. The app leaves these rules in place until you explicitly clear them.
+
 #### Review what Pi can do
 
 Open a running conversation and go to **Settings → Approval & execution**. The session policy comes from Pi. Connecting a phone, returning to a tab or opening Settings leaves it unchanged. Review the scope and exempt commands together, then save your changes. Importing older browser preferences only fills in the draft. The separate approval gate switch takes effect immediately in the selected session. If the relay requires an administrator for changes, it checks that permission on each policy, tool selection or gate update. Opening a conversation never sends administrator credentials to the computer.

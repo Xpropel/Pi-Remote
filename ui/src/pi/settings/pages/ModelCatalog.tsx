@@ -11,7 +11,7 @@ import { focusBoundary } from "../dialogFocus.ts"
 import { useSettings } from "../useSettings.ts"
 import { importedModels, keySourceLabel, modelEdit, modelError, modelForm, providerEdit, providerForm } from "./catalogEdits.ts"
 import { catalogModelSpecsOf } from "./modelContextOptions.ts"
-import { MODEL_THINKING_LEVELS, toggledEnabledModelsOf } from "./modelData.ts"
+import { MODEL_THINKING_LEVELS, modelCycleOf, toggledEnabledModelsOf, type ModelCycle } from "./modelData.ts"
 import { profileRestarts } from "./profileRestarts.ts"
 import { defaultModelPatch, enabledModelsPatch, modelThinkingLevelsPatch, settingsSizeErrorText, settingsTargetOf } from "./settingsWrite.ts"
 import type { SettingsWriter } from "./settingsWriteHooks.ts"
@@ -21,7 +21,7 @@ import "./model.css"
 type Page = ReturnType<typeof useModelPage> | ReturnType<typeof useProviderPage>
 type Settings = {
   writer: SettingsWriter
-  configured: string[] | null
+  configured: string[] | null | undefined
   thinking: Record<string, string>
 }
 
@@ -227,7 +227,44 @@ function CatalogEditor({ dialog, onClose }: { dialog: Editor; onClose: () => voi
     onDelete={initial ? (id, modelId) => write(id, { kind: "model.remove", modelId }) : undefined} />
 }
 
-type DetailProps = Settings & {
+function CycleSummary({ cycle, writer }: { cycle: ModelCycle; writer: SettingsWriter }) {
+  // A refreshed profile retires the confirmation, even if the new list has
+  // the same length. Never apply a reset to an unreviewed selection.
+  const [review, setReview] = useState<ModelCycle>()
+  const status = useRef<HTMLSpanElement>(null)
+  const reset = async () => {
+    setReview(undefined)
+    const saved = await writer.save("enabledModels", enabledModelsPatch(null))
+    if (saved && document.activeElement === document.body) status.current?.focus({ preventScroll: true })
+  }
+  const summary = cycle.kind === "rules" ? t("Pi resolves these model rules. Edit them with /scoped-models in Pi.")
+    : cycle.kind === "all" ? t("Ctrl+P cycles through all available models.")
+    : t("Ctrl+P cycles through the selected models.")
+  return (
+    <div className="catalog-cycle">
+      <span ref={status} tabIndex={-1}>{summary}</span>
+      {cycle.kind !== "all" && (
+        <button type="button" className="catalog-btn" disabled={!writer.canWrite} aria-haspopup="dialog"
+          onClick={() => setReview(cycle)}>{t("Use all available models")}</button>
+      )}
+      {review === cycle && (
+        <SettingsModal open title={t("Use all available models?")} onClose={() => setReview(undefined)}>
+          <div className="settings-modal-body model-catalog">
+            <p>{t("This clears the saved model list and its rules on this computer. Your default model and per-model thinking settings stay the same.")}</p>
+            <div className="catalog-actions">
+              <button type="button" className="catalog-btn" onClick={() => setReview(undefined)}>{t("Cancel")}</button>
+              <button type="button" className="catalog-btn" disabled={!writer.canWrite}
+                onClick={() => void reset()}>{t("Use all available models")}</button>
+            </div>
+          </div>
+        </SettingsModal>
+      )}
+    </div>
+  )
+}
+
+type DetailProps = Omit<Settings, "configured"> & {
+  cycle: ModelCycle | null
   data: ReturnType<typeof useModelPage>
   source: CatalogSource
   revision: string
@@ -240,7 +277,8 @@ type DetailProps = Settings & {
 type ModelRowProps = {
   item: CatalogModel
   language: ReturnType<typeof getLanguage>
-  checked: boolean
+  checked: boolean | null
+  issue?: string
   level: string
   canEdit: boolean
   canWrite: boolean
@@ -252,7 +290,7 @@ type ModelRowProps = {
 // Appending a page keeps the preceding model objects intact. Reuse their
 // controls across appends, navigation searches and unrelated dialog edits.
 const ModelRow = memo(function ModelRow({
-  item, language, checked, level, canEdit, canWrite, edit, setLevel, select,
+  item, language, checked, issue, level, canEdit, canWrite, edit, setLevel, select,
 }: ModelRowProps) {
   const key = item.provider + "/" + item.id
   return (
@@ -271,25 +309,27 @@ const ModelRow = memo(function ModelRow({
             <option key={option} disabled={item.thinkingLevels && !item.thinkingLevels.includes(option)}>{option}</option>
           ))}
         </select>
-        <label className="catalog-toggle">
-          <input type="checkbox" role="switch" aria-label={t("Enable {0}", [item.id], language)} checked={checked}
-            disabled={!canWrite || (!checked && !item.available)}
-            onChange={event => select(key, event.target.checked)} />
-        </label>
+        {checked !== null && (
+          <label className="catalog-toggle">
+            <input type="checkbox" role="switch" aria-label={t("Enable {0}", [item.id], language)} checked={checked}
+              disabled={!canWrite || (!checked && !item.available)}
+              onChange={event => select(key, event.target.checked)} />
+          </label>
+        )}
       </div>
+      {issue && <p className="catalog-alert" role="alert">{issue}</p>}
     </div>
   )
 })
 
-function ProviderDetail({ source, revision, provider, data, canEdit, open, writer, configured, thinking, refresh }: DetailProps) {
+function ProviderDetail({ source, revision, provider, data, canEdit, open, writer, cycle, thinking, refresh }: DetailProps) {
   const catalog = data.page?.models ?? []
   const stale = !!data.page && data.page.revision !== revision
   const [pending, setPending] = useState(false)
-  const [error, setError] = useState("")
+  const [error, setError] = useState<{ key: string; text: string }>()
   const request = useRef<AbortController | null>(null)
   useLayoutEffect(() => () => request.current?.abort(), [source])
   const language = getLanguage()
-  const enabled = useMemo(() => configured && new Set(configured), [configured])
   // Existing rows must act on the latest catalog and whole-profile maps.
   const edit = useCommittedCallback((item: CatalogModel) => open({ kind: "model", provider, initial: item, catalog }))
   const setLevel = useCommittedCallback((key: string, value: string) => {
@@ -297,18 +337,18 @@ function ProviderDetail({ source, revision, provider, data, canEdit, open, write
     if (value) next[key] = value
     else delete next[key]
     const patch = modelThinkingLevelsPatch(next)
-    if (!patch) return setError(settingsSizeErrorText())
-    setError("")
+    if (!patch) return setError({ key, text: settingsSizeErrorText() })
+    setError(undefined)
     void writer.save("modelThinkingLevels", patch)
   })
   const select = useCommittedCallback(async (key: string, on: boolean) => {
-    if (request.current || !writer.canWrite) return
+    if (request.current || !writer.canWrite || !cycle || cycle.kind === "rules") return
     const controller = new AbortController()
     request.current = controller
     setPending(true)
-    setError("")
+    setError(undefined)
     try {
-      let baseline = configured
+      let baseline = cycle.kind === "selected" ? cycle.entries : null
       if (!baseline) {
         // A provider page is not an allow-list. Fetch all available keys
         // once, on the first edit, to preserve other providers and pages.
@@ -320,12 +360,13 @@ function ProviderDetail({ source, revision, provider, data, canEdit, open, write
       }
       if (controller.signal.aborted) return
       const next = toggledEnabledModelsOf([], baseline, key, on)
+      if (!next.length) return setError({ key, text: t("Select another model first. An empty list tells Pi to use all models.") })
       const patch = enabledModelsPatch(next)
-      if (!patch) return setError(settingsSizeErrorText())
+      if (!patch) return setError({ key, text: settingsSizeErrorText() })
       await writer.save("enabledModels", patch)
     } catch (reason) {
       if (!controller.signal.aborted) {
-        setError(errorCode(reason) === "payload_too_large" ? settingsSizeErrorText() : modelError(reason))
+        setError({ key, text: errorCode(reason) === "payload_too_large" ? settingsSizeErrorText() : modelError(reason) })
       }
     } finally {
       request.current = null
@@ -351,11 +392,11 @@ function ProviderDetail({ source, revision, provider, data, canEdit, open, write
       <Filter label={t("Search models")} data={data} />
       {catalog.map(item => {
         const key = item.provider + "/" + item.id
-        const checked = enabled ? enabled.has(key) || enabled.has(item.id) : item.available
+        const checked = !cycle || cycle.kind === "rules" ? null :
+          cycle.kind === "selected" ? cycle.keys.has(key.toLowerCase()) : item.available
         return <ModelRow key={key} item={item} language={language} checked={checked} level={thinking[key] ?? ""}
-          canEdit={canEdit} canWrite={canWrite} edit={edit} setLevel={setLevel} select={select} />
+          issue={error?.key === key ? error.text : undefined} canEdit={canEdit} canWrite={canWrite} edit={edit} setLevel={setLevel} select={select} />
       })}
-      {error && <p className="catalog-alert" role="alert">{error}</p>}
       <PageStatus data={data} />
     </div>
   )
@@ -366,6 +407,8 @@ function ProviderDetail({ source, revision, provider, data, canEdit, open, write
 function Providers({ source, children, ...settings }: Settings & { source: CatalogSource; children: ReactNode }) {
   const { p: { relay } } = useSettings()
   const data = useProviderPage(source)
+  const cycle = useMemo(() => settings.configured === undefined ? null : modelCycleOf(settings.configured),
+    [settings.configured])
   const [expanded, setExpanded] = useState<string | null>(null)
   const [editor, setEditor] = useState<Editor | null>(null)
   const root = useRef<HTMLDivElement>(null)
@@ -414,6 +457,7 @@ function Providers({ source, children, ...settings }: Settings & { source: Catal
         </button>
         {children}
       </div>
+      {cycle && <CycleSummary cycle={cycle} writer={settings.writer} />}
       <Filter label={t("Search providers")} data={data} />
       {data.page && (
         <div className="catalog-stat" role="status">
@@ -437,7 +481,8 @@ function Providers({ source, children, ...settings }: Settings & { source: Catal
             </button>
             {active && revision && (
               <ProviderDetail key={revision} source={source} provider={provider} revision={revision} data={models}
-                canEdit={canEdit} open={open} refresh={data.reload} {...settings} />
+                canEdit={canEdit} open={open} refresh={data.reload} cycle={cycle}
+                writer={settings.writer} thinking={settings.thinking} />
             )}
           </div>
         )

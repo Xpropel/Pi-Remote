@@ -57,7 +57,7 @@ export function ModelPage() {
   const settingsDoc = useSettingsDocument(relay)
   const writer = useSettingsWriter(relay, settingsDoc)
   const configuredEnabledModels = useMemo(
-    () => effectiveSettingsArrayOf(settingsDoc.data, writer.applied, "enabledModels"),
+    () => settingsDoc.data && effectiveSettingsArrayOf(settingsDoc.data, writer.applied, "enabledModels"),
     [settingsDoc.data, writer.applied],
   )
   const effectiveThinkingMap = useMemo(

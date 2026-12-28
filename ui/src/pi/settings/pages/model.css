@@ -63,6 +63,17 @@
 .model-catalog .catalog-btn:hover, .model-catalog select:hover {
   background: var(--st-tint-hover);
 }
+.model-catalog .catalog-cycle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 12px;
+  color: var(--st-text-2);
+}
+.model-catalog .catalog-cycle > span { flex: 1 1 210px }
+.model-catalog .catalog-model .catalog-alert { flex-basis: 100%; margin: 0 }
 .model-catalog .catalog-more { align-self: center; margin-top: 12px }
 .model-catalog .catalog-stat {
   justify-content: space-between;

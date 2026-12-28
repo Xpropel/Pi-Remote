@@ -542,3 +542,18 @@ test("conversation trio: dual-writes both PiPrefs and legacy keys, matching popo
     { kind: "legacy", patch: { approvalGateTier: "list" } },
   ])
 })
+
+test("model cycling keeps another provider when an ID itself contains a provider path", () => {
+  const selected = ["one/two/id", "two/id", "one/other"]
+  assert.deepEqual(modelData.toggledEnabledModelsOf([], selected, "one/two/id", false), selected.slice(1))
+  assert.deepEqual(modelData.toggledEnabledModelsOf([], selected, "ONE/OTHER", false), selected.slice(0, 2))
+  assert.deepEqual(modelData.toggledEnabledModelsOf([], selected, "One/Other", true), selected)
+  assert.equal(modelData.modelCycleOf(null).kind, "all")
+  assert.equal(modelData.modelCycleOf([]).kind, "all")
+  for (const pattern of ["one/*", "model", "one/a?b", "one/[ab]", "one/model:high", "one/shared:off"]) {
+    assert.equal(modelData.modelCycleOf(["two/id", pattern]).kind, "rules")
+  }
+  const cycle = modelData.modelCycleOf(["One/Name", "two/group/id", "three/id:free"])
+  assert.equal(cycle.kind, "selected")
+  assert.deepEqual([...cycle.keys], ["one/name", "two/group/id", "three/id:free"])
+})

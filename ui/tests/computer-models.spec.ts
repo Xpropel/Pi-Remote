@@ -11,7 +11,9 @@ async function android(page: Page) {
   })
 }
 
-async function setup(page: Page, phone: boolean, size = 81, prefix = "model-") {
+async function setup(
+  page: Page, phone: boolean, size = 81, prefix = "model-", settings: Record<string, unknown> = {},
+) {
   let root = ""
   const local = { baseUrl: "http://127.0.0.1:31000/v1", api: "openai-completions" }
   const width = String(size - 1).length
@@ -27,7 +29,7 @@ async function setup(page: Page, phone: boolean, size = 81, prefix = "model-") {
     writeFileSync(join(folder, "auth.json"), JSON.stringify({
       local: { type: "api_key", key: saved }, second: { type: "api_key", key: saved },
     }))
-    writeFileSync(join(folder, "settings.json"), JSON.stringify({ defaultProvider: "local", defaultModel: names[0] }))
+    writeFileSync(join(folder, "settings.json"), JSON.stringify({ defaultProvider: "local", defaultModel: names[0], ...settings }))
   })
   try {
     await page.getByRole("button", { name: "Settings", exact: true }).click()
@@ -110,6 +112,92 @@ test("the negotiated byte limit also protects a shorter list with long multiling
     expect(host.count("profile.update")).toBe(1)
     expect(host.count("models.discover")).toBe(0)
   } finally { await host.close() }
+})
+
+test("Pi uses the full cycle for an empty selection and keeps the last switch on", async ({ page }) => {
+  const host = await setup(page, false, 2, "model-", { enabledModels: [] })
+  try {
+    const local = host.body.locator('[data-settings-provider="local"]')
+    await local.locator("button[aria-expanded]").click()
+    const toggle = (n: number) => local.getByRole("switch", { name: "Enable model-" + n, exact: true })
+    await expect(toggle(0)).toBeChecked()
+    await toggle(1).click()
+    await expect.poll(() => host.profile().enabledModels).toEqual(["local/model-0", "second/other"])
+    const second = host.body.locator('[data-settings-provider="second"]')
+    await second.locator("button[aria-expanded]").click()
+    const other = second.getByRole("switch", { name: "Enable other" })
+    await other.click()
+    await expect.poll(() => host.profile().enabledModels).toEqual(["local/model-0"])
+    await local.locator("button[aria-expanded]").click()
+    await toggle(0).click()
+    await expect(local.getByRole("alert")).toContainText("Select another model first")
+    await expect(toggle(0)).toBeChecked()
+    expect(host.count("profile.update")).toBe(2)
+    expect(host.profile().enabledModels).toEqual(["local/model-0"])
+    await toggle(1).click()
+    await expect.poll(() => host.profile().enabledModels).toEqual(["local/model-0", "local/model-1"])
+    await expect(local.getByRole("alert")).toHaveCount(0)
+  } finally { await host.close() }
+})
+
+test("phone preserves Pi model patterns until the user confirms a return to all models", async ({ page }) => {
+  const original = { enabledModels: ["local/*:high", "other"], modelThinkingLevels: { "local/model-1": "medium" } }
+  const host = await setup(page, true, 2, "model-", original)
+  try {
+    const local = host.body.locator('[data-settings-provider="local"]')
+    await local.locator("button[aria-expanded]").click()
+    await expect(local.locator("[data-model-id]")).toHaveCount(2)
+    await expect(host.body).toContainText("/scoped-models")
+    await expect(local.getByRole("switch")).toHaveCount(0)
+    await expect(local.getByRole("combobox", { name: "Thinking level for model-1" })).toHaveValue("medium")
+    const reset = host.body.getByRole("button", { name: "Use all available models", exact: true })
+    await reset.click()
+    const dialog = page.getByRole("dialog", { name: "Use all available models?" })
+    await dialog.getByRole("button", { name: "Cancel", exact: true }).click()
+    await expect(dialog).toHaveCount(0)
+    expect(host.profile()).toMatchObject(original)
+    expect(host.count("profile.update")).toBe(0)
+    await reset.click()
+    await dialog.getByRole("button", { name: "Use all available models", exact: true }).click()
+    await expect(dialog).toHaveCount(0)
+    await expect.poll(() => host.profile()).toEqual({
+      defaultProvider: "local", defaultModel: "model-0", modelThinkingLevels: original.modelThinkingLevels,
+    })
+    await expect(local.getByRole("switch", { name: "Enable model-0" })).toBeChecked()
+    await expect(reset).toHaveCount(0)
+    await expect(host.body.getByText("Ctrl+P cycles through all available models.")).toBeFocused()
+    expect(host.count("models.list")).toBe(1)
+    expect(host.count("profile.update")).toBe(1)
+    expect(host.count("models.discover")).toBe(0)
+  } finally { await host.close() }
+})
+
+test("a second viewer retires a pending cycle reset before it can clear new choices", async ({ page, context }) => {
+  const host = await setup(page, false, 2, "model-", { enabledModels: ["local/model-0"] })
+  const peer = await context.newPage()
+  try {
+    const reset = host.body.getByRole("button", { name: "Use all available models", exact: true })
+    await reset.click()
+    const dialog = page.getByRole("dialog", { name: "Use all available models?" })
+    await expect(dialog).toBeVisible()
+    await peer.goto(page.url())
+    await peer.getByRole("button", { name: "Settings", exact: true }).click()
+    await peer.getByRole("button", { name: "Models & sessions", exact: true }).click()
+    const other = peer.locator('[data-settings-provider="second"]')
+    await other.locator("button[aria-expanded]").click()
+    const add = other.getByRole("switch", { name: "Enable other" })
+    await expect(add).not.toBeChecked()
+    await add.click()
+    await expect.poll(() => host.profile().enabledModels).toEqual(["local/model-0", "second/other"])
+    await expect(dialog).toHaveCount(0)
+    await expect(reset).toBeEnabled()
+    await expect(reset).toBeFocused()
+    expect(host.count("profile.update")).toBe(0)
+    expect(host.profile().enabledModels).toEqual(["local/model-0", "second/other"])
+  } finally {
+    await peer.close()
+    await host.close()
+  }
 })
 
 for (const phone of [false, true]) {

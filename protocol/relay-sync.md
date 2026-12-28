@@ -258,9 +258,15 @@ The following table describes an ordinary request without the lookup flag.
 ### Device and workspace model settings
 
 `profile.update` replaces an entire `enabledModels` list or `modelThinkingLevels` map at the
-reviewed profile revision. To hide one model when no list exists, the viewer reads all
-available choices across providers at a single catalog revision. Later edits use the saved
-selection. A search result or a visible page alone cannot supply the initial list.
+reviewed profile revision. Pi uses all available models for cycling when `enabledModels`
+is missing or empty. On the first edit the viewer reads all available choices across
+providers at a single catalog revision. Later edits use the complete saved selection.
+A search result or a visible page alone cannot supply the initial list.
+
+Keep one or more choices when saving an explicit selection. Clear `enabledModels` with
+`null` to return to all available models. Leave Pi-resolved patterns, short names and
+thinking suffixes intact when changing other fields. The viewer offers a separate
+confirmation before clearing these rules.
 
 Each selection accepts up to 4,096 entries. A qualified key can contain 120 provider
 characters, a slash and 160 model ID characters. A single `models.import` still accepts
