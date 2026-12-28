@@ -119,7 +119,7 @@ export function inspectAndroid(root, { env = process.env, home = os.homedir(), s
     ...["mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi"].flatMap(density =>
       ["ic_launcher", "ic_launcher_round", "ic_launcher_foreground"].map(name => `mipmap-${density}/${name}.png`)),
     "values/ic_launcher_background.xml", "drawable/ic_stat_pi.xml",
-    "drawable/ic_stat_pi_word.xml", "drawable/ic_splash_pi.xml",
+    "drawable/ic_stat_pi_word.xml", "drawable/ic_splash_pi.xml", "drawable/ic_splash_frame.xml",
   ].map(icon => "android/app/src/main/res/" + icon)
   if (!skipUi) icons.push("ui/public/icon-192.png", "ui/public/icon-512.png")
   const missing = icons.find(icon => !isFile(path.join(root, icon)))

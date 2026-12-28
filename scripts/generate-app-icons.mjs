@@ -11,7 +11,7 @@
  *   - android/app/src/main/res/mipmap-* / ic_launcher.png, ic_launcher_round.png,
  *     ic_launcher_foreground.png
  *   - android/app/src/main/res/drawable/ic_stat_pi.xml (notification vector)
- *   - android/app/src/main/res/drawable/ic_splash_pi.xml (Android 12+ splash badge)
+ *   - android/app/src/main/res/drawable/ic_splash_{pi,frame}.xml (splash badge and transparent margin)
  *   - android/app/src/main/res/values/ic_launcher_background.xml
  */
 import fs from "node:fs";
@@ -448,46 +448,61 @@ function main() {
   );
 
   // Elevated squircle badge vector for Android 12+ SplashScreen & legacy splash.xml
-  // Viewport 288x288 follows Android 12 SplashScreen safe-circle (inner 160dp centered badge)
+  // The surrounding frame supplies the transparent 48dp margin on each edge.
+  fs.writeFileSync(
+    path.join(resDir, "drawable", "ic_splash_frame.xml"),
+    `<?xml version="1.0" encoding="utf-8"?>
+<!-- Keep the system's 288dp splash canvas while rasterizing just the 192dp badge area. -->
+<inset xmlns:android="http://schemas.android.com/apk/res/android"
+    android:drawable="@drawable/ic_splash_pi"
+    android:insetLeft="48dp"
+    android:insetTop="48dp"
+    android:insetRight="48dp"
+    android:insetBottom="48dp" />
+`,
+    "utf8",
+  );
   const splashIconPath = path.join(resDir, "drawable", "ic_splash_pi.xml");
   fs.writeFileSync(
     splashIconPath,
     `<?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="288dp"
-    android:height="288dp"
-    android:viewportWidth="288"
-    android:viewportHeight="288">
-    <!-- Subtle outer halo ring -->
-    <path
-        android:fillColor="#08FFFFFF"
-        android:pathData="M144,58 A86,86 0 1,0 144,230 A86,86 0 1,0 144,58 Z" />
-    <!-- Elevated dark squircle container (104x104 centered at 144,144, rx=28) -->
-    <path
-        android:fillColor="#1E1F24"
-        android:strokeColor="#2E3038"
-        android:strokeWidth="1.5"
-        android:pathData="M120,92 L168,92 Q196,92 196,120 L196,168 Q196,196 168,196 L120,196 Q92,196 92,168 L92,120 Q92,92 120,92 Z" />
-    <!-- Sleek geometric π mark scaled cleanly inside badge -->
-    <group
-        android:translateX="105"
-        android:translateY="103"
-        android:scaleX="3.25"
-        android:scaleY="3.25">
+    android:width="192dp"
+    android:height="192dp"
+    android:viewportWidth="192"
+    android:viewportHeight="192">
+    <group android:translateX="-48" android:translateY="-48">
+        <!-- Subtle outer halo ring -->
         <path
-            android:fillColor="#00000000"
-            android:strokeColor="#F8F8FA"
-            android:strokeWidth="2.35"
-            android:strokeLineCap="round"
-            android:strokeLineJoin="round"
-            android:pathData="M4.5,7.5h15M9.2,7.5c0,4.2 -0.6,7.6 -2.4,10.5M15,7.5v8.1c0,1.6 0.7,2.4 2,2.4c0.6,0 1.1,-0.1 1.6,-0.4" />
+            android:fillColor="#08FFFFFF"
+            android:pathData="M144,58 A86,86 0 1,0 144,230 A86,86 0 1,0 144,58 Z" />
+        <!-- Elevated dark squircle container (104x104 centered at 144,144, rx=28) -->
+        <path
+            android:fillColor="#1E1F24"
+            android:strokeColor="#2E3038"
+            android:strokeWidth="1.5"
+            android:pathData="M120,92 L168,92 Q196,92 196,120 L196,168 Q196,196 168,196 L120,196 Q92,196 92,168 L92,120 Q92,92 120,92 Z" />
+        <!-- Sleek geometric π mark scaled cleanly inside badge -->
+        <group
+            android:translateX="105"
+            android:translateY="103"
+            android:scaleX="3.25"
+            android:scaleY="3.25">
+            <path
+                android:fillColor="#00000000"
+                android:strokeColor="#F8F8FA"
+                android:strokeWidth="2.35"
+                android:strokeLineCap="round"
+                android:strokeLineJoin="round"
+                android:pathData="M4.5,7.5h15M9.2,7.5c0,4.2 -0.6,7.6 -2.4,10.5M15,7.5v8.1c0,1.6 0.7,2.4 2,2.4c0.6,0 1.1,-0.1 1.6,-0.4" />
+        </group>
     </group>
 </vector>
 `,
     "utf8",
   );
 
-  console.log("Generated sleek π Android mipmaps, ic_stat_pi.xml, and ic_splash_pi.xml");
+  console.log("Generated Android mipmaps, notification icons and splash resources");
 
   // 3. iOS AppIcon (1024x1024 + @2x/@3x iPhone/iPad RGB PNGs) & Splash images (when ios/ project exists)
   if (process.argv.includes("--android-only")) return;

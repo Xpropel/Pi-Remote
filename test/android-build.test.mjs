@@ -71,6 +71,29 @@ test("preflight checks committed launcher and web artwork without rewriting it",
   assert.deepEqual(inspect({ skipUi: true }).problems, [])
 })
 
+test("Android splash centers the original badge with transparent margins outside the vector", t => {
+  const { root, inspect } = fixture(t)
+  const res = path.join(root, "android/app/src/main/res")
+  const xml = name => fs.readFileSync(path.join(res, name + ".xml"), "utf8")
+  const frame = xml("drawable/ic_splash_frame")
+  const icon = xml("drawable/ic_splash_pi")
+  const legacy = xml("drawable/splash")
+  const dp = (source, name) => Number(new RegExp(`android:${name}="(\\d+)dp"`).exec(source)?.[1])
+  assert.match(xml("values/styles"), /windowSplashScreenAnimatedIcon">@drawable\/ic_splash_frame</)
+  assert.match(frame, /android:drawable="@drawable\/ic_splash_pi"/)
+  for (const [axis, start, end, offset] of [["width", "Left", "Right", "X"], ["height", "Top", "Bottom", "Y"]]) {
+    const badge = dp(icon, axis)
+    const margin = dp(frame, "inset" + start)
+    assert.equal(badge, 192)
+    assert.equal(dp(frame, "inset" + end), margin)
+    assert.equal(badge + 2 * margin, 288)
+    assert.match(icon, new RegExp(`android:translate${offset}="-${margin}"`))
+    assert.equal(dp(legacy, axis) / 240, badge / 288)
+  }
+  fs.unlinkSync(path.join(res, "drawable/ic_splash_frame.xml"))
+  assert.match(inspect().problems.join("\n"), /ic_splash_frame\.xml.*generate-app-icons/)
+})
+
 test("preflight bypasses an unsupported Gradle JVM unless explicitly selected", t => {
   const { jdk, sdk, inspect, file } = fixture(t)
   const preferred = path.join(jdk, "bin")
