@@ -4463,6 +4463,119 @@ test("a Chinese administrator can search visible activity labels, matching names
   await noCredentials(phone)
 })
 
+for (const phone of [false, true]) test.describe((phone ? "phone" : "desktop") + " activity navigation", () => {
+  test.use({ viewport: phone ? { width: 320, height: 640 } : { width: 1310, height: 820 }, isMobile: phone, hasTouch: phone })
+  test("typing and paging hold background updates until the reader returns to live activity", async ({ page, context }) => {
+    const f = await setup()
+    const project = await f.project("Desk")
+    const thread = await f.owner.start(project.id, { title: "Updates" })
+    const add = () => f.owner.exchange("threads/" + thread.id + "/tasks", {
+      message: "New draft", projectRevision: project.revision, operationId: crypto.randomUUID(),
+    })
+    for (let i = 0; i < 45; i++) await add()
+    const reads: URL[] = []
+    let notifications = 0
+    page.on("request", request => {
+      const url = new URL(request.url())
+      if (url.pathname.endsWith("/admin/audit")) reads.push(url)
+    })
+    page.on("websocket", socket => socket.on("framereceived", ({ payload }) => {
+      if (JSON.parse(String(payload)).type === "change") notifications++
+    }))
+    await page.clock.install()
+    await page.goto(f.base)
+    await field(page, "Interface language").selectOption("zh-CN")
+    await field(page, "成员登录密钥").fill(f.owner.key)
+    await button(page, "登录团队空间").click()
+    await page.getByRole("button", { name: /管理成员/ }).click()
+    await button(page, "活动").click()
+    const rows = page.locator(".pt-activity .pt-item")
+    const search = field(page, "搜索活动记录")
+    const frame = page.locator("main.pt-scroll")
+    const settle = () => page.evaluate(async () => {
+      for (let i = 0; i < 4; i++) await new Promise(requestAnimationFrame)
+    })
+    const publish = async () => {
+      const before = notifications
+      const added = await add()
+      await expect.poll(() => notifications).toBeGreaterThan(before)
+      // Advance the existing activity throttle after each separate notification.
+      await page.clock.fastForward(500)
+      await settle()
+      return added.requestId
+    }
+    await expect(rows).toHaveCount(40)
+    const initial = reads.length
+    for (const top of [740, 0, 900, 0]) {
+      await frame.evaluate((el, y) => { el.scrollTop = y }, top)
+      await settle()
+    }
+    expect(reads).toHaveLength(initial)
+
+    const ime = await context.newCDPSession(page)
+    await search.focus()
+    const compose = (text: string) => ime.send("Input.imeSetComposition", { text, selectionStart: text.length, selectionEnd: text.length })
+    await compose("pai")
+    const duringComposition = await publish()
+    expect(reads).toHaveLength(initial)
+    await compose("")
+    await expect(search).toHaveValue("")
+    await expect(rows.first().locator("code")).toHaveText(duringComposition)
+    const head = reads.length
+    for (const text of ["pai", "paidui"]) {
+      await compose(text)
+      await publish()
+      await expect(search).toHaveValue(text)
+    }
+    expect(reads).toHaveLength(head)
+    await ime.send("Input.insertText", { text: "排队中" })
+    await search.press("Enter")
+    await expect(rows.first()).toContainText("排队中")
+    await expect(search).toBeFocused()
+    await expect.poll(() => reads.at(-1)?.searchParams.get("labels")).toBe("queue")
+    expect(reads).toHaveLength(head + 1)
+    await ime.detach()
+
+    const older = button(page, "较早")
+    if (phone) await older.tap()
+    else await older.press("Enter")
+    await expect(button(page, "较新")).toBeVisible()
+    const toolbar = page.getByRole("group", { name: "活动", exact: true })
+    await expect(toolbar).toBeFocused()
+    await expect(toolbar).toBeInViewport({ ratio: 1 })
+    const first = rows.first().locator("code")
+    const anchor = await first.innerText()
+    const oldPage = reads.length
+    await publish()
+    const latest = await publish()
+    const jump = button(page, "跳到最新")
+    await expect(jump).toBeVisible()
+    await expect(first).toHaveText(anchor)
+    expect(reads).toHaveLength(oldPage)
+    await page.keyboard.press("Tab")
+    await expect(jump).toBeFocused()
+    await jump.press("Enter")
+    await expect(first).toHaveText(latest)
+    await expect(search).toHaveValue("排队中")
+    await expect(button(page, "较新")).toHaveCount(0)
+    expect(reads).toHaveLength(oldPage + 1)
+    const next = await publish()
+    await expect(first).toHaveText(next)
+    expect(reads).toHaveLength(oldPage + 2)
+
+    const manual = page.waitForResponse(response => response.url() === reads.at(-1)?.href)
+    await button(page, "刷新").click()
+    await manual
+    expect(reads).toHaveLength(oldPage + 3)
+    await older.press("Enter")
+    await expect(button(page, "较新")).toBeVisible()
+    await search.fill("已创建会话")
+    await search.press("Enter")
+    await expect(rows).toHaveCount(1)
+    await expect(search).toBeFocused()
+  })
+})
+
 test("reading the audit trail cancels a late refresh, holds the visible event and clears it on loss of authority", async ({ browser }) => {
   const f = await setup()
   const p = await f.project("Archive")

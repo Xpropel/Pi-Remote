@@ -717,21 +717,25 @@ const ActivityItem = memo(function ActivityItem(row: Audit) {
 
 // An audit event can accompany every task transition. Bound repeated reads
 // during a burst independently of interactive search and navigation.
-function useActivityRevision(revision: number, covered: boolean) {
-  const [current, setCurrent] = useState(revision)
+function useActivityRevision(revision: number, reading: boolean, key: string | undefined, refresh: number) {
+  const [current, setCurrent] = useState({ key, refresh, revision })
+  // A navigation or deliberate refresh sees the latest revision immediately,
+  // even while notifications for the previous page are being coalesced.
+  const changed = current.key !== key || current.refresh !== refresh
+  if (changed) setCurrent({ key, refresh, revision })
   const next = useRef(0)
   useEffect(() => {
-    // Coalesce background writes while the status dialog covers the list.
-    // Keep any existing read so closing an unchanged view costs no request.
-    if (covered || revision === current) return
+    if (reading || revision === current.revision) return
     const timer = window.setTimeout(() => {
       next.current = performance.now() + 400
-      setCurrent(revision)
+      setCurrent({ key, refresh, revision })
     }, Math.max(0, next.current - performance.now()))
     return () => window.clearTimeout(timer)
-  }, [revision, current, covered])
-  return current
+  }, [revision, current, reading, key, refresh])
+  return changed ? revision : current.revision
 }
+
+type ActivityPage = Result<"audit"> & { revision: number; refresh: number }
 
 function Activity({ client, channel, frame, covered }: {
   client: TeamClient; channel: Channel; frame: RefObject<HTMLElement | null>; covered: boolean
@@ -745,17 +749,38 @@ function Activity({ client, channel, frame, covered }: {
   const resource = channel.projectReady
     ? client.resource("audit", {}, labels.length ? { ...pager.query, labels } : pager.query) : undefined
   const key = resource?.key
+  const [editing, edit] = useState<string>()
+  if (editing !== undefined && editing !== pager.filter) edit(undefined)
   const [held, hold] = useState<string>()
   const [refresh, reload] = useState(0)
   const paused = !!key && held === key
   if (held && held !== key) hold(undefined)
-  const revision = useActivityRevision(channel.audit, covered)
-  const { data, error, generation } = useTeamData(client, resource, revision, {
-    // A read already in flight must not replace the page after it is held.
-    onData: pager.received, paused, restart: paused ? -1 : refresh,
-  })
+  // Audit sequence numbers are append-only. A cursor page stays in place
+  // until the reader chooses to move, even at the top of that page.
+  const reading = paused || !!pager.position
+  const restart = paused ? -1 : refresh
+  const revision = useActivityRevision(channel.audit, covered || reading || editing === pager.filter, key, restart)
+  const source = resource && {
+    key: resource.key,
+    read: async (signal: AbortSignal, previous?: ActivityPage) => {
+      // Pausing cancels late responses. On resume, the existing snapshot for
+      // this query is sufficient unless activity changed or Refresh was pressed.
+      if (previous?.revision === revision && previous.refresh === refresh) return previous
+      return { ...await resource.read(signal), revision, refresh }
+    },
+  }
+  const { data, error } = useTeamData(client, source, revision, { onData: pager.received, paused, restart })
   const ready = !!data
-  const newer = paused && generation !== channel.audit
+  const newer = reading && data && data.revision !== channel.audit
+  const toolbar = useRef<HTMLDivElement>(null)
+  const lastPage = useRef({ filter: pager.filter, position: pager.position })
+  useLayoutEffect(() => {
+    const last = lastPage.current
+    lastPage.current = { filter: pager.filter, position: pager.position }
+    if (last.position === pager.position || last.filter !== pager.filter) return
+    frame.current?.scrollTo({ top: 0 })
+    toolbar.current?.focus({ preventScroll: true })
+  }, [frame, pager.filter, pager.position])
   useLayoutEffect(() => {
     const root = frame.current
     if (!root || !key || !ready) return
@@ -776,8 +801,16 @@ function Activity({ client, channel, frame, covered }: {
   }
   return (
     <>
-      {pager.search(t("Search activity"))}
-      <div className="pt-row pt-activity-head">
+      {/* Let SearchField commit the final query before refreshing a filter
+          that is being replaced, including while the IME is composing. */}
+      <div onInput={event => {
+        if (event.target instanceof HTMLInputElement) {
+          edit(event.target.value.trim() === pager.filter ? undefined : pager.filter)
+        }
+      }} onBlur={() => edit(undefined)}>
+        {pager.search(t("Search activity"))}
+      </div>
+      <div className="pt-row pt-activity-head" ref={toolbar} tabIndex={-1} role="group" aria-label={t("Activity")}>
         {newer ? (
           <button type="button" className="pt-link pt-latest" onClick={update} aria-label={t("Jump to latest")} title={t("Jump to latest")}>
             <ArrowUpToLine size={19} /><span>{t("Jump to latest")}</span>

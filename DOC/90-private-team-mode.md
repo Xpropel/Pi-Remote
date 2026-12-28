@@ -159,7 +159,7 @@ Open **Projects → Project access** to see active members with a grant and assi
 
 In **Activity**, search by member, project or the action as shown on screen. Try **Signed in**, **Shared files updated** or **Access denied** in your interface language. A name that matches an action can return both kinds of results. Each event appears once. If the server rejects a change, paste the complete request ID shown with the error to look up the reason. Each ID identifies one HTTP attempt. Older activity may lack this field.
 
-Scroll down or select a request ID to hold the events you are reading. Scroll back to the top to resume updates. When new activity arrives, **Jump to latest** opens the newest events for your current search.
+On the first page, scroll down or select a request ID to hold the events you are reading. Scroll back to the top to resume updates. **Older** pages stay in place even at the top. When new events arrive, **Jump to latest** returns to the first page with your current search intact.
 
 In **Manage members → Activity → Service status**, administrators can check online workers, running tasks, open pages and pending recoveries. Use **Refresh** to update the snapshot. Separate tabs count separately. One viewer reset tells all open pages to reconnect after a missed notification. Counts and recovery times apply to the current service instance.
 
