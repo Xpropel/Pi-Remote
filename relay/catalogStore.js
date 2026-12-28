@@ -32,8 +32,8 @@ const {
  * @typedef {{end: number, hits: SearchHit[], origin?: SearchHit & {start: number}}} SearchPage
  * @typedef {{id: string, tag: string}} Tag
  * @typedef {{deleted: true, updatedAt: number} | {deleted: false, clearedAt?: number}} SessionState
- * @typedef {Pick<CatalogStore, "revision" | "total" | "read" | "readMany" | "readStates" | "page" | "scan" |
- *   "tags" | "search" | "visibleTotal"> & {bind?: never, proof?: never}} EmptyCatalog
+ * @typedef {Pick<CatalogStore, "revision" | "total" | "read" | "readMany" | "readStates" | "readLive" | "page" | "scan" |
+ *   "tags" | "search" | "position" | "visibleTotal"> & {bind?: never, proof?: never}} EmptyCatalog
  */
 
 // One index per computer, with bounded open file handles across profiles.
@@ -44,6 +44,7 @@ const HEAD_ROWS = 200;
 const HEAD_BYTES = 384 * 1024;
 const TAG_BATCH = 1024;
 const ROSTER_BATCH = 256;
+const SEARCH_WINDOWS = 16;
 
 // Match SQLite's binary id ordering (ids are restricted to ASCII).
 /** @param {LiveSession} a @param {LiveSession} b */
@@ -79,10 +80,15 @@ const empty = {
   read() { return null; },
   readMany() { return new Map(); },
   readStates() { return new Map(); },
+  readLive(ids) {
+    if (ids.length) throw unavailable("catalog_invalid");
+    return [];
+  },
   page() { return []; },
   scan() { return []; },
   tags() { return []; },
   search(start) { return { end: start, hits: [] }; },
+  position() { throw unavailable("catalog_invalid"); },
   visibleTotal() { return 0; },
 };
 /** @param {Failure["reason"]} reason @returns {Failure} */
@@ -145,6 +151,8 @@ class CatalogStore {
   /** @type {ReturnType<typeof packed>[]} */
   head = [];
   headBytes = 0;
+  /** @type {Map<number, {scan: number, maxBytes: number, size: number}>} */
+  #bounds = new Map();
   needsReload = false;
   total = 0;
   revision = "";
@@ -181,6 +189,7 @@ class CatalogStore {
     this.head = [];
     this.headBytes = 0;
     this.statements.clear();
+    this.#bounds.clear();
     this.db.close();
   }
 
@@ -248,6 +257,26 @@ class CatalogStore {
     const rows = new Map();
     this.#visibleRows(ids, record => addPreview(rows, record));
     return rows;
+  }
+
+  // A search hit or a change tag promises a live record at this
+  // revision. Unlike optional previews, a missing entry is a failed
+  // read. Order only the small key list before probing the primary key,
+  // so a byte-limited consumer can stop before reading the next body.
+  /** @param {readonly string[]} ids @returns {Iterable<LiveSession>} */
+  *readLive(ids) {
+    if (!ids.length) return;
+    if (ids.length === 1) {
+      const row = this.read(ids[0]);
+      if (!row || row.deleted) throw unavailable("catalog_invalid");
+      yield row;
+      return;
+    }
+    const query = this.sql(`SELECT e.id, e.modified, e.body
+      FROM (SELECT key, value FROM json_each(?) ORDER BY key LIMIT -1) AS wanted
+      LEFT JOIN entries AS e ON e.id=wanted.value AND e.visible=1 AND e.gone=0
+      ORDER BY wanted.key`);
+    for (const record of query.iterate(JSON.stringify(ids))) yield liveSession(record);
   }
 
   // Session checks must validate each record, including any live body.
@@ -397,16 +426,29 @@ class CatalogStore {
     const exclude = hidden ? " AND id NOT IN (SELECT value FROM json_each(?))" : "";
     const range = `${exclude} ORDER BY modified DESC,id LIMIT ? OFFSET ?`;
     const extra = hidden ? [hidden] : [];
-    const bounds = this.sql(`SELECT sum(weight) AS bytes, count(*) AS n FROM
-      (SELECT weight FROM entries WHERE visible=1 AND gone=0 ${range})`).get(...extra, scan, start);
-    let size = amount(bounds?.n);
-    if (size && amount(bounds?.bytes) > maxBytes) {
-      let bytes = 0;
-      size = 0;
-      for (const { weight } of this._span("weight", start, scan, hidden)) {
-        bytes += amount(weight);
-        if (size && bytes > maxBytes) break;
-        size++;
+    // A new keyword needs new matches but can use the same byte
+    // boundary. Keep only numbers and never share filtered positions.
+    const reusable = !hidden && !this.db.isTransaction;
+    const known = reusable ? this.#bounds.get(start) : undefined;
+    let size;
+    if (known && known.scan === scan && known.maxBytes === maxBytes) {
+      size = known.size;
+    } else {
+      const bounds = this.sql(`SELECT sum(weight) AS bytes, count(*) AS n FROM
+        (SELECT weight FROM entries WHERE visible=1 AND gone=0 ${range})`).get(...extra, scan, start);
+      size = amount(bounds?.n);
+      if (size && amount(bounds?.bytes) > maxBytes) {
+        let bytes = 0;
+        size = 0;
+        for (const { weight } of this._span("weight", start, scan, hidden)) {
+          bytes += amount(weight);
+          if (size && bytes > maxBytes) break;
+          size++;
+        }
+      }
+      if (reusable) {
+        if (this.#bounds.size >= SEARCH_WINDOWS) this.#bounds.clear();
+        this.#bounds.set(start, { scan, maxBytes, size });
       }
     }
     // The first few windows are cheaper without an extra lookup. Farther
@@ -471,6 +513,7 @@ class CatalogStore {
     this.proof = proof;
     this.total += delta;
     this.revision = tag;
+    this.#bounds.clear();
     this.refreshHead(rows);
   }
 
@@ -504,6 +547,7 @@ class CatalogStore {
     if (state.revision !== this.revision) {
       this.total = state.total;
       this.revision = state.revision;
+      this.#bounds.clear();
       this.exhaustive = null;
       this.head = [];
       this.headBytes = 0;

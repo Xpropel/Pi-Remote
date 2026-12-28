@@ -481,3 +481,74 @@ test("the search work limit advances across large unmatched previews without ski
   assert.deepEqual(final.sessions.map(s => s.id), [rows[5].id])
   assert.equal(final.nextCursor, null)
 })
+
+test("search and partial edits read live rows in result order and discard a wide edit before loading bodies", async t => {
+  const { relay, rows, query } = await setup(t, 360)
+  const catalog = relay.index.sessionCatalog("admin", "pc")
+  const point = t.mock.method(catalog, "read")
+  const run = t.mock.method(catalog, "sql")
+  const first = await query()
+  const found = await query({ query: "notes" })
+  assert.deepEqual(found.sessions, first.sessions.slice(0, 40))
+  const count = point.mock.callCount()
+  point.mock.resetCalls()
+  const amend = (items, title) => {
+    const sessions = items.map((row, i) => ({ ...row, name: title + i, updatedAt: 100100 + Math.floor(i / 3) }))
+    assert.ok(relay.index.applyManifest("admin", "pc", { sessions }).ok)
+    run.mock.resetCalls()
+  }
+  amend(rows.slice(0, 38), "Changed ")
+  const update = await query({ ifRevision: first.revision, loaded: first.sessions.length })
+  assert.equal(update.kind, "changes")
+  assert.equal(update.changes.upsert.length, 38)
+  const small = point.mock.callCount()
+  const current = await query()
+  assert.deepEqual(mergeChanges(first.sessions, update), current.sessions)
+  assert.deepEqual((await query({ query: "changed" })).sessions, current.sessions.slice(0, 38))
+  point.mock.resetCalls()
+  amend(rows.slice(0, 105), "Replacement ")
+  const replaced = await query({ ifRevision: current.revision, loaded: current.sessions.length })
+  assert.equal(replaced.kind, "page")
+  assert.deepEqual(replaced.sessions, (await query()).sessions)
+  assert.deepEqual([count, small, point.mock.callCount()], [0, 0, 0])
+  assert.equal(run.mock.calls.filter(({ arguments: [sql] }) => sql.includes("json_each")).length, 0)
+})
+
+test("a narrow reply stops decoding oversized change sets and searches at the first unserved row", async t => {
+  const { query, relay, rows } = await setup(t, 36, { viewerMaxBufferBytes: 4600 })
+  const base = await query()
+  const prior = [...base.sessions]
+  let cursor = base.nextCursor
+  while (cursor) {
+    const more = await query({ cursor })
+    prior.push(...more.sessions)
+    cursor = more.nextCursor
+  }
+  const catalog = relay.index.sessionCatalog("admin", "pc")
+  const changed = rows.slice(4, 30).map(row => ({ ...row, name: "修改" + "字".repeat(700) }))
+  assert.ok(relay.index.applyManifest("admin", "pc", { sessions: changed }).ok)
+  const read = catalog.readLive
+  const visited = []
+  t.mock.method(catalog, "readLive", function* (ids) {
+    for (const row of read.call(this, ids)) {
+      visited.push(row.id)
+      yield row
+    }
+  })
+  const fresh = await query({ ifRevision: base.revision, loaded: prior.length })
+  assert.equal(fresh.kind, "page")
+  assert.deepEqual(visited, changed.slice(0, 2).map(row => row.id))
+  visited.length = 0
+  const first = await query({ query: "修改" })
+  assert.equal(first.sessions.length, 1)
+  assert.deepEqual(visited, changed.slice(0, 2).map(row => row.id))
+  const next = await query({ query: "修改", cursor: first.nextCursor })
+  assert.equal(next.sessions[0].id, changed[1].id)
+  assert.deepEqual(visited.slice(2), changed.slice(1, 3).map(row => row.id))
+  const original = catalog.read(changed[0].id)
+  const stamp = catalog.sql("UPDATE terms SET modified=? WHERE id=?")
+  stamp.run(original.updatedAt + 500, original.id)
+  assert.equal((await query({ query: "修改" })).code, "server_error")
+  stamp.run(original.updatedAt, original.id)
+  assert.deepEqual((await query({ query: "修改" })).sessions, first.sessions)
+})

@@ -499,3 +499,97 @@ test("one lifecycle check reads a bounded batch and keeps caller order, pending 
   update.run(JSON.stringify(bad), bad.id)
   assert.deepEqual(read(), response)
 })
+
+test("a live selection keeps key order, stops on demand and never substitutes a neighbor for missing or damaged rows", t => {
+  const { index } = fixture(t)
+  const rows = Array.from({ length: 160 }, (_, i) => indexed(i, 2))
+  assert.ok(index.applyManifest(account, device, { sessions: rows }).ok)
+  const store = index.sessionCatalog(account, device)
+  const order = [47, 3, 98, 54, 3].map(i => rows[i].id)
+  store.db.exec("PRAGMA reverse_unordered_selects=1")
+  const expected = order.map(id => store.read(id))
+  assert.deepEqual([...store.readLive(order)], expected)
+  assert.deepEqual([...store.readLive([])], [])
+  const change = store.sql("UPDATE entries SET body=? WHERE id=?")
+  change.run("{}", order[2])
+  const seen = []
+  for (const item of store.readLive(order)) {
+    seen.push(item)
+    if (seen.length === 2) break
+  }
+  assert.deepEqual(seen, expected.slice(0, 2))
+  assert.throws(() => [...store.readLive(order)], { code: "catalog_invalid" })
+  change.run(JSON.stringify(expected[2]), order[2])
+  assert.deepEqual([...store.readLive(order)], expected)
+  assert.ok(index.forgetSession(account, device, order[3], Date.now()))
+  for (const id of ["missing", order[3]]) {
+    assert.throws(() => [...store.readLive([id])], { code: "catalog_invalid" })
+    assert.throws(() => [...store.readLive([order[0], id, order[1]])], { code: "catalog_invalid" })
+  }
+})
+
+test("typing another search reuses numeric scan bounds only for the same unchanged window and byte limit", t => {
+  const { index } = fixture(t)
+  const sessions = Array.from({ length: 730 }, (_, i) => observation({
+    id: "row-" + i, name: "Record " + i, updatedAt: 5000 - i, firstMessage: i % 2 ? "alpha" : "beta",
+  }))
+  assert.ok(index.applyManifest(account, device, { sessions }).ok)
+  const store = index.sessionCatalog(account, device)
+  const sql = t.mock.method(store, "sql")
+  const aggregateCount = () => sql.mock.calls.filter(({ arguments: [query] }) => query.includes("sum(weight)")).length
+  const names = page => page.hits.map(hit => hit.id)
+  const search = (text, start = 0, maxBytes = 4096, hidden = null, limit = 4, scan = 512) =>
+    store.search(start, scan, hidden, text, maxBytes, limit)
+  const first = search("alpha")
+  assert.ok(first.end > 10 && first.end < 512)
+  assert.deepEqual(names(first), [1, 3, 5, 7, 9].map(i => sessions[i].id))
+  const second = search("beta", 0, 4096, null, 2)
+  assert.equal(second.end, first.end)
+  assert.deepEqual(names(second), [0, 2, 4].map(i => sessions[i].id))
+  assert.equal(aggregateCount(), 1)
+  assert.equal(search("alpha", 0, 1).end, 1)
+  assert.equal(search("alpha", 0, 4096, null, 4, 3).end, 3)
+  assert.equal(search("alpha", 5, 4096, null, 4, 3).end, 8)
+  assert.equal(search("alpha").end, first.end)
+  assert.equal(names(search("beta", 0, 4096, JSON.stringify(["row-0"])))[0], "row-2")
+  assert.equal(names(search("beta"))[0], "row-0")
+  assert.ok(index.applyManifest(account, device, { sessions: [{ ...sessions[0], firstMessage: "x".repeat(6000) }] }).ok)
+  assert.equal(search("beta").end, 1)
+  assert.deepEqual(names(search("beta")), [])
+  assert.ok(index.forgetSession(account, device, sessions[0].id))
+  assert.ok(search("beta").end > 1)
+  assert.equal(names(search("beta"))[0], "row-2")
+})
+
+test("search boundaries follow worker commits and project filtering, and never retain a rolled-back span", t => {
+  const { index, root, file } = fixture(t)
+  const deviceInfo = { id: device, platform: "linux", sessionAccess: "all" }
+  assert.ok(index.upsertDevice(account, deviceInfo).ok)
+  const rows = Array.from({ length: 60 }, (_, i) => observation({
+    id: "r-" + i, name: "Header " + i, updatedAt: 100 - i, cwd: i % 2 ? "/odd" : "/even",
+  }))
+  assert.ok(index.applyManifest(account, device, { sessions: rows }).ok)
+  const store = index.sessionCatalog(account, device)
+  const search = () => store.search(0, 100, null, "header", 20000, 10)
+  assert.equal(search().end, 60)
+  store.db.exec("BEGIN")
+  try {
+    store.sql("UPDATE entries SET weight=? WHERE id=?").run(25000, rows[0].id)
+    assert.equal(search().end, 1)
+  } finally { store.db.exec("ROLLBACK") }
+  assert.equal(search().end, 60)
+
+  const writer = new AccountIndex(root)
+  try {
+    const change = { ...rows[0], firstMessage: "文".repeat(9000) }
+    assert.ok(writer.applyManifest(account, device, { sessions: [change] }).ok)
+  } finally { writer.release() }
+  index.catalogs.invalidate(file)
+  assert.equal(index.sessionCatalog(account, device), store)
+  assert.equal(search().end, 1)
+  assert.ok(index.upsertDevice(account, { ...deviceInfo, sessionAccess: "projects", projects: ["/odd"] }).ok)
+  assert.equal(index.sessionCatalog(account, device), store)
+  const restricted = search()
+  assert.equal(restricted.end, 30)
+  assert.deepEqual(restricted.hits.map(hit => hit.id), rows.filter((_, i) => i % 2).slice(0, 11).map(row => row.id))
+})
