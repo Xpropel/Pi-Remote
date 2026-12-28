@@ -266,8 +266,18 @@ test("S6 r4: search page enters history stack below overlays and waits for senti
   const data = await read("ui/src/pi/hooks/useSessionSidebar.ts")
   assert.match(data, /showAll = searching \|\| !!listHome \|\| archiveView/)
   assert.match(data, /sidebarLimits\(paged \? \{\} : undefined, showAll\)/)
-  assert.ok(data.includes("expanded, ...limits })"))
-  const { sidebarLimits } = await import("../ui/src/pi/model/sidebarGroups.ts")
+  const { mapSidebarGroups, sidebarLimits } = await import("../ui/src/pi/model/sidebarGroups.ts")
+  const devices = [{ id: "pc", name: "Test", projects: ["/work"], online: true }]
+  const sessions = Array.from({ length: 206 }, (_, i) => ({
+    id: String(i), title: String(i), deviceId: "pc", cwd: "/work", updatedAt: 207 - i, online: true,
+  }))
+  for (const [grouping, capped] of [["device", 5], ["flat", 200]]) {
+    const visible = showAll => mapSidebarGroups(sessions, devices, [], {
+      grouping, ...sidebarLimits(undefined, showAll),
+    }, (_, source) => source).groups[0].rows
+    assert.equal(visible(false).length, capped)
+    assert.deepEqual(visible(true), sessions)
+  }
   assert.deepEqual(sidebarLimits(undefined, true), { maxRows: Infinity, limit: Infinity })
   assert.deepEqual(sidebarLimits(undefined, false), {})
   assert.deepEqual(sidebarLimits({}, false), { limit: Infinity })
