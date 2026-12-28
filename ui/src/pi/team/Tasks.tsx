@@ -371,7 +371,15 @@ const TaskCard = memo(function TaskCard({ item, client, project, current, refres
         </div>
       ) : <Problem problem={problem} />)}
       {confirming && <small>{t("Remove this task, its saved request and any rejection reason from your history?")}</small>}
-      <div className="pt-row pt-task-actions" ref={buttons}>
+      {/* A completed task can disappear between taps, leaving a different
+          decision under the same finger. Keep distinct taps and keyboard
+          activation available without a timeout on the whole queue. */}
+      <div className="pt-row pt-task-actions" ref={buttons} onClickCapture={event => {
+        if (event.detail > 1) {
+          event.preventDefault()
+          event.stopPropagation()
+        }
+      }}>
         {item.own ? pending ? (
           <>
             <button className="pt-link" disabled={blocked("cancel")} onClick={() => void decide("cancel")}>{t("Cancel")}</button>

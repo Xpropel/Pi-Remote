@@ -283,7 +283,10 @@ export function ProjectView({ client, project, channel, phone, thread, select, f
       )}
       {panel === "usage" && canReadUsage && <Usage client={client} project={project} channel={channel} close={close} />}
       {panel === "work" && (
-        <Dialog title={t("Tasks")} close={close} className="pt-tasks-dialog">
+        <Dialog close={close} className="pt-tasks-dialog" title={<>
+          {t("Tasks")}
+          <small><bdi>{project.name}</bdi> · <bdi>{project.device}</bdi></small>
+        </>}>
           <div className="pt-stack pt-task-panel">
             {taskError && <button className="pt-link" onClick={channel.refresh}>{taskError} · {t("Retry")}</button>}
             {count === undefined ? !taskError && <p>{t("Loading…")}</p>

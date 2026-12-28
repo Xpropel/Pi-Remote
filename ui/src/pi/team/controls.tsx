@@ -88,7 +88,7 @@ export function KeyField({ label, value, onChange, readOnly = false }: {
 }
 
 export function Dialog({ title, children, close, busy = false, className = "" }: {
-  title: string; children: ReactNode; close: () => void; busy?: boolean; className?: string
+  title: ReactNode; children: ReactNode; close: () => void; busy?: boolean; className?: string
 }) {
   const ref = useRef<HTMLDialogElement>(null)
   const id = useId()

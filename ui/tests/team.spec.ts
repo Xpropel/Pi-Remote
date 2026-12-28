@@ -695,6 +695,100 @@ test("a phone reviewer can reach and approve the oldest of 201 requests", async 
   expect((await f.owner.summary(p.id)).reviews).toBe(200)
 })
 
+test.describe("mobile task decisions", () => {
+  test.use({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
+
+  test("a phone reviewer can distinguish the same request in two projects", async ({ page }) => {
+    const f = await setup()
+    const north = await f.project("North office", true)
+    const south = await f.project("South office " + "分区".repeat(25), true)
+    const account = await f.member("Writer")
+    await f.owner.edit(account.member.id, { [north.id]: 3, [south.id]: 3 })
+    const writer = await f.login(account.key)
+    for (const project of [north, south]) {
+      const thread = await f.owner.start(project.id, { title: "Release" })
+      await writer.submit(thread.id, { message: "Please publish today." })
+    }
+    await page.setViewportSize({ width: 320, height: 568 })
+    await page.goto(f.base)
+    await login(page, f.owner.key)
+    await button(page, "Reviews 2").tap()
+    for (const project of [north, south]) {
+      await page.getByRole("button", { name: new RegExp(project.device) }).tap()
+      const popup = dialog(page)
+      await expect(popup).toContainText("Please publish today.")
+      await expect(popup).toHaveAccessibleName("Tasks Workspace · " + project.device)
+      const heading = popup.getByRole("heading", { level: 2 })
+      await expect(heading).toBeInViewport({ ratio: 1 })
+      if (project === north) {
+        await button(page, "Close").tap()
+        await button(page, "Back").tap()
+      } else {
+        const names = heading.locator("small")
+        expect(await names.evaluate(el => {
+          el.scrollTop = el.scrollHeight
+          return el.scrollTop > 0 && el.scrollTop + el.clientHeight >= el.scrollHeight - 1
+        })).toBe(true)
+        await page.setViewportSize({ width: 568, height: 320 })
+        const approve = button(page, "Approve")
+        await approve.scrollIntoViewIfNeeded()
+        await expect(approve).toBeInViewport({ ratio: 1 })
+        await expect(heading).toBeInViewport({ ratio: 1 })
+        await expect(button(page, "Close")).toBeInViewport({ ratio: 1 })
+        expect(await popup.evaluate(el => el.scrollWidth - el.clientWidth)).toBe(0)
+        await approve.tap()
+        await expect(popup).toContainText("No reviews pending")
+      }
+    }
+    expect((await f.owner.summary(north.id)).reviews).toBe(1)
+    expect((await f.owner.summary(south.id)).reviews).toBe(0)
+  })
+
+  for (const name of ["Approve", "Reject", "Cancel"]) {
+    test("a double tap on " + name + " cannot decide the next task", async ({ page, context }) => {
+      const f = await setup()
+      const project = await f.project("Studio", true)
+      const thread = await f.owner.start(project.id, { title: "Reports" })
+      const account = await f.member("Writer")
+      await f.owner.edit(account.member.id, { [project.id]: 3 })
+      const writer = await f.login(account.key)
+      const ids: string[] = []
+      for (let i = 1; i <= 4; i++) ids.push((await writer.submit(thread.id, { message: "Report " + i })).id)
+      const writes: string[] = []
+      page.on("request", req => {
+        if (req.method() === "POST" && req.url().endsWith("/decisions")) writes.push(req.url())
+      })
+      await page.goto(f.base)
+      await login(page, name === "Cancel" ? account.key : f.owner.key)
+      await page.getByRole("button", { name: /Workspace/ }).tap()
+      await button(page, "Tasks 4").tap()
+      const actions = dialog(page).getByRole("button", { name, exact: true })
+      const rows = dialog(page).locator(".pt-task")
+      await expect(actions.first()).toBeEnabled()
+      const { x, y, width, height } = (await actions.first().boundingBox())!
+      const touchPoints = [{ x: x + width / 2, y: y + height / 2 }]
+      // Give Chromium a single double tap even if the intervening page
+      // refresh takes longer than the gesture interval on a busy runner.
+      const input = await context.newCDPSession(page)
+      const tap = async (timestamp: number) => {
+        await input.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints, timestamp })
+        await input.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [], timestamp: timestamp + 0.01 })
+      }
+      try {
+        const start = Date.now() / 1000
+        await tap(start)
+        await expect(rows).toHaveCount(3)
+        await expect(actions.first()).toBeEnabled()
+        await tap(start + 0.12)
+      } finally { await input.detach() }
+      // A separate tap on a different visible task still works immediately.
+      await actions.nth(1).tap()
+      await expect(rows).toHaveText([/Report 3/, /Report 1/])
+      expect(writes).toEqual([ids[3], ids[1]].map(id => f.api + "tasks/" + id + "/decisions"))
+    })
+  }
+})
+
 test("retrying after losing a session creation response reopens the committed session", async ({page}) => {
   const f = await setup()
   const project = await f.project("Mobile")

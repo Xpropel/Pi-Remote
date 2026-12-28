@@ -631,6 +631,15 @@
 .pt-projects-head .pt-count { vertical-align: middle; }
 .pt-tasks-dialog[open] { display: flex; flex-direction: column; overflow: hidden; }
 .pt-tasks-dialog > .pt-row { flex-shrink: 0; margin-bottom: 8px; }
+.pt-tasks-dialog h2 { min-width: 0; }
+/* Keep both names available without crowding out the queue in landscape. */
+.pt-tasks-dialog h2 small {
+  display: block;
+  max-height: 2.5em;
+  overflow: auto;
+  font-weight: 400;
+  letter-spacing: normal;
+}
 .pt-task-panel { min-height: 0; gap: 8px; }
 .pt-task-tabs { flex-shrink: 0; gap: 0; }
 .pt-task-tabs button {
