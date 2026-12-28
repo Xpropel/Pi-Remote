@@ -83,6 +83,7 @@ const EXACT_KEYS: ReadonlySet<string> = new Set([
   "Creation unconfirmed. Check the schedule list before creating another task.",
   "Failed to save scheduled message",
   "Cancellation could not be saved. Retry before restarting the relay or the message may still be sent.",
+  "Dismissal could not be saved. This message is still on hold. Try again.",
   "Scheduled message not found",
   "Query timed out",
   "Failed to read session list",

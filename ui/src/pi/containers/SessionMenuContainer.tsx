@@ -224,7 +224,7 @@ function ScheduleListDialog(props: PiContainerProps & { t: MenuTarget; onClose: 
                     >{cancel.text}</button>
                   )}
                 </ScheduleBody>
-                <span className={cn("text-(length:--cw-text-sm) [overflow-wrap:anywhere]", s.state === "failed" ? "text-(--cw-pi-error)" : "text-(--cw-pi-text-secondary)")}>{scheduleStatusLine(s, now)}</span>
+                <span className={cn("text-(length:--cw-text-sm) [overflow-wrap:anywhere]", s.state === "failed" || s.pendingAction ? "text-(--cw-pi-error)" : "text-(--cw-pi-text-secondary)")}>{scheduleStatusLine(s, now)}</span>
               </div>
             )
           })}

@@ -449,7 +449,8 @@ test("failed schedule writes reject create/cancel, pause canceled jobs and retry
   }
   const list = (await query(v, { op: "schedules.list", roomId: R1 })).data.schedules;
   assert.equal(list.length, 2, "failed creation must not leave a ghost timer");
-  assert.ok(list.every((e) => e.state === "armed" && !e.retireReason && e.lastError), "no false cancellation on the wire");
+  assert.ok(list.every((e) => e.state === "armed" && !e.retireReason && e.lastError && e.pendingAction === "cancel"),
+    "a failed cancel stays actionable on the wire");
   relay.schedule.tick(request.at);
   assert.equal(relay.rooms.commandWaiters.size, 0);
   failure.mock.restore();
@@ -470,7 +471,7 @@ test("failed schedule writes reject create/cancel, pause canceled jobs and retry
   restarted.schedule.tick(request.at);
   const recovered = restarted.schedule.store.listRoom(first.accountId, R1);
   assert.equal(recovered.length, 2);
-  assert.ok(recovered.every((e) => e.retireReason === "canceled" && e.firedCount === 0));
+  assert.ok(recovered.every((e) => e.retireReason === "canceled" && e.firedCount === 0 && !e.pendingAction));
   assert.equal(restarted.rooms.commandWaiters.size, 0);
 });
 

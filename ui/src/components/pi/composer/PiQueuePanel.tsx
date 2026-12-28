@@ -760,7 +760,7 @@ export function PiQueuePanel({
                       <IconAction icon={X} label={cancel.label} title={cancel.title} onClick={() => onScheduleCancel(s.id)} />
                     )}
                   </ScheduleBody>
-                  <span className={cn(t.sub, "[overflow-wrap:anywhere]", s.state === "failed" ? C_ERROR : C_SECONDARY)}>{scheduleStatusLine(s, now)}</span>
+                  <span className={cn(t.sub, "[overflow-wrap:anywhere]", s.state === "failed" || s.pendingAction ? C_ERROR : C_SECONDARY)}>{scheduleStatusLine(s, now)}</span>
                   {phone && (s.state === "armed" || s.state === "held") && !(s.kind === "once" && s.dispatching) && !isStatic && onScheduleCancel && (
                     <div className={cn("-mr-2 flex justify-end", t.sub)}>
                       <TextButton variant={variant} label={cancel.label} onClick={() => onScheduleCancel(s.id)}>{cancel.text}</TextButton>

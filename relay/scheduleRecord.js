@@ -65,7 +65,9 @@ const validReason = value => value === "access_changed" || value === "replaced" 
 /** @param {unknown} value @returns {value is number} */
 const wholeNumber = value => typeof value === "number" && Number.isSafeInteger(value);
 const SAVE_ERROR = "Failed to save scheduled message";
-const CANCEL_ERROR = "Cancellation could not be saved. Retry before restarting the relay or the message may still be sent.";
+const { errors } = require("./protocol.json");
+const CANCEL_ERROR = errors.schedule_cancel_failed.message;
+const DISMISS_ERROR = errors.schedule_dismiss_failed.message;
 // The extension and the viewer stop waiting for a delivery verdict at ten minutes.
 const SCHEDULE_CONFIRM_MS = 10 * 60 * 1000;
 const UNCONFIRMED = "Delivery not confirmed (host did not acknowledge or connection closed)";
@@ -331,7 +333,8 @@ function wireOf(entry) {
   if (entry._cancelPending) {
     wire.state = entry._cancelPending === "held" ? "held" : "armed";
     delete wire.retireReason;
-    wire.lastError = CANCEL_ERROR;
+    wire.pendingAction = entry._cancelPending === "held" ? "dismiss" : "cancel";
+    wire.lastError = wire.pendingAction === "dismiss" ? DISMISS_ERROR : CANCEL_ERROR;
   }
   return wire;
 }
@@ -397,7 +400,7 @@ function validateScheduleInput(raw, now) {
 module.exports = {
   SCHEDULE_TICK_MS, SCHEDULE_MIN_INTERVAL_MS, SCHEDULE_DEFAULT_EXPIRE_MS, SCHEDULE_ONCE_GRACE_MS,
   SCHEDULE_RETAIN_MS, SCHEDULE_ROOM_ARMED_MAX, SCHEDULE_ACCOUNT_ARMED_MAX, SCHEDULE_CONFIRM_MS,
-  SCHEDULE_TEXT_MAX_BYTES, SCHEDULE_TEXT_PREVIEW_CHARS, SAVE_ERROR, CANCEL_ERROR, UNCONFIRMED,
+  SCHEDULE_TEXT_MAX_BYTES, SCHEDULE_TEXT_PREVIEW_CHARS, SAVE_ERROR, CANCEL_ERROR, DISMISS_ERROR, UNCONFIRMED,
   validateScheduleInput, cleanEntry, wireOf, scheduleCid, parseScheduleCid,
   sameRequest, followingRun, matchesTarget, awaitingReceipt, markFailed,
   newScheduleId, pastRetention, decodeTable, persistOf,

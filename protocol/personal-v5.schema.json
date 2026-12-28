@@ -7316,6 +7316,12 @@
             "deliveryPending": {
               "const": true
             },
+            "pendingAction": {
+              "enum": [
+                "cancel",
+                "dismiss"
+              ]
+            },
             "dispatching": {
               "const": true
             },
@@ -7452,6 +7458,12 @@
             },
             "deliveryPending": {
               "const": true
+            },
+            "pendingAction": {
+              "enum": [
+                "cancel",
+                "dismiss"
+              ]
             },
             "dispatching": {
               "const": true

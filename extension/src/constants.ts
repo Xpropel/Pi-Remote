@@ -338,6 +338,10 @@ const PROTOCOL = {
       "message": "Cancellation could not be saved. Retry before restarting the relay or the message may still be sent.",
       "retryable": true
     },
+    "schedule_dismiss_failed": {
+      "message": "Dismissal could not be saved. This message is still on hold. Try again.",
+      "retryable": true
+    },
     "schedule_expiration": {
       "message": "Set the expiration after the first scheduled run.",
       "retryable": false

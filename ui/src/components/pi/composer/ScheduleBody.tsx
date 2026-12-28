@@ -53,7 +53,7 @@ export function ScheduleBody({ entry, fetchText, className, phone, children, rev
         {children}
       </div>
       {status === "error" && <span role="alert" className="text-(--cw-pi-error)">{t("Could not load the message. Select it to retry.")}</span>}
-      {expanded && (review && entry.state === "held" ? review(body, () => setBody(null)) : (
+      {expanded && (review && entry.state === "held" && !entry.pendingAction ? review(body, () => setBody(null)) : (
         <div className="max-h-48 overflow-y-auto overscroll-contain rounded-md bg-(--cw-bg) p-2 whitespace-pre-wrap [overflow-wrap:anywhere] select-text" tabIndex={0}>
           {body}
         </div>

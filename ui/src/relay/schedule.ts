@@ -30,6 +30,10 @@ export function scheduleDisplayText(entry: ScheduleEntry): string {
 /** Once a run is at the host, stopping the timer only prevents future runs. */
 export function scheduleCancelAction(entry: ScheduleEntry) {
   const preview = scheduleDisplayText(entry)
+  if (entry.pendingAction) {
+    const label = entry.pendingAction === "dismiss" ? tpl`Retry dismissal of ${preview}` : tpl`Retry cancellation of ${preview}`
+    return { text: __piT("Retry"), title: __piT("Retry"), label }
+  }
   if (entry.state === "held") {
     return { text: __piT("Dismiss"), label: tpl`Dismiss restored message: ${preview}`, title: __piT("Dismiss") }
   }
@@ -177,6 +181,7 @@ const RETIRE_TEXT: Record<ScheduleRetireReason, string> = {
 
 /** Schedule card status line: armed reports cadence and next fire time; terminal states report outcome (§3.7 one-line format). */
 export function scheduleStatusLine(entry: ScheduleEntry, now: number): string {
+  if (entry.pendingAction && entry.lastError) return localizeServerMessage(entry.lastError)
   if (entry.state === "held") return __piT("On hold after restore. Check the conversation before scheduling again.")
   if (entry.state === "failed") {
     if (entry.deliveryUnknown) return __piT("Delivery unconfirmed. Check the session before retrying.")

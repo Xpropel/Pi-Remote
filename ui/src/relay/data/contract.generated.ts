@@ -300,6 +300,7 @@ const scheduleBase = {
   retireReason: optional(choices("canceled", "session_ended", "expired", "max_fires", "missed",
     "delivery_failed", "confirmed_late", "replaced")),
   textPreview: text(0, 128), hasText: bool, deliveryPending: optional(literal(true)),
+  pendingAction: optional(choices("cancel", "dismiss")),
   dispatching: optional(literal(true)), lastDelivery: optional(choices("delivered", "canceled")),
   deliveryUnknown: optional(literal(true)), lastFiredAt: optional(version), lastError: optional(text(0, 2048)),
 }

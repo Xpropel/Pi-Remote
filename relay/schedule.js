@@ -24,7 +24,7 @@ const { ScheduleStore } = require("./scheduleStore");
 const {
   SCHEDULE_TICK_MS, SCHEDULE_MIN_INTERVAL_MS, SCHEDULE_DEFAULT_EXPIRE_MS, SCHEDULE_ONCE_GRACE_MS,
   SCHEDULE_RETAIN_MS, SCHEDULE_ROOM_ARMED_MAX, SCHEDULE_ACCOUNT_ARMED_MAX, SCHEDULE_CONFIRM_MS,
-  SCHEDULE_TEXT_MAX_BYTES, SCHEDULE_TEXT_PREVIEW_CHARS, SAVE_ERROR, CANCEL_ERROR, UNCONFIRMED,
+  SCHEDULE_TEXT_MAX_BYTES, SCHEDULE_TEXT_PREVIEW_CHARS, SAVE_ERROR, CANCEL_ERROR, DISMISS_ERROR, UNCONFIRMED,
   validateScheduleInput, cleanEntry, wireOf, scheduleCid, parseScheduleCid,
   sameRequest, matchesTarget, awaitingReceipt, markFailed,
   followingRun,
@@ -227,7 +227,10 @@ class ScheduleEngine {
     const saved = entry._cancelPending ? this.store.saveUpdate(accountId) : this._retire(entry, "canceled", now);
     if (!saved) entry._cancelPending = prior;
     this._changed();
-    return saved ? entry : { code: "server_error", error: CANCEL_ERROR };
+    if (saved) return entry;
+    return prior === "held"
+      ? { code: "schedule_dismiss_failed", error: DISMISS_ERROR }
+      : { code: "server_error", error: CANCEL_ERROR };
   }
 
   /* ---------------- State transitions ---------------- */

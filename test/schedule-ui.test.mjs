@@ -201,3 +201,16 @@ test("a held copy remains reviewable and never advertises a future dispatch", ()
   assert.equal(scheduleCancelAction(restored).text, "Dismiss")
   assert.equal(scheduleCancelAction(restored).label, "Dismiss restored message: Remember weekly report")
 })
+
+test("a pending action keeps its own warning and retry label", () => {
+  const warning = "Dismissal could not be saved. This message is still on hold. Try again."
+  const [held, running] = parseScheduleEntries([
+    entry({ state: "held", pendingAction: "dismiss", lastError: warning }),
+    entry({ id: "sch_secondkey", pendingAction: "cancel", lastError: "The timer may still be sent." }),
+  ])
+  assert.equal(scheduleStatusLine(held, NOW), warning)
+  assert.equal(scheduleCancelAction(held).label, "Retry dismissal of Remember weekly report")
+  assert.equal(scheduleCancelAction(running).text, "Retry")
+  assert.match(scheduleCancelAction(running).label, /Retry cancellation/)
+  assert.match(scheduleStatusLine(running, NOW), /may still be sent/)
+})

@@ -252,6 +252,18 @@ To replace one, include its ID as `replaces` in a new creation. Two viewers cann
 To dismiss it or stop future runs, mutate `schedules.cancel` with the target and `scheduleId`.
 A run already queued at the host can still require cancellation in Pi.
 
+If storage fails, keep the original row visible and use the latest schedule update to reconcile it.
+
+| Error | Preview while the write is pending | Viewer action |
+| --- | --- | --- |
+| `schedule_dismiss_failed` | `state: "held"` and `pendingAction: "dismiss"` | Keep the restored copy on hold. Offer **Retry** for dismissal and hide the reschedule form. |
+| `schedule_cancel_failed` | `state: "armed"` and `pendingAction: "cancel"` | Warn the reader that the previous schedule could resume after a restart. Offer **Retry** for cancellation. |
+
+Show `lastError` on either pending row. Send `schedules.cancel` with the original target and ID to
+retry. The relay also retries the save independently. A successful write clears `pendingAction` and
+publishes the settled state. These pending fields are transient. Update the viewer and relay together
+so both recognize the schedule preview fields.
+
 ## Usage reports
 
 Send `usage.get` with the selected `deviceId` and `accessRevision`. A full report includes a `snapshotId`. A later query can send `ifSnapshotId` to recheck it without transferring the daily rows again. Handle `unchanged: true`, `stale: true` and `available: false` separately. Use `force: true` for a manual refresh. Only reuse a body for its original login, computer and sharing revision. See [activity reports](../protocol/usage-activity.md) for the exact envelopes and offline behavior.

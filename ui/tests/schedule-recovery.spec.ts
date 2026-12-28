@@ -280,3 +280,41 @@ test("a delayed full message cannot reappear after real project access is withdr
     } finally { await app.close() }
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
+
+for (const phone of [true, false]) test((phone ? "phone" : "desktop") +
+  " keeps a failed dismissal on hold and lets the viewer retry without scheduling it", async ({ page }) => {
+  const root = mkdtempSync(join(tmpdir(), "pi-held-write-"))
+  try {
+    const app = await restore(root)
+    try {
+      const host = await register(app)
+      const { held, form } = await review(page, "http://127.0.0.1:" + app.relay.viewerPort, app.relay.cfg.viewerToken, phone)
+      const store = app.relay.schedule.store
+      const persist = store._persist
+      try {
+        store._persist = () => false
+        await held.getByRole("button", { name: /Dismiss restored message: Confirm/ }).click()
+        const error = held.filter({ hasText: "Dismissal could not be saved." })
+        await expect(error).toHaveCount(1)
+        await expect(error).toContainText("This message is still on hold.")
+        await expect(page.getByText(/message may still be sent/i)).toHaveCount(0)
+        await expect(form).toHaveCount(0)
+        await expect(error).toContainText("Confirm this prior message")
+        expect(store.armedCount("admin")).toBe(0)
+        expect(store.writePending).toBe(true)
+      } finally { store._persist = persist }
+      await held.getByRole("button", { name: /Retry dismissal/ }).click()
+      await expect(held).toHaveCount(1)
+      await expect(held).toContainText("Dismiss this message")
+      expect(store.writePending).toBe(false)
+      app.relay.schedule.tick(Date.now() + 60000)
+      const pong = once(host.socket, "pong")
+      host.socket.ping()
+      await pong
+      const commands = host.messages.filter(frame => frame.type === "command").map(frame => frame.command)
+      // Opening a conversation also asks the computer for its state.
+      expect(commands).not.toContain("prompt")
+      expect(store.armedCount("admin")).toBe(0)
+    } finally { await app.close() }
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
