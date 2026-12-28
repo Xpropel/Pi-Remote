@@ -189,8 +189,12 @@ export class QueryClient {
       const { code, message, retryable, retryAfterMs } = frame.error
       const error = new RelayError(code, localizeServerMessage(message), retryAfterMs)
       if (code === "access_changed" && "accessRevision" in job.params) {
+        // This request already received its final result. Withdrawing
+        // sibling reads must not spend another frame canceling this one.
+        this.active.delete(frame.id)
+        job.id = undefined
         this.connection.withdraw?.(job.params.deviceId, job.params.accessRevision ?? undefined)
-        if (this.active.get(frame.id) === job) job.readers.reject(Object.assign(error, { retryable: false }))
+        if (this.jobs.get(job.key) === job) job.readers.reject(Object.assign(error, { retryable: false }))
         return true
       }
       if (job.op !== "models.discover" && job.op !== "pairings.lookup" && retryable && error.retryAfterMs && error.retryAfterMs <= 2000 && job.attempts <= MAX_RETRIES) {

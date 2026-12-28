@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import { setImmediate as turn } from "node:timers/promises"
 import { rosterAccess, pruneRosterArchives, retiredCiphertexts } from "../ui/src/relay/rosterAccess.ts"
 import { historyRevision, replacedRoomIds, retiredHistory } from "../ui/src/relay/data/sessionAccess.ts"
-import { isQueryFrame, isRosterData } from "../ui/src/relay/data/contract.generated.ts"
+import { isCancelFrame, isQueryFrame, isRosterData } from "../ui/src/relay/data/contract.generated.ts"
 import { SessionChecks } from "../ui/src/relay/data/sessionChecks.ts"
 import { SessionLibrary } from "../ui/src/relay/data/sessionLibrary.ts"
 import { SessionPreview } from "../ui/src/relay/sessionPreview.ts"
@@ -170,7 +170,10 @@ test("denials retire active and queued readers, never dispatch a stale search an
   assert.equal(sent.length, 4)
   failure(sent[0])
   await Promise.all(jobs)
-  assert.equal(sent.filter(frame => frame.op === "sessions.search").length, 4)
+  const searches = sent.filter(frame => frame.op === "sessions.search")
+  assert.equal(searches.filter(isQueryFrame).length, 4)
+  assert.equal(searches.length, 7)
+  assert.deepEqual(searches.filter(isCancelFrame).map(frame => frame.id), sent.slice(1, 4).map(frame => frame.id))
   assert.deepEqual(withdrawn, [{ id: desk.id, revision: A }])
   const request = sent.at(-1)
   assert.equal(request.op, "usage.get")
@@ -224,7 +227,9 @@ test("a hidden or unknown ID is never a deletion and a late previous-scope check
   success(old, stale)
   await turn()
   assert.deepEqual(applied, [])
-  const fresh = sent[1]
+  assert.equal(sent.length, 3)
+  assert.deepEqual(sent[1], { type: "cancel", op: old.op, id: old.id })
+  const fresh = sent[2]
   assert.equal(fresh.params.accessRevision, B)
   success(fresh, { ...stale, accessRevision: B, removed: [], restored: [["visible", 8]] })
   await turn()
@@ -393,9 +398,11 @@ test("retiring several device searches in one step never starts the next withdra
   assert.equal(sent.length, 4)
   client.retireHistories(retired)
   await Promise.all(jobs)
-  assert.equal(sent.length, 5)
-  assert.equal(sent[4].params.deviceId, "other")
-  success(sent[4], { available: false, reason: "no_data", deviceId: "other" })
+  assert.equal(sent.length, 9)
+  assert.equal(sent.filter(isQueryFrame).length, 5)
+  assert.deepEqual(sent.filter(isCancelFrame).map(frame => frame.id), sent.slice(0, 4).map(frame => frame.id))
+  assert.equal(sent[8].params.deviceId, "other")
+  success(sent[8], { available: false, reason: "no_data", deviceId: "other" })
   assert.equal((await other).reason, "no_data")
   assert.equal(client.size, 0)
 })
