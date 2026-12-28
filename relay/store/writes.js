@@ -1463,15 +1463,18 @@ const writeMethods = defineMethods({
 
   // ---------- Cleanup / eviction / shutdown flush ----------
 
+  /** @param {string} roomId @param {import("./removal").Scope} [options] */
   drop(roomId, options) {
     return this.dropMany([roomId], options).has(roomId);
   },
 
+  /** @param {Iterable<string>} roomIds @param {import("./removal").Scope} [options] */
   dropMany(roomIds, options) {
     return removal.dropMany(this, roomIds, options);
   },
 
-  /** Any data, checkpoint, manifest or unfinished replacement in scope. */
+  /** Any data, checkpoint, manifest or unfinished replacement in scope.
+   * @param {string} roomId @param {import("./removal").Scope} [options] */
   roomFileExists(roomId, { deviceId } = {}) {
     if (!safeRoomId(roomId)) return false;
     return removal.discover(this, new Set([roomId]), deviceId).has(roomId);

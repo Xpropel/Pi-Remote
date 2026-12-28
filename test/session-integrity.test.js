@@ -305,6 +305,167 @@ test("cleanup waits for the complete original journal if a partial rewrite is in
   assert.equal(restored.pending.size, 3);
 });
 
+function removalFixture(t) {
+  const root = fixture(t);
+  const accounts = path.join(root, "accounts"), data = path.join(root, "rooms");
+  const accountId = "personal", deviceId = "desk";
+  const commits = [], frames = [];
+  const viewer = { readyState: 1, bufferedAmount: 0, send: text => frames.push(JSON.parse(text)), _state: { accountId } };
+  const rooms = {
+    sessionPolicy: () => ({ revision: "e".repeat(32) }),
+    cleanup: new SessionCleanup(accounts, accountId), viewers: new Set([viewer]),
+    peek: () => null, broadcastRoomList() {}, purgeSessionState() { return true; },
+  };
+  const index = { forgetSessions(_account, _device, ids) { commits.push([...ids]); return true; } };
+  const store = new RoomStore(data, { prewarm: false });
+  const request = { accountId, deviceId, store, index, rooms, devices: new Map(), config: {} };
+  t.after(() => request.store.close());
+  const drop = (ids, recovering = false) => purgeSessions({ ...request, ids, recovering });
+  const restart = async () => {
+    await request.store.close();
+    request.store = new RoomStore(data, { prewarm: false });
+    rooms.cleanup = new SessionCleanup(accounts, accountId);
+  };
+  return { data, accountId, deviceId, commits, frames, rooms, request, restart, drop };
+}
+
+for (const layout of ["flat", "grouped"]) {
+  test("recovery verifies the now empty " + layout + " transcript directory before confirming cleanup", async t => {
+    const { data, deviceId, commits, frames, rooms, request, restart, drop } = removalFixture(t);
+    const folder = layout === "flat" ? data : path.join(data, deviceId, "--example--");
+    fs.mkdirSync(folder, { recursive: true });
+    const transcript = path.join(folder, "notes.jsonl");
+    fs.writeFileSync(transcript, "last file");
+    let blocked = true;
+    const sync = (dir, options) => {
+      assert.equal(options.strict, true);
+      if (blocked && dir === folder) throw Object.assign(new Error("directory unavailable"), { code: "EIO" });
+      return true;
+    };
+    request.store._fsyncDir = sync;
+    assert.deepEqual(drop(["notes"]), []);
+    assert.ok(!fs.existsSync(transcript));
+    await restart();
+    request.store._fsyncDir = sync;
+    assert.deepEqual(drop(["notes"], true), []);
+    assert.ok(rooms.cleanup.holdsRoom("notes"));
+    assert.deepEqual(commits, []);
+    assert.deepEqual(frames, []);
+    blocked = false;
+    assert.deepEqual(drop(["notes"], true), ["notes"]);
+    assert.equal(rooms.cleanup.holdsRoom("notes"), false);
+    assert.deepEqual(commits, [["notes"]]);
+    assert.deepEqual(frames.map(f => f.data.removed), [["notes"]]);
+  });
+}
+
+test("a missing-directory error during sync cannot confirm deletion in a folder that is still present", t => {
+  const { data, rooms, request, drop } = removalFixture(t);
+  fs.writeFileSync(path.join(data, "first.jsonl"), "first");
+  const fail = t.mock.method(request.store, "_fsyncDir", () => {
+    throw Object.assign(new Error("retry"), { code: "ENOENT" });
+  });
+  try { assert.deepEqual(drop(["first"]), []); }
+  finally { fail.mock.restore(); }
+  assert.equal(rooms.cleanup.holdsRoom("first"), true);
+  assert.deepEqual(drop(["first"], true), ["first"]);
+});
+
+test("a prior failed directory sync cannot narrow the set of recovered removals", t => {
+  const { data, rooms, request, drop } = removalFixture(t);
+  fs.writeFileSync(path.join(data, "one.jsonl"), "last");
+  const fail = t.mock.method(request.store, "_fsyncDir", () => {
+    throw Object.assign(new Error("retry"), { code: "EIO" });
+  });
+  try {
+    assert.deepEqual(drop(["one"]), []);
+    assert.deepEqual(drop(["one", "two"], true), []);
+  } finally { fail.mock.restore(); }
+  assert.equal(rooms.cleanup.holdsRoom("one"), true);
+  assert.equal(rooms.cleanup.holdsRoom("two"), true);
+  assert.deepEqual(drop(["one", "two"], true), ["one", "two"]);
+});
+
+test("a temporary missing-directory result cannot confirm removal of an existing transcript", async t => {
+  const { data, commits, frames, rooms, drop } = removalFixture(t);
+  const transcript = path.join(data, "notes.jsonl");
+  fs.writeFileSync(transcript, "original");
+  const read = fs.readdirSync;
+  const unavailable = t.mock.method(fs, "readdirSync", (name, ...options) => {
+    if (name === data) throw Object.assign(new Error("retry"), { code: "ENOENT" });
+    return read(name, ...options);
+  });
+  try { assert.deepEqual(drop(["notes"]), []); }
+  finally { unavailable.mock.restore(); }
+  assert.equal(fs.readFileSync(transcript, "utf8"), "original");
+  assert.ok(rooms.cleanup.holdsRoom("notes"));
+  assert.equal(commits.length + frames.length, 0);
+  assert.deepEqual(drop(["notes"], true), ["notes"]);
+  assert.equal(fs.existsSync(transcript), false);
+});
+
+test("a failed batch stays pending until a retry can confirm the complete result", async t => {
+  const { data, commits, frames, rooms, request, drop } = removalFixture(t);
+  const ids = ["one", "two"];
+  const files = ids.map(id => path.join(data, id + ".jsonl"));
+  for (const file of files) fs.writeFileSync(file, "original");
+  const interrupt = t.mock.method(request.store, "dropMany", () => {
+    fs.unlinkSync(files[0]);
+    throw Object.assign(new Error("interrupted"), { code: "EIO" });
+  });
+  try { assert.deepEqual(drop(ids), []); } finally { interrupt.mock.restore(); }
+  for (const id of ids) assert.ok(rooms.cleanup.holdsRoom(id));
+  assert.ok(fs.existsSync(files[1]));
+  assert.equal(commits.length + frames.length, 0);
+  assert.deepEqual(drop(ids, true), ids);
+  assert.deepEqual(commits, [ids]);
+  assert.deepEqual(frames.map(f => f.data.removed), [ids]);
+});
+
+test("a failed volume retains one shared recovery set across repeated directory syncs", t => {
+  const { data, deviceId, request } = removalFixture(t);
+  const ids = Array.from({ length: 200 }, (_, i) => "record-" + i);
+  const folders = Array.from({ length: 20 }, (_, i) => path.join(data, deviceId, "project-" + i));
+  for (const dir of folders) fs.mkdirSync(dir, { recursive: true });
+  const store = request.store;
+  const pending = store._pendingDropDirs;
+  const fail = t.mock.method(store, "_fsyncDir", () => {
+    throw Object.assign(new Error("retry"), { code: "EIO" });
+  });
+  try {
+    for (const batch of [ids, [...ids], ["another"], ids]) {
+      assert.equal(store.dropMany(batch, { deviceId, recovering: true }).size, 0);
+      assert.equal(pending.size, folders.length + 1);
+      assert.equal(new Set(pending.values()).size, 1);
+    }
+    assert.equal(pending.get(folders[0]).size, ids.length + 1);
+    assert.ok(pending.get(folders[0]).has("another"));
+    // An independent write failure in one folder must not alias the
+    // shared recovery set held by the rest of the volume.
+    fs.writeFileSync(path.join(folders[1], "local.jsonl"), "pending");
+    assert.equal(store.dropMany(["local", ids[0]], { deviceId }).size, 0);
+    assert.ok(pending.get(folders[1]).has("local"));
+    assert.ok(!pending.get(folders[0]).has("local"));
+  } finally { fail.mock.restore(); }
+  assert.equal(store.dropMany(ids, { deviceId, recovering: true }).size, ids.length);
+  assert.equal(pending.size, 0);
+});
+
+test("one confirmed removal uses the store discovery and verification passes once each", t => {
+  const { data, deviceId, drop } = removalFixture(t);
+  const folder = path.join(data, deviceId, "--example--");
+  fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(path.join(folder, "notes.jsonl"), "original");
+  const read = fs.readdirSync;
+  let scans = 0;
+  const observer = t.mock.method(fs, "readdirSync", (name, ...options) => {
+    if (name === folder) scans++;
+    return read(name, ...options);
+  });
+  try { assert.deepEqual(drop(["notes"]), ["notes"]); } finally { observer.mock.restore(); }
+  assert.equal(scans, 2);
+});
+
 test("failed unlink withholds confirmation, clears timers and invalidates old copies only on the target device", async t => {
   const dir = fixture(t);
   const accountId = "admin", deviceId = "main", id = "report";

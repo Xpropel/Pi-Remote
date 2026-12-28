@@ -104,6 +104,7 @@ class RoomStore {
     this._locator = null;
     // room id -> pinned room directory (grouped dir or this.dir). Pinned for the process lifetime:
     // once a room's directory is chosen, a later cwd change does not move an active file (resolved fresh on restart).
+    /** @type {Map<string, Set<string>>} */
     this._pendingDropDirs = new Map();
     this._roomDirs = new Map();
     this._migrationDone = false;
