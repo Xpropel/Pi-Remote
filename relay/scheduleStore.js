@@ -336,8 +336,9 @@ class ScheduleStore {
    * blocks that command and the remaining group. The successful prefix
    * keeps its dispatch markers and can still resolve independently.
    * @template {Run} T
-   * @param {readonly T[]} pending @param {number} now @param {(run: T) => void} deliver */
-  dispatchGroup(pending, now, deliver) {
+   * @param {readonly T[]} pending @param {number} now
+   * @param {(run: T) => boolean} ready @param {(run: T) => void} deliver */
+  dispatchGroup(pending, now, ready, deliver) {
     const accountId = pending[0]?.entry.accountId;
     const bucket = this._accounts.get(accountId);
     if (!bucket) return;
@@ -348,10 +349,13 @@ class ScheduleStore {
       bucket.get(entry.id) === entry && entry.state === "armed" && !entry.deliveryPending &&
       !entry._firing && !entry._missedOffline && entry.firedCount + 1 === fireNo &&
       entry.nextAt <= now && now < entry.expireAt);
-    if (!group.length) return;
+    // A single run has no ticket for recovery. Check before installing
+    // its marker. In a batch, check before spending each individual ticket.
+    if (!group.length || (group.length === 1 && !ready(group[0]))) return;
     const file = this._file(accountId);
     let handoff;
     let keep = false;
+    let deferred = false;
     let index = 0;
     try {
       if (group.length > 1 && file) {
@@ -368,6 +372,12 @@ class ScheduleStore {
       for (; index < group.length; index++) {
         const run = group[index];
         if (!run.entry._firing) continue;
+        if (group.length > 1 && !ready(run)) {
+          run.entry._firing = null;
+          this._noteDirty(run.entry);
+          deferred = true;
+          continue;
+        }
         if (handoff) {
           handoff.spend(index);
           if (!this.current(accountId)) throw new Error("Schedule table changed during handoff");
@@ -375,6 +385,7 @@ class ScheduleStore {
         delete run.entry._firing.handoff;
         deliver(run);
       }
+      if (deferred) keep = !this.saveUpdate(accountId);
     } catch (error) {
       log("scheduled group interrupted:", fileErrorCode(error) || "handoff failed");
       for (const { entry } of group.slice(index)) {

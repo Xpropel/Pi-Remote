@@ -18,7 +18,8 @@
  */
 const { cleanCid } = require("./store/codec");
 const { UNREGISTERED_DEVICE } = require("./devices");
-const { log } = require("./util");
+const { log, fileErrorCode } = require("./util");
+const { isRecord } = require("./metadata");
 const { ScheduleStore } = require("./scheduleStore");
 const {
   SCHEDULE_TICK_MS, SCHEDULE_MIN_INTERVAL_MS, SCHEDULE_DEFAULT_EXPIRE_MS, SCHEDULE_ONCE_GRACE_MS,
@@ -40,44 +41,71 @@ const INBOX_TITLES = {
 };
 
 /**
- * Schedule engine: owns the tick loop and all state transitions; room lookup/delivery are injected via host
- * (rooms wiring: peekRoom / deliver), and inbox notifications via inbox (skipped when absent).
- * deliver(room, entry, fireNo, done): done({ok:true}) / done({ok:false, error}); a token guard ensures
- * single settlement and ignores late callbacks.
+ * @import { Entry, Fields, Target, Retirement } from "./scheduleRecord"
+ * @import { Alert, InboxStore } from "./inbox"
+ * @typedef {Target & {online?: boolean}} Room
+ * @typedef {{ok: true, confirmed?: boolean, pending?: boolean, canceled?: boolean} |
+ *   {ok: false, unknown?: boolean, error?: string, confirmed?: never, canceled?: never}} Delivery
+ * @typedef {(outcome: Delivery, writes?: Set<string> | null) => void} Done
+ * @typedef {{entry: Entry, room: Room, fireNo: number}} Due
+ * @typedef {keyof typeof INBOX_TITLES} AlertReason
+ * @typedef {[Entry, AlertReason]} Notice
+ * @typedef {{writes: Set<string>, alerts: Notice[]}} Maintenance
+ * @typedef {{cleanup: boolean, items: {entry: Entry, row: Alert}[]}} Recovery
+ * @typedef {{paused?: () => boolean, peekRoom?: (id: string) => Room | null | undefined,
+ *   restoreRoom?: (entry: Entry) => Room | null | undefined,
+ *   lookupReceipt?: (entry: Entry, cid: string) => import("./receipts").Outcome | null | undefined,
+ *   deliver: (room: Room, entry: Entry, fireNo: number, done: (outcome: Delivery) => void) => void,
+ *   flushInbox?: () => void, onDirty?: () => void}} Host
+ * @typedef {{store: ScheduleStore, inbox?: InboxStore | null, now?: () => number,
+ *   tickMs?: number, graceMs?: number, startGraceMs?: number}} Options
+ */
+
+/**
+ * The engine owns timer state. The host provides room lookup and delivery.
+ * A run accepts a single settlement and ignores late callbacks.
  */
 const WITHDRAWN_INTENT = Object.freeze({ code: "session_switched", error: "Target session changed; operation was not executed" });
 const CREATION_UNKNOWN = "Creation unconfirmed. Check the schedule list before creating another task.";
 
+/** @param {Entry} entry */
 function receiptTarget(entry) {
   return { id: entry.roomId, deviceId: entry.deviceId, accountId: entry.accountId };
 }
 
 // A whole batch has durable markers before the first call to the
 // host. Only a run with installed callbacks can have a live receipt.
-/** @param {import("./scheduleRecord").Entry} entry */
+/** @param {Entry} entry */
 function sentRun(entry) {
   const firing = entry._firing;
   return firing?.confirm ? firing : undefined;
 }
 
 class ScheduleEngine {
-  constructor({ store, inbox = null, now, tickMs, graceMs, startGraceMs } = {}) {
-    if (!store) throw new Error("ScheduleEngine requires a ScheduleStore");
+  /** @param {Options} options */
+  constructor(options) {
+    if (!options?.store) throw new Error("ScheduleEngine requires a ScheduleStore");
+    const { store, inbox = null, now, tickMs, graceMs, startGraceMs } = options;
     this.store = store;
     this.inbox = inbox;
     this._now = typeof now === "function" ? now : Date.now;
-    this.tickMs = Number.isFinite(tickMs) && tickMs > 0 ? tickMs : SCHEDULE_TICK_MS;
-    this.graceMs = Number.isFinite(graceMs) && graceMs >= 0 ? graceMs : SCHEDULE_ONCE_GRACE_MS;
+    this.tickMs = typeof tickMs === "number" && Number.isFinite(tickMs) && tickMs > 0 ? tickMs : SCHEDULE_TICK_MS;
+    this.graceMs = typeof graceMs === "number" && Number.isFinite(graceMs) && graceMs >= 0 ? graceMs : SCHEDULE_ONCE_GRACE_MS;
     // Startup grace period: after a relay restart, extensions need time to reconnect and register.
     // Within this window, missing rooms are treated as offline rather than ended.
-    this.startGraceMs = Number.isFinite(startGraceMs) && startGraceMs >= 0 ? startGraceMs : 60 * 1000;
+    this.startGraceMs = typeof startGraceMs === "number" && Number.isFinite(startGraceMs) && startGraceMs >= 0 ? startGraceMs : 60 * 1000;
+    /** @type {Host | null} */
     this.host = null;
+    /** @type {NodeJS.Timeout | null} */
     this._timer = null;
+    /** @type {{done: Done, outcome: Delivery}[]} */
     this._outcomes = [];
+    /** @type {NodeJS.Immediate | null} */
     this._flushHandle = null;
     this._startedAt = 0;
   }
 
+  /** @param {Host | null} host */
   bindHost(host) {
     this.host = host || null;
   }
@@ -93,9 +121,9 @@ class ScheduleEngine {
     if (this._timer) return;
     this._startedAt = this._now();
     // Run an initial reconciliation pass (section 3.4: evaluate persisted nextAt vs now) before starting the interval.
-    try { this.tick(); } catch (startupError) { log("schedule startup tick failed:", startupError.message); }
+    try { this.tick(); } catch (startupError) { log("schedule startup tick failed:", fileErrorCode(startupError) ?? "unavailable"); }
     this._timer = setInterval(() => {
-      try { this.tick(); } catch (tickError) { log("schedule tick failed:", tickError.message); }
+      try { this.tick(); } catch (tickError) { log("schedule tick failed:", fileErrorCode(tickError) ?? "unavailable"); }
     }, this.tickMs);
     if (typeof this._timer.unref === "function") this._timer.unref();
   }
@@ -109,6 +137,7 @@ class ScheduleEngine {
 
   /* ---------------- Command surface (viewer -> rooms -> engine) ---------------- */
 
+  /** @param {Entry} entry @param {Fields} fields */
   _resolveCreation(entry, fields) {
     if (!this.store.current(entry.accountId) || (entry._uncertainCreation && !this.store.saveUpdate(entry.accountId))) {
       return { code: "result_unknown", error: CREATION_UNKNOWN };
@@ -118,22 +147,25 @@ class ScheduleEngine {
 
   /** Reconcile a viewer whose original create ack was
    * lost and whose host has since gone offline. Never create a room or
-   * schedule here, even if retention expires during the retry. */
+   * schedule here, even if retention expires during the retry.
+   * @param {string} accountId @param {unknown} raw */
   priorCreation(accountId, raw, now = this._now()) {
-    const key = cleanCid(raw?.creationKey);
+    if (!isRecord(raw)) return null;
+    const key = cleanCid(raw.creationKey);
     if (!key) return null;
     const prior = this.store.findCreation(accountId, key, now);
-    if (prior?.withdrawn) return WITHDRAWN_INTENT;
+    if (prior && "withdrawn" in prior) return WITHDRAWN_INTENT;
     if (!prior || prior.roomId !== raw.roomId || !prior.deviceId) return null;
     const validated = validateScheduleInput(raw, prior.createdAt);
     return validated.fields ? this._resolveCreation(prior, { ...validated.fields, deviceId: prior.deviceId }) : validated;
   }
 
-  /** Create a schedule: validate, enforce caps, persist. Returns { entry } or { code, error }. */
+  /** Create a schedule: validate, enforce caps, persist. Returns { entry } or { code, error }.
+   * @param {string} accountId @param {unknown} raw */
   create(accountId, raw, now = this._now()) {
-    const key = cleanCid(raw?.creationKey);
+    const key = isRecord(raw) ? cleanCid(raw.creationKey) : null;
     const previous = key ? this.store.findCreation(accountId, key, now) : null;
-    if (previous?.withdrawn) return WITHDRAWN_INTENT;
+    if (previous && "withdrawn" in previous) return WITHDRAWN_INTENT;
     if (key && this.store.unavailable(accountId)) return { code: "server_error", error: SAVE_ERROR };
     // Relative times and default expiry belong to the first accepted request.
     // A retry can arrive after the original target fired, expired or was canceled.
@@ -174,20 +206,21 @@ class ScheduleEngine {
    * wire shape never carries the body, so this is the one path that hands
    * it out — as a payload for the requesting viewer only, never broadcast.
    * Returns { id, roomId, text } or null when the id is unknown.
-   */
+   * @param {string} accountId @param {unknown} id */
   textOf(accountId, id) {
     const entry = typeof id === "string" ? this.store.get(accountId, id) : null;
     if (!entry) return null;
     return { id: entry.id, roomId: entry.roomId, text: entry.text };
   }
 
-  /** Cancel or retry an uncommitted cancellation. Never confirm a memory-only change. */
+  /** Cancel or retry an uncommitted cancellation. Never confirm a memory-only change.
+   * @param {string} accountId @param {unknown} id */
   cancel(accountId, id, now = this._now(), stopTimer = false) {
     const entry = typeof id === "string" ? this.store.get(accountId, id) : null;
     if (!entry || (entry.state !== "armed" && entry.state !== "held" && !entry._cancelPending)) return null;
     // Once the frame was sent, only the host can cancel its queued copy.
     if (sentRun(entry) && !(stopTimer && entry.kind === "every")) return { code: "queue_locked", error: "This run was sent to the host. If still pending, cancel it in the queue." };
-    const prior = entry._cancelPending || entry.state;
+    const prior = entry._cancelPending ?? (entry.state === "held" ? "held" : "armed");
     // Future runs stopped on the first attempt. A host receipt may
     // have settled the previous run while storage was unavailable.
     // Retry only the save, preserving that verdict and its run number.
@@ -199,6 +232,7 @@ class ScheduleEngine {
 
   /* ---------------- State transitions ---------------- */
 
+  /** @param {Entry} entry @param {Retirement} reason @param {number} now @param {Set<string> | null} [writes] */
   _retire(entry, reason, now, writes = null) {
     const firing = sentRun(entry);
     if (firing) {
@@ -216,6 +250,7 @@ class ScheduleEngine {
     return this.store.update(entry, now, writes);
   }
 
+  /** @param {Entry} entry @param {number} now @param {unknown} errorText @param {number} [unconfirmedFire] @param {Maintenance | null} [batch] */
   _fail(entry, now, errorText, unconfirmedFire = 0, batch = null) {
     markFailed(entry, errorText, unconfirmedFire);
     this.store.update(entry, now, batch?.writes);
@@ -227,11 +262,13 @@ class ScheduleEngine {
   // Each account's table includes the full message bodies. A reconnect
   // or expiry wave can change every row in one synchronous pass. Commit
   // those transitions together before publishing alerts or sending work.
+  /** @param {Maintenance} batch @param {number} now */
   _saveMaintenance(batch, now) {
     for (const accountId of batch.writes) this.store.saveUpdate(accountId);
     this._inboxErrors(batch.alerts, now);
   }
 
+  /** @param {Notice[]} alerts @param {number} now */
   _inboxErrors(alerts, now) {
     if (!alerts.length || !this.inbox?.upsertScheduleError) return;
     const rows = alerts.map(([entry, reason]) => ({
@@ -254,7 +291,7 @@ class ScheduleEngine {
         this.inbox.upsertScheduleError(row, now);
         this.host?.flushInbox?.();
       } catch (error) {
-        log("failed to write schedule failure to inbox:", row.key, error.message);
+        log("failed to write schedule failure to inbox:", row.key, fileErrorCode(error) ?? "unavailable");
       }
     }
   }
@@ -262,17 +299,24 @@ class ScheduleEngine {
   // The schedule and inbox are independent atomic files. Reconcile a
   // partial save only after the durable receipt has been checked. A
   // failed read keeps the work pending until the inbox is available.
+  /** @param {Entry[]} entries @param {number} now */
   _restoreAlerts(entries, now) {
+    const inbox = this.inbox;
+    if (!inbox?.reconcileSchedule) {
+      for (const entry of entries) delete entry._restoreAlert;
+      return;
+    }
+    /** @type {Map<string, Recovery>} */
     const groups = new Map();
     for (const entry of entries) {
-      if (!this.inbox?.reconcileSchedule) { delete entry._restoreAlert; continue; }
+      /** @type {AlertReason | undefined} */
       let reason;
       if (entry.state === "failed") reason = entry._unconfirmedFire ? "unconfirmed" : "delivery_failed";
       else if (entry.retireReason === "missed") reason = "missed";
       else if (entry.retireReason === "session_ended") reason = this._endedReason(entry);
       let group = groups.get(entry.accountId);
       if (!group) {
-        group = { cleanup: this.inbox.needsScheduleCleanup?.(entry.accountId) ?? true, items: [] };
+        group = { cleanup: inbox.needsScheduleCleanup?.(entry.accountId) ?? true, items: [] };
         groups.set(entry.accountId, group);
       }
       if (!reason && !group.cleanup) {
@@ -281,27 +325,28 @@ class ScheduleEngine {
       }
       const row = {
         key: `sched:${entry.id}`, roomId: entry.roomId, accountId: entry.accountId,
-        deviceId: entry.deviceId || null, title: INBOX_TITLES[reason], at: entry.stateAt,
+        deviceId: entry.deviceId || null, title: reason ? INBOX_TITLES[reason] : undefined, at: entry.stateAt,
       };
       group.items.push({ entry, row });
     }
     let ready = false;
     for (const { items: group } of groups.values()) {
       if (!group.length) continue;
-      const complete = this.inbox.reconcileSchedules
-        ? this.inbox.reconcileSchedules(group.map(item => item.row), now)
-        : group.every(item => this.inbox.reconcileSchedule(item.row, now));
+      const complete = inbox.reconcileSchedules
+        ? inbox.reconcileSchedules(group.map(item => item.row), now)
+        : group.every(item => inbox.reconcileSchedule(item.row, now));
       for (const { entry, row } of group) {
         if (!complete) { entry._restoreAlert = true; continue; }
         delete entry._restoreAlert;
         ready = true;
-        if (row.title && entry.deviceId && this.inbox.hasScheduleAlert(entry.accountId, entry.roomId, entry.deviceId) &&
-            !this.host.peekRoom?.(entry.roomId)) this.host.restoreRoom?.(entry);
+        if (row.title && entry.deviceId && inbox.hasScheduleAlert(entry.accountId, entry.roomId, entry.deviceId) &&
+            !this.host?.peekRoom?.(entry.roomId)) this.host?.restoreRoom?.(entry);
       }
     }
-    if (ready) this.host.flushInbox?.();
+    if (ready) this.host?.flushInbox?.();
   }
 
+  /** @param {Entry} entry @returns {AlertReason} */
   _endedReason(entry) {
     if (entry.deliveryPending) return "ended_pending";
     return entry._confirmedFire === entry.firedCount ? "ended_delivered" : "session_ended";
@@ -309,6 +354,7 @@ class ScheduleEngine {
 
   // Only a precisely identified late verdict can resolve an uncertain run.
   // Reconcile the count but never silently re-arm a stopped recurring timer.
+  /** @param {Entry} entry @param {number} fireNo @param {boolean} canceled @param {number} now */
   _settleLate(entry, fireNo, canceled, now) {
     delete entry._unconfirmedFire;
     // A canceled command recovered without a queue acknowledgement
@@ -325,11 +371,13 @@ class ScheduleEngine {
     this._changed();
   }
 
-  /** Session ended/reset: retire armed entries for the departing account and computer. */
+  /** Session ended/reset: retire armed entries for the departing account and computer.
+   * @param {string} roomId @param {number} [now] @param {Target | null} [target] */
   retireRoom(roomId, now = this._now(), target = this.host?.peekRoom?.(roomId)) {
     if (!target || target.id !== roomId) return 0;
     const entries = this.store.armedOfRoom(roomId, target);
     if (!entries.length) return 0;
+    /** @type {Maintenance} */
     const batch = { writes: new Set(), alerts: [] };
     for (const entry of entries) {
       this._retire(entry, "session_ended", now, batch.writes);
@@ -344,7 +392,7 @@ class ScheduleEngine {
    * Delivery failure reported via remote_message_failed (correlated by cid): the command ack may already have
    * succeeded (queued on the extension), so a later injection failure must still halt the schedule (section 3.4).
    * Fails either the in-flight fire or the latest counted fire; stale/unrelated cids are ignored.
-   */
+   * @param {unknown} cid @param {string} [errorText] @param {number} [now] @param {Target | null} [sourceRoom] */
   noteRemoteFailed(cid, errorText, now = this._now(), sourceRoom = null) {
     const parsed = parseScheduleCid(cid);
     if (!parsed) return false;
@@ -365,6 +413,7 @@ class ScheduleEngine {
   // An extension can finish processing its queue without evidence
   // linking a Pi user event to this request. Hold future runs immediately.
   // The only valid correction is a later verdict for the same firing.
+  /** @param {unknown} cid @param {number} [now] @param {Target | null} [sourceRoom] */
   noteRemoteUnknown(cid, now = this._now(), sourceRoom = null) {
     const parsed = parseScheduleCid(cid);
     if (!parsed) return false;
@@ -379,7 +428,8 @@ class ScheduleEngine {
   }
 
   /** Canceling an individual queued run is distinct from stopping a timer.
-   * Future intervals stay armed. Never turn a past confirmed run into a cancellation. */
+   * Future intervals stay armed. Never turn a past confirmed run into a cancellation.
+   * @param {unknown} cid @param {number} [now] @param {Target | null} [sourceRoom] */
   noteRemoteCanceled(cid, now = this._now(), sourceRoom = null) {
     const parsed = parseScheduleCid(cid);
     if (!parsed) return false;
@@ -409,7 +459,8 @@ class ScheduleEngine {
   }
 
   /** Skip intervals missed while the previous prompt waited in the host queue.
-   * A final or manually stopped timer must stay stopped after a late verdict. */
+   * A final or manually stopped timer must stay stopped after a late verdict.
+   * @param {Entry} entry @param {number} now */
   _resumeInterval(entry, now) {
     delete entry.deliveryPending;
     if (entry.state === "armed" && entry.kind === "every" && entry.nextAt <= now) {
@@ -419,7 +470,8 @@ class ScheduleEngine {
     if (entry.retireReason === "session_ended") this._restoreAlerts([entry], now);
   }
 
-  /** The extension may confirm injection before the prompt command returns. */
+  /** The extension may confirm injection before the prompt command returns.
+   * @param {unknown} cid @param {number} [now] @param {Target | null} [sourceRoom] */
   noteRemoteDelivered(cid, now = this._now(), sourceRoom = null) {
     const parsed = parseScheduleCid(cid);
     if (!parsed) return;
@@ -447,15 +499,16 @@ class ScheduleEngine {
   // The terminal receipt and the schedule update are separate atomic
   // writes. A process exit between them may leave the latter behind.
   // Only reconcile the exact run and binding, never dispatch to find out.
+  /** @param {Entry} entry @param {number} now */
   _recoverReceipt(entry, now) {
     const fireNo = entry._unconfirmedFire || (entry.deliveryPending ? entry.firedCount : 0);
     const retryUntil = entry._checkReceiptUntil;
     delete entry._checkReceiptUntil;
-    if (!fireNo || !this.host.lookupReceipt) return;
+    if (!fireNo || !this.host?.lookupReceipt) return;
     const cid = scheduleCid(entry, fireNo);
     const receipt = this.host.lookupReceipt(entry, cid);
     if (receipt === undefined) {
-      if (now < retryUntil) entry._checkReceiptUntil = retryUntil;
+      if (retryUntil && now < retryUntil) entry._checkReceiptUntil = retryUntil;
       return;
     }
     if (!receipt || receipt.at < entry.createdAt) return;
@@ -472,12 +525,15 @@ class ScheduleEngine {
   /* ---------------- tick and delivery ---------------- */
 
   tick(now = this._now()) {
-    if (!this.host) return;
+    const host = this.host;
+    if (!host) return;
     this._flushOutcomes();
+    /** @type {Map<string, Due[]>} */
     const due = new Map();
-    if (this.host.paused?.()) return;
+    if (this.host !== host || host.paused?.()) return;
     this.store.expireRetained(now);
     this.store.retryWrites();
+    /** @type {Maintenance} */
     const batch = { writes: new Set(), alerts: [] };
     try {
       this._collectDue(now, due, batch);
@@ -486,13 +542,18 @@ class ScheduleEngine {
       this._saveMaintenance(batch, now);
     }
     for (const group of due.values()) {
-      this.store.dispatchGroup(group, now, run => this._fire(run, group.length > 1));
+      if (this.host !== host) break;
+      this.store.dispatchGroup(group, now, run => this._ready(host, run),
+        run => this._fire(host, run, group.length > 1));
     }
     this._changed();
   }
 
+  /** @param {number} now @param {Map<string, Due[]>} due @param {Maintenance} batch */
   _collectDue(now, due, batch) {
+    if (!this.host) return;
     const work = this.store.armedEntries(true, true);
+    /** @type {Entry[] | undefined} */
     let alerts;
     for (const entry of work) {
       if (entry.state === "held") continue;
@@ -555,8 +616,10 @@ class ScheduleEngine {
         this._fail(entry, now, "The scheduled session changed devices. Recreate the schedule on the intended device.", 0, batch);
         continue;
       }
-      if (!due.has(entry.accountId)) due.set(entry.accountId, []);
-      due.get(entry.accountId).push({ entry, room, fireNo: entry.firedCount + 1 });
+      const run = { entry, room, fireNo: entry.firedCount + 1 };
+      const group = due.get(entry.accountId);
+      if (group) group.push(run);
+      else due.set(entry.accountId, [run]);
     }
   }
 
@@ -567,6 +630,7 @@ class ScheduleEngine {
     if (this._flushHandle) clearImmediate(this._flushHandle);
     this._flushHandle = null;
     if (!this._outcomes.length) return;
+    /** @type {Set<string>} */
     const writes = new Set();
     const pending = this._outcomes;
     this._outcomes = [];
@@ -577,10 +641,36 @@ class ScheduleEngine {
     }
   }
 
-  _fire({ entry, room, fireNo }, grouped) {
+  // A synchronous callback can close a room or change its binding
+  // between collection and delivery. Leave unspent work to the next
+  // normal tick, including the original offline and expiry rules.
+  /** @param {Host} host @param {Due} run */
+  _ready(host, run) {
+    const { entry } = run;
+    let current;
+    try {
+      if (host !== this.host || host.paused?.()) return false;
+      current = host.peekRoom ? host.peekRoom(entry.roomId) : run.room;
+    } catch (error) {
+      // A lookup failure for one target does not invalidate the batch.
+      log("schedule target unavailable:", fileErrorCode(error) ?? "lookup failed");
+      return false;
+    }
+    if (!current?.online) {
+      if (entry.kind === "every") entry._missedOffline = true;
+      return false;
+    }
+    if (!matchesTarget(entry, current)) return false;
+    run.room = current;
+    return true;
+  }
+
+  /** @param {Host} host @param {Due} run @param {boolean} grouped */
+  _fire(host, { entry, room, fireNo }, grouped) {
     if (entry._firing?.fireNo !== fireNo || entry.state !== "armed") return;
     const prevNextAt = entry.nextAt;
     let settled = false;
+    /** @type {Done} */
     const done = (outcome, writes = null) => {
       if (settled) return;
       settled = true;
@@ -627,13 +717,13 @@ class ScheduleEngine {
       confirm: () => done({ ok: true, confirmed: true }),
     };
     try {
-      this.host.deliver(room, entry, fireNo, outcome => {
+      host.deliver(room, entry, fireNo, outcome => {
         if (!grouped || !this._timer || !outcome?.ok || settled) return done(outcome);
         this._outcomes.push({ done, outcome });
         if (!this._flushHandle) this._flushHandle = setImmediate(() => this._flushOutcomes());
       });
     } catch (deliverError) {
-      done({ ok: false, error: deliverError && deliverError.message ? deliverError.message : "Delivery failed" });
+      done({ ok: false, error: deliverError instanceof Error && deliverError.message ? deliverError.message : "Delivery failed" });
     }
   }
 }

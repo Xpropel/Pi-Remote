@@ -286,3 +286,132 @@ for (const action of ["end session", "cancel timer", "stop interval"]) {
     assert.equal(later.state, "retired");
   });
 }
+
+for (const action of ["detach", "pause", "disconnect", "switch computer", "lookup error"]) {
+  test("a host change during the first delivery leaves later eligible messages recoverable on " + action, () => {
+    const w = makeWorld();
+    const ids = ["first", "second", "independent"];
+    const jobs = ids.map(roomId => {
+      w.addRoom(roomId);
+      return w.engine.create(ACCT, { roomId, text: roomId, kind: "once", segment: "steer", at: T0 + 10 }).entry;
+    });
+    const host = w.engine.host;
+    const second = w.rooms.get("second");
+    let paused = false;
+    host.paused = () => paused;
+    const log = [];
+    let retry = false;
+    host.peekRoom = id => {
+      if (id === "second" && retry) {
+        retry = false;
+        throw new Error("Temporary room lookup failure");
+      }
+      return w.rooms.get(id) ?? null;
+    };
+    host.deliver = (room, _entry, _number, done) => {
+      log.push(room.id);
+      if (room.id === "first") {
+        if (action === "detach") w.engine.bindHost(null);
+        if (action === "pause") paused = true;
+        if (action === "lookup error") retry = true;
+        if (action === "disconnect") second.online = false;
+        if (action === "switch computer") w.rooms.set("second", { ...second, deviceId: "another" });
+      }
+      done({ ok: true, confirmed: true });
+    };
+    w.advance(10);
+    w.engine.tick();
+    const global = action === "detach" || action === "pause";
+    assert.deepEqual(log, global ? ["first"] : ["first", "independent"]);
+    assert.deepEqual(w.inbox.snapshot(), []);
+    const store = new ScheduleStore(w.accountsDir, { now: w.now });
+    store.primeAll();
+    assert.equal(store.readPending, false);
+    assert.equal(store.get(ACCT, jobs[0].id).state, "retired");
+    assert.equal(store.get(ACCT, jobs[1].id).state, "armed");
+    assert.equal(store.get(ACCT, jobs[1].id).firedCount, 0);
+    assert.equal(store.armedCount(ACCT), global ? 2 : 1);
+    second.online = true;
+    w.rooms.set("second", second);
+    paused = false;
+    const restored = new ScheduleEngine({ store, now: w.now, inbox: w.inbox });
+    restored.bindHost(host);
+    restored.tick();
+    restored.tick();
+    assert.deepEqual(log.sort(), [...ids].sort());
+  });
+}
+
+test("an offline recurring task defers its first run without a false receipt or a catch-up burst", () => {
+  const w = makeWorld();
+  w.addRoom("first");
+  const later = w.addRoom("later");
+  const add = roomId => w.engine.create(ACCT, { roomId, text: roomId, kind: "every", segment: "steer",
+    intervalMs: 60000, maxFires: 1 }).entry;
+  const first = add("first"), second = add("later");
+  const sent = [];
+  w.engine.host.deliver = (_room, entry, _number, done) => {
+    if (entry === first) later.online = false;
+    sent.push(entry.id);
+    done({ ok: true, confirmed: true });
+  };
+  w.advance(60000);
+  w.engine.tick();
+  assert.deepEqual(sent, [first.id]);
+  w.advance(240000);
+  later.online = true;
+  w.engine.tick();
+  assert.equal(second.nextAt, w.now() + 60000);
+  assert.equal(second.firedCount, 0);
+  assert.equal(second.deliveryPending, undefined);
+  w.advance(59999);
+  w.engine.tick();
+  assert.equal(sent.length, 1);
+  w.advance(1);
+  w.engine.tick();
+  assert.deepEqual(sent, [first.id, second.id]);
+  assert.equal(w.store.get(ACCT, second.id).state, "retired");
+  assert.deepEqual(w.inbox.snapshot(), []);
+});
+
+test("an unspent handoff survives a deferred update failure and reopens without replaying the prefix", t => {
+  const w = makeWorld();
+  w.addRoom("first");
+  const later = w.addRoom("later");
+  const add = roomId => w.engine.create(ACCT, { roomId, text: roomId, kind: "once", segment: "steer", at: T0 + 5 }).entry;
+  const first = add("first"), second = add("later");
+  const file = w.store._file(ACCT);
+  const sent = [];
+  const rename = fs.renameSync;
+  let deferred = false;
+  const fault = t.mock.method(fs, "renameSync", (src, dest) => {
+    if (deferred && dest === file) throw Object.assign(Error("temporary"), { code: "EIO" });
+    return rename(src, dest);
+  });
+  w.engine.host.deliver = (_room, entry, _number, done) => {
+    sent.push(entry.id);
+    done({ ok: true, confirmed: true });
+    if (entry === first) {
+      later.online = false;
+      deferred = true;
+    }
+  };
+  w.advance(5);
+  w.engine.tick();
+  fault.mock.restore();
+  assert.deepEqual(sent, [first.id]);
+  assert.equal(w.store.writePending, true);
+  assert.ok(fs.existsSync(path.join(path.dirname(file), "schedules.handoff")));
+  const store = new ScheduleStore(w.accountsDir, { now: w.now });
+  store.primeAll();
+  assert.equal(store.readPending, false);
+  assert.equal(store.get(ACCT, second.id).state, "armed");
+  assert.equal(store.get(ACCT, first.id).state, "retired");
+  const restored = new ScheduleEngine({ store, now: w.now, inbox: w.inbox });
+  restored.bindHost(w.engine.host);
+  later.online = true;
+  restored.tick();
+  restored.tick();
+  assert.deepEqual(sent, [first.id, second.id]);
+  assert.deepEqual(w.inbox.snapshot(), []);
+});
