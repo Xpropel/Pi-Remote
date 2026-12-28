@@ -426,7 +426,7 @@ describe("round 4: thinking renders as Markdown", () => {
     assert.match(prose, /const LookContext = createContext<MarkdownLook>\(REPLY_LOOK\)/)
     assert.match(prose, /const \{ components \} = useContext\(LookContext\)/)
     assert.match(prose, /const THINKING_LOOK: MarkdownLook = \{ components: THINKING_COMPONENTS, openCode: \(text\) => <ThinkingCode text=\{text\} \/> \}/)
-    assert.match(prose, /\{tail\.open != null && look\.openCode\(tail\.open, tail\.lang\)\}/)
+    assert.match(prose, /\{tail\.open != null && look\.openCode\(tail\.open, tail\.lang, activeBase \+ lineBreaks\(tail\.head\) \+ 1\)\}/)
     assert.match(entry, /<LookContext\.Provider value=\{THINKING_LOOK\}>/)
     assert.match(entry, /const body = streaming \? <StreamingMarkdown text=\{text\} \/> : <MarkdownBlock content=\{cut \? closeOpenMarkdown\(text\) : text\} \/>/)
     // Font size/color follow kit thinking block (--cw-thinking-body), not AgentProse
@@ -486,7 +486,7 @@ describe("round 4: partial inline markers (closeOpenInline)", () => {
   test("applies only to truncated tail / cut stopReasons; leaves normal replies untouched", () => {
     const prose = code(read(`${CONV}/PiProse.tsx`))
     assert.match(prose, /return \{ head: closeOpenMarkdown\(split\.tail\), open: null, lang: "plain" \}/)
-    assert.match(prose, /<MarkdownBlock content=\{cut \? closeOpenMarkdown\(markdown\) : markdown\} \/>/)
+    assert.match(prose, /<MarkdownBlock content=\{cut \? closeOpenMarkdown\(markdown\) : markdown\} lineOffset=\{lineOffset\} \/>/)
     assert.match(transcript, /const CUT_STOPS = new Set\(\["aborted", "error", "length"\]\)/)
     assert.match(transcript, /if \(item\.live \|\| !CUT_STOPS\.has\(item\.stopReason \?\? ""\)\) return -1/)
     assert.match(transcript, /if \(b\.kind !== "text" && b\.kind !== "thinking"\) return -1/)
@@ -901,7 +901,7 @@ describe("round 5: streaming completion for strikethrough, links, and tables (cl
     const prose = code(read(`${CONV}/PiProse.tsx`))
     assert.match(prose, /if \(!last\.raw\.includes\("\\n"\)\) return \{ head, open: null, lang: "plain" \}/)
     assert.match(prose, /const lang = last\.lang\?\.trim\(\)\.split\(\/\\s\+\/\)\[0\] \|\| "plain"/)
-    assert.match(prose, /openCode: \(text, lang\) => <PiCodeBlock code=\{text\} lang=\{lang\} streaming \/>/)
+    assert.match(prose, /openCode: \(text, lang, line\) => <PiCodeBlock key=\{line\} code=\{text\} lang=\{lang\} sourceLine=\{line\} streaming \/>/)
     assert.match(codeBlock, /const viaShiki = route\.via === "shiki" && !streaming/)
     assert.match(codeBlock, /useCachedHighlightLines\(viaShiki \? text : null, viaShiki \? route\.lang : null\)/)
   })
