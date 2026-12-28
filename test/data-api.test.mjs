@@ -125,6 +125,38 @@ test("removals and restorations travel to the active account without opt-in, and
   for (const viewer of [a, b]) assert.deepEqual((await viewer.next(check)).data, restored)
 })
 
+test("a whole-library restoration stays ordered over multiple status frames and needs no checks without viewers", async t => {
+  const app = await fixture(t)
+  const computer = await machine(app)
+  const rows = sessionRows(215)
+  const ids = rows.map(row => row.id)
+  await computer.publish(rows)
+  await computer.publish([], { full: true })
+  const catalog = app.relay.index.sessionCatalog("admin", deviceId)
+  assert.ok(catalog.read(ids.at(-1)).deleted)
+  const reads = t.mock.method(catalog, "readStates")
+  await computer.publish(rows)
+  assert.equal(reads.mock.callCount(), 0)
+  assert.ok(catalog.read(ids.at(-1)).clearedAt)
+
+  const phone = await app.connect()
+  const desktop = await app.connect()
+  for (const field of ["removed", "restored"]) {
+    if (field === "removed") await computer.publish([], { full: true })
+    else await computer.publish(rows)
+    assert.deepEqual(reads.mock.calls.map(c => c.arguments[0].length), field === "removed" ? [] : [200, 15])
+    for (const keys of [ids.slice(0, 200), ids.slice(200)]) {
+      const pushed = await phone.next(check)
+      assert.ok(isUpdateFrame(pushed))
+      assert.deepEqual(await desktop.next(check), pushed)
+      const order = field === "removed" ? pushed.data.removed : pushed.data.restored.map(([id]) => id)
+      assert.deepEqual(order, keys)
+      assert.deepEqual(await phone.call("sessions.check", { deviceId, ids: keys }), pushed.data)
+    }
+    reads.mock.resetCalls()
+  }
+})
+
 test("only a registered file publisher can commit, a room only signals a change to its own computer", async t => {
   const server = await fixture(t)
   const current = await machine(server), other = await machine(server, "spare")

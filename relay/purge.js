@@ -120,12 +120,7 @@ function purgeSessions({ accountId, deviceId, ids, rooms, store, devices, index,
   }
   if (purgedIds.length) {
     if (!metadataSaved || (journal && !journal.finish(deviceId, purgedIds, accountId))) return [];
-    let published = purgedIds;
-    if (rooms.sessionPolicy?.(accountId, deviceId)?.fenced) {
-      const catalog = index.sessionCatalog(accountId, deviceId);
-      published = purgedIds.filter(id => catalog.read(id)?.deleted);
-    }
-    announce(rooms, config, accountId, deviceId, "removed", published);
+    announce(rooms, config, accountId, deviceId, "removed", purgedIds, index);
     rooms.broadcastRoomList();
   }
   return purgedIds;

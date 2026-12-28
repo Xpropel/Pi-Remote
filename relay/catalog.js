@@ -24,8 +24,7 @@ function notifyRestore(rooms, accountId, deviceId, ids, config, index) {
     const room = rooms.peek(id);
     if (room?.accountId === accountId && room.deviceId === deviceId) rooms.attachReceipts(room);
   }
-  const store = index.sessionCatalog(accountId, deviceId);
-  announce(rooms, config, accountId, deviceId, "restored", ids.map(id => [id, store.read(id).clearedAt]));
+  announce(rooms, config, accountId, deviceId, "restored", ids, index);
 }
 
 // The computer computes a digest of its observation. Bind it to

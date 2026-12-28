@@ -356,3 +356,65 @@ test("UTF-8 and quoted previews stay within the relay budget in both wire format
     else assert.equal(wire.messages.at(-1).id, "m27");
   }
 });
+
+test("session status broadcasts skip unused restoration lookups and serialize each shared frame once", t => {
+  const { announce } = require("../relay/api/lifecycle");
+  const { isUpdateFrame } = require("../relay/api/contract.mjs");
+  const account = "private", device = "desk";
+  const events = Array.from({ length: 215 }, (_, i) => ["id-" + i, i + 1]);
+  const viewer = (accountId, list) => ({
+    _state: { accountId }, readyState: 1, bufferedAmount: 0, send: text => list.push(text),
+  });
+  const first = [], second = [], excluded = [];
+  const rooms = { viewers: new Set([viewer("other", excluded)]), sessionPolicy: () => ({ revision: "a".repeat(32) }) };
+  const ids = events.map(([key]) => key);
+  const stored = new Map(events.map(([key, clearedAt]) => [key, { deleted: false, clearedAt }]));
+  const reads = [];
+  const index = { sessionCatalog(accountId, deviceId) {
+    assert.equal(accountId, account);
+    assert.equal(deviceId, device);
+    return { readStates(keys) {
+      reads.push(keys.length);
+      return new Map(keys.map(key => [key, stored.get(key)]));
+    } };
+  } };
+  announce(rooms, {}, account, device, "restored", ids, index);
+  assert.deepEqual(reads, []);
+  rooms.viewers.add(viewer(account, first));
+  rooms.viewers.add(viewer(account, second));
+  let encoded = 0;
+  const stringify = JSON.stringify;
+  const tracker = t.mock.method(JSON, "stringify", (value, ...options) => {
+    if (value?.op === "sessions.check") encoded++;
+    return stringify(value, ...options);
+  });
+  announce(rooms, {}, account, device, "restored", ids, index);
+  tracker.mock.restore();
+  assert.deepEqual(reads, [200, 15]);
+  assert.equal(first.length, 2);
+  assert.equal(encoded, first.length);
+  assert.deepEqual(second, first);
+  assert.deepEqual(excluded, []);
+  const frames = first.map(text => JSON.parse(text));
+  assert.ok(frames.every(isUpdateFrame));
+  assert.deepEqual(frames.flatMap(frame => frame.data.restored), events);
+  first.length = 0;
+  second.length = 0;
+  announce(rooms, { viewerMaxBufferBytes: 500 }, account, device, "removed", ids, index);
+  assert.ok(first.length > 2 && first.every(data => Buffer.byteLength(data) <= 500));
+  assert.deepEqual(second, first);
+  assert.deepEqual(first.flatMap(data => JSON.parse(data).data.removed), ids);
+  assert.deepEqual(reads, [200, 15]);
+
+  first.length = 0;
+  second.length = 0;
+  rooms.sessionPolicy = () => ({ revision: "b".repeat(32), fenced: true });
+  stored.set(ids[20], { deleted: true, updatedAt: 30 });
+  stored.delete(ids[201]);
+  announce(rooms, {}, account, device, "removed", ids, index);
+  assert.deepEqual(reads, [200, 15, 200, 15]);
+  assert.equal(first.length, 1);
+  assert.deepEqual(JSON.parse(first[0]).data.removed, [ids[20]]);
+  assert.deepEqual(second, first);
+  assert.deepEqual(excluded, []);
+});

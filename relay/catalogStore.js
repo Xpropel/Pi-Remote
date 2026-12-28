@@ -31,7 +31,8 @@ const {
  * @typedef {{id: string, modified: number}} SearchHit
  * @typedef {{end: number, hits: SearchHit[], origin?: SearchHit & {start: number}}} SearchPage
  * @typedef {{id: string, tag: string}} Tag
- * @typedef {Pick<CatalogStore, "revision" | "total" | "read" | "readMany" | "page" | "scan" |
+ * @typedef {{deleted: true, updatedAt: number} | {deleted: false, clearedAt?: number}} SessionState
+ * @typedef {Pick<CatalogStore, "revision" | "total" | "read" | "readMany" | "readStates" | "page" | "scan" |
  *   "tags" | "search" | "visibleTotal"> & {bind?: never, proof?: never}} EmptyCatalog
  */
 
@@ -77,6 +78,7 @@ const empty = {
   revision: "empty", total: 0,
   read() { return null; },
   readMany() { return new Map(); },
+  readStates() { return new Map(); },
   page() { return []; },
   scan() { return []; },
   tags() { return []; },
@@ -244,18 +246,38 @@ class CatalogStore {
   readMany(ids) {
     /** @type {Map<string, CatalogRow>} */
     const rows = new Map();
-    if (!ids.length) return rows;
+    this.#visibleRows(ids, record => addPreview(rows, record));
+    return rows;
+  }
+
+  // Session checks must validate each record, including any live body.
+  // Only retain the generation, and propagate a bad read to the caller.
+  /** @param {readonly string[]} ids @returns {ReadonlyMap<string, SessionState>} */
+  readStates(ids) {
+    /** @type {Map<string, SessionState>} */
+    const states = new Map();
+    this.#visibleRows(ids, record => {
+      const row = unpack(record);
+      if (row) states.set(row.id, row.deleted ? { deleted: true, updatedAt: row.updatedAt }
+        : { deleted: false, clearedAt: row.clearedAt });
+    });
+    return states;
+  }
+
+  /** @param {readonly string[]} ids @param {(record: SqlRow) => void} visit */
+  #visibleRows(ids, visit) {
+    if (!ids.length) return;
     if (ids.length === 1) {
-      addPreview(rows, this.sql(visibleEntry).get(ids[0]));
-      return rows;
+      const row = this.sql(visibleEntry).get(ids[0]);
+      if (row) visit(row);
+      return;
     }
     const query = this.sql(`SELECT id, modified, gone, body FROM entries
       WHERE id IN (SELECT value FROM json_each(?)) AND visible=1`);
     for (let start = 0; start < ids.length; start += ROSTER_BATCH) {
       const keys = JSON.stringify(ids.slice(start, start + ROSTER_BATCH));
-      for (const record of query.iterate(keys)) addPreview(rows, record);
+      for (const record of query.iterate(keys)) visit(record);
     }
-    return rows;
   }
 
   // Used only to preserve deletion generations across a re-observation

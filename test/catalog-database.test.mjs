@@ -461,3 +461,41 @@ test("a damaged live row cannot be counted again as a new observation", t => {
   assert.equal(store.total, 1)
   assert.equal(store.sql("SELECT total FROM catalog").get().total, 1)
 })
+
+test("one lifecycle check reads a bounded batch and keeps caller order, pending work and live restorations", async t => {
+  const { sessionCheck } = await import("../relay/api/lifecycle.js")
+  const { index } = fixture(t)
+  assert.ok(index.upsertDevice(account, { id: device, platform: "linux", sessionAccess: "all" }).ok)
+  const rows = Array.from({ length: 196 }, (_, i) => indexed(i, 1))
+  const ids = rows.map(item => item.id)
+  assert.ok(index.applyManifest(account, device, { sessions: rows }).ok)
+  const now = Date.now()
+  for (const i of [1, 4, 6, 8]) assert.ok(index.forgetSession(account, device, ids[i], now))
+  assert.ok(index.applyManifest(account, device, { sessions: [rows[4]] }, now + 1).ok)
+  const store = index.sessionCatalog(account, device)
+  const rooms = {
+    cleanup: { has: (_account, _device, id) => id === ids[12] },
+    peek: id => id === ids[6] ? { accountId: account, deviceId: device, id, online: true } : null,
+  }
+  const order = ["missing", ids[8], ids[6], ...ids, ids[8]]
+  const read = () => sessionCheck({ deviceId: device, ids: order, accessRevision: "b".repeat(32) },
+    { index, rooms, accountId: account })
+  const point = t.mock.method(store, "read")
+  const scan = t.mock.method(Object.getPrototypeOf(store.sql("SELECT 1")), "iterate")
+  const response = read()
+  const batches = scan.mock.calls.filter(({ this: stmt }) => stmt.sourceSQL.includes("json_each"))
+  scan.mock.restore()
+  assert.equal(batches.length, 1)
+  assert.deepEqual(JSON.parse(batches[0].arguments[0]), [...new Set(order)])
+  assert.deepEqual(response.removed, [ids[8], ids[1]])
+  assert.deepEqual(response.restored, [[ids[6], now], [ids[4], now]])
+  assert.deepEqual(response.pending, [ids[12]])
+  assert.equal(point.mock.callCount(), 0)
+  point.mock.restore()
+  const bad = store.read(ids.at(-1))
+  const update = store.sql("UPDATE entries SET body=? WHERE id=?")
+  update.run("{}", bad.id)
+  assert.throws(read, { code: "catalog_invalid" })
+  update.run(JSON.stringify(bad), bad.id)
+  assert.deepEqual(read(), response)
+})
