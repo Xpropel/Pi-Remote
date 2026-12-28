@@ -628,23 +628,25 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
   const authorized = !retry || (ready && (uncertain || (matched && !status.error && status.generation === channel.taskStatus)))
   const times = scheduled && due ? localScheduleTimes(due) : []
   const instant = fixedDue ?? (times.length === 1 ? times[0] : times.find(at => String(at) === occurrence))
-  const [issue, report] = useState<{ source?: string; problem: TeamProblem; limit?: boolean }>()
+  const [issue, report] = useState<{ source?: string; problem: TeamProblem; rejected?: boolean }>()
   const local = issue?.source === retry?.taskId ? issue : undefined
   const error = local?.problem ?? draft.rejectedEdit ?? draft.problem
   const setError = (problem?: TeamProblem) => report(problem && { source: retry?.taskId, problem })
-  const limit = () => {
+  const rejectEdit = (problem: TeamProblem) => {
     if (drafts.get(path) !== draft) return
-    const problem = { message: draftLimitMessage() }
     // The editor still contains the previous text. Keep it blocked across
     // session changes until a successful edit or an explicit dismissal.
     if (message && !busy && !uncertain) {
-      if (!draft.rejectedEdit) drafts.put(project.id, project.revision, path, { ...draft, rejectedEdit: problem })
+      if (draft.rejectedEdit?.message !== problem.message) {
+        drafts.put(project.id, project.revision, path, { ...draft, rejectedEdit: problem })
+      }
       setError(undefined)
-    } else report({ source: retry?.taskId, problem, limit: true })
+    } else report({ source: retry?.taskId, problem, rejected: true })
   }
+  const limit = () => rejectEdit({ message: draftLimitMessage() })
   const input = useRef<HTMLTextAreaElement>(null)
   const sensitive = !!retry && hasTeamCredential(message)
-  const blocked = local?.limit || !!draft.rejectedEdit || error?.privateText
+  const blocked = local?.rejected || !!draft.rejectedEdit || error?.privateText
   // Keep editing available when the team service disconnects. A computer
   // may be offline independently and can still receive server-queued work.
   const canSend = ready && !busy && !review && !!message.trim() && authorized && !sensitive && !blocked
@@ -735,7 +737,10 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
     })) return limit()
     setError(undefined)
   }
-  const messageInput = sharedInput(value => change({ message: value }), setError)
+  const messageInput = sharedInput(value => change({ message: value }), problem => {
+    if (problem) rejectEdit(problem)
+    else setError(undefined)
+  })
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (drafts.get(path) !== draft || !canSend) return
