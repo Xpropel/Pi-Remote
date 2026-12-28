@@ -315,6 +315,10 @@ function parseBoolEnv(raw, fallback) {
 
 // Use exactly the same precedence for listeners, QR output, and installation
 // checks. Never copy unrelated environment variables or credentials to callers.
+/**
+ * @param {Record<string, unknown>} source @param {NodeJS.ProcessEnv} [env]
+ * @param {{getInterfaces?: typeof import("node:os").networkInterfaces, warn?: (message: string) => void}} [options]
+ */
 function resolveNetworkConfig(source, env = process.env, { getInterfaces, warn = console.warn } = {}) {
   const config = {};
   const fileKeys = new Set();

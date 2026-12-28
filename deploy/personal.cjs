@@ -186,7 +186,7 @@ function install({ root, env, write, run, inspectPi, check, status, preview, reb
   const { inspectRuntime, verifyEntryPoints, lockedWebSocket, runtimeReady, prepareRuntime } = require("./lib/personal-runtime.cjs");
   const { reportNetwork, setNetwork, showStatus } = require("./lib/personal-network.cjs");
   const { planMove, recoverMove } = require("./lib/personal-move.cjs");
-  const { regular, readObject, readPair, validateProfile, validateEnvironment, autoAttachEnabled, effectiveNetwork, pairingIssue } = require("./lib/personal-config.cjs");
+  const { regular, readObject, readPair, readPairSnapshot, validateProfile, validateEnvironment, autoAttachEnabled, effectiveNetwork, pairingIssue } = require("./lib/personal-config.cjs");
   const source = path.join(root, "extension", "pi-remote-sync.ts");
   const profileFile = autoProfilePath(env);
   const dest = path.join(path.dirname(profileFile), "extensions", "pi-remote-sync.ts");
@@ -202,11 +202,12 @@ function install({ root, env, write, run, inspectPi, check, status, preview, reb
       !regular(path.join(root, "deploy", "attach.cjs"), "attach launcher")) {
     throw new Error("Incomplete checkout. Restore the extension and attach launcher from the same release.");
   }
-  let pair = readPair(root, { requireIdentity: check });
+  const snapshot = readPairSnapshot(root, { requireIdentity: check });
+  let pair = snapshot?.pair ?? null;
   folders = effectiveFolders(folders, pair?.vars, env);
   if (!move) validateEnvironment(root, profileFile, env, pair);
   if (pair) require("../relay/access").validateAccess(effectiveNetwork(pair.config, env, getInterfaces));
-  if (folders && pair && profile && !preview) return changeFolders({ root, env, profileFile, folders, write });
+  if (folders && snapshot && profile && !preview) return changeFolders({ root, env, profileFile, folders, write, snapshot });
   const installedExtension = extensionStatus(source, dest);
   if (installedExtension.problem && !replaceExtension) {
     const issue = require("./lib/extension-runtime.cjs").conflict(installedExtension.problem, "npm run personal -- --replace-extension");

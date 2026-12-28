@@ -4,17 +4,19 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { isUtf8 } = require("node:buffer");
 const { sessionAccess, parseEnv, parseBrowseRoots, splitProjects, BROWSE_ROOTS_MAX, unsafePath, withEnvValues } = require("./attach-env.cjs");
 const { profileDirectories, pinnedSessionProjects } = require("./config-io.cjs");
 const { withStoppedRelay } = require("./personal-move.cjs");
-const { readCurrent, saveChanges } = require("./local-config.cjs");
-const { readPair, validateEnvironment } = require("./personal-config.cjs");
+const { saveChanges } = require("./local-config.cjs");
+const { readPairSnapshot, validateEnvironment } = require("./personal-config.cjs");
+
+/** @import {LocalOptions, Snapshot, Variables} from "./personal-config.cjs" */
 
 const PROJECT_LIMIT = 64;
 const PATH_LIMIT = 1024;
 const NEXT = "Run npm run personal -- --plan --workspace=\"/path/to/project\" with an existing folder. Use --projects-only to share just those projects.";
 
+/** @param {Variables} vars @param {NodeJS.ProcessEnv} env */
 function accessOf(vars, env) {
   return sessionAccess(Object.hasOwn(vars, "PI_REMOTE_SESSION_ACCESS")
     ? vars.PI_REMOTE_SESSION_ACCESS : env.PI_REMOTE_SESSION_ACCESS);
@@ -22,6 +24,7 @@ function accessOf(vars, env) {
 
 // A mounted directory may still stat successfully even when Pi can no
 // longer read it or enter it. Check the same operations at setup and later.
+/** @param {string} directory @param {boolean} [allowMissing] */
 function usableDirectory(directory, allowMissing = false) {
   try {
     const info = fs.statSync(directory, { throwIfNoEntry: false });
@@ -32,9 +35,11 @@ function usableDirectory(directory, allowMissing = false) {
   } catch { return false; }
 }
 
+/** @param {readonly string[]} args @param {string} root @returns {Variables | null} */
 function folderOptions(args, root) {
   if (!args.some(a => a === "--projects-only" || a === "--workspace" ||
     a.startsWith("--workspace=") || a.startsWith("--session-access"))) return null;
+  /** @type {Set<string>} */
   const unique = new Set();
   const settings = args.filter(a => a.startsWith("--session-access="));
   if (settings.length > 1 || (settings.length && args.includes("--projects-only"))) {
@@ -72,6 +77,10 @@ function folderOptions(args, root) {
   };
 }
 
+/**
+ * @param {Variables | null} folders @param {Variables | undefined} vars
+ * @param {NodeJS.ProcessEnv} env @returns {Variables | null}
+ */
 function effectiveFolders(folders, vars, env) {
   const access = accessOf({ ...vars, ...folders }, env);
   if (!folders) return null;
@@ -84,6 +93,10 @@ function effectiveFolders(folders, vars, env) {
   return folders;
 }
 
+/**
+ * @param {string} root @param {Variables} vars @param {NodeJS.ProcessEnv} env
+ * @returns {{status: "warn" | "info", code: string, message: string, action?: string}}
+ */
 function describeFolders(root, vars, env) {
   const limited = accessOf(vars, env) === "projects";
   const projects = String(limited && Object.hasOwn(vars, "PI_REMOTE_PROJECTS") ? vars.PI_REMOTE_PROJECTS :
@@ -95,7 +108,9 @@ function describeFolders(root, vars, env) {
   const enabled = !/^(off|false|0)$/i.test(browse);
   const roots = parseBrowseRoots(browse, process.platform, { base: browseBase });
   const configured = profileDirectories(browse, process.platform, os.homedir(), browseBase);
+  /** @type {Set<string>} */
   const checked = new Set();
+  /** @param {string} directory */
   const unavailable = directory => {
     if (checked.has(directory)) return false;
     checked.add(directory);
@@ -121,6 +136,7 @@ function describeFolders(root, vars, env) {
   return { status: "info", code: "roots", message: count + " Remote starts are allowed in " + scope + "." };
 }
 
+/** @param {string} root @param {Variables} vars @param {NodeJS.ProcessEnv} env @param {LocalOptions["write"]} write */
 function reportFolders(root, vars, env, write) {
   const info = describeFolders(root, vars, env);
   write(info.message);
@@ -128,12 +144,14 @@ function reportFolders(root, vars, env, write) {
   else if (info.code === "home") write("Use --workspace to choose folders or --projects-only to restrict sharing.");
 }
 
-function changeFolders({ root, env, profileFile, folders, write }) {
-  const paths = [path.join(root, "relay", "config.json"), path.join(root, ".env")];
-  const prior = paths.map(readCurrent);
-  const pair = readPair(root, { requireIdentity: true });
-  if (!pair || !isUtf8(prior[1])) throw new Error("Check the existing installation and the encoding of .env.");
-  folders = effectiveFolders(folders, pair.vars, env);
+/** @param {LocalOptions & { folders: Variables, snapshot?: Snapshot }} options */
+function changeFolders({ root, env, profileFile, folders: selected, write, snapshot }) {
+  const current = snapshot || readPairSnapshot(root, { requireIdentity: true });
+  if (!current) throw new Error("Check the existing installation and the encoding of .env.");
+  const { pair, files: paths, prior } = current;
+  if (!pair.vars.PI_REMOTE_DEVICE_ID) throw new Error("Missing PI_REMOTE_DEVICE_ID in .env. Run npm run personal to initialize the device.");
+  const folders = effectiveFolders(selected, pair.vars, env);
+  if (!folders) throw new Error("Choose a workspace or a session sharing rule.");
   const text = withEnvValues(prior[1].toString("utf8"), folders);
   const vars = parseEnv(text);
   if (Object.keys(folders).some(key => vars[key] !== folders[key])) throw new Error("The workspace selection could not be stored safely.");

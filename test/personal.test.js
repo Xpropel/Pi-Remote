@@ -696,6 +696,57 @@ test("a whole-install move preserves local identity, opt-outs, external paths an
   assert.ok(!fs.existsSync(root));
 });
 
+test("a relocated web root can be the only path that moved with the installation", t => {
+  const { root, setup, env, run } = fixture(t);
+  setup();
+  const cfg = path.join(root, "relay/config.json");
+  const values = JSON.parse(fs.readFileSync(cfg));
+  const external = root + "-elsewhere";
+  values.dataDir = path.join(external, "rooms");
+  values.accountsDir = path.join(external, "accounts");
+  values.webRoot = path.join(root, "web");
+  fs.writeFileSync(cfg, JSON.stringify(values));
+  const file = path.join(root, ".env");
+  const current = fs.readFileSync(file, "utf8").replace("PI_REMOTE_PROJECTS=" + root, () => "PI_REMOTE_PROJECTS=" + external);
+  assert.ok(!current.includes("PI_REMOTE_PROJECTS=" + root + "\n"));
+  fs.writeFileSync(file, current);
+  const dest = root + "-relocated";
+  fs.renameSync(root, dest);
+  t.after(() => fs.rmSync(dest, { force: true, recursive: true }));
+  env.PI_CODING_AGENT_DIR = path.join(dest, "profile");
+  const action = () => configure({ root: dest, args: ["--relocate"], env, run, inspectPi, write() {} });
+  const moved = path.join(dest, "relay/config.json");
+  fs.writeFileSync(moved, JSON.stringify({ ...values, webRoot: path.join(external, "web") }));
+  assert.throws(action, /no paths pointing/);
+  fs.writeFileSync(moved, JSON.stringify(values));
+  action();
+  assert.deepEqual(JSON.parse(fs.readFileSync(moved)), { ...values, webRoot: path.join(dest, "web") });
+  assert.equal(fs.readFileSync(path.join(dest, ".env"), "utf8"), current);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(env.PI_CODING_AGENT_DIR, "pi-remote.json"))).rootDir, dest);
+  assert.equal(fs.existsSync(root), false);
+});
+
+test("a personal installation with malformed storage paths reports the field before edits", async t => {
+  const { root, setup, env } = fixture(t);
+  setup();
+  const cfg = path.join(root, "relay/config.json");
+  const values = JSON.parse(fs.readFileSync(cfg));
+  for (const field of ["dataDir", "accountsDir", "webRoot"]) {
+    for (const bad of [{ privateName: "private-folder" }, "private-folder\u0000hidden"]) {
+      const text = JSON.stringify({ ...values, [field]: bad });
+      fs.writeFileSync(cfg, text);
+      const report = await offlineDiagnosis(root, env);
+      assert.equal(report.checks.find(item => item.id === "configuration").status, "fail");
+      assert.equal(report.checks.find(item => item.id === "ports").status, "skip");
+      assert.ok(!JSON.stringify(report).includes("private-folder"));
+      for (const args of [["--plan"], ["--ports=8701,8702"]]) {
+        assert.throws(() => setup(args), error => error.message.includes(field) && !error.message.includes("private-folder"));
+        assert.equal(fs.readFileSync(cfg, "utf8"), text);
+      }
+    }
+  }
+});
+
 test("extension sync validates the previous profile before replacing any extension", t => {
   const { root, env, agent, setup } = fixture(t);
   const { syncProfile } = require("../deploy/lib/sync-profile.cjs");
@@ -758,6 +809,60 @@ test("personal LAN access uses a single explicit private viewer address and neve
   assert(logs.join().includes("withdrawn"));
   assert(!logs.join().includes(original.viewerToken));
   assert.equal(beforeCommands, commands.length);
+});
+
+for (const target of [".env", "relay/config.json", "profile/pi-remote.json"]) {
+  test("personal setup preserves a non-UTF-8 " + target + " instead of rewriting it", async t => {
+    const { root, setup, env, commands } = fixture(t);
+    setup();
+    const files = [".env", "relay/config.json", "profile/pi-remote.json"].map(f => path.join(root, f));
+    const file = path.join(root, target);
+    const field = "keep-this-label";
+    const text = target === ".env" ? fs.readFileSync(file, "utf8") + "\n# 手册 " + field + "\n" :
+      JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), note: field });
+    const bytes = Buffer.from(text);
+    bytes[bytes.indexOf(field)] = 0xff;
+    fs.writeFileSync(file, bytes);
+    const prior = files.map(name => fs.readFileSync(name));
+    const count = commands.length;
+    for (const args of [["--plan"], ["--check"], ["--ports=8701,8702"], ["--workspace=" + root]]) {
+      assert.throws(() => setup(args), error => /UTF-8/.test(error.message) && !error.message.includes(field));
+      assert.ok(files.every((name, index) => fs.readFileSync(name).equals(prior[index])));
+      assert.equal(fs.existsSync(path.join(root, ".pi-remote-setup.pending")), false);
+    }
+    assert.equal(commands.length, count);
+    const report = await offlineDiagnosis(root, env);
+    const pi = report.checks.find(item => item.id === "pi");
+    assert.equal(pi.status, target === ".env" ? "skip" : "ok");
+    const id = target === "profile/pi-remote.json" ? "profile" : "configuration";
+    const check = report.checks.find(item => item.id === id);
+    assert.equal(check.status, "fail");
+    assert.match(check.message + " " + check.action, /UTF-8/);
+    assert.ok(!JSON.stringify(report).includes(field));
+  });
+}
+
+test("the personal environment reader checks all duplicate assignments during the same parse", t => {
+  const { root, setup } = fixture(t);
+  setup();
+  const file = path.join(root, ".env");
+  const text = fs.readFileSync(file, "utf8");
+  const actual = parseEnv(text);
+  const { readPair } = require("../deploy/lib/personal-config.cjs");
+  const key = "PI_REMOTE_DEVICE_ID", id = actual[key];
+  const duplicate = value => "    " + key + " = " + value + "\r\n";
+  for (const before of ["", duplicate(""), duplicate("'" + id + "'")]) {
+    const old = "\uFEFF" + before + text + "\n# 客户端\r\nLABEL=\"x=y\"\n" + duplicate(id);
+    fs.writeFileSync(file, old);
+    const result = readPair(root, { requireIdentity: true });
+    assert.equal(result.vars[key], id);
+    assert.equal(result.vars.LABEL, "x=y");
+    assert.equal(fs.readFileSync(file, "utf8"), old);
+  }
+  for (const tail of [duplicate(""), duplicate("different"), duplicate("different") + duplicate(id)]) {
+    fs.writeFileSync(file, text + "\n" + tail);
+    assert.throws(() => readPair(root), /Conflicting entries for PI_REMOTE_DEVICE_ID/);
+  }
 });
 
 test("port change updates the device URL and viewer hint atomically without changing paths or secrets", t => {
