@@ -5,9 +5,13 @@
 // their own source tree, including during a repair or Docker image build.
 const fs = require("node:fs");
 const path = require("node:path");
-const { dataSchema, DATA_PROTOCOL } = require("./personal.mts");
+const { dataSchema, DATA_PROTOCOL, DATA_LIMITS } = require("./personal.mts");
 
-const { commands, sealedRoomCommands } = require("./v5.json");
+const { commands, sealedRoomCommands, limits } = require("./v5.json");
+// The standalone host reads its deployment's v5 limits directly.
+for (const [key, value] of Object.entries(DATA_LIMITS)) {
+  if (key.startsWith("bodySearch") && limits[key] !== value) throw new Error("Mismatched search limit: " + key);
+}
 const lists = {
   SEALED_ROOM_COMMANDS: sealedRoomCommands,
   ADMIN_ROOM_COMMANDS: commands.room.admin,

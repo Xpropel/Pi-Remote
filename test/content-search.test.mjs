@@ -99,6 +99,22 @@ test("search checks cold sealed, segmented, rotated and incomplete histories onc
   assert.equal(relay.store.rooms.size, 0, "a search cannot load idle histories into the hot transcript cache")
 })
 
+test("one content page resolves each distinct workspace once without reusing a previous layout", async t => {
+  const rows = range(200).map((row, i) => ({ ...row, cwd: "/work/desk-" + (i % 4) }))
+  const { a, read, reply, relay } = await fixture(t, rows)
+  const direct = t.mock.method(relay.store, "_ownedDir")
+  const legacy = t.mock.method(relay.store, "_groupedDir")
+  for (const turn of [1, 2]) {
+    const result = a.call(op, params)
+    const job = await read()
+    assert.deepEqual(job.files.map(row => row.id), rows.map(row => row.id))
+    reply(job, { results: [hit(rows[0]), hit(rows[1]), hit(rows[199])] })
+    assert.deepEqual((await result).results.map(row => row.id), ["doc-0", "doc-1", "doc-199"])
+    assert.equal(direct.mock.callCount(), 4 * turn, "resolve each workspace once on this page")
+    assert.equal(legacy.mock.callCount(), 5 * turn, "resolve the unclassified directory once too")
+  }
+})
+
 test("a multi-project search retains one page of small directories without trusting earlier file access", async t => {
   const rows = range(200).map((row, i) => ({ ...row, cwd: "/work/many/" + i }))
   const { a, read, reply, relay } = await fixture(t, rows)
@@ -168,6 +184,20 @@ test("a masked page advances locally even when no file may be offered; partial r
   assert.equal((await a.request(op, { ...params, cursor: partial.nextCursor })).error.code, "stale_cursor")
 })
 
+test("a search reply keeps file order across sparse matches and cannot overstate snippets", async t => {
+  const { read, reply, a, rows } = await fixture(t)
+  const first = hit(rows[0])
+  const last = hit(rows[3])
+  for (const results of [[last, first], [{ ...first, snippets: [first.snippets[0], { text: "Other needle" }] }]]) {
+    const pending = a.request(op, params)
+    reply(await read(), { results })
+    assert.equal((await pending).error?.code, "invalid_response")
+  }
+  const valid = a.call(op, params)
+  reply(await read(), { results: [first, last] })
+  assert.deepEqual((await valid).results, [first, last])
+})
+
 test("the relay verifies host identity, counts, record membership, native path and exact revision", async t => {
   const { read, reply, a, rows, connect } = await fixture(t)
   const second = await connect([], "local")
@@ -205,8 +235,67 @@ function stallDirectory(t, directory) {
   return { started: observed.promise, release: resume.resolve, count: () => count }
 }
 
+test("a shared search page preserves individual limits and releases its rows after dispatch", async t => {
+  const { a, b, directory, read, reply, rows, relay } = await fixture(t, range(205))
+  const scan = t.mock.method(relay.index.sessionCatalog("admin", deviceId), "scan")
+  const gate = stallDirectory(t, directory)
+  const first = a.call(op, { ...params, query: "amber", limit: 1 })
+  await gate.started
+  const second = b.call(op, { ...params, query: "blue", limit: 2 })
+  await barrier(b)
+  assert.equal(scan.mock.callCount(), 1)
+  gate.release()
+  const requests = [await read(), await read()]
+  for (const job of requests) {
+    assert.equal(job.files.length, 200)
+    assert.equal(job.limit, job.query === "amber" ? 1 : 2)
+    reply(job, { scannedFiles: job.limit, results: rows.slice(0, job.limit).map(hit) })
+  }
+  const one = await first
+  const two = await second
+  assert.equal(one.results.length, 1)
+  assert.equal(two.results.length, 2)
+  assert.equal(one.nextCursor, one.revision + ".1")
+  assert.equal(two.nextCursor, two.revision + ".2")
+  const again = a.call(op, params)
+  reply(await read())
+  await again
+  assert.equal(scan.mock.callCount(), 2, "a later search reads the catalog again")
+})
+
+test("simultaneous pages from the same catalog must keep their own start and coverage", async t => {
+  const { a, b, directory, read, reply, rows, relay } = await fixture(t, range(211))
+  const first = a.call(op, params)
+  reply(await read())
+  const cursor = (await first).nextCursor
+  // A fresh directory stamp forces this pair to overlap at the disk read.
+  const past = new Date(Date.now() - 60000)
+  fs.utimesSync(directory, past, past)
+  const gate = stallDirectory(t, directory)
+  const scan = t.mock.method(relay.index.sessionCatalog("admin", deviceId), "scan")
+  const left = a.call(op, { ...params, cursor })
+  await gate.started
+  const right = b.call(op, params)
+  await barrier(b)
+  assert.equal(scan.mock.callCount(), 2)
+  gate.release()
+  const jobs = [await read(), await read()]
+  assert.deepEqual(jobs.map(job => job.files.length).sort((a, b) => a - b), [11, 200])
+  for (const job of jobs) {
+    const index = job.files.length === 11 ? 200 : 0
+    assert.equal(job.files[0].id, rows[index].id)
+    reply(job, { results: [hit(rows[index])] })
+  }
+  const [tail, head] = await Promise.all([left, right])
+  assert.deepEqual([head.results[0].id, tail.results[0].id], ["doc-0", "doc-200"])
+  assert.equal(head.nextCursor, cursor)
+  assert.equal(tail.nextCursor, null)
+})
+
 test("shared disk checks coalesce concurrent readers, not their terms; one cancellation preserves the other", async t => {
-  const { pc, a, b, directory, path, read, reply, rows } = await fixture(t)
+  const { pc, a, b, directory, path, read, reply, rows, relay } = await fixture(t)
+  const catalog = relay.index.sessionCatalog("admin", deviceId)
+  const scan = t.mock.method(catalog, "scan")
   fs.writeFileSync(path(0), header)
   const gate = stallDirectory(t, directory)
   const send = (caller, id, query) => caller.send({ id, type: "query", op, params: caller.scoped(op, { deviceId, query }) })
@@ -214,6 +303,7 @@ test("shared disk checks coalesce concurrent readers, not their terms; one cance
   await gate.started
   send(b, "second", "orange")
   await barrier(b)
+  assert.equal(scan.mock.callCount(), 1, "two readers of this exact page need one candidate scan")
   a.send({ type: "cancel", op, id: "first" })
   await barrier(a)
   const active = await a.call("sessions.list", { deviceId })

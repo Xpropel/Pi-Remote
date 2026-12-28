@@ -103,6 +103,29 @@ test("cancelled and superseded searches cannot send or surface a late result", a
   }, request(), access({ current: () => current })), { name: "AbortError" })
 })
 
+test("appending a message page requires contiguous coverage even when both pages have no hits", async () => {
+  const first = page({ totalFiles: 4, nextCursor: revision + ".1", truncated: true, results: [] })
+  const middle = page({ totalFiles: 4, nextCursor: revision + ".2", truncated: true, results: [] })
+  const last = page({ totalFiles: 4, scannedFiles: 2, results: [] })
+  const saved = structuredClone(first)
+  for (const [before, next] of [
+    [first, first], [first, last], [first, { ...middle, nextCursor: revision + ".3" }],
+    [{ ...first, nextCursor: revision + ".2" }, middle],
+    [first, { ...middle, scannedFiles: 0, nextCursor: first.nextCursor }],
+  ]) assert.throws(() => appendContentPage(before, next), { code: "invalid_response" })
+  assert.deepEqual(first, saved)
+  const covered = appendContentPage(appendContentPage(first, middle), last)
+  assert.deepEqual(covered, { ...last, scannedFiles: 4, filtered: undefined })
+  await assertInvalid(readContentPage(async () => page({ truncated: true }), request(), access()))
+})
+
+test("search excerpts cannot outnumber their matching messages", () => {
+  const extra = { ...hit, matchCount: 1, snippets: [hit.snippets[0], { text: "amethyst again" }] }
+  const frame = { id: "samples", type: "result", ok: true, op: "sessions.searchContent" }
+  assert.equal(isResultFrame({ ...frame, data: page({ results: [extra] }) }), false)
+  assert.equal(isResultFrame({ ...frame, data: page({ results: [{ ...extra, matchCount: 2 }] }) }), true)
+})
+
 test("a stale cursor, malformed counters, extra fields or a generation mismatch cannot invent complete results", async () => {
   const op = "sessions.searchContent"
   const frame = { id: "test", type: "result", ok: true, op }

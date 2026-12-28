@@ -4,10 +4,23 @@ const { ReadFailure } = require("./replies");
 const { limits } = require("../protocol.json");
 const { visibleSessions, pageStart } = require("../sessionPages");
 const { mayRead } = require("../store/searchPrivacy");
-const { inspect } = require("./filePrivacy");
+const { inspectSearch } = require("./filePrivacy");
 const { validCiphertext } = require("../protectedPayload");
 const { contentGrant } = require("./settings");
 
+/**
+ * @import { ContentQuery, ContentResult } from "./contract.mjs"
+ * @import { Connected } from "./host"
+ * @import { Reader, Services, Viewer } from "./queries"
+ * @import { Checks } from "./filePrivacy"
+ * @typedef {Pick<Services, "config" | "host" | "index" | "rooms" | "store"> & {accountId: string, keyAuth: boolean}} Scope
+ * @typedef {{id: string, cwd: string, path: string, fileRevision: string, clearedAt: number, position: number}} Candidate
+ * @typedef {{rows: Candidate[], end: number}} SearchPage
+ * @typedef {{verify: (() => void) | null, checks: Checks, files: Candidate[], start: number, end: number,
+ *   limit: number, revision: string, sealed: boolean}} Job
+ */
+
+/** @param {Scope} scope @param {Connected} device */
 function snapshot({ index, rooms, accountId }, device) {
   if (rooms.cleanup?.unavailable) throw new ReadFailure("server_error");
   // A worker may already have committed a new selection while the
@@ -17,6 +30,10 @@ function snapshot({ index, rooms, accountId }, device) {
   return visibleSessions(index, rooms, accountId, device.id, device.platform);
 }
 
+/**
+ * @param {ReturnType<typeof snapshot>} view @param {number} start @param {boolean} sealed
+ * @returns {SearchPage}
+ */
 function candidates(view, start, sealed) {
   // Close the SQLite iterator now. Neither an async file probe nor
   // network activity may keep a catalog read transaction open.
@@ -34,6 +51,10 @@ function candidates(view, start, sealed) {
 // An untrusted computer must never advance a cursor beyond the offered
 // candidates. For sealed results membership is checked by the two clients
 // holding the content key. The relay has access to counts only.
+/**
+ * @param {Scope} scope @param {Connected} device @param {Job} job @param {unknown} data
+ * @returns {ContentResult | undefined}
+ */
 function finish(scope, device, job, data) {
   if (!contentPage.is(data) || job.sealed === Array.isArray(data.results)) return;
   const consumed = data.scannedFiles + data.partialFiles + data.skippedFiles;
@@ -41,23 +62,28 @@ function finish(scope, device, job, data) {
   const view = snapshot(scope, device);
   if (job.revision !== view.revision) throw new ReadFailure("stale_cursor");
   job.verify?.();
-  if (job.sealed && !validCiphertext(data.results.ct, 524288)) return;
-  if (!job.sealed) {
-    const directories = new Map();
+  if (!Array.isArray(data.results)) {
+    if (!validCiphertext(data.results.ct, 524288)) return;
+  } else {
     if (device.requiresSealedContent !== false) throw new ReadFailure("crypto_required");
     if (data.results.length > job.limit || data.results.length > consumed - data.skippedFiles) return;
-    const allowed = new Map(job.files.slice(0, consumed).map(row => [row.id, row]));
+    // The computer emits matches in catalog order, even when reads finish
+    // out of order. Walk the consumed prefix once without copying or
+    // indexing every offered file, including on pages with no matches.
+    const directories = new Map();
+    let index = 0;
     for (const hit of data.results) {
-      const expected = allowed.get(hit.id);
-      if (!expected || hit.clearedAt !== expected.clearedAt || hit.fileRevision !== expected.fileRevision ||
+      while (index < consumed && job.files[index].id !== hit.id) index++;
+      if (index >= consumed) return;
+      const expected = job.files[index++];
+      if (hit.clearedAt !== expected.clearedAt || hit.fileRevision !== expected.fileRevision ||
           expected.path !== hit.session || expected.cwd !== hit.cwd) return;
       if (!mayRead(scope, job.checks, hit.id, directories)) throw new ReadFailure("crypto_required");
-      allowed.delete(hit.id);
     }
   }
   // Count ignored catalog rows only through the first unconsumed file.
   // The next page resumes at that file even when there were no matches.
-  const end = job.offsets[consumed] ?? job.end;
+  const end = job.files[consumed]?.position ?? job.end;
   const skippedFiles = data.skippedFiles + end - job.start - consumed;
   const nextCursor = end < view.total ? view.revision + "." + end : null;
   return {
@@ -66,28 +92,31 @@ function finish(scope, device, job, data) {
   };
 }
 
+/** @param {Scope} scope @param {Viewer} socket @param {ContentQuery} params @param {Reader} reader */
 function searchContent(scope, socket, params, reader) {
   const { host, accountId, config } = scope;
   const device = host.select(accountId, params.deviceId);
-  const sealed = typeof params.query !== "string";
+  const { query } = params;
+  const sealed = typeof query !== "string";
   if (!sealed && (scope.keyAuth || device.requiresSealedContent !== false || config.cryptoPlaintextRooms === "deny")) {
     throw new ReadFailure("crypto_required");
   }
   const verify = sealed ? contentGrant(socket, device) : null;
-  if (sealed && !validCiphertext(params.query.ct, 4096)) throw new ReadFailure("bad_args");
+  if (sealed && !validCiphertext(query.ct, 4096)) throw new ReadFailure("bad_args");
   const view = snapshot(scope, device);
   const start = pageStart(params.cursor, view);
   const limit = params.limit ?? limits.bodySearchResultsMax;
-  const page = { ...candidates(view, start, sealed), start, revision: view.revision };
+  const { revision } = view;
   const owner = device.conn;
-  function submit(checks) {
+  /** @param {Checks} checks @param {SearchPage} page */
+  function submit(checks, page) {
     const current = host.select(accountId, device.id);
     if (current !== device || current.conn !== owner) throw new ReadFailure("device_offline");
     if (device.accessFailed || scope.index.sessionPolicy(accountId, device.id)?.revision !== params.accessRevision) {
       throw new ReadFailure("access_changed");
     }
     if (!sealed && device.requiresSealedContent !== false) throw new ReadFailure("crypto_required");
-    if (page.revision !== snapshot(scope, device).revision) throw new ReadFailure("stale_cursor");
+    if (revision !== snapshot(scope, device).revision) throw new ReadFailure("stale_cursor");
 
     const directories = new Map();
     const files = [];
@@ -97,7 +126,7 @@ function searchContent(scope, socket, params, reader) {
       if (sealed || mayRead(scope, checks, row.id, directories)) files.push(row);
     }
     const job = {
-      verify, checks, files, limit, sealed, start, end, revision: page.revision, offsets: files.map(row => row.position),
+      verify, checks, files, limit, sealed, start, end, revision,
     };
     const accept = finish.bind(null, scope, device, job);
     if (!sealed && !files.length) {
@@ -105,11 +134,11 @@ function searchContent(scope, socket, params, reader) {
     }
     host.request({
       device, type: "content_search", result: "content_result", cancel: "content_cancel", timeout: FILE_READ_MS.search,
-      params: { files: files.map(({ id, fileRevision, clearedAt }) => ({ id, fileRevision, clearedAt })), limit, query: params.query },
+      params: { files: files.map(({ id, fileRevision, clearedAt }) => ({ id, fileRevision, clearedAt })), limit, query },
     }, reader, accept);
   }
-  if (sealed) return submit(new Map());
-  inspect(scope, device, reader, ["page", page.revision, page.start], page.rows, submit);
+  if (sealed) return submit(new Map(), candidates(view, start, true));
+  inspectSearch(scope, device, reader, revision, start, () => candidates(view, start, false), submit);
 }
 
 module.exports = { searchContent };

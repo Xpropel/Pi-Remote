@@ -1,7 +1,7 @@
 import { t } from "../../i18n/index.ts"
 import { decryptCtText, sealCtText } from "../contentDecrypt.ts"
 import { RelayError } from "../devices.ts"
-import { isContentHits, type ContentHit, type ContentQuery, type ContentResult } from "./contract.generated.ts"
+import { DATA_LIMITS, isContentHits, type ContentHit, type ContentQuery, type ContentResult } from "./contract.generated.ts"
 import { randomBinding } from "./binding.ts"
 import { invalidData, type Query } from "./queryClient.ts"
 
@@ -13,10 +13,10 @@ export type SearchAccess = {
   key: CryptoKey | null
   current: () => boolean
 }
-export const CONTENT_QUERY_MIN = 2
-export const CONTENT_QUERY_MAX = 100
-const MAX_FILES = 200
-const MAX_RESULTS = 20
+export const CONTENT_QUERY_MIN = DATA_LIMITS.bodySearchQueryMin
+export const CONTENT_QUERY_MAX = DATA_LIMITS.bodySearchQueryMax
+const MAX_FILES = DATA_LIMITS.bodySearchFilesMax
+const MAX_RESULTS = DATA_LIMITS.bodySearchResultsMax
 
 function keyError(code: "key_mismatch" | "crypto_required") {
   return new RelayError(code, t("A matching content key is required to search messages."))
@@ -31,16 +31,20 @@ function consumed(page: ContentResult) {
 
 /** Cursor offsets are counts of candidate rows consumed, including files
  * the computer could only partially read and files it skipped entirely. */
-function consistentPage(request: ContentRequest, page: ContentMatches) {
-  const offset = request.cursor ? Number(request.cursor.split(".")[1]) : 0
+function follows(page: ContentMatches, offset: number) {
   const count = consumed(page)
   const end = offset + count
-  return page.deviceId === request.deviceId && (!request.cursor || request.cursor === page.revision + "." + offset) &&
-    count <= MAX_FILES && (count > 0 || page.totalFiles === 0) && end <= page.totalFiles &&
+  return count <= MAX_FILES && (count > 0 || page.totalFiles === 0) && end <= page.totalFiles &&
     page.nextCursor === (end < page.totalFiles ? page.revision + "." + end : null) &&
-    (page.truncated || !(page.nextCursor || page.partialFiles || page.skippedFiles)) &&
-    page.results.length <= Math.min(MAX_RESULTS, page.scannedFiles + page.partialFiles) &&
-    new Set(page.results.map(hit => hit.id)).size === page.results.length
+    page.truncated === !!(page.nextCursor || page.partialFiles || page.skippedFiles) &&
+    page.results.length <= Math.min(MAX_RESULTS, page.scannedFiles + page.partialFiles)
+}
+
+function consistentPage(request: ContentRequest, page: ContentMatches) {
+  const offset = request.cursor === undefined ? 0 : Number(request.cursor.split(".")[1])
+  return page.deviceId === request.deviceId &&
+    (request.cursor === undefined || (offset > 0 && request.cursor === page.revision + "." + offset)) &&
+    follows(page, offset) && new Set(page.results.map(hit => hit.id)).size === page.results.length
 }
 
 async function sealedResults(
@@ -99,9 +103,15 @@ export async function readContentPage(query: Query, request: ContentRequest, acc
  * coverage and cursor. A cursor failure requires another explicit click. */
 export function appendContentPage(previous: ContentMatches | undefined, page: ContentMatches): ContentMatches {
   if (!previous) return page
-  const seen = new Set(previous.results.map(hit => hit.id))
-  if (!previous.nextCursor || previous.deviceId !== page.deviceId || previous.revision !== page.revision ||
-      previous.totalFiles !== page.totalFiles || page.results.some(hit => seen.has(hit.id))) throw invalidData()
+  const offset = consumed(previous)
+  if (previous.nextCursor !== previous.revision + "." + offset ||
+      previous.deviceId !== page.deviceId || previous.revision !== page.revision ||
+      previous.totalFiles !== page.totalFiles || !follows(page, offset)) throw invalidData()
+  // Only allocate an index for the incoming page (at most 20 hits).
+  if (page.results.length) {
+    const fresh = new Set(page.results.map(hit => hit.id))
+    if (fresh.size !== page.results.length || previous.results.some(hit => fresh.has(hit.id))) throw invalidData()
+  }
   const partialFiles = previous.partialFiles + page.partialFiles
   const skippedFiles = previous.skippedFiles + page.skippedFiles
   return {

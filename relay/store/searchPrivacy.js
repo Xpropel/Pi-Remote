@@ -9,17 +9,35 @@ const { limits } = require("../protocol.json");
 const { projectKey, validate } = require("../sessionAccess");
 const { sourceFor } = require("../sessionSources");
 
+/**
+ * @import { FileStamp } from "./pressure"
+ * @import { Services } from "../api/queries"
+ * @import { BigIntStats } from "node:fs"
+ * @typedef {Pick<Services, "store" | "rooms"> & {accountId: string}} Scope
+ * @typedef {Pick<import("../api/host").Computer, "id" | "platform" | "sessionPolicy">} Device
+ * @typedef {{id: string, cwd: string}} Location
+ * @typedef {[file: string, stamp: FileStamp]} Observed
+ * @typedef {{directories: [string, BigIntStats | undefined][], files: Observed[], bytes: number,
+ *   protected: boolean, ready?: boolean, deferred?: boolean, pending?: Observed[]}} Proof
+ * @typedef {Map<string, Proof>} Checks
+ * @typedef {Map<string, {version: FileStamp, plain: boolean}>} Versions
+ * @typedef {{file: string, proof: Proof}} Candidate
+ */
+
 // A plaintext search, preview or export cannot rely on the host preference
 // alone. Previous generations can be encrypted, even with a plain first
 // record. Inspect each relevant directory once for a whole catalog page.
 // Normal room opens retain their independent recovery and checkpoint path.
 const chunkSize = 128 * 1024;
 const maxEntries = 512;
+/** @type {WeakMap<Scope["store"], Versions>} */
 const cache = new WeakMap();
+/** @type {{bigint: true, throwIfNoEntry: false}} */
 const syncOptions = { bigint: true, throwIfNoEntry: false };
 const marker = Buffer.from('"enc"');
 const overlap = marker.length + 64;
 
+/** @param {Buffer} bytes */
 function encryptedRecord(bytes) {
   let start = bytes.indexOf(marker);
   while (start >= 0) {
@@ -38,6 +56,7 @@ function encryptedRecord(bytes) {
   return false;
 }
 
+/** @param {Scope["store"]} store @param {Scope["rooms"]} rooms @param {string} id */
 function knownProtected(store, rooms, id) {
   const room = rooms.peek(id);
   if (room?.sealing || room?.contentKeyHost) return true;
@@ -46,10 +65,12 @@ function knownProtected(store, rooms, id) {
     loaded._writeConflict || encMetaOf(loaded.metaExtra)));
 }
 
+/** @param {string} file */
 function currentFile(file) {
   try { return stamp(fs.lstatSync(file, { throwIfNoEntry: false })); } catch { return null; }
 }
 
+/** @param {Proof} proof @param {Map<string, boolean>} checked */
 function stable(proof, checked) {
   for (const [directory, before] of proof.directories) {
     if (!checked.has(directory)) {
@@ -65,6 +86,7 @@ function stable(proof, checked) {
   return proof.files.every(([file, version]) => sameVersion(version, currentFile(file)));
 }
 
+/** @template T @param {T[]} items @param {AbortSignal} signal @param {(item: T) => Promise<void>} run */
 async function bounded(items, signal, run) {
   let next = 0;
   // Do not release a concurrency slot while sibling reads or handles
@@ -81,6 +103,7 @@ async function bounded(items, signal, run) {
 
 // No body is parsed, copied to strings or stored in the probe cache.
 // Carry only a short suffix for fields that straddle a read boundary.
+/** @param {string} file @param {FileStamp} before @param {Versions} versions @param {AbortSignal} signal */
 async function inspect(file, before, versions, signal) {
   let handle;
   try {
@@ -102,7 +125,10 @@ async function inspect(file, before, versions, signal) {
     if (!sameVersion(before, stamp(await handle.stat()))) return null;
     versions.delete(file);
     versions.set(file, { version: before, plain });
-    if (versions.size > maxEntries) versions.delete(versions.keys().next().value);
+    if (versions.size > maxEntries) {
+      const oldest = versions.keys().next();
+      if (!oldest.done) versions.delete(oldest.value);
+    }
     return plain ? before : null;
   } catch {
     signal.throwIfAborted();
@@ -112,12 +138,17 @@ async function inspect(file, before, versions, signal) {
   }
 }
 
+/** @param {Map<string, Checks>} groups @param {string} dir @param {string} id @param {Proof} proof */
 function locate(groups, dir, id, proof) {
   let rows = groups.get(dir);
   if (!rows) groups.set(dir, rows = new Map());
   rows.set(id, proof);
 }
 
+/**
+ * @param {Scope["store"]} store @param {string} dir @param {Checks} rows
+ * @param {Candidate[]} files @param {AbortSignal} signal
+ */
 async function listDirectory(store, dir, rows, files, signal) {
   let listing;
   try { listing = await forArchive(store, dir, signal); }
@@ -134,34 +165,55 @@ async function listDirectory(store, dir, rows, files, signal) {
   }
 }
 
+/**
+ * @param {Scope} scope @param {Device} device @param {Location[]} rows @param {AbortSignal} signal
+ * @returns {Promise<Checks>}
+ */
 async function inspectPage({ store, rooms, accountId }, device, rows, signal) {
+  /** @type {Checks} */
   const checks = new Map();
   if (!store.persist || !rows.length) return checks;
-  let versions = cache.get(store);
-  if (!versions) cache.set(store, versions = new Map());
+  const saved = cache.get(store);
+  /** @type {Versions} */
+  const versions = saved ?? new Map();
+  if (!saved) cache.set(store, versions);
+  /** @type {Map<string, Checks>} */
   const groups = new Map();
   const { id: deviceId, platform } = device;
-  for (const row of rows) {
-    const id = row.id;
-    const proof = { directories: [], files: [], pending: [], bytes: 0, protected: false };
+  // This page has one computer and one source policy. Only reuse paths
+  // for the exact cwd spelling: older grouped layouts use the literal cwd.
+  /** @type {Map<string, string[] | null>} */
+  const locations = new Map();
+  const unclassified = store._groupedDir(null);
+  /** @param {string} cwd */
+  function directories(cwd) {
+    const project = projectKey(cwd, platform);
+    if (!project) return null;
+    const source = device.sessionPolicy && sourceFor(validate(device.sessionPolicy), project);
+    if (source === null) return null;
+    const target = { deviceId, accountId, platform, cwd, project, source };
+    return [store._ownedDir(target), store._groupedDir(target), unclassified, store.dir];
+  }
+  for (const { id, cwd } of rows) {
+    /** @type {Proof} */
+    const proof = { directories: [], files: [], bytes: 0, protected: false };
     checks.set(id, proof);
-    const project = projectKey(row.cwd, platform);
-    if (!safeRoomId(id) || !project || knownProtected(store, rooms, id)) {
+    if (!safeRoomId(id) || knownProtected(store, rooms, id)) {
       proof.protected = true;
       continue;
     }
-    const source = device.sessionPolicy && sourceFor(validate(device.sessionPolicy), project);
-    if (source === null) { proof.protected = true; continue; }
-    const target = { deviceId, accountId, platform, cwd: row.cwd, project, source };
-    // Include flat, unclassified, grouped and exact native locations.
-    // A currently pinned file can still be finishing its first flush.
-    for (const dir of [store._ownedDir(target), store._groupedDir(target),
-      store._groupedDir(null), store.dir, store._roomDirs.get(id)]) {
-      if (dir) locate(groups, dir, id, proof);
-    }
+    let dirs = locations.get(cwd);
+    if (dirs === undefined) locations.set(cwd, dirs = directories(cwd));
+    if (!dirs) { proof.protected = true; continue; }
+    for (const dir of dirs) if (dir) locate(groups, dir, id, proof);
+    // An individual pinned file can still be finishing its first flush.
+    const pinned = store._roomDirs.get(id);
+    if (pinned) locate(groups, pinned, id, proof);
   }
+  /** @type {Candidate[]} */
   const files = [];
   await bounded([...groups], signal, ([dir, group]) => listDirectory(store, dir, group, files, signal));
+  /** @param {Candidate} source @param {FileStamp | undefined | null} version */
   function observe({ file, proof }, version) {
     if (!version) { proof.protected = true; return; }
     const cached = versions.get(file);
@@ -170,7 +222,7 @@ async function inspectPage({ store, rooms, accountId }, device, rows, signal) {
       else proof.files.push([file, version]);
       return;
     }
-    proof.pending.push([file, version]);
+    (proof.pending ??= []).push([file, version]);
     proof.bytes += version.size;
   }
   const cold = [];
@@ -206,8 +258,11 @@ async function inspectPage({ store, rooms, accountId }, device, rows, signal) {
       break;
     }
     available -= proof.bytes;
-    for (const [file, version] of proof.pending) work.push({ proof, file, version });
-    proof.pending = null;
+    if (proof.pending) {
+      for (const [file, version] of proof.pending) work.push({ proof, file, version });
+      proof.pending = undefined;
+    }
+    proof.ready = true;
   }
   await bounded(work, signal, async ({ file, version, proof }) => {
     if (proof.protected) return;
@@ -217,10 +272,11 @@ async function inspectPage({ store, rooms, accountId }, device, rows, signal) {
   return checks;
 }
 
+/** @param {Pick<Scope, "store" | "rooms">} scope @param {Checks} checks @param {string} id @param {Map<string, boolean>} directories */
 function mayRead(scope, checks, id, directories) {
   if (knownProtected(scope.store, scope.rooms, id)) return false;
   const proof = checks.get(id);
-  return !scope.store.persist || !!proof && !proof.protected && !proof.pending && stable(proof, directories);
+  return !scope.store.persist || !!proof?.ready && !proof.protected && stable(proof, directories);
 }
 
 module.exports = { inspectPage, mayRead, knownProtected };

@@ -9579,7 +9579,41 @@
         "matchCount",
         "snippets"
       ],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "matchCount": {
+                "const": 1
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "snippets": {
+                "maxItems": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "matchCount": {
+                "const": 2
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "snippets": {
+                "maxItems": 2
+              }
+            }
+          }
+        }
+      ]
     },
     "ContentHits": {
       "type": "array",

@@ -90,6 +90,8 @@ export const DATA_LIMITS = {
   messageDeliveryCtMax: 2048, messageDeliveryBytes: 1024,
   shellInputChars: 65536, shellPacketCtMax: 1048576,
   page: 200, changes: 100, search: 40, searchChars: 100, check: 200,
+  bodySearchQueryMin: 2, bodySearchQueryMax: 100, bodySearchFilesMax: 200, bodySearchResultsMax: 20,
+  bodySearchMatchesPerSession: 50, bodySearchSnippetsPerSession: 3, bodySearchSnippetChars: 160,
   settingsPageDefault: 50,
   mcpPage: 100, mcpBytes: 131072, mcpEditBytes: 92160,
   modelImport: 200, modelPage: 100, modelBytes: 262144,
@@ -602,29 +604,41 @@ export function originalSearchOffsets(text: string, lower: string): (at: number,
 }
 
 // Content queries can span lines. Check for NUL across the entire value.
-const contentText = text(2, 100, /^(?![\s\S]*\0)(?=\S)[\s\S]*\S$/)
+const contentText = text(DATA_LIMITS.bodySearchQueryMin, DATA_LIMITS.bodySearchQueryMax, /^(?![\s\S]*\0)(?=\S)[\s\S]*\S$/)
 const sealedQuery = object({ enc: literal(1), ct: text(1, 4096) })
 const sealedHits = object({ enc: literal(1), ct: text(1, 524288) })
-const contentHit = named("ContentHit", object({
+const hitFields = object({
   id: sessionId, session: text(1, 4096), title: text(1, 256), cwd: text(1, 4096),
-  fileRevision, mtime: count, clearedAt: count, matchCount: integer(1, 50),
-  snippets: list(object({ text: text(1, 160), entryId: optional(sessionId) }), 3, 1),
-}))
-const contentHits = named("ContentHits", list(contentHit, 20))
+  fileRevision, mtime: count, clearedAt: count, matchCount: integer(1, DATA_LIMITS.bodySearchMatchesPerSession),
+  snippets: list(object({ text: text(1, DATA_LIMITS.bodySearchSnippetChars), entryId: optional(sessionId) }),
+    DATA_LIMITS.bodySearchSnippetsPerSession, 1),
+})
+// The host includes at most one example per matching message. Mirror
+// the count bound in the standalone schema as well as the live reader.
+const contentHit = named("ContentHit", codec<Value<typeof hitFields>>({
+  ...hitFields.schema,
+  allOf: Array.from({ length: DATA_LIMITS.bodySearchSnippetsPerSession - 1 }, (_, index) => ({
+    if: { properties: { matchCount: { const: index + 1 } } },
+    then: { properties: { snippets: { maxItems: index + 1 } } },
+  })),
+}, value => hitFields.is(value) && value.snippets.length <= value.matchCount))
+const contentHits = named("ContentHits", list(contentHit, DATA_LIMITS.bodySearchResultsMax))
 export const isContentHits = contentHits.is
 const contentStats = {
-  scannedFiles: integer(0, 200), partialFiles: integer(0, 200), skippedFiles: integer(0, 200),
+  scannedFiles: integer(0, DATA_LIMITS.bodySearchFilesMax),
+  partialFiles: integer(0, DATA_LIMITS.bodySearchFilesMax), skippedFiles: integer(0, DATA_LIMITS.bodySearchFilesMax),
   results: oneOf(contentHits, sealedHits),
 }
 export const contentPage = named("ContentPage", object(contentStats))
 const contentInput = named("ContentInput", object({
-  deviceId: sessionId, query: oneOf(contentText, sealedQuery), limit: integer(1, 20),
+  deviceId: sessionId, query: oneOf(contentText, sealedQuery), limit: integer(1, DATA_LIMITS.bodySearchResultsMax),
 }))
 export type ContentInput = Value<typeof contentInput>
 export const isContentInput = contentInput.is
 const sessionContent = {
   params: named("ContentQuery", object({
-    deviceId: sessionId, accessRevision, query: oneOf(contentText, sealedQuery), limit: optional(integer(1, 20)), cursor: optional(cursor),
+    deviceId: sessionId, accessRevision, query: oneOf(contentText, sealedQuery),
+    limit: optional(integer(1, DATA_LIMITS.bodySearchResultsMax)), cursor: optional(cursor),
   })),
   data: named("ContentResult", object({
     deviceId: sessionId, revision, nextCursor: nullable(cursor), truncated: bool, totalFiles: count, ...contentStats,
