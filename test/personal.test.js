@@ -1231,6 +1231,200 @@ for (const problem of ["late chunk", "missing icon", "changed source", "changed 
   });
 }
 
+test("a damaged local web manifest can be recovered from a matching device archive offline", t => {
+  const { root, lib, setup, logs, web, late } = bundledFixture(t);
+  setup();
+  const { current } = lib.inspectWeb(root).state;
+  const saved = path.join(root, ".personal-web", current.id);
+  const manifestFile = path.join(saved, "files.json");
+  const file = fs.readFileSync(manifestFile, "utf8");
+  fs.writeFileSync(path.join(web, "operator-note.txt"), "keep this");
+  fs.writeFileSync(manifestFile, "{");
+  assert.throws(() => setup(["--check"]), /web/i);
+  logs.length = 0;
+  setup(["--plan"]);
+  assert.equal(fs.readFileSync(manifestFile, "utf8"), "{", "the preview must not repair anything");
+  assert.match(logs.join("\n"), /repair|verified bundled/i);
+  lib.prepareWeb(root, false, assert.fail);
+  assert.equal(lib.inspectWeb(root).ready, true);
+  assert.deepEqual(lib.inspectWeb(root).state.current, current);
+  assert.deepEqual(JSON.parse(fs.readFileSync(manifestFile)), JSON.parse(file));
+  fs.unlinkSync(manifestFile);
+  fs.unlinkSync(late);
+  lib.prepareWeb(root, false, assert.fail);
+  assert.equal(lib.inspectWeb(root).ready, true);
+  assert.equal(fs.readFileSync(late, "utf8"), "secondary");
+  assert.equal(fs.readFileSync(path.join(web, "operator-note.txt"), "utf8"), "keep this");
+});
+
+test("switching back to a source checkout with its own saved web build works offline", async t => {
+  const { root, read, index, version, builds, install, ui, setup, logs, env } = releaseFixture(t);
+  const lib = require("../deploy/lib/personal-web.cjs");
+  version("second22");
+  install();
+  assert.match(read(index), /second22/);
+  fs.rmSync(path.join(ui, "node_modules"), { recursive: true, force: true });
+  version("first123");
+  const offline = () => assert.fail("build and dependency download unavailable");
+  const local = path.join(root, "web", "operator-note.txt");
+  fs.writeFileSync(local, "leave this alone");
+  const state = path.join(root, ".personal-web", "state.json");
+  const before = read(state);
+  setup(["--plan"]);
+  assert.match(logs.join("\n"), /Restore the verified web build matching this checkout/);
+  const report = await require("../deploy/lib/personal-diagnostics.cjs").diagnose({
+    root, env, nodeReady: true, inspectPi, probeTailscale: () => null, probeFirewall: () => null,
+    inspect: async () => ({ state: "offline" }),
+  });
+  assert.match(report.checks.find(item => item.id === "web").message, /ready to restore/);
+  assert.equal(read(state), before);
+  assert.match(read(index), /second22/);
+  install([], offline);
+  install(["--check"], offline);
+  assert.match(read(index), /first123/);
+  assert.equal(builds.length, 2);
+  assert.equal(lib.inspectWeb(root).ready, true);
+  version("second22");
+  install([], offline);
+  assert.match(read(index), /second22/);
+  assert.equal(builds.length, 2);
+  assert.equal(read(local), "leave this alone");
+});
+
+test("a rollback remains selected across identical restarts but expires after visiting the original source", t => {
+  const { root, read, index, version, builds, build } = releaseFixture(t);
+  const lib = require("../deploy/lib/personal-web.cjs");
+  const rerun = () => lib.prepareWeb(root, false, assert.fail);
+  version("second22");
+  lib.prepareWeb(root, false, build);
+  lib.restorePrevious(root, () => {});
+  for (let attempt = 0; attempt < 2; attempt++) {
+    rerun();
+    assert.match(read(index), /first123/);
+  }
+  version("first123");
+  rerun();
+  assert.match(read(index), /first123/);
+  version("second22");
+  rerun();
+  assert.match(read(index), /second22/);
+  assert.equal(builds.length, 2);
+  assert.equal(lib.inspectWeb(root).state.hold, undefined);
+});
+
+test("a lost manifest for a locally built web app recovers from the exact saved directory", t => {
+  const { root, read, index, web, builds } = releaseFixture(t);
+  const lib = require("../deploy/lib/personal-web.cjs");
+  const { state } = lib.inspectWeb(root);
+  const manifest = path.join(root, ".personal-web", state.current.id, "files.json");
+  const names = JSON.parse(read(manifest));
+  fs.writeFileSync(manifest, "broken");
+  fs.unlinkSync(path.join(web, "assets/late-first123.js"));
+  lib.prepareWeb(root, false, assert.fail);
+  assert.deepEqual(JSON.parse(read(manifest)), names);
+  assert.match(read(index), /first123/);
+  assert.equal(read(path.join(web, "assets/late-first123.js")), "late-first123");
+  assert.equal(builds.length, 1);
+});
+
+test("an archive without its private cached build can restore that exact release from matching public files", t => {
+  const { root, web, lib } = bundledFixture(t);
+  lib.prepareWeb(root, false, assert.fail);
+  const { state } = lib.inspectWeb(root);
+  fs.rmSync(path.join(root, ".personal-web", state.current.id), { recursive: true });
+  fs.writeFileSync(path.join(web, "note.txt"), "operator");
+  lib.prepareWeb(root, false, assert.fail);
+  assert.equal(lib.inspectWeb(root).ready, true);
+  assert.deepEqual(lib.inspectWeb(root).state, state);
+  assert.equal(fs.readFileSync(path.join(web, "note.txt"), "utf8"), "operator");
+});
+
+test("a source build can replace a missing recovery directory from its exact live output offline", t => {
+  const { root, web, run, receipt, lib } = bundledFixture(t);
+  fs.unlinkSync(receipt);
+  const build = path.join(root, "compiled");
+  fs.renameSync(web, build);
+  lib.prepareWeb(root, false, (dir, args) => {
+    if (args[0] === "run") fs.cpSync(build, args.at(-1), { recursive: true });
+    else run(dir, args);
+  });
+  const { state } = lib.inspectWeb(root);
+  fs.rmSync(path.join(root, ".personal-web", state.current.id), { recursive: true });
+  lib.prepareWeb(root, false, assert.fail);
+  assert.equal(lib.inspectWeb(root).ready, true);
+  assert.deepEqual(lib.inspectWeb(root).state, state);
+});
+
+test("automatic web reuse requires an exact verified checkout and respects a forced rebuild", t => {
+  const { root, read, index, version, builds, build } = releaseFixture(t);
+  const lib = require("../deploy/lib/personal-web.cjs");
+  version("second22");
+  lib.prepareWeb(root, false, build);
+  version("first123");
+  const stateFile = path.join(root, ".personal-web", "state.json");
+  const state = JSON.parse(read(stateFile));
+  const before = read(index);
+  const prior = path.join(root, ".personal-web", state.previous.id, "web/assets/late-first123.js");
+  const verifyFallback = () => {
+    assert.equal(lib.inspectWeb(root).reusePrevious, false);
+    assert.throws(() => lib.prepareWeb(root, false, () => { throw new Error("build required"); }), /build required/);
+    assert.equal(read(index), before);
+  };
+  for (const field of [{ proto: 4 }, { source: "a".repeat(64) }, { dependencies: "b".repeat(64) }]) {
+    fs.writeFileSync(stateFile, JSON.stringify({ ...state, previous: { ...state.previous, ...field } }));
+    verifyFallback();
+  }
+  fs.writeFileSync(stateFile, JSON.stringify(state));
+  fs.writeFileSync(prior, "wrong bytes");
+  verifyFallback();
+  fs.writeFileSync(prior, "late-first123");
+  assert.equal(lib.inspectWeb(root).reusePrevious, true);
+  const rename = fs.renameSync;
+  const interrupted = t.mock.method(fs, "renameSync", (from, to) => {
+    if (to === index) throw new Error("entry busy");
+    return rename(from, to);
+  });
+  try { assert.throws(() => lib.prepareWeb(root, false, assert.fail), /entry busy/); }
+  finally { interrupted.mock.restore(); }
+  assert.equal(read(index), before);
+  assert.deepEqual(lib.inspectWeb(root).state, state);
+  assert.equal(lib.inspectWeb(root).reusePrevious, true);
+  lib.prepareWeb(root, true, build);
+  assert.equal(builds.length, 3);
+  assert.match(read(index), /first123/);
+});
+
+test("a recreated local manifest must match the exact release recorded before damage", t => {
+  const { root, lib, web, late, receipt } = bundledFixture(t);
+  lib.prepareWeb(root, false, assert.fail);
+  const { state } = lib.inspectWeb(root);
+  const saved = path.join(root, ".personal-web", state.current.id);
+  fs.unlinkSync(path.join(saved, "files.json"));
+  fs.writeFileSync(late, "changed");
+  fs.copyFileSync(late, path.join(saved, "web", path.relative(web, late)));
+  fs.writeFileSync(receipt, JSON.stringify(lib.bundleInventory(root)));
+  assert.equal(lib.inspectWeb(root).repairInventory, false);
+  assert.throws(() => lib.prepareWeb(root, false, () => { throw new Error("build required"); }), /build required/);
+  assert.equal(fs.readFileSync(late, "utf8"), "changed");
+  assert.ok(!fs.existsSync(path.join(saved, "files.json")));
+});
+
+test("Finder metadata cannot force a device archive to reinstall web dependencies or enter a published build", t => {
+  const { root, web, lib, run } = bundledFixture(t);
+  const metadata = ["ui/src", "ui/public", "web", "web/assets"].map(dir => path.join(root, dir, ".DS_Store"));
+  for (const file of metadata) fs.writeFileSync(file, "Finder");
+  assert.ok(lib.inspectWeb(root).bundled);
+  lib.prepareWeb(root, false, assert.fail);
+  for (const file of metadata) fs.appendFileSync(file, " changed");
+  assert.equal(lib.inspectWeb(root).ready, true);
+  lib.prepareWeb(root, true, (cwd, args) => {
+    run(cwd, args);
+    if (args[0] === "run") fs.writeFileSync(path.join(args.at(-1), "assets", ".DS_Store"), "staged");
+  });
+  assert.ok(!lib.inspectWeb(root).files.some(([name]) => name.endsWith(".DS_Store")));
+  for (const file of metadata) assert.equal(fs.readFileSync(file, "utf8"), "Finder changed");
+});
+
 test("an incomplete bundle never overwrites a custom index or follows a receipt symlink", t => {
   const { root, web, receipt, lib } = bundledFixture(t);
   const custom = path.join(web, "index.html");
@@ -1483,6 +1677,33 @@ test("runtime publication rechecks the exact package inputs before changing an i
   assert.throws(() => prepareRuntime(root, update, () => {}), /changed/i);
   assert.equal(fs.readFileSync(path.join(target, "package.json"), "utf8"), "{}");
   assert.ok(!fs.readdirSync(root).some(name => name.startsWith(".personal-deps-")));
+});
+
+test("a resumed runtime cannot replace a dependency if the checkout changes during the load probe", t => {
+  const { root, run } = fixture(t);
+  const stage = fs.mkdtempSync(path.join(root, ".personal-deps-"));
+  const target = path.join(root, "node_modules", "ws");
+  fs.mkdirSync(target, { recursive: true });
+  fs.writeFileSync(path.join(target, "package.json"), "{}");
+  const lock = path.join(root, "package-lock.json");
+  const initial = fs.readFileSync(lock, "utf8");
+  for (const file of ["package.json", "package-lock.json"]) fs.copyFileSync(path.join(root, file), path.join(stage, file));
+  run(stage, ["ci"]);
+  fs.writeFileSync(path.join(stage, "verified-ws"), "8.22.0");
+  const offline = () => assert.fail("no dependency downloads");
+  const active = path.join(stage, "node_modules", "ws", "package.json");
+  const read = fs.readFileSync;
+  const probe = t.mock.method(fs, "readFileSync", (file, ...args) => {
+    if (file === active) fs.writeFileSync(lock, initial + "\n");
+    return read(file, ...args);
+  });
+  try { assert.throws(() => prepareRuntime(root, offline, () => {}), /changed/i); }
+  finally { probe.mock.restore(); }
+  assert.equal(fs.readFileSync(path.join(target, "package.json"), "utf8"), "{}");
+  assert.ok(fs.existsSync(active), "keep the verified candidate for a matching checkout");
+  fs.writeFileSync(lock, initial);
+  assert.equal(prepareRuntime(root, offline, () => {}), true);
+  assert.ok(runtimeReady(root, "8.22.0"));
 });
 
 test("retry skips incomplete or outdated stages, restores a previous package and keeps unrelated files", t => {

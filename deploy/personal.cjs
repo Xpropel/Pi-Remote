@@ -224,6 +224,7 @@ function install({ root, env, write, run, inspectPi, check, status, preview, reb
     const web = inspectWeb(root);
     write(web.state.pending ? "Finish the interrupted web update." : web.ready ? "Keep the existing web app." :
       web.bundled ? "Use the verified bundled web app without installing UI dependencies." :
+      web.reusePrevious ? "Restore the verified web build matching this checkout without reinstalling UI dependencies." :
       web.changed || (!web.intact && !web.saved) ? "Build and verify the web app." : "Repair damaged web files from the verified copy.");
     write(!pair ? "Create local credentials and a device ID." : "Keep the existing credentials and initialize any missing device ID.");
     if (folders?.PI_REMOTE_PROJECTS) write("Replace the configured project list.");

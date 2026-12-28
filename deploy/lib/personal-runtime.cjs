@@ -200,6 +200,9 @@ function resumeRuntime(root, modules, dest, version, write) {
     const stage = path.join(root, item.name);
     if (!verifiedStage(root, stage, version)) continue;
     if (fs.existsSync(dest) && fs.lstatSync(path.join(stage, "previous-ws"), { throwIfNoEntry: false })) continue;
+    // The child load probe can overlap a checkout change. Only publish
+    // if the package files still match after it returns.
+    if (!sameInputs(root, stage)) throw new Error("The package files changed during recovery. Retry setup with the matching checkout.");
     publishRuntime(stage, modules, dest, write);
     write("Recovered the verified relay dependency from an interrupted setup.");
     return true;
