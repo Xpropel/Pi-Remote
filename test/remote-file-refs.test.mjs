@@ -727,6 +727,110 @@ describe("UI wiring contracts: PiProse / PiFilePane / PaneContainer / Transcript
 })
 
 describe("relay 5-minute ephemeral file cache and auto-prefetch (relay/fileCache.js + extension/src/file-prefetch.ts)", () => {
+  test("a delayed missing response cannot erase newer content, prefetches or a moved alias", () => {
+    const cache = new EphemeralFileCache({ sweepIntervalMs: 0 })
+    const scope = { deviceId: "desk", cwd: "/work" }
+    const name = "state.md"
+    const file = (data, resolvedPath) => ({ encoding: "utf8", data, resolvedPath })
+    const first = cache.beginRead(scope, name)
+    assert.ok(cache.beginRead(scope, name)(file("new")))
+    assert.equal(first(null), false)
+    assert.equal(cache.get(scope, name).data, "new")
+    const removed = cache.beginRead(scope, name)
+    assert.ok(cache.put(scope, { path: name, file: file("moved", "reports/state.md") }))
+    assert.equal(removed(null), false)
+    assert.equal(cache.get(scope, name).data, "moved")
+    const stale = cache.beginRead(scope, name)
+    assert.ok(cache.beginRead(scope, "reports/state.md")(null))
+    assert.equal(stale(file("old", "reports/state.md")), false)
+    assert.equal(cache.get(scope, name), null)
+    cache.dispose()
+  })
+
+  test("fresh inserts avoid repeated expiry scans without relying on an increasing clock", () => {
+    let now = 10000
+    const cache = new EphemeralFileCache({ now: () => now, ttlMs: 100, maxItems: 512, sweepIntervalMs: 0 })
+    const scope = { deviceId: "desk", cwd: "/work" }
+    const add = name => cache.put(scope, { path: name, file: { encoding: "utf8", data: "file" } })
+    let visits = 0
+    const entries = cache.entries.values.bind(cache.entries)
+    cache.entries.values = function* () {
+      for (const entry of entries()) {
+        visits++
+        yield entry
+      }
+    }
+    for (let i = 0; i < 250; i++) assert.ok(add("report-" + i + ".csv"))
+    assert.equal(visits, 0)
+    now -= 30
+    assert.ok(add("late.csv"))
+    now += 100
+    assert.equal(cache.sweep(), 1)
+    assert.equal(cache.get(scope, "late.csv"), null)
+    assert.equal(cache.get(scope, "report-0.csv").data, "file")
+    now += 30
+    assert.equal(cache.sweep(), 250)
+    assert.equal(cache.stats().totalBytes, 0)
+    cache.dispose()
+  })
+
+  test("a short citation never reveals an older root copy after a move or a newer folder match", () => {
+    const cache = new EphemeralFileCache({ sweepIntervalMs: 0 })
+    const scope = { deviceId: "desk", cwd: "/work" }
+    const fresh = (path, data, resolvedPath) => cache.put(scope, { path, file: { encoding: "utf8", data, resolvedPath } })
+    assert.ok(fresh("report.md", "root"))
+    const late = cache.beginRead(scope, "report.md")
+    assert.ok(fresh("report.md", "moved", "notes/report.md"))
+    assert.equal(cache.stats().count, 1)
+    assert.equal(cache.stats().totalBytes, 5)
+    assert.equal(cache.get(scope, "report.md").resolvedPath, "notes/report.md")
+    assert.equal(cache.invalidate(scope, ["notes/report.md"]), 1)
+    assert.equal(cache.get(scope, "report.md"), null)
+    assert.equal(late({ encoding: "utf8", data: "stale" }), false)
+    assert.ok(fresh("report.md", "first", "a/report.md"))
+    assert.ok(fresh("report.md", "second", "b/report.md"))
+    assert.equal(cache.get(scope, "a/report.md").data, "first")
+    assert.equal(cache.invalidate(scope, ["a/report.md"]), 1)
+    assert.equal(cache.get(scope, "report.md").data, "second")
+    assert.equal(cache.invalidate(scope, ["b/report.md"]), 1)
+    assert.equal(cache.get(scope, "report.md"), null)
+    assert.equal(cache.stats().totalBytes, 0)
+    cache.dispose()
+  })
+
+  test("a fresh response larger than the memory budget retires the prior preview and blocks delayed reads", () => {
+    const cache = new EphemeralFileCache({ maxBytes: 16, sweepIntervalMs: 0 })
+    const scope = { deviceId: "desk", cwd: "/work" }
+    const file = data => ({ encoding: "utf8", data, resolvedPath: "docs/readme.md" })
+    cache.put(scope, { path: "other.txt", file: { encoding: "utf8", data: "leave" } })
+    cache.put(scope, { path: "readme.md", file: file("old") })
+    const early = cache.beginRead(scope, "docs/readme.md")
+    const late = cache.beginRead(scope, "readme.md")
+    const current = cache.beginRead(scope, "docs/readme.md")
+    assert.equal(current(file("📝".repeat(6))), false)
+    assert.equal(cache.get(scope, "readme.md"), null)
+    assert.equal(cache.get(scope, "docs/readme.md"), null)
+    assert.equal(cache.get(scope, "other.txt").data, "leave")
+    assert.equal(early(file("older")), false)
+    assert.equal(late(file("stale")), false)
+    const slow = cache.beginRead(scope, "readme.md")
+    assert.ok(cache.beginRead(scope, "readme.md")(file("new")))
+    assert.equal(slow(file("📝".repeat(6))), false)
+    assert.equal(cache.get(scope, "docs/readme.md").data, "new")
+    cache.dispose()
+  })
+
+  test("cached binary previews report decoded size and charge the encoded payload to memory", () => {
+    const cache = new EphemeralFileCache({ sweepIntervalMs: 0 })
+    const scope = { roomId: "sample" }
+    for (const [data, size] of [["QQ==", 1], ["AAE=", 2], ["A A E\n", 2], ["AAEC", 3], ["", 0]]) {
+      assert.ok(cache.put(scope, { path: "sample.png", file: { encoding: "base64", data } }))
+      assert.equal(cache.get(scope, "sample.png").size, size)
+      assert.equal(cache.stats().totalBytes, data.length)
+    }
+    cache.dispose()
+  })
+
   test("cache backfill respects refresh order, prefetch, alias invalidation and independent paths", () => {
     const cache = new EphemeralFileCache({ sweepIntervalMs: 0, maxItems: 4 })
     const scope = { deviceId: "dev", cwd: "C:/work", platform: "win32" }
@@ -831,7 +935,7 @@ describe("relay 5-minute ephemeral file cache and auto-prefetch (relay/fileCache
     cache.dispose()
   })
 
-  test("relay e2e: file_cache_put serves hits within TTL without bothering host; refetches on expiry; forceRefresh & invalidate work", async (t) => {
+  test("relay e2e: cache hits, refresh failures, host edits and reopening a removed file", async (t) => {
     const dataDir = tmpDir("pi-relay-cache-")
     t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }))
     const LOCAL_TOK = "test-local-token-file-cache"
@@ -958,6 +1062,37 @@ describe("relay 5-minute ephemeral file cache and auto-prefetch (relay/fileCache
     })
     const ackForce = await viewerConn.wait((f) => f.type === "ack" && f.id === "c-force-4")
     assert.equal(ackForce.data.data, "# forced!")
+
+    // A refresh that confirms removal has to retire the last good copy.
+    // A transient failure alone makes no such statement about the file.
+    const refresh = async (id, code) => {
+      viewerConn.send({ type: "command", id, room: "room-cache", command: "get_file", args: { path: "AGENTS.md", forceRefresh: true } })
+      const request = await localConn.wait(f => f.type === "command" && f.command === "get_file")
+      localConn.send({ type: "command_result", room: "room-cache", id: request.id, ok: false, code })
+      const failure = await viewerConn.wait(f => f.type === "ack" && f.id === id)
+      assert.equal(failure.ok, false)
+      assert.equal(failure.code, code)
+    }
+    await refresh("temporary", "internal")
+    assert.equal(relay.fileCache.stats().count, 1)
+    await refresh("gone", "not_found")
+    assert.equal(relay.fileCache.stats().count, 0)
+    viewerConn.send({ type: "command", id: "reopened", room: "room-cache", command: "get_file", args: { path: "AGENTS.md" } })
+    const reopened = await localConn.wait(f => f.type === "command" && f.command === "get_file")
+    localConn.send({ type: "command_result", room: "room-cache", id: reopened.id, ok: true,
+      data: { name: "AGENTS.md", encoding: "utf8", data: "new file" } })
+    const newFile = await viewerConn.wait(f => f.type === "ack" && f.id === "reopened")
+    assert.equal(newFile.data.data, "new file")
+    assert.equal(relay.fileCache.stats().count, 1)
+
+    for (const code of ["unsupported", "payload_too_large"]) {
+      await refresh("changed-" + code, code)
+      assert.equal(relay.fileCache.stats().count, 0)
+      localConn.send({ type: "file_cache_put", room: "room-cache", path: "AGENTS.md",
+        file: { name: "AGENTS.md", encoding: "utf8", data: "updated" } })
+      await localConn.flush()
+      assert.equal(relay.fileCache.stats().count, 1)
+    }
 
     // 5. file_cache_invalidate immediately clears cache
     localConn.send({ type: "file_cache_invalidate", room: "room-cache", cwd: "/work/demo", paths: ["AGENTS.md"] })

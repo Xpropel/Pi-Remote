@@ -679,7 +679,9 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
   function fileCacheBackfill(scope, path) {
     const fill = relayContext.fileCache.beginRead(scope, path);
     return (result) => {
-      if (result && result.ok && result.data) fill(result.data);
+      if (result?.ok && result.data) fill(result.data);
+      else if (result?.ok === false && (result.code === "not_found" || result.code === "unsupported" ||
+          result.code === "payload_too_large")) fill(null);
     };
   }
 
