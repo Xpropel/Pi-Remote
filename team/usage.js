@@ -10,6 +10,7 @@ const { objectValue } = require("./protocol/schema.mjs");
 /** @typedef {Pick<Ledger, "all"> & Partial<Pick<Ledger, "db" | "one">>} UsageDatabase */
 /** @typedef {import("./protocol/models.mjs").UsageDay} UsageDay */
 
+const MICROS_PER_USD = 1_000_000;
 const UTC_DAY = 86_400_000;
 /** @param {number} time */
 const dayStart = time => time - (time % UTC_DAY);
@@ -25,8 +26,15 @@ function reportedUsage(raw) {
   if (!workerUsage.is(usage)) return;
   if (raw.totalTokens != null && raw.totalTokens !== usage.input + usage.output + usage.cacheRead + usage.cacheWrite) return;
   const usd = objectValue(raw.cost) ? raw.cost.total : undefined;
-  const rounded = typeof usd === "number" && Number.isFinite(usd) ? Math.round(usd * 1_000_000) : 0;
-  return rounded > 0 && rounded <= limits.usdMicrosPerReply ? { ...usage, estimatedUsdMicros: rounded } : usage;
+  // Reject an over-limit estimate before it can round down to the cap.
+  if (typeof usd !== "number" || !Number.isFinite(usd) || usd <= 0 ||
+      usd > limits.usdMicrosPerReply / MICROS_PER_USD) return usage;
+  const scaled = usd * MICROS_PER_USD;
+  const whole = Math.floor(scaled);
+  // Multiplication can move a decimal tie below the midpoint (0.0001245)
+  // or move a smaller amount onto it. Compare in the original dollar unit.
+  const rounded = scaled !== whole && usd >= (whole + 0.5) / MICROS_PER_USD ? whole + 1 : whole;
+  return rounded > 0 ? { ...usage, estimatedUsdMicros: rounded } : usage;
 }
 
 // Exactly one update inside the completed reply transaction, including

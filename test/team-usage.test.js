@@ -11,7 +11,8 @@ const { result } = require("../team/protocol/events.mjs");
 const { workerUsage, limits } = require("../team/protocol/models.mjs");
 
 const DAY = 86400000;
-const measured = { input: 118, output: 17, cacheRead: 5, cacheWrite: 0, estimatedUsdMicros: 309 };
+const counters = { input: 118, output: 17, cacheRead: 5, cacheWrite: 0 };
+const measured = { ...counters, estimatedUsdMicros: 309 };
 const unpriced = { ...measured, estimatedUsdMicros: null };
 const report = (member, p, query = "", status = 200) => member.call("projects/" + p.id + "/usage" + query, undefined, status);
 const projectReport = (member, p, status) => report(member, p, "?scope=project", status);
@@ -32,12 +33,22 @@ async function finish(worker, taskId, usage, extra = {}) {
 }
 
 test("Pi metering takes only consistent counters and represents missing or unreliable prices explicitly", () => {
-  const raw = { input: 118, output: 17, cacheRead: 5, cacheWrite: 0, totalTokens: 140,
+  const raw = { ...counters, totalTokens: 140,
     provider: "Private", model: "Model", cost: { total: 0.00030900000000000003 } };
   assert.deepEqual(reportedUsage(raw), measured);
   assert.deepEqual(reportedUsage({ ...raw, cost: undefined }), unpriced);
-  for (const total of [0, "0.02", -1.2, Infinity, NaN, 0.00000001, limits.usdMicrosPerReply / 1e6 + 1]) {
+  const max = limits.usdMicrosPerReply / 1e6;
+  for (const total of [null, 0, "0.02", -1.2, Infinity, NaN, Number.MIN_VALUE, 1e-8, 4.999999999999999e-7,
+    max + 1e-7, max + 1, Number.MAX_VALUE]) {
     assert.deepEqual(reportedUsage({ ...raw, cost: { total } }), unpriced);
+  }
+  // Include adjacent doubles on either side of a decimal half-microdollar.
+  for (const [total, estimatedUsdMicros] of [
+    [5e-7, 1], [2.4999999999999998e-6, 2], [2.5e-6, 3],
+    [0.00012449999999999996, 124], [0.0001245, 125], [0.00012450000000000002, 125],
+    [max, limits.usdMicrosPerReply],
+  ]) {
+    assert.deepEqual(reportedUsage({ ...raw, cost: { total } }), { ...measured, estimatedUsdMicros }, String(total));
   }
   for (const data of [undefined, null, {}, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     { ...raw, totalTokens: 123 }, { ...raw, output: -1 }, { ...raw, input: 1.5 }, { ...raw, cacheWrite: "2" },
@@ -174,18 +185,28 @@ test("UTC reporting windows include today and isolate the 7 and 30 day edges ind
   const midnight = Date.UTC(2026, 10, 2);
   let now = midnight - DAY * 31;
   t.mock.method(Date, "now", () => now);
-  for (const shift of [-29 * DAY - 1, -29 * DAY, -6 * DAY - 1, -6 * DAY, -1, 0, DAY - 1]) {
-    now = midnight + shift;
+  for (const [shift, total] of [
+    [-29 * DAY - 1, 1], [-29 * DAY, 0.01], [-6 * DAY - 1, 0.0002445], [-6 * DAY, 0.0001245],
+    [-1, limits.usdMicrosPerReply / 1e6 + 1e-7], [0, 2.4999999999999998e-6], [DAY - 1, 5e-7],
+  ]) {
+    now = midnight + shift - 1;
     const job = await claim(f.owner, th, worker);
-    await finish(worker, job.id, measured);
+    now++;
+    await finish(worker, job.id, reportedUsage({ ...counters, cost: { total } }));
   }
   const week = await report(f.owner, p);
   assert.equal(week.from, midnight - DAY * 6);
   assert.equal(week.asOf, midnight + DAY - 1);
-  assert.deepEqual(week.items.map(r => [r.day, r.replies]), [[midnight, 2], [midnight - DAY, 1], [midnight - DAY * 6, 1]]);
+  const daily = r => [r.day, r.replies, r.reported, r.priced, r.estimatedUsdMicros];
+  assert.deepEqual(week.items.map(daily), [
+    [midnight, 2, 2, 2, 3], [midnight - DAY, 1, 1, 0, null], [midnight - DAY * 6, 1, 1, 1, 125],
+  ]);
   const month = await report(f.owner, p, "?days=30");
   assert.equal(month.from, midnight - DAY * 29);
-  assert.deepEqual(month.items.slice(3).map(r => r.day), [midnight - DAY * 7, midnight - DAY * 29]);
+  assert.deepEqual(month.items.slice(0, 3), week.items);
+  assert.deepEqual(month.items.slice(3).map(daily), [
+    [midnight - DAY * 7, 1, 1, 1, 245], [midnight - DAY * 29, 1, 1, 1, 10_000],
+  ]);
   assert.deepEqual((await projectReport(f.owner, p)).items, week.items);
   assert.deepEqual((await report(f.owner, p, "?days=30&scope=project")).items, month.items);
   now++;
