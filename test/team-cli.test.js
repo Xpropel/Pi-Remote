@@ -71,6 +71,34 @@ test("team startup distinguishes missing, unreadable and invalid configuration b
   assert.equal(fs.existsSync(dir), false);
 });
 
+test("serve and backup leave a missing data directory and an unsupported database untouched", t => {
+  const { DatabaseSync } = require("node:sqlite");
+  const { root } = fixture(t);
+  const dir = path.join(root, "missing", "studio");
+  const target = path.join(root, "before.sqlite");
+  const data = ["--data", dir];
+  const read = code => {
+    assert.match(run(root, ["serve", ...data], 1), code);
+    assert.match(run(root, ["backup", ...data, "--out", target], 1), code);
+    assert.equal(fs.existsSync(target), false);
+  };
+  read(/not_initialized/);
+  assert.equal(fs.existsSync(path.dirname(dir)), false);
+
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = path.join(dir, "team.sqlite");
+  fs.writeFileSync(file, "", { mode: 0o600 });
+  read(/unsupported_database/);
+  assert.equal(fs.statSync(file).size, 0);
+  const future = new DatabaseSync(file);
+  try { future.exec("PRAGMA user_version=999"); }
+  finally { future.close(); }
+  const original = fs.readFileSync(file);
+  read(/unsupported_database/);
+  assert(fs.readFileSync(file).equals(original));
+  assert.deepEqual(fs.readdirSync(dir), ["team.sqlite"]);
+});
+
 test("team upgrade is offline, refuses an occupied output and makes an explicit backup on a current installation", async t => {
   const f = await service(t);
   const out = path.join(f.root, "before.sqlite");

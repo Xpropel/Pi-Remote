@@ -4,11 +4,12 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { check } = require("./access");
 
-/** @param {string} folder */
-function privateDir(folder) {
+/** @param {string} folder @param {{create?: boolean}} [options] */
+function privateDir(folder, { create = true } = {}) {
   const absolute = path.resolve(folder);
-  fs.mkdirSync(absolute, { recursive: true, mode: 0o700 });
-  const stat = fs.lstatSync(absolute);
+  if (create) fs.mkdirSync(absolute, { recursive: true, mode: 0o700 });
+  const stat = fs.lstatSync(absolute, { throwIfNoEntry: false });
+  check(stat, "not_initialized");
   check(stat.isDirectory() && !stat.isSymbolicLink(), "unsafe_directory");
   if (process.platform !== "win32") {
     check(stat.uid === process.getuid?.() && !(stat.mode & 0o077), "private_directory_required");

@@ -194,9 +194,10 @@ function upgradeToFive(db) {
   `);
 }
 
-/** @param {string} dir */
-function databaseFile(dir) {
-  return path.join(privateDir(dir), "team.sqlite");
+// Only initialization and restore may create a missing data directory.
+/** @param {string} dir @param {{create?: boolean}} [options] */
+function databaseFile(dir, { create = false } = {}) {
+  return path.join(privateDir(dir, { create }), "team.sqlite");
 }
 
 class TeamDatabase {
@@ -206,7 +207,7 @@ class TeamDatabase {
     try {
       this.db.function("team_lower", { deterministic: true, directOnly: true },
         value => typeof value === "string" ? searchKey(value) : null);
-      this.db.exec("PRAGMA busy_timeout=3000; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;");
+      this.db.exec("PRAGMA busy_timeout=3000; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;");
     } catch (error) {
       // A failed constructor has no instance for its caller to close.
       this.db.close();
@@ -217,6 +218,33 @@ class TeamDatabase {
     /** @type {string | null} */
     this.requestId = null;
   }
+  // WAL mode persists in the database header. Set it only after identifying
+  // the team and validating the schema, or when creating a fresh database.
+  /** @template T
+   * @param {() => T & (T extends PromiseLike<unknown> ? never : unknown)} [prepare] */
+  prepareWriter(prepare) {
+    if (prepare) check(!isAsyncFunction(prepare), "async_transaction");
+    const journal = this.db.prepare("PRAGMA journal_mode").get()?.journal_mode;
+    if (journal !== "wal") {
+      check(this.db.prepare("PRAGMA journal_mode=WAL").get()?.journal_mode === "wal", "unavailable", 503);
+    }
+    try {
+      prepare?.();
+    } catch (error) {
+      // SQLite does not roll back a journal switch with the schema. A
+      // failed startup should leave an existing DELETE-mode copy usable
+      // with its original storage settings, even after a successful bind.
+      if (journal === "delete") {
+        try {
+          check(this.db.prepare("PRAGMA journal_mode=DELETE").get()?.journal_mode === "delete", "unavailable", 503);
+        } catch (reset) {
+          throw new AggregateError([error, reset], "Team startup and journal restoration failed", { cause: error });
+        }
+      }
+      throw error;
+    }
+  }
+
   // The hot path rechecks live grants, credentials and jobs. Cache compiled
   // SQL only. Rows and authority are deliberately never cached here.
   /**
@@ -304,7 +332,9 @@ class TeamDatabase {
   // offline upgrade must run exactly the same sequence of migrations.
   migrateSchema() {
     check(this.db.isTransaction, "transaction_required");
-    if (this.schemaVersion() === 1) this.db.exec(version2);
+    const current = this.schemaVersion();
+    if (current === SCHEMA_VERSION) return;
+    if (current === 1) this.db.exec(version2);
     if (this.schemaVersion() === 2) this.db.exec(version3);
     if (this.schemaVersion() === 3) this.db.exec(version4);
     if (this.schemaVersion() === 4) upgradeToFive(this);
@@ -364,7 +394,7 @@ function verifyDatabase(db, schemaName = "main") {
 
 /** @param {string} dir @param {string} name @param {string} adminName @param {SaveKey} [saveKey] */
 function createTeam(dir, name, adminName, saveKey) {
-  const target = databaseFile(dir);
+  const target = databaseFile(dir, { create: true });
   unused(target, "already_initialized");
   const teamId = opaqueId(), member = opaqueId(), key = issue("member", teamId);
   const owner = text(adminName), title = text(name);
@@ -374,6 +404,7 @@ function createTeam(dir, name, adminName, saveKey) {
     fs.closeSync(fs.openSync(file, "wx", 0o600));
     const db = new TeamDatabase(file);
     try {
+      db.prepareWriter();
       db.write(() => {
         db.db.exec(schema + version2 + version3 + version4);
         upgradeToFive(db);
@@ -390,6 +421,8 @@ function createTeam(dir, name, adminName, saveKey) {
   } finally { fs.rmSync(stage, { recursive: true, force: true }); }
 }
 
+// Backup, offline maintenance and server preflight open the original
+// schema and journal mode. A server enables WAL once it owns the port.
 /** @param {string} dir @param {{migrate?: boolean}} [options] */
 function openTeam(dir, { migrate = true } = {}) {
   const file = databaseFile(dir);
@@ -400,7 +433,11 @@ function openTeam(dir, { migrate = true } = {}) {
   try {
     const current = db.schemaVersion();
     db.team();
-    if (migrate && current < SCHEMA_VERSION) db.write(() => db.migrateSchema());
+    if (migrate) {
+      db.prepareWriter(() => {
+        if (current < SCHEMA_VERSION) db.write(() => db.migrateSchema());
+      });
+    }
     return db;
   } catch (error) {
     db.close();
@@ -438,7 +475,7 @@ async function backupTeam(dir, dest) {
 // runnable database after every previous credential and grant is invalidated.
 /** @param {string} dir @param {string} src @param {string} adminName @param {SaveKey} [saveKey] */
 async function restoreTeam(dir, src, adminName, saveKey) {
-  const target = databaseFile(dir);
+  const target = databaseFile(dir, { create: true });
   const parent = path.dirname(target);
   unused(target, "already_initialized");
   const snapshot = snapshotFile(src);

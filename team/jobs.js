@@ -519,6 +519,9 @@ class TeamStore extends Projects {
 
   reconcile() {
     return this.db.write(() => {
+      // If restart maintenance fails, the previous service must still be
+      // able to open the original schema and retry the same work.
+      this.db.migrateSchema();
       // Include the partial index predicate so restarting an idle service
       // does not scan every completed job. Interrupt only dispatched work.
       this.db.run(`UPDATE jobs INDEXED BY active_page SET state='interrupted',issue='server_restart'

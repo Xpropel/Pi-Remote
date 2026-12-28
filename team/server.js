@@ -70,12 +70,23 @@ async function startTeamServer({ dir, host = "127.0.0.1", port = 8443, tls, publ
     contentSecurityPolicy: securityHeaders ? makeWebCspBuilder(webRoot, canonical, allowedOrigins, tls) : undefined,
   });
   const limiter = authLimit({ trustProxy, max: rateLimitMax, windowMs: rateLimitWindowMs });
-  const lifetime = serviceLifetime(privateDir(dir));
+  const lifetime = serviceLifetime(privateDir(dir, { create: false }));
   const { close, resources } = lifetime;
   try {
-    const db = resources.db = openTeam(dir);
+    const db = resources.db = openTeam(dir, { migrate: false });
     const store = new TeamStore(db, { requireAdminProof });
+    // Reserve the listener before making persistent changes. No HTTP or
+    // WebSocket handler runs until the synchronous startup transaction commits.
+    const server = resources.server = tls ? https.createServer({ minVersion: "TLSv1.2", ...tls }) : http.createServer();
+    server.requestTimeout = 30_000;
+    server.headersTimeout = 15_000;
+    server.listen(port, host);
+    await once(server, "listening");
+    const address = server.address();
+    check(address && typeof address !== "string", "unavailable", 503);
     const live = resources.live = new TeamLive(store, limiter);
+    db.prepareWriter(() => store.reconcile());
+
     /** @param {http.IncomingMessage} req @param {http.ServerResponse} res */
     const handler = async (req, res) => {
       if (securityHeaders !== false) {
@@ -162,20 +173,13 @@ async function startTeamServer({ dir, host = "127.0.0.1", port = 8443, tls, publ
         }
       }
     };
-    const server = resources.server = tls ? https.createServer({ minVersion: "TLSv1.2", ...tls }, handler) : http.createServer(handler);
-    server.requestTimeout = 30_000;
-    server.headersTimeout = 15_000;
+    server.on("request", handler);
     server.on("upgrade", (req, socket, head) => {
       const worker = req.url === sockets.worker;
       if (lifetime.closing || (!worker && req.url !== sockets.viewer) || !allowed(req) ||
           (worker && req.headers.origin !== undefined) || req.headers["sec-websocket-protocol"]) return socket.destroy();
       live.accept(req, socket, head, worker);
     });
-    server.listen(port, host);
-    await once(server, "listening");
-    store.reconcile();
-    const address = server.address();
-    check(address && typeof address !== "string", "unavailable", 503);
     return { port: address.port, close };
   } catch (error) {
     try { await close(); }

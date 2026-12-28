@@ -10,6 +10,7 @@ const { DatabaseSync } = require("node:sqlite");
 const { WebSocketServer } = require("ws");
 const { startTeamServer } = require("../team/server");
 const { TeamStore } = require("../team/jobs");
+const { openTeam } = require("../team/database");
 const { TeamLive } = require("../team/live");
 const { fixture, cleanup, service } = require("./helpers/team");
 
@@ -39,17 +40,129 @@ function instance(t) {
     } finally { await next.close(); }
     assert(!fs.existsSync(lock));
   }
-  return { start, restart, servers, lock };
+  return { start, restart, servers, lock, dir };
 }
 
 test("a busy listen port unwinds the database and permits an immediate team restart", async t => {
-  const { start, restart } = instance(t);
+  const { start, restart, dir } = instance(t);
+  const db = openTeam(dir);
+  // A failed bind must also preserve the journal mode of an older copy.
+  try { db.db.exec("DROP TABLE usage_days; PRAGMA user_version=4; PRAGMA journal_mode=DELETE"); }
+  finally { db.close(); }
+  const file = path.join(dir, "team.sqlite");
+  const before = fs.readFileSync(file);
   const busy = http.createServer().listen(0, "127.0.0.1");
   await once(busy, "listening");
   const port = busy.address().port;
   await assert.rejects(start(port), { code: "EADDRINUSE" });
   await new Promise(resolve => busy.close(resolve));
+  assert(fs.readFileSync(file).equals(before));
   await restart(port);
+});
+
+test("failed startup maintenance rolls back migration before accepting requests and releases the listener", async t => {
+  const { start, restart, dir, servers, lock } = instance(t);
+  const original = openTeam(dir);
+  try {
+    original.db.exec(`DROP TABLE usage_days;
+      PRAGMA user_version=4;
+      INSERT INTO projects(id,device,name,active,revision) VALUES('p','Desk','Work',1,1);
+      INSERT INTO threads(id,project,title,created,updated) VALUES('t','p','Topic',1,1);
+      INSERT INTO jobs(id,request,fingerprint,member,member_rev,project,project_rev,thread,prompt,created,state,due)
+        SELECT state,state,'sample',id,revision,'p',1,'t','Hello',1,state,due FROM members
+        CROSS JOIN (SELECT 'running' AS state,NULL AS due UNION ALL SELECT 'queued',1);
+      CREATE TRIGGER failed_start BEFORE UPDATE OF state ON jobs WHEN new.state='missed'
+        BEGIN SELECT RAISE(ABORT,'fixture failure'); END;`);
+  } finally { original.close(); }
+
+  const file = path.join(dir, "team.sqlite");
+  const before = fs.readFileSync(file);
+  const reconcile = TeamStore.prototype.reconcile;
+  const probe = Promise.withResolvers();
+  let port;
+  t.mock.method(TeamStore.prototype, "reconcile", function () {
+    const server = servers.at(-1);
+    port = server.address().port;
+    assert.equal(server.listenerCount("request"), 0);
+    assert.equal(server.listenerCount("upgrade"), 0);
+    http.get({ host: "127.0.0.1", port, path: "/healthz", agent: false, signal: AbortSignal.timeout(5000) }, response => {
+      response.resume();
+      probe.resolve(response.statusCode);
+    }).on("error", error => probe.resolve(error.code));
+    return reconcile.call(this);
+  }, { times: 1 });
+  await assert.rejects(start(), { code: "ERR_SQLITE_ERROR" });
+  assert(port && !servers.at(-1).listening);
+  assert(!fs.existsSync(lock));
+  assert.match(await probe.promise, /^(ECONNRESET|ECONNREFUSED|ECONNABORTED|EPIPE)$/);
+  assert(fs.readFileSync(file).equals(before));
+  const inspect = () => openTeam(dir, { migrate: false });
+  const old = inspect();
+  try {
+    assert.equal(old.schemaVersion(), 4);
+    assert.equal(old.one("SELECT 1 FROM sqlite_schema WHERE name='usage_days'"), undefined);
+    assert.deepEqual(old.all("SELECT state FROM jobs ORDER BY seq").map(r => r.state), ["running", "queued"]);
+    assert.equal(old.one("SELECT count(*) AS n FROM audit WHERE action='missed'").n, 0);
+    old.db.exec("DROP TRIGGER failed_start");
+  } finally { old.close(); }
+  await restart(port);
+  const current = inspect();
+  try {
+    assert.equal(current.schemaVersion(), 5);
+    assert.deepEqual(current.all("SELECT state FROM jobs ORDER BY seq").map(r => r.state), ["interrupted", "missed"]);
+    assert.equal(current.one("SELECT count(*) AS n FROM audit WHERE action='missed'").n, 1);
+  } finally { current.close(); }
+});
+
+test("failed startup returns a rollback-journal database to its original mode", async t => {
+  const { start, restart, dir, lock } = instance(t);
+  const db = openTeam(dir);
+  try {
+    db.db.exec(`DROP TABLE usage_days;
+      PRAGMA user_version=4;
+      PRAGMA journal_mode=DELETE;`);
+  } finally { db.close(); }
+
+  const fault = new Error("startup interrupted");
+  t.mock.method(TeamStore.prototype, "reconcile", function () {
+    assert.equal(this.db.one("PRAGMA journal_mode").journal_mode, "wal");
+    throw fault;
+  }, { times: 1 });
+  await assert.rejects(start(), error => error === fault);
+  assert(!fs.existsSync(lock));
+  const inspect = () => openTeam(dir, { migrate: false });
+  const previous = inspect();
+  try {
+    assert.equal(previous.schemaVersion(), 4);
+    assert.equal(previous.one("PRAGMA journal_mode").journal_mode, "delete");
+    assert.equal(previous.one("SELECT count(*) AS n FROM members").n, 1);
+  } finally { previous.close(); }
+  await restart();
+  const ready = inspect();
+  try {
+    assert.equal(ready.schemaVersion(), 5);
+    assert.equal(ready.one("PRAGMA journal_mode").journal_mode, "wal");
+  } finally { ready.close(); }
+});
+
+test("a failed journal restoration preserves both startup errors and releases the directory", async t => {
+  const { start, restart, dir, lock } = instance(t);
+  const db = openTeam(dir);
+  try { db.db.exec("PRAGMA journal_mode=DELETE"); }
+  finally { db.close(); }
+  const startup = new Error("interrupted startup");
+  const restore = new Error("storage unavailable");
+  const prepare = DatabaseSync.prototype.prepare;
+  const change = t.mock.method(DatabaseSync.prototype, "prepare", function (sql, ...options) {
+    if (sql === "PRAGMA journal_mode=DELETE") throw restore;
+    return prepare.call(this, sql, ...options);
+  });
+  t.mock.method(TeamStore.prototype, "reconcile", () => { throw startup; }, { times: 1 });
+  await assert.rejects(start(), error => error instanceof AggregateError && error.cause === startup &&
+    error.errors[0] === startup && error.errors[1] === restore);
+  assert(!fs.existsSync(lock));
+  change.mock.restore();
+  await restart();
 });
 
 test("one failed channel shutdown still closes the other channel, HTTP and SQLite", async t => {
