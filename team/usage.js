@@ -7,6 +7,8 @@ const { objectValue } = require("./protocol/schema.mjs");
 /** @typedef {import("./protocol/schema.mjs").Infer<typeof workerUsage>} Metering */
 /** @typedef {ReturnType<typeof import("./database").openTeam>} Ledger */
 /** @typedef {{id: string, revision: number, role: string}} UsageReader */
+/** @typedef {Pick<Ledger, "all"> & Partial<Pick<Ledger, "db" | "one">>} UsageDatabase */
+/** @typedef {import("./protocol/models.mjs").UsageDay} UsageDay */
 
 const UTC_DAY = 86_400_000;
 /** @param {number} time */
@@ -53,8 +55,13 @@ function recordUsage(db, job, now, usage) {
   );
 }
 
+// Retain at most one project window per connection. Personal reports
+// already read at most 30 rows from the primary key.
+/** @type {WeakMap<UsageDatabase, {stamp: string, from: number, items: UsageDay[]}>} */
+const projectWindows = new WeakMap();
+
 /**
- * @param {{db: Pick<Ledger, "all">,
+ * @param {{db: UsageDatabase,
  *   project: (actor: UsageReader, id: string, permission: "prompt" | "view") => {revision: number}}} store
  * @param {UsageReader} actor
  * @param {string} projectId
@@ -71,16 +78,46 @@ function readUsage(store, actor, projectId, query = {}) {
   const today = dayStart(asOf);
   const count = days === "30" ? 30 : 7;
   const from = today - (count - 1) * UTC_DAY;
-  const member = mine ? " AND member=? AND member_rev=?" : "";
-  const items = store.db.all(
-    `SELECT day,sum(replies) AS replies,sum(reported) AS reported,sum(priced) AS priced,
-        sum(input) AS input,sum(output) AS output,sum(cache_read) AS cacheRead,sum(cache_write) AS cacheWrite,
-        nullif(sum(estimated_usd_micros),0) AS estimatedUsdMicros
-      FROM usage_days WHERE project=? AND project_rev=? AND day BETWEEN ? AND ?${member}` +
-      " GROUP BY day ORDER BY day DESC",
-    projectId, project.revision, from, today, ...(mine ? [actor.id, actor.revision] : []),
-  );
-  check(items.every(usageDay.is), "unavailable", 503);
+  const { db } = store;
+  /** @param {number} through */
+  function aggregate(through) {
+    const member = mine ? " AND member=? AND member_rev=?" : "";
+    const rows = db.all(
+      `SELECT day,sum(replies) AS replies,sum(reported) AS reported,sum(priced) AS priced,
+          sum(input) AS input,sum(output) AS output,sum(cache_read) AS cacheRead,sum(cache_write) AS cacheWrite,
+          nullif(sum(estimated_usd_micros),0) AS estimatedUsdMicros
+        FROM usage_days WHERE project=? AND project_rev=? AND day BETWEEN ? AND ?${member}
+        GROUP BY day ORDER BY day DESC`,
+      projectId, project.revision, from, through, ...(mine ? [actor.id, actor.revision] : []),
+    );
+    check(rows.every(usageDay.is), "unavailable", 503);
+    return rows;
+  }
+
+  function projectDays() {
+    // total_changes covers this writer. data_version covers commits on
+    // other connections. Read both counters in a single statement.
+    const snapshot = () => {
+      const version = db.one?.("SELECT total_changes() AS writes, data_version FROM pragma_data_version");
+      return version && JSON.stringify([actor.id, actor.revision, projectId, project.revision, today, version]);
+    };
+    const stamp = snapshot();
+    if (!stamp) return aggregate(today);
+    const saved = projectWindows.get(db);
+    const previous = saved?.stamp === stamp ? saved : undefined;
+    if (previous && previous.from <= from) return previous.items.filter(row => row.day >= from);
+    // Expand a week by reading just the preceding dates. If a commit
+    // raced this read, get the whole window from one SQLite snapshot.
+    const rows = aggregate(previous ? previous.from - UTC_DAY : today);
+    if (previous && snapshot() !== stamp) return aggregate(today);
+    const items = previous ? previous.items.concat(rows) : rows;
+    // Each response owns its array and shares only immutable counters.
+    projectWindows.set(db, { stamp, from, items: items.map(row => Object.freeze(row)) });
+    return items;
+  }
+
+  // Never reuse or retain uncommitted totals.
+  const items = !mine && db.db?.isTransaction === false ? projectDays() : aggregate(today);
   return { projectId, projectRevision: project.revision, scope, days: count, from, asOf, items };
 }
 

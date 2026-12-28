@@ -3,9 +3,10 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { randomUUID } = require("node:crypto");
-const { service, fixture } = require("./helpers/team");
+const { service, fixture, cleanup } = require("./helpers/team");
 const { openTeam } = require("../team/database");
-const { reportedUsage } = require("../team/usage");
+const { TeamStore } = require("../team/jobs");
+const { reportedUsage, recordUsage, readUsage } = require("../team/usage");
 const { result } = require("../team/protocol/events.mjs");
 const { workerUsage, limits } = require("../team/protocol/models.mjs");
 
@@ -185,9 +186,89 @@ test("UTC reporting windows include today and isolate the 7 and 30 day edges ind
   const month = await report(f.owner, p, "?days=30");
   assert.equal(month.from, midnight - DAY * 29);
   assert.deepEqual(month.items.slice(3).map(r => r.day), [midnight - DAY * 7, midnight - DAY * 29]);
+  assert.deepEqual((await projectReport(f.owner, p)).items, week.items);
+  assert.deepEqual((await report(f.owner, p, "?days=30&scope=project")).items, month.items);
+  now++;
+  const tomorrow = await projectReport(f.owner, p);
+  assert.equal(tomorrow.asOf, now);
+  assert.equal(tomorrow.from, midnight - DAY * 5);
+  assert.deepEqual(tomorrow.items, week.items.slice(0, 2));
   for (const invalid of ["days=1", "days=07", "days=7&days=30", "scope=all", "scope=member", "memberId=" + f.owner.member.id, "from=1"]) {
     await report(f.owner, p, "?" + invalid, 400);
   }
+});
+
+test("project usage reuses only committed dates and expands a week without aggregating it twice", async t => {
+  const f = await service(t);
+  const p = await f.project("Current"), other = await f.project("Other");
+  const guest = await f.member("Other author");
+  await f.owner.edit(guest.member.id, { [p.id]: 127 }, { role: "admin" });
+  const second = await f.login(guest.key);
+  await f.app.close();
+  const db = openTeam(f.dir);
+  cleanup(t, () => db.close());
+  const store = new TeamStore(db);
+  const actor = store.session(f.owner.session), peer = store.session(second.session);
+  const job = { project: p.id, project_rev: p.revision, member: actor.id, member_rev: actor.revision };
+  const today = Date.UTC(2026, 10, 2);
+  let now = today;
+  t.mock.method(Date, "now", () => now);
+  db.write(() => {
+    for (const offset of [0, 2, 6, 7, 29, 30]) recordUsage(db, job, today - offset * DAY, measured);
+    recordUsage(db, { ...job, member: peer.id, member_rev: peer.revision }, now, unpriced);
+  });
+  const read = (days = "30", id = p.id) => readUsage(store, actor, id, { scope: "project", days });
+  const all = db.all.bind(db);
+  const queries = t.mock.method(db, "all");
+  const week = read("7");
+  assert.deepEqual(week.items.map(row => row.day), [today, today - 2 * DAY, today - 6 * DAY]);
+  assert.equal(week.items[0].replies, 2);
+  now++;
+  const month = read();
+  assert.deepEqual(month.items.map(row => row.day), [...week.items.map(row => row.day), today - 7 * DAY, today - 29 * DAY]);
+  month.items.length = 0;
+  const refreshed = read("7");
+  assert.deepEqual(refreshed.items, week.items);
+  assert.equal(refreshed.asOf, now);
+  assert.equal(read().items.length, 5);
+  assert.deepEqual(queries.mock.calls.map(call => call.arguments.slice(3, 5)), [
+    [today - 6 * DAY, today], [today - 29 * DAY, today - 7 * DAY],
+  ]);
+  assert.equal(readUsage(store, actor, p.id).items[0].replies, 1);
+  assert.equal(readUsage(store, peer, p.id).items[0].priced, 0);
+  assert.deepEqual(readUsage(store, peer, p.id, { scope: "project" }).items, week.items);
+  assert.deepEqual(read("7", other.id).items, []);
+  assert.equal(read().items[0].replies, 2);
+
+  assert.throws(() => db.write(() => {
+    recordUsage(db, job, now, measured);
+    assert.equal(read().items[0].replies, 3);
+    throw new Error("rollback");
+  }), /rollback/);
+  assert.equal(read().items[0].replies, 2);
+  db.write(() => recordUsage(db, job, now, unpriced));
+  assert.equal(read().items[0].replies, 3);
+  const writer = openTeam(f.dir);
+  cleanup(t, () => writer.close());
+  writer.write(() => recordUsage(writer, job, now));
+  const latest = read().items[0];
+  assert.equal(latest.replies, 4);
+  assert.equal(latest.reported, 3);
+  assert.equal(latest.priced, 1);
+
+  // Commit a correction on both sides of the cached week while expanding.
+  read("7", other.id);
+  read("7");
+  queries.mock.mockImplementationOnce((...args) => {
+    writer.write(() => {
+      recordUsage(writer, job, now);
+      recordUsage(writer, job, today - 7 * DAY);
+    });
+    return all(...args);
+  });
+  const concurrent = read();
+  assert.equal(concurrent.items[0].replies, 5);
+  assert.equal(concurrent.items.find(row => row.day === today - 7 * DAY).replies, 2);
 });
 
 test("a failed usage write rolls back the assistant reply and cannot count a disconnected worker twice", async t => {
