@@ -113,19 +113,26 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     const snapshot = { subset, rev, updatedAt };
     if (hasCap(socket, "prefs.confirm")) {
       snapshot.navRev = navRev;
+      if (record.persisted === false) {
+        snapshot.persisted = false;
+        snapshot.savedNavRev = record.savedNavRev;
+      }
       if (navEdit) snapshot.navEdit = navEdit;
     }
     return snapshot;
   }
-  function notifyPrefs(accountId, record, sender) {
+  function notifyPrefs(accountId, record, sender, saved = false) {
     for (const peer of rooms.viewers) {
       if (peer === sender || peer._state?.accountId !== accountId || !hasCap(peer, "prefs.sync")) continue;
-      if (!record && !hasCap(peer, "prefs.confirm")) continue;
+      if ((!record || saved) && !hasCap(peer, "prefs.confirm")) continue;
       const snapshot = record ? prefsSnapshot(peer, record) : { subset: {}, rev: 0, updatedAt: 0, navRev: 0 };
       send(peer, { type: "prefs_changed", ...snapshot }, config);
     }
   }
-  const prefsStore = new PrefsStore(index.dir, notifyPrefs);
+  // Only viewers waiting for durable preferences need a same-revision
+  // confirmation after a retry. No extra write or revision is created.
+  const prefsStore = new PrefsStore(index.dir, notifyPrefs,
+    (accountId, record) => notifyPrefs(accountId, record, undefined, true));
   // Speech-to-text (STT): per-account provider config store (keys stored only in relay 0600 files)
   const sttStore = relayContext.sttStore || new SttStore(index.dir);
   relayContext.sttStore = sttStore;
@@ -139,7 +146,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
   function sendAuthResult(socket, result) {
     const accountId = viewerAccount();
     if (hasCap(socket, "prefs.sync")) {
-      const record = prefsStore.get(accountId);
+      const record = prefsStore.snapshot(accountId);
       if (record !== undefined) result.prefs = record ? prefsSnapshot(socket, record) : null;
     }
     if (index.credentials.readPending || rooms.cleanup?.unavailable || (hasCap(socket, "prefs.sync") && result.prefs === undefined) ||

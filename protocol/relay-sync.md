@@ -251,7 +251,14 @@ The following table describes an ordinary request without the lookup flag.
 - `baseRev` is for diagnostics/logging only: stale values are not rejected (LWW, resolved by arrival order). The sender must align local state to
   `prefs_saved.rev` and accept incoming subsets on `prefs_changed`.
 - `prefs_saved` includes `persisted:false` when the current revision has synced in memory and still needs a disk write.
-  The relay retries the latest state periodically and during shutdown without emitting another revision.
+  The relay retries the latest state periodically and during shutdown without incrementing the revision.
+- For `prefs.confirm` viewers, snapshots, changes and receipts also carry `savedNavRev` while `persisted:false`.
+  This is the last navigation revision confirmed on disk. The tab keeps its latest explicit choice in session
+  storage for that login. It can replay against the saved navigation revision after a restart. If another device
+  selected a different navigation mode in the meantime, the viewer shows a conflict.
+- A successful write retry sends `prefs_changed` to confirming viewers, including the original sender.
+  This same-revision update omits `persisted` and `savedNavRev`. The tab releases its pending choice only for
+  matching revision, navigation revision, mode and edit ID, or after reconciling a newer snapshot.
 - `auth_result.prefs` is the current snapshot (`null` when no record exists). Connections that do not declare `prefs.sync` never receive
   `prefs_changed`, and `auth_result` omits `prefs`.
 

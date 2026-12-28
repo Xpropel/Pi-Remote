@@ -9,21 +9,26 @@ type Storage = {
   set(key: string, value: string): boolean
   remove(key: string): void
 }
-type Snapshot = { mode: Mode | null; rev: number; navRev: number; navEdit?: string }
+type Snapshot = { mode: Mode | null; rev: number; navRev: number; navEdit?: string; saving?: boolean; savedNavRev?: number }
 type Choice = { mode: Mode; base: number; conditional: boolean; prior?: string }
-export type NavStatus = "ready" | "waiting" | "memory" | "conflict" | "local" | "failed"
+export type NavStatus = "ready" | "waiting" | "saving" | "memory" | "conflict" | "local" | "failed"
 const KEY = "pi_remote_nav_pending_v1"
 const revision = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0
 
 function parseSnapshot(raw: unknown, confirm: boolean): Snapshot | null {
   if (raw === null) return { mode: null, rev: 0, navRev: 0 }
   if (!raw || typeof raw !== "object") return null
-  const { rev, navRev, navEdit, subset } = raw as Frame
+  const { rev, navRev, navEdit, subset, persisted, savedNavRev } = raw as Frame
+  if (confirm && persisted !== undefined && typeof persisted !== "boolean") return null
   if (!revision(rev) || !subset || typeof subset !== "object" || Array.isArray(subset)) return null
   if (confirm && (!revision(navRev) || navRev > rev)) return null
+  const saving = confirm && persisted === false
+  if (confirm && savedNavRev !== undefined &&
+      (!saving || !revision(savedNavRev) || !revision(navRev) || savedNavRev > navRev)) return null
   const mode = mobileNavFromPrefsSubset(subset)
   if (!mode && ("mobileNav" in subset || (confirm && navRev !== 0))) return null
-  return { mode, rev, navRev: revision(navRev) ? navRev : rev, navEdit: typeof navEdit === "string" ? navEdit : undefined }
+  return { mode, rev, navRev: revision(navRev) ? navRev : rev, navEdit: typeof navEdit === "string" ? navEdit : undefined,
+    saving, savedNavRev: saving && revision(savedNavRev) ? savedNavRev : undefined }
 }
 
 /**
@@ -56,7 +61,8 @@ export function createMobileNavSync(storage: Storage, adopt: (mode: Mode) => voi
     const { mode, base, prior } = pending
     const persisted = storage.set(KEY, JSON.stringify({ scope, mobileNav: mode, base, prior: sent?.id ?? prior }))
     if (!persisted) storage.remove(KEY)
-    status(persisted ? "waiting" : "memory")
+    const saving = !sent && snapshot?.saving && snapshot.mode === mode
+    status(!persisted ? "memory" : saving ? "saving" : "waiting")
   }
 
   function cancelRetry() {
@@ -82,17 +88,26 @@ export function createMobileNavSync(storage: Storage, adopt: (mode: Mode) => voi
   function flush() {
     if (!pending || sent || !publish || !snapshot || retry !== null) return
     const { mode, conditional, prior } = pending
+    let expectedNavRev = pending.base
     if (conditional) {
-      if (snapshot.mode === mode) { settle("ready"); return }
+      if (snapshot.mode === mode) {
+        // Keep the original base for a restart from the last disk state.
+        // While connected the relay owns retries, so send nothing here.
+        if (!snapshot.saving) settle("ready")
+        return
+      }
       // If an ACK was lost just before another click, the relay can prove
       // that the intervening revision was ours, even after a restart.
-      if (prior && snapshot.navEdit === prior) pending.base = snapshot.navRev
-      if (pending.base !== snapshot.navRev) { settle("conflict"); return }
+      if (prior && snapshot.navEdit === prior) {
+        expectedNavRev = snapshot.navRev
+        if (!snapshot.saving) pending.base = expectedNavRev
+      }
+      if (expectedNavRev !== snapshot.navRev) { settle("conflict"); return }
       if (!confirm) { settle("local"); return }
     }
     const id = newCid()
     const frame = { type: "prefs_set", id, subset: { mobileNav: mode },
-      ...(conditional ? { expectedNavRev: pending.base } : {}) }
+      ...(conditional ? { expectedNavRev } : {}) }
     sent = { id, choice: pending }
     remember()
     if (!publish(frame)) {
@@ -137,7 +152,7 @@ export function createMobileNavSync(storage: Storage, adopt: (mode: Mode) => voi
     if (!pending) {
       storage.remove(KEY)
       if (snapshot?.mode) adopt(snapshot.mode)
-      status("ready")
+      status(snapshot?.saving ? "saving" : "ready")
       return
     }
     adopt(pending.mode)
@@ -148,7 +163,9 @@ export function createMobileNavSync(storage: Storage, adopt: (mode: Mode) => voi
   function choose(mode: Mode): boolean {
     if (mode !== "list" && mode !== "drawer") return false
     if (!scope || (!confirm && (!publish || !snapshot))) { status("local"); return false }
-    pending = { mode, base: snapshot?.navRev ?? 0, prior: sent?.id ?? pending?.prior, conditional: !publish || !snapshot }
+    const base = snapshot?.saving ? snapshot.savedNavRev ?? pending?.base ?? snapshot.navRev : snapshot?.navRev ?? 0
+    const prior = sent?.id ?? pending?.prior ?? (snapshot?.saving ? snapshot.navEdit : undefined)
+    pending = { mode, base, prior, conditional: !publish || !snapshot }
     if (retry === null) attempts = 0
     remember()
     flush()
@@ -162,17 +179,34 @@ export function createMobileNavSync(storage: Storage, adopt: (mode: Mode) => voi
     const next = ack && !confirm && sent && revision(frame.rev)
       ? { mode: sent.choice.mode, rev: frame.rev, navRev: frame.rev }
       : parseSnapshot(frame, confirm)
-    if (!next || (!ack && snapshot && next.rev <= snapshot.rev)) return
+    if (!next) return
+    if (!ack && snapshot && next.rev <= snapshot.rev) {
+      // Accept only an exact transition from memory to durable storage.
+      if (next.rev !== snapshot.rev || !snapshot.saving || next.saving ||
+          next.mode !== snapshot.mode || next.navRev !== snapshot.navRev || next.navEdit !== snapshot.navEdit) return
+    }
+    const previous = snapshot
     if (!snapshot || next.rev >= snapshot.rev) snapshot = next
     if (ack && sent) {
-      const completed = sent.choice
+      const { choice: completed, id } = sent
       sent = null
       attempts = 0
-      if (completed === pending) { settle(frame.conflict === true ? "conflict" : "ready"); return }
-      if (pending) pending.base = snapshot.navRev
+      if (completed === pending) {
+        if (frame.conflict === true || snapshot.mode !== completed.mode) { settle("conflict"); return }
+        if (!snapshot.saving) { settle("ready"); return }
+        completed.base = snapshot.savedNavRev ?? completed.base
+        completed.conditional = true
+        completed.prior = id
+        remember()
+        return
+      }
+      if (pending) pending.base = snapshot.saving ? snapshot.savedNavRev ?? pending.base : snapshot.navRev
     }
     if (pending) flush()
-    else if (snapshot.mode) adopt(snapshot.mode)
+    else {
+      if (snapshot.mode && snapshot.mode !== previous?.mode) adopt(snapshot.mode)
+      if (!!snapshot.saving !== !!previous?.saving) status(snapshot.saving ? "saving" : "ready")
+    }
   }
 
   function rejected(id: string, code: string): boolean {
@@ -187,6 +221,7 @@ export function createMobileNavSync(storage: Storage, adopt: (mode: Mode) => voi
 }
 
 export function navStatusText(state: NavStatus): string {
+  if (state === "saving") return t("Settings synced. The relay will retry saving them to disk.")
   if (state === "waiting") return t("Waiting to sync navigation.")
   if (state === "memory") return t("Keep this tab open until navigation syncs.")
   if (state === "conflict") return t("Navigation changed on another device. Review the current choice before changing it again.")
