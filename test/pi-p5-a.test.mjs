@@ -315,6 +315,60 @@ function b1Entry(id, path, cwd = "/workA") {
   return { id, name: "DEEPSEED B1", firstMessage: "", path, cwd, messageCount: 4, sizeBytes: 10, updatedAt: 800, active: false, online: false }
 }
 
+test("a single live edit keeps unrelated rows, owning computer and the original authority", async () => {
+  const { prepareDeviceSessions } = await import("../ui/src/relay/devices.ts")
+  const device = { ...b1Device("studio", "Studio"), accessRevision: "first" }
+  const files = [b1Entry("from-disk", "/workA/old.jsonl"), b1Entry("other", "/workA/other.jsonl")]
+  const rooms = Array.from({ length: 250 }, (_, i) => ({
+    id: "s" + i, name: "Report " + i, deviceId: device.id, online: true, cwd: "/workA", createdAt: i + 1,
+  }))
+  const project = prepareDeviceSessions(device, files)
+  const before = project(rooms)
+  const next = project([rooms[1], { ...rooms[0], name: "Renamed" }, ...rooms.slice(2)])
+  assert.equal(next[0], before[1])
+  assert.equal(next[1].title, "Renamed")
+  assert.equal(before[0].title, "Report 0")
+  assert.ok(next.slice(2).every((row, i) => row === before[i + 2]))
+  assert.ok(next.every(row => row.deviceId === device.id && row.accessRevision === "first"))
+  const scoped = sidebarSessionsOf([device], rooms, { studio: files }, { deviceId: device.id, rows: next })
+  assert.ok(scoped.every((row, i) => row === next[i]))
+  const renewed = prepareDeviceSessions({ ...device, accessRevision: "replacement" }, files)(rooms)
+  assert.ok(renewed.every((row, i) => row !== before[i] && row.accessRevision === "replacement"))
+  assert.ok(before.every(row => row.accessRevision === "first"))
+})
+
+test("alias ambiguity, live title collisions and replacements are recomputed for unchanged rooms", async () => {
+  const { prepareDeviceSessions } = await import("../ui/src/relay/devices.ts")
+  const device = b1Device("studio", "Studio")
+  const file = { ...b1Entry("disk", B1_FILE), active: true, online: true, name: "From file" }
+  const a = { id: "live-a", deviceId: device.id, online: true, cwd: "/workA", createdAt: 1000 }
+  const b = { ...a, id: "live-b", createdAt: 2000 }
+  const project = prepareDeviceSessions(device, [file])
+  const [alone] = project([a])
+  assert.equal(alone.title, "From file")
+  const together = project([a, b])
+  assert.equal(together.length, 3)
+  assert.ok(together[0].title.startsWith("workA · "))
+  assert.notEqual(together[0].title, together[1].title)
+  assert.equal(together[0].path, undefined)
+  assert.equal(alone.title, "From file")
+  assert.deepEqual(project([a]), [alone])
+  assert.equal(project([{ ...a, clearedAt: 3 }])[0].path, undefined)
+  assert.equal(project([{ ...a, previewOnly: true }])[0].openable, false)
+})
+
+test("building a directory visits each live room a bounded number of times regardless of device count", () => {
+  const devices = Array.from({ length: 40 }, (_, i) => b1Device("pc-" + i, "Host " + i))
+  let reads = 0
+  const rooms = devices.map((device, index) => ({
+    get deviceId() { reads++; return device.id },
+    id: "shared", name: "Note " + index, online: true, cwd: "/workA",
+  }))
+  const list = sidebarSessionsOf(devices, rooms, {})
+  assert.deepEqual(list.map(r => [r.deviceId, r.title]), devices.map((d, i) => [d.id, "Note " + i]))
+  assert.ok(reads <= 4 * rooms.length, `read device ID ${reads} times for ${rooms.length} rooms`)
+})
+
 test("a copied Pi ID is selectable on each computer and only the actual process is openable", () => {
   const devices = [b1Device("dev-a", "Studio"), b1Device("dev-b", "Laptop")]
   const room = { id: "sess-b1", label: null, cwd: "/workA", online: true, busy: false, viewers: 1, lastActivity: 900, deviceId: "dev-a" }

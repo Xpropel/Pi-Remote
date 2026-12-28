@@ -709,8 +709,7 @@ export function sessionEmptyHint(device: Pick<Device, "online" | "projects"> | n
 }
 
 export function roomDeviceId(room: Pick<RoomInfo, "deviceId"> | null | undefined): string {
-  if (!room?.deviceId) return UNREGISTERED_DEVICE_ID
-  return room.deviceId
+  return room?.deviceId || UNREGISTERED_DEVICE_ID
 }
 
 export function parseRooms(raw: unknown): RoomInfo[] {
@@ -770,9 +769,11 @@ export function parseSessionList(raw: unknown): SessionEntry[] {
  *  title semantics (tracks parent renames naturally); parent present & deleted -> "Source session deleted".
  *  If parent is absent, check completeness (C-3): when truncated (listTruncated, relay caps at recent 200/batch),
  *  parent may simply be omitted, so show neutral "Source session not in current list" instead of falsely claiming deleted. */
-function withSessionLineage(rows: ListedSession[], sessions: readonly SessionEntry[], listTruncated = false, platform?: string | null): ListedSession[] {
+function withSessionLineage(
+  rows: DeviceSession[], sessions: readonly SessionEntry[], byId: ReadonlyMap<string, SessionEntry>,
+  listTruncated: boolean, platform: string,
+): DeviceSession[] {
   if (!sessions.some(session => session.parentSession)) return rows
-  const byId = new Map(sessions.map(session => [session.id, session]))
   const byPath = new Map<string, SessionEntry>()
   for (const session of sessions) if (session.path) byPath.set(pathKeyOf(session.path, platform), session)
   return rows.map((row) => {
@@ -846,10 +847,51 @@ function sessionAliases(
   return paired
 }
 
+/** Selections keep the computer and access revision that produced them. */
+export type DeviceSession = ListedSession & { deviceId: string }
+
+type SessionRows = {
+  byId: ReadonlyMap<string, SessionEntry>
+  live: WeakMap<RoomInfo, { file: SessionEntry | undefined; row: DeviceSession }>
+  stored: WeakMap<SessionEntry, DeviceSession>
+}
+
+/** Each immutable device and catalog snapshot gets its own projection.
+ * Roster patches preserve untouched room references. Still reevaluate
+ * alias ownership, title collisions and lineage for every new roster. */
+export function prepareDeviceSessions(device: Device, sessions: readonly SessionEntry[], listTruncated = false) {
+  const cache: SessionRows = {
+    byId: new Map(sessions.map(entry => [entry.id, entry])),
+    live: new WeakMap(),
+    stored: new WeakMap(),
+  }
+  return (rooms: readonly RoomInfo[]) => mergeRows(device, rooms, sessions, listTruncated, cache)
+}
+
+/** A single merge already filters by device. Partition up front only
+ * when multiple merges would otherwise scan the entire roster. */
+export function roomCandidatesForDevices(rooms: readonly RoomInfo[], deviceCount: number) {
+  if (deviceCount < 2) return () => rooms
+  const grouped = new Map<string, RoomInfo[]>()
+  for (const room of rooms) {
+    const id = roomDeviceId(room)
+    const group = grouped.get(id)
+    if (group) group.push(room)
+    else grouped.set(id, [room])
+  }
+  return (deviceId: string) => grouped.get(deviceId) ?? []
+}
+
 /** Live rooms first, indexed history by descending update time, then
  * recently closed rooms still awaiting their manifest. Offline devices
  * keep the indexed copy read-only. */
-export function mergeDeviceSessions(device: Device, rooms: readonly RoomInfo[], sessions: readonly SessionEntry[], listTruncated = false): ListedSession[] {
+export function mergeDeviceSessions(device: Device, rooms: readonly RoomInfo[], sessions: readonly SessionEntry[], listTruncated = false) {
+  return mergeRows(device, rooms, sessions, listTruncated)
+}
+
+function mergeRows(
+  device: Device, rooms: readonly RoomInfo[], sessions: readonly SessionEntry[], listTruncated: boolean, cache?: SessionRows,
+): DeviceSession[] {
   const mine: RoomInfo[] = []
   const roomIds = new Set<string>()
   const liveRoomIds = new Set<string>()
@@ -860,11 +902,11 @@ export function mergeDeviceSessions(device: Device, rooms: readonly RoomInfo[], 
     roomIds.add(room.id)
     if (room.online) liveRoomIds.add(room.id)
   }
-  const byId = new Map(sessions.map(row => [row.id, row]))
+  const byId = cache?.byId ?? new Map(sessions.map(row => [row.id, row]))
   const aliases = sessionAliases(mine, sessions, byId, roomIds, device.platform)
   const consumed = new Set<string>()
-  const active: ListedSession[] = []
-  const idle: ListedSession[] = []
+  const active: DeviceSession[] = []
+  const idle: DeviceSession[] = []
   for (const room of mine) {
     const alias = aliases.get(room.id)
     const entry = alias ?? byId.get(room.id)
@@ -874,22 +916,32 @@ export function mergeDeviceSessions(device: Device, rooms: readonly RoomInfo[], 
     // A roster may arrive ahead of the refreshed page. Do not attach a
     // prior copy's title, model or file revision to the new live row.
     const same = entry && !entry.deleted && (room.clearedAt ?? 0) === (entry.clearedAt ?? 0)
-    const row = roomRow(room, device.online && room.online, same ? entry : undefined)
+    const file = same ? entry : undefined
+    const prior = cache?.live.get(room)
+    let row: DeviceSession
+    if (prior && prior.file === file) row = prior.row
+    else {
+      row = roomRow(room, device, file)
+      cache?.live.set(room, { file, row })
+    }
     if (room.online) active.push(row)
     else idle.push(row)
     if (entry) consumed.add(entry.id)
   }
-  const rest: ListedSession[] = []
+  const rest: DeviceSession[] = []
   for (const session of sessions) {
-    if (!session.deleted && !consumed.has(session.id)) rest.push(sessionRow(session, false))
+    if (session.deleted || consumed.has(session.id)) continue
+    let row = cache?.stored.get(session)
+    if (!row) {
+      row = sessionRow(session, device)
+      cache?.stored.set(session, row)
+    }
+    rest.push(row)
   }
   rest.sort((a, b) => b.updatedAt - a.updatedAt)
   const rows = uniqueRows([...active, ...rest, ...idle])
   const titled = disambiguateLiveRowTitles(rows, liveRoomIds, device.platform)
-  const result = withSessionLineage(titled, sessions, listTruncated, device.platform)
-  // Carry the producing grant. Stale clicks must not acquire a newer grant.
-  if (device.accessRevision) for (const row of result) row.accessRevision = device.accessRevision
-  return result
+  return withSessionLineage(titled, sessions, byId, listTruncated, device.platform)
 }
 
 /** Session id embedded in a session file name ("<timestamp>_<id>.jsonl"),
@@ -963,9 +1015,9 @@ export function baseName(cwd: string): string {
   return parts[parts.length - 1] || cwd
 }
 
-function uniqueRows(rows: ListedSession[]): ListedSession[] {
+function uniqueRows(rows: DeviceSession[]): DeviceSession[] {
   const seen = new Set<string>()
-  const out: ListedSession[] = []
+  const out: DeviceSession[] = []
   for (const row of rows) {
     if (!row.id || seen.has(row.id)) continue
     seen.add(row.id)
@@ -1219,8 +1271,10 @@ function parseSession(raw: unknown): SessionEntry | null {
   }
 }
 
-function sessionRow(session: SessionEntry, openable: boolean): ListedSession {
+function sessionRow(session: SessionEntry, device: Device): DeviceSession {
   return {
+    deviceId: device.id,
+    ...(device.accessRevision && { accessRevision: device.accessRevision }),
     ...sessionGeneration(session.clearedAt),
     ...(session.fileRevision && { fileRevision: session.fileRevision }),
     ...(session.firstMessageEnc && { enc: true }),
@@ -1229,19 +1283,22 @@ function sessionRow(session: SessionEntry, openable: boolean): ListedSession {
     firstMessage: session.firstMessage || undefined,
     path: session.path || undefined,
     cwd: session.cwd,
-    online: openable,
+    online: false,
     busy: false,
     viewers: 0,
     messageCount: session.messageCount,
     updatedAt: session.updatedAt,
-    openable,
+    openable: false,
     ...(session.lastModel ? { lastModel: session.lastModel } : {}),
     ...(session.lastThinkingLevel ? { lastThinkingLevel: session.lastThinkingLevel } : {}),
   }
 }
 
-function roomRow(room: RoomInfo, openable: boolean, session?: SessionEntry | null): ListedSession {
+function roomRow(room: RoomInfo, device: Device, session?: SessionEntry): DeviceSession {
+  const openable = device.online && room.online
   return {
+    deviceId: device.id,
+    ...(device.accessRevision && { accessRevision: device.accessRevision }),
     ...sessionGeneration(room.clearedAt ?? session?.clearedAt),
     ...(session?.id === room.id && session.fileRevision && { fileRevision: session.fileRevision }),
     id: room.id,
@@ -1250,7 +1307,7 @@ function roomRow(room: RoomInfo, openable: boolean, session?: SessionEntry | nul
     firstMessage: session?.firstMessage || room.firstMessage || undefined,
     path: session?.path || undefined,
     cwd: room.cwd || "",
-    online: openable && room.online,
+    online: openable,
     busy: room.busy,
     viewers: room.viewers,
     // P5 G3: fall back room message count / time to matching manifest row (session file) and room activity time, picking the newer;
@@ -1317,7 +1374,7 @@ function shortCodesOf(ids: readonly string[]): string[] {
  * get a short code from the id tail. Only rows backed by an online room
  * that carried createdAt take part; every other row keeps its exact title.
  */
-function disambiguateLiveRowTitles(rows: ListedSession[], liveRoomIds: ReadonlySet<string>, platform?: string | null): ListedSession[] {
+function disambiguateLiveRowTitles(rows: DeviceSession[], liveRoomIds: ReadonlySet<string>, platform?: string | null): DeviceSession[] {
   if (liveRoomIds.size < 2) return rows
   // Most titles are unique. Normalize workspace paths only on collision
   // and keep the two fields separate, including on case-insensitive hosts.

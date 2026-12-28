@@ -6,14 +6,14 @@
  *   sorted identically to relay/attention.ts (waiting -> error -> device-offline -> done, then timestamp, then key). Leaves attention.ts untouched.
  */
 import { attentionItemsOf, type AttentionItem, type AttentionKind, type AttentionSnapshot, type AttentionTurnEnd } from "../../relay/attention.ts"
-import { mergeDeviceSessions, roomActivityAt, UNREGISTERED_DEVICE_ID, type Device, type ListedSession, type RoomInfo, type SessionEntry } from "../../relay/devices.ts"
+import { mergeDeviceSessions, roomActivityAt, roomCandidatesForDevices, UNREGISTERED_DEVICE_ID, type Device, type DeviceSession, type ListedSession, type RoomInfo, type SessionEntry } from "../../relay/devices.ts"
 import { roomStatusLine, type RoomStatusLine } from "../../relay/roomStatus.ts"
 import { sortShellDevices } from "../../shell/deviceStripModel.ts"
 import { sidebarSessionKeyOf } from "../sidebar/model.ts"
 import { t } from "../../i18n/index.ts"
 
 /** Sidebar session row: ListedSession + owning device */
-export type PiDeviceListedSession = ListedSession & { deviceId: string }
+export type PiDeviceListedSession = DeviceSession
 
 /** A copied file retains its header ID. Only merge records on the same
  * computer, even when the IDs and file paths are identical. */
@@ -21,13 +21,17 @@ export function sidebarSessionsOf(
   devices: readonly Device[],
   rooms: readonly RoomInfo[],
   sessionsByDevice: Readonly<Record<string, readonly SessionEntry[] | undefined>>,
-  selected?: { deviceId: string; rows: readonly ListedSession[] },
+  selected?: { deviceId: string; rows: DeviceSession[] },
 ): PiDeviceListedSession[] {
-  return devices.flatMap(device => {
+  if (selected && devices.length === 1 && devices[0].id === selected.deviceId) return selected.rows
+  const deviceRooms = roomCandidatesForDevices(rooms, selected ? devices.length - 1 : devices.length)
+  const rows: DeviceSession[] = []
+  for (const device of devices) {
     const list = device.id === selected?.deviceId ? selected.rows :
-      mergeDeviceSessions(device, rooms, sessionsByDevice[device.id] ?? [])
-    return list.map(row => ({ ...row, deviceId: device.id }))
-  })
+      mergeDeviceSessions(device, deviceRooms(device.id), sessionsByDevice[device.id] ?? [])
+    for (const row of list) rows.push(row)
+  }
+  return rows
 }
 
 export type SessionDirectory = { devices: Device[]; sessions: PiDeviceListedSession[] }
@@ -36,7 +40,7 @@ export type SessionDirectory = { devices: Device[]; sessions: PiDeviceListedSess
  * global shortcuts and phone status. Rebuild only when a source changes. */
 export function sessionDirectoryOf(
   devices: readonly Device[], rooms: readonly RoomInfo[], sessionsByDevice: PiSidebarSourceInput["sessionsByDevice"],
-  selected?: { deviceId: string; rows: readonly ListedSession[] },
+  selected?: { deviceId: string; rows: DeviceSession[] },
 ): SessionDirectory {
   const ordered = sortShellDevices(devices)
   return { devices: ordered, sessions: sidebarSessionsOf(ordered, rooms, sessionsByDevice, selected) }

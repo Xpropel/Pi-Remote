@@ -31,7 +31,7 @@ import {
   errorCode,
   findStartedRoom,
   folderAllowed,
-  mergeDeviceSessions,
+  prepareDeviceSessions,
   parseDirList,
   pickDefaultDevice,
   pickLoginRoom,
@@ -4530,13 +4530,12 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
   })
 
   const selectedDevice = devices.find((device) => device.id === selectedDeviceId) ?? null
-  const listedSessions = useMemo(
-    () =>
-      selectedDevice
-        ? mergeDeviceSessions(selectedDevice, previewRooms, previewSessionsByDevice[selectedDevice.id] || [], sessionsTruncated)
-        : [],
-    [selectedDevice, previewRooms, previewSessionsByDevice, sessionsTruncated],
+  const selectedCatalog = selectedDevice && previewSessionsByDevice[selectedDevice.id]
+  const projectSessions = useMemo(
+    () => selectedDevice ? prepareDeviceSessions(selectedDevice, selectedCatalog ?? [], sessionsTruncated) : undefined,
+    [selectedDevice, selectedCatalog, sessionsTruncated],
   )
+  const listedSessions = useMemo(() => projectSessions?.(previewRooms) ?? [], [projectSessions, previewRooms])
   const pendingStart = selectedDeviceId ? pendingStarts[selectedDeviceId] ?? null : null
   const resolvedLazySession = useMemo(
     () => resolveLazySessionWithCache(lazySession, sessionsByDevice),

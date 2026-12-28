@@ -4,7 +4,7 @@
  * leading markers reflect real attention (indexRoomAttention + rowMarkerOf), group label "device/dir".
  */
 import { indexRoomAttention, type AttentionItem } from "../../relay/attention.ts"
-import { baseName, mergeDeviceSessions, pathKeyOf, type Device, type ListedSession, type RoomInfo, type SessionEntry } from "../../relay/devices.ts"
+import { baseName, mergeDeviceSessions, pathKeyOf, roomCandidatesForDevices, type Device, type ListedSession, type RoomInfo, type SessionEntry } from "../../relay/devices.ts"
 import type { BodySearchPage } from "../../shell/searchModel.ts"
 import { paletteMatches } from "./composerInput.ts"
 import { rowMarkerOf, type PiRowMarkerKind } from "./rowMarker.ts"
@@ -58,9 +58,10 @@ export function paletteSessionsOf(input: {
 }): PiPaletteSession[] {
   const lookup = indexRoomAttention(input.attention)
   const rows: PiPaletteSession[] = []
+  const deviceRooms = roomCandidatesForDevices(input.rooms, input.devices.length)
   for (const device of input.devices) {
     const deviceId = device.id
-    for (const row of mergeDeviceSessions(device, input.rooms, input.sessionsByDevice[deviceId] ?? [])) {
+    for (const row of mergeDeviceSessions(device, deviceRooms(deviceId), input.sessionsByDevice[deviceId] ?? [])) {
       const group = `${device.name ?? deviceId}/${baseName(row.cwd)}`
       if (input.query && !paletteMatches(input.query, row.title, group, row.cwd, row.firstMessage)) continue
       const marker = rowMarkerOf(lookup(row.id, deviceId), row.busy, row.online, row.openable)
