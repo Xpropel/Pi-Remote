@@ -31,8 +31,9 @@ npm run --silent personal -- --diagnose --json
   Print a shareable JSON report to stdout. No file paths, credentials or logs.
 npm run personal -- --backup=NEW_FOLDER [--data=DATA_FOLDER]
   Stop the personal relay first. Copy its account and room data and verify the copy.
-npm run personal -- --verify-backup=FOLDER [--expect=SHA256]
+npm run personal -- --verify-backup=FOLDER [--expect=SHA256] [--check-history]
   Check a saved copy without changing it or starting a service.
+  Add --check-history to compare stored transcript sequences and checkpoint counts.
 npm run personal -- --restore-backup=FOLDER --out=NEW_DATA_FOLDER [--expect=SHA256]
   Verify before restoring into a new folder. Existing installations stay in place.
 npm run personal -- --status
@@ -123,7 +124,7 @@ function webReady(...args) {
 }
 
 function dataCommand(args) {
-  return args.some(value => /^--(?:backup|verify-backup|restore-backup)(?:=|$)/.test(value));
+  return args.some(value => /^--(?:backup|verify-backup|restore-backup|check-history)(?:=|$)/.test(value));
 }
 
 function configure({ root = ROOT, env = process.env, args = [], write = console.log, run = runNpm, inspectPi, getInterfaces } = {}) {
@@ -284,7 +285,7 @@ function install({ root, env, write, run, inspectPi, check, status, preview, reb
 if (require.main === module) {
   const args = process.argv.slice(2);
   Promise.resolve().then(() => configure({ args })).then(report => {
-    if (report?.format === "pi-remote-personal.v1" && !report.ok) process.exitCode = 1;
+    if ((report?.format === "pi-remote-personal.v1" || report?.operation === "verify-backup") && !report.ok) process.exitCode = 1;
   }).catch(error => {
     if (args.includes("--diagnose")) {
       // This branch must work even if a required source file is missing

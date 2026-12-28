@@ -8,6 +8,7 @@ const path = require("node:path");
 const { RESTORE_MARKER, BACKUP_MARKER, acquireDataDirLock, releaseDataDirLock } = require("../../relay/dirLock.js");
 const { sameRevision, syncParent, syncDirectory } = require("../../relay/metadata.js");
 const { inspectDataFile } = require("../../relay/inspectData.js");
+const { historyFolder, historyReport } = require("../../relay/inspectHistory.js");
 const { readObject } = require("./personal-config.cjs");
 
 const FORMAT = "pi-remote-personal-backup.v1";
@@ -49,7 +50,7 @@ function options(args, root) {
     const match = /^--([a-z-]+)(?:=(.*))?$/.exec(args[i]);
     if (!match || values.has(match[1])) fail("options");
     const key = match[1];
-    if (key === "json" && match[2] === undefined) {
+    if ((key === "json" || key === "check-history") && match[2] === undefined) {
       values.set(key, true);
       continue;
     }
@@ -63,7 +64,9 @@ function options(args, root) {
   const op = selected[0];
   if (selected.length !== 1 || (values.has("out") !== (op === "restore-backup")) ||
       (op === "backup" ? values.has("expect") : values.has("data"))) fail("options");
-  return { op, location: values.get(op), data: values.get("data"), out: values.get("out"), expected: values.get("expect") };
+  const checkHistory = values.has("check-history");
+  if (checkHistory && op !== "verify-backup") fail("options");
+  return { op, location: values.get(op), data: values.get("data"), out: values.get("out"), expected: values.get("expect"), checkHistory };
 }
 
 function directory(dir, reason) {
@@ -115,7 +118,7 @@ function sources(root, data, settings) {
   return roots;
 }
 
-function copyFile(file, version, output, buffer, hash) {
+function copyFile(file, version, output, buffer, hash, scan) {
   if (!version.isFile() || version.nlink !== 1 || !Number.isSafeInteger(version.size)) fail("files");
   const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
   try {
@@ -125,7 +128,9 @@ function copyFile(file, version, output, buffer, hash) {
       for (let offset = 0; offset < version.size;) {
         const length = fs.readSync(fd, buffer, 0, Math.min(buffer.length, version.size - offset), offset);
         if (!length) fail("changed");
-        hash.update(buffer.subarray(0, length));
+        const bytes = buffer.subarray(0, length);
+        hash.update(bytes);
+        scan?.push(bytes);
         if (output) {
           for (let written = 0; written < length;) {
             const amount = fs.writeSync(to, buffer, written, length - written, offset + written);
@@ -135,6 +140,7 @@ function copyFile(file, version, output, buffer, hash) {
         }
         offset += length;
       }
+      scan?.finish();
       if (output) {
         // Expiration and idle clocks must not turn old history into new
         // activity simply because it was moved to a replacement server.
@@ -160,7 +166,7 @@ function inspect(name, file, stats) {
 // Sorted length-delimited metadata and exact bytes cover extra files,
 // missing files, empty directories and changed timestamps. Memory is
 // bounded by one listing per active level and one reusable copy buffer.
-function mirror(roots, dest, { held = false, validate = false, createdAt, versions, statOnly = false }) {
+function mirror(roots, dest, { held = false, validate = false, createdAt, versions, statOnly = false, history }) {
   const buffer = statOnly ? null : Buffer.allocUnsafe(256 * 1024);
   const hash = crypto.createHash("sha256").update(JSON.stringify([FORMAT, createdAt]) + "\n");
   const observe = (name, st) => versions?.update(JSON.stringify(
@@ -175,7 +181,9 @@ function mirror(roots, dest, { held = false, validate = false, createdAt, versio
     const out = dest && path.join(dest, relative);
     if (out) fs.mkdirSync(out, privateDir);
     stats.directories++;
-    for (const name of fs.readdirSync(dir).sort()) {
+    const names = fs.readdirSync(dir).sort();
+    const scan = history && (relative === "rooms" || relative.startsWith("rooms/")) ? historyFolder(history, names) : null;
+    for (const name of names) {
       const file = path.join(dir, name);
       if (held && (file === roots.accounts || file === roots.rooms || (!level && name === ".relay.lock"))) continue;
       if (name === ".relay.lock" || name.includes("\uFFFD") || name.includes("\\")) fail("files");
@@ -188,7 +196,7 @@ function mirror(roots, dest, { held = false, validate = false, createdAt, versio
       observe(child, version);
       if (statOnly) continue;
       hash.update(JSON.stringify(["file", child, version.size, Math.round(version.mtimeMs)]) + "\n");
-      copyFile(file, version, out && path.join(out, name), buffer, hash);
+      copyFile(file, version, out && path.join(out, name), buffer, hash, scan?.(name));
       if (validate) inspect(child, file, stats);
       stats.files++;
       stats.bytes += version.size;
@@ -223,7 +231,7 @@ function stableMirror(roots, dest, options) {
   return result;
 }
 
-function verify(backup, expected) {
+function verify(backup, expected, history) {
   const manifest = path.join(backup, "manifest.json");
   const stat = fs.lstatSync(manifest, { throwIfNoEntry: false });
   if (!stat?.isFile() || stat.nlink !== 1 || stat.size > 4096) fail("incomplete");
@@ -234,7 +242,7 @@ function verify(backup, expected) {
   }
   if (expected && note.sha256 !== expected) fail("integrity");
   const roots = layout(directory(path.join(backup, "data"), "incomplete"));
-  const result = stableMirror(roots, null, { validate: true, createdAt: note.createdAt });
+  const result = stableMirror(roots, null, { validate: true, createdAt: note.createdAt, history });
   if (!sameRevision(stat, fs.lstatSync(manifest))) fail("changed");
   for (const [key, value] of Object.entries(result)) {
     // Earlier manifests lack these derived counts. Always recompute both
@@ -295,9 +303,28 @@ function restore(snapshot, out) {
   return { format: FORMAT, createdAt: snapshot.createdAt, backupSha256: copied.sha256, ...result };
 }
 
+function describeHistory(history, write) {
+  if (!history.transcripts) {
+    write("No stored relay transcripts were found in this backup.");
+    return;
+  }
+  const count = (value, noun) => value + " " + noun + (value === 1 ? "" : noun.endsWith("ch") ? "es" : "s");
+  write("Checked " + count(history.transcripts, "transcript") + ", " + count(history.messages, "Pi message") +
+    " and " + count(history.checkpoints, "checkpoint") + ".");
+  if (!history.needsReview) return;
+  const findings = [
+    [history.sequenceBreaks, "sequence break"], [history.checkpointMismatches, "checkpoint count mismatch"],
+    [history.segmentBreaks, "segment break"], [history.invalidRecords, "invalid record"],
+    [history.oversizedRecords, "oversized record"], [history.unfinishedLines, "unfinished line"],
+  ].filter(([value]) => value).map(([value, noun]) => count(value, noun));
+  write("Found " + findings.join(", ") + " across " + count(history.needsReview, "transcript") + ".");
+  write("Preserve the backup and original files. Check history in Pi before relying on this copy.");
+}
+
 function run({ args, root, env, write }) {
   try {
-    const { op, location, expected, data, out } = options(args, root);
+    const { op, location, expected, data, out, checkHistory } = options(args, root);
+    const history = checkHistory ? historyReport() : undefined;
     let report;
     if (op === "backup") {
       const settings = configured(root, env);
@@ -305,11 +332,16 @@ function run({ args, root, env, write }) {
       report = backup(roots, outputFolder(location, [...Object.values(roots), ...settings.avoid]));
     } else {
       const origin = directory(location, "incomplete");
-      const snapshot = verify(origin, expected);
+      const snapshot = verify(origin, expected, history);
       report = op === "verify-backup" ? { format: FORMAT, createdAt: snapshot.createdAt, ...snapshot.result }
         : restore(snapshot, outputFolder(out, [origin, ...configured(root, env).avoid]));
     }
-    const result = { ok: true, operation: op, ...report };
+    const result = { ok: !history?.needsReview, operation: op, ...report };
+    if (history) {
+      result.history = history;
+      result.backupVerified = true;
+      if (history.needsReview) result.code = "history_needs_review";
+    }
     if (args.includes("--json")) write(JSON.stringify(result));
     else {
       const status = op === "backup" ? "Backup created and verified" :
@@ -319,6 +351,7 @@ function run({ args, root, env, write }) {
         write("Source backup SHA-256 " + report.backupSha256);
         write("Recovered data SHA-256 " + report.sha256);
       } else write("SHA-256 " + report.sha256);
+      if (history) describeHistory(history, write);
       if (report.armedSchedules) write(report.armedSchedules + " active schedules will be held for review on restore.");
       if (report.heldSchedules) write(report.heldSchedules + " schedules are on hold. Check past deliveries before scheduling again.");
       if (report.interrupted) write("An interrupted activity record was preserved. Run personal --diagnose before returning to service.");

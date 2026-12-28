@@ -266,6 +266,8 @@ node deploy/personal.cjs --verify-backup=../private-copy --expect=SAVED_SHA256
 node deploy/personal.cjs --restore-backup=../private-copy --out=../recovery --expect=SAVED_SHA256
 ```
 
+If a storage outage may have interrupted a conversation, add `--check-history` to the verification command. It compares message sequences and checkpoint counts inside the copy and prints counts only. If any transcript needs review, keep the backup and check the original conversation in Pi. [History checks and limits](deploy/README.md#check-stored-conversations)
+
 Recovery creates a fresh pair of `accounts/` and `rooms/` directories and leaves your installation unchanged. Keep the backup private even with message persistence off. Save Pi's original session files, configuration, credentials and browser identity backups separately. Review old permissions and pending scheduled messages before using the copy. Follow the [switch and rollback instructions](deploy/README.md#7-backups) or the separate instructions for [Docker](deploy/docker/README.md#back-up-and-restore) and [teams](DOC/90-private-team-mode.md).
 
 #### Preview, hide or delete a session

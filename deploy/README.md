@@ -277,6 +277,20 @@ The tool acquires both relay locks before copying. It checks registrations, the 
 
 Back up the original Pi sessions, Pi configuration, installation settings, private credentials and browser identities separately. Keep the release used to make the backup. A failed copy can contain private data. Keep it isolated and retry with a fresh destination. Never point the relay into the backup itself or remove an incomplete-restore marker.
 
+### Check stored conversations
+
+A backup can faithfully reproduce a log that was already incomplete when copied. For an offline check after a storage outage, run this command with the fingerprint you saved separately.
+
+```sh
+node deploy/personal.cjs --verify-backup=../private-copy --expect=SAVED_SHA256 --check-history --json
+```
+
+The verifier counts stored Pi messages, compares checkpoints with the preceding records and checks sequence numbers across numbered segments. Remote echoes advance the sequence without increasing the message count. The scan uses the same file reads as backup verification. It never opens a live relay or prints paths, session names or message contents.
+
+- `backupVerified: true` means the backup matched the recorded fingerprint. `history.needsReview` counts affected transcripts. Exit status 1 with `history_needs_review` means the copy matched but at least one transcript needs attention. Preserve the original and the backup. Compare the conversation with Pi or an earlier verified copy before recovery.
+- An unfinished line, unreadable record, broken sequence, missing intermediate segment or inconsistent checkpoint needs review. A single record larger than 16 MiB is skipped and flagged. This check reads log structure without decrypting sealed messages or repairing files.
+- Zero transcripts can be normal when transcript storage was off. A clean sequence cannot establish whether earlier history or an unwritten final message was lost. Keep the original Pi files separately.
+
 ### Scheduled messages on recovery
 
 A normal restart resumes active schedules. On a restore, the tool verifies a byte-for-byte copy first. It then marks active messages as `held` in the new copy, verifies their tables again and reports the number awaiting review. The backup keeps its original schedules. When this changes the copy, JSON output includes both `backupSha256` for the original and `sha256` for the recovered data. A fingerprint from the backup is never a claim that a message still needs to be sent.

@@ -42,6 +42,7 @@ fileTarget.js
 inbox.js
 index.js
 inspectData.js
+inspectHistory.js
 lan.js
 liveDraft.js
 livePreview.js

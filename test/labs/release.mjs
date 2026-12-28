@@ -38,13 +38,15 @@ async function serverSmoke(root, scratch, teamCheck) {
   const page = fs.readFileSync(path.join(root, "web/index.html"), "utf8")
   const relay = await from("./relay/server.js").startRelay({
     localPort: 0, viewerPort: 0, localHost: "127.0.0.1", viewerHost: "127.0.0.1",
-    webRoot: path.join(root, "web"), dataDir: path.join(scratch, "personal/rooms"),
+    webRoot: path.join(root, "web"), dataDir: path.join(scratch, "personal/rooms"), persistTranscripts: true,
     localToken: token(), viewerToken: token(), adminToken: token(), quiet: true, exitOnListenError: false,
   })
   try {
     const health = await (await fetch("http://127.0.0.1:" + relay.viewerPort + "/healthz")).json()
     assert.ok(health.ok && health.proto === 5)
     await delivery(relay.viewerPort, page)
+    relay.store.seedOrMerge("rehearsal", [{ role: "user", content: "A local history check" }])
+    relay.store.flushAll()
   } finally { await relay.close() }
 
   const copy = path.join(scratch, "personal copy")
@@ -54,7 +56,10 @@ async function serverSmoke(root, scratch, teamCheck) {
     { cwd: root, encoding: "utf8" }))
   const report = dataTool("--backup", copy, "--data", path.join(scratch, "personal"))
   assert.ok(report.ok && report.files > 0)
-  assert.ok(dataTool("--verify-backup", copy, "--expect", report.sha256).ok)
+  const verified = dataTool("--verify-backup", copy, "--expect", report.sha256, "--check-history")
+  assert.ok(verified.ok && verified.backupVerified)
+  assert.equal(verified.history.messages, 1)
+  assert.equal(verified.history.needsReview, 0)
   assert.ok(dataTool("--restore-backup", copy, "--out", restore, "--expect", report.sha256).ok)
   assert.equal(digest(path.join(restore, "accounts/.relay-id")), digest(path.join(scratch, "personal/accounts/.relay-id")))
 

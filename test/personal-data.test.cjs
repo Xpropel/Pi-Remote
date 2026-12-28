@@ -431,3 +431,127 @@ test("container preflight catches misplaced and inconsistent catalogs including 
   fs.writeFileSync(file, marker);
   check(1, /session catalog/);
 });
+
+test("optional history checks stream real segments, checkpoints, echoes and sealed messages without changing the backup", async t => {
+  const { RoomStore } = require("../relay/store");
+  const { data, rooms, backup, run, logs, marker } = fixture(t);
+  const store = new RoomStore(rooms, { persist: true, prewarm: false, segmentMaxBytes: 1400,
+    ckptMinBytes: 64 * 1024 * 1024, ckptIntervalBytes: 64 * 1024 * 1024 });
+  try {
+    for (let i = 1; i <= 26; i++) {
+      store.record("notes", { type: "message_end", message: { role: "user", content: marker + "📒".repeat(90), timestamp: i } });
+      if (i % 3 === 0) store.flushAll();
+    }
+    store.record("notes", { type: "remote_message", text: marker, at: 28 });
+    store.seedOrMerge("sealed", [{ enc: 1, role: "assistant", h: "a".repeat(64), ct: marker }]);
+    store.flushAll();
+    for (const id of ["notes", "sealed"]) assert.ok(store._writeCheckpoint(store.rooms.get(id)));
+  } finally { await store.close(); }
+  const initial = inventory(data);
+  const created = run("--backup", backup);
+  const saved = inventory(backup);
+  const basic = run("--verify-backup", backup, "--expect", created.sha256);
+  assert.equal("history" in basic, false);
+  logs.length = 0;
+  const checked = run("--verify-backup", backup, "--check-history", "--expect", created.sha256, "--json");
+  assert.deepEqual(JSON.parse(logs.at(-1)), checked);
+  assert.equal(checked.ok, true);
+  assert.equal(checked.backupVerified, true);
+  assert.equal(checked.sha256, created.sha256);
+  assert.equal(checked.history.transcripts, 2);
+  assert.ok(checked.history.files > 3);
+  assert.equal(checked.history.messages, 27);
+  assert.ok(checked.history.checkpoints >= 2);
+  assert.equal(checked.history.needsReview, 0);
+  assert.deepEqual(inventory(backup), saved);
+  assert.deepEqual(inventory(data), initial);
+  for (const text of [marker, "notes", backup]) assert.ok(!logs.join("").includes(text));
+});
+
+test("a byte-perfect backup can still hold a stale transcript count, a missing segment and a partial line", t => {
+  const { home, rooms, data, backup, out, run, marker, logs } = fixture(t);
+  const encode = rows => rows.map(row => JSON.stringify(row) + "\n").join("");
+  const meta = { k: "meta", seq: 0, rev: "demo" };
+  const msg = seq => ({ k: "msg", seq, m: { role: "assistant", content: marker } });
+  const checkpoint = (n, maxSeq) => ({ k: "ckpt", v: 2, seq: 0, msgCount: n, maxSeq, rev: "demo" });
+  fs.writeFileSync(join(rooms, marker + ".jsonl"), encode([meta, msg(1), msg(28), msg(29), msg(30), msg(31), checkpoint(31, 31)]));
+  fs.writeFileSync(join(rooms, "split.0001.jsonl"), encode([meta, msg(1)]));
+  fs.writeFileSync(join(rooms, "split.0003.jsonl"), encode([msg(4)]));
+  fs.writeFileSync(join(rooms, "split.jsonl"), encode([msg(5), checkpoint(5, 5)]) + '{"k":');
+  fs.writeFileSync(join(rooms, "line.jsonl"), encode([meta]) + "broken " + marker + "\n");
+  const created = run("--backup", backup);
+  const before = inventory(backup);
+  assert.equal(run("--verify-backup", backup).ok, true);
+  const report = run("--verify-backup", backup, "--check-history");
+  assert.equal(report.ok, false);
+  assert.equal(report.backupVerified, true);
+  assert.equal(report.code, "history_needs_review");
+  assert.deepEqual(report.history, {
+    transcripts: 3, files: 5, messages: 8, checkpoints: 2, needsReview: 3,
+    sequenceBreaks: 2, checkpointMismatches: 2, invalidRecords: 1, segmentBreaks: 1,
+    oversizedRecords: 0, unfinishedLines: 1,
+  });
+  assert.ok(logs.some(row => row.includes("Preserve the backup")));
+  assert.ok(!logs.join("").includes(marker));
+  const proc = spawnSync(process.execPath, [resolve(__dirname, "../deploy/personal.cjs"), "--verify-backup", backup,
+    "--check-history", "--expect", created.sha256, "--json"], { cwd: home, encoding: "utf8",
+    env: { PATH: process.env.PATH, HOME: home, SystemRoot: process.env.SystemRoot } });
+  assert.equal(proc.status, 1);
+  assert.deepEqual(JSON.parse(proc.stdout), report);
+  for (const text of [home, marker, "split.jsonl"]) assert.ok(!(proc.stdout + proc.stderr).includes(text));
+  assert.deepEqual(inventory(backup), before);
+  for (const args of [["--check-history"], ["--backup", out, "--check-history", "--data", data],
+    ["--restore-backup", backup, "--out", out, "--check-history"], ["--verify-backup", backup, "--check-history=true"],
+    ["--verify-backup", backup, "--check-history", "--check-history"]]) assert.throws(() => run(...args), { code: "options" });
+  assert.equal(fs.existsSync(out), false);
+  fs.appendFileSync(join(backup, "data", "rooms", "line.jsonl"), " ");
+  assert.throws(() => run("--verify-backup", backup, "--check-history"), { code: "integrity" });
+});
+
+test("history checks keep profiles separate and survive a multibyte character split across reused buffers", t => {
+  const { rooms, run, backup, logs, marker } = fixture(t);
+  const other = join(rooms, ".profiles", "second", "rooms", "work", "host");
+  fs.mkdirSync(other, { recursive: true });
+  const prefix = '{"k":"msg","seq":1,"m":{"role":"assistant","content":"';
+  const start = prefix + "x".repeat(256 * 1024 - Buffer.byteLength(prefix) - 2);
+  fs.writeFileSync(join(rooms, "notes.jsonl"), start + '📒' + marker + '"}}\r\n');
+  const lines = [
+    { k: "meta", rev: "other", seq: 0 },
+    { k: "msg", seq: 1, m: { role: "system", content: marker } },
+    { k: "remote", seq: 2, text: marker },
+    { k: "drop", seq: 0, ref: 2 },
+    { k: "msg", seq: 3, enc: 1, role: "user", ct: marker },
+    { k: "toolmeta", seq: 0 },
+    { k: "ckpt", seq: 0, maxSeq: 3, msgCount: 1, rev: "other" },
+  ];
+  fs.writeFileSync(join(other, "notes.jsonl"), lines.map(row => JSON.stringify(row) + "\n").join(""));
+  fs.writeFileSync(join(rooms, "report.2026.jsonl"), JSON.stringify(lines[1]) + "\n");
+  run("--backup", backup);
+  const read = t.mock.method(fs, "readSync");
+  const report = run("--verify-backup", backup, "--check-history");
+  const chunks = read.mock.calls.filter(call => call.arguments[1]?.length === 256 * 1024);
+  read.mock.restore();
+  assert.equal(report.ok, true);
+  assert.equal(report.history.transcripts, 3);
+  assert.equal(report.history.messages, 2);
+  assert.equal(report.history.checkpoints, 1);
+  assert.equal(chunks.length, 4, "read each transcript only once while hashing the backup");
+  assert.ok(!logs.join("").includes(marker));
+});
+
+test("an oversized line is counted once and cannot hide the next complete record", () => {
+  const { historyReport, historyFolder } = require("../relay/inspectHistory");
+  const { CKPT_PAYLOAD_MAX_BYTES } = require("../relay/store/codec");
+  const report = historyReport();
+  const scan = historyFolder(report, ["room.jsonl"])("room.jsonl");
+  const part = Buffer.alloc(256 * 1024, 65);
+  for (let n = 0; n < CKPT_PAYLOAD_MAX_BYTES / part.length + 4; n++) scan.push(part);
+  scan.push(Buffer.from('\n{"k":"msg","seq":1,"m":{"role":"assistant"}}\n'));
+  scan.push(Buffer.from([0xc3, 0x28, 0x0a]));
+  scan.finish();
+  assert.equal(report.needsReview, 1);
+  assert.equal(report.oversizedRecords, 1);
+  assert.equal(report.invalidRecords, 1);
+  assert.equal(report.messages, 1);
+  assert.equal(report.sequenceBreaks, 0);
+});
