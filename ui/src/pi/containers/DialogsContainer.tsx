@@ -38,7 +38,8 @@ import {
 import { compactionNumbersOf, compactionResultText } from "@/relay/compactionResult"
 import { currentSessionIntent, selectedRow } from "../model/sessionActions.ts"
 import { useSettingsDocument } from "../settings/pages/settingsWriteHooks.ts"
-import { commandErrorText, copyToClipboard, currentSessionTitle, downloadText, useRelayCommand } from "./cShared"
+import { commandErrorText, copyToClipboard, currentSessionTitle, useRelayCommand } from "./cShared"
+import { useSessionDownload } from "./useSessionDownload"
 import { DisplayOptionsOverlay } from "./DisplayOptionsContainer"
 import { HostDiagContainer } from "./HostDiagContainer"
 import { closePiDialog, PI_UI_IDS, piDialogOf, piLayoutOf, type PiContainerProps, type Relay } from "./types"
@@ -335,6 +336,7 @@ function ExportContainer(props: PiContainerProps) {
   const blocked = shell.target.current ? sessionBlockedReason(relay) : t("Open this session first")
   const res = useRelayCommand(relay.runCommand, blocked ? null : "export_session", undefined, relay.roomId)
   const view = exportViewOf(res.data)
+  const download = useSessionDownload(res.data, "session.txt", !blocked && res.phase === "ready" ? view.text : undefined)
   return (
     <PiExportDialog
       viewport={shell.viewport}
@@ -346,7 +348,7 @@ function ExportContainer(props: PiContainerProps) {
       loadError={blocked ?? res.error}
       onRetry={blocked ? undefined : res.reload}
       onCopy={() => void copyToClipboard(view.text).then((ok) => relay.notify(ok ? t("Copied") : t("Copy failed. Please select the text manually"), ok ? "warn" : "bad"))}
-      onDownload={() => downloadText(view.text, "session.txt", "text/plain")}
+      {...download}
       onOpenChange={shell.onOpenChange}
     />
   )

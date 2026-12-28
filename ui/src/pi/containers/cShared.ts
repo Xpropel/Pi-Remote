@@ -400,16 +400,3 @@ export function useDeviceModelData(
   }
   return { rows, segments, raw: models.data, listPhase, listError, reload: models.reload }
 }
-
-/** Trigger browser text download (delay revoking object URL because synchronous revoke breaks downloads in some browsers) */
-export function downloadText(text: string, filename: string, mime: string) {
-  const blob = new Blob([text], { type: `${mime};charset=utf-8` })
-  const url = URL.createObjectURL(blob)
-  const link = document.createElement("a")
-  link.href = url
-  link.download = filename
-  document.body.appendChild(link)
-  link.click()
-  link.remove()
-  window.setTimeout(() => URL.revokeObjectURL(url), 10_000)
-}

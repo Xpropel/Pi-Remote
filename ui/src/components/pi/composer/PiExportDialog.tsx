@@ -25,6 +25,8 @@ export interface PiExportDialogProps extends PiFamilyDialogProps {
   error?: string | null
   onCopy?: () => void
   onDownload?: () => void
+  downloading?: boolean
+  savedTo?: string
 }
 
 const FORMAT_OPTIONS = [
@@ -57,6 +59,8 @@ export function PiExportDialog({
   error,
   onCopy,
   onDownload,
+  downloading,
+  savedTo,
 }: PiExportDialogProps) {
   const isStatic = usePiStatic(staticProp)
   const phone = viewport === "phone"
@@ -64,7 +68,14 @@ export function PiExportDialog({
   const footer = (
     <>
       <PiButton kind="outline" variant={v} className={cn(phone && "flex-1")} disabled={!text} onClick={isStatic ? undefined : onCopy}>{t("Copy")}</PiButton>
-      <PiButton variant={v} className={cn(phone && "flex-1")} disabled={!text} onClick={isStatic ? undefined : onDownload}>{t("Download .")}{ext}
+      <PiButton
+        variant={v}
+        className={cn(phone && "flex-1")}
+        disabled={!text || !!downloading || phase !== "ready"}
+        aria-busy={downloading}
+        onClick={isStatic ? undefined : onDownload}
+      >
+        {t("Download .")}{ext}
       </PiButton>
     </>
   )
@@ -103,6 +114,11 @@ export function PiExportDialog({
           {sizeNote && <PiDialogNote variant={v}>{sizeNote}</PiDialogNote>}
           <PiTextBlock variant={v} text={text} label={t("Exported session text")} maxHeight={phone ? 420 : 300} />
         </PiDialogStatus>
+        {(downloading || savedTo) && (
+          <div role="status" className="wrap-anywhere">
+            <PiDialogNote variant={v}>{downloading ? t("Saving…") : savedTo}</PiDialogNote>
+          </div>
+        )}
         <PiDialogError>{error}</PiDialogError>
       </div>
     </PiDialog>

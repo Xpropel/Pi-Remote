@@ -10,7 +10,8 @@ import { sessionDeleteErrorText } from "../model/sessionMenu.ts"
 import { AdminTokenForm } from "../settings/ProfileAccess.tsx"
 import { adminTokenErrorText, deviceErrorText, errorCode } from "../../relay/devices.ts"
 import type { ExportFormat } from "../../relay/data/sessionFiles.ts"
-import { copyToClipboard, downloadText } from "./cShared"
+import { copyToClipboard } from "./cShared"
+import { useSessionDownload } from "./useSessionDownload"
 import { closePiDialog, PI_UI_IDS, piLayoutOf, type PiContainerProps, type Relay } from "./types"
 
 type FileProps = {
@@ -49,6 +50,7 @@ function FileExport({ relay, phone, intent, returnFocus, onOpenChange, review }:
   const data = view?.phase === "ready" ? view.data : undefined
   const base = intent.row.path ? fileBaseName(intent.row.path).replace(/\.jsonl$/i, "") : ref.sessionId
   const ext = format === "jsonl" ? "jsonl" : "txt"
+  const download = useSessionDownload(data, `${base}.${ext}`, data?.text, format === "jsonl" ? "application/x-ndjson" : "text/plain")
   return (
     <PiExportDialog
       viewport={phone ? "phone" : "desktop"}
@@ -69,7 +71,7 @@ function FileExport({ relay, phone, intent, returnFocus, onOpenChange, review }:
       onRetry={() => { setState(undefined); setAttempt(n => n + 1) }}
       onCopy={data && (() => void copyToClipboard(data.text).then(ok =>
         relay.notify(ok ? t("Copied") : t("Copy failed. Please select the text manually"), ok ? "warn" : "bad")))}
-      onDownload={data && (() => downloadText(data.text, `${base}.${ext}`, format === "jsonl" ? "application/x-ndjson" : "text/plain"))}
+      {...download}
       onOpenChange={onOpenChange}
       returnFocus={returnFocus}
     />
