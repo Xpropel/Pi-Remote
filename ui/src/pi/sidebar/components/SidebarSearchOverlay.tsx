@@ -1,4 +1,4 @@
-import { SearchSnippet } from "@/components/pi/shared/SearchSnippet"
+import { SearchSnippet } from "./SearchSnippet"
 import { contentResultCount, highlightParts } from "@/shell/searchModel"
 import { useSearchInput } from "../../hooks/useSearchInput.ts"
 import { useSearchWindow } from "./useSearchWindow"

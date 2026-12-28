@@ -21,7 +21,7 @@ import { piPlatformOf, type PiPlatform } from "@/pi/model/shortcuts"
 import type { PaletteCommand, PaletteSession } from "./types"
 import { C_SECONDARY, type CVariant } from "./styles"
 import { useSearchNavigation } from "@/pi/hooks/useSearchNavigation"
-import { SearchSnippet } from "@/components/pi/shared/SearchSnippet"
+import { SearchSnippet } from "@/pi/sidebar/components/SearchSnippet"
 import { contentResultCount } from "@/shell/searchModel"
 import { t } from "../../../i18n/index.ts"
 
