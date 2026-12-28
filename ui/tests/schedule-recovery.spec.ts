@@ -141,6 +141,58 @@ for (const phone of [false, true]) test((phone ? "phone" : "desktop") + " holds 
   }
 })
 
+test("a phone retry after a time zone change cannot create a second schedule", async ({ page }) => {
+  const root = mkdtempSync(join(tmpdir(), "pi-schedule-retry-"))
+  try {
+    const app = await restore(root)
+    try {
+      await register(app)
+      const clock = await page.context().newCDPSession(page)
+      await clock.send("Emulation.setTimezoneOverride", { timezoneId: "America/Los_Angeles" })
+      const writes: { key: string; at: number; expiry: number }[] = []
+      await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:/, client => {
+        const server = client.connectToServer()
+        client.onMessage(raw => {
+          const frame = JSON.parse(String(raw))
+          if (frame.op === "schedules.create") {
+            writes.push({ key: frame.idempotencyKey, at: frame.params.at, expiry: frame.params.expireAt })
+          }
+          server.send(raw)
+        })
+        server.onMessage(raw => {
+          const frame = JSON.parse(String(raw))
+          // Commit the first request but leave the phone without a receipt.
+          if (writes.length === 1 && frame.op === "schedules.create" && frame.ok) {
+            return client.send(JSON.stringify({ type: "result", id: frame.id, op: frame.op, ok: false,
+              error: { code: "result_unknown", message: "Unconfirmed", retryable: false } }))
+          }
+          client.send(raw)
+        })
+      })
+      const { form: restored } = await review(page, "http://127.0.0.1:" + app.relay.viewerPort, app.relay.cfg.viewerToken, true)
+      await restored.getByRole("button", { name: "Collapse", exact: true }).click()
+      await page.getByRole("button", { name: "New schedule", exact: true }).click()
+      const form = page.locator('[data-slot="pi-schedule-form"]:visible')
+      const message = form.getByLabel("Scheduled message content")
+      const submit = form.getByRole("button", { name: "Create schedule" })
+      await message.fill("Check report")
+      await form.getByLabel("Scheduled time").fill("2099-07-04T11:52")
+      await submit.click()
+      await expect(form.getByRole("alert")).toContainText("Creation unconfirmed")
+      expect(app.relay.schedule.store.armedCount("admin")).toBe(1)
+      await clock.send("Emulation.setTimezoneOverride", { timezoneId: "Asia/Tokyo" })
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")))
+      await message.fill("Check report ")
+      await submit.click()
+      await expect(form).toHaveCount(0)
+      expect(app.relay.schedule.store.armedCount("admin")).toBe(1)
+      expect(writes).toHaveLength(2)
+      expect(writes[0].at).toBe(Date.parse("2099-07-04T18:52Z"))
+      expect(writes[1]).toEqual(writes[0])
+    } finally { await app.close() }
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
 test("an unrelated roster change cannot bring a dismissed recovery prompt back", async ({ page }) => {
   const root = mkdtempSync(join(tmpdir(), "pi-restored-changes-"))
   try {

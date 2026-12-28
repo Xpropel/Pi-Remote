@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test"
+import { test, expect, type Page } from "@playwright/test"
 import { browserFixture } from "./browserFixture"
 
 browserFixture("input.fixture.tsx")
@@ -110,6 +110,92 @@ test("schedule checks use click time and retry the exact submitted expiry", asyn
   expect(attempts).toHaveLength(2)
   expect(attempts[0].expireAt).toBe(initial + 131 * 60_000)
   expect(attempts[1]).toEqual(attempts[0])
+})
+
+test.describe("one-time schedules on a phone", () => {
+  test.use({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
+
+  async function openSchedule(page: Page, initial = "Asia/Tokyo") {
+    const clock = await page.context().newCDPSession(page)
+    const zone = (timezoneId: string) => clock.send("Emulation.setTimezoneOverride", { timezoneId })
+    await zone(initial)
+    await page.goto("http://127.0.0.1/?schedule")
+    return {
+      zone,
+      message: page.getByLabel("Scheduled message content"),
+      time: page.getByLabel("Scheduled time"),
+      offset: page.getByLabel("UTC offset"),
+      submit: page.getByRole("button", { name: "Create schedule" }),
+    }
+  }
+
+  test("an unconfirmed schedule keeps its original instant and request across a repeated hour and midnight", async ({ page }) => {
+    const { zone, message, time, offset, submit } = await openSchedule(page)
+    const due = Date.parse("2099-11-01T06:30:00Z")
+    await message.fill("Check report")
+    await time.fill("2099-11-01T15:30")
+    await submit.tap()
+    await expect(page.getByRole("alert")).toHaveText("Reply lost")
+    await zone("America/New_York")
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")))
+    await expect(time).toHaveValue("2099-11-01T01:30")
+    await expect(offset).toHaveValue(String(due))
+    await page.evaluate(() => window.dispatchEvent(new Event("pagehide")))
+    await zone("Pacific/Honolulu")
+    await page.evaluate(() => window.dispatchEvent(new Event("pageshow")))
+    await expect(time).toHaveValue("2099-10-31T20:30")
+    await expect(page.getByText("Pacific/Honolulu · UTC-10:00")).toBeVisible()
+    await expect(offset).toHaveCount(0)
+    await message.fill("Check report ")
+    await submit.tap()
+    await expect(page.getByText("Saved", { exact: true })).toBeVisible()
+    expect(await page.evaluate(() => {
+      const [first, retry] = Reflect.get(window, "attempts")
+      return { same: first === retry, at: retry.at, expires: retry.expireAt }
+    })).toEqual({ same: true, at: due, expires: due + 15 * 60_000 + 1 })
+  })
+
+  test("a silent time zone change requires review before scheduling at a different instant", async ({ page }) => {
+    const { zone, message, time, submit } = await openSchedule(page, "America/Los_Angeles")
+    await message.fill("Check report")
+    await time.fill("2099-07-04T11:52")
+    await zone("Asia/Tokyo")
+    await message.fill("Check report today")
+    await submit.tap()
+    await expect(page.getByRole("alert")).toHaveText("Your time zone changed. Review the scheduled time and try again.")
+    await expect(page.getByText("Asia/Tokyo · UTC+09:00")).toBeVisible()
+    await expect(time).toHaveValue("2099-07-04T11:52")
+    expect(await page.evaluate(() => Reflect.get(window, "attempts"))).toHaveLength(0)
+    await submit.tap()
+    await expect(page.getByRole("alert")).toHaveText("Reply lost")
+    expect(await page.evaluate(() => Reflect.get(window, "attempts")[0].at)).toBe(Date.parse("2099-07-04T02:52Z"))
+  })
+
+  test("an unsent schedule follows local time and keeps explicit offset edits separate from retries", async ({ page }) => {
+    const { zone, message, time, offset, submit } = await openSchedule(page)
+    await message.fill("Review delivery")
+    await time.fill("2099-03-08T02:30")
+    await zone("America/New_York")
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")))
+    await expect(page.getByText("America/New_York")).toBeVisible()
+    await expect(time).toHaveValue("2099-03-08T02:30")
+    await submit.tap()
+    await expect(page.getByRole("alert")).toContainText("does not exist")
+    await time.fill("2099-11-01T01:30")
+    await submit.tap()
+    await expect(page.getByRole("alert")).toContainText("occurs twice")
+    const first = Date.parse("2099-11-01T05:30Z")
+    const second = Date.parse("2099-11-01T06:30Z")
+    await offset.selectOption(String(first))
+    await zone("America/Toronto")
+    await submit.tap()
+    await expect(page.getByRole("alert")).toHaveText("Reply lost")
+    await offset.selectOption(String(second))
+    await submit.tap()
+    await expect(page.getByText("Saved", { exact: true })).toBeVisible()
+    const attempts = await page.evaluate(() => Reflect.get(window, "attempts") as { at: number }[])
+    expect(attempts.map(item => item.at)).toEqual([first, second])
+  })
 })
 
 for (const change of ["Login", "Room", "Device"]) {

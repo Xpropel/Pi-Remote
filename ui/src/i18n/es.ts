@@ -3701,6 +3701,7 @@ export const ES: Record<string, string> = {
   "Sent to Pi. If still waiting, cancel it in the queue.": "Enviado a Pi. Si sigue esperando, cancélalo en la cola.",
   "Expires in": "Caduca en",
   "UTC offset": "Desfase UTC",
+  "Your time zone changed. Review the scheduled time and try again.": "La zona horaria ha cambiado. Revisa la hora programada e inténtalo de nuevo.",
   "This time does not exist in your time zone. Choose another time.": "Esta hora no existe en tu zona horaria. Elige otra.",
   "This time occurs twice. Choose the UTC offset.": "Esta hora se repite. Elige el desfase UTC.",
   "Choose 10,000 triggers or fewer.": "Elige como máximo 10 000 ejecuciones.",

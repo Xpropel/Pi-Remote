@@ -3701,6 +3701,7 @@ export const JA: Record<string, string> = {
   "Sent to Pi. If still waiting, cancel it in the queue.": "Pi に送信しました。待機中ならキューからキャンセルできます。",
   "Expires in": "有効期間",
   "UTC offset": "UTC オフセット",
+  "Your time zone changed. Review the scheduled time and try again.": "タイムゾーンが変わりました。予約時刻を確認して、もう一度お試しください。",
   "This time does not exist in your time zone. Choose another time.": "この時刻は現在のタイムゾーンには存在しません。別の時刻を選んでください。",
   "This time occurs twice. Choose the UTC offset.": "この時刻は 2 回あります。UTC オフセットを選んでください。",
   "Choose 10,000 triggers or fewer.": "実行回数は 10,000 回以下にしてください。",

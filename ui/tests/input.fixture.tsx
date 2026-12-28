@@ -32,7 +32,8 @@ export function Composer() {
 export function Schedule() {
   const [saved, setSaved] = useState(false)
   if (saved) return <div>Saved</div>
-  return <ScheduleCreateForm variant="desktop" segment="follow_up" onClose={() => setSaved(true)}
+  const phone = window.matchMedia("(pointer: coarse)").matches
+  return <ScheduleCreateForm variant={phone ? "phone" : "desktop"} segment="follow_up" onClose={() => setSaved(true)}
     onCreate={async input => {
       attempts.push(input)
       if (attempts.length === 1) throw new Error("Reply lost")

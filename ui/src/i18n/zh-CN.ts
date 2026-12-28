@@ -3701,6 +3701,7 @@ export const ZH_CN: Record<string, string> = {
   "Sent to Pi. If still waiting, cancel it in the queue.": "已发往 Pi。如果消息还在排队，请到队列中取消。",
   "Expires in": "从现在起",
   "UTC offset": "UTC 偏移量",
+  "Your time zone changed. Review the scheduled time and try again.": "时区已更改。请核对定时发送时间后重试。",
   "This time does not exist in your time zone. Choose another time.": "本地时区没有这个时刻，请选择其他时间。",
   "This time occurs twice. Choose the UTC offset.": "本地时区的这个时刻会出现两次，请选择 UTC 偏移量。",
   "Choose 10,000 triggers or fewer.": "触发次数不能超过 10,000 次。",

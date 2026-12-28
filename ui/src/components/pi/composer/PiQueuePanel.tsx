@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react"
+import { useEffect, useEffectEvent, useRef, useState, type ComponentProps, type ReactNode } from "react"
 import { MENU_DIVIDER_BG, MENU_ROW_HL_HOVER, MenuSurface } from "@/components/kit"
 import { ArrowUp, Pencil, Plus, RotateCcw, X, type LucideIcon } from "@/components/kit/icons"
 import { PiButton, PiSegmentedControl } from "@/components/pi/shared"
 import { PiDeliveryReview } from "@/components/pi/shared/PiDeliveryReview"
 import { queueSummary } from "@/pi/model/tray"
+import { watchAppVisibility } from "@/platform/appVisibility"
 import { usePiStatic } from "@/components/pi/shared/layers"
 import { cn } from "@/lib/utils"
 import { agoText, DELIVERY_LABEL, hostMessageText } from "./options"
@@ -112,6 +113,27 @@ function sourceLabel(source: string): string {
 const ONCE_WINDOW_MS = 15 * 60 * 1000 + 1
 const SCHEDULE_INTERVAL_CHIPS = [5, 10, 20, 30, 60]
 
+const deviceTimeZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone
+
+// Keep the displayed date, offset and possible instants from the same zone.
+// Typing in the message must not reinterpret an otherwise unchanged time.
+function scheduleTime(when: string, zone = deviceTimeZone(), choice?: number, submitted = false) {
+  const times = localScheduleTimes(when).map(at => ({ at, offset: utcOffset(at) }))
+  const instant = times.length === 1 ? times[0].at : times.find(time => time.at === choice)?.at
+  return { when, zone, times, instant, submitted }
+}
+
+function inDeviceZone(time: ReturnType<typeof scheduleTime>) {
+  const zone = deviceTimeZone()
+  if (time.zone === zone) return time
+  // An unsent local minute follows the phone. Once submitted, show the
+  // same instant in the new zone, including the correct repeated hour.
+  if (time.submitted && time.instant !== undefined) {
+    return scheduleTime(toLocalInputValue(time.instant), zone, time.instant, true)
+  }
+  return scheduleTime(time.when, zone, time.times.length > 1 ? time.instant : undefined)
+}
+
 /**
  * New schedule form (design D §3.7): one-shot / interval modes; interval mode notes quota usage (every trigger is a real
  * send); segment is read-only here and tracks the current composer delivery mode.
@@ -134,11 +156,7 @@ export function ScheduleCreateForm({
   const t = rowText(variant)
   const [text, setText] = useState(review?.text ?? "")
   const [kind, setKind] = useState<"once" | "every">("once")
-  const [when, setWhen] = useState(() => review ? "" : toLocalInputValue(Date.now() + 10 * 60 * 1000))
-  const [occurrence, setOccurrence] = useState("")
-  const times = kind === "once" ? localScheduleTimes(when) : []
-  const instant = times.length === 1 ? times[0] : times.find(at => String(at) === occurrence)
-  const [zone] = useState(() => Intl.DateTimeFormat().resolvedOptions().timeZone)
+  const [time, setTime] = useState(() => scheduleTime(review ? "" : toLocalInputValue(Date.now() + 10 * 60 * 1000)))
   const [minutes, setMinutes] = useState(20)
   const [customMinutes, setCustomMinutes] = useState("")
   const [maxFires, setMaxFires] = useState("")
@@ -149,6 +167,22 @@ export function ScheduleCreateForm({
   // confirmation. A changed form starts a new operation.
   const attempted = useRef<{ signature: string; input: ScheduleCreateInput } | null>(null)
   const inFlight = useRef(false)
+  const refreshTime = useEffectEvent(() => {
+    const next = inDeviceZone(time)
+    if (next === time) return
+    setTime(next)
+    if (!time.submitted) setError(null)
+  })
+  useEffect(() => {
+    if (kind !== "once") return
+    const focus = () => refreshTime()
+    const release = watchAppVisibility(visible => { if (visible) refreshTime() })
+    window.addEventListener("focus", focus)
+    return () => {
+      window.removeEventListener("focus", focus)
+      release()
+    }
+  }, [kind])
   const chipCls = (active: boolean) =>
     cn(
       "rounded-full border border-solid px-2.5 py-1",
@@ -181,12 +215,17 @@ export function ScheduleCreateForm({
       setError(__piT("Enter the content to schedule first"))
       return
     }
-    const signature = JSON.stringify([body, segment, kind, kind === "once" ? [when, instant] : [customMinutes.trim() || String(minutes), maxFires.trim()], expireHours.trim()])
+    const timing = kind === "once" ? time.instant : [customMinutes.trim() || String(minutes), maxFires.trim()]
+    const signature = JSON.stringify([body, segment, kind, timing, expireHours.trim()])
     const previous = attempted.current
     if (previous?.signature === signature) {
+      if (kind === "once") setTime(inDeviceZone({ ...time, submitted: true }))
       void save(previous.input)
       return
     }
+    const current = kind === "once" ? inDeviceZone(time) : time
+    if (current !== time) setTime(current)
+    const { when, instant, times } = current
     const input: ScheduleCreateInput = { text: body, segment, kind, ...(review && { replaces: review.id }) }
     if (kind === "once") {
       if (when && !times.length) {
@@ -199,6 +238,10 @@ export function ScheduleCreateForm({
       }
       if (instant === undefined || instant <= now) {
         setError(__piT("Select a time in the future"))
+        return
+      }
+      if (instant !== time.instant) {
+        setError(__piT("Your time zone changed. Review the scheduled time and try again."))
         return
       }
       input.at = instant
@@ -249,6 +292,7 @@ export function ScheduleCreateForm({
       return
     }
     attempted.current = { signature, input }
+    if (kind === "once") setTime({ ...current, submitted: true })
     void save(input)
   }
   return (
@@ -283,21 +327,24 @@ export function ScheduleCreateForm({
           <input
             type="datetime-local"
             aria-label={__piT("Scheduled time")}
-            value={when}
-            onChange={(event) => { setWhen(event.currentTarget.value); setOccurrence("") }}
+            value={time.when}
+            onChange={(event) => setTime(scheduleTime(event.currentTarget.value))}
             className={cn("pi-tabular w-full min-w-0", inputCls)}
           />
           <div className={cn("flex min-w-0 flex-wrap items-center gap-1.5", t.sub, C_SECONDARY)}>
-            <span className="[overflow-wrap:anywhere]">{zone}{times.length === 1 && ` · ${utcOffset(times[0])}`}</span>
-            {times.length > 1 && (
+            <span className="[overflow-wrap:anywhere]">{time.zone}{time.times.length === 1 && ` · ${time.times[0].offset}`}</span>
+            {time.times.length > 1 && (
               <select
                 aria-label={__piT("UTC offset")}
                 className={cn("pi-tabular min-w-0 max-w-full", inputCls)}
-                value={occurrence}
-                onChange={(event) => setOccurrence(event.currentTarget.value)}
+                value={time.instant ?? ""}
+                onChange={event => {
+                  const choice = time.times.find(item => String(item.at) === event.currentTarget.value)
+                  setTime({ ...time, instant: choice?.at, submitted: false })
+                }}
               >
                 <option value="">{__piT("UTC offset")}</option>
-                {times.map(at => <option key={at} value={at}>{utcOffset(at)}</option>)}
+                {time.times.map(({ at, offset }) => <option key={at} value={at}>{offset}</option>)}
               </select>
             )}
           </div>

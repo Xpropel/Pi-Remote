@@ -3701,6 +3701,7 @@ export const KO: Record<string, string> = {
   "Sent to Pi. If still waiting, cancel it in the queue.": "Pi로 보냈습니다. 아직 대기 중이면 대기열에서 취소하세요.",
   "Expires in": "만료까지",
   "UTC offset": "UTC 오프셋",
+  "Your time zone changed. Review the scheduled time and try again.": "시간대가 변경되었습니다. 예약 시간을 확인하고 다시 시도하세요.",
   "This time does not exist in your time zone. Choose another time.": "현재 시간대에 없는 시각입니다. 다른 시각을 선택하세요.",
   "This time occurs twice. Choose the UTC offset.": "이 시각은 두 번 나타납니다. UTC 오프셋을 선택하세요.",
   "Choose 10,000 triggers or fewer.": "실행 횟수는 10,000회 이하로 지정하세요.",
