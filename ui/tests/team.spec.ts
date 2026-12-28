@@ -1473,6 +1473,79 @@ test("a phone administrator can undo a hidden project from review and keep the o
   await noCredentials(page)
 })
 
+async function openMemberReview(page: Page) {
+  const f = await setup({ requireAdminProof: false })
+  await f.project("Alpha")
+  const target = await f.member("Mara")
+  let patches = 0
+  page.on("request", request => {
+    if (request.method() === "PATCH") patches++
+  })
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await page.getByRole("button", { name: /Manage members/ }).click()
+  await page.getByRole("button", { name: /Mara/ }).click()
+  return { f, target, patches: () => patches }
+}
+
+test("holding Enter to review a disabled account cannot also apply the change", async ({ page }) => {
+  const { patches } = await openMemberReview(page)
+  await dialog(page).getByLabel("Account enabled").uncheck()
+  const review = button(page, "Review changes")
+  await expect(review).toBeEnabled()
+  await review.focus()
+  await page.keyboard.down("Enter")
+  const apply = button(page, "Apply changes")
+  await expect(apply).toBeEnabled()
+  await page.keyboard.down("Enter")
+  await page.keyboard.up("Enter")
+  await expect(dialog(page).locator(".pt-invite-count")).toBeFocused()
+  expect(patches()).toBe(0)
+  await page.keyboard.press("Tab")
+  await expect(dialog(page).getByRole("button", { name: "Back" })).toBeFocused()
+  // Back reuses the same position as Cancel. Repeating it must leave the
+  // proposed account change intact for another review.
+  await page.keyboard.down("Enter")
+  await expect(review).toBeEnabled()
+  await page.keyboard.down("Enter")
+  await page.keyboard.up("Enter")
+  await expect(dialog(page).getByLabel("Account enabled")).not.toBeChecked()
+  await review.press("Enter")
+  await page.keyboard.press("Tab")
+  await page.keyboard.press("Tab")
+  await expect(apply).toBeFocused()
+  await page.keyboard.press("Enter")
+  await expect(dialog(page)).toHaveCount(0)
+  expect(patches()).toBe(1)
+})
+
+test.describe("reviewing grants on a small phone", () => {
+  test.use({ viewport: { width: 320, height: 568 }, hasTouch: true, isMobile: true })
+  test("double tapping Review changes cannot grant access", async ({ page }) => {
+    const { f, target, patches } = await openMemberReview(page)
+    const template = dialog(page).getByLabel("Permission template")
+    await template.selectOption({ label: "Full access" })
+    const review = button(page, "Review changes")
+    await expect(review).toBeEnabled()
+    await review.scrollIntoViewIfNeeded()
+    const { x, y, width, height } = (await review.boundingBox())!
+    const tap = () => page.touchscreen.tap(x + width / 2, y + height / 2)
+    await tap()
+    await tap()
+    await expect(button(page, "Apply changes")).toBeEnabled()
+    await expect(dialog(page)).toContainText("Proposed permissions")
+    expect(patches()).toBe(0)
+    await dialog(page).getByRole("button", { name: "Back" }).tap()
+    await expect(template.locator("option:checked")).toHaveText("Full access")
+    await review.tap()
+    await button(page, "Apply changes").press("Enter")
+    await expect(dialog(page)).toHaveCount(0)
+    expect(patches()).toBe(1)
+    const reader = await f.login(target.key)
+    expect((await reader.call("projects")).total).toBe(1)
+  })
+})
+
 test("undoing the last grant keeps the member edit local and respects a separate role change", async ({ page }) => {
   const f = await setup({ requireAdminProof: false })
   await f.project("First")

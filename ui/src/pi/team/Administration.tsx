@@ -373,6 +373,12 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
   const [missingCode, noteMissing] = useState<"invitation" | "enrollment">()
   const [reviewed, setReviewed] = useState<Entry["impact"]>()
   const review = !!reviewed
+  // Review replaces the editor in the same dialog. Start with the member
+  // and proposed changes, even when Apply needs no additional proof.
+  const recipient = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    if (review) recipient.current?.focus()
+  }, [review])
   const edit = action.type === "edit"
   const resetting = action.type === "reset" && !!member?.grantCount
   const pager = usePager()
@@ -538,7 +544,7 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
     <Dialog title={review ? t("Review changes") : title} close={close} busy={busy}
       className={edit ? "pt-choice-dialog" : undefined}>
       <form className="pt-stack" onSubmit={e => void submit(e)} autoComplete="off">
-        {member && <div className="pt-row pt-invite-count">
+        {member && <div ref={recipient} tabIndex={review ? -1 : undefined} className="pt-row pt-invite-count">
           <strong><bdi>{member.name}</bdi> · {memberStatus(member)}</strong>
           {active && !scope && !!changed.length && <small role="status">{tpl`Project changes · ${changed.length}`}</small>}
         </div>}
@@ -648,7 +654,16 @@ function Editor({ client, draft, self, version, entries, channel, scope, close, 
             setProof(""); setError(undefined); setReviewed(latestImpact)
           }}>{t("Review changes")}</button>
         )}
-        <div className="pt-row">
+        {/* Review can turn into Apply under the same pointer. Back can
+            likewise turn into Cancel while the Enter key is still down. */}
+        <div className="pt-row" onClickCapture={event => {
+          if (edit && event.detail > 1) {
+            event.preventDefault()
+            event.stopPropagation()
+          }
+        }} onKeyDown={event => {
+          if (edit && event.repeat && event.key === "Enter") event.preventDefault()
+        }}>
           <button type="button" className="pt-action" disabled={busy} onClick={() => {
             if (review && !conflict) { setReviewed(undefined); setProof(""); setError(undefined) } else close()
           }}>{review && !conflict ? t("Back") : t("Cancel")}</button>
