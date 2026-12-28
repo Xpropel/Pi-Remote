@@ -589,27 +589,92 @@ test("leaving a model picker after the short read window cancels its rebuild bef
   assert.equal(second.models[0].id, "B");
 });
 
-test("a provider larger than the temporary view budget keeps its complete paged catalog", async t => {
+test("oversized providers share one continuation while each reader keeps its own limit and cancellation", async t => {
   const c = fixture(t);
   const rows = Array.from({ length: 4100 }, (_, i) => ({ id: "item-" + String(i).padStart(4, "0") }));
   set(c, { models: rows });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const open = fs.openSync;
-  let reads = 0;
-  t.mock.method(fs, "openSync", (name, ...args) => {
-    if (name === c.models) reads++;
-    return open(name, ...args);
+  let reads = 0, cancel;
+  t.mock.method(fs, "openSync", (file, ...args) => {
+    if (file === c.models) {
+      reads++;
+      if (cancel) { setImmediate(cancel); cancel = undefined; }
+    }
+    return open(file, ...args);
   });
   const first = await c.list({ provider: "local", limit: 100 });
-  const second = await c.list({ provider: "local", limit: 100, cursor: first.nextCursor });
+  const next = { provider: "local", cursor: first.nextCursor };
+  const frame = c.frame("models.list", { ...next, limit: 20 });
+  cancel = () => c.ctl.handleMessage({ type: "models_cancel", deviceId: c.deviceId, requestId: frame.requestId });
+  const sizes = [100, 7, 31, 66, 100, 1, 50];
+  const readers = sizes.map(limit => c.list({ ...next, limit }));
+  const cancelled = c.ctl.handleMessage(frame);
+  const pages = await Promise.all(readers);
+  await cancelled;
+  assert.equal(cancel, undefined);
   assert.equal(first.total, rows.length);
-  assert.equal(second.revision, first.revision);
-  assert.equal(second.models[0].id, rows[100].id);
+  for (const [i, page] of pages.entries()) {
+    assert.equal(page.revision, first.revision);
+    assert.equal(page.total, rows.length);
+    assert.deepEqual(page.models.map(row => row.id), rows.slice(100, 100 + sizes[i]).map(row => row.id));
+  }
+  assert(!c.frames.some(reply => reply.requestId === frame.requestId));
+  assert.equal(c.ctl.modelRequests.size, 0);
   assert.equal(reads, 2);
+  const following = { provider: "local", cursor: pages[0].nextCursor, limit: 61 };
+  t.mock.timers.tick(1499);
+  const third = await c.list(following);
+  assert.equal(third.models[0].id, rows[200].id);
+  assert.equal(reads, 2);
+  t.mock.timers.tick(2);
+  assert.deepEqual(await c.list(following), third);
+  assert.equal(reads, 3);
+  set(c, { models: [{ id: "replacement" }] });
+  rejected(await c.request("models.list", following), "stale_cursor");
+  assert.equal((await c.list({ provider: "local" })).models[0].id, "replacement");
 });
 
-test("an active model-page rebuild can yield to cancellation and a concurrent local save", async t => {
+test("a filtered catalog larger than the byte budget resumes across providers without gaps", async t => {
+  const label = "Équipe 共同模型";
+  const rows = Array.from({ length: 3200 }, (_, i) => ({
+    id: "item-" + String(i).padStart(4, "0"), name: i === 0 ? "Alternate" : label, reasoning: true, input: ["text"],
+  }));
+  const c = fixture(t, { installed: { beta: [{ id: rows[0].id, name: label }, { id: "stock", name: label }] } });
+  const names = ["alpha", "beta", "gamma"];
+  const providers = Object.fromEntries(names.toReversed().map(id => [id, { models: rows.toReversed() }]));
+  write(c.models, { providers });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const open = fs.openSync;
+  let reads = 0;
+  t.mock.method(fs, "openSync", (file, ...args) => {
+    if (file === c.models) reads++;
+    return open(file, ...args);
+  });
+  const expected = names.flatMap(name => rows.slice(1).map(row => [name, row.id, true])
+    .concat(name === "beta" ? [[name, "stock", false]] : []));
+  const actual = [];
+  let cursor, revision, pageIndex = 0;
+  do {
+    const limit = pageIndex++ % 2 ? 100 : 77;
+    const page = await c.list({ query: "éQUIPE", limit, ...(cursor ? { cursor } : {}) });
+    revision ??= page.revision;
+    assert.equal(page.revision, revision);
+    assert.equal(page.total, expected.length);
+    assert.equal(page.models.length, Math.min(limit, expected.length - actual.length));
+    actual.push(...page.models.map(row => [row.provider, row.id, row.editable]));
+    assert.equal(!!page.nextCursor, actual.length < expected.length);
+    cursor = page.nextCursor;
+  } while (cursor);
+  assert.deepEqual(actual, expected);
+  assert.equal(reads, 3, "one initial read and two bounded ranges");
+  assert.equal((await c.providers()).total, names.length);
+  assert.equal(reads, 3);
+});
+
+for (const count of [1300, 4300]) test(`an active model-page rebuild yields to cancellation and local saves (${count} rows)`, async t => {
   const c = fixture(t);
-  const rows = Array.from({ length: 1300 }, (_, i) => ({ id: "model-" + String(i).padStart(4, "0") }));
+  const rows = Array.from({ length: count }, (_, i) => ({ id: "model-" + String(i).padStart(4, "0") }));
   set(c, { models: rows });
   const first = await c.list({ limit: 1 });
   const next = { limit: 1, cursor: first.nextCursor };
