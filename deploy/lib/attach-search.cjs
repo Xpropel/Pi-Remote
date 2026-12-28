@@ -4,7 +4,7 @@
 // of visible *identities*. Only an acknowledged local file and its current
 // authorization can supply content, never a client or relay-provided path.
 const { setImmediate: yieldTurn } = require("node:timers/promises");
-const { requestId, isContentInput, isContentHits, contentPage, originalSearchOffsets } = require("./contract.generated.mjs");
+const { requestId, isContentInput, isContentHits, contentPage, originalSearchOffsets, readContentSearch } = require("./contract.generated.mjs");
 const { PROTOCOL } = require("./attach-env.cjs");
 const { openAckJson, sealAckText } = require("./attach-launch.cjs");
 const { validId, contentMode, schedule, authorized } = require("./attach-library.cjs");
@@ -17,49 +17,63 @@ const SMALL = 64 * 1024;
 const JOIN_WINDOW_MS = 100;
 const BUDGET_MS = 8000;
 
+/**
+ * @import { ContentSearch, ContentHit, ContentPage, CatalogPage } from "./contract.generated.mjs"
+ * @import { Report, Visit, Source, ScanOptions } from "./attach-rows.cjs"
+ * @typedef {ContentSearch["files"][number]} Candidate
+ * @typedef {Source & {id: string, project: string, row: CatalogPage["sessions"][number]}} Session
+ * @typedef {{socket: unknown, controller: AbortController, offered: ReadonlySet<string>}} Read
+ * @typedef {Omit<import("../attach.cjs").AttachController, "contentReads" | "publishedSessions" | "manifestBatch"> & {
+ *   contentReads: Map<string, Read>, publishedSessions: ReadonlyMap<string, Session>,
+ *   manifestBatch: {pageBytes: number} | null
+ * }} Controller
+ * @typedef {ReturnType<typeof history.forRecords> & {allowed?: ReadonlyMap<string, string>}} Scope
+ * @typedef {ReturnType<typeof contentMode>} Mode
+ * @typedef {ScanOptions & {signal: AbortSignal, deadline: number, maxBytes: number}} Options
+ * @typedef {{visit: Visit, stop: number}} Matcher
+ * @typedef {{socket: unknown, batch: Controller["manifestBatch"], selection: ReturnType<typeof history.selection>,
+ *   abort: AbortController, readers: Set<Matcher>, deadline: number, pending: Promise<Report>}} Shared
+ * @typedef {{bytes: number, skipped?: boolean, partial?: boolean, hit?: ContentHit | null}} Scan
+ * @typedef {Scan & {file: Candidate}} Outcome
+ * @typedef {{ok: true, data: ContentPage} | {ok: false, code: string}} Result
+ */
+
 class SearchError extends Error {
+  /** @param {string} code */
   constructor(code) {
     super(code);
     this.code = code;
   }
 }
 
-function queryOk(frame, query) {
-  return isContentInput({ deviceId: frame.deviceId, limit: frame.limit, query });
-}
-
-function validate(frame) {
-  if (Object.keys(frame).length !== 6 || !Number.isSafeInteger(frame.limit) || !queryOk(frame, frame.query) ||
-      !Array.isArray(frame.files) || frame.files.length > limits.bodySearchFilesMax) return false;
-  const seen = new Set();
-  for (const file of frame.files) {
-    if (!file || typeof file !== "object" || Object.keys(file).length !== 3 ||
-        !validId(file.id) || seen.has(file.id) || !Number.isSafeInteger(file.clearedAt) || file.clearedAt < 0 ||
-        typeof file.fileRevision !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(file.fileRevision)) return false;
-    seen.add(file.id);
-  }
-  return true;
+/** @param {unknown} value @returns {value is Record<string, unknown>} */
+function object(value) {
+  return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
 // Match the ACK envelope used by session previews. A typed payload,
 // device and fresh viewer binding prevent accepting another kind of sealed
 // text as a search or using a prior response for a later query.
+/** @param {ContentSearch} frame @param {Mode} mode @returns {{text: string, binding?: string}} */
 function openQuery(frame, mode) {
   if (typeof frame.query === "string") {
     if (mode.tag !== "plain") throw new SearchError("crypto_required");
     return { text: frame.query };
   }
   if (!mode.key) throw new SearchError("crypto_required");
+  /** @type {unknown} */
   let query;
   try {
     query = openAckJson(mode.key, frame.query.ct);
   } catch { throw new SearchError("key_mismatch"); }
-  if (query?.type !== "search.query" || Object.keys(query).length !== 4 ||
-      query.deviceId !== frame.deviceId || typeof query.text !== "string" || !queryOk(frame, query.text) ||
+  if (!object(query) || query.type !== "search.query" || Object.keys(query).length !== 4 ||
+      query.deviceId !== frame.deviceId || typeof query.text !== "string" ||
+      !isContentInput({ deviceId: frame.deviceId, limit: frame.limit, query: query.text }) ||
       typeof query.binding !== "string" || !/^[0-9a-f]{32}$/.test(query.binding)) throw new SearchError("bad_args");
-  return query;
+  return { binding: query.binding, text: query.text };
 }
 
+/** @param {string} text @param {number} start @param {number} length */
 function clip(text, start, length) {
   // Drop a clipped leading character without reducing space at the end
   // of a full-width match.
@@ -69,8 +83,9 @@ function clip(text, start, length) {
   return text.slice(start, end);
 }
 
+/** @param {unknown} message */
 function visibleText(message) {
-  if (message?.role !== "user" && message?.role !== "assistant") return "";
+  if (!object(message) || (message.role !== "user" && message.role !== "assistant")) return "";
   if (typeof message.content === "string") return message.content;
   if (!Array.isArray(message.content)) return "";
   let text = "";
@@ -82,40 +97,58 @@ function visibleText(message) {
   return text;
 }
 
+/** @param {Controller} ctl @param {Candidate} file @param {Scope | null} scope @param {Mode} mode */
 function resolve(ctl, file, scope, mode) {
-  const { record } = authorized(ctl, scope, file.id, file.fileRevision, mode);
+  const found = authorized(ctl, scope, file.id, file.fileRevision, mode);
+  if (!("record" in found)) return null;
+  /** @type {Session} */
+  const record = found.record;
   if (!record?.row.cwd || record.row.cwd.length > 4096 || !record.row.path || record.row.path.length > 4096) return null;
   return record;
 }
 
-// Two viewers may be searching the same attachment-heavy histories.
+// Two viewers may be searching the same histories.
 // Only join a pending read before its first row. Each matcher keeps
 // its own stop position, snippets, cancellation and response binding.
+/** @type {WeakMap<Session, Shared>} */
 const opening = new WeakMap();
 
+// The frame validator already collected each offered identity. Do not
+// create a shared read or another abort controller for disjoint searches.
+/** @param {Controller} ctl @param {string} id @param {AbortSignal} signal */
+function overlaps(ctl, id, signal) {
+  for (const other of ctl.contentReads.values()) {
+    if (other.controller.signal !== signal && other.offered.has(id)) return true;
+  }
+  return false;
+}
+
+/** @param {Controller} ctl @param {Session} record @param {Options} options @param {Visit} visit */
 async function readRows(ctl, record, options, visit) {
   const size = record.row.sizeBytes;
-  if (ctl.contentReads.size < 2 || size <= SMALL || size > limits.bodySearchLineMaxBytes ||
-      size > options.maxBytes) return scanRows(record, options, visit);
+  if (ctl.contentReads.size < 2 || size > limits.bodySearchLineMaxBytes ||
+      size > options.maxBytes || !overlaps(ctl, record.id, options.signal)) return scanRows(record, options, visit);
   const selection = history.selection(ctl);
   let shared = opening.get(record);
   if (!shared || shared.socket !== ctl.ws || shared.batch !== ctl.manifestBatch || shared.selection !== selection ||
       shared.abort.signal.aborted || shared.deadline > options.deadline || options.deadline - shared.deadline > JOIN_WINDOW_MS) {
-    shared = { socket: ctl.ws, batch: ctl.manifestBatch, selection, abort: new AbortController(),
-      deadline: options.deadline, readers: new Set() };
-    opening.set(record, shared);
-    const leave = () => { if (opening.get(record) === shared) opening.delete(record); };
+    const abort = new AbortController();
+    /** @type {Set<Matcher>} */
+    const readers = new Set();
+    const leave = () => { if (opening.get(record)?.readers === readers) opening.delete(record); };
     let first = true;
-    shared.pending = scanRows(record, { ...options, signal: shared.abort.signal }, (row, bytes) => {
+    const pending = scanRows(record, { ...options, signal: abort.signal }, (row, bytes) => {
       if (first) { first = false; leave(); }
       let more = false;
-      for (const reader of shared.readers) {
+      for (const reader of readers) {
         if (reader.stop) continue;
-        if (reader.visit(row) === false) reader.stop = bytes;
+        if (reader.visit(row, bytes) === false) reader.stop = bytes;
         else more = true;
       }
       return more;
     }).finally(leave);
+    shared = { socket: ctl.ws, batch: ctl.manifestBatch, selection, abort, readers, pending, deadline: options.deadline };
+    opening.set(record, shared);
   }
   const reader = { visit, stop: 0 };
   shared.readers.add(reader);
@@ -137,23 +170,29 @@ async function readRows(ctl, record, options, visit) {
   }
 }
 
+/**
+ * @param {Controller} ctl @param {Session} record @param {Candidate} file
+ * @param {string} needle @param {Scope | null} scope @param {Options} options @returns {Promise<Scan>}
+ */
 async function scanOne(ctl, record, file, needle, scope, options) {
   const { row } = record;
+  /** @type {ContentHit["snippets"]} */
   const snippets = [];
   let matchCount = 0, header = false, invalid = false, partial = false;
   const report = await readRows(ctl, record, options, entry => {
     if (!header) {
-      if (entry?.type !== "session" || entry.id !== row.id) return false;
+      if (!object(entry) || entry.type !== "session" || entry.id !== row.id) return false;
       // A project-scoped catalog publishes the pinned workspace spelling.
       // Accept a different spelling only through the same header and
       // source checks that admitted the file to that exact project.
-      if (entry.cwd !== row.cwd && (scope.allowed?.get(record.project) !== row.cwd ||
+      if (entry.cwd !== row.cwd && (!scope || scope.allowed?.get(record.project) !== row.cwd ||
           history.headerProject(record.file, scope, entry) !== record.project)) return false;
       header = true;
       return;
     }
-    if (entry?.type === "session") { invalid = true; return false; }
-    if (entry?.type !== "message") return;
+    if (!object(entry)) return;
+    if (entry.type === "session") { invalid = true; return false; }
+    if (entry.type !== "message") return;
     let text = visibleText(entry.message);
     if (text.length > limits.bodySearchEntryTextMax) {
       text = clip(text, 0, limits.bodySearchEntryTextMax);
@@ -171,7 +210,7 @@ async function scanOne(ctl, record, file, needle, scope, options) {
       const end = offset(at + needle.length, true);
       const before = Math.max(0, Math.min(60, limits.bodySearchSnippetChars - (end - start)));
       const excerpt = clip(text, Math.max(0, start - before), limits.bodySearchSnippetChars).trim();
-      if (excerpt) snippets.push({ text: excerpt, ...(validId(entry.id) && { entryId: entry.id }) });
+      if (excerpt) snippets.push({ text: excerpt, ...(typeof entry.id === "string" && validId(entry.id) && { entryId: entry.id }) });
     }
     if (matchCount === limits.bodySearchMatchesPerSession) return false;
   });
@@ -183,16 +222,19 @@ async function scanOne(ctl, record, file, needle, scope, options) {
   return { bytes: report.bytes, partial: partial || report.partial, hit };
 }
 
+/** @param {Controller} ctl @param {ContentSearch} frame @param {AbortSignal} signal @returns {Promise<ContentPage>} */
 async function run(ctl, frame, signal) {
   const mode = contentMode(ctl);
   const { text, binding } = openQuery(frame, mode);
   const needle = text.replace(/\s+/g, " ").toLowerCase();
   const deadline = performance.now() + Math.min(BUDGET_MS, limits.bodySearchDeadlineMs);
+  /** @type {Outcome[]} */
   const checked = [];
   let remaining = limits.bodySearchBytesMax;
   let payload = Math.min(524288, ctl.manifestBatch?.pageBytes || 524288);
   if (mode.key) payload = Math.floor(payload * 0.75);
   payload -= 512;
+  /** @param {Candidate[]} files */
   const scopeFor = files => files.length ? history.forRecords(ctl,
     files.map(file => ctl.publishedSessions.get(file.id))) : null;
   const scope = scopeFor(frame.files);
@@ -202,6 +244,7 @@ async function run(ctl, frame, signal) {
   page: while (index < frame.files.length && hits < frame.limit) {
     signal.throwIfAborted();
     if (checked.length && (remaining <= 0 || performance.now() >= deadline)) break;
+    /** @type {(Outcome | Promise<Outcome>)[]} */
     const batch = [];
     let budget = remaining;
     do {
@@ -255,6 +298,7 @@ async function run(ctl, frame, signal) {
   }
   if (skippedFiles) schedule(ctl);
   if (!isContentHits(hitsOut)) throw new SearchError("internal");
+  /** @type {ContentPage["results"]} */
   const results = mode.key ? {
     enc: 1, ct: sealAckText(mode.key, JSON.stringify({
       type: "search.results", deviceId: frame.deviceId, binding, results: hitsOut,
@@ -265,6 +309,7 @@ async function run(ctl, frame, signal) {
   return data;
 }
 
+/** @param {Controller} ctl @param {{deviceId: string, requestId: string}} [frame] */
 function cancel(ctl, frame) {
   if (frame && frame.deviceId !== ctl.deviceId) return;
   for (const [id, read] of ctl.contentReads) {
@@ -274,15 +319,20 @@ function cancel(ctl, frame) {
   }
 }
 
-async function search(ctl, frame) {
-  const id = frame.requestId;
+/** @param {Controller} ctl @param {unknown} input */
+async function search(ctl, input) {
+  if (!object(input)) return;
+  const id = input.requestId;
   const { deviceId } = ctl;
-  if (!ctl.authed || frame.deviceId !== deviceId || !requestId.is(id)) return;
+  if (!ctl.authed || input.deviceId !== deviceId || !requestId.is(id)) return;
+  /** @param {Result} status */
   const reply = status => ctl.send({ type: "content_result", deviceId, requestId: id, ...status });
   if (ctl.contentReads.has(id)) return;
-  if (!validate(frame)) { reply({ ok: false, code: "bad_args" }); return; }
+  const decoded = readContentSearch(input);
+  if (!decoded) { reply({ ok: false, code: "bad_args" }); return; }
+  const { frame, offered } = decoded;
   if (ctl.contentReads.size >= MAX_ACTIVE) { reply({ ok: false, code: "busy" }); return; }
-  const read = { socket: ctl.ws, controller: new AbortController() };
+  const read = { socket: ctl.ws, controller: new AbortController(), offered };
   ctl.contentReads.set(id, read);
   const current = () => ctl.authed && !ctl.closing && ctl.ws === read.socket && ctl.contentReads.get(id) === read;
   try {

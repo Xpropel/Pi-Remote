@@ -602,11 +602,29 @@ const contentStats = {
   results: oneOf(contentHits, sealedHits),
 }
 export const contentPage = named("ContentPage", object(contentStats))
-const contentInput = named("ContentInput", object({
+
+const inputFields = {
   deviceId: sessionId, query: oneOf(contentText, sealedQuery), limit: integer(1, DATA_LIMITS.bodySearchResultsMax),
-}))
+}
+const contentInput = named("ContentInput", object(inputFields))
 
 export const isContentInput = contentInput.is
+const contentSearch = named("ContentSearch", object({
+  type: literal("content_search"), requestId, ...inputFields,
+  files: list(object({ id: sessionId, fileRevision, clearedAt: count }), DATA_LIMITS.bodySearchFilesMax),
+}))
+
+// IDs, not versions, identify a candidate on this page. Keep the set
+// from the uniqueness check to identify overlapping reads on the host.
+export function readContentSearch(frame         ) {
+  if (!contentSearch.is(frame)) return null
+  const offered = new Set        ()
+  for (const file of frame.files) {
+    if (offered.has(file.id)) return null
+    offered.add(file.id)
+  }
+  return { frame, offered }
+}
 const sessionContent = {
   params: named("ContentQuery", object({
     deviceId: sessionId, accessRevision, query: oneOf(contentText, sealedQuery),

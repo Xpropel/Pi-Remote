@@ -248,6 +248,25 @@ test("a live approval edit carries the exact reviewed policy revision and return
   }
 })
 
+test("all three search readers decode the offered session files once in the same order", () => {
+  const files = Array.from({ length: 200 }, (_, i) => ({ id: "paper-" + i, fileRevision: "revision-" + i, clearedAt: i }))
+  const frame = { type: "content_search", requestId: "request", deviceId, query: "hello", limit: 20, files }
+  const { ContentSearch } = JSON.parse(readFileSync(new URL("../protocol/personal-v5.schema.json", import.meta.url))).$defs
+  assert.equal(ContentSearch.properties.files.maxItems, 200)
+  for (const api of implementations) {
+    const decoded = api.readContentSearch(frame)
+    assert.ok(decoded)
+    assert.equal(decoded.frame, frame)
+    assert.deepEqual([...decoded.offered], files.map(file => file.id))
+    assert.equal(api.readContentSearch({ ...frame, files: [] }).offered.size, 0)
+    for (const patch of [
+      { requestId: "" }, { type: "session_file" }, { files: [...files, { ...files[0], id: "last" }] },
+      { files: [files[0], { ...files[0], fileRevision: "newer" }] },
+      { files: [{ ...files[0], clearedAt: -1 }] }, { files: [{ ...files[0], path: "/other" }] },
+    ]) assert.equal(api.readContentSearch({ ...frame, ...patch }), null)
+  }
+})
+
 test("multiline search excludes NUL everywhere in the input, wire query and published schema", () => {
   const { ContentQuery, ContentInput } = JSON.parse(readFileSync(new URL("../protocol/personal-v5.schema.json", import.meta.url))).$defs
   const patterns = [ContentQuery, ContentInput].map(shape => new RegExp(shape.properties.query.anyOf[0].pattern, "u"))

@@ -31,6 +31,8 @@ const IGNORE_REL = new Set([
 const STRICT = new Set([
   "deploy/team.cjs",
   "deploy/setup-runtime.cjs",
+  "deploy/lib/attach-rows.cjs",
+  "deploy/lib/attach-search.cjs",
   "deploy/lib/diagnostic-text.cjs",
   "deploy/lib/personal-data.cjs",
   "deploy/lib/personal-runtime.cjs",

@@ -24,7 +24,7 @@ const source = fs.readFileSync(path.join(__dirname, "personal.mts"), "utf8").rep
 const banner = "// Generated from protocol/personal.mts and v5.json by protocol/build-data.cjs.\n";
 const generated = banner + source;
 // Preserve narrowing from the canonical predicates for checkJs callers.
-// This declaration is for development only. The relay still runs standalone.
+// This declaration is for development only. Both deployments still run standalone.
 const declaration = banner + 'export * from "../../protocol/personal.mjs"\n' +
   Object.entries(lists).map(([name, values]) =>
     "export declare const " + name + ": readonly " + JSON.stringify(values) + "\n"
@@ -38,6 +38,7 @@ const files = new Map([
   ["../relay/api/contract.mjs", runtime],
   ["../relay/api/contract.d.mts", declaration],
   ["../deploy/lib/contract.generated.mjs", runtime],
+  ["../deploy/lib/contract.generated.d.mts", declaration],
   ["../ui/src/relay/data/contract.generated.ts", generated],
   ["personal-v" + DATA_PROTOCOL + ".schema.json", JSON.stringify(dataSchema(), null, 2) + "\n"],
 ]);

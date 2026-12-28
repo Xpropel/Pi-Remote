@@ -10,11 +10,22 @@ const PARTIAL_DATA_KEY = /"data"\s*(?::\s*)?$|"(?:d|da|dat|data)?$/;
 
 const { sessionFileStamp: version } = require("./read-file.cjs");
 
+/**
+ * @import { BigIntStats } from "node:fs"
+ * @typedef {{file: string, stamp: string}} Source
+ * @typedef {{signal?: AbortSignal, deadline?: number, maxBytes?: number, maxLineBytes: number,
+ *   skipImageData?: boolean, fullLineLimit?: boolean, workerRead?: boolean}} ScanOptions
+ * @typedef {(row: unknown, bytes: number) => boolean | void} Visit
+ * @typedef {{bytes: number, partial: boolean, invalid: number, discarded: number}} Report
+ */
+
+/** @param {string} file */
 function stamp(file) {
   const st = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
   return st ? version(st) : null;
 }
 
+/** @param {Source} record @param {ScanOptions} options @param {Visit} visit @returns {Promise<Report>} */
 async function scanRows(record, options, visit) {
   const { signal, deadline = Infinity, maxBytes = Infinity, maxLineBytes, skipImageData = false } = options;
   signal?.throwIfAborted();
@@ -26,17 +37,20 @@ async function scanRows(record, options, visit) {
   const input = direct ? fs.openSync(file, flags) : await fs.promises.open(file, flags);
   try {
     signal?.throwIfAborted();
+    /** @param {BigIntStats} st */
     const inspect = st => {
       if (st.nlink !== 1n || version(st) !== expected) throw new Error("Session changed");
       return Number(st.size);
     };
-    const stat = () => direct ? fs.fstatSync(input, { bigint: true }) : input.stat({ bigint: true });
+    const stat = () => typeof input === "number" ? fs.fstatSync(input, { bigint: true }) : input.stat({ bigint: true });
     const size = inspect(await stat());
     const end = Math.min(size, maxBytes);
+    /** @type {Buffer[]} */
     const parts = [];
     let bytes = 0, length = 0, invalid = 0, discarded = 0, span = 0;
     let firstLine = true, tooLong = false, image = false, imagePrefix = "", stop = false;
     let slice = performance.now() + 5;
+    /** @param {Buffer} part @param {boolean} final */
     function feed(part, final) {
       // Search still treats the original on-disk length as the line
       // budget. Ignoring unneeded image data cannot expand that limit.
@@ -83,7 +97,7 @@ async function scanRows(record, options, visit) {
     while (!stop && bytes < end && performance.now() < deadline) {
       signal?.throwIfAborted();
       const chunk = Buffer.allocUnsafe(Math.min(CHUNK, end - bytes));
-      const bytesRead = direct ? fs.readSync(input, chunk, 0, chunk.length, bytes) :
+      const bytesRead = typeof input === "number" ? fs.readSync(input, chunk, 0, chunk.length, bytes) :
         (await input.read(chunk, 0, chunk.length, bytes)).bytesRead;
       if (!bytesRead) throw new Error("Short session read");
       signal?.throwIfAborted();
@@ -111,7 +125,7 @@ async function scanRows(record, options, visit) {
     if (stamp(file) !== expected) throw new Error("Session replaced");
     return { bytes, invalid, discarded, partial: stop || bytes < size || discarded > 0 || invalid > 0 };
   } finally {
-    if (direct) fs.closeSync(input);
+    if (typeof input === "number") fs.closeSync(input);
     else await input.close();
   }
 }

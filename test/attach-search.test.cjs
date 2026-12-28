@@ -387,6 +387,66 @@ test("attachment-heavy rows use the original byte limit and preserve visible Uni
   assert.deepEqual(results.get("large"), [{ entryId: "later", text: "蓝莓笔记 on the next line" }]);
 });
 
+test("concurrent searches open small common histories once with independent order, matches and cursors", async t => {
+  const { ctl, write, search, candidates } = fixture(t);
+  for (let i = 0; i < 12; i++) write("pair-" + String(i).padStart(2, "0"), [
+    message("head", i === 0 ? "amber" : "other"),
+    message("end", i === 11 ? "sapphire" : "other"),
+  ]);
+  await ctl.publishLibrary();
+  const files = candidates().sort((a, b) => a.id.localeCompare(b.id));
+  const opens = [];
+  const openFile = fs.promises.open;
+  t.mock.method(fs.promises, "open", (name, ...args) => {
+    opens.push(path.basename(name));
+    return openFile(name, ...args);
+  });
+  const [first, other] = await Promise.all([
+    search("amber", { files, limit: 1 }),
+    search("sapphire", { files }),
+  ]);
+  assert.equal(first.data.scannedFiles, 1);
+  assert.equal(other.data.scannedFiles, files.length);
+  assert.deepEqual(first.data.results.map(hit => hit.id), ["pair-00"]);
+  assert.deepEqual(other.data.results.map(hit => hit.id), ["pair-11"]);
+  assert.equal(opens.length, 12, "the first candidate overlapped");
+  assert.equal(ctl.contentReads.size, 0);
+
+  opens.length = 0;
+  const both = await Promise.all(["amber", "sapphire"].map(term => search(term, { files })));
+  for (const result of both) assert.equal(result.data.scannedFiles, files.length);
+  assert.equal(opens.length, 12, "matching windows read each small file once");
+  assert.equal(new Set(opens).size, 12);
+  await search("amber", { files });
+  assert.equal(opens.length, 24, "a later query must reopen all current files");
+});
+
+test("cancelling one small-file page during its first read does not cancel the second", async t => {
+  const { ctl, write, request, frames, candidates } = fixture(t);
+  for (let i = 0; i < 9; i++) write("file-" + i, [message("line", "two separate words")]);
+  await ctl.publishLibrary();
+  const cancel = request("separate", { files: candidates() });
+  const keep = request("words", { files: candidates() });
+  const openFile = fs.promises.open;
+  let opens = 0, closes = 0;
+  t.mock.method(fs.promises, "open", async (name, ...args) => {
+    const first = ++opens === 1;
+    const handle = await openFile(name, ...args);
+    const close = handle.close.bind(handle);
+    handle.close = async () => { closes++; await close(); };
+    if (first) ctl.handleMessage({ type: "content_cancel", deviceId: ctl.deviceId, requestId: cancel.requestId });
+    return handle;
+  });
+  await Promise.all([ctl.handleMessage(cancel), ctl.handleMessage(keep)]);
+  assert.equal(opens, 9);
+  assert.equal(closes, opens);
+  assert.equal(ctl.contentReads.size, 0);
+  const results = frames.filter(frame => frame.type === "content_result");
+  assert.equal(results.length, 1);
+  assert.equal(results[0].requestId, keep.requestId);
+  assert.equal(results[0].data.results.length, 9);
+});
+
 test("overlapping sealed searches share the attachment read and keep their own stop positions and bindings", async t => {
   const { ctl, write, search, frames } = fixture(t);
   const key = crypto.randomBytes(32);
