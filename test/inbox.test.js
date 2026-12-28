@@ -455,6 +455,7 @@ test("a parseable but partial inbox is not replaced by a new live event. A repai
     data => data.entries.push({ ...data.entries[0] }),
     data => { data.entries[0].accountId = "another"; },
     data => { data.tombs = []; },
+    data => { data.tombs[data.entries[0].key] = { goneAt: Date.now(), goneReason: "dismissed" }; },
     data => { data.tombs["bad"] = { goneAt: "unknown" }; },
   ]) {
     const broken = JSON.parse(clean);
@@ -472,4 +473,112 @@ test("a parseable but partial inbox is not replaced by a new live event. A repai
     assert.equal(recovered.snapshot().length, 2);
     assert.equal(recovered.retryWrites(), false);
   }
+});
+
+test("replacing a turn publishes one complete disk state and listeners never see an empty interval", t => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const ledger = store(dir);
+  const prior = turnEntry(), next = turnEntry({ key: "turn:room-1:3000", at: 3000, kind: "error" });
+  ledger.replaceRoomTurn(prior, prior.at);
+  ledger.drainChangesByAccount();
+  const file = inboxFile(dir);
+  const read = () => JSON.parse(fs.readFileSync(file, "utf8"));
+  const states = [], events = [];
+  const rename = fs.renameSync;
+  const hook = t.mock.method(fs, "renameSync", (source, target) => {
+    if (target === file && states.length) throw Object.assign(Error("second write unavailable"), { code: "EIO" });
+    rename(source, target);
+    if (target === file) states.push(read().entries.map(item => item.key));
+  });
+  ledger.onTransition(event => events.push([event.type, event.entry.key, ledger.snapshot().map(row => row.key)]));
+  const updated = ledger.replaceRoomTurn(next, next.at);
+  hook.mock.restore();
+  assert.deepEqual(states, [[next.key]]);
+  assert.equal(ledger.saved(ACCT), true);
+  assert.deepEqual(events, [["removed", prior.key, [next.key]], ["created", next.key, [next.key]]]);
+  const delta = ledger.drainChangesByAccount().get(ACCT);
+  assert.deepEqual(delta.removed, [prior.key]);
+  assert.equal(delta.upserts[0].receiptId, updated.entry.receiptId);
+  assert.equal(read().tombs[prior.key].goneReason, "resolved");
+  const reopened = store(dir);
+  reopened.prime(ACCT);
+  assert.deepEqual(reopened.snapshot(), ledger.snapshot());
+  assert.equal(ledger.replaceRoomTurn(next, next.at), null);
+  assert.equal(ledger.drainChangesByAccount(), null);
+});
+
+test("a failed turn replacement keeps the last saved reminder until retry without repeating notifications", t => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const ledger = store(dir);
+  ledger.replaceRoomTurn(turnEntry());
+  const before = ledger.snapshot(), file = inboxFile(dir);
+  const rename = fs.renameSync;
+  const fail = t.mock.method(fs, "renameSync", (source, target) => {
+    if (target === file) throw Object.assign(Error("no space"), { code: "ENOSPC" });
+    rename(source, target);
+  });
+  const updates = [];
+  ledger.onTransition(event => updates.push(event.type));
+  ledger.replaceRoomTurn(turnEntry({ key: "turn:latest", at: Date.now() }));
+  fail.mock.restore();
+  assert.equal(ledger.saved(ACCT), false);
+  const previous = store(dir);
+  previous.prime(ACCT);
+  assert.deepEqual(previous.snapshot(), before);
+  const current = ledger.snapshot();
+  assert.equal(current[0].key, "turn:latest");
+  ledger.retryWrites();
+  assert.equal(ledger.saved(ACCT), true);
+  const next = store(dir);
+  next.prime(ACCT);
+  assert.deepEqual(next.snapshot(), current);
+  assert.deepEqual(updates, ["removed", "created"]);
+});
+
+test("clearing or expiring a room with many reminders writes the ledger once per affected account", t => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const seed = store(dir);
+  const roomId = "room-1";
+  for (let i = 0; i < 12; i++) {
+    seed.upsert(turnEntry({ key: "turn:" + i }));
+    seed.upsert(dialogEntry({ key: "dialog:" + i }));
+    seed.upsert(dialogEntry({ key: "dialog:extra-" + i, accountId: "secondary" }));
+  }
+  seed.upsert(turnEntry({ key: "turn:other", roomId: "other" }));
+  const ledger = store(dir);
+  ledger.prime(ACCT);
+  ledger.prime("secondary");
+  const writes = t.mock.method(ledger, "_persist");
+  const changes = [];
+  ledger.onTransition(event => changes.push(event));
+  assert.equal(ledger.clearRoomTurns(ACCT, roomId), 12);
+  assert.equal(writes.mock.callCount(), 1);
+  assert.equal(ledger.sweepRestored(roomId), 24);
+  assert.equal(writes.mock.callCount(), 3);
+  assert.equal(changes.length, 36);
+  assert.ok(changes.slice(0, 12).every(event => event.reason === "resolved"));
+  assert.ok(changes.slice(12).every(event => event.reason === "stale"));
+  assert.deepEqual(ledger.snapshot().map(row => row.key), ["turn:other"]);
+  assert.equal(ledger.sweepRestored(roomId), 0);
+  assert.equal(writes.mock.callCount(), 3);
+});
+
+test("a read during turn replacement cannot publish an already cleared notification", () => {
+  const ledger = new InboxStore(null);
+  const first = turnEntry();
+  const next = turnEntry({ key: "turn:next", at: 3000 });
+  ledger.replaceRoomTurn(first);
+  ledger.drainChanges();
+  const events = [];
+  ledger.onTransition(event => {
+    events.push([event.type, event.entry.key]);
+    if (event.type === "removed" && event.key === first.key) ledger.clearRoomTurns(ACCT, next.roomId);
+  });
+  ledger.replaceRoomTurn(next);
+  assert.deepEqual(ledger.snapshot(), []);
+  assert.deepEqual(events, [["removed", first.key], ["removed", next.key]]);
+  assert.deepEqual(ledger.drainChanges(), { upserts: [], removed: [first.key, next.key] });
 });
