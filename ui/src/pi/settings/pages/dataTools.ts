@@ -5,6 +5,7 @@
  * work, login records and other applications' caches are not. Keep exports
  * explicit and local. Never log their contents.
  */
+import { saveDownload } from "../../../platform/download.ts"
 import { SLASH_USAGE_EVENT, SLASH_USAGE_STORAGE_KEY } from "../../../chat/slashUsage.ts"
 import { DEFAULT_SETTINGS_PREFS, normalizeSettingsPrefs } from "../model.ts"
 import type { SettingsPrefs } from "../types.ts"
@@ -220,23 +221,8 @@ export function buildDataExport(input: DataExportInput): DataExportFile {
   }
 }
 
-/** Trigger browser download (explicit user action). Returns false when unavailable. */
-export function downloadTextFile(fileName: string, text: string, mime = "application/json"): boolean {
-  try {
-    if (typeof document === "undefined" || typeof URL === "undefined" || typeof Blob === "undefined") return false
-    const blob = new Blob([text], { type: `${mime};charset=utf-8` })
-    const url = URL.createObjectURL(blob)
-    const anchor = document.createElement("a")
-    anchor.href = url
-    anchor.download = fileName
-    anchor.rel = "noopener"
-    anchor.style.display = "none"
-    document.body.appendChild(anchor)
-    anchor.click()
-    anchor.remove()
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-    return true
-  } catch {
-    return false
-  }
+/** Hand the requested document to the platform once, during the click on web. */
+export async function downloadTextFile(fileName: string, text: string, mime = "application/json"): Promise<boolean> {
+  const result = await saveDownload({ name: fileName, data: text, encoding: "utf8", mimeType: mime })
+  return result.ok
 }

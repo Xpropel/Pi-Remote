@@ -58,6 +58,7 @@
     "test/deploy-scripts.test.js",
     "test/design-tokens.test.mjs",
     "test/devices.test.js",
+    "test/download-platform.test.mjs",
     "test/e2ee-shell-wire-parity.test.mjs",
     "test/extension-approval-gate-cluster.test.mjs",
     "test/extension-ask-gate.test.mjs",

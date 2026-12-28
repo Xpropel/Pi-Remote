@@ -1,6 +1,5 @@
 import { useLayoutEffect, useRef, useState, type ChangeEvent } from "react"
 import { t } from "../../../i18n/index.ts"
-import { isAndroidNative, isIosNative, nativeSaveFile, nativeShareFile } from "../../../platform/android.ts"
 import { CLIENT_VERSION } from "../../../relay/protocol.ts"
 import { useSettings } from "../useSettings.ts"
 import { settingsPrefsEqual } from "../model.ts"
@@ -9,7 +8,7 @@ import { SettingsActionBar, SettingsActionButton } from "../ui.tsx"
 import { MobileActionBar, MobileActionButton } from "../mobile/atoms.tsx"
 import {
   CACHE_HINT, MAX_IMPORT_BYTES, buildDataExport, cacheNotice, clearCacheStorage, downloadTextFile, parseSettingsImport,
-  type DataExportFile, type PortablePrefs,
+  type PortablePrefs,
 } from "./dataTools.ts"
 import { EXPORT_CHARS, branchForExport, indexForExport, preferenceChanges, transferTarget } from "./privacyData.ts"
 import "./privacy.css"
@@ -60,13 +59,6 @@ type ExportChoice = { settings: boolean; index: boolean; conversation: boolean }
 type Panel =
   | { kind: "export"; ticket: Ticket; include: ExportChoice }
   | { kind: "import"; ticket: Ticket; reviewed: SettingsPrefs; patch: PortablePrefs; omitted: boolean }
-
-async function saveFile(file: DataExportFile) {
-  const input = { name: file.fileName, data: file.text, mimeType: file.mime, encoding: "utf8" as const }
-  if (isAndroidNative()) return (await nativeSaveFile(input))?.saved === true
-  if (isIosNative()) return (await nativeShareFile(input)).ok
-  return downloadTextFile(file.fileName, file.text, file.mime)
-}
 
 /** One review, one destination and one submission. A completed request
  * cannot overtake cancellation, navigation or a new file picker. */
@@ -178,7 +170,7 @@ export function PrivacyActions() {
         prefs: include.settings ? prefs : undefined, sessions, sessionText, sessionTruncated, appVersion: CLIENT_VERSION,
       })
       if (!current(ticket)) return
-      const saved = await saveFile(file)
+      const saved = await downloadTextFile(file.fileName, file.text, file.mime)
       if (!current(ticket)) return
       if (!saved) return setError(t("Unable to download export file"))
       close()

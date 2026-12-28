@@ -83,7 +83,8 @@ export function useAboutDiagnostics(relay: Relay, relayVersion: string | null, n
         selectedDeviceId: deviceId,
         appVersion: CLIENT_VERSION,
       })
-      if (!downloadTextFile(file.fileName, file.text, file.mime)) throw new Error()
+      if (!await downloadTextFile(file.fileName, file.text, file.mime)) throw new Error()
+      if (current.current?.target !== target || current.current.relay.settingsSession?.current() === false) return
       setNotice({ target, text: hostDiag
         ? t("Diagnostic summary downloaded. Names, IDs and logs were omitted.")
         : t("Summary downloaded without computer details. Reconnect and export again for a full check.") })

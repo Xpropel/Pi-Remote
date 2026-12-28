@@ -137,9 +137,9 @@ export function MobileIdentitySection() {
         meta: { accountId: view?.accountId ?? undefined, viewerId: view?.viewerId ?? undefined },
       })
       const day = new Date(pkg.createdAt).toISOString().slice(0, 10)
-      const ok = downloadTextFile(`pi-remote-identity-backup-${day}.json`, serializeIdentityBackup(pkg))
+      const ok = await downloadTextFile(`pi-remote-identity-backup-${day}.json`, serializeIdentityBackup(pkg))
       if (!ok) {
-        setExportError(t("The browser blocked the download. Check your download settings and try again."))
+        setExportError(t("Unable to download export file"))
         return
       }
       await bridge.markBackedUp(pkg.createdAt, pkg.ackFp)
