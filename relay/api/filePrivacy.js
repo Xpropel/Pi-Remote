@@ -4,6 +4,8 @@ const { inspectPage, mayRead } = require("../store/searchPrivacy");
 const { FILE_READ_MS } = require("./contract.mjs");
 const { ReadFailure } = require("./replies");
 
+/** @typedef {Awaited<ReturnType<typeof inspectPage>>} Checks */
+
 // Probes retain only file identity and scan state. Sharing a probe must
 // never share the user query, host response or authority to read a file.
 const inspecting = new WeakMap();

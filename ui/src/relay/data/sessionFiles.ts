@@ -149,9 +149,10 @@ export class SessionFiles {
     try {
       const data = await this.client.mutate(op, params, access.current)
       if (data.deviceId !== ref.deviceId || data.sessionId !== ref.sessionId ||
-          (op !== "sessions.rename" && data.fileRevision !== ref.fileRevision) ||
+          (op === "sessions.rename" ? data.fileRevision === ref.fileRevision : data.fileRevision !== ref.fileRevision) ||
           ("name" in params && (!("name" in data) || data.name !== params.name)) ||
-          ("session" in data && data.session.id === ref.sessionId) ||
+          ("session" in data && (data.session.id === ref.sessionId || !data.session.parentSession ||
+            data.session.path === data.session.parentSession)) ||
           ("requireTrash" in params && params.requireTrash && (!("method" in data) || data.method !== "trash"))) throw resultUnknown()
       return data
     } catch (error) {

@@ -128,6 +128,20 @@ test("one operation per file, one receipt per mutation and no target hints leave
   assert.deepEqual(refreshes, [])
 })
 
+test("an unchanged rename revision or a branch without a distinct parent cannot complete a file action", async t => {
+  const { files, messages, ok, refreshes } = rig(t)
+  const rename = files.rename(target, "Edited")
+  ok({ ...identity, name: "Edited" })
+  await assert.rejects(rename, { code: "result_unknown" })
+  for (const parentSession of [null, branch.path]) {
+    const fork = files.fork(target)
+    ok({ ...identity, session: { ...branch, parentSession } })
+    await assert.rejects(fork, { code: "result_unknown" })
+  }
+  assert.equal(messages.length, 3)
+  assert.deepEqual(refreshes, Array(3).fill(row.deviceId))
+})
+
 test("a late signature after a device change cannot dispatch a pending action", async t => {
   let current = true, release
   const { files, messages } = rig(t, { current: () => current }, frame => new Promise(resolve => { release = () => resolve(frame) }))

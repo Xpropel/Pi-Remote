@@ -3,12 +3,25 @@ const { FILE_READ_MS, isSessionFileData, isSessionFileFrame, isRoomSwitch } = re
 const { ReadFailure } = require("./replies");
 const { contentGrant } = require("./settings");
 const { validCiphertext } = require("../protectedPayload");
-const { normPath } = require("../devices");
+const { normPath } = require("../devicePaths");
 const { inspectFile, checkPlaintext, selectionKey } = require("./filePrivacy");
+
+/**
+ * @import { MutationFrame, QueryFrame, SessionFileData, SessionFileOp, SessionFileTarget } from "./contract.mjs"
+ * @import { Services, Reader, Viewer } from "./queries"
+ * @import { Connected, Sink } from "./host"
+ * @import { Checks } from "./filePrivacy"
+ * @import { LiveSession } from "../catalogRows"
+ * @typedef {Pick<Services, "rooms" | "index"> & {accountId: string}} Catalog
+ * @typedef {Catalog & Pick<Services, "host" | "store" | "config" | "operations">} Scope
+ * @typedef {MutationFrame<"sessions.delete" | "sessions.rename" | "sessions.fork">} Edit
+ * @typedef {SessionFileData<Edit["op"]>} Receipt
+ */
 
 // Require the exact visible file version that was selected. Neither a
 // path supplied by the viewer nor a similarly named live room can select
 // another file. The computer repeats the check against its own open file.
+/** @param {Catalog} scope @param {Omit<SessionFileTarget, "accessRevision">} target @returns {LiveSession} */
 function selected(scope, target) {
   const { rooms, index, accountId } = scope;
   const { deviceId, sessionId, fileRevision, clearedAt } = target;
@@ -25,6 +38,10 @@ function selected(scope, target) {
 // Changing a live Pi session must use a verified catalog entry, just
 // like an offline file action. The viewer never gets to choose which
 // local path the extension opens, even with a known session id.
+/**
+ * @param {Pick<Services, "rooms" | "index"> & {devices: ReadonlyMap<string, {fileWrites?: ReadonlySet<string>}>}} services
+ * @param {{accountId: string, deviceId?: string}} room @param {unknown} input
+ */
 function roomSwitch({ rooms, index, devices }, room, input) {
   const { deviceId, accountId } = room;
   if (!isRoomSwitch(input)) return { code: "bad_args" };
@@ -43,10 +60,19 @@ function roomSwitch({ rooms, index, devices }, room, input) {
   }
 }
 
+/**
+ * @template {SessionFileOp} O
+ * @param {O} op @param {SessionFileTarget} params @param {unknown} data
+ * @returns {data is SessionFileData<O>}
+ */
 function sameReply(op, params, data) {
   return isSessionFileData(op, data) && params.deviceId === data.deviceId && params.sessionId === data.sessionId;
 }
 
+/**
+ * @param {Scope} scope @param {Viewer} socket
+ * @param {QueryFrame<"sessions.export">} frame @param {Reader} reader
+ */
 function exportSession(scope, socket, { op, params }, reader) {
   const { accountId, host } = scope;
   const device = host.select(accountId, params.deviceId);
@@ -58,6 +84,7 @@ function exportSession(scope, socket, { op, params }, reader) {
   const verify = sealed ? contentGrant(socket, device) : null;
   const args = { ...fields, op, format: fields.format || "text" };
 
+  /** @param {Checks | null} checks */
   function authorize(checks) {
     if (host.select(accountId, deviceId) !== device || device.conn !== owner) throw new ReadFailure("device_offline");
     if (device.accessFailed || scope.index.sessionPolicy(accountId, deviceId)?.revision !== accessRevision) {
@@ -65,13 +92,14 @@ function exportSession(scope, socket, { op, params }, reader) {
     }
     const latest = selected(scope, params);
     if (selectionKey(latest) !== original) throw new ReadFailure("revision_conflict");
-    if (sealed) return verify();
+    if (verify) return verify();
     if (device.requiresSealedContent !== false || latest.firstMessageEnc || scope.config.cryptoPlaintextRooms === "deny") {
       throw new ReadFailure("crypto_required");
     }
     checkPlaintext(scope, checks, latest);
   }
 
+  /** @param {Checks | null} checks */
   function submit(checks) {
     authorize(checks);
     host.request({
@@ -94,24 +122,35 @@ function exportSession(scope, socket, { op, params }, reader) {
   inspectFile(scope, device, reader, row, submit);
 }
 
-function verifyCommitted(scope, device, op, params, data) {
-  if (!sameReply(op, params, data)) return false;
+/**
+ * @param {Catalog} scope @param {Connected} device @param {Pick<LiveSession, "path" | "cwd">} source
+ * @param {Edit["op"]} op @param {Edit["params"]} params @param {unknown} data
+ * @returns {data is Receipt}
+ */
+function verifyCommitted(scope, device, source, op, params, data) {
   const { index, rooms, accountId } = scope;
   const { deviceId, sessionId, fileRevision } = params;
   const current = index.getSession(accountId, deviceId, sessionId);
   if (op === "sessions.delete") {
-    return current?.deleted && data.fileRevision === fileRevision &&
-      (!params.requireTrash || data.method === "trash");
+    return !!current?.deleted && "requireTrash" in params && sameReply(op, params, data) &&
+      data.fileRevision === fileRevision && (!params.requireTrash || data.method === "trash");
   }
+  if (!current || current.deleted || (current.clearedAt || 0) !== params.clearedAt ||
+      current.path !== source.path || normPath(current.cwd, device.platform) !== normPath(source.cwd, device.platform)) return false;
   if (op === "sessions.rename") {
-    return current && !current.deleted && (current.clearedAt || 0) === params.clearedAt &&
-      data.name === params.name && current.name === params.name && current.fileRevision === data.fileRevision;
+    return "name" in params && sameReply(op, params, data) && data.fileRevision !== fileRevision && data.name === params.name &&
+      current.name === params.name && current.fileRevision === data.fileRevision;
   }
+  // A live parent can receive more messages after the fork. Bind the
+  // child to the reviewed file and project even if its size has changed.
+  if (!sameReply(op, params, data) || data.fileRevision !== fileRevision) return false;
   const created = data.session;
-  if (op !== "sessions.fork" || data.fileRevision !== fileRevision || created.id === sessionId ||
+  if (created.id === sessionId ||
+      created.parentSession !== source.path || created.path === source.path ||
+      (source.cwd && normPath(created.cwd, device.platform) !== normPath(source.cwd, device.platform)) ||
       rooms.cleanup?.has(accountId, deviceId, created.id)) return false;
   const row = index.getSession(accountId, deviceId, created.id);
-  return row && !row.deleted && !row.clearedAt && row.fileRevision === created.fileRevision &&
+  return !!row && !row.deleted && !row.clearedAt && row.fileRevision === created.fileRevision &&
     row.path === created.path && normPath(row.cwd, device.platform) === normPath(created.cwd, device.platform) &&
     row.name === (created.name || "") && row.parentSession === created.parentSession &&
     row.messageCount === created.messageCount && row.sizeBytes === created.sizeBytes && row.updatedAt === created.updatedAt;
@@ -120,13 +159,14 @@ function verifyCommitted(scope, device, op, params, data) {
 // Writes are serialized per source file. The host publishes its verified
 // observation before acknowledging success. A command reply alone cannot
 // rename a row, purge a transcript or materialize a new branch.
+/** @param {Scope} scope @param {Viewer} socket @param {Edit} frame @param {Reader} reader */
 function editSession(scope, socket, frame, reader) {
   const { op, params } = frame;
   const { accountId, operations, host, rooms } = scope;
-  const { deviceId, sessionId, clearedAt, accessRevision, ...fields } = params;
+  const { deviceId, sessionId } = params;
   operations.run(socket, frame, reader, result => {
     const device = host.select(accountId, deviceId);
-    selected(scope, params);
+    const { path, cwd } = selected(scope, params);
     const current = rooms.peek(sessionId);
     if (op !== "sessions.fork" && (current?.online || current?.sealing || device.startTarget === sessionId)) throw new ReadFailure("session_running");
     if (op === "sessions.delete" && current &&
@@ -135,8 +175,9 @@ function editSession(scope, socket, frame, reader) {
     }
     const writes = device.fileWrites ??= new Set();
     if (writes.has(sessionId)) throw new ReadFailure("busy", 250);
-    const args = { ...fields, sessionId, op };
-    if (op === "sessions.delete" && device.trash) args.requireTrash = true;
+    const intent = op === "sessions.delete" && device.trash ? { ...params, requireTrash: true } : params;
+    const { deviceId: target, accessRevision, clearedAt, ...fields } = intent;
+    /** @type {Sink<Receipt>} */
     const response = {
       reply(data) {
         writes.delete(sessionId);
@@ -153,9 +194,9 @@ function editSession(scope, socket, frame, reader) {
     writes.add(sessionId);
     try {
       host.request({
-        device, params: args, type: "session_file", result: "session_file_result",
+        device, params: { ...fields, op }, type: "session_file", result: "session_file_result",
         write: true, timeout: 30000, check: isSessionFileFrame,
-      }, response, data => verifyCommitted(scope, device, op, { ...args, deviceId, clearedAt }, data) ? data : null);
+      }, response, data => verifyCommitted(scope, device, { path, cwd }, op, intent, data) ? data : null);
     } catch (error) {
       writes.delete(sessionId);
       throw error;

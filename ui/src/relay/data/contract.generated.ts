@@ -662,10 +662,12 @@ const fileCommand = named("FileCommand", oneOf(
 ))
 export type SessionFileTarget = Shape<typeof fileTarget>
 export type SessionFileOp = keyof typeof fileApi
-export type SessionFileData = Value<(typeof fileApi)[SessionFileOp]["data"]>
+export type SessionFileData<O extends SessionFileOp = SessionFileOp> = Value<(typeof fileApi)[O]["data"]>
 export type SessionFileFrame = Value<typeof fileCommand>
 export type CreatedSession = Value<typeof createdSession>
 export const isSessionFileFrame = fileCommand.is
+export function isSessionFileData<O extends SessionFileOp>(op: O, data: unknown): data is SessionFileData<O>
+export function isSessionFileData(op: unknown, data: unknown): data is SessionFileData
 export function isSessionFileData(op: unknown, data: unknown): data is SessionFileData {
   return typeof op === "string" && Object.hasOwn(fileApi, op) && fileApi[op as SessionFileOp].data.is(data)
 }

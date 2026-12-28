@@ -14,7 +14,9 @@ const PER_HOST = 32;
  *   accountId?: string, connId: string, auth?: string, ackFp?: string | null
  * }}} HostSocket
  * @typedef {{id: string, accountId: string, online: boolean, conn?: HostSocket | null,
- *   platform: string, projects: readonly string[], sessionPolicy?: import("../catalogStore").Policy | null}} Computer
+ *   platform: string, projects: readonly string[], sessionPolicy?: import("../catalogStore").Policy | null,
+ *   requiresSealedContent?: boolean, accessFailed?: boolean, startTarget?: string | null, trash?: boolean,
+ *   fileWrites?: Set<string>}} Computer
  * @typedef {Computer & {conn: HostSocket}} Connected
  * @typedef {ReadonlyMap<string, Computer>} Devices
  * @typedef {{type: "mcp_request", result: "mcp_result", cancel?: never} |

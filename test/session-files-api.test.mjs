@@ -178,6 +178,57 @@ test("an in-progress launch or online room refuses edits even if another viewer 
   assert.ok(!pc.messages.some(file) && !room.messages.some(file))
 })
 
+for (const [label, patch] of [
+  ["the ID moves to another file", { path: "/sessions/imported.jsonl", fileRevision: "new" }],
+  ["a stale scan retains the old file revision", { fileRevision: base.fileRevision }],
+  ["the record moves to a different workspace", { cwd: "/other", fileRevision: "other-version" }],
+]) {
+  test("rename remains unconfirmed when " + label, async t => {
+    const { catalog, nextFile, respond, a } = await app(t)
+    const name = "Monthly report"
+    const pending = a.mutate("sessions.rename", { ...base, name })
+    const job = await nextFile()
+    const latest = { ...original, name, ...patch }
+    await catalog.publish([latest])
+    respond(job, { ok: true, data: { ...ref(base), fileRevision: latest.fileRevision, name } })
+    assert.equal((await pending).error?.code, "result_unknown")
+  })
+}
+
+test("a published fork must refer to the selected parent file and project", async t => {
+  const { catalog, nextFile, respond, a, pc } = await app(t)
+  for (const [i, changes] of [
+    { parentSession: "/sessions/another.jsonl" }, { parentSession: null }, { cwd: "/another" },
+  ].entries()) {
+    const key = { idempotencyKey: randomUUID() }
+    const pending = a.mutate("sessions.fork", base, key)
+    const job = await nextFile()
+    const child = {
+      id: "child-" + i, path: "/sessions/child-" + i + ".jsonl", cwd: original.cwd, parentSession: original.path,
+      name: "Copy", updatedAt: 11, messageCount: 1, sizeBytes: 200, fileRevision: "fork-" + i, ...changes,
+    }
+    await catalog.publish([child])
+    respond(job, { ok: true, data: { ...ref(base), session: { ...child, clearedAt: 0 } } })
+    assert.equal((await pending).error?.code, "result_unknown")
+    assert.equal((await a.mutate("sessions.fork", base, key)).error?.code, "result_unknown")
+    assert.ok(!pc.messages.some(file))
+  }
+})
+
+test("a fork can finish while new messages are appended to the original conversation", async t => {
+  const { catalog, nextFile, respond, a } = await app(t)
+  const pending = a.mutate("sessions.fork", base)
+  const job = await nextFile()
+  const child = {
+    id: "branched", path: "/sessions/branched.jsonl", cwd: original.cwd, parentSession: original.path,
+    name: "Copy", updatedAt: 11, messageCount: 1, sizeBytes: 200, fileRevision: "fork-1",
+  }
+  await catalog.publish([child, { ...original, updatedAt: 12, messageCount: 3, fileRevision: "appended" }])
+  const data = { ...ref(base), session: { ...child, clearedAt: 0 } }
+  respond(job, { ok: true, data })
+  assert.deepEqual((await pending).data, data)
+})
+
 test("the creator receives a fork locator only after the new session has been published", async t => {
   const { catalog, nextFile, respond, a, b } = await app(t)
   const create = a.mutate("sessions.fork", { ...base, entryId: "entry-3", position: "before" })

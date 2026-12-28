@@ -630,6 +630,7 @@ const fileCommand = named("FileCommand", oneOf(
 ))
 
 export const isSessionFileFrame = fileCommand.is
+
 export function isSessionFileData(op         , data         )                          {
   return typeof op === "string" && Object.hasOwn(fileApi, op) && fileApi[op                 ].data.is(data)
 }
