@@ -86,6 +86,7 @@ store.js
 store/active-file.js
 store/codec.js
 store/cold-open.js
+store/fileNames.js
 store/indexing.js
 store/layout.js
 store/methods.js
@@ -96,6 +97,7 @@ store/removal.js
 store/reverse.js
 store/roomDirectory.js
 store/searchPrivacy.js
+store/segmentOwnership.js
 store/sourceChecks.js
 store/sourceProof.js
 store/startup.js
