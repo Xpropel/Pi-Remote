@@ -12,6 +12,30 @@ import { isImeKey, sharedInput } from "./sharedInput"
 // the server's continuation positions for deeper navigation.
 type Visit = { start: SearchPosition; newer?: Visit }
 type Results = { first: SearchBatch; page: SearchBatch; cached?: SearchBatch; visit?: Visit }
+type Action = "search" | "keyboard" | "pointer"
+
+function revealHit(row: HTMLButtonElement) {
+  const reveal = () => {
+    row.scrollIntoView({ block: "nearest" })
+    // A long snippet can be taller than the list or the landscape dialog.
+    row.querySelector("mark")?.scrollIntoView({ block: "nearest" })
+  }
+  // Closing the keyboard can switch the scroll container from the whole
+  // dialog to just the list. Stop tracking as soon as the reader takes over.
+  const list = row.parentElement
+  const dialog = row.closest("dialog")
+  if (!list || !dialog || typeof ResizeObserver === "undefined") return reveal()
+  const observer = new ResizeObserver(reveal)
+  observer.observe(list)
+  observer.observe(dialog)
+  const gestures = ["pointerdown", "wheel", "touchstart", "keydown", "click"]
+  const release = () => {
+    observer.disconnect()
+    for (const event of gestures) dialog.removeEventListener(event, release)
+  }
+  for (const event of gestures) dialog.addEventListener(event, release, { passive: true })
+  return release
+}
 
 type Props = {
   visible: boolean; client: TeamClient; threadId: string; projectId: string; projectRevision: number
@@ -25,18 +49,32 @@ export function MessageSearchDialog({ visible, client, threadId, projectId, proj
   const [problem, report] = useState<TeamProblem>()
   const input = useRef<HTMLInputElement>(null)
   const results = useRef<HTMLDivElement>(null)
+  const pager = useRef<HTMLDivElement>(null)
+  const arrival = useRef<Action | null>(null)
   const [place, remember] = useState<{ seq: number; top: number; dialogTop: number }>()
   const composing = useRef(false)
   const confirming = useRef(false)
   const request = useRef<AbortController>(null)
   const hint = useId()
   const page = history?.page
+  const show = (result: Results, action: Action) => {
+    arrival.current = action
+    setHistory(result)
+  }
   useLayoutEffect(() => {
-    // A fresh search can check the same number of rows. Reveal its first
-    // hit in either the list or the landscape dialog. Returning from a
-    // message keeps the same page and restores the selected hit below.
-    results.current?.firstElementChild?.scrollIntoView({ block: "nearest" })
-  }, [page])
+    if (!visible || working || !arrival.current) return
+    const action = arrival.current
+    arrival.current = null
+    const first = results.current?.querySelector("button")
+    const active = document.activeElement
+    // The clicked pager button may have disappeared. Wait until the new
+    // buttons are enabled, and respect focus moved elsewhere during a read.
+    if (action !== "search" && active !== document.body && !pager.current?.contains(active)) return
+    if (action === "keyboard") {
+      (first ?? pager.current?.querySelector("button"))?.focus({ preventScroll: !!first })
+    }
+    if (first) return revealHit(first)
+  }, [page, working, visible])
   useEffect(() => {
     if (!visible) return
     const list = results.current
@@ -51,7 +89,7 @@ export function MessageSearchDialog({ visible, client, threadId, projectId, proj
     const dialog = list.closest("dialog")
     if (dialog) dialog.scrollTop = place.dialogTop
     row.focus({ preventScroll: true })
-    row.scrollIntoView({ block: "nearest" })
+    return revealHit(row)
   }, [visible, place])
   useLayoutEffect(() => () => {
     request.current?.abort()
@@ -93,24 +131,24 @@ export function MessageSearchDialog({ visible, client, threadId, projectId, proj
       }
     }
   }
-  const find = (position?: SearchPosition) => read("find", async signal => {
+  const find = (position?: SearchPosition, action: Action = "search") => read("find", async signal => {
     const result = await findMessages(client, threadId, projectId, projectRevision, term, signal, position)
     if (signal.aborted) return
-    setHistory(position && history
+    show(position && history
       ? { first: history.first, page: result, cached: history.page, visit: { start: position, newer: history.visit } }
-      : { first: result, page: result })
+      : { first: result, page: result }, action)
   })
-  const newer = () => {
+  const newer = (action: Action) => {
     if (!history?.visit || request.current) return
     const { first, cached, visit: { newer: visit } } = history
     if (!visit || cached) {
       report(undefined)
-      setHistory({ first, page: cached ?? first, visit })
+      show({ first, page: cached ?? first, visit }, action)
       return
     }
     void read("find", async signal => {
       const result = await findMessages(client, threadId, projectId, projectRevision, term, signal, visit.start)
-      if (!signal.aborted) setHistory({ first, page: result, visit })
+      if (!signal.aborted) show({ first, page: result, visit }, action)
     })
   }
   const open = (hit: MessageMatch) => read("open", async signal => {
@@ -180,11 +218,11 @@ export function MessageSearchDialog({ visible, client, threadId, projectId, proj
             </div>
           ) : <p role="status">{page.next ? t("No matches so far") : t("No matching messages")}</p>}
           {(history?.visit || page.next) && (
-            <div className="pt-pager">
+            <div ref={pager} className="pt-pager">
               {history?.visit && <button type="button" className="pt-link" disabled={!!working}
-                onClick={newer}>{t("Newer")}</button>}
+                onClick={event => newer(event.detail === 0 ? "keyboard" : "pointer")}>{t("Newer")}</button>}
               {page.next && <button type="button" className="pt-link" disabled={!!working}
-                onClick={() => void find(page.next)}>{t("Search earlier messages")}</button>}
+                onClick={event => void find(page.next, event.detail === 0 ? "keyboard" : "pointer")}>{t("Search earlier messages")}</button>}
             </div>
           )}
         </>

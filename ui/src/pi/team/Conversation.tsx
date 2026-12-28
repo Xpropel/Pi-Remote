@@ -245,7 +245,10 @@ function Transcript({ client, path, data, channel, readError, header, projectRev
   const follow = useRef(true)
   const followedAt = useRef(0)
   const last = useRef(data)
-  const anchor = useRef<{ node: HTMLElement; edge: "top" | "bottom"; offset: number | "match"; scroll?: number; literal?: string } | null>(null)
+  const anchor = useRef<{
+    node: HTMLElement; edge: "top" | "bottom"; offset: number | "match"; scroll?: number; literal?: string
+    placed?: { height: number; top: number }
+  } | null>(null)
   const { preview } = channel
   const pause = useCallback(() => {
     if (!follow.current) return
@@ -267,17 +270,26 @@ function Transcript({ client, path, data, channel, readError, header, projectRev
     const target = saved.literal ? visibleMatch(saved.node, saved.literal) ?? saved.node : saved.node
     // A phone can rotate or regain the space occupied by the keyboard.
     // Keep a hit relative to the reading area, and page boundaries in pixels.
-    const offset = saved.offset === "match" ? root.clientHeight * .42 : saved.offset
-    const shift = target.getBoundingClientRect()[saved.edge] - root.getBoundingClientRect().top - offset
+    const height = root.clientHeight
+    let offset = saved.offset
+    if (offset === "match") offset = saved.placed?.height === height ? saved.placed.top : height * .42
+    const top = target.getBoundingClientRect()[saved.edge] - root.getBoundingClientRect().top
+    const shift = top - offset
     // A lazy reply above the boundary may already have compensated part
     // of a layout change. Only release for a scroll with no such change.
-    const movement = root.scrollTop - (saved.scroll ?? root.scrollTop)
+    const before = root.scrollTop
+    const movement = before - (saved.scroll ?? before)
     if (Math.abs(movement) > 2 && Math.abs(movement + shift) <= 2) {
       anchor.current = null
       return
     }
-    if (Math.abs(shift) > 1) root.scrollTop += shift
+    if (Math.abs(shift) > 1) root.scrollTop = before + shift
     saved.scroll = followedAt.current = root.scrollTop
+    // A hit near the end cannot always be centered. Pin its actual position
+    // so later text below it doesn't pull it up into the available space.
+    if (saved.offset === "match" && saved.placed?.height !== height) {
+      saved.placed = { height, top: top - (saved.scroll - before) }
+    }
   }, [])
   useLayoutEffect(align, [held, align])
   const stick = useCallback(() => {
@@ -529,6 +541,9 @@ function Transcript({ client, path, data, channel, readError, header, projectRev
         const pin = anchor.current
         if (pin?.scroll !== undefined && Math.abs(el.scrollTop - pin.scroll) > 2) align()
         if (nearEnd(el)) {
+          // Positioning a hit near the last reply can itself scroll to the
+          // bottom. A reader gesture or Jump to latest releases this anchor.
+          if (focus && anchor.current?.offset === "match") return
           anchor.current = null
           if (request.current) {
             request.current.abort()

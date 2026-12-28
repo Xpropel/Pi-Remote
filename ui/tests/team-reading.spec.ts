@@ -87,6 +87,48 @@ for (const width of [320, 1366]) test.describe("Reading at " + width, () => {
     await expect(input).toHaveValue("")
   })
 
+  test("opening the latest search hit pauses following until the reader returns to the tail", async ({ page }) => {
+    const list = page.getByRole("region", { name: "Conversation" })
+    const latest = button(page, "Jump to latest")
+    const back = button(page, "Search results")
+    await button(page, "Search messages").click()
+    const input = page.getByRole("searchbox", { name: "Search messages" })
+    await input.fill("Release 计划")
+    await input.press("Enter")
+    const first = page.locator(".pt-search-hit").first()
+    await first.click()
+    await expect(back).toBeFocused()
+    const mark = list.locator(".pt-found mark")
+    await expect(mark).toBeInViewport()
+    await frames(page)
+    const top = (await mark.boundingBox())!.y
+    // This hit is so close to the bottom that the transcript cannot place
+    // it at the usual reading position until another reply starts.
+    await page.evaluate(async () => {
+      for (let i = 1; i <= 6; i++) {
+        Reflect.get(window, "appendReply")("Draft 计划 ".repeat(140) + "\n\nBatch " + i + "\n\n")
+        await new Promise(requestAnimationFrame)
+      }
+    })
+    await expect(list).toContainText("Batch 6")
+    await frames(page)
+    await expect(mark).toBeInViewport()
+    expect(Math.abs((await mark.boundingBox())!.y - top)).toBeLessThan(3)
+    await expect(latest).toBeInViewport()
+    if (phone) await latest.tap()
+    else {
+      await back.press("Enter")
+      await expect(first).toBeFocused()
+      await page.keyboard.press("Escape")
+      await expect(list).toBeFocused()
+      await page.keyboard.press("End")
+    }
+    await expect(latest).toHaveCount(0)
+    await append(page, "More details. ".repeat(120) + "\n\nTail after resuming")
+    await expect(list.getByText("Tail after resuming", { exact: true })).toBeInViewport()
+    expect(await reads(page)).toEqual(["find 60", "open 60"])
+  })
+
   test("usage keeps chosen UTC days across periods and respects explicit collapse", async ({ page }) => {
     if (phone) await button(page, "List").tap()
     await button(page, "Usage").click()
@@ -157,6 +199,24 @@ test("searching again reveals new hits even when both searches check the same nu
   expect(await reads(page)).toEqual(["find 60", "find 61"])
 })
 
+test("keyboard paging can open the first result on both fetched and cached pages", async ({ page }) => {
+  await button(page, "Search messages").press("Enter")
+  const input = page.getByRole("searchbox", { name: "Search messages" })
+  await input.fill("Release 计划")
+  await input.press("Enter")
+  const first = page.locator(".pt-search-hit").first()
+  await expect(first).toContainText("Release 计划 60")
+  const older = button(page, "Search earlier messages"), newer = button(page, "Newer")
+  for (const [control, seq] of [[older, 36], [older, 12], [newer, 36], [newer, 60]] as const) {
+    await control.press("Enter")
+    await expect(first).toContainText("Release 计划 " + seq)
+    await expect(first).toBeFocused()
+  }
+  await page.keyboard.press("Enter")
+  await expect(page.locator(".pt-found")).toContainText("Release 计划 60")
+  expect(await reads(page)).toEqual(["find 60", "find 36", "find 12", "open 60"])
+})
+
 test("confirming an IME candidate leaves the message as a draft until the next Enter", async ({ page }) => {
   const input = page.getByRole("textbox", { name: "Message", exact: true })
   await input.fill("明天发版")
@@ -218,10 +278,96 @@ test("the keyboard returns to the opener or the reading area when a control disa
   await button(page, "Jump to latest").press("Enter")
   await expect(list).toBeFocused()
   await expect(list.getByText("Release 计划 60", { exact: true })).toBeInViewport()
+  await trigger.press("Enter")
+  await button(page, "Close").click()
+  await append(page, "More details. ".repeat(160) + "\n\nStill following")
+  await expect(list.getByText("Still following", { exact: true })).toBeInViewport()
+  await expect(button(page, "Jump to latest")).toHaveCount(0)
 })
 
 test.describe("turning a phone sideways", () => {
   test.use({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
+  const exposed = (mark: Element) => {
+    const box = mark.getClientRects()[0]
+    return !!box && document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2) === mark
+  }
+  test("a delayed page does not scroll a refocused search box out of view", async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 240 })
+    await button(page, "Search messages").tap()
+    const input = page.getByRole("searchbox", { name: "Search messages" })
+    await input.fill("Release 计划")
+    await input.press("Enter")
+    await page.evaluate(() => Reflect.get(window, "pausePaging")())
+    try {
+      await button(page, "Search earlier messages").press("Enter")
+      await expect(button(page, "Cancel search")).toBeVisible()
+      await input.tap()
+    } finally {
+      await page.evaluate(() => Reflect.get(window, "resumePaging")())
+    }
+    await expect(button(page, "Newer")).toBeVisible()
+    await frames(page)
+    await expect(input).toBeFocused()
+    await expect(input).toBeInViewport({ ratio: 1 })
+    expect(await reads(page)).toEqual(["find 60", "find 36"])
+  })
+
+  test("long snippets reveal the matching text above clipping and below the sticky title", async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 520 })
+    await button(page, "List").tap()
+    const bodies = Array.from({ length: 38 }, (_, i) => "项目进展".repeat(21) + "Next " + i + "状态更新".repeat(21))
+    await page.evaluate(replies => Reflect.get(window, "installReplies")(replies), bodies)
+    await button(page, "发布计划").tap()
+    await button(page, "Search messages").tap()
+    const input = page.getByRole("searchbox", { name: "Search messages" })
+    await input.fill("Next")
+    // The keyboard covers the layout viewport. It closes after submitting,
+    // switching the scroll container while the same results are mounted.
+    await page.evaluate(() => {
+      const viewport = window.visualViewport!
+      Object.defineProperty(viewport, "height", { configurable: true, value: 245 })
+      Object.defineProperty(viewport, "offsetTop", { configurable: true, value: 18 })
+      viewport.dispatchEvent(new Event("resize"))
+    })
+    await expect(page.locator("[data-pi-keyboard]")).toBeVisible()
+    await input.press("Enter")
+    await expect(page.locator("[data-pi-keyboard]")).toHaveCount(0)
+    await page.evaluate(() => {
+      const viewport = window.visualViewport!
+      Reflect.deleteProperty(viewport, "height")
+      Reflect.deleteProperty(viewport, "offsetTop")
+      viewport.dispatchEvent(new Event("resize"))
+    })
+    const first = page.locator(".pt-search-hit").first()
+    const match = first.locator("mark")
+    await expect(first).toContainText("Next 37")
+    await expect.poll(() => match.evaluate(exposed)).toBe(true)
+    await match.tap()
+    await button(page, "Search results").tap()
+    await expect(first).toBeFocused()
+    await expect.poll(() => match.evaluate(exposed)).toBe(true)
+    await page.setViewportSize({ width: 400, height: 200 })
+    await expect.poll(() => match.evaluate(exposed)).toBe(true)
+    await button(page, "Search earlier messages").tap()
+    await expect(first).toContainText("Next 25")
+    await expect.poll(() => match.evaluate(exposed)).toBe(true)
+    await expect(button(page, "Close")).toBeInViewport()
+    await button(page, "Newer").tap()
+    await expect(first).toContainText("Next 37")
+    await expect.poll(() => match.evaluate(exposed)).toBe(true)
+    await page.setViewportSize({ width: 320, height: 520 })
+    await expect.poll(() => match.evaluate(exposed)).toBe(true)
+    const list = page.locator(".pt-find-results")
+    const area = (await list.boundingBox())!
+    await page.mouse.move(area.x + area.width / 2, area.y + area.height / 2)
+    await page.mouse.wheel(0, 500)
+    await expect(first).not.toBeInViewport()
+    await page.setViewportSize({ width: 320, height: 560 })
+    await frames(page)
+    await expect(first).not.toBeInViewport()
+    expect(await reads(page)).toEqual(["find 76", "open 76", "find 52"])
+  })
+
   test("paging in either direction reveals the first hit inside the scrollable dialog", async ({ page }) => {
     await page.setViewportSize({ width: 600, height: 320 })
     await find(page)
@@ -241,10 +387,6 @@ test.describe("turning a phone sideways", () => {
     const source = page.locator(".pt-found mark")
     await expect(source).toBeInViewport()
     await page.setViewportSize({ width: 600, height: 320 })
-    const exposed = (mark: Element) => {
-      const box = mark.getClientRects()[0]
-      return !!box && document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2) === mark
-    }
     await expect.poll(() => source.evaluate(exposed)).toBe(true)
     await button(page, "Search results").tap()
     await expect(hit).toBeFocused()

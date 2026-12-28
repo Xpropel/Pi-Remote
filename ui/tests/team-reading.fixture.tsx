@@ -24,6 +24,7 @@ const sessions = [{ id: "plans", title: "发布计划" }, { id: "notes", title: 
 const archive = { id: "retrospective", title: "回顾 · Retrospective" }
 const reads: string[] = []
 const historyReads: string[] = []
+let paging: PromiseWithResolvers<void> | undefined
 Object.assign(window, { reads, taskReads, historyReads })
 const paragraph = "交付时间 · Review the dates and confirm the estimates. **最新进展** 🧑🏽‍💻\n\n"
 const long = "项目".repeat(9500) + "a".repeat(110000)
@@ -66,6 +67,7 @@ const client = {
   searchMessages: async (_id: string, _project: string, { term, cursor }: { term: string; cursor?: string }) => {
     const start = Number(cursor ?? messages.length)
     reads.push("find " + start)
+    if (cursor && paging) await paging.promise
     const rows = messages.slice(Math.max(0, start - 24), start).reverse()
     const items = rows.flatMap(({ body, ...message }) => {
       const match = messageLiteral(term).exec(body)
@@ -86,6 +88,8 @@ export function Reader() {
   const [messageGeneration, publish] = useState(1)
   useLayoutEffect(() => {
     Object.assign(window, {
+      pausePaging: () => { paging = Promise.withResolvers<void>() },
+      resumePaging: () => { paging?.resolve(); paging = undefined },
       addTasks: (count: number) => { addHistory(count); update(n => n + 1) },
       installReplies: (replies: string[]) => {
         const [user, assistant] = messages.splice(0)
