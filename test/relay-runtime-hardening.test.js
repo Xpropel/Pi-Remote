@@ -1986,3 +1986,83 @@ test("an unwatched reply needs no viewer encoding but its first viewer catches u
   assert.equal(update.event.assistantMessageEvent.delta, "fragment ");
   assert.equal(encodes, 1);
 });
+
+test("metadata retries sync all newly created parent directories before publishing the first file", {
+  skip: process.platform === "win32",
+}, t => {
+  const { writeMetadata } = require("../relay/metadata");
+  const root = tmpDir();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "account", "settings", "profile.json");
+  const parent = path.join(root, "account");
+  const originalOpen = fs.openSync, originalSync = fs.fsyncSync, originalRename = fs.renameSync;
+  const names = new Map();
+  const events = [];
+  let fault = parent;
+  t.mock.method(fs, "openSync", (name, ...args) => {
+    const fd = originalOpen(name, ...args);
+    names.set(fd, name);
+    return fd;
+  });
+  t.mock.method(fs, "fsyncSync", fd => {
+    if (fs.fstatSync(fd).isDirectory()) {
+      const dir = names.get(fd);
+      events.push(dir);
+      if (dir === fault) throw Object.assign(new Error("temporary failure"), { code: "EIO" });
+    }
+    return originalSync(fd);
+  });
+  t.mock.method(fs, "renameSync", (from, to) => {
+    if (to === file) events.push("published");
+    originalRename(from, to);
+  });
+  const save = () => writeMetadata(file, { v: 1, ready: true });
+  assert.throws(save, { code: "EIO" });
+  assert.equal(fs.existsSync(file), false);
+  fault = root;
+  assert.throws(save, { code: "EIO" });
+  assert.equal(fs.existsSync(file), false);
+  fault = null;
+  save();
+  assert.deepEqual(events, [parent, parent, root, root, "published", path.dirname(file)]);
+  events.length = 0;
+  save();
+  assert.deepEqual(events, ["published", path.dirname(file)], "a healthy existing tree only needs its normal rename sync");
+});
+
+test("a missing dependency during validation cannot turn an existing metadata file into an absent one", t => {
+  const { readMetadata, writeMetadata } = require("../relay/metadata");
+  const root = tmpDir();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "saved.json");
+  assert.equal(readMetadata(file, () => true), null);
+  writeMetadata(file, { v: 1, saved: true });
+  const original = fs.readFileSync(file);
+  assert.throws(() => writeMetadata(file, { toJSON: () => undefined }), /serialize metadata/);
+  assert.equal(readMetadata(file, () => { throw Object.assign(new Error("lookup"), { code: "ENOENT" }); }, true), undefined);
+  assert.deepEqual(fs.readFileSync(file), original);
+  assert.deepEqual(readMetadata(file, () => true), { v: 1, saved: true });
+});
+
+test("a conflicting metadata replacement cleans up its own staging file and leaves the old table intact", t => {
+  const { writeMetadata } = require("../relay/metadata");
+  const root = tmpDir();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "saved.json");
+  writeMetadata(file, { v: 1, old: true });
+  const fail = () => { throw Object.assign(new Error("changed"), { code: "EEXIST" }); };
+  assert.throws(() => writeMetadata(file, { v: 1, next: true }, { verifyCurrent: fail }), { code: "EEXIST" });
+  assert.deepEqual(fs.readdirSync(root), ["saved.json"]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)), { v: 1, old: true });
+  // A collision during exclusive creation belongs to another writer.
+  const write = fs.writeFileSync;
+  let other;
+  const mock = t.mock.method(fs, "writeFileSync", (path, ...args) => {
+    other = path;
+    write(path, "unrelated");
+    return write(path, ...args);
+  });
+  assert.throws(() => writeMetadata(file, { v: 1, next: true }), { code: "EEXIST" });
+  mock.mock.restore();
+  assert.equal(fs.readFileSync(other, "utf8"), "unrelated");
+});

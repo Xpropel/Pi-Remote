@@ -14,6 +14,13 @@ const validDevice = value => typeof value === "string" && value.trim() === value
 const validRow = row => row && Object.keys(row).length === 3 &&
   validDevice(row.deviceId) && safeId(row.id) && Number.isSafeInteger(row.at) && row.at > 0;
 
+/** @param {Record<string, unknown>} data
+ * @returns {data is {v: 1, accountId: string, entries: {deviceId: string, id: string, at: number}[]}} */
+function validJournal(data) {
+  return data.v === 1 && typeof data.accountId === "string" && data.accountId.length > 0 &&
+    Array.isArray(data.entries) && data.entries.every(validRow);
+}
+
 function journalFile(file) {
   const info = fs.lstatSync(file, { throwIfNoEntry: false });
   if (info && (!info.isFile() || info.nlink !== 1)) throw new Error("Invalid session cleanup file");
@@ -38,9 +45,10 @@ class SessionCleanup {
     let source;
     try {
       source = journalFile(this.file);
-      const doc = readMetadata(this.file, data => data.v === 1 && data.accountId === this.accountId &&
-        Array.isArray(data.entries) && data.entries.every(validRow), this.unavailable);
-      if (doc === undefined || !sameRevision(source, journalFile(this.file))) throw new Error("Journal changed");
+      const doc = readMetadata(this.file, validJournal, this.unavailable);
+      if (doc === undefined || (doc && doc.accountId !== this.accountId) || !sameRevision(source, journalFile(this.file))) {
+        throw new Error("Journal changed");
+      }
       this.identity = source;
       this.unavailable = false;
       for (const row of doc?.entries || []) this._add(row);
@@ -194,10 +202,8 @@ class MultiAccountCleanup {
       const file = path.join(this.dir, name, "pending-removals.json");
       try { if (!journalFile(file)) continue; }
       catch { failed = true; continue; }
-      const doc = readMetadata(file, data => data.v === 1 && typeof data.accountId === "string" &&
-        data.accountId.length > 0 && name === safeKey(data.accountId) &&
-        Array.isArray(data.entries) && data.entries.every(validRow), this._scanUnavailable);
-      if (doc === undefined) { failed = true; continue; }
+      const doc = readMetadata(file, validJournal, this._scanUnavailable);
+      if (doc === undefined || (doc && name !== safeKey(doc.accountId))) { failed = true; continue; }
       if (!doc) continue;
       if (!this.buckets.has(doc.accountId)) this._bucket(doc.accountId);
     }

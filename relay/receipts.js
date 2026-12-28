@@ -136,8 +136,17 @@ function receiptStat(file) {
   return info;
 }
 
+/** @typedef {{cid: string, disposition: "failed" | "delivered" | "canceled" | "unknown", at: number}} Receipt */
+/** @param {unknown} row @returns {row is Receipt} */
 function validReceipt(row) {
-  return !!cleanCid(row?.cid) && DISPOSITIONS.has(row.disposition) && Number.isSafeInteger(row.at) && row.at > 0;
+  return !!row && typeof row === "object" && "cid" in row && typeof row.cid === "string" && !!cleanCid(row.cid) &&
+    "disposition" in row && typeof row.disposition === "string" && DISPOSITIONS.has(row.disposition) &&
+    "at" in row && typeof row.at === "number" && Number.isSafeInteger(row.at) && row.at > 0;
+}
+
+/** @param {Record<string, unknown>} data @returns {data is {entries: Receipt[]}} */
+function validReceiptTable(data) {
+  return Array.isArray(data.entries) && data.entries.length <= FINAL_FRAMES_MAX_PER_ROOM && data.entries.every(validReceipt);
 }
 
 function expiredReceipts(file, size, cutoff) {
@@ -271,8 +280,7 @@ class DeliveryReceipts {
     let raw, info;
     try {
       info = receiptStat(record.file);
-      raw = readMetadata(record.file, v => Array.isArray(v.entries) &&
-        v.entries.length <= FINAL_FRAMES_MAX_PER_ROOM && v.entries.every(validReceipt), retry);
+      raw = readMetadata(record.file, validReceiptTable, retry);
       if (raw === undefined || !sameRevision(info, receiptStat(record.file))) return false;
     } catch { return false; }
     const now = this.now();

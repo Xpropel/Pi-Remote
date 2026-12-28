@@ -962,3 +962,41 @@ test("a dispatched write reports an unknown outcome exactly once while a timed o
   assert.equal(host.pending.size, 0);
   assert.equal(host.byHost.size, 0);
 });
+
+test("data locks stay with the previous owner when the operating system cannot confirm process status", t => {
+  const { acquireDataDirLock, releaseDataDirLock } = require("../relay/dirLock");
+  const dir = tmpDir("pi-lock-owner-");
+  const file = path.join(dir, ".relay.lock");
+  const first = JSON.stringify({ pid: 19999999, at: Date.now() }) + "\n";
+  fs.writeFileSync(file, first);
+  const probe = t.mock.method(process, "kill", () => { throw Object.assign(Error("probe"), { code: "EINTR" }); });
+  let locks;
+  t.after(() => { releaseDataDirLock(locks); fs.rmSync(dir, { recursive: true, force: true }); });
+  assert.throws(() => { locks = acquireDataDirLock(dir); }, { code: "LOCK_BUSY" });
+  assert.equal(fs.readFileSync(file, "utf8"), first);
+  probe.mock.mockImplementation(() => { throw Object.assign(Error("no process"), { code: "ESRCH" }); });
+  locks = acquireDataDirLock(dir);
+  assert.notEqual(fs.readFileSync(file, "utf8"), first);
+  releaseDataDirLock(locks);
+  assert.deepEqual(fs.readdirSync(dir), []);
+});
+
+test("a failed exclusive process-lock write does not remove someone else's staging file", t => {
+  const { withProcessLock } = require("../relay/dirLock");
+  const dir = tmpDir("pi-lock-staging-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "install.lock");
+  const write = fs.writeFileSync;
+  let existing;
+  const collision = t.mock.method(fs, "writeFileSync", (target, ...args) => {
+    existing = target;
+    write(target, "existing");
+    return write(target, ...args);
+  });
+  assert.throws(() => withProcessLock(file, () => assert.fail("already reserved")), { code: "EEXIST" });
+  collision.mock.restore();
+  assert.equal(fs.readFileSync(existing, "utf8"), "existing");
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(withProcessLock(file, () => 32), 32);
+  assert.equal(fs.existsSync(file), false);
+});

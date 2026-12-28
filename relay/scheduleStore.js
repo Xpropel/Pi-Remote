@@ -3,7 +3,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { safeKey } = require("./index");
 const { log } = require("./util");
-const { readMetadata, writeMetadata, removedEntries } = require("./metadata");
+const { readMetadata, hasEntries, writeMetadata, removedEntries } = require("./metadata");
 const { prepareHandoff } = require("./scheduleHandoff");
 const {
   SCHEDULE_CONFIRM_MS, SAVE_ERROR, UNCONFIRMED, markFailed, newScheduleId, scheduleCid, matchesTarget,
@@ -328,10 +328,11 @@ class ScheduleStore {
     for (const name of names) {
       if (loaded.has(name)) continue;
       const file = path.join(this.dir, name, "schedules.json");
-      const raw = readMetadata(file, value => Array.isArray(value.entries), this._scanPending);
+      const raw = readMetadata(file, hasEntries, this._scanPending);
       if (raw === undefined) { pending = true; continue; }
       if (!raw) continue;
-      const accountId = raw.accountId || raw.entries[0]?.accountId;
+      const first = raw.entries[0];
+      const accountId = raw.accountId || (first && typeof first === "object" && "accountId" in first ? first.accountId : null);
       if (typeof accountId === "string" && accountId && name === safeKey(accountId)) this._load(accountId, raw);
     }
     this._scanPending = pending;

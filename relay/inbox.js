@@ -7,7 +7,7 @@
 "use strict";
 const fs = require("node:fs");
 const { randomBytes } = require("node:crypto");
-const { readMetadata, writeMetadata, removedEntries } = require("./metadata");
+const { readMetadata, hasEntries, writeMetadata, removedEntries } = require("./metadata");
 const path = require("node:path");
 const { safeKey } = require("./index");
 const { log } = require("./util");
@@ -94,6 +94,8 @@ function sameWire(left, right) {
 // A valid JSON envelope may still contain an incomplete ledger. Reject
 // it as a whole so that the first new alert cannot silently overwrite
 // unknown entries. The live overlay is merged on the next successful read.
+/** @param {Record<string, unknown>} data @param {string} accountId
+ * @returns {data is {entries: Record<string, unknown>[], tombs?: Record<string, {goneAt: number, goneReason?: unknown}>}} */
 function validLedger(data, accountId) {
   if (!Array.isArray(data.entries)) return false;
   const keys = new Set();
@@ -189,7 +191,9 @@ class InboxStore {
         const goneAt = Number(tomb.goneAt);
         if (!Number.isFinite(goneAt) || now - goneAt > INBOX_TOMB_RETENTION_MS) continue;
         if (bucket.entries.has(key) || bucket.tombs.has(key)) continue;
-        bucket.tombs.set(key, { goneAt, goneReason: GONE_REASONS.has(tomb.goneReason) ? tomb.goneReason : "resolved" });
+        const reason = tomb.goneReason;
+        const goneReason = typeof reason === "string" && GONE_REASONS.has(reason) ? reason : "resolved";
+        bucket.tombs.set(key, { goneAt, goneReason });
       }
     }
     delete bucket.changedTurns;
@@ -437,10 +441,12 @@ class InboxStore {
     for (const name of names) {
       if (loaded.has(name)) continue;
       const file = path.join(this.dir, name, "inbox.json");
-      const raw = readMetadata(file, data => Array.isArray(data.entries), this._scanPending);
+      const raw = readMetadata(file, hasEntries, this._scanPending);
       if (raw === undefined) { pending = true; continue; }
       if (!raw) continue;
-      const accountId = raw.entries.find(e => e && typeof e.accountId === "string" && e.accountId)?.accountId;
+      const accountId = raw.entries.find(
+        /** @returns {e is {accountId: string}} */
+        e => !!e && typeof e === "object" && "accountId" in e && typeof e.accountId === "string" && !!e.accountId)?.accountId;
       if (typeof accountId === "string" && accountId && name === safeKey(accountId)) this._load(accountId);
     }
     this._scanPending = pending;
