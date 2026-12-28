@@ -77,9 +77,9 @@ function pageQuery(actor, query, { kind, target, fields, source, args }) {
     compare(newer) + " (" + keys.map(() => "?").join(",") + ")";
   const direction = ascending !== !!after ? " ASC" : " DESC";
   const sort = keys.map(([column]) => column + direction).join(",");
-  // SQLite can recompile the entire activity query when a bare LIMIT
+  // SQLite can recompile activity and directory queries when a bare LIMIT
   // parameter is bound. Unary + preserves the supplied count without replanning.
-  const limit = kind === "audit" ? " LIMIT +?" : " LIMIT ?";
+  const limit = kind === "audit" || kind === "members" || kind === "projects" ? " LIMIT +?" : " LIMIT ?";
   const sql = "SELECT " + fields + " " + source + (boundary ? predicate(!!after) : "") +
     " ORDER BY " + sort + limit;
   return { sql, bindings: [...args, ...pivot], cursor, predicate, position };

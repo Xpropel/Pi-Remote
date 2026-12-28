@@ -55,9 +55,13 @@ const workCounts = `(SELECT count(*) FROM jobs WHERE member=m.id AND state='runn
   (SELECT count(*) FROM jobs WHERE member=m.id AND state IN ('queued','approval')) +
     (SELECT count(*) FROM jobs WHERE approver=m.id AND state='queued') AS queued,
   m.work_revision`;
+// A LEFT JOIN can scan every invitation per row when ANALYZE saw only
+// one pending code. The unique (kind,subject) lookup belongs to each
+// displayed row and is unnecessary for the previous/next page probes.
 const memberFields = `m.id,m.name,m.role,m.revision,m.created,m.active,m.key_hash IS NOT NULL AS activated,
-  i.expires,(SELECT count(*) FROM grants WHERE member=m.id) AS grantCount,` + workCounts;
-const memberSource = "FROM members m LEFT JOIN invitations i ON i.subject=m.id AND i.kind='invite'";
+  (SELECT expires FROM invitations WHERE kind='invite' AND subject=m.id) AS expires,
+  (SELECT count(*) FROM grants WHERE member=m.id) AS grantCount,` + workCounts;
+const memberSource = "FROM members m";
 /** @param {Row} row @param {number} [asOf] */
 const memberEntry = (row, asOf = Date.now()) => ({
   ...memberInfo(row), active: flag(row.active), activated: flag(row.activated), expires: liveExpiry(row.expires, asOf),

@@ -47,10 +47,12 @@ const approveGrant = `(g.bits&${required.approve})=${required.approve}`;
 // candidate reviewers, even with stale estimates for the member count.
 const reviewerSource = `FROM grants g INDEXED BY review_grants CROSS JOIN members m ON unlikely(m.id=g.member)
   WHERE m.active=1 AND m.key_hash IS NOT NULL AND ${approveGrant}`;
-const deviceFields = projectFields + `,p.host_hash IS NOT NULL AS enrolled,i.expires,
+// Keep expiry out of the page source for the same reason as memberFields.
+const deviceFields = projectFields + `,p.host_hash IS NOT NULL AS enrolled,
+  (SELECT expires FROM invitations WHERE kind='enrollment' AND subject=p.id) AS expires,
   CASE WHEN p.approval=1 AND p.host_hash IS NOT NULL THEN
     (SELECT count(*) ${reviewerSource} AND g.project=p.id) END AS reviewers`;
-const deviceSource = "FROM projects p LEFT JOIN invitations i ON i.subject=p.id AND i.kind='enrollment'";
+const deviceSource = "FROM projects p";
 const reviewing = `p.approval=1 AND ${approveGrant}`;
 const pendingReviews = `FROM jobs j WHERE j.project=p.id AND j.project_rev=p.revision
   AND j.state='approval' AND j.member!=g.member`;

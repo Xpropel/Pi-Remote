@@ -1541,6 +1541,46 @@ test("one administrator registration tracks renewals, enrollment, replacement an
   await f.owner.call(path, undefined, 404);
 });
 
+test("directory pages and details look up each expiry by kind and subject after early statistics", t => {
+  const setup = fixture(t);
+  const db = openTeam(setup.dir);
+  try {
+    const store = new TeamStore(db);
+    const actor = store.session(store.login({ key: setup.first.key }).session);
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    const invite = name => store.invite(actor, { name, operationId: randomUUID(), proof: setup.first.key });
+    const register = name => store.propose(actor, { device: "Desk", name, version: db.team().version, proof: setup.first.key });
+    const first = invite("First");
+    db.db.exec("ANALYZE");
+    const expired = register("A");
+    now += 1000;
+    const second = invite("Second");
+    const live = register("B");
+    now = first.expires;
+
+    const members = t.mock.method(db, "projected");
+    const projects = t.mock.method(db, "all");
+    const details = t.mock.method(db, "one");
+    const people = store.members(actor).items;
+    assert.equal(people.find(row => row.id === actor.id).expires, null);
+    assert.equal(people.find(row => row.id === first.id).expires, null);
+    assert.equal(people.find(row => row.id === second.id).expires, second.expires);
+    assert.deepEqual(store.devices(actor).items.map(row => [row.id, row.expires]),
+      [[expired.id, null], [live.id, live.expires]]);
+    assert.equal(store.memberStatus(actor, second.id).member.expires, second.expires);
+    assert.equal(store.device(actor, live.id).project.expires, live.expires);
+
+    const reads = [members.mock.calls[0].arguments.slice(1), projects.mock.calls[0].arguments,
+      ...details.mock.calls.map(call => call.arguments).filter(([sql]) => sql.includes("invitations"))];
+    assert.equal(reads.length, 4);
+    for (const [sql, ...args] of reads) {
+      const plan = db.db.prepare("EXPLAIN QUERY PLAN " + sql).all(...args);
+      assert(plan.some(row => /SEARCH .*kind=\? AND subject=\?/.test(row.detail)));
+    }
+  } finally { db.close(); }
+});
+
 test("current registration status remains readable after server restart but an expired code never becomes current", async t => {
   const setup = fixture(t);
   const db = openTeam(setup.dir);
