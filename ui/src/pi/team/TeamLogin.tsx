@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState, type FormEvent } from "react"
-import { ArrowRight, Mail, Server, X } from "lucide-react"
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react"
+import { ArrowRight, ArrowUp, Mail, Server, X } from "lucide-react"
+import { usePiFrame } from "@/components/pi/shared/frame"
 import { PiMark } from "@/components/pi/shared/PiMark"
 import { t } from "@/i18n/index"
 import { LanguagePicker } from "../containers/LanguagePicker"
@@ -8,13 +9,22 @@ import { isTeamPage } from "./mode"
 import { addressFromTeamPage, describe, enterTeam, savedTeams, saveTeam, TeamClient, TeamError, teamOrigin } from "./api"
 import { Dialog, KeyField } from "./controls"
 import { credentialKinds, hasTeamCredential } from "./generated/models"
-import { sharedInput } from "./sharedInput"
+import { isImeKey, sharedInput } from "./sharedInput"
+
+function revealField(field: Element | null, height: number) {
+  if (!(field instanceof HTMLInputElement)) return
+  const group = field.closest<HTMLElement>(".pt-login .pt-field")
+  if (!group) return
+  const target = group.offsetHeight <= height ? group : field
+  target.scrollIntoView({ block: "nearest" })
+}
 
 export function TeamLogin({ initial, notice, onLogin }: {
   initial: string; notice: string; onLogin: (client: TeamClient) => void
 }) {
   const [servers, setServers] = useState(savedTeams)
   const [address, setAddress] = useState(() => initial || (isTeamPage() ? teamOrigin(location.origin) : "") || servers[0] || "")
+  const [addressIssue, setAddressIssue] = useState<"check" | "paste">()
   const [join, setJoin] = useState(false)
   const [name, setName] = useState("")
   const [secret, setSecret] = useState("")
@@ -24,10 +34,15 @@ export function TeamLogin({ initial, notice, onLogin }: {
   const [busy, setBusy] = useState(false)
   const [help, showHelp] = useState(false)
   const active = useRef<AbortController | null>(null)
-  const focusNext = useRef(false)
+  const focusNext = useRef<"switch" | "help" | HTMLInputElement | null>(null)
+  const helpButton = useRef<HTMLButtonElement>(null)
+  const server = useRef<HTMLInputElement>(null)
   const invited = useRef<HTMLInputElement>(null)
   const signIn = useRef<HTMLButtonElement>(null)
   const origin = teamOrigin(address)
+  const needsAddress = !origin && !!(secret.trim() || name.trim())
+  const invalidAddress = !origin && (!!addressIssue || needsAddress)
+  const { keyboardOpen, vvHeight } = usePiFrame()
   // This is only a local hint. enterTeam still checks the complete format
   // and the destination team before any credential can leave this form.
   const kind = hasTeamCredential(secret) ? secret.trim().split(".", 1)[0] : ""
@@ -37,21 +52,29 @@ export function TeamLogin({ initial, notice, onLogin }: {
     : kind === credentialKinds.session ? t("To sign in on another device, use your member key instead of a session token.") : ""
 
   useEffect(() => {
-    if (!focusNext.current) return
-    focusNext.current = false
-    if (join) invited.current?.focus()
-    else signIn.current?.focus()
-  }, [join])
+    const next = focusNext.current
+    focusNext.current = null
+    if (next === "help") helpButton.current?.focus({ preventScroll: true })
+    else if (next === "switch") (join ? invited : signIn).current?.focus()
+    else if (next && !document.hidden && document.activeElement === document.body) next.focus()
+  }, [join, help, busy, error])
+  // The visual viewport can shrink after the browser has already scrolled
+  // the input into view. Keep its label and address guidance visible too.
+  useLayoutEffect(() => {
+    if (keyboardOpen) revealField(document.activeElement, vvHeight)
+  }, [keyboardOpen, vvHeight, addressIssue, needsAddress])
   useEffect(() => {
     const clear = () => {
       active.current?.abort()
       active.current = null
+      focusNext.current = null
       setBusy(false)
       showHelp(false)
       setSecret("")
       setName("")
       setIssued(null)
       setError("")
+      setAddressIssue(undefined)
       confirmDiscard(false)
     }
     window.addEventListener("pagehide", clear)
@@ -63,6 +86,7 @@ export function TeamLogin({ initial, notice, onLogin }: {
   }, [])
 
   const reset = () => {
+    setAddressIssue(undefined)
     setSecret("")
     setName("")
     setIssued(null)
@@ -76,22 +100,46 @@ export function TeamLogin({ initial, notice, onLogin }: {
     // value. Every other switch starts with an empty, masked field.
     if (misplaced) {
       setSecret(secret.trim())
-      focusNext.current = true
+      focusNext.current = "switch"
     }
     setJoin(!join)
   }
-  const choose = (input: string) => {
+  const choose = (input: string, pasted = false) => {
     reset()
     const value = addressFromTeamPage(input)
     // Do not render pasted credentials in a plain-text address field.
     if (/pt[miehs]1\.|[#?@]/i.test(value) || (value.length - address.length > 1 && /^[A-Za-z0-9_+=-]{16,}$/.test(value.trim()))) {
       setAddress("")
-      setError(t("Enter the server address here. Credentials go in the field below."))
-    } else setAddress(value)
+      setAddressIssue("paste")
+    } else {
+      setAddress(value)
+      if (pasted) setAddressIssue("check")
+    }
+  }
+  const checkAddress = () => {
+    setAddressIssue(current => current ?? "check")
+    server.current?.focus()
+  }
+  const advance = (event: KeyboardEvent<HTMLFormElement>) => {
+    if (event.key !== "Enter" || isImeKey(event.nativeEvent) || !(event.target instanceof HTMLInputElement) || issued || busy) return
+    if (!origin) {
+      event.preventDefault()
+      checkAddress()
+    } else if (event.target === server.current || event.target === invited.current) {
+      const empty = Array.from(event.currentTarget.querySelectorAll<HTMLInputElement>("input:required")).find(field => !field.value.trim())
+      if (!empty) return
+      event.preventDefault()
+      empty.focus()
+    }
+  }
+  const closeHelp = () => {
+    focusNext.current = "help"
+    showHelp(false)
   }
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (busy || !origin || issued || misplaced || unsupported || !secret.trim() || (join && !name.trim())) return
+    const source = document.activeElement
     const controller = active.current = new AbortController()
     const timer = setTimeout(() => controller.abort(), 20000)
     setBusy(true)
@@ -108,6 +156,12 @@ export function TeamLogin({ initial, notice, onLogin }: {
       else setIssued(result)
     } catch (err) {
       if (active.current === controller) {
+        // A disabled fieldset drops focus. Resume an Enter submission at
+        // its field without opening the keyboard after a button tap.
+        if (source instanceof HTMLInputElement && source !== server.current &&
+            err instanceof TeamError && (err.message === "bad_key" || err.message === "bad_invite")) {
+          focusNext.current = source
+        }
         if (!join && name && err instanceof TeamError && err.message === "bad_key") {
           setSecret("")
           setError(t("This member key is no longer valid. Claim another key or ask an administrator for a new invitation."))
@@ -131,13 +185,15 @@ export function TeamLogin({ initial, notice, onLogin }: {
       <fieldset className="contents" disabled={busy || !!issued}>
         <LanguagePicker />
       </fieldset>
-      <form className="pt-login" autoComplete="off" data-pi-login-card="team" onSubmit={e => void submit(e)} aria-label={t("Connect to Pi-Remote")}>
+      <form className="pt-login" autoComplete="off" data-pi-login-card="team" onKeyDown={advance}
+        onFocus={e => { if (keyboardOpen) revealField(e.target, vvHeight) }}
+        onSubmit={e => void submit(e)} aria-label={t("Connect to Pi-Remote")}>
         <div className="pt-title">
           <div className="pt-mark"><PiMark size={28} /></div>
           <div>
             <h1>{t("Connect to Pi-Remote")}</h1>
             {issued || join ? <p>{issued?.name ?? t("Use the address and key for your team.")}</p>
-              : <button type="button" className="pt-link text-left" style={{ marginTop: 0 }} disabled={busy}
+              : <button ref={helpButton} type="button" className="pt-link text-left" style={{ marginTop: 0 }} disabled={busy}
                   onClick={() => showHelp(true)}>{t("New device or lost key?")}</button>}
           </div>
         </div>
@@ -180,10 +236,17 @@ export function TeamLogin({ initial, notice, onLogin }: {
                   ))}
                 </div>
               )}
-              <input type="text" id="pt-address" value={address} autoCapitalize="none" autoCorrect="off" autoComplete="off"
-                required inputMode="url" spellCheck={false} placeholder="192.168.1.20:8443" onChange={e => choose(e.target.value)} />
-              {origin ? <small className="pt-destination">{t("Connect to")} <bdi>{origin}</bdi></small>
-                : <small>{t("Enter an IP address or domain with an optional port. Use HTTPS outside localhost.")}</small>}
+              <input ref={server} type="text" id="pt-address" value={address} autoCapitalize="none" autoCorrect="off" autoComplete="off"
+                required inputMode="url" spellCheck={false} placeholder="192.168.1.20:8443"
+                aria-invalid={invalidAddress || undefined} aria-describedby="pt-address-hint"
+                onBlur={() => { if (!origin && !addressIssue) setAddressIssue("check") }}
+                onChange={e => choose(e.target.value, (e.nativeEvent as InputEvent).inputType === "insertFromPaste")} />
+              <small id="pt-address-hint" role={invalidAddress ? "alert" : undefined}
+                className={origin ? "pt-destination" : invalidAddress ? "pt-error" : undefined}>
+                {origin ? <>{t("Connect to")} <bdi>{origin}</bdi></> : addressIssue === "paste"
+                  ? t("Enter the server address here. Credentials go in the field below.")
+                  : t("Enter an IP address or domain with an optional port. Use HTTPS outside localhost.")}
+              </small>
             </div>
             {join && <label className="pt-field">{t("Invited name")}
               <input ref={invited} value={name} {...sharedInput(setName, issue => setError(issue?.message ?? ""))}
@@ -192,8 +255,13 @@ export function TeamLogin({ initial, notice, onLogin }: {
             <KeyField key={(join ? "join" : "login") + origin} label={join ? t("Invitation code") : t("Member login key")}
               value={secret} onChange={value => { setSecret(value); setError(""); if (!join) setName("") }} />
             {(unsupported || error) && <p className="pt-error" role="alert">{unsupported || error}</p>}
+            {needsAddress && (
+              <button type="button" className="pt-action" aria-describedby="pt-address-hint" onClick={checkAddress}>
+                <ArrowUp size={16} aria-hidden />{t("Team server address")}
+              </button>
+            )}
             {misplaced ? (
-              <button type="button" className="pt-action primary" onClick={switchForm}>
+              !needsAddress && <button type="button" className="pt-action primary" onClick={switchForm}>
                 {join ? t("Move this member key to sign-in") : t("Move this code to the invitation form")} <ArrowRight size={17} />
               </button>
             ) : (
@@ -211,13 +279,13 @@ export function TeamLogin({ initial, notice, onLogin }: {
         )}
       </form>
       {help && (
-        <Dialog title={t("New device or lost key?")} close={() => showHelp(false)}>
+        <Dialog title={t("New device or lost key?")} close={closeHelp}>
           <div className="pt-stack">
             <p>{t("There is no default team password. On a new device, use your saved member key.")}</p>
             <p>{t("After signing in, open Signed-in devices to sign out an old device.")}</p>
             <p>{t("If you lost your key, ask an administrator to reset it and send a new invitation. This signs you out on every device.")}</p>
             <p>{t("If no administrator can sign in, use administrator recovery on the team server.")}</p>
-            <button type="button" className="pt-action primary" onClick={() => showHelp(false)}>{t("Done")}</button>
+            <button type="button" className="pt-action primary" onClick={closeHelp}>{t("Done")}</button>
           </div>
         </Dialog>
       )}

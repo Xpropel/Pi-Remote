@@ -1,4 +1,4 @@
-import { useContext, useState, type ComponentType } from "react"
+import { useContext, useLayoutEffect, useRef, useState, type ComponentType } from "react"
 import { UserRound, UsersRound } from "lucide-react"
 import { t } from "@/i18n/index"
 import { PiVariantBoundary } from "../PiVariantBoundary"
@@ -29,8 +29,19 @@ export function ModeGate({ initial, entry }: { initial: Mode; entry: ComponentTy
   const [{ mode, entry: Active, failed }, show] = useState<Screen>({ mode: initial, entry })
   const [fromTeam, setFromTeam] = useState(() => landingMode() === "personal")
   const [servedByTeam] = useState(() => landingMode() !== undefined)
-  function select(value: Mode) {
+  const restorePicker = useRef(false)
+  // Replacing the entry unmounts the focused button. Keep keyboard users
+  // at the switch after loading, without opening a text field on touch.
+  useLayoutEffect(() => {
+    if (!restorePicker.current || (!Active && !failed)) return
+    restorePicker.current = false
+    if (document.activeElement === document.body) {
+      document.querySelector<HTMLButtonElement>('.pi-mode-picker button[aria-pressed="true"]')?.focus({ preventScroll: true })
+    }
+  }, [Active, failed])
+  function select(value: Mode, focusPicker: boolean) {
     if (value === mode) return
+    restorePicker.current = focusPicker
     try { sessionStorage.setItem(tabPreference, value) } catch { /* memory only */ }
     if (servedByTeam) {
       // On the team origin, reloading a bare / redirects to ?team=1. Keep
@@ -78,10 +89,10 @@ export function ModePicker({ disabled = false }: { disabled?: boolean }) {
   return (
     <div className="pi-mode-picker" role="group" aria-label={t("Connection mode")}>
       <button type="button" disabled={disabled} aria-pressed={state.mode === "personal"}
-        onPointerEnter={prepare} onPointerDown={prepare} onFocus={prepare} onClick={() => state.select("personal")}>
+        onPointerEnter={prepare} onPointerDown={prepare} onFocus={prepare} onClick={event => state.select("personal", event.detail === 0)}>
         <UserRound size={17} aria-hidden />{t("Personal")}
       </button>
-      <button type="button" disabled={disabled} aria-pressed={state.mode === "team"} onClick={() => state.select("team")}>
+      <button type="button" disabled={disabled} aria-pressed={state.mode === "team"} onClick={event => state.select("team", event.detail === 0)}>
         <UsersRound size={18} aria-hidden />{t("Team")}
       </button>
     </div>

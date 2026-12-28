@@ -2,7 +2,7 @@ import { createContext, useContext } from "react"
 
 export type Mode = "personal" | "team"
 export const tabPreference = "pi_remote_mode_v1"
-export const ModeContext = createContext<{ mode: Mode; fromTeam: boolean; select: (mode: Mode) => void } | null>(null)
+export const ModeContext = createContext<{ mode: Mode; fromTeam: boolean; select: (mode: Mode, focusPicker: boolean) => void } | null>(null)
 
 export function landingMode(): Mode | undefined {
   const value = new URLSearchParams(location.search).get("team")
