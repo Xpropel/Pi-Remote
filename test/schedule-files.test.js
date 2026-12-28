@@ -3,7 +3,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const { ScheduleStore } = require("../relay/schedule");
+const { ScheduleStore, scheduleCid, validateScheduleInput } = require("../relay/schedule");
 const { ACCT, T0, makeWorld, createOnce } = require("./helpers/schedule");
 
 for (const discovery of ["account", "scan"]) {
@@ -273,4 +273,68 @@ test("a transient stat failure just after installing the dispatch marker allows 
   w.deliveries[0].done({ ok: true, confirmed: true });
   w.engine.tick();
   assert.equal(w.deliveries.length, 1);
+});
+
+test("a saved timer must have lossless integer timestamps accepted by the schedule protocol", () => {
+  const { scheduleItem } = require("../relay/api/contract.mjs");
+  const w = makeWorld();
+  w.addRoom("clock");
+  const timer = createOnce(w, "clock", T0 + 100);
+  const table = w.store._file(ACCT);
+  const initial = fs.readFileSync(table, "utf8");
+  for (const field of ["createdAt", "stateAt", "lastFiredAt", "nextAt", "expireAt"]) {
+    for (const value of [0, T0 + 0.125]) {
+      const raw = JSON.parse(initial);
+      raw.entries[0][field] = value;
+      if (field === "nextAt") raw.entries[0].at = value;
+      fs.writeFileSync(table, JSON.stringify(raw));
+      const store = new ScheduleStore(w.accountsDir, { now: w.now });
+      store.prime(ACCT);
+      assert.ok(store.readPending, field + " " + value);
+      assert.deepEqual(store.armedEntries(true, true), []);
+      fs.writeFileSync(table, initial);
+      store.retryWrites();
+      assert.equal(store.get(ACCT, timer.id).text, timer.text);
+      assert.ok(scheduleItem.is(store.listRoom(ACCT, timer.roomId)[0]));
+    }
+  }
+});
+
+for (const route of ["acknowledgement", "reconnect", "late receipt"]) {
+  test("the next run cannot push a recurring timer beyond the calendar on " + route, () => {
+    const w = makeWorld();
+    const room = w.addRoom("clock", route !== "reconnect");
+    const end = 8640000000000000;
+    const intervalMs = (end - 2 - T0) / (route === "late receipt" ? 2 : 1);
+    const timer = w.engine.create(ACCT, { roomId: "clock", text: "last tick", segment: "steer",
+      kind: "every", intervalMs, expireAt: end }).entry;
+    w.setNow(timer.nextAt);
+    w.engine.tick();
+    const sent = route === "reconnect" ? 0 : 1;
+    assert.equal(w.deliveries.length, sent);
+    if (sent) w.deliveries[0].done({ ok: true, pending: route === "late receipt", confirmed: route === "acknowledgement" });
+    w.setNow(end - 1);
+    room.online = true;
+    if (route === "late receipt") w.engine.noteRemoteDelivered(scheduleCid(timer, 1), w.now(), room);
+    if (route === "reconnect") w.engine.tick();
+    const store = new ScheduleStore(w.accountsDir, { now: w.now });
+    store.prime(ACCT);
+    assert.equal(store.readPending, false);
+    assert.equal(store.get(ACCT, timer.id).nextAt, end);
+    w.advance(1);
+    w.engine.tick();
+    assert.equal(timer.retireReason, "expired");
+    assert.equal(w.deliveries.length, sent);
+  });
+}
+
+test("schedule validation cannot acknowledge fractional milliseconds or an invalid default expiry", () => {
+  const fields = { roomId: "clock", text: "time", segment: "steer" };
+  for (const timing of [
+    { kind: "once", at: T0 + 0.25 }, { kind: "every", intervalMs: 60001.5 },
+    { kind: "once", at: T0 + 1, expireAt: T0 + 2.25 },
+  ]) assert.equal(validateScheduleInput({ ...fields, ...timing }, T0).code, "bad_args");
+  const end = 8640000000000000;
+  const result = validateScheduleInput({ ...fields, kind: "once", at: end - 1 }, end - 2);
+  assert.equal(result.fields.expireAt, end);
 });

@@ -102,8 +102,21 @@ function capStr(value, maxChars) {
   return chars.slice(0, maxChars).join("");
 }
 
+// The wire uses positive, whole milliseconds. Date's TimeClip range
+// ends before Number.MAX_SAFE_INTEGER.
+const CALENDAR_END = 8_640_000_000_000_000;
+
+/** @param {unknown} value @returns {value is number} */
 function validTimestamp(value) {
-  return typeof value === "number" && value >= 0 && Number.isFinite(new Date(value).getTime());
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= CALENDAR_END;
+}
+
+// Expiry takes precedence at equality, so an unrepresentable future run
+// can only reach its expiry. Never persist a timestamp we cannot reload.
+/** @param {{intervalMs: number, expireAt: number}} entry @param {number} from */
+function followingRun(entry, from) {
+  const next = from + entry.intervalMs;
+  return next <= CALENDAR_END ? next : entry.expireAt;
 }
 
 /** The schedule table authorizes future sends. A bad counter, target or
@@ -298,16 +311,16 @@ function validateScheduleInput(raw, now) {
   }
   if (kind === "once") {
     const at = Number(raw.at);
-    if (!validTimestamp(at) || at <= 0) return bad("One-time schedule requires a target time");
+    if (!validTimestamp(at)) return bad("One-time schedule requires a target time");
     if (at < now - SCHEDULE_AT_TOLERANCE_MS) return bad("Target time is in the past");
     fields.at = at;
     fields.nextAt = at;
   } else {
     const intervalMs = Number(raw.intervalMs);
-    if (!Number.isFinite(intervalMs) || intervalMs < SCHEDULE_MIN_INTERVAL_MS || !validTimestamp(now + intervalMs)) {
+    if (!Number.isSafeInteger(intervalMs) || intervalMs < SCHEDULE_MIN_INTERVAL_MS || !validTimestamp(now + intervalMs)) {
       return bad("Heartbeat interval must be at least 60 seconds");
     }
-    fields.intervalMs = Math.floor(intervalMs);
+    fields.intervalMs = intervalMs;
     fields.nextAt = now + fields.intervalMs;
   }
   if (raw.maxFires != null) {
@@ -320,7 +333,7 @@ function validateScheduleInput(raw, now) {
     if (!validTimestamp(expireAt) || expireAt <= now) return bad("Expiration time must be in the future");
     fields.expireAt = expireAt;
   } else {
-    fields.expireAt = now + SCHEDULE_DEFAULT_EXPIRE_MS;
+    fields.expireAt = Math.min(now + SCHEDULE_DEFAULT_EXPIRE_MS, CALENDAR_END);
   }
   // Expiration wins at equality in tick(). Never acknowledge a timer that cannot fire.
   if (fields.nextAt >= fields.expireAt) return {
@@ -334,6 +347,6 @@ module.exports = {
   SCHEDULE_RETAIN_MS, SCHEDULE_ROOM_ARMED_MAX, SCHEDULE_ACCOUNT_ARMED_MAX, SCHEDULE_CONFIRM_MS,
   SCHEDULE_TEXT_MAX_BYTES, SCHEDULE_TEXT_PREVIEW_CHARS, SAVE_ERROR, CANCEL_ERROR, UNCONFIRMED,
   validateScheduleInput, cleanEntry, wireOf, scheduleCid, parseScheduleCid,
-  sameRequest, matchesTarget, awaitingReceipt, markFailed,
+  sameRequest, followingRun, matchesTarget, awaitingReceipt, markFailed,
   newScheduleId, pastRetention, decodeTable, persistOf,
 };

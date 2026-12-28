@@ -26,6 +26,7 @@ const {
   SCHEDULE_TEXT_MAX_BYTES, SCHEDULE_TEXT_PREVIEW_CHARS, SAVE_ERROR, CANCEL_ERROR, UNCONFIRMED,
   validateScheduleInput, cleanEntry, wireOf, scheduleCid, parseScheduleCid,
   sameRequest, matchesTarget, awaitingReceipt, markFailed,
+  followingRun,
 } = require("./scheduleRecord");
 
 /** Fixed inbox error titles: report status only, never message body (matches push-content minimization). */
@@ -402,7 +403,7 @@ class ScheduleEngine {
   _resumeInterval(entry, now) {
     delete entry.deliveryPending;
     if (entry.state === "armed" && entry.kind === "every" && entry.nextAt <= now) {
-      entry.nextAt = now + entry.intervalMs;
+      entry.nextAt = followingRun(entry, now);
     }
     this.store.update(entry, now);
     if (entry.retireReason === "session_ended") this._restoreAlerts([entry], now);
@@ -534,7 +535,7 @@ class ScheduleEngine {
       if (entry.kind === "every" && entry._missedOffline) {
         // Do not replay missed offline ticks: restart interval from recovery time.
         entry._missedOffline = false;
-        entry.nextAt = now + entry.intervalMs;
+        entry.nextAt = followingRun(entry, now);
         this.store.update(entry, now, batch.writes);
         continue;
       }
@@ -601,7 +602,7 @@ class ScheduleEngine {
           this._retire(entry, outcome.canceled ? "canceled" : "max_fires", settledAt, writes);
         } else {
           // Advance on schedule: max(settledAt, prevNextAt) + intervalMs avoids drift and burst catch-up.
-          entry.nextAt = Math.max(settledAt, prevNextAt) + entry.intervalMs;
+          entry.nextAt = followingRun(entry, Math.max(settledAt, prevNextAt));
           this.store.update(entry, settledAt, writes);
         }
       } else {
