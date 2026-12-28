@@ -353,10 +353,14 @@ function verifyEntries(db, total) {
   }
 }
 
-// Offline verification must not import a legacy file, migrate schema,
-// recover a journal or create any catalog. Only inspect a closed copy.
-/** @param {string} file */
-function inspectCatalog(file) {
+// Inspect only closed copies. A live opener may create an empty file,
+// import old rows, upgrade a schema or attempt journal recovery.
+/**
+ * @template T
+ * @param {string} file @param {number} application @param {number} version
+ * @param {(db: DatabaseSync) => T} inspect @returns {T}
+ */
+function inspectClosedDatabase(file, application, version, inspect) {
   const before = fileInfo(file);
   if (!before || before.size < 100 || ["-journal", "-wal", "-shm"].some(suffix => fileInfo(file + suffix))) {
     throw unavailable("catalog_offline");
@@ -373,18 +377,26 @@ function inspectCatalog(file) {
   const db = new DatabaseSync(file, { readOnly: true, allowExtension: false });
   try {
     db.exec("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY;");
-    if (db.prepare("PRAGMA application_id").get()?.application_id !== APPLICATION ||
-        db.prepare("PRAGMA user_version").get()?.user_version !== SCHEMA ||
+    if (db.prepare("PRAGMA application_id").get()?.application_id !== application ||
+        db.prepare("PRAGMA user_version").get()?.user_version !== version ||
         db.prepare("PRAGMA quick_check(1)").get()?.quick_check !== "ok") throw unavailable("catalog_invalid");
+    const result = inspect(db);
+    if (!sameRevision(before, fileInfo(file))) throw unavailable("catalog_changed");
+    return result;
+  } finally { db.close(); }
+}
+
+/** @param {string} file */
+function inspectCatalog(file) {
+  return inspectClosedDatabase(file, APPLICATION, SCHEMA, db => {
     const row = db.prepare("SELECT * FROM catalog WHERE singleton=1").get();
     if (!validHeader(row)) throw unavailable("catalog_invalid");
     const old = file.slice(0, -".sqlite".length) + ".jsonl";
     const source = snapshot(old);
     if (source && source.hash !== row.imported) throw unavailable("catalog_conflict");
     verifyEntries(db, row.total);
-    if (!sameRevision(before, fileInfo(file))) throw unavailable("catalog_changed");
     return row;
-  } finally { db.close(); }
+  });
 }
 
 /** @param {string} file */
@@ -396,5 +408,5 @@ function inspectLegacyCatalog(file) {
 
 module.exports = {
   inspectLegacyCatalog, openDatabase, transaction, revision, putRows, unpack, liveSession, validState,
-  prepareWriter, fileInfo, unavailable, inspectCatalog,
+  prepareWriter, fileInfo, unavailable, inspectCatalog, inspectClosedDatabase,
 };

@@ -65,6 +65,9 @@ function inspect(relative, file) {
     case "invalid_credentials":
       failures.add("Registration data is incomplete or invalid. Keep the original files and use a verified backup.");
       break;
+    case "invalid_operations":
+      failures.add("Operation receipts are incomplete or unavailable. Preserve the database and its journal together.");
+      break;
     case "invalid_catalog":
       failures.add("A session catalog is incomplete, belongs to another location or has an outstanding journal.");
       break;
@@ -95,6 +98,7 @@ function walk(dir, relative, depth, roots) {
     const entry = fs.lstatSync(file);
     const child = relative + "/" + name;
     if (entry.isDirectory()) {
+      inspect(child, file);
       walk(file, child, depth + 1, roots);
     } else if (entry.isFile() && entry.nlink === 1) {
       fs.accessSync(file, fs.constants.R_OK);

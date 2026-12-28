@@ -4,6 +4,7 @@
 // construct a live index or open a catalog in read/write mode. Return
 // categories only, so an operator report cannot contain a private row.
 const { safeKey } = require("./index");
+const { inspectOperations } = require("./operationLedger");
 const { readBinding } = require("./personalData");
 const { inspectCredentials } = require("./credentialFiles");
 const { inspectCatalog, inspectLegacyCatalog } = require("./catalogDatabase");
@@ -20,6 +21,11 @@ function inspectDataFile(relative, file, counts) {
     catch { return "invalid_owner"; }
   }
   if (!relative.startsWith("accounts/")) return null;
+  if (relative === "accounts/operations.sqlite") {
+    try { inspectOperations(file); return "operations"; }
+    catch { return "invalid_operations"; }
+  }
+  if (/^accounts\/operations\.sqlite-(?:journal|wal|shm)$/.test(relative)) return "invalid_operations";
   const parts = relative.split("/");
   if (parts.length === 3 && parts[2] === "schedules.json") {
     try {

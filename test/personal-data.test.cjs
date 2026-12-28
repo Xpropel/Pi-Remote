@@ -380,6 +380,99 @@ function preflight(t) {
   return { data, accounts, rooms, check, file, registry, marker };
 }
 
+function operationFixtures(accounts) {
+  const { Operations } = require("../relay/api/operations.js");
+  const saved = new Operations(accounts);
+  const client = { _state: { accountId: "admin", auth: "token" } };
+  const request = () => ({ op: "profile.update", idempotencyKey: randomUUID(),
+    params: { deviceId: "pc", ifRevision: "a".repeat(32), patch: { hideThinkingBlock: true } } });
+  const edits = [request(), request()];
+  try {
+    saved.run(client, edits[0], { reply() {}, fail: assert.fail }, done => done.reply({ changed: true }));
+    saved.run(client, edits[1], { reply: assert.fail, fail: assert.fail }, () => {});
+  } finally { saved.close(); }
+  return {
+    file: saved.file,
+    verify(directory) {
+      const receipts = new Operations(directory);
+      try {
+        const results = [];
+        for (const edit of edits) receipts.run(client, edit, {
+          reply: assert.fail, fail: code => results.push(code),
+        }, () => assert.fail("A stored request was dispatched again"));
+        assert.deepEqual(results, ["already_applied", "result_unknown"]);
+      } finally { receipts.close(); }
+    },
+  };
+}
+
+test("backup and restore check pending and committed operation receipts before publishing a copy", t => {
+  const { data, accounts, home, backup, out, run, logs, marker } = fixture(t);
+  const { file, verify } = operationFixtures(accounts);
+  const before = inventory(data);
+  const note = run("--backup", backup);
+  assert.equal(run("--verify-backup", backup).sha256, note.sha256);
+  assert.ok(run("--restore-backup", backup, "--out", out).ok);
+  verify(join(out, "accounts"));
+  assert.deepEqual(inventory(data), before);
+  const destination = join(home, "unreadable");
+  fs.writeFileSync(file, marker);
+  assert.throws(() => run("--backup", destination), { code: "operations" });
+  assert.ok(!fs.existsSync(join(destination, "manifest.json")));
+  assert.equal(fs.readFileSync(file, "utf8"), marker);
+  const retry = join(home, "rehearsal");
+  fs.writeFileSync(join(backup, "data", "accounts", "operations.sqlite"), marker);
+  assert.throws(() => run("--verify-backup", backup), { code: "operations" });
+  assert.throws(() => run("--restore-backup", backup, "--out", retry), { code: "operations" });
+  assert.ok(!fs.existsSync(retry));
+  assert.ok(!logs.join(" ").includes(marker));
+});
+
+test("offline validation notices a directory in place of a required data file", t => {
+  const { accounts, home, rooms, run } = fixture(t);
+  const profile = join(accounts, safeKey("admin"));
+  for (const [file, code] of [
+    [join(accounts, "operations.sqlite"), "operations"],
+    [join(profile, "sessions", safeKey("desk") + ".sqlite"), "catalog"],
+    [join(profile, "devices.jsonl"), "credentials"],
+    [join(profile, "schedules.json"), "schedules"],
+    [join(rooms, ".pi-remote-profile.json"), "owner"],
+  ]) {
+    fs.mkdirSync(file, { recursive: true });
+    const copy = join(home, "copy-" + code);
+    assert.throws(() => run("--backup", copy), { code });
+    assert.ok(!fs.existsSync(join(copy, "manifest.json")));
+    assert.ok(fs.statSync(file).isDirectory());
+    fs.rmdirSync(file);
+  }
+});
+
+test("container preflight rejects inconsistent operation storage without opening it for recovery", t => {
+  const { accounts, check, marker } = preflight(t);
+  const { file } = operationFixtures(accounts);
+  check(0, /verification passed/, "--offline");
+  fs.writeFileSync(file + "-journal", marker);
+  check(1, /operation receipts/i, "--offline");
+  fs.unlinkSync(file + "-journal");
+  const before = fs.readFileSync(file);
+  const { DatabaseSync } = require("node:sqlite");
+  for (const sql of [
+    "PRAGMA user_version=100",
+    "DROP INDEX expiry",
+    "UPDATE operations SET ref='short' WHERE outcome='pending'",
+    "UPDATE operations SET deadline=0",
+    "UPDATE operations SET outcome=''",
+  ]) {
+    const db = new DatabaseSync(file);
+    try { db.exec(sql); } finally { db.close(); }
+    check(1, /operation receipts/i, "--offline");
+    fs.writeFileSync(file, before);
+  }
+  fs.unlinkSync(file);
+  fs.mkdirSync(file);
+  check(1, /operation receipts/i, "--offline");
+});
+
 test("container preflight checks the original registrations, bindings and file types without editing them", t => {
   const { check, data, rooms, accounts, file, registry, marker } = preflight(t);
   check(0, /2 registration files, 1 session catalogs/);

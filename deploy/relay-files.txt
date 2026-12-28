@@ -51,6 +51,7 @@ manifestBatch.js
 messageDispatch.js
 metadata.js
 notify.js
+operationLedger.js
 pairing.js
 personalData.js
 prefs.js

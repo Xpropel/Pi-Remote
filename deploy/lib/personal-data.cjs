@@ -31,6 +31,7 @@ const messages = {
   owner: "Cannot verify the account that owns these transcripts. Keep the original profile binding.",
   credentials: "Registration records could not be verified. Keep the original files and run personal --diagnose.",
   schedules: "A scheduled message table is incomplete or belongs to another account. Preserve the original data.",
+  operations: "Cannot verify operation receipts. Keep the original database and its journal together and use a verified backup.",
   catalog: "A session database is incomplete or cannot be verified. Keep the original database and any journal together.",
   integrity: "Backup contents or timestamps differ from the recorded fingerprint. Use a verified copy.",
   restore_uncertain: "Could not confirm the restored directory is safely offline. Do not start it. Keep it private and restore to a new destination.",
@@ -249,6 +250,9 @@ function mirror(roots, dest, { held = false, validate = false, createdAt, versio
       const child = relative + "/" + name;
       const version = fs.lstatSync(file);
       if (version.isDirectory()) {
+        // A mistaken directory at a known file location is not a
+        // missing optional database. Validate the name before recursing.
+        if (validate) inspect(child, file, stats);
         walk(file, child, level + 1);
         continue;
       }
