@@ -55,6 +55,10 @@ class TeamLive {
     this.hosts = new Map();
     /** @type {Set<Viewer>} */
     this.viewers = new Set();
+    // Thread IDs are unique. Counts only decide whether to schedule a
+    // flush. Publication still checks the running job, login and grant.
+    /** @type {Map<string, number>} */
+    this.previewReaders = new Map();
     /** @type {Map<string, Interrupted>} */
     this.interruptions = new Map();
     this.closed = false;
@@ -124,6 +128,7 @@ class TeamLive {
         if ("host" in peer) this.detach(peer);
         else {
           this.viewers.delete(peer);
+          this.leaveThread(peer);
           const departed = peer;
           this.notifyViewers(() => this.presenceChanged(departed));
         }
@@ -194,6 +199,26 @@ class TeamLive {
     return peer;
   }
 
+  /** @param {Viewer} peer */
+  leaveThread(peer) {
+    const { project, thread } = peer;
+    peer.thread = peer.cursor = null;
+    if (!thread) return;
+    const count = this.previewReaders.get(thread);
+    if (count && count > 1) {
+      this.previewReaders.set(thread, count - 1);
+      return;
+    }
+    this.previewReaders.delete(thread);
+    // Keep the accumulated UTF-8 prefix for a later subscription.
+    // That subscription will check the job and grant again.
+    const turn = project && this.hosts.get(project)?.turn;
+    if (turn && turn.thread === thread && turn.timer) {
+      clearTimeout(turn.timer);
+      turn.timer = null;
+    }
+  }
+
   /** @param {Viewer} peer @param {unknown} frame */
   watch(peer, frame) {
     check(subscribe.is(frame) && frame.watchId > peer.watchId);
@@ -201,7 +226,8 @@ class TeamLive {
     const actor = this.store.lookup(peer.hash);
     if (!actor) return peer.socket.close(4001);
     check((!administration || (!projectId && actor.role === "admin")) && (!threadId || projectId) && (!resume || threadId));
-    Object.assign(peer, { watchId, administration, devices, project: null, thread: null, cursor: null });
+    this.leaveThread(peer);
+    Object.assign(peer, { watchId, administration, devices, project: null });
     let available = true, current = null;
     try {
       if (projectId) {
@@ -212,6 +238,7 @@ class TeamLive {
         const { project } = this.store.thread(actor, threadId);
         check(project.id === projectId, "missing", 404);
         peer.thread = threadId;
+        this.previewReaders.set(threadId, (this.previewReaders.get(threadId) ?? 0) + 1);
         const host = this.hosts.get(projectId);
         const turn = host?.turn;
         if (turn && this.online(projectId) && turn.thread === threadId && turn.stopping === undefined && this.store.running(host.host, turn.taskId)) {
@@ -418,7 +445,8 @@ class TeamLive {
       const lost = !!revoked?.has(actor.id);
       if (!lost && !permits(actor.bits, "view")) return;
       if (lost && peer.project === projectId) {
-        peer.project = peer.thread = peer.cursor = null;
+        this.leaveThread(peer);
+        peer.project = null;
       }
       event(peer, { type: "access", projectId, revoked: lost });
     });
@@ -472,7 +500,7 @@ class TeamLive {
       if (resource === "messages" || resource === "removed") {
         const threadId = audience.thread;
         check(threadId, "unavailable", 503);
-        if (resource === "removed" && peer.thread === threadId) peer.thread = peer.cursor = null;
+        if (resource === "removed" && peer.thread === threadId) this.leaveThread(peer);
         event(peer, { type: "change", resource, projectId, threadId, tasks });
       } else if (resource === "tasks" && audience.addedOnly) {
         event(peer, { type: "change", resource, projectId, addedOnly: true });
@@ -498,7 +526,8 @@ class TeamLive {
       if (failed) this.notifyViewers(() => this.change(peer.host.id, "messages", turn));
       return;
     }
-    turn.timer ??= setTimeout(() => {
+    if (turn.timer || !this.previewReaders.has(turn.thread)) return;
+    turn.timer = setTimeout(() => {
       try { this.flush(peer, turn); }
       catch { peer.socket.close(1011); }
     }, first ? FIRST_PREVIEW_MS : PREVIEW_MS);
@@ -509,7 +538,8 @@ class TeamLive {
     if (turn.timer) clearTimeout(turn.timer);
     turn.timer = null;
     if (this.closed || peer.turn !== turn || turn.stopping !== undefined ||
-      peer.socket.readyState !== WebSocket.OPEN || this.hosts.get(peer.host.id) !== peer) return;
+      peer.socket.readyState !== WebSocket.OPEN || this.hosts.get(peer.host.id) !== peer ||
+      !this.previewReaders.has(turn.thread)) return;
     if (!this.store.running(peer.host, turn.taskId)) return this.abort(peer, "stopped");
     this.notifyViewers(() => this.publishPreview(peer, turn));
   }
@@ -721,6 +751,7 @@ class TeamLive {
     this.disconnectAll();
     this.hosts.clear();
     this.viewers.clear();
+    this.previewReaders.clear();
     this.interruptions.clear();
     this.closing = closeAll(() => closeChannel(this.events), () => closeChannel(this.workers));
     return this.closing;

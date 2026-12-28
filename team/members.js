@@ -45,6 +45,12 @@ const pendingReviews = `FROM jobs j WHERE j.project=p.id AND j.project_rev=p.rev
   AND j.state='approval' AND j.member!=g.member`;
 const reviewCount = `CASE WHEN ${reviewing} THEN (SELECT count(*) ${pendingReviews}) ELSE 0 END`;
 
+// Keep these two lookups separate. After ANALYZE an OR across the
+// roles can make SQLite walk every project's queue under the write lock.
+const activeWork = "state IN ('queued','approval','running')";
+const authored = "member=? AND " + activeWork;
+const approved = "approver=? AND " + activeWork;
+
 /** @param {AuditQuery} query @returns {{sql: string, args: Binding[], exact?: boolean, prefix?: string}} */
 function auditSearch(query) {
   const key = query.q && searchKey(query.q);
@@ -577,9 +583,9 @@ class Membership {
     // A reviewer can have many approvals from the same author. Preserve
     // the original audience once per state. Only a running turn updates
     // a transcript and needs its thread ID.
-    const affected = this.db.all(`SELECT DISTINCT project,member,state,
-      CASE WHEN state='running' THEN thread END AS thread FROM jobs
-      WHERE (member=? OR approver=?) AND state IN ('queued','approval','running')`, id, id);
+    const fields = "project,member,state,CASE WHEN state='running' THEN thread END AS thread";
+    const affected = this.db.all(`SELECT ${fields} FROM jobs INDEXED BY member_queue WHERE ${authored}
+      UNION SELECT ${fields} FROM jobs INDEXED BY reviewer_queue WHERE ${approved}`, id, id);
     outcome.affected = affected.map(item => ({
       project: label(item.project), member: label(item.member), state: label(item.state), thread: optionalLabel(item.thread),
     }));
@@ -593,9 +599,11 @@ class Membership {
     if (credentials) this.db.run("DELETE FROM invitations WHERE subject=? OR issuer=?", id, id);
     // Never revive a pre-change task after a regrant. The author of a
     // request interrupted by a reviewer's access change can see the outcome.
-    this.db.run(`UPDATE jobs SET state=CASE WHEN state='running' OR approver=? THEN 'interrupted' ELSE 'blocked' END,
-        issue='permissions_changed',prompt=CASE WHEN member=? THEN '' ELSE prompt END
-      WHERE (member=? OR approver=?) AND state IN ('queued','approval','running')`, id, id, id, id);
+    this.db.run(`UPDATE jobs INDEXED BY member_queue
+      SET state=CASE WHEN state='running' OR approver=? THEN 'interrupted' ELSE 'blocked' END,
+        issue='permissions_changed',prompt='' WHERE ${authored}`, id, id);
+    this.db.run(`UPDATE jobs INDEXED BY reviewer_queue SET state='interrupted',issue='permissions_changed'
+      WHERE ${approved}`, id);
     this.db.run("UPDATE members SET revision=revision+1 WHERE id=?", id);
     // A project contact must remain active and explicitly authorized.
     outcome.clearedOwners = this.db.all(`UPDATE projects SET owner=NULL WHERE owner=? AND NOT EXISTS (

@@ -179,6 +179,97 @@ test("subscription snapshots fill only the missing UTF-8 interval and disappear 
   assert.equal((await f.owner.history(thread.id)).items.at(-1).body, "Canonical answer");
 });
 
+test("unwatched turns keep resumable previews without scheduling delivery or reading the queue", async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const viewers = t.mock.method(TeamLive.prototype, "attachViewer");
+  const f = await service(t);
+  const a = await f.project("First"), b = await f.project("Second");
+  const topic = await f.owner.start(a.id, { title: "Live" });
+  const other = await f.owner.start(b.id, { title: "Elsewhere" });
+  const worker = await f.connect(a.key, true);
+  const first = await f.connect(f.owner.session), second = await f.connect(f.owner.session);
+  const [{ this: live, result: left }, { result: right }] = viewers.mock.calls;
+  const host = live.hosts.get(a.id);
+  // Drive both handlers synchronously so changes of subscription are
+  // guaranteed to precede the pending timer. Receive on the real sockets.
+  const watch = (client, peer, projectId = null, threadId = null, resume) => {
+    const watchId = peer.watchId + 1;
+    live.watch(peer, { type: "subscribe", watchId, projectId, threadId, administration: false, ...(resume && { resume }) });
+    return client.wait("subscribed", frame => frame.watchId === watchId);
+  };
+  const progress = text => live.receive(host, { type: "progress", taskId: host.turn.taskId, offset: host.turn.bytes, text });
+  const submit = async message => {
+    const task = await f.owner.submit(topic.id, { message });
+    await claim(worker, task.id);
+    return task.id;
+  };
+  const id = await submit("First task");
+  const mismatch = await watch(first, left, b.id, topic.id);
+  assert.equal(mismatch.available, false);
+  assert.equal(mismatch.preview, null);
+  await watch(first, left, b.id, other.id);
+  await watch(second, right, a.id);
+  const prefix = "开始🙂";
+  const running = t.mock.method(live.store, "running");
+  progress(prefix);
+  assert(!host.turn.timer);
+  assert.equal(running.mock.callCount(), 0);
+  const start = await watch(first, left, a.id, topic.id);
+  assert.deepEqual(start.preview, { taskId: id, offset: 0, text: prefix });
+  await watch(second, right, a.id, topic.id);
+  progress(" shared");
+  const switched = watch(first, left, b.id, other.id);
+  assert(host.turn.timer);
+  live.flush(host, host.turn);
+  await switched;
+  const delta = await second.wait("progress");
+  assert.equal(delta.text, " shared");
+  assert.equal(delta.offset, Buffer.byteLength(prefix));
+  assert(!first.frames.some(frame => frame.type === "progress"));
+
+  progress(" pending");
+  assert(host.turn.timer);
+  await watch(second, right);
+  assert(!host.turn.timer);
+  running.mock.resetCalls();
+  for (let i = 0; i < 100; i++) progress("答");
+  assert(!host.turn.timer);
+  assert.equal(running.mock.callCount(), 0);
+  const resume = { taskId: id, offset: Buffer.byteLength(prefix + " shared") };
+  const returned = await watch(first, left, a.id, topic.id, resume);
+  assert.deepEqual(returned.preview, { ...resume, text: " pending" + "答".repeat(100) });
+  assert.equal(running.mock.callCount(), 1);
+
+  const departed = once(left.socket, "close", { signal: AbortSignal.timeout(5000) });
+  first.ws.close();
+  await departed;
+  progress(" complete");
+  assert(!host.turn.timer);
+  assert.equal((await finish(worker, id, "Committed")).disposition, "committed");
+  assert.equal((await f.owner.history(topic.id)).items.at(-1).body, "Committed");
+  const next = await submit("Cancelled task");
+  progress("Unwatched");
+  assert(!host.turn.timer);
+  await f.owner.decide(next, { action: "cancel", taskRevision: 2 });
+  assert.equal((await worker.wait("abort")).taskId, next);
+  assert.equal((await finish(worker, next, "Late")).disposition, "discarded");
+  assert.equal((await f.owner.call("tasks/" + next)).issue, "cancelled");
+
+  const invalid = await submit("Check offsets");
+  worker.send({ type: "progress", taskId: invalid, offset: 1, text: "Wrong offset" });
+  assert.equal((await worker.wait("abort")).reason, "invalid_progress");
+  assert.equal((await finish(worker, invalid, "Ignored")).disposition, "failed");
+  assert.equal(live.previewReaders.size, 0);
+  await watch(second, right, a.id, topic.id);
+  await f.owner.remove(topic.id);
+  await second.wait("change", item => item.resource === "removed");
+  assert.equal(live.previewReaders.size, 0);
+  await watch(second, right, b.id, other.id);
+  await f.owner.call("admin/projects/" + b.id + "/replacements", { ...await f.owner.guard(), projectRevision: 1 });
+  await second.wait("access", item => item.projectId === b.id && item.revoked);
+  assert.equal(live.previewReaders.size, 0);
+});
+
 test("a stale task decision cannot cancel an already dispatched turn and late work cannot overwrite cancellation", async t => {
   const f = await service(t);
   const p = await f.project("Atomic");
@@ -1136,6 +1227,9 @@ test("large reviewer changes retain exact work counts but only one notification 
   const profile = fixture(t);
   const f = await service(t, profile);
   const p = await f.project("Workload", true);
+  const other = await f.project("Independent");
+  const elsewhere = await f.owner.start(other.id, { title: "Unrelated" });
+  const separate = await f.owner.submit(elsewhere.id, { message: "Keep running" });
   const a = await f.owner.start(p.id, { title: "A" }), b = await f.owner.start(p.id, { title: "B" });
   const reviewer = await participant(f, p, "Reviewer", 35);
   const writer = await participant(f, p, "Author", 3);
@@ -1144,30 +1238,75 @@ test("large reviewer changes retain exact work counts but only one notification 
     const task = await (i < 10 ? writer : f.owner).submit(i % 2 ? b.id : a.id, { message: "Draft " + i });
     jobs.push(await reviewer.decide(task.id, { action: "approve" }));
   }
-  await reviewer.submit(a.id, { message: "My request" });
+  const own = await reviewer.submit(a.id, { message: "My request" });
   await f.app.close();
   const db = openTeam(profile.dir);
   cleanup(t, () => db.close());
   const store = new TeamStore(db);
   const admin = store.session(store.login({ key: f.owner.key }).session);
   const actor = store.session(store.login({ key: writer.key }).session);
-  const host = store.host(p.key);
+  const host = store.host(p.key), independent = store.host(other.key);
   assert.equal(store.dispatch(host, jobs[0].id).threadId, a.id);
+  assert.equal(store.dispatch(independent, separate.id).threadId, elsewhere.id);
+  // Grow another project's queue after the planner has seen a small
+  // database. The edit must still seek directly to this member's work.
+  db.db.exec("ANALYZE");
+  db.write(() => {
+    db.run(`WITH RECURSIVE authors(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM authors WHERE i<16)
+      INSERT INTO members(id,name,login,role,active,revision,key_hash,created)
+      SELECT printf('%032x',i),'Other '||i,'other'||i,'member',1,1,'test-'||i,1700000000000+i FROM authors`);
+    db.run("INSERT INTO grants SELECT id,?,3 FROM members WHERE login GLOB 'other[0-9]*'", other.id);
+    db.run(`WITH RECURSIVE work(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM work WHERE i<1024)
+      INSERT INTO jobs(id,request,fingerprint,member,member_rev,project,project_rev,thread,prompt,created,state)
+      SELECT printf('%032x',i),printf('%032x',i),'sample',printf('%032x',1+i%16),1,?,1,?,'Other',1700000000000+i,'queued'
+      FROM work`, other.id, elsewhere.id);
+  });
   const { member } = store.memberStatus(admin, reviewer.member.id);
   assert.equal(member.impact.running, 1);
   assert.equal(member.impact.queued, 12);
-  const outcome = {};
-  store.edit(admin, member.id, {
+  const edit = outcome => store.edit(admin, member.id, {
     memberRevision: member.revision, proof: f.owner.key, impact: member.impact,
     grants: { [p.id]: { projectRevision: 1, ownerId: admin.id, before: 35, bits: 3 } },
   }, outcome);
+  const ownTask = () => ({ ...db.one("SELECT state,prompt FROM jobs WHERE id=?", own.id) });
+  // The first update scrubbed this reviewer's own request. A failure in
+  // the second must restore the prompt, grant and exact work revision.
+  db.db.exec(`CREATE TEMP TRIGGER busy_reviewer BEFORE UPDATE OF state ON jobs
+    WHEN old.approver IS NOT NULL AND new.issue='permissions_changed'
+    BEGIN SELECT RAISE(ABORT,'reviewer write failed'); END`);
+  assert.throws(() => edit({}), /reviewer write failed/);
+  assert.deepEqual(ownTask(), { state: "approval", prompt: "My request" });
+  assert.deepEqual(store.memberStatus(admin, member.id).member.impact, member.impact);
+  assert.equal(store.grant(admin, member.id, p.id).project.bits, 35);
+  db.db.exec("DROP TRIGGER busy_reviewer");
+  const reads = t.mock.method(db, "all"), writes = t.mock.method(db, "run");
+  const outcome = {};
+  edit(outcome);
+  const queries = [
+    ...reads.mock.calls.filter(call => call.arguments[0].includes("FROM jobs")),
+    ...writes.mock.calls.filter(call => call.arguments[0].includes("permissions_changed")),
+  ];
   assert.deepEqual(outcome.affected.map(row => [row.member, row.state, row.thread]).sort(), [
     [writer.member.id, "running", a.id], [writer.member.id, "queued", null],
     [admin.id, "queued", null], [member.id, "approval", null],
   ].sort());
   assert.equal(store.taskSummary(actor, p.id).history, 10);
+  assert.deepEqual(ownTask(), { state: "blocked", prompt: "" });
+  assert.deepEqual(store.memberStatus(admin, member.id).member.impact, {
+    running: 0, queued: 0, revision: member.impact.revision + jobs.length + 1,
+  });
+  assert.equal(store.taskPrompt(actor, jobs[0].id, 4).prompt, "Draft 0");
+  assert.equal(db.one("SELECT count(*) AS n FROM jobs WHERE project=? AND state='queued'", other.id).n, 1024);
   assert.equal(store.finish(host, jobs[0].id, { state: "done", text: "Late result" }), false);
   assert.equal(store.candidate(host), undefined);
+  assert.equal(store.finish(independent, separate.id, { state: "done", text: "Finished" }), true);
+  assert(queries.length >= 2);
+  const plans = queries.flatMap(({ arguments: [sql, ...args] }) =>
+    db.db.prepare("EXPLAIN QUERY PLAN " + sql).all(...args).map(row => row.detail));
+  assert(!plans.some(line => line.includes("SCAN jobs")), JSON.stringify(plans));
+  for (const index of ["member_queue", "reviewer_queue"]) {
+    assert(plans.filter(line => line.includes(index)).length >= 2, JSON.stringify(plans));
+  }
 });
 
 for (const fault of ["ping", "read"]) {
