@@ -163,6 +163,9 @@ function runPi(invocation, options, job, onText, signal) {
 
     /** @param {Command} command */
     function send(command) {
+      // An unterminated initialization response can arrive during EOF.
+      // Do not start a prompt once the result channel has already ended.
+      if (command.type !== "abort" && !proc.stdout.readable) return;
       proc.stdin.write(JSON.stringify(command) + "\n");
     }
 
@@ -181,17 +184,27 @@ function runPi(invocation, options, job, onText, signal) {
     }
 
     const abort = () => finish({ state: "interrupted" });
-    proc.stdin.on("error", () => finish({ state: "failed" }));
-    proc.on("error", () => finish({ state: "failed" }));
+    const failed = () => finish({ state: "failed" });
+    proc.stdin.on("error", failed);
+    proc.on("error", failed);
     proc.once("close", () => {
+      // Child close can run inside the output stream's close dispatch.
+      result ??= { state: "failed" };
       stopReading();
+      proc.stdout.off("end", failed);
+      proc.stdout.off("close", failed);
       signal.removeEventListener("abort", abort);
       clearTimeout(stopTimer);
-      resolve(result || { state: "failed" });
+      resolve(result);
     });
     signal.addEventListener("abort", abort, { once: true });
     const handle = turnEvents(invocation, job, onText, send, finish);
     stopReading = readPiEvents(proc.stdout, handle, issue => finish({ state: "failed", issue }));
+    // Let the reader deliver a final unterminated event first. Without
+    // a terminal result, a child still waiting on stdin would block the
+    // next task indefinitely after losing its output pipe.
+    proc.stdout.once("end", failed);
+    proc.stdout.once("close", failed);
     if (signal.aborted) return abort();
     send({ id: "check", type: "get_state" });
   });

@@ -3,7 +3,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { spawn, spawnSync } = require("node:child_process");
-const { once } = require("node:events");
+const { once, getEventListeners } = require("node:events");
 const fs = require("node:fs");
 const path = require("node:path");
 const { service, cleanup } = require("./helpers/team");
@@ -40,6 +40,7 @@ function localPi(marker) {
       const modes = JSON.parse(fs.readFileSync(plan, "utf8"));
       mode = modes.shift();
       fs.writeFileSync(plan, JSON.stringify(modes));
+      if (mode === "eof-check") return process.stdout.end();
       if (mode === "early-init") return success("init");
       if (mode === "early-progress") {
         send({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "startup" } });
@@ -51,6 +52,9 @@ function localPi(marker) {
       return success("check", { model });
     }
     if (type === "set_auto_retry") {
+      if (mode === "eof-init") {
+        return process.stdout.end(JSON.stringify({ type: "response", id: "init", success: true }));
+      }
       if (mode === "wrong-command") return send({ type: "response", command: "get_state", id: "init", success: true });
       success("init");
       if (mode === "duplicate") success("init");
@@ -58,6 +62,24 @@ function localPi(marker) {
     }
     if (type !== "prompt") return;
     fs.appendFileSync(calls, mode + "\n");
+    // A lost output channel can leave Pi alive, waiting for another command.
+    if (mode === "eof-draft") {
+      return process.stdout.end(JSON.stringify({
+        type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Unfinished draft" },
+      }));
+    }
+    if (mode === "eof-error") {
+      return process.stdout.end(JSON.stringify({ type: "message_end", message: {
+        role: "assistant", stopReason: "error", errorMessage: "429 too many requests",
+      } }));
+    }
+    if (mode === "eof-answer" || mode === "eof-settled" || mode === "exit-settled") {
+      send({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [text("Reply " + mode)] } });
+      if (mode === "eof-answer") return process.stdout.end();
+      const last = JSON.stringify({ type: "agent_settled" });
+      if (mode === "exit-settled") return process.stdout.write(last, () => process.exit(0));
+      return process.stdout.end(last);
+    }
     if (mode === "late-text" || mode === "second-result") {
       send({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [text("completed")] } });
       if (mode === "second-result") return complete([text("second")]);
@@ -293,6 +315,35 @@ test("the worker cannot replace a finished reply with text or a second answer be
     ["failed", "invalid_result"], ["failed", "invalid_result"], ["done", null],
   ]);
   assert.deepEqual(result.replies, ["Reply next"]);
+});
+
+test("Pi output EOF releases the task queue after processing any unterminated final event", async t => {
+  const prompts = ["eof-draft", "eof-answer", "eof-error", "eof-settled", "exit-settled", "next"];
+  const result = await runWorker(t, ["eof-check", "eof-init", ...prompts]);
+  assert.deepEqual(result.calls, prompts);
+  assert.deepEqual(result.states, [
+    ["failed", "worker_failed"], ["failed", "worker_failed"],
+    ["failed", "worker_failed"], ["failed", "worker_failed"],
+    ["failed", "provider_rate_limit"], ["done", null], ["done", null], ["done", null],
+  ]);
+  assert.deepEqual(result.replies, ["Reply eof-settled", "Reply exit-settled", "Reply next"]);
+});
+
+test("cancellation during a final Pi progress event takes precedence over output EOF", async t => {
+  const { runPi } = require("../team/pi-turn");
+  const { pkg, env } = await workerSetup(t, ["eof-draft"]);
+  const controller = new AbortController();
+  const updates = [];
+  const result = await runPi(
+    { args: [path.join(pkg, "cli.cjs")], provider: "fixture", model: "local" },
+    { env, cwd: pkg, windowsHide: true, stdio: ["pipe", "pipe", "ignore"] },
+    { history: [], message: "Example" },
+    text => { updates.push(text); controller.abort(); },
+    controller.signal,
+  );
+  assert.deepEqual(updates, ["Unfinished draft"]);
+  assert.deepEqual(result, { state: "interrupted" });
+  assert.equal(getEventListeners(controller.signal, "abort").length, 0);
 });
 
 test("worker discards huge log lines, bounds a single RPC event and remains usable after rejecting malformed work", async t => {
