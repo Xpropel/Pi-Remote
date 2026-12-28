@@ -1,8 +1,8 @@
 "use strict";
 
-const { DATA_LIMITS, isModelsFrame, isModelsData } = require("./contract.mjs");
+const { DATA_LIMITS, isModelsFrame, isModelsData, matchesSettingsPage } = require("./contract.mjs");
 const { ReadFailure } = require("./replies");
-const { checkPage, requireContentKey, publishChange } = require("./settings");
+const { requireContentKey, publishChange } = require("./settings");
 
 const byteLength = value => Buffer.byteLength(JSON.stringify(value));
 
@@ -29,14 +29,13 @@ function accepted(op, input, data) {
   switch (op) {
     case "models.providers": {
       const rows = data.providers;
-      if (!checkPage(input, data, rows) || new Set(rows.map(x => x.id)).size !== rows.length) return null;
-      if (!rows.every(x => safeService(x) && x.modelCount >= x.availableCount)) return null;
-      if (rows.reduce((sum, row) => sum + row.availableCount, 0) > data.availableCount) return null;
+      if (!matchesSettingsPage(input, data) || new Set(rows.map(x => x.id)).size !== rows.length) return null;
+      if (!rows.every(safeService)) return null;
       break;
     }
     case "models.list": {
       const rows = data.models;
-      if (!checkPage(input, data, rows) ||
+      if (!matchesSettingsPage(input, data) ||
           new Set(rows.map(x => JSON.stringify([x.provider, x.id]))).size !== rows.length) return null;
       if (!rows.every(x => safeService(x) && (!input.provider || x.provider === input.provider) &&
           (!input.availableOnly || x.available))) return null;

@@ -37,14 +37,6 @@ function contentGrant(socket, device) {
   };
 }
 
-function checkPage(input, data, rows) {
-  const start = input.cursor ? Number(input.cursor.split(".")[1]) : 0;
-  const end = start + rows.length;
-  if (end > data.total || rows.length > (input.limit ?? 50)) return false;
-  if (!data.nextCursor) return end === data.total;
-  return rows.length > 0 && end < data.total && Number(data.nextCursor.split(".")[1]) === end;
-}
-
 // Even a successful write must never push the form to other viewers.
 // They invalidate the affected scope and reload it only if open.
 function publishChange({ rooms, config, accountId }, op, { deviceId, revision, workspace }) {
@@ -53,4 +45,4 @@ function publishChange({ rooms, config, accountId }, op, { deviceId, revision, w
   broadcast(peers, { type: "update", op, data }, config);
 }
 
-module.exports = { projectTarget, requireContentKey, contentGrant, checkPage, publishChange };
+module.exports = { projectTarget, requireContentKey, contentGrant, publishChange };

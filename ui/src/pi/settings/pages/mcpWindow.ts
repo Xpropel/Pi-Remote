@@ -24,6 +24,7 @@ export async function readMcpWindow(
 ): Promise<McpWindow> {
   const wanted = (before?.servers.length ?? 0) + MCP_VISIBLE
   let page: McpWindow | undefined = before?.cursorChanged ? undefined : before
+  if (page && (!page.nextCursor || Number(page.nextCursor.slice(17)) !== page.servers.length)) throw invalidData()
   const seen = new Set(page?.servers.map(item => item.name))
   const servers = page?.servers.slice() ?? []
   do {

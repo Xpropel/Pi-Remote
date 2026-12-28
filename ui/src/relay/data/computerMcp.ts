@@ -2,7 +2,7 @@ import { t } from "../../i18n/index.ts"
 import { sealCtText } from "../contentDecrypt.ts"
 import { COPY, errorCode, RelayError, type Device } from "../devices.ts"
 import {
-  DATA_LIMITS, isMcpEnvelope, isUpdateFrame, type McpChange, type McpData, type McpEdit, type McpEnvelope,
+  DATA_LIMITS, isMcpEnvelope, isUpdateFrame, matchesSettingsPage, type McpChange, type McpData, type McpEdit, type McpEnvelope,
   type McpRow, type McpChanged, type QueryMap,
 } from "./contract.generated.ts"
 import { randomBinding } from "./binding.ts"
@@ -43,11 +43,7 @@ function consistent(row: McpRow, project: boolean) {
     (!row.shadowsGlobal || row.source === "project" || row.source === "override")
 }
 function checkPage(target: McpTarget, filter: Filter, data: McpPage) {
-  const start = filter.cursor ? Number(filter.cursor.split(".")[1]) : 0
-  const end = start + data.servers.length
-  if (!belongs(target, data) || data.servers.length > (filter.limit ?? DATA_LIMITS.mcpPage) || end > data.total ||
-      (!!data.nextCursor !== (end < data.total)) || (data.nextCursor && (!data.servers.length ||
-        Number(data.nextCursor.split(".")[1]) !== end))) throw invalidData()
+  if (!belongs(target, data) || !matchesSettingsPage(filter, data)) throw invalidData()
   const names = new Set<string>()
   for (const row of data.servers) {
     if (!consistent(row, !!target.workspace) || names.has(row.name) ||

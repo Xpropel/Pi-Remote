@@ -86,6 +86,7 @@ export const DATA_LIMITS = {
   messageDeliveryCtMax: 2048, messageDeliveryBytes: 1024,
   shellInputChars: 65536, shellPacketCtMax: 1048576,
   page: 200, changes: 100, search: 40, searchChars: 100, check: 200,
+  settingsPageDefault: 50,
   mcpPage: 100, mcpBytes: 131072, mcpEditBytes: 92160,
   modelImport: 200, modelPage: 100, modelBytes: 262144,
   // A saved selection spans multiple pages and providers. One qualified
@@ -797,6 +798,34 @@ export const isMcpEnvelope = mcpEnvelope.is
 export const isMcpFrame = mcpCommand.is
 export function isMcpData(op: unknown, data: unknown): data is McpData {
   return typeof op === "string" && Object.hasOwn(mcpApi, op) && mcpApi[op as McpOp].data.is(data)
+}
+
+/** Match a schema-checked reply to its request. The first page of an
+ * empty search is valid. A continuation must return at least one row.
+ * Only the originating computer can interpret the opaque cursor prefix. */
+export function matchesSettingsPage(
+  input: { limit?: number; cursor?: string },
+  data: ModelsData<"models.list" | "models.providers"> | McpData<"mcp.servers">,
+) {
+  const rows = "servers" in data ? data.servers : "providers" in data ? data.providers : data.models
+  const start = input.cursor ? Number(input.cursor.slice(17)) : 0
+  const end = start + rows.length
+  if (rows.length > (input.limit ?? DATA_LIMITS.settingsPageDefault) || (input.cursor && !rows.length)) return false
+  if (data.nextCursor) {
+    if (!rows.length || end >= data.total || Number(data.nextCursor.slice(17)) !== end) return false
+  } else if (end !== data.total) return false
+  return !("providers" in data) || matchesProviderCount(data)
+}
+
+/** The count covers the whole filtered result. It can exceed the sum
+ * on a partial page, but must match exactly after the final append. */
+export function matchesProviderCount(data: ModelsData<"models.providers">, providers = data.providers) {
+  let sum = 0
+  for (const row of providers) {
+    if (row.availableCount > row.modelCount) return false
+    sum += row.availableCount
+  }
+  return providers.length === data.total ? sum === data.availableCount : sum <= data.availableCount
 }
 
 const signedAdminFields = {

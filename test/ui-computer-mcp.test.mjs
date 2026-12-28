@@ -72,6 +72,20 @@ test("MCP uses exact registered projects, no implicit global target, and a check
   await assert.rejects(load(), { code: "device_offline" })
 })
 
+test("the MCP viewer rejects empty continuation pages and enforces the default row count", async () => {
+  const cursor = "a".repeat(16) + ".1"
+  let data = { ...page(), servers: [], total: 0 }
+  const ui = setup({ read: () => data })
+  assert.equal(await ui.load(), data)
+  data = { ...page(), total: 2, nextCursor: cursor }
+  assert.equal(await ui.load(), data)
+  data = { ...page(), servers: [] }
+  await invalid(ui.load(computer, { cursor }))
+  data = { ...page(), total: 51, servers: Array.from({ length: 51 }, (_, i) => ({ ...server, name: "item-" + i })) }
+  await invalid(ui.load())
+  assert.equal(await ui.load(computer, { limit: 51 }), data)
+})
+
 test("only safe list summaries and runtime counters are accepted", async () => {
   for (const patch of [{ args: [] }, { url: "https://example.invalid" }, { env: {} }, { headerKeys: ["token"] }, { error: secret }]) {
     assert.equal(isMcpData("mcp.servers", page(null, { ...server, ...patch })), false)
@@ -214,6 +228,10 @@ test("after a local edit only a deliberate next page rebuilds the stale cursor",
   const read = before => readMcpWindow(ui.client, computer, "", signal, before)
   let view = await read()
   assert.equal(view.servers.length, MCP_VISIBLE)
+  for (const nextCursor of [null, "a".repeat(16) + ".20", "a".repeat(16) + ".30"]) {
+    await invalid(read({ ...view, nextCursor }))
+  }
+  assert.equal(ui.reads.length, 1, "a displaced continuation must not request a missing or repeated range")
   view = await read(view)
   const edited = { ...rows[0], enabled: false }
   view = patchMcpWindow(view, { from: revision, receipt: receipt({ server: edited }) })

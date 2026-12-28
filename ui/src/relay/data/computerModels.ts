@@ -2,7 +2,7 @@ import { t } from "../../i18n/index.ts"
 import { sealCtText } from "../contentDecrypt.ts"
 import { COPY, RelayError, errorCode } from "../devices.ts"
 import {
-  DATA_LIMITS, isUpdateFrame, type CatalogModel, type ModelChange, type ModelsData, type QueryMap,
+  DATA_LIMITS, isUpdateFrame, matchesProviderCount, matchesSettingsPage, type CatalogModel, type ModelChange, type ModelsData, type QueryMap,
 } from "./contract.generated.ts"
 import { randomBinding } from "./binding.ts"
 import { resultUnknown } from "./mutationClient.ts"
@@ -49,11 +49,7 @@ function verifyEndpoint(endpoint: string) {
 
 function verifyPage(data: Page, deviceId: string, params: ModelFilter, modelKeys?: Set<string>) {
   const rows = "models" in data ? data.models : data.providers
-  const offset = params.cursor ? Number(params.cursor.split(".")[1]) : 0
-  const end = offset + rows.length
-  if (data.deviceId !== deviceId || rows.length > (params.limit ?? DATA_LIMITS.modelPage) ||
-      end > data.total || (end < data.total) !== !!data.nextCursor ||
-      (data.nextCursor && (!rows.length || Number(data.nextCursor.split(".")[1]) !== end))) throw invalidData()
+  if (data.deviceId !== deviceId || !matchesSettingsPage(params, data)) throw invalidData()
   if ("models" in data) {
     const seen = modelKeys ?? new Set<string>()
     for (const item of data.models) {
@@ -64,7 +60,6 @@ function verifyPage(data: Page, deviceId: string, params: ModelFilter, modelKeys
     }
   } else {
     assertUnique(data.providers.map(row => row.id))
-    if (data.providers.some(item => item.availableCount > item.modelCount)) throw invalidData()
   }
   for (const row of rows) {
     if (row.baseUrl && row.baseUrlHidden) throw invalidData()
@@ -77,19 +72,18 @@ function verifyPage(data: Page, deviceId: string, params: ModelFilter, modelKeys
 function continuing(previous: Page, page: Page, loaded: number) {
   if (previous.revision !== page.revision || previous.deviceId !== page.deviceId ||
       previous.catalog !== page.catalog || previous.total !== page.total || !previous.nextCursor) throw stale()
-  const count = "models" in page ? page.models.length : page.providers.length
-  const end = loaded + count
-  if (Number(previous.nextCursor.split(".")[1]) !== loaded || !count || end > page.total ||
-      (end < page.total) !== !!page.nextCursor ||
-      (page.nextCursor && Number(page.nextCursor.split(".")[1]) !== end)) throw invalidData()
+  if (Number(previous.nextCursor.slice(17)) !== loaded) throw invalidData()
+  return previous.nextCursor
 }
 
 export function extendCatalog<T extends Page>(previous: T, page: T): T {
-  continuing(previous, page, "models" in previous ? previous.models.length : previous.providers.length)
+  const cursor = continuing(previous, page, "models" in previous ? previous.models.length : previous.providers.length)
+  if (!matchesSettingsPage({ cursor, limit: DATA_LIMITS.modelPage }, page)) throw invalidData()
   if ("providers" in previous && "providers" in page) {
     if (previous.availableCount !== page.availableCount) throw stale()
     const providers = [...previous.providers, ...page.providers]
     assertUnique(providers.map(row => row.id))
+    if (!matchesProviderCount(page, providers)) throw invalidData()
     return { ...page, providers }
   }
   if ("models" in previous && "models" in page) {

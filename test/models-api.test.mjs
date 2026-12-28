@@ -65,6 +65,8 @@ test("model catalog queries route to one computer and validate revision, scope, 
   assert.equal(relay.rooms.map.size, 0)
   for (const [op, input, data] of [
     ["models.providers", { deviceId }, providers],
+    ["models.providers", { deviceId }, { ...providers, total: 0, availableCount: 0, providers: [] }],
+    ["models.list", { deviceId }, { ...catalog, total: 0, models: [] }],
     ["models.providers", { deviceId, limit: 1, query: "Priv" }, { ...providers, total: 2, nextCursor: cursor }],
     ["models.list", { deviceId, provider, cursor, availableOnly: true }, { ...catalog, total: 2 }],
     ["models.discover", target, discovery],
@@ -75,6 +77,9 @@ test("model catalog queries route to one computer and validate revision, scope, 
     assert.deepEqual(result.data, data)
   }
   for (const [op, input, data] of [
+    ["models.providers", { deviceId, cursor }, { ...providers, providers: [] }],
+    ["models.list", { deviceId, cursor }, { ...catalog, models: [] }],
+    ["models.providers", { deviceId }, { ...providers, availableCount: 2 }],
     ["models.providers", { deviceId }, { ...providers, deviceId: "other" }],
     ["models.providers", { deviceId }, { ...providers, providers: [{ ...summary, availableCount: 2 }] }],
     ["models.list", { deviceId, provider }, { ...catalog, models: [{ ...row, provider: "other" }] }],

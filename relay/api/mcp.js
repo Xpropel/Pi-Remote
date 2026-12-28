@@ -1,8 +1,8 @@
 "use strict";
 
-const { DATA_LIMITS, isMcpFrame, isMcpData } = require("./contract.mjs");
+const { DATA_LIMITS, isMcpFrame, isMcpData, matchesSettingsPage } = require("./contract.mjs");
 const { ReadFailure } = require("./replies");
-const { projectTarget, requireContentKey, checkPage, publishChange } = require("./settings");
+const { projectTarget, requireContentKey, publishChange } = require("./settings");
 
 function inScope(row, workspace) {
   if ((workspace === null) !== (row.source === "global")) return false;
@@ -17,7 +17,7 @@ function accept(op, params, workspace, data) {
   if (Buffer.byteLength(JSON.stringify(data)) > DATA_LIMITS.mcpBytes) throw new ReadFailure("payload_too_large");
   if (op === "mcp.servers") {
     const rows = data.servers;
-    if (!checkPage(params, data, rows)) return null;
+    if (!matchesSettingsPage(params, data)) return null;
     if (new Set(rows.map(row => row.name)).size !== rows.length) return null;
     const query = params.query?.toLowerCase();
     if (rows.some(row => !inScope(row, workspace) || (query && !row.name.toLowerCase().includes(query)))) return null;

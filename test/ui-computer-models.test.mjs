@@ -147,6 +147,22 @@ test("the explicit chooser rejects cross-page duplicates, displaced cursors and 
   assert.equal(late.calls.length, 2)
 })
 
+test("the viewer matches provider totals and page defaults and rejects an empty continuation", async () => {
+  const empty = { ...models, total: 0, models: [] }
+  const ui = data => setup({ read: () => data }).models
+  assert.equal(await ui(empty).list(address, {}), empty)
+  await invalid(ui({ ...empty, total: 1 }).list(address, { cursor }))
+  const many = { ...models, total: 51, models: Array.from({ length: 51 }, (_, i) => ({ ...entry, id: "m" + i })) }
+  await invalid(ui(many).list(address, {}))
+  assert.equal(await ui(many).list(address, { limit: 51 }), many)
+  for (const availableCount of [0, 2]) await invalid(ui({ ...providers, availableCount }).providers(address, {}))
+  const first = { ...providers, total: 2, availableCount: 3, nextCursor: cursor }
+  const final = { ...first, nextCursor: null, providers: [{ ...providers.providers[0], id: "next" }] }
+  assert.throws(() => extendCatalog(first, final), { code: "invalid_response" })
+  const two = { ...first, availableCount: 2 }
+  assert.equal(extendCatalog(two, { ...final, availableCount: 2 }).providers.length, 2)
+})
+
 test("model replies must match the device, provider, availability and cursor position", async () => {
   let value = models
   const ui = setup({ read: () => value })

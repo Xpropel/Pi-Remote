@@ -119,7 +119,7 @@ function describe(list, name) {
 
 function page(frame, state) {
   const { workspace, revision, list } = state;
-  const { deviceId, limit = 50, cursor } = frame;
+  const { deviceId, limit = DATA_LIMITS.settingsPageDefault, cursor } = frame;
   const query = frame.query?.toLowerCase() || "";
   const position = offset =>
     signature([deviceId, workspace, revision, query, offset]).digest("base64url").slice(0, 16) + "." + offset;

@@ -102,6 +102,9 @@ test("pagination is bounded, filtered and scoped and cannot echo a computer-supp
   const { viewer, peer, read } = await setup(t)
   const secret = "fixture-only-do-not-echo"
   const first = { ...page, total: 2, nextCursor: "abcdefghijklmnop.1" }
+  const empty = { ...page, servers: [], total: 0 }
+  assert.deepEqual((await read(global, empty)).data, empty)
+  assert.equal((await read({ ...global, cursor: first.nextCursor }, { ...page, servers: [] })).error?.code, "invalid_response")
   assert.deepEqual((await read({ ...global, limit: 1 }, first)).data, first)
   assert.deepEqual((await read({ ...global, cursor: first.nextCursor }, { ...page, total: 2 })).data.servers, [server])
   for (const invalid of [

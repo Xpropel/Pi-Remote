@@ -213,7 +213,7 @@ function matchingIds(state, entry, term, fingerprint) {
 }
 
 function pageFor(frame, state) {
-  const { op, deviceId, cursor, limit = 50, query = "", provider, availableOnly = false } = frame;
+  const { op, deviceId, cursor, limit = DATA_LIMITS.settingsPageDefault, query = "", provider, availableOnly = false } = frame;
   const { revision, catalog } = state;
   const term = query.toLowerCase();
   const providers = op === "models.providers";
