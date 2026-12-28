@@ -4,7 +4,7 @@
 // of visible *identities*. Only an acknowledged local file and its current
 // authorization can supply content, never a client or relay-provided path.
 const { setImmediate: yieldTurn } = require("node:timers/promises");
-const { requestId, isContentInput, isContentHits, contentPage } = require("./contract.generated.mjs");
+const { requestId, isContentInput, isContentHits, contentPage, originalSearchOffsets } = require("./contract.generated.mjs");
 const { PROTOCOL } = require("./attach-env.cjs");
 const { openAckJson, sealAckText } = require("./attach-launch.cjs");
 const { validId, contentMode, schedule, authorized } = require("./attach-library.cjs");
@@ -61,7 +61,9 @@ function openQuery(frame, mode) {
 }
 
 function clip(text, start, length) {
-  if (start && /[\uDC00-\uDFFF]/.test(text.charAt(start))) start--;
+  // Drop a clipped leading character without reducing space at the end
+  // of a full-width match.
+  if (start && /[\uDC00-\uDFFF]/.test(text.charAt(start))) start++;
   let end = start + length;
   if (/[\uD800-\uDBFF]/.test(text.charAt(end - 1))) end--;
   return text.slice(start, end);
@@ -164,11 +166,11 @@ async function scanOne(ctl, record, file, needle, scope, options) {
     if (at < 0) return;
     matchCount++;
     if (snippets.length < limits.bodySearchSnippetsPerSession) {
-      const before = Math.min(60, limits.bodySearchSnippetChars - needle.length);
-      // A folded character can occupy multiple code units. In that rare
-      // case use folded text so the selected excerpt still contains the hit.
-      const source = lower.length === text.length ? text : lower;
-      const excerpt = clip(source, Math.max(0, at - before), limits.bodySearchSnippetChars).trim();
+      const offset = originalSearchOffsets(text, lower);
+      const start = offset(at);
+      const end = offset(at + needle.length, true);
+      const before = Math.max(0, Math.min(60, limits.bodySearchSnippetChars - (end - start)));
+      const excerpt = clip(text, Math.max(0, start - before), limits.bodySearchSnippetChars).trim();
       if (excerpt) snippets.push({ text: excerpt, ...(validId(entry.id) && { entryId: entry.id }) });
     }
     if (matchCount === limits.bodySearchMatchesPerSession) return false;

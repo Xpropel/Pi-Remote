@@ -2,7 +2,8 @@ import { useSearchInput } from "../hooks/useSearchInput.ts"
 import { useSearchWindow } from "../sidebar/components/useSearchWindow"
 import { OlderSessions, SearchOlderSessions } from "../sidebar/components/OlderSessions"
 import { useEffect, useMemo, useRef, useState } from "react"
-import { searchSessions } from "@/shell/searchModel"
+import { SearchSnippet } from "@/components/pi/shared/SearchSnippet"
+import { contentResultCount, searchSessions } from "@/shell/searchModel"
 import type { PiSidebarSession } from "../sidebar/types.ts"
 import { IconBack, IconClose, IconDot, IconSearch } from "./icons"
 import type { PiMobileNavProps } from "./types.ts"
@@ -128,9 +129,9 @@ export function MobileSearchPage({ data, actions, onOpenSession }: PiMobileNavPr
                   >
                     <span className="pm-search-row-main">
                       <span className="pm-search-row-title">{hit.label}</span>
-                      {hit.snippet ? <span className="pm-search-row-summary">{hit.snippet}</span> : null}
+                      {hit.snippet ? <span className="pm-search-row-summary"><SearchSnippet text={hit.snippet} query={query} /></span> : null}
                     </span>
-                    <span className="pm-search-row-time">{tpl`${hit.matchCount} results`}</span>
+                    <span className="pm-search-row-time">{contentResultCount(hit.matchCount)}</span>
                   </button>
                 ))}
                 {data.search.body.note ? <p className="pm-home-note">{data.search.body.note}</p> : null}

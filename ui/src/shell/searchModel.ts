@@ -1,4 +1,5 @@
 /** Local metadata matching and shared messages for device content search. */
+import { originalSearchOffsets } from "../relay/data/contract.generated.ts"
 import type { ContentMatches } from "../relay/data/contentSearch.ts"
 export { CONTENT_QUERY_MIN as BODY_SEARCH_QUERY_MIN, CONTENT_QUERY_MAX as BODY_SEARCH_QUERY_MAX } from "../relay/data/contentSearch.ts"
 import { t, tpl } from "../i18n/index.ts"
@@ -39,6 +40,11 @@ export function bodySearchErrorText(code: string, message: string): string {
   return message || t("Content search failed. Please try again.")
 }
 
+/** Each matching message counts once even if it contains repeated occurrences. */
+export function contentResultCount(count: number): string {
+  return count === 1 ? t("1 result") : tpl`${count} results`
+}
+
 /** Coverage applies to the whole explicit search, including zero-hit pages. */
 export function contentCoverage(page: ContentMatches) {
   const parts = [tpl`Searched ${page.scannedFiles} of ${page.totalFiles} files`]
@@ -62,11 +68,14 @@ export function highlightParts(text: string, query: string): HighlightPart[] {
   if (!needle) return [{ text, hit: false }]
   const haystack = text.toLowerCase()
   const parts: HighlightPart[] = []
+  const offset = originalSearchOffsets(text, haystack)
   let from = 0
-  for (let at = haystack.indexOf(needle); at >= 0; at = haystack.indexOf(needle, from)) {
-    if (at > from) parts.push({ text: text.slice(from, at), hit: false })
-    parts.push({ text: text.slice(at, at + needle.length), hit: true })
-    from = at + needle.length
+  for (let at = haystack.indexOf(needle); at >= 0; at = haystack.indexOf(needle, at + needle.length)) {
+    const start = offset(at)
+    const end = offset(at + needle.length, true)
+    if (start > from) parts.push({ text: text.slice(from, start), hit: false })
+    parts.push({ text: text.slice(start, end), hit: true })
+    from = end
   }
   if (from < text.length) parts.push({ text: text.slice(from), hit: false })
   return parts

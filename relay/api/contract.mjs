@@ -550,6 +550,29 @@ export function matchesProfileUpdate(
   return Object.keys(update.applied).length === fields
 }
 
+// The computer and viewer search lowercase text but display the original.
+// Some letters expand during lowercasing (İ becomes i plus a combining dot).
+// Walk the original once for ordered matches. A hit inside an expansion
+// includes its entire source character. Ordinary text needs no mapping.
+const unchangedOffset = (at        ) => at
+export function originalSearchOffsets(text        , lower        )                                        {
+  if (text.length === lower.length) return unchangedOffset
+  let source = 0, folded = 0
+  return (at, end = false) => {
+    if (at < folded) source = folded = 0
+    while (source < text.length && folded < at) {
+      const point = text.codePointAt(source)
+      if (point === undefined) break
+      const character = String.fromCodePoint(point)
+      const next = folded + character.toLowerCase().length
+      if (next > at) return end ? source + character.length : source
+      source += character.length
+      folded = next
+    }
+    return source
+  }
+}
+
 // Content queries can span lines. Check for NUL across the entire value.
 const contentText = text(2, 100, /^(?![\s\S]*\0)(?=\S)[\s\S]*\S$/)
 const sealedQuery = object({ enc: literal(1), ct: text(1, 4096) })

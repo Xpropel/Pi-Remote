@@ -64,6 +64,22 @@ function fixture(t) {
   return { ctl, root, cwd, folder, custom, write, frames, candidates, request, search };
 }
 
+test("message excerpts preserve original spelling and include a full hit when lowercasing expands characters", async t => {
+  const { ctl, write, search } = fixture(t);
+  const original = "İstanbul 📑 Index.ts — ExportReport()";
+  const long = "中".repeat(59) + "📑" + "İ".repeat(100) + " — End";
+  write("mixed", [message("first", original), message("later", long)]);
+  await ctl.publishLibrary();
+  const short = await search("index.ts");
+  assert.equal(short.data.results[0].snippets[0].text, original);
+  const expanded = await search("İ".repeat(100));
+  const snippet = expanded.data.results[0].snippets[0].text;
+  assert.ok(snippet.length <= 160);
+  assert.ok(long.includes(snippet));
+  assert.ok(snippet.includes("İ".repeat(100)));
+  assert.ok(snippet.isWellFormed());
+});
+
 test("a session with a UTF-8 BOM is searchable under the same validated header as its catalog row", async t => {
   const { ctl, write, search } = fixture(t);
   const file = write("unicode", [message("hello", "田园 notes")]);

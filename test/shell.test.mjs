@@ -27,6 +27,7 @@ import {
   SEARCH_DEBOUNCE_MS,
   bodySearchErrorText,
   contentCoverage,
+  contentResultCount,
   highlightParts,
   searchCountLabel,
   searchSessions,
@@ -235,6 +236,8 @@ test("device content search advertises the same bounds as v5, including partial 
   const proto = JSON.parse(source("../protocol/v5.json"))
   assert.equal(BODY_SEARCH_QUERY_MIN, proto.limits.bodySearchQueryMin)
   assert.equal(BODY_SEARCH_QUERY_MAX, proto.limits.bodySearchQueryMax)
+  assert.equal(contentResultCount(1), "1 result")
+  assert.equal(contentResultCount(3), "3 results")
   assert.equal(contentCoverage({ scannedFiles: 7, partialFiles: 2, skippedFiles: 3, totalFiles: 12 }),
     "Searched 7 of 12 files · 2 partially searched · 3 skipped")
   assert.match(bodySearchErrorText("device_offline", ""), /not connected/i)
@@ -635,4 +638,19 @@ test("Cmd+K opens only the command palette; PiSidebar search row omits kbd badge
   assert.match(shortcuts, /"command-palette": \{ mac: "⌘K", other: "Ctrl\+K" \}/)
   assert.match(shortcuts, /if \(key === "k" \|\| code === "KeyK"\) return "command-palette"/)
   assert.equal(piSidebar.includes('kbd="⌘K"'), false, "sidebar search row omits Cmd+K keycap")
+})
+
+test("expanded lowercase matches highlight the original spelling without cutting adjacent emoji", () => {
+  const body = "İstanbul 📑 Index.ts / INDEX.ts 🧩"
+  assert.deepEqual(highlightParts(body, "index.ts"), [
+    { text: "İstanbul 📑 ", hit: false }, { text: "Index.ts", hit: true }, { text: " / ", hit: false },
+    { text: "INDEX.ts", hit: true }, { text: " 🧩", hit: false },
+  ])
+  assert.deepEqual(highlightParts("İİ📑", "i"), [
+    { text: "İ", hit: true }, { text: "İ", hit: true }, { text: "📑", hit: false },
+  ])
+  assert.deepEqual(highlightParts("İOK", "i\u0307"), [{ text: "İ", hit: true }, { text: "OK", hit: false }])
+  for (const term of ["İ", "INDEX.TS", "i", "📑", "Σ", "🧩", " i "]) {
+    assert.equal(highlightParts(body, term).map(part => part.text).join(""), body)
+  }
 })

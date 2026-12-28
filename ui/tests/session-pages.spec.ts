@@ -5,13 +5,13 @@ import { openDataRelay, sessionRows } from "../../test/helpers/data-relay.mjs"
 const load = createRequire(import.meta.url)
 const { publisher } = load("../../test/helpers/catalog.cjs")
 
-async function library(page: Page, titlePrefix = "", sealed = false) {
+async function library(page: Page, titlePrefix = "", sealed = false, deviceName = "My device") {
   const { relay, connect, close } = await openDataRelay()
   try {
     const deviceId = "desk"
     const source = await connect([], "local")
-    source.send({ type: "device_register", device: { sessionAccess: "all", id: deviceId, name: "My device", requiresSealedContent: sealed, platform: "linux", projects: ["/work"] } })
-    await expect.poll(() => relay.index.getDeviceRow("admin", deviceId)?.name).toBe("My device")
+    source.send({ type: "device_register", device: { sessionAccess: "all", id: deviceId, name: deviceName, requiresSealedContent: sealed, platform: "linux", projects: ["/work"] } })
+    await expect.poll(() => relay.index.getDeviceRow("admin", deviceId)?.name).toBe(deviceName)
     const rows = sessionRows(259).map((row, i) => ({
       ...row, cwd: "/work", updatedAt: Date.now() - 10000 - i, name: titlePrefix + "Notebook " + i,
     }))
@@ -423,10 +423,12 @@ for (const mobile of [false, true]) {
   })
 }
 
+const longExcerpt = "İstanbul " + "消息".repeat(23) + " Amethyst 📑 " + "notes ".repeat(12).trimEnd()
+
 for (const phone of [false, true]) {
   test((phone ? "phone" : "desktop") + " searches titles automatically and scans message pages only on explicit request", async ({ page }) => {
     if (phone) await page.setViewportSize({ width: 390, height: 844 })
-    const host = await library(page)
+    const host = await library(page, "", false, "Alice’s computer in the corner of the project office")
     const scans: string[] = []
     const queries: string[] = []
     host.source.socket.on("message", (raw: Buffer) => {
@@ -462,6 +464,9 @@ for (const phone of [false, true]) {
       host.source.send({ type: "content_result", deviceId: "desk", requestId: retry.requestId, ok: true,
         data: { results: [], scannedFiles: 197, partialFiles: 1, skippedFiles: 2 } })
       await expect(action).toContainText("Search more files")
+      const label = action.getByText("Search more files", { exact: true })
+      expect(await label.evaluate(el =>
+        el.getBoundingClientRect().height < parseFloat(getComputedStyle(el).lineHeight) * 1.5)).toBe(true)
       await expect(page.getByText(/197 of 259 files/)).toBeVisible()
       await expect(page.getByText("No messages matched.")).toHaveCount(0)
       await action.click()
@@ -470,11 +475,15 @@ for (const phone of [false, true]) {
       const row = last.files.at(-1)
       host.source.send({ type: "content_result", deviceId: "desk", requestId: last.requestId, ok: true, data: {
         results: [{ ...row, session: "/sessions/258.jsonl", title: "By message", cwd: "/work", mtime: Date.now(),
-          matchCount: 1, snippets: [{ text: "A tiny amethyst pebble" }] }],
+          matchCount: 1, snippets: [{ text: longExcerpt }] }],
         scannedFiles: 59, partialFiles: 0, skippedFiles: 0,
       } })
       const hit = page.getByText("By message", { exact: true })
       await expect(hit).toBeVisible()
+      const term = page.locator("mark:visible").filter({ hasText: "Amethyst" })
+      await expect(term).toHaveText("Amethyst")
+      await expect(term).toBeInViewport({ ratio: 1 })
+      await expect(term.locator("..")).toHaveText(longExcerpt)
       await expect(page.getByText(/256 of 259 files.*1 partially searched.*2 skipped/)).toBeVisible()
       await expect(action).toHaveCount(0)
       expect(scans.length).toBe(3)
@@ -487,6 +496,55 @@ for (const phone of [false, true]) {
     }
   })
 }
+
+test("palette keeps highlighted body matches inside separate rows and opens the selected message", async ({ page }) => {
+  const host = await library(page)
+  try {
+    await host.login()
+    await page.keyboard.press("Control+k")
+    const input = page.getByRole("combobox", { name: "Search commands and sessions" })
+    await input.fill("amethyst")
+    await page.locator("[data-search-content]:visible").click()
+    const scan = await host.source.next((frame: { type: string }) => frame.type === "content_search")
+    const results = [0, 1].map(i => ({
+      ...scan.files[i], session: `/sessions/${i}.jsonl`, title: `Body hit ${i}`, cwd: "/work", mtime: Date.now(),
+      matchCount: 1, snippets: [{ text: i ? "One Amethyst" : longExcerpt }],
+    }))
+    host.source.send({ type: "content_result", deviceId: "desk", requestId: scan.requestId, ok: true,
+      data: { results, scannedFiles: scan.files.length, partialFiles: 0, skippedFiles: 0 } })
+    const rows = page.getByRole("option").filter({ hasText: "Body hit" })
+    await expect(rows).toHaveCount(2)
+    const contained = await rows.evaluateAll(options => options.every(option => {
+      const rect = option.getBoundingClientRect()
+      return Array.from(option.children).every(item => {
+        const child = item.getBoundingClientRect()
+        return child.top >= rect.top && child.bottom <= rect.bottom
+      })
+    }))
+    expect(contained).toBe(true)
+    await expect(rows.locator("mark")).toHaveText(["Amethyst", "Amethyst"])
+    await expect(rows.last().locator("mark")).toBeInViewport({ ratio: 1 })
+    // The reversed clipping direction for leading context must not move
+    // a separating space to the beginning of the line.
+    const gap = await rows.last().locator("mark").evaluate(term => {
+      const prefix = term.parentElement?.querySelector("bdi")?.firstChild
+      if (!prefix) return 0
+      const word = document.createRange()
+      word.setStart(prefix, 0)
+      word.setEnd(prefix, 3)
+      return term.getBoundingClientRect().left - word.getBoundingClientRect().right
+    })
+    expect(gap).toBeGreaterThan(1)
+    await input.press("ArrowDown")
+    await expect(rows.last()).toHaveAttribute("aria-selected", "true")
+    await input.press("Enter")
+    const preview = await host.source.next((frame: { type: string }) => frame.type === "session_preview")
+    expect(preview.sessionId).toBe(results[1].id)
+  } finally {
+    await page.close()
+    await host.close()
+  }
+})
 
 test("a protected computer discloses the title lookup and never leaks a message-search term without a content key", async ({ page }) => {
   const host = await library(page, "", true)
@@ -507,6 +565,70 @@ test("a protected computer discloses the title lookup and never leaks a message-
     await titles.click()
     await expect(page.locator(".sb-search-result-label")).toHaveText(["Notebook 258"])
     expect(disclosed).toEqual(["sessions.search"])
+  } finally {
+    await page.close()
+    await host.close()
+  }
+})
+
+for (const palette of [false, true]) {
+  test((palette ? "palette" : "sidebar") + " keeps a keyboard choice through live reordering and never runs a replacement", async ({ page }) => {
+    const host = await library(page, "", true)
+    try {
+      await host.login()
+      if (palette) await page.keyboard.press("Control+k")
+      else await page.getByRole("button", { name: /Search sessions/ }).first().click()
+      const input = page.getByRole("combobox", { name: palette ? "Search commands and sessions" : "Search sessions" })
+      await input.fill("Notebook")
+      const rows = page.getByRole("option").filter({ hasText: "Notebook" })
+      await expect(rows).toHaveCount(100)
+      await input.press("ArrowDown")
+      const chosen = page.getByRole("option", { selected: true })
+      await expect(chosen).toContainText("Notebook 1")
+      const id = await input.getAttribute("aria-activedescendant")
+      if (!id) throw new Error("Missing active option")
+      await host.rename(11, "Notebook promoted")
+      await expect(rows.first()).toContainText("Notebook promoted")
+      await expect(input).toHaveAttribute("aria-activedescendant", id)
+      await host.rename(1, "No longer a match")
+      await expect(rows).toHaveCount(99)
+      await expect(chosen).toHaveCount(0)
+      await input.press("Enter")
+      await expect(input).toBeFocused()
+      await input.press("ArrowDown")
+      await expect(rows.first()).toHaveAttribute("aria-selected", "true")
+    } finally {
+      await page.close()
+      await host.close()
+    }
+  })
+}
+
+test("palette keyboard selection stays in view on a short screen and resets when typing", async ({ page }) => {
+  await page.setViewportSize({ width: 1120, height: 460 })
+  const host = await library(page, "", true)
+  try {
+    await host.login()
+    await page.keyboard.press("Control+k")
+    const input = page.getByRole("combobox", { name: "Search commands and sessions" })
+    await input.fill("Notebook")
+    const rows = page.getByRole("option").filter({ hasText: "Notebook" })
+    await expect(rows).toHaveCount(100)
+    const card = page.getByRole("dialog", { name: "Command palette" })
+    await expect(card).toBeInViewport({ ratio: 1 })
+    await input.press("ArrowUp")
+    await expect(rows.last()).toHaveAttribute("aria-selected", "true")
+    await expect(rows.last()).toBeInViewport({ ratio: 1 })
+    await expect(input).toBeInViewport({ ratio: 1 })
+    await input.press("ArrowDown")
+    await expect(rows.first()).toBeInViewport({ ratio: 1 })
+    await input.press("ArrowUp")
+    await expect(rows.last()).toBeInViewport({ ratio: 1 })
+    await input.fill("Notebook 1")
+    await expect(rows.first()).toHaveAttribute("aria-selected", "true")
+    await expect(rows.first()).toBeInViewport({ ratio: 1 })
+    await expect(page.locator("[data-search-content]:visible")).toBeInViewport({ ratio: 1 })
+    await expect(input).toBeFocused()
   } finally {
     await page.close()
     await host.close()

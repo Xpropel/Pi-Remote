@@ -189,6 +189,11 @@ test("highlightMatch: case-insensitive, preserves original casing; returns null 
   assert.equal(highlightPartOf("a.b(c)", ".b("), ".b(", "metacharacters match literally")
 })
 
+test("highlightMatch preserves original file names around a longer lowercase expansion", () => {
+  assert.deepEqual(highlightMatch("İstanbul 📑 Index.ts 🐈", "index.ts"), { before: "İstanbul 📑 ", match: "Index.ts", after: " 🐈" })
+  assert.deepEqual(highlightMatch("notesİ📑", "İ"), { before: "notes", match: "İ", after: "📑" })
+})
+
 test("session-search: title match across all devices hits r-s1 and r-s10 with highlighted \"keyboard\"", async () => {
   const r = await load("session-search")
   const sessions = sidebarSessionsOf(r.devices, r.rooms, r.sessionsByDevice)

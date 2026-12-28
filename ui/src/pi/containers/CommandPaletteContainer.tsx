@@ -107,6 +107,7 @@ function OpenCommandPalette(props: PiContainerProps) {
       commands={[...PI_PALETTE_COMMANDS]}
       sessions={choices}
       filtered
+      searchDeviceId={relay.selectedDeviceId}
       searchTools={older.phase || section?.action ? (
         <SearchTools older={older.phase} body={section} onOlder={older.run} onContent={bodySearch.run} />
       ) : null}
