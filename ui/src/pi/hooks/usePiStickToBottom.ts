@@ -54,6 +54,48 @@ function followTranscript(el: HTMLElement, content: HTMLElement, initial: Prefer
     following = false
     keyboardPin = false
   }
+  let collapseFrame: number | undefined
+  const cancelCollapse = () => {
+    if (collapseFrame === undefined) return
+    cancelAnimationFrame(collapseFrame)
+    collapseFrame = undefined
+  }
+  // An expanded example grows down from the lines being read. Release the
+  // pin before the normal resize observer sees that increase.
+  const onCodeToggle = (event: MouseEvent) => {
+    const target = event.target
+    if (event.defaultPrevented || !(target instanceof HTMLButtonElement || target instanceof SVGElement)) return
+    const button = target instanceof HTMLButtonElement ? target : target.closest("button")
+    const card = button?.parentElement
+    if (button?.dataset.piPart !== "card-foot" || card?.dataset.piPart !== "code-block" || !content.contains(card)) return
+    cancelCollapse()
+    release()
+    if (button.getAttribute("aria-expanded") === "false") {
+      if (event.detail === 0 && el.ownerDocument.activeElement === button) {
+        // The toggle is moving offscreen. Let the arrow keys pan wide
+        // code, or keep keyboard navigation in the transcript for short lines.
+        card.querySelector("code")?.parentElement?.focus({ preventScroll: true })
+        if (el.ownerDocument.activeElement === button) el.focus({ preventScroll: true })
+      }
+      return
+    }
+    // The browser may have clamped scrollTop or already moved the button
+    // into place by the next paint. Compensate only for the remaining shift.
+    const y = button.getBoundingClientRect().top
+    collapseFrame = requestAnimationFrame(() => {
+      collapseFrame = undefined
+      if (!active || !content.contains(button) || button.getAttribute("aria-expanded") !== "false") return
+      const difference = button.getBoundingClientRect().top - y
+      if (Math.abs(difference) > 1) el.scrollTop += difference
+      top = el.scrollTop
+      limit = bottom()
+      if (limit - top <= 1 && !hasSelection()) {
+        following = autoScroll
+        keyboardPin = keyboardOpen
+      }
+      publish()
+    })
+  }
   const pin = () => {
     if (Math.abs(top - limit) > 1) el.scrollTop = limit
     top = el.scrollTop
@@ -88,6 +130,7 @@ function followTranscript(el: HTMLElement, content: HTMLElement, initial: Prefer
     publish()
   }
   const onWheel = (event: WheelEvent) => {
+    cancelCollapse()
     if (event.deltaY >= 0 || (!following && !keyboardPin)) return
     // Nested code, table or tool scrollers should get the first chance.
     for (let node = event.target as HTMLElement | null; node && node !== el; node = node.parentElement) {
@@ -116,6 +159,7 @@ function followTranscript(el: HTMLElement, content: HTMLElement, initial: Prefer
   resize.observe(content)
   el.addEventListener("scroll", onScroll, { passive: true })
   el.addEventListener("wheel", onWheel, { passive: true })
+  el.addEventListener("click", onCodeToggle, true)
   publish()
   return {
     release,
@@ -152,6 +196,7 @@ function followTranscript(el: HTMLElement, content: HTMLElement, initial: Prefer
       }
     },
     jump(instant: boolean) {
+      cancelCollapse()
       clearPause()
       following = autoScroll
       keyboardPin = keyboardOpen
@@ -165,10 +210,12 @@ function followTranscript(el: HTMLElement, content: HTMLElement, initial: Prefer
     },
     dispose() {
       active = false
+      cancelCollapse()
       clearPause()
       resize.disconnect()
       el.removeEventListener("scroll", onScroll)
       el.removeEventListener("wheel", onWheel)
+      el.removeEventListener("click", onCodeToggle, true)
     },
   }
 }

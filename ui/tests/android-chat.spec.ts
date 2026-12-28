@@ -1747,6 +1747,72 @@ test("dates, fractions and file paths keep earlier table cells and horizontal po
   await snapshot.dispose()
 })
 
+for (const width of [320, 1440]) test.describe("reading code at " + width, () => {
+  const desktop = width === 1440
+  test.use({ viewport: { width, height: desktop ? 860 : 568 }, hasTouch: !desktop })
+  test("expanding live code holds the preview line, and collapsing an earlier example keeps its control visible", async ({ page }) => {
+    const host = desktop ? await connectToList(page, "light", false) : await openConversation(page, "light", false)
+    if (desktop) await page.locator('[data-pi-row-key="weekly"]').first().click()
+    const reply = streamReply(host)
+    const list = page.locator(desktop ? '[data-pi-part="transcript"]:visible [data-cw-scroller]' : scroller).first()
+    const gap = () => list.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)
+    const latest = page.getByRole("button", { name: "Scroll to bottom", exact: true })
+    const blocks = list.locator('[data-pi-part="code-block"]')
+    const first = blocks.first()
+    const code = first.locator("code")
+    const toggle = first.locator('[data-pi-part="card-foot"]')
+    const rows = (from: number, count: number) => Array.from({ length: count }, (_, i) =>
+      "row " + (i + from) + " — " + "review these release details ".repeat(5) + "交付").join("\n")
+    const previewLine = () => code.evaluate(el => {
+      const text = el.firstChild as Text
+      const offset = text.data.indexOf("row 12 ")
+      const range = new Range()
+      range.setStart(text, offset)
+      range.setEnd(text, offset + 6)
+      return range.getBoundingClientRect().top
+    })
+    reply.append("### Report\n\n~~~text\n" + rows(1, 180))
+    await expect(toggle).toBeInViewport()
+    await page.evaluate(() => document.fonts.ready)
+    await expect.poll(gap).toBeLessThan(3)
+    const y = await previewLine()
+    if (desktop) await toggle.press("Enter")
+    else await toggle.tap()
+    await expect(toggle).toHaveAttribute("aria-expanded", "true")
+    await expect(latest).toBeVisible()
+    expect(Math.abs(await previewLine() - y)).toBeLessThan(3)
+    if (desktop) {
+      expect(await code.evaluate(el => document.activeElement === el.parentElement)).toBe(true)
+      await page.keyboard.press("ArrowRight")
+      await expect.poll(() => code.evaluate(el => el.parentElement!.scrollLeft)).toBeGreaterThan(0)
+    }
+    reply.append("\n" + rows(181, 42))
+    await expect(code).toContainText("row 222 ")
+    expect(Math.abs(await previewLine() - y)).toBeLessThan(3)
+
+    if (desktop) await page.keyboard.press("End")
+    else await latest.tap()
+    await expect.poll(gap).toBeLessThan(3)
+    reply.append("\n" + rows(223, 30))
+    await expect(code).toContainText("row 252 ")
+    await expect.poll(gap).toBeLessThan(3)
+    reply.append("\n~~~\n\nAnother example\n\n~~~text\n" + rows(1, 26) + "\n~~~\n\nComplete.")
+    await expect(blocks).toHaveCount(2)
+    await toggle.evaluate(el => el.scrollIntoView({ block: "center" }))
+    await expect(latest).toBeVisible()
+    const before = (await toggle.boundingBox())!.y
+    if (desktop) await toggle.press("Space")
+    else await toggle.tap()
+    await expect(toggle).toHaveAttribute("aria-expanded", "false")
+    await expect.poll(async () => Math.abs((await toggle.boundingBox())!.y - before)).toBeLessThan(3)
+    await expect(toggle).toBeInViewport({ ratio: 1 })
+    reply.finish()
+    await expect(list.locator('[data-pi-part="assistant"]').filter({ hasText: "Complete." })
+      .locator('[data-pi-part="reply-actions"]')).toBeAttached()
+    await expect(toggle).toBeInViewport({ ratio: 1 })
+  })
+})
+
 test("an expanded live code block keeps its selected line and horizontal position when the fence closes", async ({ page }) => {
   await page.context().grantPermissions(["clipboard-read", "clipboard-write"])
   const host = await openConversation(page, "light", false)
