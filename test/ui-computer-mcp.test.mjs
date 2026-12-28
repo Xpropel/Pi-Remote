@@ -247,7 +247,10 @@ test("after a local edit only a deliberate next page rebuilds the stale cursor",
 })
 
 test("a late or contradictory receipt requires review without reissuing the edit", async () => {
-  for (const bad of [{ workspace: "/one" }, { revision }, { deviceId: "other" }, { server }, { server: { ...server, name: "other" } }]) {
+  for (const bad of [
+    { workspace: "/one" }, { revision }, { deviceId: "other" }, { server },
+    { server: { ...server, name: "other" } }, { revision, changed: false },
+  ]) {
     const ui = setup({ write: () => receipt(bad) })
     await ui.load()
     const events = []

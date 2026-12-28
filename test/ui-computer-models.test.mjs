@@ -269,6 +269,8 @@ test("a withdrawn edit and a changed credential during sealing never reach the m
 test("unknown or contradictory receipts invalidate the catalog once and never repeat a write", async () => {
   for (const response of [
     () => ({ ...receipt, provider: "other" }), () => ({ ...receipt, added: 1, existing: 0 }),
+    () => ({ ...receipt, revision }), () => ({ ...receipt, revision, changed: false }),
+    () => ({ ...receipt, changed: false, restartRequired: false }),
     ...["revision_conflict", "result_unknown", "already_applied"].map(code => () => { throw Object.assign(new Error(code), { code }) }),
   ]) {
     const ui = setup({ write: response })
@@ -277,5 +279,22 @@ test("unknown or contradictory receipts invalidate the catalog once and never re
     await turn()
     assert.ok(ui.models.version(deviceId) > version)
     assert.equal(ui.writes.length, 1)
+  }
+})
+
+test("only a consistent model import receipt can refresh the chooser", async () => {
+  const edit = { kind: "models.import", models: [{ id: "one" }, { id: "two" }] }
+  const unchanged = { ...receipt, changed: false, revision, added: 0, existing: 2, restartRequired: false }
+  const changed = { ...receipt, added: 1, existing: 1 }
+  for (const wrong of [{ ...unchanged, added: 1, existing: 1 }, { ...changed, added: 0, existing: 2 }]) {
+    const ui = setup({ write: () => wrong })
+    await assert.rejects(ui.models.update(target, edit, visible), { code: "result_unknown" })
+    assert.equal(ui.writes.length, 1)
+  }
+  for (const data of [unchanged, changed]) {
+    const ui = setup({ write: () => data })
+    const before = ui.models.version(deviceId)
+    assert.equal(await ui.models.update(target, edit, visible), data)
+    assert.equal(ui.models.version(deviceId) > before, data.changed)
   }
 })

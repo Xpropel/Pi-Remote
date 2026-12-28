@@ -38,6 +38,8 @@ const STRICT = new Set([
   "deploy/lib/storage-diagnostics.cjs",
   "relay/api/host.js",
   "relay/api/lifecycle.js",
+  "relay/api/mcp.js",
+  "relay/api/models.js",
   "relay/api/operations.js",
   "relay/api/profile.js",
   "relay/api/queries.js",

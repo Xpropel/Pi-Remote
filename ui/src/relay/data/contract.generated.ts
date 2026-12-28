@@ -762,8 +762,29 @@ export type ModelsData<O extends ModelsOp = ModelsOp> = Value<(typeof modelsApi)
 export type ModelsFrame = Value<typeof modelsCommand>
 export type ModelsChanged = Value<typeof modelsChanged>
 export const isModelsFrame = modelsCommand.is
+export function isModelsData<O extends ModelsOp>(op: O, data: unknown): data is ModelsData<O>
+export function isModelsData(op: unknown, data: unknown): data is ModelsData
 export function isModelsData(op: unknown, data: unknown): data is ModelsData {
   return typeof op === "string" && Object.hasOwn(modelsApi, op) && modelsApi[op as ModelsOp].data.is(data)
+}
+
+/** A no-op keeps its revision and cannot require a restart. */
+export function matchesSettingsRevision(
+  ifRevision: string, data: { changed: boolean; revision: string; restartRequired: boolean },
+) {
+  return data.changed ? data.revision !== ifRevision : data.revision === ifRevision && !data.restartRequired
+}
+
+/** Retain only the receipt coordinates while a computer edits its catalog.
+ * Import adds new IDs and skips existing ones without changing them. */
+export function modelReceiptCheck({ deviceId, provider, ifRevision, change }: Value<typeof modelsUpdate.params>) {
+  const importing = change.kind === "models.import" ? change.models.length : 0
+  const removing = change.kind === "model.remove" || change.kind === "provider.remove"
+  return (data: ModelsData<"models.update">) => {
+    if (data.deviceId !== deviceId || data.provider !== provider || !matchesSettingsRevision(ifRevision, data)) return false
+    if (!importing) return !("added" in data) && (!removing || data.changed)
+    return "added" in data && data.added + data.existing === importing && data.changed === (data.added > 0)
+  }
 }
 
 // Saved MCP configuration belongs to a computer and an optional explicit
@@ -839,8 +860,22 @@ export type McpChanged = Value<typeof mcpChanged>
 export const isMcpEdit = mcpEdit.is
 export const isMcpEnvelope = mcpEnvelope.is
 export const isMcpFrame = mcpCommand.is
+export function isMcpData<O extends McpOp>(op: O, data: unknown): data is McpData<O>
+export function isMcpData(op: unknown, data: unknown): data is McpData
 export function isMcpData(op: unknown, data: unknown): data is McpData {
   return typeof op === "string" && Object.hasOwn(mcpApi, op) && mcpApi[op as McpOp].data.is(data)
+}
+
+export function matchesMcpScope(row: McpRow, project: boolean) {
+  return (project ? row.source !== "global" : row.source === "global") &&
+    (row.transport !== "unknown" || !row.editable) &&
+    (!row.shadowsGlobal || row.source === "project" || row.source === "override")
+}
+
+export function matchesMcpFields(row: McpRow, patch: Shape<typeof mcpPublic>) {
+  return (patch.enabled == null || row.enabled === patch.enabled) &&
+    (patch.exposure == null || row.exposure === patch.exposure) &&
+    (patch.timeout == null || row.timeout === patch.timeout)
 }
 
 /** Match a schema-checked reply to its request. The first page of an

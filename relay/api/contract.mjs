@@ -718,8 +718,28 @@ const modelsCommand = named("ModelsCommand", oneOf(
 ))
 
 export const isModelsFrame = modelsCommand.is
+
 export function isModelsData(op         , data         )                     {
   return typeof op === "string" && Object.hasOwn(modelsApi, op) && modelsApi[op            ].data.is(data)
+}
+
+/** A no-op keeps its revision and cannot require a restart. */
+export function matchesSettingsRevision(
+  ifRevision        , data                                                                  ,
+) {
+  return data.changed ? data.revision !== ifRevision : data.revision === ifRevision && !data.restartRequired
+}
+
+/** Retain only the receipt coordinates while a computer edits its catalog.
+ * Import adds new IDs and skips existing ones without changing them. */
+export function modelReceiptCheck({ deviceId, provider, ifRevision, change }                                   ) {
+  const importing = change.kind === "models.import" ? change.models.length : 0
+  const removing = change.kind === "model.remove" || change.kind === "provider.remove"
+  return (data                             ) => {
+    if (data.deviceId !== deviceId || data.provider !== provider || !matchesSettingsRevision(ifRevision, data)) return false
+    if (!importing) return !("added" in data) && (!removing || data.changed)
+    return "added" in data && data.added + data.existing === importing && data.changed === (data.added > 0)
+  }
 }
 
 // Saved MCP configuration belongs to a computer and an optional explicit
@@ -787,8 +807,21 @@ const mcpCommand = named("McpCommand", oneOf(mcpServers.command, mcpUpdate.comma
 export const isMcpEdit = mcpEdit.is
 export const isMcpEnvelope = mcpEnvelope.is
 export const isMcpFrame = mcpCommand.is
+
 export function isMcpData(op         , data         )                  {
   return typeof op === "string" && Object.hasOwn(mcpApi, op) && mcpApi[op         ].data.is(data)
+}
+
+export function matchesMcpScope(row        , project         ) {
+  return (project ? row.source !== "global" : row.source === "global") &&
+    (row.transport !== "unknown" || !row.editable) &&
+    (!row.shadowsGlobal || row.source === "project" || row.source === "override")
+}
+
+export function matchesMcpFields(row        , patch                         ) {
+  return (patch.enabled == null || row.enabled === patch.enabled) &&
+    (patch.exposure == null || row.exposure === patch.exposure) &&
+    (patch.timeout == null || row.timeout === patch.timeout)
 }
 
 /** Match a schema-checked reply to its request. The first page of an

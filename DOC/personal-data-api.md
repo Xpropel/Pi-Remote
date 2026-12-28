@@ -123,7 +123,17 @@ A mutation requires a unique `idempotencyKey` of 16–64 ASCII letters, digits, 
 
 Retry only an unchanged intent with its original key. Reusing the key for a changed edit returns `idempotency_conflict`. The relay reserves the identity before dispatch. It may replay a recent successful result. A retained `already_applied` or `result_unknown` receipt calls for reading the current state before taking another action. After a revision conflict, show the newer state and let the user review the edit. Never silently overwrite another person's changes.
 
+### Verify device and project settings
+
 Profile, model and MCP writes include the relevant `ifRevision`. Treat project overrides separately from global defaults. Mask credentials and private transport details. A saved MCP row describes configuration. The live room's `get_mcp_runtime` reports observed tool registration separately.
+
+`models.providers`, `models.list` and `mcp.servers` return 50 rows by default and accept a limit up to 100. Read until `nextCursor` is null. Keep the same filters, scope and revision. An empty search starts and ends on the first page. A continuation must add rows. The provider summary counts available models across all matching providers, including later pages.
+
+- For `profile.update`, compare the flattened `applied` fields with the submitted patch. Also verify their values in `settings` for the device or `projectOverride` for a project. A cleared field is absent from that document even when a global value is inherited. Compare model lists in order. See the [model selection limits](../protocol/relay-sync.md#device-and-workspace-model-settings).
+- For `models.update` and `mcp.update`, `changed` must agree with whether the revision advanced. An unchanged edit cannot require a restart. A model import reports `added` and `existing` counts that sum to the number requested. Importing only existing IDs leaves the revision unchanged.
+- Clearing the final field of an MCP project override can return `removed`. Reload that workspace to display the inherited server. Global settings remain intact.
+
+When a confirmation contradicts the submitted edit, read the current state. Never resubmit automatically. An unchanged save does not broadcast a settings change.
 
 ## Computer registration
 

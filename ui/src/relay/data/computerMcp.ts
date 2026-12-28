@@ -2,8 +2,8 @@ import { t } from "../../i18n/index.ts"
 import { sealCtText } from "../contentDecrypt.ts"
 import { COPY, errorCode, RelayError, type Device } from "../devices.ts"
 import {
-  DATA_LIMITS, isMcpEnvelope, isUpdateFrame, matchesSettingsPage, type McpChange, type McpData, type McpEdit, type McpEnvelope,
-  type McpRow, type McpChanged, type QueryMap,
+  DATA_LIMITS, isMcpEnvelope, isUpdateFrame, matchesSettingsPage, matchesSettingsRevision, matchesMcpScope, matchesMcpFields,
+  type McpChange, type McpData, type McpEdit, type McpEnvelope, type McpChanged, type QueryMap,
 } from "./contract.generated.ts"
 import { randomBinding } from "./binding.ts"
 import { resultUnknown } from "./mutationClient.ts"
@@ -38,15 +38,11 @@ function addressOf(target: McpTarget) {
 function belongs(target: McpTarget, data: McpPage | McpReceipt) {
   return data.deviceId === target.deviceId && data.workspace === (target.workspace ?? null)
 }
-function consistent(row: McpRow, project: boolean) {
-  return (project ? row.source !== "global" : row.source === "global") && (row.transport !== "unknown" || !row.editable) &&
-    (!row.shadowsGlobal || row.source === "project" || row.source === "override")
-}
 function checkPage(target: McpTarget, filter: Filter, data: McpPage) {
   if (!belongs(target, data) || !matchesSettingsPage(filter, data)) throw invalidData()
   const names = new Set<string>()
   for (const row of data.servers) {
-    if (!consistent(row, !!target.workspace) || names.has(row.name) ||
+    if (!matchesMcpScope(row, !!target.workspace) || names.has(row.name) ||
         (filter.query && !row.name.toLowerCase().includes(filter.query.toLowerCase()))) throw invalidData()
     names.add(row.name)
   }
@@ -68,16 +64,13 @@ async function seal(target: McpSubject, edit: McpEdit, key: CryptoKey | null): P
 }
 
 function confirms(subject: McpSubject, edit: McpEditIntent, receipt: McpReceipt) {
-  if (!belongs(subject, receipt) || receipt.changed !== (receipt.revision !== subject.ifRevision)) return false
+  if (!belongs(subject, receipt) || !matchesSettingsRevision(subject.ifRevision, receipt)) return false
   if ("removed" in receipt) return receipt.changed && receipt.removed === subject.name &&
     (edit.kind === "remove" || (!!subject.workspace && edit.kind === "settings" && Object.values(edit.patch).every(value => value === null)))
   if (edit.kind === "remove") return false
   const expected = edit.kind === "edit" && edit.newName ? edit.newName : subject.name
-  if (receipt.server.name !== expected || !consistent(receipt.server, !!subject.workspace)) return false
-  const change = edit.kind === "settings" ? edit.patch : edit
-  return (change.enabled == null || receipt.server.enabled === change.enabled) &&
-    (change.exposure == null || receipt.server.exposure === change.exposure) &&
-    (change.timeout == null || receipt.server.timeout === change.timeout)
+  if (receipt.server.name !== expected || !matchesMcpScope(receipt.server, !!subject.workspace)) return false
+  return matchesMcpFields(receipt.server, edit.kind === "settings" ? edit.patch : edit)
 }
 
 /** A device and each registered project have separate configuration

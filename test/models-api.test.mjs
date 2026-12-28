@@ -214,12 +214,13 @@ test("an invalid mutation confirmation cannot announce an edit or authorize a se
   for (const data of [
     { ...saved, revision }, { ...saved, provider: "different" }, { ...saved, unknown: 1 },
     { ...saved, added: 1, existing: 0 }, { ...saved, changed: "yes" },
+    { ...saved, changed: false, restartRequired: false }, { ...saved, revision, changed: false },
   ]) {
     const options = { idempotencyKey: randomUUID() }
     const pending = a.mutate("models.update", edit, options)
     const request = await pc.next(isRequest)
     pc.send(success(request, data))
-    assert.equal((await pending).error.code, "result_unknown")
+    assert.equal((await pending).error?.code, "result_unknown")
     assert.equal((await a.mutate("models.update", edit, options)).error.code, "result_unknown")
   }
   await probe(pc)
@@ -235,9 +236,14 @@ test("an import counts both added and retained entries and a no-op does not inva
   const same = a.mutate("models.update", params)
   pc.send(success(await pc.next(isRequest), unchanged))
   assert.deepEqual((await same).data, unchanged)
-  const wrong = a.mutate("models.update", params)
-  pc.send(success(await pc.next(isRequest), { ...saved, added: 1, existing: 0 }))
-  assert.equal((await wrong).error.code, "result_unknown")
+  for (const bad of [
+    { ...saved, added: 1, existing: 0 }, { ...saved, added: 0, existing: 2 },
+    { ...unchanged, added: 1, existing: 1 },
+  ]) {
+    const wrong = a.mutate("models.update", params)
+    pc.send(success(await pc.next(isRequest), bad))
+    assert.equal((await wrong).error?.code, "result_unknown")
+  }
   await probe(b)
   assert.equal(b.messages.some(f => f.op === "models"), false)
 })

@@ -150,10 +150,33 @@ test("one admin-approved MCP edit has one verified receipt and one metadata-only
   assert.ok(!peer.messages.some(m => m.type === "update" && m.op === "mcp"))
 })
 
+test("only clearing the last project override can turn a settings edit into a removal", async t => {
+  const { viewer, pc, peer } = await setup(t)
+  const clear = { ...toggle, workspace, change: { kind: "settings", patch: { enabled: null } } }
+  const removed = { deviceId, workspace, revision: next, changed: true, restartRequired: false, removed: name }
+  for (const [update, data] of [
+    [{ ...clear, workspace: undefined }, { ...removed, workspace: null }],
+    [{ ...toggle, workspace }, removed],
+    [clear, { ...removed, removed: "elsewhere" }],
+  ]) {
+    const action = viewer.mutate("mcp.update", update)
+    pc.send(result(await pc.next(isRequest), data))
+    assert.equal((await action).error?.code, "result_unknown")
+  }
+  await ping(peer)
+  assert.ok(!peer.messages.some(m => m.op === "mcp"))
+  const action = viewer.mutate("mcp.update", clear)
+  pc.send(result(await pc.next(isRequest), removed))
+  assert.deepEqual((await action).data, removed)
+  const notice = await peer.next(m => m.op === "mcp")
+  assert.deepEqual(notice.data, { deviceId, workspace, revision: next })
+})
+
 test("a malformed or unrelated write receipt cannot trigger success, retry or a stale sibling edit", async t => {
   const { viewer, pc, peer } = await setup(t)
   for (const bad of [
     { ...receipt, server }, { ...receipt, workspace }, { ...receipt, revision },
+    { ...receipt, revision, changed: false },
     { ...receipt, server: { ...receipt.server, name: "other" } },
     { ...receipt, server: { ...receipt.server, headers: { example: "never" } } },
   ]) {
@@ -161,7 +184,7 @@ test("a malformed or unrelated write receipt cannot trigger success, retry or a 
     const action = viewer.mutate("mcp.update", toggle, { idempotencyKey })
     const request = await pc.next(isRequest)
     pc.send(result(request, bad))
-    assert.equal((await action).error.code, "result_unknown")
+    assert.equal((await action).error?.code, "result_unknown")
     assert.equal((await viewer.mutate("mcp.update", toggle, { idempotencyKey })).error.code, "result_unknown")
   }
   const sealed = { ...toggle, change: { kind: "sealed", binding: next, body: { enc: 1, ct: "sealed" } } }

@@ -2,7 +2,8 @@ import { t } from "../../i18n/index.ts"
 import { sealCtText } from "../contentDecrypt.ts"
 import { COPY, RelayError, errorCode } from "../devices.ts"
 import {
-  DATA_LIMITS, isUpdateFrame, matchesProviderCount, matchesSettingsPage, type CatalogModel, type ModelChange, type ModelsData, type QueryMap,
+  DATA_LIMITS, isUpdateFrame, matchesProviderCount, matchesSettingsPage, modelReceiptCheck,
+  type CatalogModel, type ModelChange, type ModelsData, type QueryMap,
 } from "./contract.generated.ts"
 import { randomBinding } from "./binding.ts"
 import { resultUnknown } from "./mutationClient.ts"
@@ -269,12 +270,11 @@ export class ComputerModels {
       if (!active()) throw stale()
       const change = await prepareChange(target, structuredClone(edit), key)
       if (!active()) throw stale()
-      const data = await this.client.mutate("models.update", { deviceId, provider, ifRevision, change }, active)
-      if (data.deviceId !== deviceId || data.provider !== provider ||
-          (change.kind === "models.import" ? (!("added" in data) || data.added + data.existing !== change.models.length) : "added" in data)) {
-        throw resultUnknown()
-      }
-      if (data.changed || data.revision !== ifRevision) saved = data.revision
+      const input = { deviceId, provider, ifRevision, change }
+      const confirms = modelReceiptCheck(input)
+      const data = await this.client.mutate("models.update", input, active)
+      if (!confirms(data)) throw resultUnknown()
+      if (data.changed) saved = data.revision
       return data
     } catch (error) {
       const code = errorCode(error)
