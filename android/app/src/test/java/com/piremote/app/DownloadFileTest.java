@@ -6,8 +6,11 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.Base64;
+import java.util.Random;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
@@ -17,6 +20,12 @@ import org.junit.rules.TemporaryFolder;
 
 public final class DownloadFileTest {
     @Rule public final TemporaryFolder folder = new TemporaryFolder();
+
+    private static DownloadFile encoded(String text) {
+        // The JDK decoder stands in for android.util.Base64 in the JVM suite.
+        return DownloadFile.base64(text, (block, length) ->
+            Base64.getDecoder().decode(ByteBuffer.wrap(block, 0, length)).array());
+    }
 
     @Test public void unicodeNamesFitWithoutLosingTheExtension() {
         for (String stem : new String[]{"报".repeat(130), "a".repeat(159) + "📄", "📄".repeat(100), "a".repeat(300)}) {
@@ -41,7 +50,7 @@ public final class DownloadFileTest {
         String name = "复核".repeat(90) + ".md";
         String body = "文件详情 📄\n".repeat(3000);
         File first = DownloadFile.utf8(body).saveIn(folder.getRoot(), name);
-        File second = DownloadFile.binary(new byte[]{0, 1, -1}).saveIn(folder.getRoot(), name);
+        File second = encoded("AAH/").saveIn(folder.getRoot(), name);
         assertNotEquals(first, second);
         assertTrue(second.getName().endsWith(" (1).md"));
         assertTrue(second.getName().getBytes(StandardCharsets.UTF_8).length <= 255);
@@ -71,12 +80,17 @@ public final class DownloadFileTest {
         boolean closeFails;
         boolean discardFails;
         boolean published = true;
+        int largestWrite;
         int publishes;
         int discards;
 
         @Override public OutputStream open() {
             if (noStream) return null;
             return new java.io.FilterOutputStream(bytes) {
+                @Override public void write(byte[] data, int offset, int length) throws IOException {
+                    largestWrite = Math.max(largestWrite, length);
+                    out.write(data, offset, length);
+                }
                 @Override public void close() throws IOException {
                     super.close();
                     closed = true;
@@ -108,7 +122,7 @@ public final class DownloadFileTest {
             Entry entry = new Entry();
             entry.noStream = missing;
             entry.closeFails = !missing;
-            assertThrows(IOException.class, () -> DownloadFile.binary(new byte[]{1}).savePending(entry));
+            assertThrows(IOException.class, () -> encoded("AQ==").savePending(entry));
             assertEquals(0, entry.publishes);
             assertEquals(1, entry.discards);
         }
@@ -123,5 +137,64 @@ public final class DownloadFileTest {
         assertEquals(1, entry.discards);
         assertEquals("Failed to publish download", error.getMessage());
         assertEquals("cleanup", error.getSuppressed()[0].getMessage());
+    }
+
+    @Test public void largeImagesUseBoundedWrites() throws Exception {
+        byte[] image = new byte[5 * 1024 * 1024];
+        new Random(8).nextBytes(image);
+        String data = Base64.getEncoder().encodeToString(image);
+        Entry entry = new Entry();
+        encoded(data).savePending(entry);
+        assertTrue("largest block " + entry.largestWrite, entry.largestWrite <= 32 * 1024);
+        assertArrayEquals(image, entry.bytes.toByteArray());
+        assertEquals(1, entry.publishes);
+    }
+
+    @Test public void whitespaceAndPaddingAcrossBlocksPreserveEveryByte() throws Exception {
+        Random random = new Random(12);
+        for (int size : new int[]{0, 1, 2, 3, 24574, 24575, 24576, 24577, 24578, 49153}) {
+            byte[] image = new byte[size];
+            random.nextBytes(image);
+            String body = Base64.getEncoder().encodeToString(image);
+            int split = Math.min(body.length(), 32767);
+            String wrapped = body.substring(0, split) + " \r\n\t" + body.substring(split) + "\n";
+            for (String input : new String[]{body, wrapped, Base64.getEncoder().withoutPadding().encodeToString(image)}) {
+                Entry entry = new Entry();
+                encoded(input).savePending(entry);
+                assertArrayEquals(image, entry.bytes.toByteArray());
+                assertTrue(entry.closed);
+                assertEquals(1, entry.publishes);
+                assertEquals(0, entry.discards);
+            }
+        }
+    }
+
+    @Test public void invalidDataDiscardsEveryPartialOutput() throws Exception {
+        String prefix = "AQID".repeat(8192);
+        String paddedBoundary = "AQID".repeat(8191) + "AQ==";
+        for (String data : new String[]{"!?", "AA=!", "AB=", "QQ==AQID", "A===", "\u0141A==", prefix + "A",
+                prefix + "ABCD?", paddedBoundary + "\r\nAQID", paddedBoundary + "="}) {
+            Entry entry = new Entry();
+            assertThrows(IOException.class, () -> encoded(data).savePending(entry));
+            assertTrue(entry.closed);
+            assertEquals(0, entry.publishes);
+            assertEquals(1, entry.discards);
+            assertThrows(IOException.class, () -> encoded(data).saveIn(folder.getRoot(), "preview.png"));
+            assertArrayEquals(new String[0], folder.getRoot().list());
+        }
+    }
+
+    @Test public void aDecoderDroppingBytesCannotPublishAFile() {
+        for (boolean shortWrite : new boolean[]{false, true}) {
+            Entry entry = new Entry();
+            DownloadFile file = DownloadFile.base64("AQID", (block, length) -> {
+                if (shortWrite) return new byte[2];
+                throw new IllegalArgumentException("bad data");
+            });
+            assertThrows(IOException.class, () -> file.savePending(entry));
+            assertTrue(entry.closed);
+            assertEquals(0, entry.publishes);
+            assertEquals(1, entry.discards);
+        }
     }
 }

@@ -45,11 +45,11 @@ public class PiFileSaverPlugin extends Plugin {
             : mimeType.trim();
 
         DownloadFile download;
-        try {
-            download = "base64".equalsIgnoreCase(encoding)
-                ? DownloadFile.binary(Base64.decode(data, Base64.DEFAULT))
-                : DownloadFile.utf8(data);
-        } catch (IllegalArgumentException err) {
+        if ("base64".equalsIgnoreCase(encoding)) {
+            download = DownloadFile.base64(data, (block, length) -> Base64.decode(block, 0, length, Base64.DEFAULT));
+        } else if ("utf8".equalsIgnoreCase(encoding)) {
+            download = DownloadFile.utf8(data);
+        } else {
             call.reject("Invalid file payload encoding");
             return;
         }
