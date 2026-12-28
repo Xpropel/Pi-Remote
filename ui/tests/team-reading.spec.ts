@@ -308,7 +308,12 @@ test.describe("task history and usage on a small phone", () => {
 })
 
 test.describe("localized reports", () => {
-  test.use({ locale: "fr-FR", viewport: { width: 320, height: 568 }, isMobile: true, hasTouch: true, timezoneId: "Pacific/Auckland" })
+  test.use({
+    locale: "fr-FR", viewport: { width: 320, height: 568 }, isMobile: true, hasTouch: true, timezoneId: "Pacific/Auckland",
+    storageState: { cookies: [], origins: [{ origin: "http://127.0.0.1", localStorage: [
+      { name: "pi_remote_pi_settings_v2", value: JSON.stringify({ v: 1, prefs: { language: "fr" } }) },
+    ] }] },
+  })
   test("French filters and daily numbers fit without losing the decimal separator", async ({ page }) => {
     await button(page, "Tâches 82").tap()
     const filter = page.getByRole("combobox", { name: "État" })

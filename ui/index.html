@@ -22,32 +22,6 @@
     <script>
       (function () {
         var SUPPORTED = ["en", "zh-CN", "ja", "ko", "es", "fr"];
-        function matchTag(tag) {
-          if (typeof tag !== "string") return null;
-          var primary = tag.trim().toLowerCase().replace(/_/g, "-").split("-")[0];
-          if (primary === "zh") return "zh-CN";
-          if (primary === "ja") return "ja";
-          if (primary === "ko") return "ko";
-          if (primary === "es") return "es";
-          if (primary === "fr") return "fr";
-          if (primary === "en") return "en";
-          return null;
-        }
-        function detectSystem() {
-          try {
-            var nav = typeof navigator !== "undefined" ? navigator : null;
-            if (!nav) return "en";
-            if (Array.isArray(nav.languages)) {
-              for (var i = 0; i < nav.languages.length; i++) {
-                var matched = matchTag(nav.languages[i]);
-                if (matched) return matched;
-              }
-            }
-            return matchTag(nav.language) || "en";
-          } catch (e) {
-            return "en";
-          }
-        }
         var stored = null;
         try {
           var raw = window.localStorage.getItem("pi_remote_pi_settings_v2");
@@ -58,7 +32,7 @@
             }
           }
         } catch (e) {}
-        document.documentElement.lang = typeof stored === "string" && SUPPORTED.indexOf(stored) !== -1 ? stored : detectSystem();
+        document.documentElement.lang = typeof stored === "string" && SUPPORTED.indexOf(stored) !== -1 ? stored : "en";
       })();
     </script>
     <title>pi</title>

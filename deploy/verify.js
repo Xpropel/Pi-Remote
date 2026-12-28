@@ -38,18 +38,6 @@ const I18N = {
     failed: "확인 실패", incompatible: "프로토콜 5가 필요합니다", denied: "로그인 거부됨",
   },
 };
-function matchLanguageTag(tag) {
-  if (typeof tag !== "string") return null;
-  const primary = tag.trim().toLowerCase().replace(/_/g, "-").split("-")[0];
-  if (primary === "zh") return "zh-CN";
-  if (primary === "ja") return "ja";
-  if (primary === "ko") return "ko";
-  if (primary === "es") return "es";
-  if (primary === "fr") return "fr";
-  if (primary === "en") return "en";
-  return null;
-}
-
 function resolveLang() {
   try {
     const env = JSON.parse(localStorage.getItem("pi_remote_pi_settings_v2") || "null");
@@ -57,18 +45,6 @@ function resolveLang() {
       ? env.prefs.language
       : null;
     if (typeof saved === "string" && Object.hasOwn(I18N, saved)) return saved;
-  } catch {}
-  try {
-    const nav = typeof navigator !== "undefined" ? navigator : null;
-    if (nav) {
-      if (Array.isArray(nav.languages)) {
-        for (const entry of nav.languages) {
-          const matched = matchLanguageTag(entry);
-          if (matched) return matched;
-        }
-      }
-      return matchLanguageTag(nav.language) || "en";
-    }
   } catch {}
   return "en";
 }

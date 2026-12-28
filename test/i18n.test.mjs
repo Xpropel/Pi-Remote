@@ -66,11 +66,11 @@ function evaluateDialogCard(lang = 'en') {
   return exports
 }
 
-test('saved supported preference overrides system language; otherwise detect system or fall back to en', () => {
+test('the interface uses a valid saved preference or English regardless of device language', () => {
   withNavigator({ languages: ['fr-FR'], language: 'fr-FR' }, () => {
     for (const language of SUPPORTED_LANGUAGES) assert.equal(resolveLanguage(language), language)
     for (const invalid of [undefined, null, '', 'auto', 'invalid', 'zh-TW', 'constructor', ['zh-CN']]) {
-      assert.equal(resolveLanguage(invalid), 'fr')
+      assert.equal(resolveLanguage(invalid), 'en')
     }
   })
   withNavigator(undefined, () => {
@@ -183,7 +183,7 @@ test('ui/index.html first-frame script and boot recovery match locale.ts across 
   ]
 
   const verifyPage = fs.readFileSync(path.join(root, '../deploy/verify.js'), 'utf8')
-  const verifyMatch = verifyPage.match(/(function matchLanguageTag[\s\S]*?function resolveLang[\s\S]*?\n\})/)
+  const verifyMatch = verifyPage.match(/(function resolveLang[\s\S]*?\n\})/)
   assert.ok(verifyMatch, 'missing deploy/verify.js language resolver')
   const verifyI18n = Object.fromEntries(SUPPORTED_LANGUAGES.map((lang) => [lang, {}]))
 
@@ -191,6 +191,7 @@ test('ui/index.html first-frame script and boot recovery match locale.ts across 
   try {
     for (const [nav, systemExpected] of navigatorCases) {
       withNavigator(nav, () => {
+        assert.equal(detectSystemLanguage(), systemExpected)
         for (const raw of storageCases) {
           const parsedSaved = (() => {
             if (raw instanceof Error || raw === null) return null
@@ -202,7 +203,7 @@ test('ui/index.html first-frame script and boot recovery match locale.ts across 
             } catch {}
             return null
           })()
-          const expected = parsedSaved ?? systemExpected
+          const expected = parsedSaved ?? "en"
           const localStorage = { getItem(key) {
             if (raw instanceof Error) throw raw
             return key === 'pi_remote_pi_settings_v2' ? raw : null
@@ -227,11 +228,12 @@ test('ui/index.html first-frame script and boot recovery match locale.ts across 
 
   // Verify boot recovery copy selects the resolved language and resists prototype keys.
   const recoveryCases = [
-    [null, { languages: ['zh-TW'], language: 'zh-TW' }, '重新加载'],
-    [null, { languages: ['de-DE', 'fr-FR'], language: 'de-DE' }, 'Recharger'],
-    [null, { languages: ['ja-JP'], language: 'ja-JP' }, '再読み込み'],
-    [null, { languages: ['ko-KR'], language: 'ko-KR' }, '새로고침'],
-    [null, { languages: ['es-ES'], language: 'es-ES' }, 'Volver a cargar'],
+    [null, { languages: ['zh-TW'], language: 'zh-TW' }, 'Reload'],
+    [saved('zh-CN'), { language: 'en-US' }, '重新加载'],
+    [saved('fr'), { languages: ['de-DE', 'fr-FR'], language: 'de-DE' }, 'Recharger'],
+    [saved('ja'), { languages: ['ja-JP'], language: 'ja-JP' }, '再読み込み'],
+    [saved('ko'), { languages: ['ko-KR'], language: 'ko-KR' }, '새로고침'],
+    [saved('es'), { languages: ['es-ES'], language: 'es-ES' }, 'Volver a cargar'],
     [null, { languages: ['de-DE', 'pt-BR'], language: 'de-DE' }, 'Reload'],
     [saved('en'), { languages: ['zh-CN'], language: 'zh-CN' }, 'Reload'],
   ]
@@ -314,12 +316,12 @@ test('language changes update document language and reload on same-tab/cross-tab
       listeners.get('storage')({ key: 'pi_remote_pi_settings_v2' })
       assert.equal(reloads, 2)
       throws = false
-      // Clearing storage reloads when system language differs from activeLanguage ('en').
+      // Clearing storage keeps an English tab in English even on a Chinese system.
       raw = null
       withNavigatorLanguage('zh-CN', () => {
         listeners.get('storage')({ key: null })
       })
-      assert.equal(reloads, 3)
+      assert.equal(reloads, 2)
       dispose()
       assert.equal(listeners.size, 0)
     } finally { Object.assign(globalThis, previous) }
