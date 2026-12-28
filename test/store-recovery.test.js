@@ -42,6 +42,14 @@ function exact(store, entries, options) {
   assert.deepEqual(snap.items, entries.map(x => JSON.stringify(x)));
 }
 
+function measureReads(t, run) {
+  const read = t.mock.method(fs, "readSync");
+  try {
+    const value = run();
+    return { value, bytes: read.mock.calls.reduce((sum, call) => sum + call.result, 0) };
+  } finally { read.mock.restore(); }
+}
+
 test("large messages survive bounded checkpoints, cold-open hashes, complete reads and a truncated host continuation", async t => {
   const { open, file } = fixture(t);
   const options = { cacheMaxBytes: 700000, segmentMaxBytes: MB, ckptMinBytes: 1, ckptIntervalBytes: 1, maxRoomFileBytes: 8 * MB };
@@ -81,6 +89,125 @@ test("snapshot byte and item limits count deliverable records, not the hot copy,
   const tail = store.snapshot(id, { limit: 4, maxBytes: bytes, since });
   assert.equal(tail.delta, true);
   assert.deepEqual(tail.items, original.slice(-4).map(x => JSON.stringify(x)));
+});
+
+test("append alignment reads a long remote suffix once within the existing disk budget", t => {
+  const { open, file } = fixture(t);
+  const store = open({ cacheSize: 2, segmentMaxBytes: 0 });
+  const messages = batch(9, 256);
+  store.seedOrMerge(id, messages);
+  const base = { rev: store.info(id).rev, count: 1, hash: hashOf(messages[0]) };
+  for (let i = 0; i < 450; i++) {
+    store.record(id, { type: "remote_message", cid: "send" + i, at: i + 1, text: "x".repeat(5200) });
+  }
+  store.flushAll();
+  const bytes = fs.statSync(file(".jsonl")).size;
+  assert.ok(bytes < 8 * MB);
+  const parse = t.mock.method(JSON, "parse");
+  const hashes = measureReads(t, () => store.tailHashes(id, messages.length));
+  parse.mock.restore();
+  assert.deepEqual(hashes.value, messages.map(hashOf));
+  assert.ok(hashes.bytes <= bytes, "each byte should be visited at most once");
+  assert.ok(parse.mock.callCount() < 20, "skip remote payloads while finding message anchors");
+  const result = store.appendMessages(id, base, [...messages.slice(1), msg(9)]);
+  assert.ok(result.ok);
+  assert.equal(result.merged, 1);
+  assert.equal(store.info(id).msgCount, 10);
+});
+
+test("a restored checkpoint keeps envelope anchors beyond the last eight messages", async t => {
+  const { open } = fixture(t);
+  const options = { segmentMaxBytes: 0 };
+  const store = open(options);
+  assert.ok(store.setEncMeta(id, { ackFp: "a".repeat(16), rckWrap: "fixture" }));
+  const envelopes = Array.from({ length: 13 }, (_, n) => ({
+    enc: 1, role: "assistant", h: n.toString(16).padStart(64, "0"), ct: "item-" + n,
+  }));
+  const original = envelopes.slice(0, -1);
+  store.seedOrMerge(id, original);
+  const base = { rev: store.info(id).rev, count: 1, hash: original[0].h };
+  assert.ok(store._writeCheckpoint(store.rooms.get(id)));
+  await store.close();
+
+  const resumed = open(options);
+  await ready(resumed);
+  assert.deepEqual(resumed.tailHashes(id, original.length), original.map(m => m.h));
+  const changed = envelopes.slice(1);
+  changed[1] = { ...changed[1], h: "f".repeat(64) };
+  assert.equal(resumed.appendMessages(id, base, changed).reason, "anchor_mismatch");
+  const result = resumed.appendMessages(id, base, envelopes.slice(1));
+  assert.ok(result.ok);
+  assert.equal(result.merged, 1);
+  exact(resumed, envelopes);
+});
+
+test("reverse reads exclude system rows from both alignment and replay, including sealed messages", t => {
+  const { open, dir } = fixture(t);
+  const store = open({ cacheSize: 2, segmentMaxBytes: 0 });
+  for (const sealed of [false, true]) {
+    const key = sealed ? "sealed" : "plain";
+    const meta = { k: "meta", seq: 0, rev: key };
+    if (sealed) Object.assign(meta, { enc: 1, ackFp: "a".repeat(16), rckWrap: "fixture" });
+    const messages = batch(12, 32).map((m, i) => sealed
+      ? { enc: 1, role: m.role, h: i.toString(16).padStart(64, "0"), ct: "item-" + i }
+      : m);
+    messages[4].role = "system";
+    const rows = messages.map((m, i) => ({ k: "msg", seq: i + 1, ...(sealed ? m : { m }) }));
+    fs.writeFileSync(path.join(dir, key + ".jsonl"), [meta, ...rows].map(r => JSON.stringify(r) + "\n").join(""));
+    const expected = messages.filter(m => m.role !== "system");
+    assert.equal(store.info(key).msgCount, expected.length);
+    assert.deepEqual(store.tailHashes(key, expected.length), expected.map(m => sealed ? m.h : hashOf(m)));
+    const snap = store.snapshot(key);
+    assert.equal(snap.truncated, false);
+    assert.deepEqual(snap.items, expected.map(m => JSON.stringify(m)));
+  }
+});
+
+test("a short truncated replay compares only the possible overlap and still requires a pinned suffix", t => {
+  const { open } = fixture(t);
+  const store = open({ persist: false });
+  const messages = batch(250, 256);
+  store.seedOrMerge(id, messages);
+  const tail = messages.slice(-12);
+  const parse = t.mock.method(JSON, "parse");
+  const result = store.seedOrMerge(id, [...tail, msg(250)], { truncated: true });
+  parse.mock.restore();
+  assert.equal(result.merged, 1);
+  assert.ok(parse.mock.callCount() <= tail.length + 2, "do not decode the unrelated prefix");
+  assert.equal(store.seedOrMerge(id, [msg(250)], { truncated: true }).reason, "history_conflict");
+});
+
+test("a capped delta reuses the full snapshot suffix for both item and byte limits", t => {
+  const { open } = fixture(t);
+  const store = open({ cacheSize: 2, segmentMaxBytes: 0 });
+  const messages = batch(120, 4096);
+  store.seedOrMerge(id, messages);
+  const since = { rev: store.info(id).rev, seq: 5 };
+  const suffix = messages.slice(-70);
+  for (const limits of [{ limit: suffix.length }, { maxBytes: Buffer.byteLength(JSON.stringify(suffix)) - 2 }]) {
+    const full = measureReads(t, () => store.snapshot(id, limits));
+    assert.ok(full.bytes > 0 && full.value.truncated);
+    assert.deepEqual(full.value.items, suffix.map(m => JSON.stringify(m)));
+    const resumed = measureReads(t, () => store.snapshot(id, { ...limits, since }));
+    assert.deepEqual(resumed.value, full.value);
+    assert.equal(snapshotBodyFrom(resumed.value), snapshotBodyFrom(full.value));
+    assert.equal(resumed.bytes, full.bytes, "a full suffix does not need a second disk scan");
+  }
+});
+
+test("a gap in a delta still recovers the available history before its requested base", t => {
+  const { open } = fixture(t);
+  const store = open({ cacheSize: 2, maxRoomFileBytes: 500, segmentMaxBytes: 0 });
+  const saved = batch(2, 20);
+  const live = batch(3, 512, 2);
+  store.seedOrMerge(id, saved);
+  const since = { rev: store.info(id).rev, seq: 1 };
+  // The first unsaved message falls out of the cache after hitting the file cap.
+  write(store, live);
+  assert.ok(store.info(id).fileCapped);
+  const snap = store.snapshot(id, { since });
+  assert.ok(snap.truncated && !snap.delta);
+  assert.deepEqual(snap.items, [...saved, ...live.slice(-2)].map(m => JSON.stringify(m)));
 });
 
 test("an optional checkpoint cannot shut off persistence for a message that still fits", t => {

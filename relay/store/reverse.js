@@ -4,6 +4,7 @@ const fs = require("node:fs");
 
 const BLOCK = 256 * 1024;
 const MB = 1024 * 1024;
+const REMOTE_PREFIX = Buffer.from('{"k":"remote",');
 
 // The historical read window is independent from the serialized snapshot
 // budget. Tail bytes already in memory, JSONL framing, dropped remote echoes
@@ -26,6 +27,9 @@ function readRecords(fd, size, before, after, budget, visit) {
     const length = first.length + bytes;
     if (!length) return true;
     try {
+      // Alignment only needs messages. If the prefix straddles a block
+      // boundary, fall through to the regular record parser.
+      if (budget.messagesOnly && first.subarray(0, REMOTE_PREFIX.length).equals(REMOTE_PREFIX)) return true;
       if (length > 1024) {
         // No need to decode a large aggregate or already-cached record.
         const head = first.subarray(0, 96).toString("utf8");
@@ -40,6 +44,7 @@ function readRecords(fd, size, before, after, budget, visit) {
       if (!record || (record.k !== "msg" && record.k !== "remote") || !Number.isSafeInteger(record.seq)) return true;
       if (record.seq >= before) return true;
       if (record.seq <= after) return false;
+      if (budget.messagesOnly && record.k !== "msg") return true;
       record._line = text;
       return visit(record);
     } finally {
@@ -94,8 +99,8 @@ function visitFile(segment, before, after, budget, visit) {
   }
 }
 
-function visitReverse(ranges, before, after, maxBytes, visit) {
-  const budget = { remaining: maxBytes, exhausted: false };
+function visitReverse(ranges, before, after, maxBytes, visit, { messagesOnly = false } = {}) {
+  const budget = { remaining: maxBytes, exhausted: false, messagesOnly };
   for (let i = ranges.length - 1; i >= 0; i--) {
     const segment = ranges[i];
     if (segment.bytes <= 0) continue;

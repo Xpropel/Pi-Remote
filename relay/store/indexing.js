@@ -2,7 +2,7 @@
 const { entryJson, savedBytes, fileStamp } = require("./pressure");
 /**
  * relay/store/indexing.js — Room opening, sync & async chunked indexing,
- * prewarm queue, tail repair, line ingestion, hot-cache & reverse scanning,
+ * prewarm queue, tail repair, line ingestion, hot-cache maintenance,
  * checkpoints, and async index job settlement/transplant.
  *
  * Methods exported here are installed onto `RoomStore.prototype` by `relay/store.js`.
@@ -45,7 +45,6 @@ const { noteHash, validHashes, loadHashes, restoreSuperseded, boundManifest, pen
 const { currentFiles, saveOpenMetadata, syncReplayed } = require("./cold-open");
 const { rememberBytes } = require("./active-file");
 const { repairTail, repairTailAsync } = require("./tail");
-const { visitReverse } = require("./reverse");
 
 const CHECKPOINT_PREFIX = Buffer.from('{"k":"ckpt",');
 const CHECKPOINT_TAG_OFFSET = CHECKPOINT_PREFIX.indexOf("ckpt");
@@ -1245,16 +1244,6 @@ const indexingMethods = defineMethods({
       room.recentBytes = bytes;
     }
     this._budget.update(room);
-  },
-
-  /** Bounded reverse scan for alignment windows older than the saved anchors. */
-  _scanBackSegs(room, before, limit, maxBytes = 8 * 1024 * 1024, after = 0) {
-    const records = [];
-    const result = visitReverse(this._segRanges(room), before, after, maxBytes, record => {
-      records.push(record);
-      return records.length < limit;
-    });
-    return { records, ...result };
   },
 
   // ---------- Checkpoints ----------

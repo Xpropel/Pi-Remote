@@ -53,6 +53,24 @@ const {
 // Do not wait for 200 records when a batch contains large messages.
 const FLUSH_BATCH_BYTES = 8 * 1024 * 1024;
 
+// Checkpoints retain the wire JSON, but not the live entry's optional h.
+// Recover the same anchor for a saved envelope as for a live one.
+function cachedAnchors(room, limit) {
+  const newest = [];
+  for (let i = room.recent.length - 1; i >= 0 && newest.length < limit; i--) {
+    const entry = room.recent[i];
+    if (entry.k !== "msg") continue;
+    newest.push(entry.h ?? anchorOf(JSON.parse(entryJson(entry))));
+  }
+  return newest;
+}
+
+// Older files can contain system rows. As in _ingestLine, their seq
+// still counts toward coverage but they never participate in a transcript.
+function systemMessage(record) {
+  return (record.enc === 1 ? record.role : record.m?.role) === "system";
+}
+
 // Only the sending computer knows which copy entered Pi. A terminal
 // user message may be local or expanded from a template. New events
 // without a cid can only settle an old, unidentified echo. Earlier disk
@@ -1138,41 +1156,21 @@ const writeMethods = defineMethods({
   /** Hashes of the latest max messages (oldest -> newest) for extension alignment.
    *  Falls back to reverse disk scan when checkpoint hot cache holds fewer than max items. */
   _tailHashes(room, max = 8) {
-    const wanted = Math.max(0, max);
-    if (!wanted || !room.msgCount) return [];
-    if (room._hashTail.length >= Math.min(wanted, room.msgCount)) return room._hashTail.slice(-wanted);
-    const newestFirst = [];
-    for (let entryIndex = room.recent.length - 1; entryIndex >= 0 && newestFirst.length < wanted; entryIndex--) {
-      const cacheEntry = room.recent[entryIndex];
-      if (!cacheEntry || cacheEntry.k !== "msg") continue;
-      if (typeof cacheEntry.h === "string") {
-        newestFirst.push(cacheEntry.h);
-        continue;
-      }
-      try {
-        newestFirst.push(hashOf(JSON.parse(entryJson(cacheEntry))));
-      } catch {
-        return [];
-      }
-    }
+    const wanted = Math.min(room.msgCount, Math.max(0, max));
+    if (!wanted) return [];
+    if (room._hashTail.length >= wanted) return room._hashTail.slice(-wanted);
+    let newestFirst;
+    try { newestFirst = cachedAnchors(room, wanted); }
+    catch { return []; }
     if (newestFirst.length < wanted && this.persist && !room._isolated) {
-      let before = room.recent.length ? room.recent[0].seq : Number.MAX_SAFE_INTEGER;
-      let budget = 8 * 1024 * 1024; // Cap fallback reverse reads at 8MB even if appendMessages asks for a large tail
-      while (newestFirst.length < wanted && budget > 0) {
-        const want = Math.max((wanted - newestFirst.length) * 8, 64);
-        const disk = this._scanBackSegs(room, before, want, budget, 0);
-        if (!disk.records.length) break;
-        for (const record of disk.records) {
-          if (record.k !== "msg") continue;
-          newestFirst.push(record.enc === 1 && typeof record.h === "string" ? record.h : hashOf(record.m));
-          if (newestFirst.length >= wanted) break;
-        }
-        budget -= disk.scanned || 0;
-        if (budget <= 0) break; // 8MB budget exhausted
-        const oldest = disk.records[disk.records.length - 1].seq;
-        if (oldest >= before) break;
-        before = oldest;
-      }
+      // Count only message anchors. Restarting at EOF for each batch of
+      // remote echoes would spend the 8 MiB budget on the same suffix.
+      const before = room.recent.length ? room.recent[0].seq : Number.MAX_SAFE_INTEGER;
+      visitReverse(this._segRanges(room), before, 0, 8 * 1024 * 1024, record => {
+        if (systemMessage(record)) return true;
+        newestFirst.push(record.enc === 1 && typeof record.h === "string" ? record.h : hashOf(record.m));
+        return newestFirst.length < wanted;
+      }, { messagesOnly: true });
     }
     newestFirst.reverse();
     return newestFirst;
@@ -1230,13 +1228,12 @@ const writeMethods = defineMethods({
     if (truncated) {
       // Align only messages. The saved tail survives large records that could not fit in the checkpoint.
       // Never match on the last hash alone because custom/summary hashes omit timestamps and collide easily.
-      const tail = [];
-      for (const cacheEntry of room.recent) {
-        if (cacheEntry.k !== "msg") continue;
-        if (typeof cacheEntry.h === "string") { tail.push(cacheEntry.h); continue; }
-        try { tail.push(anchorOf(JSON.parse(entryJson(cacheEntry)))); } catch { tail.length = 0; break; }
-      }
-      if (room._hashTail.length > tail.length) tail.splice(0, tail.length, ...room._hashTail);
+      // At most M messages can overlap. Keep one extra to distinguish a
+      // suffix from the entire tail so the minimum-overlap rule still applies.
+      let tail;
+      try { tail = cachedAnchors(room, M + 1).reverse(); }
+      catch { tail = []; }
+      if (room._hashTail.length > tail.length) tail = room._hashTail;
       if (tail.length) {
         const incomingHash = incoming.map((message) => anchorOf(message));
         const tailLength = tail.length;
@@ -1559,12 +1556,15 @@ const writeMethods = defineMethods({
     const indexing = !!room._indexing;
     const encFields = this._snapEncFields(room);
     const capFields = this._snapCapFields(room);
+    let full;
     if (!indexPartial && !indexing && since && since.rev === room.rev && Number.isInteger(since.seq) && since.seq >= 0 && since.seq <= room.seq) {
       const delta = this._collect(room, { after: since.seq, limit, maxBytes });
       if (!delta.truncated) return { rev: room.rev, seq: room.seq, truncated: false, delta: true, baseSeq: since.seq, items: delta.items, ...(encFields || {}), ...(capFields || {}) };
-      // Delta exceeded safety caps (offline too long): fall back to full snapshot.
+      // Both scans start at the newest record. A limit stops them at the
+      // same item, but a gap can still have readable history before since.
+      if (delta.limited) full = delta;
     }
-    const full = this._collect(room, { after: 0, limit, maxBytes });
+    full ??= this._collect(room, { after: 0, limit, maxBytes });
     const truncated = full.truncated || room.headTruncated || indexPartial || indexing;
     if (full.truncated) {
       console.warn(`[store] room ${room.id} snapshot truncated: delivered ${full.items.length} items (hit ${limit} items / ${Math.round(maxBytes / 1048576)}MB cap)`);
@@ -1601,7 +1601,7 @@ const writeMethods = defineMethods({
       bytes = total;
       return true;
     };
-    let truncated = false;
+    let limited = false;
     // Track distinct seq numbers for gap detection so duplicate records never mask a missing seq.
     const covered = new Set();
     const cache = room.recent;
@@ -1611,9 +1611,9 @@ const writeMethods = defineMethods({
       if (cacheEntry.seq <= after) break;
       covered.add(cacheEntry.seq);
       if (!this._deliverable(room, cacheEntry)) continue;
-      if (!pick(cacheEntry)) { truncated = true; break; }
+      if (!pick(cacheEntry)) { limited = true; break; }
     }
-    const needDisk = this.persist && !room._isolated && !truncated && cacheIndex < 0 && (cache.length ? cache[0].seq : room.seq + 1) > after + 1;
+    const needDisk = this.persist && !room._isolated && !limited && cacheIndex < 0 && (cache.length ? cache[0].seq : room.seq + 1) > after + 1;
     if (needDisk) {
       const before = cache.length ? cache[0].seq : Number.MAX_SAFE_INTEGER;
       // Only deliverable messages consume the item and byte budgets.
@@ -1624,23 +1624,21 @@ const writeMethods = defineMethods({
         visitReverse(this._segRanges(room), before, after, budget, record => {
           if (covered.has(record.seq)) return true;
           covered.add(record.seq);
-          const ignored = record.k === "remote" ? room.superseded.has(record.seq) : record.m?.role === "system";
+          const ignored = record.k === "remote" ? room.superseded.has(record.seq) : systemMessage(record);
           if (!ignored && !pick(this._entryFromRecord(record, record._line))) {
-            truncated = true;
+            limited = true;
             return false;
           }
           return covered.size < room.seq - after;
         });
       } catch (error) {
-        truncated = true;
         picked.length = cached;
         console.warn("[store] could not read earlier history, preserving recent messages:", room.id, error.message);
+        return { items: picked.reverse(), truncated: true, limited: false };
       }
     }
     // Fallback: fewer distinct seqs than the span length indicates a gap; report truncated so the UI knows.
-    if (!truncated && covered.size < room.seq - after) truncated = true;
-    picked.reverse();
-    return { items: picked, truncated };
+    return { items: picked.reverse(), truncated: limited || covered.size < room.seq - after, limited };
   },
 
   /** Legacy helper: returns parsed messages (for tests/debug; relay hot path uses snapshot()). */
