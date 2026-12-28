@@ -1,8 +1,8 @@
 import { t } from "../../i18n/index.ts"
 import { errorCode, RelayError } from "../devices.ts"
 import {
-  isProfilePatch, isProjectPatch, isUpdateFrame, type MutationMap, type ProfileChanged, type ProfileData,
-  type ProfilePatch, type ProfileUpdate, type QueryMap,
+  isProfilePatch, isProjectPatch, isUpdateFrame, matchesProfileUpdate, type MutationMap, type ProfileChanged, type ProfileData,
+  type ProfileUpdate, type QueryMap,
 } from "./contract.generated.ts"
 import { resultUnknown } from "./mutationClient.ts"
 import { invalidData, type ReadOptions } from "./queryClient.ts"
@@ -40,30 +40,6 @@ function key(target: ProfileTarget) {
 }
 function matches(target: ProfileTarget, profile: ProfileData) {
   return profile.deviceId === target.deviceId && profile.workspace === (target.workspace ?? null)
-}
-function sameValue(a: unknown, b: unknown): boolean {
-  if (Object.is(a, b)) return true
-  if (typeof a !== "object" || !a || typeof b !== "object" || !b || Array.isArray(a) !== Array.isArray(b)) return false
-  return Object.keys(a).length === Object.keys(b).length &&
-    Object.entries(a).every(([k, v]) => Object.hasOwn(b, k) && sameValue(v, Reflect.get(b, k)))
-}
-
-/** Success must cover the requested leaves and describe the resulting
- * document. A cleared optional leaf is absent from that document. */
-function confirms(update: ProfileUpdate, patch: ProfilePatch) {
-  const saved = update.projectOverride ?? update.settings
-  const requested: Record<string, unknown> = {}
-  for (const [field, value] of Object.entries(patch)) {
-    if (field === "compaction" || field === "images" || field === "piRemote") {
-      if (!value || typeof value !== "object") return false
-      for (const [child, leaf] of Object.entries(value)) requested[field + "." + child] = leaf
-    } else requested[field] = value
-  }
-  return sameValue(update.applied, requested) && Object.entries(requested).every(([path, value]) => {
-    const actual = path.split(".").reduce<unknown>((object, field) =>
-      object && typeof object === "object" && Object.hasOwn(object, field) ? Reflect.get(object, field) : undefined, saved)
-    return sameValue(actual, value === null ? undefined : value)
-  })
 }
 
 /** A login owns a bounded collection of device and project documents.
@@ -182,6 +158,7 @@ export class ComputerProfiles {
     if (!isProfilePatch(patch) || (target.workspace !== undefined && !isProjectPatch(patch))) {
       throw new RelayError("bad_args", t("Invalid setting value. Not written"))
     }
+    const previous = entry.state.data
     const changes = structuredClone(patch)
     const write: NonNullable<Entry["write"]> = {}
     entry.write = write
@@ -190,12 +167,15 @@ export class ComputerProfiles {
       const { deviceId, workspace } = entry.target
       const edit = { deviceId, ifRevision, patch: changes, ...(workspace !== undefined && { workspace }) }
       const update = await this.mutate("profile.update", edit)
-      if (entry.write !== write || !matches(entry.target, update) || !confirms(update, changes)) throw resultUnknown()
+      if (entry.write !== write || !matches(entry.target, update) || !matchesProfileUpdate(edit, update, previous)) {
+        throw resultUnknown()
+      }
       entry.write = undefined
       entry.readAt = Date.now()
-      this.publish(entry, { phase: "ready", writing: false, data: update })
+      const changed = update.revision !== ifRevision
+      this.publish(entry, { phase: "ready", writing: false, data: changed ? update : previous })
       // Global settings participate in each project's revision.
-      if (workspace === undefined && write.changed == null) this.changed(update)
+      if (changed && workspace === undefined && write.changed == null) this.changed(update)
       if (write.changed !== undefined && write.changed !== update.revision) this.refresh(entry)
       return update
     } catch (error) {

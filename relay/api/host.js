@@ -10,8 +10,11 @@ const PER_HOST = 32;
 
 /**
  * @import { Outbound, WireLimits } from "../wire"
- * @typedef {Outbound & {_deviceId?: string, _state: {accountId?: string, connId: string}}} HostSocket
- * @typedef {{id: string, accountId: string, online: boolean, conn?: HostSocket | null}} Computer
+ * @typedef {Outbound & {_deviceId?: string, _state: {
+ *   accountId?: string, connId: string, auth?: string, ackFp?: string | null
+ * }}} HostSocket
+ * @typedef {{id: string, accountId: string, online: boolean, conn?: HostSocket | null,
+ *   platform: string, projects: readonly string[], sessionPolicy?: import("../catalogStore").Policy | null}} Computer
  * @typedef {Computer & {conn: HostSocket}} Connected
  * @typedef {ReadonlyMap<string, Computer>} Devices
  * @typedef {{type: "mcp_request", result: "mcp_result", cancel?: never} |

@@ -9,7 +9,7 @@ const { randomBytes, createHmac } = require("node:crypto");
 const { samePinnedDir, normalizeDir } = require("./attach-env.cjs");
 const { resolveLauncher } = require("./attach-launch.cjs");
 const { sessionFileStamp } = require("./read-file.cjs");
-const { requestId, isProfileData, isProfileUpdate } = require("./contract.generated.mjs");
+const { requestId, isProfileData, isProfileUpdate, matchesProfileUpdate } = require("./contract.generated.mjs");
 const { editProfileFiles, readProfileDocument, sessionProjectKey } = require("./config-io.cjs");
 const {
   AttachCommandError, applyProfilePatch, validateProfilePatch, readProfileFields,
@@ -185,7 +185,9 @@ function profile(ctl, frame) {
     const response = { ...data, applied: { ...patch }, restartRequired: nativeChanged && live };
     // Validate the receipt before committing. A protocol error must never
     // be discovered after reporting an unconfirmed write to the viewer.
-    if (!isProfileUpdate(response)) throw new AttachCommandError("internal", "Invalid profile response");
+    if (!isProfileUpdate(response) || !matchesProfileUpdate(frame, response, prior)) {
+      throw new AttachCommandError("internal", "Invalid profile response");
+    }
     return response;
   });
   if (launcher) ctl.refreshLauncher({ launcher });

@@ -531,6 +531,48 @@ export const isProfilePatch = profilePatch.is
 export const isProjectPatch = projectPatch.is
 export const isProfileUpdate = profileUpdate.data.is
 
+// Profile payloads have already passed their closed codecs. Arrays are
+// ordered, including model choices. Dictionary order is immaterial.
+function sameSetting(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (Array.isArray(a)) {
+    return Array.isArray(b) && a.length === b.length && a.every((value, i) => sameSetting(value, b[i]))
+  }
+  if (!record(a) || !record(b)) return false
+  const keys = Object.keys(a)
+  return keys.length === Object.keys(b).length && keys.every(k => Object.hasOwn(b, k) && sameSetting(a[k], b[k]))
+}
+
+function settingAt(document: unknown, field: string): unknown {
+  return record(document) && Object.hasOwn(document, field) ? document[field] : undefined
+}
+
+/** Applied fields and the resulting document must both confirm the
+ * submitted patch. Clearing a field removes it from the selected scope. */
+export function matchesProfileUpdate(
+  input: { ifRevision: string; patch: ProfilePatch }, update: ProfileUpdate, previous?: ProfileData,
+) {
+  if (input.ifRevision === update.revision && (update.restartRequired || (previous && (
+    !sameSetting(previous.settings, update.settings) || !sameSetting(previous.projectOverride, update.projectOverride)
+  )))) return false
+  const saved = update.projectOverride ?? update.settings
+  let fields = 0
+  function confirms(path: string, value: unknown, actual: unknown) {
+    fields++
+    return sameSetting(value, settingAt(update.applied, path)) && sameSetting(value === null ? undefined : value, actual)
+  }
+  for (const [field, value] of Object.entries(input.patch)) {
+    const actual = settingAt(saved, field)
+    if (field === "compaction" || field === "images" || field === "piRemote") {
+      if (!record(value)) return false
+      for (const [child, leaf] of Object.entries(value)) {
+        if (!confirms(field + "." + child, leaf, settingAt(actual, child))) return false
+      }
+    } else if (!confirms(field, value, actual)) return false
+  }
+  return Object.keys(update.applied).length === fields
+}
+
 
 // Content queries can span lines. Check for NUL across the entire value.
 const contentText = text(2, 100, /^(?![\s\S]*\0)(?=\S)[\s\S]*\S$/)

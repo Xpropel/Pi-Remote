@@ -190,13 +190,37 @@ test("a newer invalidation received before a write receipt wins after the receip
   assert.equal(state().data.revision, c)
 })
 
+test("a confirmed unchanged save keeps stable defaults and leaves inherited project views alone", async t => {
+  const { profiles, frames, ready, observe, state, result } = rig(t)
+  await ready()
+  observe(project)
+  await flush()
+  result(frames.at(-1), doc(c, { workspace: project.workspace, projectOverride: {} }))
+  await flush()
+  const profile = state().data
+  const inherited = state(project)
+  const observed = []
+  const stop = profiles.observeDefaults(id => observed.push(id))
+  const save = profiles.update(target, a, { piRemote: { idleTimeoutMinutes: 15 } })
+  result(frames.at(-1), doc(a, { applied: { "piRemote.idleTimeoutMinutes": 15 }, restartRequired: false }))
+  assert.equal((await save).revision, a)
+  await flush()
+  assert.equal(state().writing, false)
+  assert.equal(state().data, profile)
+  assert.equal(state(project), inherited)
+  assert.deepEqual(observed, [])
+  assert.deepEqual(frames.map(f => f.op), ["profile.read", "profile.read", "profile.update"])
+  stop()
+})
+
 test("out-of-scope, incomplete and contradictory receipts are unknown, never shown as saved", async t => {
   const { profiles, frames, ready, result, state } = rig(t)
   await ready()
   for (const bad of [
     written({ deviceId: "different" }), written({ settings: defaults }),
     written({ applied: { "compaction.enabled": true } }), written({ restartRequired: undefined }),
-    written({ workspace: "/other", projectOverride: patch }),
+    written({ workspace: "/other", projectOverride: patch }), written({ revision: a }),
+    written({ revision: a, restartRequired: false }),
   ]) {
     const save = profiles.update(target, a, patch)
     result(frames.at(-1), bad)
@@ -208,7 +232,7 @@ test("out-of-scope, incomplete and contradictory receipts are unknown, never sho
     await flush()
   }
   const writes = frames.filter(frame => frame.type === "mutation")
-  assert.equal(new Set(writes.map(w => w.idempotencyKey)).size, 5)
+  assert.equal(new Set(writes.map(w => w.idempotencyKey)).size, 7)
 })
 
 test("a cleared leaf and a dictionary replacement must match the saved profile", async t => {

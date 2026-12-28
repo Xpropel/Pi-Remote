@@ -1,21 +1,17 @@
 "use strict";
-const { isProfileData, isProfileUpdate } = require("./contract.mjs");
-const { ReadFailure } = require("./replies");
+const { isProfileData, isProfileUpdate, matchesProfileUpdate } = require("./contract.mjs");
 const { send } = require("../wire");
-const { canonicalJson } = require("../pairing");
 const { projectTarget, publishChange } = require("./settings");
 const { sameProject } = require("../fileTarget");
 
-function flattened(patch) {
-  const applied = {};
-  for (const [key, value] of Object.entries(patch)) {
-    if (["images", "compaction", "piRemote"].includes(key)) {
-      for (const [name, field] of Object.entries(value)) applied[key + "." + name] = field;
-    } else applied[key] = value;
-  }
-  return applied;
-}
+/**
+ * @import { QueryMap, MutationFrame, ProfileChanged } from "./contract.mjs"
+ * @import { Reader, Viewer } from "./queries"
+ * @import { SettingsScope } from "./settings"
+ * @typedef {QueryMap["profile.read"]["params"]} Target
+ */
 
+/** @param {SettingsScope} scope @param {ProfileChanged} change */
 function changed({ rooms, config, accountId }, { deviceId, workspace, revision }) {
   const data = { deviceId, workspace, revision };
   publishChange({ rooms, config, accountId }, "profile", data);
@@ -26,37 +22,44 @@ function changed({ rooms, config, accountId }, { deviceId, workspace, revision }
   }
 }
 
-// Validate against the exact scope before forwarding. A missing or
-// removed workspace cannot turn a project edit into a global change.
-function profileRequest(scope, input, reader, write = false) {
-  const { host, accountId } = scope;
+// Resolve the registered project for every dispatched request. A removed
+// workspace cannot turn a project edit into a global change.
+/** @param {SettingsScope} scope @param {Target} input */
+function route({ host, accountId }, input) {
   const device = host.select(accountId, input.deviceId);
   const workspace = projectTarget(device, input.workspace);
-  const params = workspace ? { workspace } : {};
-  if (write) Object.assign(params, { ifRevision: input.ifRevision, patch: input.patch });
-  const applied = write && canonicalJson(flattened(input.patch));
-  host.request({
-    device, type: write ? "profile_update" : "profile_read", result: "profile_result", params, write,
-    timeout: write ? 15000 : 8000,
-  }, reader, data => {
-    if (!(write ? isProfileUpdate(data) : isProfileData(data))) return null;
-    if (data.deviceId !== device.id || data.workspace !== workspace) return null;
-    if (write && canonicalJson(data.applied) !== applied) return null;
-    return data;
-  });
+  return { device, workspace, params: workspace ? { workspace } : {} };
 }
 
+/** @param {SettingsScope} scope @param {Target} input @param {Reader} reader */
+function profileRequest(scope, input, reader) {
+  const { device, workspace, params } = route(scope, input);
+  scope.host.request({
+    device, type: "profile_read", result: "profile_result", params, timeout: 8000,
+  }, reader, data => isProfileData(data) && data.deviceId === device.id && data.workspace === workspace ? data : null);
+}
+
+/**
+ * @param {SettingsScope} scope @param {Viewer} socket
+ * @param {MutationFrame<"profile.update">} frame @param {Reader} reader
+ */
 function updateProfile(scope, socket, frame, reader) {
-  const { operations } = scope;
-  operations.run(socket, frame, reader, result => {
-    const onChange = {
+  scope.operations.run(socket, frame, reader, result => {
+    const { device, workspace, params } = route(scope, frame.params);
+    const { ifRevision, patch } = frame.params;
+    const edit = { ...params, ifRevision, patch };
+    scope.host.request({
+      device, type: "profile_update", result: "profile_result", params: edit, write: true, timeout: 15000,
+    }, {
       reply(data) {
         result.reply(data);
-        changed(scope, data);
+        if (data.revision !== ifRevision) changed(scope, data);
       },
       fail: result.fail,
-    };
-    profileRequest(scope, frame.params, onChange, true);
+    }, data => {
+      if (!isProfileUpdate(data) || data.deviceId !== device.id || data.workspace !== workspace) return null;
+      return matchesProfileUpdate(edit, data) ? data : null;
+    });
   });
 }
 

@@ -87,6 +87,47 @@ test("real computer settings are available without a room, with scoped edits and
   assert.ok(requests.every(frame => !("adminToken" in frame) && !("idempotencyKey" in frame)))
 })
 
+test("saving an unchanged profile confirms the write without invalidating any other viewer", async t => {
+  const dirs = home(t)
+  const { target, a, b } = await ready(t, dirs)
+  const { revision: ifRevision } = await a.call("profile.read", target)
+  const result = await a.mutate("profile.update", { ...target, ifRevision, patch: { steeringMode: "one-at-a-time" } })
+  assert.equal(result.data?.revision, ifRevision)
+  assert.equal(result.data?.restartRequired, false)
+  await b.call("roster.get")
+  assert.ok(!b.messages.some(m => m.type === "update" && m.op === "profile"))
+})
+
+test("a matching applied map cannot confirm different settings, a partial clear or an unrelated project override", async t => {
+  const dirs = home(t)
+  const { target, a, b, computer, requests } = await ready(t, dirs, {}, false)
+  const ifRevision = "a".repeat(32)
+  const settings = { piRemote: { launcher: "hidden", idleTimeoutMinutes: 0 } }
+  const models = ["local/first", "local/last"]
+  const base = { ...target, workspace: null, projectOverride: null, settings, revision: "b".repeat(32), restartRequired: false }
+  const cases = [
+    [{ enabledModels: models }, { settings: { ...settings, enabledModels: models.slice().reverse() } }],
+    [{ defaultThinkingLevel: null }, { settings: { ...settings, defaultThinkingLevel: "off" } }],
+    [{ modelThinkingLevels: { "a/b": "high" } }, { settings: { ...settings, modelThinkingLevels: { "a/b": "low" } } }],
+    [{ hideThinkingBlock: true }, { settings: { ...settings, hideThinkingBlock: true }, workspace: dirs.workspace, projectOverride: {} }],
+    [{ hideThinkingBlock: true }, { settings: { ...settings, hideThinkingBlock: true }, revision: ifRevision, restartRequired: true }],
+  ]
+  for (const [patch, changes] of cases) {
+    const params = { ...target, ifRevision, patch, ...(changes.workspace && { workspace: changes.workspace }) }
+    const options = { idempotencyKey: randomUUID() }
+    const sent = a.mutate("profile.update", params, options)
+    const frame = await computer.next(m => m.type === "profile_update")
+    const data = { ...base, applied: patch, ...changes }
+    assert.ok(isProfileUpdate(data))
+    computer.send({ type: "profile_result", ...target, requestId: frame.requestId, ok: true, data })
+    assert.equal((await sent).error?.code, "result_unknown")
+    assert.equal((await a.mutate("profile.update", params, options)).error?.code, "result_unknown")
+  }
+  await b.call("roster.get")
+  assert.equal(requests.length, cases.length)
+  assert.ok(!b.messages.some(m => m.type === "update" && m.op === "profile"))
+})
+
 test("same-revision concurrent saves produce one durable edit and one visible conflict", async t => {
   const dirs = home(t)
   const { a, b, target } = await ready(t, dirs)

@@ -20,7 +20,7 @@ const { log } = require("../util");
  * @typedef {QueryFrame | MutationFrame} Request
  * @typedef {MutationFrame<"inbox.read" | "inbox.dismiss">} InboxRequest
  * @typedef {import("../wire").Outbound & {
- *   _state: {accountId: string, auth: string, viewerId?: string, tokens: number, caps?: ReadonlySet<string>},
+ *   _state: {accountId: string, auth: string, viewerId?: string, ackFp?: string | null, tokens: number, caps?: ReadonlySet<string>},
  *   _room?: {id: string, deviceId?: string, accountId: string} | null,
  *   _preview?: {requestId: string, started?: boolean, code?: string} | null
  * }} Viewer
