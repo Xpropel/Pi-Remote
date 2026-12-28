@@ -180,6 +180,9 @@ for (const phone of [false, true]) {
       const refresh = body.getByRole("button", { name: /^Refresh\b/ })
       await refresh.click()
       await expect(total).toContainText("900")
+      const units = stats.locator(".sm-stat-unit, .settings-usage-stat-unit")
+      await expect(units.filter({ hasText: /^message$/ })).toHaveCount(1)
+      await expect(units.filter({ hasText: /^day$/ })).toHaveCount(1)
       const through = received[1].today!
       await expect(range).toContainText(dayKey(through, -2) + " to " + through)
       if (!phone) expect(await curve.evaluate(node => (node as SVGPathElement).getTotalLength())).toBe(100)

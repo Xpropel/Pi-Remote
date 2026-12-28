@@ -961,6 +961,17 @@
   grid-column: 1 / -1;
 }
 
+/* Let the two half-width cards share label, value and caption rows.
+   Older WebViews retain the wrapping column layout. */
+@supports (grid-template-rows: subgrid) {
+  [data-pi-settings-mobile] .sm-stats--bento > .sm-stat:is(:nth-child(2), :nth-child(3)) {
+    display: grid;
+    grid-row: span 3;
+    grid-template-rows: subgrid;
+    align-items: start;
+  }
+}
+
 [data-pi-settings-mobile] .sm-stat-hero-body {
   display: flex;
   align-items: flex-end;

@@ -37,6 +37,10 @@ export function formatPercent(ratio: number): string {
   return `${Math.round(ratio * 100)}%`
 }
 
+export const usageMessageUnit = (value: number) => value === 1 ? __piT("message") : __piT("messages")
+export const usageDayUnit = (value: number) => value === 1 ? __piT("day") : __piT("days")
+export const currentStreakText = (value: number) => __piT("Current streak · {0} {1}", [formatCount(value), usageDayUnit(value)])
+
 export interface UsageDelta {
   /** Whether to show (no data in prior window -> false, shows "Collecting data") */
   show: boolean
@@ -51,9 +55,9 @@ export interface UsageDelta {
 export function usageDeltaOf(current: number, previous: number): UsageDelta {
   if (!Number.isFinite(current) || !Number.isFinite(previous) || previous <= 0) return { show: false, dir: "flat", ratio: null, text: __piT("Accumulating data") }
   const ratio = (current - previous) / previous
-  if (Math.abs(ratio) < 0.005) return { show: true, dir: "flat", ratio: 0, text: "—" }
+  if (Math.abs(ratio) < 0.005) return { show: true, dir: "flat", ratio, text: ratio === 0 ? "0%" : "≈0%" }
   const dir = ratio > 0 ? "up" : "down"
-  return { show: true, dir, ratio, text: `${dir === "up" ? "↑" : "↓"}${Math.round(Math.abs(ratio) * 100)}%` }
+  return { show: true, dir, ratio, text: `${dir === "up" ? "↑" : "↓"}${formatCount(Math.abs(ratio) * 100)}%` }
 }
 
 const DAY_KEY_RE = /^(\d{4})-(\d{2})-(\d{2})$/

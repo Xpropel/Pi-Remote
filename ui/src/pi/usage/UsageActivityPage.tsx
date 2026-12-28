@@ -13,6 +13,9 @@ import {
   heatmapScaleOf,
   usageCoverageText,
   usageTodayDayKey,
+  currentStreakText,
+  usageDayUnit,
+  usageMessageUnit,
   usageDeltaOf,
   weekdayOfDayKey,
 } from "./format"
@@ -215,9 +218,9 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
   }, [days, todayKey])
   const summaryCards = [
     { label: t("Total Tokens in the Last 30 Days"), value: tokenMain.value, unit: tokenMain.unit, sub: overrides.tokenDeltaText ?? delta(totals.tokens, prevTotals.tokens), spark: recent14Tokens },
-    { label: t("Messages sent"), value: formatCount(totals.messagesUser), unit: t("items"), sub: delta(totals.messagesUser, prevTotals.messages), spark: recent14Messages },
+    { label: t("Messages sent"), value: formatCount(totals.messagesUser), unit: usageMessageUnit(totals.messagesUser), sub: delta(totals.messagesUser, prevTotals.messages), spark: recent14Messages },
     { label: t("Active days"), value: String(totals.activeDays), unit: t("/ 30 days"), sub: short || empty ? tpl`Building data · ${days.length} days recorded` : tpl`${formatPercent((totals.activeDays || 0) / 30)} of the last 30 days`, spark: null },
-    { label: t("Longest streak"), value: String(snapshot.summary.streaks.longest), unit: t("days"), sub: tpl`Currently on a ${snapshot.summary.streaks.current}-day streak`, spark: null },
+    { label: t("Longest streak"), value: String(snapshot.summary.streaks.longest), unit: usageDayUnit(snapshot.summary.streaks.longest), sub: currentStreakText(snapshot.summary.streaks.current), spark: null },
   ]
   if (loading || degradation) {
     const showRetry = !loading && (reason === "timeout" || reason === "invalid" || previewState === "error")
@@ -495,7 +498,7 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
           </div>
           <div className="pi-usage-detail-row">
             <span>{t("Average daily messages (on active days)")}</span>
-            <span>{avgMessages > 0 ? tpl`${avgMessages.toFixed(1)} items` : "—"}</span>
+            <span>{avgMessages > 0 ? `${avgMessages.toFixed(1)} ${usageMessageUnit(avgMessages)}` : "—"}</span>
           </div>
         </section>
         <section className="pi-usage-card" aria-label={t("Breakdown by Model")} data-pi-usage-surface="P10-USAGE-07">

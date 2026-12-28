@@ -7,6 +7,9 @@ import {
   formatPercent,
   formatTokenCount,
   dateLabel,
+  currentStreakText,
+  usageDayUnit,
+  usageMessageUnit,
   usageDeltaOf,
   usageTodayDayKey,
   weekdayOfDayKey,
@@ -179,7 +182,7 @@ export function UsagePage() {
             <MobileStatCard
               label={t("Messages sent")}
               value={formatCount(totals?.messagesUser ?? 0)}
-              unit={t("items")}
+              unit={usageMessageUnit(totals?.messagesUser ?? 0)}
               delta={messageDelta.show ? { text: messageDelta.text, dir: messageDelta.dir } : undefined}
               aside={messageDelta.show ? t("Compared with the previous 30 days") : messageDelta.text}
             />
@@ -187,8 +190,8 @@ export function UsagePage() {
             <MobileStatCard
               label={t("Longest streak")}
               value={snapshot.summary.streaks.longest}
-              unit={t("days")}
-              aside={tpl`${snapshot.summary.streaks.current}-day streak`}
+              unit={usageDayUnit(snapshot.summary.streaks.longest)}
+              aside={currentStreakText(snapshot.summary.streaks.current)}
             />
           </div>
 

@@ -18,6 +18,9 @@ import {
   MONTHLY_BUDGET_PRESETS,
   monthlyBudgetPresetLabel,
   monthlyQuotaSummaryOf,
+  currentStreakText,
+  usageDayUnit,
+  usageMessageUnit,
   usageDeltaOf,
   usageTodayDayKey,
   useUsageActivity,
@@ -156,13 +159,13 @@ export function UsagePage() {
   }
   const summaryCards: { label: string; value: string; unit: string; sub: ReactNode }[] = [
     { label: t("Total Tokens in the Last 30 Days"), value: tokenMain.value, unit: tokenMain.unit, sub: deltaNode(totals.tokens, prevTotals.tokens) },
-    { label: t("Messages sent"), value: formatCount(totals.messagesUser), unit: t("items"), sub: deltaNode(totals.messagesUser, prevTotals.messages) },
+    { label: t("Messages sent"), value: formatCount(totals.messagesUser), unit: usageMessageUnit(totals.messagesUser), sub: deltaNode(totals.messagesUser, prevTotals.messages) },
     {
       label: t("Active days"),
       value: String(totals.activeDays),
       unit: t("/ 30 days"),
       sub: short ? (
-        <>{t("Accumulating data · recorded ")}<span className="settings-usage-flat">{days.length}{t(" days")}</span>
+        <>{t("Accumulating data · recorded ")}<span className="settings-usage-flat">{days.length} {usageDayUnit(days.length)}</span>
         </>
       ) : (
         <>{t("of the last 30 days ")}<span className="settings-usage-flat">{formatPercent(totals.activeDays / 30)}</span>
@@ -172,11 +175,8 @@ export function UsagePage() {
     {
       label: t("Longest streak"),
       value: String(snapshot.summary.streaks.longest),
-      unit: t("days"),
-      sub: (
-        <>{t("Current consecutive ")}<span className="settings-usage-flat">{snapshot.summary.streaks.current}{t(" days")}</span>
-        </>
-      ),
+      unit: usageDayUnit(snapshot.summary.streaks.longest),
+      sub: currentStreakText(snapshot.summary.streaks.current),
     },
   ]
 
@@ -363,7 +363,7 @@ export function UsagePage() {
           <div className="settings-usage-detail-row">
             <SettingsHoverTitle tooltip={t("Average calculated only across active days with messages in the last 30 days.")}>{t("Average daily messages")}</SettingsHoverTitle>
             <span className="settings-usage-detail-value">
-              {averageMessages > 0 ? tpl`${averageMessages.toFixed(1)} items` : "—"}
+              {averageMessages > 0 ? `${averageMessages.toFixed(1)} ${usageMessageUnit(averageMessages)}` : "—"}
             </span>
           </div>
         </section>

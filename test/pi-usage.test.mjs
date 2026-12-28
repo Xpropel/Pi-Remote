@@ -53,6 +53,13 @@ test("localDayKey/dayKeyDiff: local calendar days", () => {
   assert.equal(dayKeyDiff(a, b), 1)
 })
 
+test("usage deltas distinguish no baseline, no change and rounded changes", () => {
+  assert.equal(usageDeltaOf(3, 0).show, false)
+  assert.equal(usageDeltaOf(3, 3).text, "0%")
+  assert.equal(usageDeltaOf(1001, 1000).text, "≈0%")
+  assert.equal(usageDeltaOf(1000500, 1).text, "↑100,049,900%")
+})
+
 test("the previous 30 calendar days exclude both neighboring days across February 29", () => {
   const day = (date, value) => ({ date, tokens: { total: value }, messages: { user: 2 * value } })
   const rows = [
