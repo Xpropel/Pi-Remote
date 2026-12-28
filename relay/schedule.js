@@ -101,7 +101,7 @@ class ScheduleEngine {
   /* ---------------- Command surface (viewer -> rooms -> engine) ---------------- */
 
   _resolveCreation(entry, fields) {
-    if (entry._uncertainCreation && !this.store.saveUpdate(entry.accountId)) {
+    if (!this.store.current(entry.accountId) || (entry._uncertainCreation && !this.store.saveUpdate(entry.accountId))) {
       return { code: "result_unknown", error: CREATION_UNKNOWN };
     }
     return sameRequest(entry, fields);

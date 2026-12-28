@@ -3,7 +3,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { safeKey } = require("./index");
 const { log } = require("./util");
-const { readMetadata, hasEntries, writeMetadata, removedEntries } = require("./metadata");
+const { removedEntries } = require("./metadata");
+const { ScheduleFile } = require("./scheduleFile");
 const { prepareHandoff } = require("./scheduleHandoff");
 const {
   SCHEDULE_CONFIRM_MS, SAVE_ERROR, UNCONFIRMED, markFailed, newScheduleId, scheduleCid, matchesTarget,
@@ -75,9 +76,9 @@ class ScheduleStore {
     let bucket = this._accounts.get(accountId);
     if (bucket) return bucket;
     bucket = new ScheduleBucket();
-    const raw = preload ?? readMetadata(this._file(accountId), value => Array.isArray(value.entries) &&
-      (!value.accountId || value.accountId === accountId), this._pendingReads.has(accountId));
-    const decoded = raw && decodeTable(accountId, raw, this._file(accountId));
+    const snapshot = preload ?? ScheduleFile.load(this._file(accountId), this._pendingReads.has(accountId));
+    const raw = snapshot?.raw;
+    const decoded = raw && (!raw.accountId || raw.accountId === accountId) && decodeTable(accountId, raw, this._file(accountId));
     // Deletion and sharing lookups can fail independently, including
     // partway through a table. A cached prefix could fire and then
     // overwrite every remaining timer on the next whole-account save.
@@ -91,6 +92,7 @@ class ScheduleStore {
       this._pendingReads.add(accountId);
       return new ScheduleBucket();
     }
+    bucket.source = snapshot.source;
     this._accounts.set(accountId, bucket);
     // Commit recovery before another batch can replace the ticket file.
     if (pending) this._pendingWrites.add(accountId);
@@ -152,11 +154,19 @@ class ScheduleStore {
     return this._pendingReads.has(accountId);
   }
 
+  current(accountId) {
+    if (!this.dir) return true;
+    const bucket = this._load(accountId);
+    if (bucket.source?.current()) return true;
+    if (!this.unavailable(accountId)) this._pendingWrites.add(accountId);
+    return false;
+  }
+
   _persist(accountId, progress) {
     const file = this._file(accountId);
     if (!file) return true;
     const bucket = this._load(accountId);
-    if (this.unavailable(accountId)) return false;
+    if (this.unavailable(accountId) || !this.current(accountId)) return false;
     const now = this._now();
     this._pruneBucket(bucket, now);
     const payload = { v: 1, accountId, entries: [...bucket.values()].map((entry) => {
@@ -176,9 +186,10 @@ class ScheduleStore {
       return record;
     }) };
     try {
-      writeMetadata(file, payload, progress);
+      bucket.source.write(payload, progress);
     } catch (writeError) {
-      log("schedule table persist failed:", writeError.message);
+      if (!this._pendingWrites.has(accountId)) log("schedule table persist failed:", writeError.code || "unverified write");
+      this._pendingWrites.add(accountId);
       return false;
     }
     if (this._pendingWrites.delete(accountId)) {
@@ -267,6 +278,7 @@ class ScheduleStore {
     try {
       if (group.length > 1 && file) {
         if (this._pendingWrites.has(accountId) && !this.saveUpdate(accountId)) return;
+        if (!this.current(accountId)) throw new Error("Schedule table unavailable");
         handoff = prepareHandoff(file, group.length);
       }
       if (!this.beginFires(group, now, handoff)) {
@@ -278,7 +290,10 @@ class ScheduleStore {
       for (; index < group.length; index++) {
         const run = group[index];
         if (!run.entry._firing) continue;
-        handoff?.spend(index);
+        if (handoff) {
+          handoff.spend(index);
+          if (!this.current(accountId)) throw new Error("Schedule table changed during handoff");
+        }
         delete run.entry._firing.handoff;
         deliver(run);
       }
@@ -328,12 +343,13 @@ class ScheduleStore {
     for (const name of names) {
       if (loaded.has(name)) continue;
       const file = path.join(this.dir, name, "schedules.json");
-      const raw = readMetadata(file, hasEntries, this._scanPending);
+      const snapshot = ScheduleFile.load(file, this._scanPending);
+      const raw = snapshot?.raw;
       if (raw === undefined) { pending = true; continue; }
       if (!raw) continue;
       const first = raw.entries[0];
       const accountId = raw.accountId || (first && typeof first === "object" && "accountId" in first ? first.accountId : null);
-      if (typeof accountId === "string" && accountId && name === safeKey(accountId)) this._load(accountId, raw);
+      if (typeof accountId === "string" && accountId && name === safeKey(accountId)) this._load(accountId, snapshot);
     }
     this._scanPending = pending;
   }

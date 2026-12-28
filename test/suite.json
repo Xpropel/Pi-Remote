@@ -207,6 +207,7 @@
     "test/remote-file-refs.test.mjs",
     "test/room-content.test.cjs",
     "test/roster-delta.test.mjs",
+    "test/schedule-files.test.js",
     "test/schedule-relay.test.js",
     "test/schedule-ui.test.mjs",
     "test/schedule.test.js",

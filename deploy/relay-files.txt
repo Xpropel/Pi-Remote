@@ -67,6 +67,7 @@ roomProtection.js
 rooms.js
 roster.js
 schedule.js
+scheduleFile.js
 scheduleHandoff.js
 scheduleRecord.js
 scheduleRecovery.js

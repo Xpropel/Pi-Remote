@@ -22,6 +22,7 @@ function isRecord(value) {
  * @param {string | undefined | null} file
  * @param {(record: Record<string, unknown>) => record is T} valid
  * @param {boolean} [retry]
+ * @param {(path: string) => string} [readText]
  * @returns {T | null | undefined}
  */
 /**
@@ -29,6 +30,7 @@ function isRecord(value) {
  * @param {string | undefined | null} file
  * @param {(record: Record<string, unknown>) => unknown} valid
  * @param {boolean} [retry]
+ * @param {(path: string) => string} [readText]
  * @returns {Record<string, unknown> | null | undefined}
  */
 /**
@@ -39,11 +41,12 @@ function isRecord(value) {
  * @param {string | undefined | null} file
  * @param {(record: Record<string, unknown>) => unknown} valid
  * @param {boolean} [retry]
+ * @param {(path: string) => string} [readText]
  */
-function readMetadata(file, valid, retry = false) {
+function readMetadata(file, valid, retry = false, readText) {
   if (!file) return null;
   let text;
-  try { text = fs.readFileSync(file, "utf8"); }
+  try { text = readText ? readText(file) : fs.readFileSync(file, "utf8"); }
   catch (error) {
     if (fileErrorCode(error) === "ENOENT") return null;
     if (!retry) log("metadata unavailable; leaving it untouched:", file, fileErrorCode(error));
@@ -134,7 +137,7 @@ function writeMetadata(file, value, progress) {
 /** Publish only a complete, flushed record. The caller can distinguish
  * failure before replacement from uncertainty after the directory entry
  * has changed. Errors contain no serialized data.
- * @param {string} file @param {string} body @param {WriteProgress} [progress]
+ * @param {string} file @param {string | Buffer} body @param {WriteProgress} [progress]
  */
 function writeText(file, body, progress) {
   const tmp = file + "." + randomUUID() + ".tmp";
