@@ -1,7 +1,7 @@
 "use strict";
 const fs = require("node:fs");
 const path = require("node:path");
-const { parseEnv } = require("./attach-env.cjs");
+const { parseEnv, piDirectory } = require("./attach-env.cjs");
 const { usableToken, MIN_TOKEN_LENGTH, resolveNetworkConfig } = require("../../relay/config.js");
 
 function regular(file, label) {
@@ -76,6 +76,14 @@ function readPair(root, { requireIdentity = false } = {}) {
   return { config, vars };
 }
 
+// Pi and attach expand home paths and local file URLs before launch.
+// A plain relative path can point at a different profile in each project.
+function fixedPiDirectory(value) {
+  const raw = String(value || "").trim();
+  if (!path.isAbsolute(raw) && !/^~(?:[\\/]|$)|^file:\/\//i.test(raw)) return "";
+  try { return piDirectory(raw); } catch { return ""; }
+}
+
 // Pi gives explicit environment variables and pi-remote.env precedence
 // over the profile. Attach and the relay also accept process overrides.
 // Check all three views before claiming a usable personal installation.
@@ -101,11 +109,10 @@ function validateEnvironment(root, profileFile, env, pair) {
   const vars = pair?.vars || {};
   const config = pair?.config || {};
   for (const key of ["PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR"]) {
-    // Wrapper scripts also load .env when starting a new Pi process.
-    // A relative path would refer to a different profile in each project.
-    if (trim(vars[key]) && (!path.isAbsolute(vars[key]) || !trim(env[key]) || path.relative(vars[key], env[key]))) {
-      conflict(key);
-    }
+    if (!trim(vars[key])) continue;
+    const stored = fixedPiDirectory(vars[key]);
+    const selected = fixedPiDirectory(env[key]);
+    if (!stored || !selected || path.relative(stored, selected)) conflict(key);
   }
   for (const key of ["PI_REMOTE_RELAY", "PI_REMOTE_TOKEN", "PI_REMOTE_DEVICE_ID", "PI_REMOTE_DEVICE_TOKEN", "PI_REMOTE_ACCOUNT"]) {
     const expected = trim(vars[key]) || (key === "PI_REMOTE_ACCOUNT" ? "admin" : "");

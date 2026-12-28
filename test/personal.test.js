@@ -810,6 +810,116 @@ test("diagnostics still print shareable JSON when a required local module is mis
   assert.equal(res.stdout.includes("pi personal"), false);
 });
 
+function offlineDiagnosis(root, env) {
+  return require("../deploy/lib/personal-diagnostics.cjs").diagnose({
+    root, env, nodeReady: true, inspectPi,
+    inspect: async () => ({ state: "offline" }), probeTailscale: () => null, probeFirewall: () => null,
+  });
+}
+
+test("personal diagnostics retain independent checks when a Pi directory URL cannot be resolved", async t => {
+  const { root, env } = fixture(t);
+  const report = await offlineDiagnosis(root, { ...env, PI_CODING_AGENT_DIR: "file:///private-folder%ZZ" });
+  const get = id => report.checks.find(item => item.id === id);
+  assert.equal(get("profile").status, "fail");
+  assert.match(get("profile").action, /PI_CODING_AGENT_DIR/);
+  assert.equal(get("settings").status, "skip");
+  assert.equal(get("extension").status, "skip");
+  for (const id of ["source", "pi", "runtime", "web"]) assert.ok(get(id));
+  assert.ok(!JSON.stringify(report).includes("private-folder"));
+});
+
+test("diagnostics agree with the computer settings reader on empty, damaged and oversize files", async t => {
+  const { root, agent, env } = fixture(t);
+  fs.mkdirSync(agent);
+  const file = path.join(agent, "settings.json");
+  const { attachReadJsonObjectFile } = require("../deploy/lib/config-bridge.cjs");
+  const valid = '{"defaultProvider":"local","defaultModel":"sample"}';
+  const damaged = Buffer.concat([Buffer.from('{"defaultProvider":"local","defaultModel":"'), Buffer.from([255]), Buffer.from('"}')]);
+  for (const [body, expected] of [
+    ["", "choose_model"], ["\uFEFF" + valid, "configured"], [damaged, "invalid"], [valid + " ".repeat(1024 * 1024), "invalid"],
+  ]) {
+    fs.writeFileSync(file, body);
+    const read = () => attachReadJsonObjectFile(file, "settings.json");
+    if (expected === "invalid") assert.throws(read);
+    else assert.doesNotThrow(read);
+    const report = await offlineDiagnosis(root, env);
+    assert.equal(report.checks.find(item => item.id === "settings").code, expected);
+    assert.ok(fs.readFileSync(file).equals(Buffer.from(body)));
+  }
+});
+
+test("offline diagnostics respect Pi history overrides without reading or creating session files", async t => {
+  const { root, agent, env } = fixture(t);
+  fs.mkdirSync(agent);
+  const settings = { defaultProvider: "local", defaultModel: "ready" };
+  const file = path.join(agent, "settings.json");
+  const missing = path.join(agent, "never-created");
+  const issue = async (sessionDir, override) => {
+    fs.writeFileSync(file, JSON.stringify({ ...settings, sessionDir }));
+    const report = await offlineDiagnosis(root, { ...env, PI_CODING_AGENT_SESSION_DIR: override });
+    assert.equal(report.checks.find(item => item.id === "settings").status, "ok");
+    assert.doesNotMatch(JSON.stringify(report), /private-history|never-created/);
+    return report.checks.find(item => item.id === "history_folder");
+  };
+  assert.equal((await issue(123)).status, "fail");
+  assert.equal((await issue("file:///private-history%ZZ")).status, "fail");
+  assert.equal((await issue("local-history", "file:///private-history%ZZ")).status, "fail");
+  assert.equal((await issue(file)).code, "unavailable", "a regular file cannot hold session history");
+  assert.equal(await issue(123, missing), undefined, "a valid environment override takes precedence");
+  assert.equal(await issue("local-history"), undefined, "relative sessionDir belongs to each project");
+  assert.equal(await issue(missing), undefined, "the first Pi session may create the directory");
+  assert.ok(!fs.existsSync(missing));
+});
+
+test("equivalent home, file URL and absolute Pi paths agree across preview, check and diagnosis", async t => {
+  const { pathToFileURL } = require("node:url");
+  const { root, env, agent, setup } = fixture(t);
+  setup();
+  const history = path.join(root, "saved history");
+  t.mock.method(os, "homedir", () => root);
+  const envFile = path.join(root, ".env");
+  fs.appendFileSync(envFile, "\nPI_CODING_AGENT_DIR=" + agent + "\nPI_CODING_AGENT_SESSION_DIR=" + history + "\n");
+  const before = fs.readFileSync(envFile);
+  env.PI_CODING_AGENT_DIR = pathToFileURL(agent).href;
+  env.PI_CODING_AGENT_SESSION_DIR = "~/saved history";
+  setup(["--plan"]);
+  setup(["--check"]);
+  const report = await offlineDiagnosis(root, env);
+  assert.equal(report.checks.find(item => item.id === "environment").code, "matched");
+  env.PI_CODING_AGENT_SESSION_DIR = pathToFileURL(history + "-other").href;
+  assert.throws(() => setup(["--plan"]), /PI_CODING_AGENT_SESSION_DIR/);
+  assert.deepEqual(fs.readFileSync(envFile), before);
+});
+
+test("folder reports detect a directory that still exists but can no longer be opened", t => {
+  const { root, env } = fixture(t);
+  const { describeFolders, folderOptions } = require("../deploy/lib/personal-folders.cjs");
+  const folder = fs.realpathSync.native(root);
+  const pick = ["--workspace=" + folder];
+  const selected = folderOptions(pick, folder);
+  const access = fs.accessSync;
+  const modes = [];
+  let available = false;
+  const check = t.mock.method(fs, "accessSync", (directory, mode) => {
+    if (directory !== folder) return access(directory, mode);
+    modes.push(mode);
+    if (!available) throw Object.assign(new Error("Unavailable folder"), { code: "EACCES" });
+  });
+  assert.throws(() => folderOptions(pick, folder), /unreadable/);
+  const launch = describeFolders(folder, { ...selected, PI_REMOTE_BROWSE_ROOTS: "off" }, env);
+  const browse = describeFolders(folder, { PI_REMOTE_BROWSE_ROOTS: folder }, env);
+  assert.equal(launch.code, "unavailable");
+  assert.equal(browse.code, "unavailable");
+  assert.equal(modes.length, 3);
+  assert.ok(modes.every(mode => mode === modes[0]));
+  available = true;
+  assert.equal(describeFolders(folder, selected, env).status, "info");
+  assert.equal(modes.length, 4, "one check for a folder used for both launch and browsing");
+  check.mock.restore();
+});
+
+
 test("folder summaries distinguish one listed project from an empty list without printing private paths", t => {
   const { root, env } = fixture(t);
   const { describeFolders } = require("../deploy/lib/personal-folders.cjs");

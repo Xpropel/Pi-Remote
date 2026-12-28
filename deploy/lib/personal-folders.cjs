@@ -20,6 +20,18 @@ function accessOf(vars, env) {
     ? vars.PI_REMOTE_SESSION_ACCESS : env.PI_REMOTE_SESSION_ACCESS);
 }
 
+// A mounted directory may still stat successfully even when Pi can no
+// longer read it or enter it. Check the same operations at setup and later.
+function usableDirectory(directory, allowMissing = false) {
+  try {
+    const info = fs.statSync(directory, { throwIfNoEntry: false });
+    if (!info) return allowMissing;
+    if (!info.isDirectory()) return false;
+    fs.accessSync(directory, fs.constants.R_OK | (process.platform === "win32" ? 0 : fs.constants.X_OK));
+    return true;
+  } catch { return false; }
+}
+
 function folderOptions(args, root) {
   if (!args.some(a => a === "--projects-only" || a === "--workspace" ||
     a.startsWith("--workspace=") || a.startsWith("--session-access"))) return null;
@@ -43,8 +55,7 @@ function folderOptions(args, root) {
     let directory;
     try {
       directory = fs.realpathSync.native(resolved);
-      if (!fs.statSync(directory).isDirectory()) throw new Error();
-      fs.accessSync(directory, fs.constants.R_OK | (process.platform === "win32" ? 0 : fs.constants.X_OK));
+      if (!usableDirectory(directory)) throw new Error();
     } catch { throw new Error("A workspace folder is missing, unreadable or not a directory. Check the path and permissions."); }
     if (directory.includes(";") || directory.length > PATH_LIMIT || unsafePath(directory) || directory.trim() !== directory) {
       throw new Error("The workspace path cannot be represented in the device configuration. Check path characters and length.");
@@ -84,15 +95,17 @@ function describeFolders(root, vars, env) {
   const enabled = !/^(off|false|0)$/i.test(browse);
   const roots = parseBrowseRoots(browse, process.platform, { base: browseBase });
   const configured = profileDirectories(browse, process.platform, os.homedir(), browseBase);
+  const checked = new Set();
   const unavailable = directory => {
-    try { return directory.length > PATH_LIMIT || unsafePath(directory) || !fs.statSync(directory).isDirectory(); }
-    catch { return true; }
+    if (checked.has(directory)) return false;
+    checked.add(directory);
+    return directory.length > PATH_LIMIT || unsafePath(directory) || !usableDirectory(directory);
   };
   const shared = limited ? pinnedSessionProjects(directories, process.platform, fs).size : null;
   const problem = directories.length > PROJECT_LIMIT || directories.some(unavailable) ||
     (limited && shared !== directories.length) ||
     (projects && splitProjects(projects).length && !directories.length) ||
-    (enabled && (!roots.length || configured.length > BROWSE_ROOTS_MAX || configured.some(unavailable)));
+    (enabled && (!roots.length || configured.length > BROWSE_ROOTS_MAX || (browse ? configured : roots).some(unavailable)));
   const listed = directories.length === 1 ? "1 launch folder is configured." :
     directories.length ? directories.length + " launch folders are configured." : "No launch folders are configured.";
   const sharing = !limited ? "Sessions and usage are shared from all projects." :
@@ -133,4 +146,4 @@ function changeFolders({ root, env, profileFile, folders, write }) {
   reportFolders(root, vars, env, write);
 }
 
-module.exports = { effectiveFolders, folderOptions, describeFolders, reportFolders, changeFolders };
+module.exports = { usableDirectory, effectiveFolders, folderOptions, describeFolders, reportFolders, changeFolders };

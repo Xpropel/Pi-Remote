@@ -6,7 +6,7 @@ const path = require("node:path");
 const { usableToken, normalizeAccount } = require("../../relay/config.js");
 const { privateAddress, validateAccess, viewerAddress, usesPinnedViewer } = require("../../relay/access.js");
 const { inspectRelay } = require("../../relay/readiness.js");
-const { autoProfilePath, resolveAttachFile, inspectAttachWindow, resolvePiBinary, parseEnv } = require("./attach-env.cjs");
+const { autoProfilePath, piDirectory, resolveAttachFile, inspectAttachWindow, resolvePiBinary, parseEnv } = require("./attach-env.cjs");
 const { extensionStatus } = require("./sync-profile.cjs");
 const { lockedWebSocket, inspectRuntime, runtimeReady, verifyEntryPoints } = require("./personal-runtime.cjs");
 const { inspectWeb } = require("./personal-web.cjs");
@@ -78,6 +78,7 @@ function checkFiles(add, root, agent, inspectPi, env) {
     add("web", "fail", "unreadable", "Could not verify the web release.", "Check the UI sources and .personal-web. Keep the release history while repairing.");
   }
 
+  if (!agent) return add("extension", "skip", "profile", "Requires a valid Pi profile directory.");
   try {
     const source = path.join(root, sources[0]);
     const target = path.join(agent, "extensions", "pi-remote-sync.ts");
@@ -88,6 +89,31 @@ function checkFiles(add, root, agent, inspectPi, env) {
     else add("extension", "fail", "outdated", "The installed Pi extension is missing or out of date.", REPAIR);
   } catch {
     add("extension", "fail", "conflict", "The extension cannot be verified.", "Check permissions and any link to another installation in Pi's extensions directory.");
+  }
+}
+
+function checkHistoryFolder(add, settings, env) {
+  const override = String(env.PI_CODING_AGENT_SESSION_DIR || "").trim();
+  const value = override || settings.sessionDir;
+  if (value == null) return;
+  const field = override ? "PI_CODING_AGENT_SESSION_DIR" : "sessionDir in Pi settings.json";
+  let folder;
+  try {
+    if (typeof value !== "string") throw new Error();
+    const raw = value.trim();
+    // Project-relative settings are resolved in each workspace. Checking
+    // them under the installer directory would report unrelated files.
+    if (!raw || (!override && !path.isAbsolute(raw) && !/^~(?:[\\/]|$)|^file:\/\//i.test(raw))) return;
+    folder = piDirectory(raw);
+  } catch {
+    add("history_folder", "fail", "invalid", "The selected Pi history folder is invalid.",
+      "Check " + field + ". Use a directory path and keep existing conversations.");
+    return;
+  }
+  // Pi may create the folder only when the first session is saved.
+  if (!require("./personal-folders.cjs").usableDirectory(folder, true)) {
+    add("history_folder", "warn", "unavailable", "Pi cannot open the selected history folder.",
+      "Check " + field + " and directory permissions. Restore access before moving any conversations.");
   }
 }
 
@@ -113,13 +139,16 @@ function checkProfile(add, root, profileFile, env) {
   }
 
   try {
-    const settings = readObject(path.join(agent, "settings.json"), "settings");
-    if (settings && ["defaultProvider", "defaultModel"].some(key => settings[key] != null && typeof settings[key] !== "string")) throw new Error();
+    // Match the computer's interpretation of an empty file, UTF-8 and
+    // the profile size limit. Never load a large file just to diagnose it.
+    const { data: settings } = require("./config-bridge.cjs").attachReadJsonObjectFile(path.join(agent, "settings.json"), "settings.json");
+    checkHistoryFolder(add, settings, env);
+    if (["defaultProvider", "defaultModel"].some(key => settings[key] != null && typeof settings[key] !== "string")) throw new Error();
     if (settings?.defaultProvider?.trim() && settings?.defaultModel?.trim()) {
       add("settings", "ok", "configured", "Pi has a default model. No provider requests were made.");
     } else add("settings", "info", "choose_model", "No saved default model was found.", "Choose a model in Pi and confirm a short reply before using the browser.");
   } catch {
-    add("settings", "fail", "invalid", "Pi settings.json cannot be read or has invalid model fields.", "Check settings.json syntax and permissions. Keep your model configuration.");
+    add("settings", "fail", "invalid", "Pi settings.json cannot be read or has invalid model fields.", "Check settings.json syntax, UTF-8 encoding, the 1 MiB size limit and file permissions. Keep your model configuration.");
   }
   return profile;
 }
@@ -316,10 +345,20 @@ async function diagnose({ root, env, inspectPi, inspect = inspectRelay, getInter
   const add = (id, status, code, message, action) => checks.push({ id, status, code, message, ...(action ? { action } : {}) });
   add("node", nodeReady ? "ok" : "fail", nodeReady ? "supported" : "upgrade", "Node.js " + version(process.versions.node),
     nodeReady ? undefined : "Install Node.js 24 LTS, then rerun the check.");
-  const profileFile = autoProfilePath(env);
-  checkFiles(add, root, path.dirname(profileFile), inspectPi, env);
-  const profile = checkProfile(add, root, profileFile, env);
-  const pair = configuration(add, root, profileFile, env, getInterfaces);
+  let profileFile;
+  try { profileFile = autoProfilePath(env); }
+  catch {
+    add("profile", "fail", "directory", "The selected Pi profile directory is invalid.",
+      "Check PI_CODING_AGENT_DIR. Use an absolute path or a valid local file URL.");
+  }
+  checkFiles(add, root, profileFile && path.dirname(profileFile), inspectPi, env);
+  const profile = profileFile && checkProfile(add, root, profileFile, env);
+  const pair = profileFile && configuration(add, root, profileFile, env, getInterfaces);
+  if (!profileFile) {
+    for (const id of ["setup", "settings", "configuration", "credentials", "permissions", "environment", "access"]) {
+      add(id, "skip", "profile", "Requires a valid Pi profile directory.");
+    }
+  }
   if (pair) {
     const info = require("./personal-folders.cjs").describeFolders(root, pair.vars, env);
     add("folders", info.status, info.code, info.message, info.action);
