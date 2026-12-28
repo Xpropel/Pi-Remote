@@ -12,6 +12,7 @@ const MAX_OPEN = 16;
 const HEAD_ROWS = 200;
 const HEAD_BYTES = 384 * 1024;
 const TAG_BATCH = 1024;
+const ROSTER_BATCH = 256;
 
 // Match SQLite's binary id ordering (ids are restricted to ASCII).
 function compare(a, b) {
@@ -41,6 +42,7 @@ function fingerprint(rows) {
 const empty = {
   revision: "empty", total: 0,
   read() { return null; },
+  readMany() { return new Map(); },
   page() { return []; },
   scan() { return []; },
   tags() { return []; },
@@ -134,6 +136,33 @@ class CatalogStore {
 
   read(id) {
     return unpack(this.sql("SELECT id, modified, gone, body FROM entries WHERE id=? AND visible=1").get(id));
+  }
+
+  // Bind the device once for this roster. A short list of primary keys
+  // avoids a library scan and bounds the temporary SQLite input. Keep
+  // visible deletion records so older file previews cannot reappear.
+  readMany(ids) {
+    const rows = new Map();
+    if (!ids.length) return rows;
+    if (ids.length === 1) {
+      const row = this.read(ids[0]);
+      if (row) rows.set(ids[0], row);
+      return rows;
+    }
+    const query = this.sql(`SELECT id, modified, gone, body FROM entries
+      WHERE id IN (SELECT value FROM json_each(?)) AND visible=1`);
+    for (let start = 0; start < ids.length; start += ROSTER_BATCH) {
+      const keys = JSON.stringify(ids.slice(start, start + ROSTER_BATCH));
+      for (const record of query.iterate(keys)) {
+        try { rows.set(record.id, unpack(record)); }
+        catch (error) {
+          // A malformed preview used to fail its own lookup. Preserve
+          // the rest of this device's names and deletion generations.
+          if (!(error instanceof SyntaxError)) throw error;
+        }
+      }
+    }
+    return rows;
   }
 
   // Used only to preserve deletion generations across a re-observation

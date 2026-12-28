@@ -146,6 +146,9 @@ function startRelay(overrides = {}, onFatalChannel) {
     rooms.sessionLookup = (accountId, deviceId, sessionId) => {
       try { return index.getSession(accountId, deviceId, sessionId); } catch { return null; }
     };
+    rooms.sessionBatchLookup = (accountId, deviceId, ids) => {
+      try { return index.sessionCatalog(accountId, deviceId).readMany(ids); } catch { return new Map(); }
+    };
     rooms.deviceCounts = () => deviceCounts(index, devices, normalizeAccount(config.accountId));
     rooms.deviceSnapshot = (accountId) => {
       if (accountId === undefined) return buildDeviceList(index, devices, rooms, normalizeAccount(config.accountId));

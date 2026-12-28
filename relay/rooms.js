@@ -1657,6 +1657,34 @@ class Rooms {
     }
     return { online, total };
   }
+  /** Lookups are scoped to this synchronous list only. Catalogs validate
+   * file identity and project grants again on the next list. Group all
+   * requests before opening handles so alternating devices cannot thrash
+   * the bounded catalog pool. */
+  _attachSessions(facts) {
+    if (!this.sessionBatchLookup && !this.sessionLookup) return;
+    const batches = new Map();
+    for (const fact of facts) {
+      const { room } = fact;
+      const account = room.accountId || DEFAULT_ACCOUNT;
+      const device = room.deviceId || UNREGISTERED_DEVICE;
+      if (!this.sessionBatchLookup) {
+        fact.session = this.sessionLookup(account, device, room.id);
+        continue;
+      }
+      const key = `${account}\0${device}`;
+      let batch = batches.get(key);
+      if (!batch) {
+        batch = { account, device, items: [] };
+        batches.set(key, batch);
+      }
+      batch.items.push(fact);
+    }
+    for (const { account, device, items } of batches.values()) {
+      const sessions = this.sessionBatchLookup(account, device, items.map(fact => fact.room.id));
+      for (const fact of items) fact.session = sessions.get(fact.room.id) ?? null;
+    }
+  }
   /** List online rooms plus retained offline rooms (with lastActivity so UI can pick the latest per cwd). */
   list({ includeOffline = true } = {}) {
     const cutoff = Date.now() - this.config.roomIdleEvictMs;
@@ -1684,9 +1712,6 @@ class Rooms {
     const facts = [];
     for (const room of this.map.values()) {
       if (!this._listed(room, cutoff, includeOffline)) continue;
-      const session = this.sessionLookup
-        ? this.sessionLookup(room.accountId || DEFAULT_ACCOUNT, room.deviceId || UNREGISTERED_DEVICE, room.id)
-        : null;
       const encMeta = this._transcriptStore && typeof this._transcriptStore.encInfo === "function"
         ? this._transcriptStore.encInfo(room.id)
         : null;
@@ -1697,8 +1722,9 @@ class Rooms {
       const capInfo = this._transcriptStore && typeof this._transcriptStore.capInfo === "function"
         ? this._transcriptStore.capInfo(room.id)
         : null;
-      facts.push({ room, session, encMeta, capInfo });
+      facts.push({ room, session: null, encMeta, capInfo });
     }
+    this._attachSessions(facts);
     const ackKnownCache = new Map();
     const accountAckKnown = (accountId) => {
       if (!ackKnownCache.has(accountId)) {

@@ -603,3 +603,53 @@ test("viewer login computes the account's roster once, without rebuilding other 
   assert.equal(viewer.auth.rooms.length, 60)
   assert.equal(listing.mock.callCount(), 1)
 })
+
+test("each device catalog is bound once per roster and a later observation or deletion invalidates its preview", async t => {
+  const { relay, populate, close } = await openDataRelay()
+  t.after(close)
+  const rows = sessionRows(540)
+  const a = rows.filter((_, i) => i % 2 === 0)
+  const b = rows.filter((_, i) => i % 2 !== 0)
+  populate(a, a.length, "one")
+  populate(b, b.length, "two")
+  const open = t.mock.method(relay.index, "sessionCatalog")
+  const list = relay.rooms.list()
+  assert.equal(open.mock.callCount(), 2)
+  assert.deepEqual(open.mock.calls.map(call => call.arguments.slice(0, 2)).sort(), [["admin", "one"], ["admin", "two"]])
+  assert.equal(list.length, rows.length)
+  for (let i = 0; i < rows.length; i++) {
+    assert.equal(list[i].deviceId, i % 2 ? "two" : "one")
+    assert.equal(list[i].firstMessage, rows[i].firstMessage)
+    assert.equal(list[i].name, rows[i].name)
+  }
+  open.mock.restore()
+  const changedAt = Date.now()
+  assert.equal(relay.index.applyManifest("admin", "one", { sessions: [
+    { ...a[0], firstMessage: "new preview", updatedAt: changedAt },
+  ] }).ok, true)
+  assert.ok(relay.index.forgetSession("admin", "two", b[0].id, changedAt))
+  const refreshed = relay.rooms.list()
+  assert.equal(refreshed[0].firstMessage, "new preview")
+  assert.equal(refreshed[1].firstMessage, null)
+  assert.equal(refreshed[1].clearedAt, changedAt)
+  assert.equal(list[1].firstMessage, b[0].firstMessage)
+})
+
+test("interleaved rooms over the catalog pool size use each handle before the pool moves on", async t => {
+  const { relay, populate, close } = await openDataRelay()
+  t.after(close)
+  const { MAX_OPEN } = await import("../relay/catalogStore.js")
+  const count = MAX_OPEN + 2
+  const rows = sessionRows(count * 3)
+  for (let i = 0; i < count; i++) populate(rows.filter((_, k) => k % count === i), 0, "host-" + i)
+  rows.forEach((row, i) => Object.assign(relay.rooms.get(row.id), {
+    accountId: "admin", deviceId: "host-" + i % count, online: true, cwd: row.cwd,
+  }))
+  const opens = t.mock.method(relay.index, "sessionCatalog")
+  for (let i = 1; i <= 2; i++) {
+    const list = relay.rooms.list()
+    assert.equal(opens.mock.callCount(), count * i)
+    assert.deepEqual(list.map(row => row.name), rows.map(row => row.name))
+    assert.ok(relay.index.catalogs.live.size <= MAX_OPEN)
+  }
+})
