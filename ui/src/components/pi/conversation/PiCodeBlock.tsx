@@ -1,9 +1,11 @@
-import { Fragment, memo, useContext, useEffect, useRef, useState, type RefObject } from "react"
+import { Fragment, memo, useContext, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react"
 import { GhostIconButton, SyntaxHighlight } from "@/components/kit"
 import { Check, Copy } from "@/components/kit/icons"
 import { cn } from "@/lib/utils"
 import { usePiStatic } from "@/components/pi/shared/layers"
 import { canHighlightSource, highlightLabelOf, highlightRouteOf, type HighlightLine } from "@/pi/model/highlight"
+import type { FileRefOrigin } from "@/shell/filePreview"
+import { FileRefOriginContext } from "./actions"
 import { observeTranscript } from "./observeTranscript"
 import { DeferredCodeHighlight, useCachedHighlightLines, useCodeColors } from "./useCachedHighlightLines"
 import { piCopyText, PI_COPIED_MS } from "./clipboard"
@@ -13,6 +15,8 @@ import { translate as __piT } from "../../../i18n/index.ts"
 
 export interface PiCodeBlockProps {
   code: string
+  /** Opening line within the original assistant text block. */
+  sourceLine?: number
   /**
    * Fence language (PLAN 4.4, D12): the 6 languages known by kit tokenizer (ts/tsx/js/jsx/json/html + aliases) stay on kit;
    * others (python, bash, go...) lazy-load shiki and render plain text until loaded or unknown; "plain" / empty = no highlighting.
@@ -76,6 +80,11 @@ function foldedCode(text: string, rows: number): string | null {
   return end < 0 ? text : text.slice(0, end)
 }
 
+// The live fence, stable prefix and final Markdown have different React
+// parents. Only an explicit expansion creates a record. The existing origin
+// object belongs to a single mounted text block and owns no source text.
+const expanded = new WeakMap<FileRefOrigin, Map<number, number>>()
+
 type CodeBox = RefObject<HTMLDivElement | null>
 
 function useNearCode(box: CodeBox, useful: boolean) {
@@ -126,12 +135,31 @@ const CodeLines = memo(function CodeLines({ box, text, lang, streaming }: { box:
  * Card geometry matches diff and terminal cards (PiCard): header = language label + copy button; collapses past 12 lines with expand chevron strip at bottom (inferred).
  * Code never wraps and scrolls horizontally (on phone too, preserving exact layout).
  */
-export function PiCodeBlock({ code: text, lang = "plain", foldAfter = 12, copied: copiedProp, static: staticProp, streaming, className }: PiCodeBlockProps) {
+export function PiCodeBlock({ code: text, sourceLine, lang = "plain", foldAfter = 12, copied: copiedProp, static: staticProp, streaming, className }: PiCodeBlockProps) {
   const isStatic = usePiStatic(staticProp)
   const box = useRef<HTMLDivElement>(null)
   const peek = foldedCode(text, foldAfter)
   const foldable = peek !== null
-  const [open, setOpen] = useState(false)
+  const origin = useContext(FileRefOriginContext)
+  const [open, setOpen] = useState(() => !!origin && sourceLine != null && !!expanded.get(origin)?.has(sourceLine))
+  useLayoutEffect(() => {
+    const node = box.current
+    if (!node || !origin || sourceLine == null) return
+    const existing = expanded.get(origin)
+    if (!open) {
+      existing?.delete(sourceLine)
+      if (existing?.size === 0) expanded.delete(origin)
+      return
+    }
+    const positions = existing ?? new Map<number, number>()
+    if (!existing) expanded.set(origin, positions)
+    const left = positions.get(sourceLine)
+    if (left) node.scrollLeft = left
+    positions.set(sourceLine, node.scrollLeft)
+    // Read once before this renderer detaches, even if a scroll event is
+    // still queued. Horizontal panning needs no React scroll listener.
+    return () => { positions.set(sourceLine, node.scrollLeft) }
+  }, [open, origin, sourceLine])
   const clipped = foldable && !open
   const route = highlightRouteOf(lang)
   // Interactive: copy writes to clipboard (P5.4, P4 handoff) with checkmark for 1.2s; static reads `copied` prop only.

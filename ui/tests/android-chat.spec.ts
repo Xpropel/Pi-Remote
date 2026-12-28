@@ -1701,6 +1701,125 @@ function streamReply(host: Awaited<ReturnType<typeof connectToList>>) {
   }
 }
 
+test("dates, fractions and file paths keep earlier table cells and horizontal position through completion", async ({ page }) => {
+  const host = await openConversation(page, "light", true)
+  const reply = streamReply(host)
+  const list = page.locator(scroller)
+  const panel = list.locator('[data-pi-part="table"]')
+  const rows = panel.locator("tbody tr")
+  reply.append([
+    "### Progress\n\n| Item | Date | Checks | Report |",
+    "| --- | --- | --- | --- |",
+    ...Array.from({ length: 160 }, (_, n) => "| Item " + n + " | 2026/11/01 | 3/5 | src/report.ts |"),
+  ].join("\n"))
+  await expect(rows).toHaveCount(160)
+  const cell = rows.nth(24).locator("td").nth(1)
+  const snapshot = await cell.evaluateHandle(async el => {
+    await document.fonts.ready
+    el.scrollIntoView({ block: "center" })
+    const box = el.closest('[data-pi-part="table"]')!
+    box.scrollLeft = 45
+    getSelection()!.selectAllChildren(el)
+    await new Promise(requestAnimationFrame)
+    return { el, x: box.scrollLeft, y: el.getBoundingClientRect().top }
+  })
+  const check = async () => {
+    const state = await cell.evaluate((el, before) => ({
+      reused: before.el === el, selected: getSelection()?.toString(),
+      x: el.closest('[data-pi-part="table"]')!.scrollLeft, original: before.x,
+      shift: Math.abs(el.getBoundingClientRect().top - before.y),
+    }), snapshot)
+    expect(state.reused).toBe(true)
+    expect(state.selected).toBe("2026/11/01")
+    expect(state.x).toBeGreaterThan(0)
+    expect(state.x).toBe(state.original)
+    expect(state.shift).toBeLessThan(3)
+  }
+  reply.append("\n| Added | 2026/11/")
+  await expect(rows.last().locator("td").nth(1)).toHaveText("2026/11/")
+  await check()
+  reply.append("02 | 4/5 | src/next.ts:42 |")
+  await expect(rows.last().locator("[data-pi-citation-pill]")).toHaveAttribute("title", "src/next.ts:42")
+  reply.finish()
+  await expect(list.locator('[data-pi-part="assistant"]').filter({ hasText: "Added" })
+    .locator('[data-pi-part="reply-actions"]')).toBeAttached()
+  await check()
+  await snapshot.dispose()
+})
+
+test("an expanded live code block keeps its selected line and horizontal position when the fence closes", async ({ page }) => {
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"])
+  const host = await openConversation(page, "light", false)
+  const reply = streamReply(host)
+  const list = page.locator(scroller)
+  const block = list.locator('[data-pi-part="code-block"]')
+  const code = Array.from({ length: 180 }, (_, i) =>
+    "notice " + i + " — values pending review under new project logs for this month").join("\n")
+  reply.append("### Report\n\n~~~text\n" + code)
+  await block.getByRole("button", { name: "Expand code" }).tap()
+  const selected = await block.locator("code").evaluate(async el => {
+    await document.fonts.ready
+    const selection = getSelection()!
+    const offset = el.textContent!.indexOf("notice 57")
+    selection.setBaseAndExtent(el.firstChild!, offset, el.firstChild!, offset + 9)
+    const scroll = el.closest<HTMLElement>("[data-pi-scroller]")!
+    scroll.scrollTop += selection.getRangeAt(0).getBoundingClientRect().top - scroll.clientHeight / 2
+    el.parentElement!.scrollLeft = 42
+    await new Promise(requestAnimationFrame)
+    return { y: selection.getRangeAt(0).getBoundingClientRect().top, x: el.parentElement!.scrollLeft }
+  })
+  expect(selected.x).toBeGreaterThan(0)
+  const verify = async () => {
+    await expect(block.getByRole("button", { name: "Collapse code" })).toBeAttached()
+    const current = await block.locator("code").evaluate(el => ({
+      text: getSelection()?.toString(), y: getSelection()?.getRangeAt(0).getBoundingClientRect().top,
+      x: el.parentElement!.scrollLeft,
+    }))
+    expect(current.text).toBe("notice 57")
+    expect(Math.abs(current.y! - selected.y)).toBeLessThan(3)
+    expect(current.x).toBe(selected.x)
+  }
+  reply.append("\nlast line\n~~~\n\nClosing detail.")
+  await expect(list.getByText("Closing detail.", { exact: true })).toBeAttached()
+  await verify()
+  reply.finish()
+  await expect(list.locator('[data-pi-part="assistant"]').filter({ hasText: "Closing detail." })
+    .locator('[data-pi-part="reply-actions"]')).toBeAttached()
+  await verify()
+  await block.getByRole("button", { name: "Copy code" }).tap()
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(code + "\nlast line")
+})
+
+test("identical fences keep independent choices and a replacement history starts collapsed", async ({ page }) => {
+  const host = await openConversation(page, "light", true)
+  const reply = streamReply(host)
+  const list = page.locator(scroller)
+  const blocks = list.locator('[data-pi-part="code-block"]')
+  const snippet = Array.from({ length: 24 }, (_, i) => "const sample" + i + " = " + i).join("\n")
+  const open = "\x60\x60\x60js\n" + snippet
+  const close = "\n\x60\x60\x60\n\n"
+  reply.append("Examples\n\n" + open)
+  await blocks.first().getByRole("button", { name: "Expand code" }).tap()
+  reply.append(close + open)
+  await expect(blocks).toHaveCount(2)
+  const toggles = blocks.locator('[data-pi-part="card-foot"]')
+  const state = () => toggles.evaluateAll(nodes => nodes.map(node => node.getAttribute("aria-expanded")))
+  await expect.poll(state).toEqual(["true", "false"])
+  await toggles.nth(1).tap()
+  await toggles.first().tap()
+  reply.append(close + "~~~text\nA short example\n~~~\n\nDone.")
+  await expect(blocks).toHaveCount(3)
+  await expect.poll(state).toEqual(["false", "true"])
+  reply.finish()
+  await expect(list.locator('[data-pi-part="assistant"]').filter({ hasText: "Done." })
+    .locator('[data-pi-part="reply-actions"]')).toBeAttached()
+  await expect.poll(state).toEqual(["false", "true"])
+  await expect(blocks.last().locator("code")).toHaveText("A short example")
+  host.replaceHistory("Examples\n\n" + open + close + open + close + "New copy.")
+  await expect(list.getByText("New copy.", { exact: true })).toBeAttached()
+  await expect.poll(state).toEqual(["false", "false"])
+})
+
 test("a selection across bold text stays on the same line through long-reply layout and finalization", async ({ page }) => {
   await page.context().grantPermissions(["clipboard-read", "clipboard-write"])
   const host = await openConversation(page, "light", true)

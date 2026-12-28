@@ -9,8 +9,15 @@ const CLOSE = /^ {0,3}(\x60{3,}|~{3,})[ \t]*$/
 const CONTINUATION = /^(?:\s|>|(?:[-+*]|\d{1,9}[.)])(?:\s|$))/
 
 export function replySections(text: string): string[] {
-  if (text.length <= REPLY_SECTION_THRESHOLD || /\]:|\r(?!\n)|^ {0,3}</m.test(text)) return [text]
-  let start = 0, at = 0
+  return splitReply(text).sections
+}
+
+// Record each start in the same pass as the split. A live code fence
+// keeps its source line when a longer reply starts using sections.
+export function splitReply(text: string) {
+  const lineOffsets = [0]
+  if (text.length <= REPLY_SECTION_THRESHOLD || /\]:|\r(?!\n)|^ {0,3}</m.test(text)) return { sections: [text], lineOffsets }
+  let start = 0, at = 0, lineNumber = 0
   let blank = false, fence = ""
   const sections: string[] = []
   while (at < text.length) {
@@ -27,14 +34,16 @@ export function replySections(text: string): string[] {
       if (marker && (marker[1][0] === "~" || !marker[2].includes("\x60"))) fence = marker[1]
       if (blank && at && (at - start >= TARGET || line.length >= TARGET || fence || line[0] === "|") && !CONTINUATION.test(line)) {
         sections.push(text.slice(start, at))
+        lineOffsets.push(lineNumber)
         start = at
       }
       blank = false
     }
     at = end + 1
+    lineNumber++
   }
   sections.push(text.slice(start))
-  return sections
+  return { sections, lineOffsets }
 }
 
 // Plain single paragraphs need no Markdown or file-link parsing. Separate
@@ -65,7 +74,9 @@ export function plainParagraph(text: string): string[] | null {
 // appending one token doesn't replace the table and the reader's selection.
 export function plainTableRows(text: string, streaming = false): string[] | null {
   if (text.length < TARGET || text[0] !== "|") return null
-  if (/[\x60\\<>[\]#_*~&@/]|\bwww\.|\r(?!\n)|[^\S \r\n]/i.test(text) || text.includes("\0")) return null
+  // Dates, fractions and file paths contain single slashes. The plain row
+  // renderer already links files. Leave URL autolinks to the GFM parser.
+  if (/[\x60\\<>[\]#_*~&@]|\/\/|\bwww\.|\r(?!\n)|[^\S \r\n]/i.test(text) || text.includes("\0")) return null
   const rows = text.trimEnd().split(/\r?\n/)
   if (rows.length < 8 || !/^\|(?: *-+ *\|)+$/.test(rows[1])) return null
   // Count the two outer pipes and at most one unexpected cell. A malformed

@@ -2,7 +2,7 @@ import { memo, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { AgentProse } from "@/components/kit/stream/AgentProse"
 import { observeTranscript } from "./observeTranscript"
 import { PiProse, PlainReplyTable } from "@/components/pi/conversation/PiProse"
-import { plainParagraph, plainTableRows, replySections, REPLY_SECTION_THRESHOLD } from "./replySections"
+import { plainParagraph, plainTableRows, splitReply, REPLY_SECTION_THRESHOLD } from "./replySections"
 
 type Anchor = {
   root: HTMLElement
@@ -14,13 +14,14 @@ type Anchor = {
 }
 interface SectionProps {
   text: string
+  lineOffset: number
   eager: boolean
   growing: boolean
   live: boolean
   scrollRoot: string
 }
 
-const Section = memo(function Section({ text, eager, growing, live, scrollRoot }: SectionProps) {
+const Section = memo(function Section({ text, lineOffset, eager, growing, live, scrollRoot }: SectionProps) {
   const node = useRef<HTMLDivElement>(null)
   // An eager tail can become an earlier section during the next append.
   // Keep its existing DOM until the observer confirms it is offscreen.
@@ -114,7 +115,7 @@ const Section = memo(function Section({ text, eager, growing, live, scrollRoot }
       ) : plain ? (
         <AgentProse data-pi-part="prose"><p>{plain}</p></AgentProse>
       ) : (
-        <PiProse markdown={text} streaming={active} />
+        <PiProse markdown={text} lineOffset={lineOffset} streaming={active} />
       )}
     </div>
   )
@@ -136,7 +137,7 @@ interface PiReplyProps {
  * as they approach the viewport, without dropping text from the document.
  */
 export const PiReply = memo(function PiReply({ text, streaming, keepOpening, scrollRoot = "[data-pi-scroller], [data-cw-scroller]" }: PiReplyProps) {
-  const sections = replySections(text)
+  const { sections, lineOffsets } = splitReply(text)
   // A short introduction can sit just above a long table or code block.
   // Its placeholder otherwise changes height while the reader selects a row.
   const eager = sections.at(-1)!.length < 720 || (sections.at(-2)?.length ?? Infinity) < 128 ? 2 : 1
@@ -152,6 +153,7 @@ export const PiReply = memo(function PiReply({ text, streaming, keepOpening, scr
   return sections.map((part, index) => (
     <Section
       key={index}
+      lineOffset={lineOffsets[index]}
       text={part}
       scrollRoot={scrollRoot}
       eager={index < opening || index >= sections.length - eager}

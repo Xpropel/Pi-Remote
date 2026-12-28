@@ -40,7 +40,13 @@ test("long plain tables keep one accessible header and every GFM cell including 
       parsed.filter((_, i) => i !== 1).map(line => line.slice(1, -1).split("|").map(v => v.trim())),
       [table.header, ...table.rows].map(row => row.map(cell => cell.text)),
     )
-    for (const token of ["**done**", "[a](b)", "www.example.org", "a@b.c", "A &amp; B", "<b>x</b>", "a\\|b", "a\tb", "a\0b", "a\u00a0b"]) {
+    for (const cell of ["2026/11/01", "3/5", "src/lib/report.ts:42", "./notes/report.md:7-9"]) {
+      assert.deepEqual(plainTableRows(raw.replace("Result", cell)), [lines[0].replace("Result", cell), ...lines.slice(1)])
+    }
+    for (const token of [
+      "**done**", "[a](b)", "www.example.org", "https://example.org/reports/a", "HTTP://example.org",
+      "a@b.c", "A &amp; B", "<b>x</b>", "a\\|b", "a\tb", "a\0b", "a\u00a0b",
+    ]) {
       assert.equal(plainTableRows(raw.replace("Result", token)), null)
     }
     assert.equal(plainTableRows(raw.replace("---", "---:")), null)

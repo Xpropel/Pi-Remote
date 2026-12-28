@@ -793,7 +793,9 @@ function AssistantView({
       placeSub()
       const maxHeight = phone ? 220 : 180
       out.push(
-        <ReplyOrigin key={key} itemKey={item.key} blockIndex={i}>
+        // History replacement can reuse item keys. Give its code disclosures
+        // a fresh origin before mounting the replacement text.
+        <ReplyOrigin key={scope ? scope + ":" + key : key} itemKey={item.key} blockIndex={i}>
           {b.prose ? (
             <PiProse nodes={b.prose} fold={fold.has(key) ? { maxHeight } : undefined} />
           ) : i !== cutAt && !fold.has(key) && !foldLong && b.text.length > REPLY_SECTION_THRESHOLD ? (
