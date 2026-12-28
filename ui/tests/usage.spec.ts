@@ -125,6 +125,64 @@ for (const phone of [false, true]) {
       await close()
     }
   })
+
+  test((phone ? "phone" : "desktop") + " keeps sparse totals on the computer calendar after going offline", async ({ page }) => {
+    const { received } = watchUsage(page)
+    const { count, close, usageDays, host, deviceId } = await computer(page, phone)
+    try {
+      await page.setViewportSize(phone ? { width: 320, height: 740 } : { width: 920, height: 820 })
+      usageDays([800, ...Array<null>(8).fill(null), 100, 100])
+      await page.getByRole("button", { name: "Usage activity", exact: true }).click()
+      const body = page.locator(phone ? '[data-sm-page="usage"]' : '[data-settings-page="usage"]')
+      await expect(body.locator("[data-usage-date][data-today]")).toHaveCount(1)
+      const today = received[0].today!
+      expect(received[0].days).toBe(3)
+
+      // These two zones are exactly one calendar day apart. Choose the one
+      // that disagrees with the computer, regardless of where the test runs.
+      const sample = Date.now()
+      const east = new Date(sample + 14 * 3_600_000).toISOString().slice(0, 10)
+      const timezoneId = east === today ? "Pacific/Honolulu" : "Pacific/Kiritimati"
+      const clock = await page.context().newCDPSession(page)
+      await clock.send("Emulation.setTimezoneOverride", { timezoneId })
+      const local = await page.evaluate(ms => new Date(ms - new Date(ms).getTimezoneOffset() * 60_000).toISOString().slice(0, 10), sample)
+      expect(local).not.toBe(today)
+
+      const choose = (label: string) => body.getByText(label, { exact: true }).first().click()
+      await choose("Total")
+      const range = body.locator(".sm-cumulative-aside, .settings-usage-chart-note")
+      const total = body.locator(".sm-cumulative-value, .settings-usage-chart-note")
+      await expect(range).toContainText(dayKey(today, -10) + " to " + today)
+      await expect(total).toContainText("1K")
+      const curve = body.locator(".settings-usage-area-line")
+      const spark = body.locator(".sm-stat-sparkline-line")
+      const tokens = phone ? await spark.getAttribute("d") : null
+      if (!phone) await expect(curve).toHaveAttribute("d", /L10\.00,32\.80 L90\.00,32\.80/)
+      await choose("Message count")
+      if (phone) {
+        await expect(total).toHaveText("3")
+        await expect(spark).toHaveAttribute("d", tokens!)
+      } else await expect(total).toContainText("3 messages")
+      expect(count("usage_refresh")).toBe(1)
+
+      await choose("Token")
+      usageDays([null, null, 900])
+      const refresh = body.getByRole("button", { name: /^Refresh\b/ })
+      await refresh.click()
+      await expect(total).toContainText("900")
+      const through = received[1].today!
+      await expect(range).toContainText(dayKey(through, -2) + " to " + through)
+      if (!phone) expect(await curve.evaluate(node => (node as SVGPathElement).getTotalLength())).toBe(100)
+      host.relay.devices.get(deviceId).conn.close()
+      await expect(body).toContainText("Device offline; showing last cached data")
+      await expect(refresh).toBeDisabled()
+      await choose("Message count")
+      await expect(range).toContainText(dayKey(through, -2) + " to " + through)
+      if (phone) await expect(total).toHaveText("1")
+      else await expect(total).toContainText(/\bTotal 1\b/)
+      expect(count("usage_refresh")).toBe(2)
+    } finally { await close() }
+  })
 }
 
 test("an empty scan and a day with messages but zero tokens stay distinct", async ({ page }) => {

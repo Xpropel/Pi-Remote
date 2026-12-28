@@ -25,14 +25,15 @@ export async function computer(page: Page, phone: boolean, requireAdminForComman
   write({ images: { autoResize: true }, localOnly: "not-visible" })
   // Newest first. Use the workstation's local calendar, accounting for
   // 23- and 25-hour days, and keep the JSONL itself in chronological order.
-  const usageDays = (tokens: readonly number[]) => {
-    if (!tokens.length) {
+  const usageDays = (tokens: readonly (number | null)[]) => {
+    if (tokens.every(value => value === null)) {
       if (existsSync(series)) unlinkSync(series)
       return
     }
     const now = new Date()
     const rows: object[] = []
     for (let i = tokens.length - 1; i >= 0; i--) {
+      if (tokens[i] === null) continue // No records that day. Zero still records both messages.
       const stamp = i ? new Date(now.getFullYear(), now.getMonth(), now.getDate() - i, 12) : now
       const timestamp = stamp.toISOString()
       if (!rows.length) rows.push({ type: "session", id: "fixture", version: 3, cwd: project, timestamp })

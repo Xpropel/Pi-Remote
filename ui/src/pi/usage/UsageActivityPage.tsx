@@ -1,5 +1,5 @@
 import { USAGE_UNAVAILABLE as REASON_COPY } from "./activityStatus.ts"
-import { calendarTarget, heatmapWeekDates, usageValue as metricOf, weeklyUsage, type UsageMetric } from "./calendar.ts"
+import { calendarTarget, cumulativeUsage, heatmapWeekDates, usageValue as metricOf, weeklyUsage, type UsageMetric } from "./calendar.ts"
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react"
 import "./usage.css"
 import { PiNumberTicker, PiSkeleton, PiSparkline } from "@/components/pi/shared/PiMicroWidgets"
@@ -116,9 +116,9 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
   const [view, setView] = useState<UsageViewMode>(initialView)
   const days = snapshot.days
   const empty = hasSnapshot && days.length === 0
-  const short = !empty && days.length < 30
   // Derive "today" from snapshot (generatedAt + device tz offset) instead of viewer browser timezone (UI usage M-1)
   const todayKey = usageTodayDayKey(snapshot)
+  const short = !!days.length && days[0].date > addDaysToDayKey(todayKey, -29)
   // Low-23: keep coverage / snapshot time / truncation visible so partial scans are never presented as complete totals.
   const coverageText = usageCoverageText(snapshot)
   const errorSummary = errorSummaryOf(real.error)
@@ -175,18 +175,8 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
   const weekBuckets = useMemo(() => weeklyUsage(days, todayKey, metric, 14), [days, metric, todayKey])
   const peakWeek = weekBuckets.reduce((best, week) => (week.value > best.value ? week : best), weekBuckets[0] ?? { start: "", end: "", value: 0 })
   const latestWeek = { start: weekBuckets[weekBuckets.length - 1]?.start ?? todayKey, end: todayKey, value: weekBuckets[weekBuckets.length - 1]?.value ?? 0 }
-  const cumulative = useMemo(() => {
-    let sum = 0
-    const points: number[] = []
-    for (const day of days) {
-      sum += metricOf(day, metric)
-      points.push(sum)
-    }
-    const max = Math.max(1, sum)
-    const step = points.length > 1 ? 100 / (points.length - 1) : 100
-    const line = points.map((value, index) => `${index === 0 ? "M" : "L"}${(index * step).toFixed(2)},${(40 - (value / max) * 36).toFixed(2)}`).join(" ")
-    return { line, area: `${line} L100,40 L0,40 Z`, total: sum, start: days[0]?.date ?? null }
-  }, [days, metric])
+  const cumulative = useMemo(() => view === "cumulative" ? cumulativeUsage(days, todayKey, metric) : null,
+    [view, days, todayKey, metric])
   // Cumulative insight: this month's additions vs. previous months
   const monthlyTotals = new Map<string, number>()
   for (const day of days) monthlyTotals.set(day.date.slice(0, 7), (monthlyTotals.get(day.date.slice(0, 7)) ?? 0) + metricOf(day, metric))
@@ -488,15 +478,15 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
             <p className="pi-usage-chart-note">{t("Last 14 weeks (weeks start on Monday); peak week ")}{formatDayHuman(peakWeek.start)} ~ {formatDayHuman(peakWeek.end)}{t(":")}{formatTokenCount(peakWeek.value)} {METRIC_LABEL[metric]}{t("; this week ")}{formatDayHuman(latestWeek.start)}{t(" to date:")}{formatTokenCount(latestWeek.value)}
             </p>
           </div>
-        ) : (
+        ) : cumulative && (
           <div className="pi-usage-cum" data-pi-usage-surface="P10-USAGE-05">
             <svg viewBox="0 0 100 40" preserveAspectRatio="none" className="pi-usage-area" role="img" aria-label={t("Cumulative total area chart")}>
               <path d={cumulative.area} className="pi-usage-area-fill" />
               <path d={cumulative.line} className="pi-usage-area-line" />
             </svg>
             <p className="pi-usage-chart-note">
-              {t("Cumulative {1} from {0} to today: {2}", [cumulative.start ?? "—", METRIC_LABEL[metric], formatTokenCount(cumulative.total)])}
-              {days.length < 30 ? t("(accumulating data)") : ""}
+              {t("Cumulative {1} from {0} to today: {2}", [cumulative.start ?? "—", METRIC_LABEL[metric], metric === "tokens" ? formatTokenCount(cumulative.total) : formatCount(cumulative.total)])}
+              {short ? t("(accumulating data)") : ""}
             </p>
             <p className="pi-usage-chart-note">{cumulativeInsight}</p>
           </div>

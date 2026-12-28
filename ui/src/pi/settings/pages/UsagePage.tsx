@@ -7,9 +7,9 @@
  * Layout: SETTINGS_PAGE_META.usage.wide = true gives an 880px column (other pages use 692px).
  * Color: data accents use --st-accent; today border and daily peak highlights use terracotta.
  */
-import type { ReactNode } from "react"
+import { useMemo, type ReactNode } from "react"
 import { UsageHeatmap } from "../../usage/UsageHeatmap.tsx"
-import { usageValue as metricValueOf, weeklyUsage } from "../../usage/calendar.ts"
+import { cumulativeUsage, weeklyUsage } from "../../usage/calendar.ts"
 import {
   addDaysToDayKey,
   formatCount,
@@ -80,6 +80,9 @@ export function UsagePage() {
   const usage = useUsageActivity(relay, { deviceId })
   const snapshot: UsageSnapshotV1 | null = usage.snapshot
   const status = usageStatus(usage, deviceId, settingsDeviceOfflineOf(relay))
+  const todayKey = usageTodayDayKey(snapshot)
+  const cumulative = useMemo(() => view === "cumulative" && snapshot
+    ? cumulativeUsage(snapshot.days, todayKey, metric) : null, [view, snapshot, todayKey, metric])
 
   const header = (
     <header className="settings-usage-head">
@@ -136,7 +139,6 @@ export function UsagePage() {
   }
 
   const days = snapshot.days
-  const todayKey = usageTodayDayKey(snapshot)
   const quotaSummary = monthlyQuotaSummaryOf(snapshot, todayKey, prefs.monthlyTokenBudget)
   // days is sparse (only recorded dates): measure history span from the first recorded day, not array length.
   const short = days[0].date > addDaysToDayKey(todayKey, -29)
@@ -187,19 +189,6 @@ export function UsagePage() {
   const weekBuckets = view === "weekly" ? weeklyUsage(days, todayKey, metric, 14) : []
   const peakWeek = weekBuckets.reduce((best, week) => !best.recorded || week.value > best.value ? week : best, weekBuckets[0])
   const latestWeek = weekBuckets.at(-1)
-
-  const cumulativePoints = view === "cumulative" ? days.reduce<number[]>((points, day) => {
-    const previous = points.length > 0 ? points[points.length - 1] : 0
-    points.push(previous + metricValueOf(day, metric))
-    return points
-  }, []) : []
-  const cumulativeValue = cumulativePoints[cumulativePoints.length - 1] ?? 0
-  const cumulativeMax = Math.max(1, cumulativeValue)
-  const cumulativeStep = cumulativePoints.length > 1 ? 100 / (cumulativePoints.length - 1) : 100
-  const cumulativeLine = cumulativePoints
-    .map((value, index) => `${index === 0 ? "M" : "L"}${(index * cumulativeStep).toFixed(2)},${(40 - (value / cumulativeMax) * 36).toFixed(2)}`)
-    .join(" ")
-  const cumulativeArea = `${cumulativeLine} L100,40 L0,40 Z`
 
   const mostActive = snapshot.summary.peaks.messages
   const tokenPeak = snapshot.summary.peaks.tokens
@@ -331,14 +320,14 @@ export function UsagePage() {
               ) : t("No data")}
             </p>
           </div>
-        ) : (
+        ) : cumulative && (
           <div className="settings-usage-cumulative">
             <svg viewBox="0 0 100 40" preserveAspectRatio="none" className="settings-usage-area" role="img" aria-label={t("Cumulative total area chart")}>
-              <path d={cumulativeArea} className="settings-usage-area-fill" />
-              <path d={cumulativeLine} className="settings-usage-area-line" />
+              <path d={cumulative.area} className="settings-usage-area-fill" />
+              <path d={cumulative.line} className="settings-usage-area-line" />
             </svg>
             <p className="settings-usage-chart-note">
-              {days[0]?.date ?? "—"}{t(" to ")}{todayKey}{t(" Total ")}{metricTextOf(cumulativeValue, metric)} {METRIC_UNIT[metric]}
+              {cumulative.start ?? "—"}{t(" to ")}{todayKey}{t(" Total ")}{metricTextOf(cumulative.total, metric)} {METRIC_UNIT[metric]}
               {short ? t("(accumulating data)") : ""}
             </p>
           </div>

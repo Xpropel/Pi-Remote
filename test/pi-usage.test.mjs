@@ -1,5 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
+import { cumulativeUsage } from "../ui/src/pi/usage/calendar.ts"
 import { formatTokenCount, formatCount, usageDeltaOf, heatmapScaleOf, localDayKey, dayKeyDiff } from "../ui/src/pi/usage/format.ts"
 import { sizeOfVp, usagePreviewOverridesOf, usagePreviewPageInputOf, usagePreviewParamsOf } from "../ui/src/pi/dev/usage/preview.ts"
 import { piUsageEmptySnapshot, validateUsageSnapshot } from "../ui/src/pi/usage/validate.ts"
@@ -50,6 +51,27 @@ test("localDayKey/dayKeyDiff: local calendar days", () => {
   const b = localDayKey(new Date(2026, 9, 27, 0, 10).getTime())
   assert.equal(a, "2026-10-26")
   assert.equal(dayKeyDiff(a, b), 1)
+})
+
+test("cumulative usage spans leap day, carries gaps and ends on the computer snapshot day", () => {
+  const day = (date, total) => ({ date, tokens: { total }, messages: { user: 1 }, sessions: 1 })
+  const days = [day("2024-02-28", 1), day("2024-02-29", 1), day("2024-03-03", 2)]
+  const report = cumulativeUsage(days, "2024-03-04", "tokens")
+  assert.equal(report.total, 4)
+  assert.equal(report.start, "2024-02-28")
+  const points = report.line.split(" ").map(point => point.slice(1).split(",").map(Number))
+  assert.deepEqual(points, [[0, 31], [20, 22], [60, 22], [80, 4], [100, 4]])
+  assert.equal(cumulativeUsage(days, "2024-03-04", "messages").total, 3)
+  assert.equal(cumulativeUsage(days, "2024-03-04", "sessions").total, 3)
+})
+
+test("a single recorded zero has a flat baseline while an empty history has no curve", () => {
+  const today = "2026-01-01"
+  const empty = cumulativeUsage([], today, "tokens")
+  assert.deepEqual(empty, { start: null, total: 0, line: "", area: "" })
+  const zero = [{ date: today, tokens: { total: 0 }, messages: { user: 1 } }]
+  assert.equal(cumulativeUsage(zero, today, "tokens").line, "M0.00,40.00 L100.00,40.00")
+  assert.equal(cumulativeUsage(zero, today, "messages").line, "M0.00,4.00 L100.00,4.00")
 })
 
 test("formatTokenCount: B (billion) and M boundaries", () => {

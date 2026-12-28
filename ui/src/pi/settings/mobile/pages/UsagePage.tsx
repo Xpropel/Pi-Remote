@@ -86,9 +86,9 @@ function WeeklyBars({ days, todayKey, metric }: { days: readonly UsageDay[]; tod
 }
 
 /** 14-day smooth area sparkline (zero axes/gridlines, clay dot marking today). */
-function UsageSparkline({ days, todayKey, metric }: { days: readonly UsageDay[]; todayKey: string; metric: UsageMetric }) {
+function TokenSparkline({ days, todayKey }: { days: readonly UsageDay[]; todayKey: string }) {
   const series = useMemo(() => {
-    const byDate = new Map(days.map((d) => [d.date, metricValueOf(d, metric)]))
+    const byDate = new Map(days.map(day => [day.date, day.tokens.total]))
     const pts: number[] = []
     for (let i = 13; i >= 0; i -= 1) {
       pts.push(byDate.get(addDaysToDayKey(todayKey, -i)) ?? 0)
@@ -105,7 +105,7 @@ function UsageSparkline({ days, todayKey, metric }: { days: readonly UsageDay[];
     const area = `${line} L${w},${h} L0,${h} Z`
     const last = coords[coords.length - 1] ?? { x: w, y: h - 3 }
     return { line, area, last, hasAny: pts.some((v) => v > 0) }
-  }, [days, todayKey, metric])
+  }, [days, todayKey])
   if (!series.hasAny) return null
   return (
     <svg className="sm-stat-sparkline" viewBox="0 0 112 36" aria-hidden="true">
@@ -137,7 +137,8 @@ export function UsagePage() {
   const modelTotal = models.reduce((sum, row) => sum + row.tokens, 0)
   const topModels = models.slice(0, 3)
   const otherTokens = models.slice(3).reduce((sum, row) => sum + row.tokens, 0)
-  const cumulative = snapshot ? sumDays(snapshot.days, metric) : 0
+  const cumulative = useMemo(() => range === "cumulative" && snapshot ? sumDays(snapshot.days, metric) : 0,
+    [range, snapshot, metric])
 
   return (
     <MobilePageBody page="usage">
@@ -176,7 +177,7 @@ export function UsagePage() {
                   <div className="sm-stat-number">{formatTokenCount(totals?.tokens ?? 0)}</div>
                   <div className="sm-stat-aside">{t("Compared with the previous 30 days")}</div>
                 </div>
-                <UsageSparkline days={snapshot.days} todayKey={todayKey} metric={metric} />
+                <TokenSparkline days={snapshot.days} todayKey={todayKey} />
               </div>
             </div>
             <MobileStatCard
@@ -269,7 +270,7 @@ export function UsagePage() {
                     {metric === "tokens" ? formatTokenCount(cumulative) : formatCount(cumulative)}
                   </div>
                   <div className="sm-cumulative-aside">
-                    {snapshot.range.firstDay ?? snapshot.days[0]?.date ?? "—"}{t(" to ")}{snapshot.range.lastDay ?? todayKey}
+                    {snapshot.range.firstDay ?? snapshot.days[0]?.date ?? "—"}{t(" to ")}{todayKey}
                   </div>
                 </div>
               )}

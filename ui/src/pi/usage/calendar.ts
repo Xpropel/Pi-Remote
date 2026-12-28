@@ -1,4 +1,4 @@
-import { addDaysToDayKey, isValidDayKey, todayDayKey, weekdayOfDayKey } from "./format.ts"
+import { addDaysToDayKey, dayKeyDiff, isValidDayKey, todayDayKey, weekdayOfDayKey } from "./format.ts"
 import type { UsageDay } from "./types.ts"
 
 export type UsageMetric = "tokens" | "messages" | "sessions"
@@ -7,6 +7,31 @@ export function usageValue(day: UsageDay, metric: UsageMetric): number {
   if (metric === "messages") return day.messages.user
   if (metric === "sessions") return day.sessions
   return day.tokens.total
+}
+
+/** The horizontal axis spans computer calendar dates through the snapshot
+ * day. Carry the running total across gaps without enumerating missing days. */
+export function cumulativeUsage(days: readonly UsageDay[], anchor: string, metric: UsageMetric) {
+  const start = days[0]?.date
+  if (!start) return { start: null, total: 0, line: "", area: "" }
+  const span = Math.max(1, dayKeyDiff(start, anchor))
+  const points: [number, number][] = []
+  let total = 0
+  let last = 0
+  for (const day of days) {
+    const offset = dayKeyDiff(start, day.date)
+    if (offset > last + 1) points.push([offset - 1, total])
+    total += usageValue(day, metric)
+    points.push([offset, total])
+    last = offset
+  }
+  // Also give a single recorded day a visible, level line.
+  if (last < span) points.push([span, total])
+  const max = Math.max(1, total)
+  const line = points.map(([offset, value], i) =>
+    `${i ? "L" : "M"}${(offset / span * 100).toFixed(2)},${(40 - value / max * 36).toFixed(2)}`,
+  ).join(" ")
+  return { start, total, line, area: `${line} L100,40 L0,40 Z` }
 }
 
 /** The computer already assigned local dates to the historical records.
