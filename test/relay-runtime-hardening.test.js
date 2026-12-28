@@ -2066,3 +2066,52 @@ test("a conflicting metadata replacement cleans up its own staging file and leav
   mock.mock.restore();
   assert.equal(fs.readFileSync(other, "utf8"), "unrelated");
 });
+
+for (const change of ["moved", "replaced"]) {
+  test("profile ownership is not rebound when the marker is " + change + " during startup", t => {
+    const { personalDataDir } = require("../relay/personalData");
+    const dir = tmpDir();
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const source = path.join(dir, ".pi-remote-profile.json"), saved = path.join(dir, "saved");
+    const original = JSON.stringify({ v: 1, owner: "a".repeat(64) });
+    const incoming = JSON.stringify({ v: 1, owner: "b".repeat(64) });
+    fs.writeFileSync(source, original);
+    const read = fs.readFileSync;
+    let moved = false;
+    const hook = t.mock.method(fs, "readFileSync", (file, ...args) => {
+      if (source === file && !moved) {
+        moved = true;
+        fs.renameSync(source, saved);
+        if (change === "replaced") fs.writeFileSync(source, incoming);
+      }
+      return read(file, ...args);
+    });
+    const result = () => personalDataDir({ dataDir: dir, accountId: "home" }, { accountIds: () => ["home"] });
+    assert.throws(result, /transcript directory owner/);
+    hook.mock.restore();
+    assert.equal(fs.readFileSync(saved, "utf8"), original);
+    if (change === "moved") assert.equal(fs.existsSync(source), false);
+    else assert.equal(fs.readFileSync(source, "utf8"), incoming);
+    assert.equal(fs.existsSync(path.join(dir, ".profiles")), false);
+  });
+}
+
+test("a profile marker arriving during the first write is preserved and can be read on retry", t => {
+  const { personalDataDir } = require("../relay/personalData");
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, ".pi-remote-profile.json");
+  const earlier = JSON.stringify({ v: 1, owner: "a".repeat(64) });
+  const write = fs.writeFileSync;
+  const arriving = t.mock.method(fs, "writeFileSync", (target, ...args) => {
+    write(target, ...args);
+    if (typeof target === "string" && target.startsWith(file + ".")) write(file, earlier);
+  });
+  const open = () => personalDataDir({ dataDir: dir, accountId: "my-profile" }, { accountIds: () => [] });
+  assert.throws(open, /owner|changed/);
+  arriving.mock.restore();
+  assert.deepEqual(fs.readdirSync(dir), [".pi-remote-profile.json"]);
+  assert.equal(fs.readFileSync(file, "utf8"), earlier);
+  assert.notEqual(open(), dir);
+  assert.equal(fs.readFileSync(file, "utf8"), earlier);
+});

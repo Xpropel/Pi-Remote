@@ -266,6 +266,8 @@ node deploy/personal.cjs --verify-backup=../private-copy --expect=SAVED_SHA256
 node deploy/personal.cjs --restore-backup=../private-copy --out=../recovery --expect=SAVED_SHA256
 ```
 
+如果中继曾经写入失败，校验备份时可以加上 `--check-history`。它会核对日志序号和检查点中的消息数，只输出统计结果。如果提示需要复核，请保留备份，到 Pi 中核对原始会话。[检查范围和限制](deploy/README.md#check-stored-conversations)
+
 恢复操作会在新目录下生成 `accounts/` 和 `rooms/`，原来的安装保持不变。即使未开启消息持久化，也要妥善保管备份。请另行备份 Pi 原始会话、配置、凭据和浏览器身份。启用恢复副本前，先复核历史授权和待发送的定时消息。详见[切换和回退](deploy/README.md#7-backups)、[Docker 恢复](deploy/docker/README.md#back-up-and-restore)和[团队版说明](DOC/90-private-team-mode.zh-CN.md)。
 
 #### 预览、隐藏和删除会话

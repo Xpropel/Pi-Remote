@@ -9,6 +9,11 @@ const { inspectCredentials } = require("./credentialFiles");
 const { inspectCatalog, inspectLegacyCatalog } = require("./catalogDatabase");
 const rosters = new Map([["device-tokens.jsonl", "token"], ["viewers.jsonl", "viewer"], ["devices.jsonl", "device"]]);
 
+/**
+ * @param {string} relative
+ * @param {string} file
+ * @param {{armedSchedules: number, heldSchedules: number}} [counts]
+ */
 function inspectDataFile(relative, file, counts) {
   if (relative === "rooms/.pi-remote-profile.json") {
     try { return readBinding(file) ? "owner" : "invalid_owner"; }
