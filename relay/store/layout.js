@@ -578,9 +578,9 @@ const layoutMethods = defineMethods({
     return doc;
   },
 
-  /** Atomically write the manifest (temp file + fsync + rename + dir fsync, matching checkpoint pointers).
-   *  Writes only complete entries aligned with room.segs; failures only warn since it is purely a cold-open accelerator. */
-  _writeManifest(room) {
+  /** Publish only complete entries aligned with the planned or sealed
+   *  files. First rotation checks the result before moving the active log. */
+  _writeManifest(room, { strict = false } = {}) {
     const doc = this._manifestDocument(room);
     if (!doc) return false;
     const file = this._manifestFile(room.id, room.dir);
@@ -588,12 +588,14 @@ const layoutMethods = defineMethods({
     let fd;
     try {
       fd = fs.openSync(temporaryFile, "w");
-      fs.writeFileSync(fd, JSON.stringify(doc) + "\n", "utf8");
+      const text = JSON.stringify(doc) + "\n";
+      fs.writeFileSync(fd, text, "utf8");
+      if (fs.fstatSync(fd).size !== Buffer.byteLength(text)) throw new Error("Incomplete segment index");
       fs.fsyncSync(fd);
       fs.closeSync(fd);
       fd = undefined;
       fs.renameSync(temporaryFile, file);
-      this._fsyncDir(room.dir);
+      this._fsyncDir(room.dir, { strict });
       return true;
     } catch (writeError) {
       console.warn("[store] failed to write manifest (will rescan on next open):", room.id, writeError.message);

@@ -220,9 +220,8 @@ const writeMethods = defineMethods({
     }
     if (!room.metaWritten) {
       room.metaWritten = true;
-      // The first record survives a rotation interrupted before the
-      // manifest is published. The ID disambiguates a lone numbered file.
-      const metadataRecord = { k: "meta", seq: 0, rev: room.rev, room: room.id, headTruncated: room.headTruncated || undefined };
+      // Preserve the original metadata layout across generations.
+      const metadataRecord = { k: "meta", seq: 0, rev: room.rev, headTruncated: room.headTruncated || undefined };
       if (room.metaExtra) Object.assign(metadataRecord, room.metaExtra);
       const metaLine = JSON.stringify(metadataRecord);
       room.metaLine = metaLine;
@@ -433,22 +432,22 @@ const writeMethods = defineMethods({
     return newlineCount;
   },
 
-  /** Seal the active segment: rename to <room>.<NNNN>.jsonl, append manifest entry, and persist atomically.
-   *  Order: fsync active -> rename -> fsync dir -> write manifest (tmp+rename). A crash before the manifest update
-   *  simply leaves that segment without cached state so cold open rescans it without losing data. */
+  // The first rotation can leave a single numbered file after a crash.
+  // Publish its index before the rename. An early index with no matching
+  // segment is harmless. A failed index write leaves the active log usable.
   _sealSegment(room) {
     let size = 0;
     try { size = fs.statSync(room.file).size; } catch { return false; }
     if (size <= 0 || !this._fsyncFile(room.file, room._fileStamp)) return false;
-    if (!this._moveSegment(room, size)) return false;
+    const plan = this._planSegment(room, size);
+    if (!plan || (plan.first && !this._writeManifest(plan.first, { strict: true }))) return false;
+    if (!this._moveSegment(room, plan)) return false;
     this._fsyncDir(room.dir, { room });
-    this._writeManifest(room);
+    if (!plan.first) this._writeManifest(room);
     return true;
   },
 
-  // Both paths sync the original before renaming and the directory
-  // afterwards. Keep the rename and all in-memory changes in one turn.
-  _moveSegment(room, size) {
+  _planSegment(room, size) {
     const prevSeg = room.segs[room.segs.length - 1];
     const prevNum = prevSeg ? (typeof prevSeg.segmentNumber === "number" ? prevSeg.segmentNumber : prevSeg.n) : 0;
     const nextSegmentNumber = (Number.isInteger(prevNum) && prevNum >= 0 ? prevNum : room.segs.length) + 1;
@@ -466,7 +465,19 @@ const writeMethods = defineMethods({
       lastSeq: room._segLastSeq || state?.maxSeq || 0,
       state,
     };
-    if (fs.existsSync(dest) || !sameVersion(room._fileStamp, fileStamp(room.file))) return false;
+    if (fs.existsSync(dest) || !sameVersion(room._fileStamp, fileStamp(room.file))) return null;
+    const first = room.segs.length ? null : {
+      id: room.id, dir: room.dir, rev: room.rev, metaExtra: room.metaExtra,
+      segs: [{ name, bytes: size }], _manifestEntries: [entry],
+    };
+    return { entry, dest, first, nextSegmentNumber };
+  },
+
+  // Both paths sync the original before renaming and the directory
+  // afterwards. Keep the rename and all in-memory changes in one turn.
+  _moveSegment(room, { entry, dest, first, nextSegmentNumber }) {
+    const { file: name, bytes: size } = entry;
+    if (first && (fs.existsSync(dest) || !sameVersion(room._fileStamp, fileStamp(room.file)))) return false;
     fs.renameSync(room.file, dest);
     room.segs.push({ segmentNumber: nextSegmentNumber, n: nextSegmentNumber, name, file: dest, bytes: size, stamp: fileStamp(dest) });
     room._observed = null;

@@ -454,7 +454,7 @@ const indexingMethods = defineMethods({
         // Preserve unknown fields (including enc/ackFp/rckWrap) verbatim for subsequent meta lines.
         const extra = {};
         for (const key of Object.keys(record)) {
-          if (key === "k" || key === "seq" || key === "rev" || key === "room" || key === "headTruncated") continue;
+          if (key === "k" || key === "seq" || key === "rev" || key === "headTruncated") continue;
           extra[key] = record[key];
         }
         room.metaExtra = Object.keys(extra).length ? extra : null;

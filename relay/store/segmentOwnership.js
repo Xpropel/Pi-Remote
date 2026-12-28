@@ -1,7 +1,6 @@
 "use strict";
 const fs = require("node:fs");
 const path = require("node:path");
-const { isUtf8 } = require("node:buffer");
 const { isRecord, readMetadata, sameRevision } = require("../metadata");
 const { MANIFEST_VERSION } = require("./codec");
 const { MAX_MANIFEST_READ } = require("./recovery");
@@ -46,35 +45,10 @@ function ownsSegment(cache, dir, id, name) {
   } catch { return false; }
 }
 
-// An interrupted first rotation may leave only the sealed prefix,
-// before either the index or the next active file could be published.
-// New first records identify their room. Older files without evidence
-// stay in place. Never read the entire segment just to decide this.
-/** @param {string} file @param {string} id */
-function markedFirstSegment(file, id) {
-  try {
-    const before = fs.lstatSync(file);
-    if (!before.isFile() || before.nlink !== 1) return false;
-    const bytes = Buffer.allocUnsafe(Math.min(before.size, 4096));
-    const fd = fs.openSync(file, "r");
-    let length;
-    try {
-      if (!sameRevision(before, fs.fstatSync(fd))) return false;
-      length = fs.readSync(fd, bytes, 0, bytes.length, 0);
-    } finally { fs.closeSync(fd); }
-    const end = bytes.subarray(0, length).indexOf(10);
-    if (end < 0 || !sameRevision(before, fs.lstatSync(file))) return false;
-    const line = bytes.subarray(0, end);
-    if (!isUtf8(line)) return false;
-    const record = /** @type {unknown} */ (JSON.parse(line.toString("utf8")));
-    return isRecord(record) && record.k === "meta" && record.seq === 0 && record.room === id;
-  } catch { return false; }
-}
-
+// Recovery can encounter a single numbered file with no active log.
 /** @param {string} dir @param {string} id @param {string} name */
 function knownPrefix(dir, id, name) {
-  return (name === id + ".0001.jsonl" && markedFirstSegment(path.join(dir, name), id)) ||
-    ownsSegment(new Map(), dir, id, name);
+  return ownsSegment(new Map(), dir, id, name);
 }
 
 module.exports = { ownsSegment, knownPrefix };

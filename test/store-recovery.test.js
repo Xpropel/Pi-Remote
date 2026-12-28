@@ -375,8 +375,29 @@ test("only a sealed segment remains after interrupted rotation, including async 
   const history = batch(4);
   const store = open();
   write(store, history);
+  // Exercise the actual rotation. A bare manual rename is ambiguous
+  // with a legacy room whose id ends in ".0001".
+  const rename = fs.renameSync;
+  const stop = t.mock.method(fs, "renameSync", (from, to) => {
+    rename(from, to);
+    if (to === file(".0001.jsonl")) throw new Error("stop after rename");
+  });
+  try { assert.throws(() => store._sealSegment(store.rooms.get(id)), /stop after rename/); }
+  finally { stop.mock.restore(); }
   await store.close();
-  fs.renameSync(file(".jsonl"), file(".0001.jsonl"));
+  assert.equal(fs.existsSync(file(".jsonl")), false);
+  assert.equal(fs.existsSync(file(".0001.jsonl")), true);
+  const index = JSON.parse(fs.readFileSync(file(".index.json"), "utf8"));
+  assert.equal(index.room, id);
+  assert.equal(index.segments[0].file, id + ".0001.jsonl");
+  assert.equal(index.segments[0].bytes, fs.statSync(file(".0001.jsonl")).size);
+  const saved = open();
+  exact(saved, history);
+  await saved.close();
+  // Also exercise the required async rescan when the optional cached
+  // checkpoint is absent. Keep the segment ownership and size intact.
+  index.segments[0].state = null;
+  fs.writeFileSync(file(".index.json"), JSON.stringify(index));
   const again = open({ syncScanMaxBytes: 0 });
   assert.equal(again.info(id).indexing, true);
   again.record(id, { type: "message_end", message: msg(4) });
@@ -388,6 +409,97 @@ test("only a sealed segment remains after interrupted rotation, including async 
   await ready(read);
   exact(read, batch(5));
 });
+
+for (const fault of ["publish", "short", "rename"]) {
+  test("an interrupted first rotation leaves the active file usable after " + fault + " failure", async t => {
+    const { open, file } = fixture(t);
+    const history = batch(4);
+    const writer = open();
+    write(writer, history);
+    const original = fs.readFileSync(file(".jsonl"));
+    const rename = fs.renameSync, writeFile = fs.writeFileSync;
+    let hit = false;
+    const broken = t.mock.method(fs, "renameSync", (from, to) => {
+      if (to === file(fault === "publish" ? ".index.json" : ".0001.jsonl") && fault !== "short") {
+        hit = true;
+        throw Object.assign(new Error("unavailable"), { code: "EIO" });
+      }
+      return rename(from, to);
+    });
+    const shrink = t.mock.method(fs, "writeFileSync", (name, bytes, ...args) => {
+      if (fault === "short" && typeof bytes === "string" && bytes.includes('"segments"')) {
+        hit = true;
+        bytes = bytes.slice(0, 4);
+      }
+      return writeFile(name, bytes, ...args);
+    });
+    try { write(writer, [msg(4)]); }
+    finally { broken.mock.restore(); shrink.mock.restore(); }
+    assert.equal(hit, true);
+    assert.equal(fs.existsSync(file(".0001.jsonl")), false);
+    assert.ok(fs.readFileSync(file(".jsonl")).subarray(0, original.length).equals(original));
+    await writer.close();
+    const restored = open();
+    exact(restored, batch(5));
+    write(restored, [msg(5)]);
+    await restored.close();
+    assert.equal(fs.existsSync(file(".0001.jsonl")), true);
+    exact(open(), batch(6));
+  });
+}
+
+test("a failed directory sync of the first segment index keeps appending to the original file", async t => {
+  const { open, file, dir } = fixture(t);
+  const store = open();
+  write(store, batch(4));
+  const original = store._fsyncDir;
+  let attempted = false;
+  const sync = t.mock.method(store, "_fsyncDir", function (name, opts) {
+    if (name === dir && fs.existsSync(file(".index.json")) && !fs.existsSync(file(".0001.jsonl"))) {
+      attempted = true;
+      if (opts?.strict) throw Object.assign(new Error("flush failed"), { code: "EIO" });
+      return false;
+    }
+    return original.call(this, name, opts);
+  });
+  try { write(store, [msg(4)]); } finally { sync.mock.restore(); }
+  assert.ok(attempted);
+  assert.equal(fs.existsSync(file(".0001.jsonl")), false);
+  await store.close();
+  exact(open(), batch(5));
+});
+
+for (const issue of ["incomplete", "directory"]) {
+  test("prewarm " + issue + " failure cannot publish an unverified first segment", async t => {
+    const { open, file, dir } = fixture(t);
+    const original = batch(12, 1100);
+    const active = transcript("first", original);
+    fs.writeFileSync(file(".jsonl"), active);
+    const openHandle = fs.promises.open;
+    let hit = false;
+    const fault = t.mock.method(fs.promises, "open", async (name, ...args) => {
+      if (issue === "directory" && name === dir && fs.existsSync(file(".index.json"))) {
+        return {
+          async sync() { hit = true; throw Object.assign(new Error("flush failed"), { code: "EIO" }); },
+          async close() {},
+        };
+      }
+      const handle = await openHandle(name, ...args);
+      if (issue === "incomplete" && name.startsWith(file(".index.json."))) {
+        const write = handle.writeFile.bind(handle);
+        handle.writeFile = text => { hit = true; return write(text.slice(0, 4)); };
+      }
+      return handle;
+    });
+    const store = open({ prewarm: true, prewarmMinBytes: 1, syncScanMaxBytes: 1 });
+    try { await store.prewarmReady(); } finally { fault.mock.restore(); }
+    assert.ok(hit);
+    assert.equal(fs.existsSync(file(".0001.jsonl")), false);
+    assert.equal(fs.readFileSync(file(".jsonl"), "utf8"), active);
+    await store.close();
+    exact(open(), original);
+  });
+}
 
 test("a malformed message in an optional manifest cannot poison the snapshot wire format", async t => {
   const { open, file } = fixture(t);
