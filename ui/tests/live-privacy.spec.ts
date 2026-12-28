@@ -224,7 +224,7 @@ async function detailsControl(page: Page) {
 
 test("returning from Android settings ignores a late status and reads once per visible frame", async ({ page }) => {
   await begin(page, "android")
-  await page.evaluate(() => {
+  const status = await page.evaluateHandle(() => {
     let pending: (() => void) | undefined, reads = 0
     const state = { supported: true, notificationGranted: true, canPostPromoted: true, ignoringBatteryOptimizations: true }
     Object.assign(window, {
@@ -235,11 +235,10 @@ test("returning from Android settings ignores a late status and reads once per v
         })
         return Promise.resolve(state)
       },
-      releaseOldStatus() { pending?.() },
-      statusReads() { return reads },
     })
+    return { count: () => reads, release: () => pending?.() }
   })
-  const count = () => page.evaluate(() => (window as Window & { statusReads: () => number }).statusReads())
+  const count = () => status.evaluate(probe => probe.count())
   await detailsControl(page)
   await expect.poll(count).toBe(1)
   await page.evaluate(() => {
@@ -251,13 +250,14 @@ test("returning from Android settings ignores a late status and reads once per v
   })
   const ready = page.getByText("Ready · Live Updates active", { exact: true })
   await expect(ready).toBeVisible()
-  await page.evaluate(async () => {
-    ;(window as Window & { releaseOldStatus: () => void }).releaseOldStatus()
+  await status.evaluate(async probe => {
+    probe.release()
     await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
   })
   await expect(ready).toBeVisible({ timeout: 1500 })
   await expect(page.getByText("Exempt for this app", { exact: true })).toBeVisible()
   expect(await count()).toBe(2)
+  await status.dispose()
 })
 
 for (const platform of ["android", "ios"] as const) {
