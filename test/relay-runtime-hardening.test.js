@@ -2115,3 +2115,35 @@ test("a profile marker arriving during the first write is preserved and can be r
   assert.notEqual(open(), dir);
   assert.equal(fs.readFileSync(file, "utf8"), earlier);
 });
+
+for (const mode of ["synchronous", "asynchronous", "compaction"]) {
+  test("SendLedger checks the installed snapshot after replacement during " + mode + " writes", async t => {
+    const { SendLedger } = require("../relay/sendLedger");
+    const dir = tmpDir("pi-ledger-install-");
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const open = () => new SendLedger(path.join(dir, "room.json"), 600000);
+    const active = open();
+    const now = Date.now();
+    assert.equal(active.claim("original", now).state, "reserved");
+    const stable = fs.readFileSync(active.file);
+    if (mode === "compaction") fs.appendFileSync(active.file, "[");
+    const rename = fs.renameSync;
+    const conflict = t.mock.method(fs, "renameSync", (from, to) => {
+      rename(from, to);
+      if (to !== active.file) return;
+      // A sync client publishes its own complete copy in the same directory.
+      const saved = path.join(dir, "restored");
+      fs.writeFileSync(saved, stable);
+      rename(saved, active.file);
+    });
+    const claim = active.claim("never-forwarded", now + 1, mode === "asynchronous");
+    if (mode === "asynchronous") assert.equal(await claim.ready, false);
+    else assert.equal(claim.state, mode === "compaction" ? "unknown" : "failed");
+    conflict.mock.restore();
+    assert.deepEqual(fs.readFileSync(active.file), stable);
+    assert.equal(active.claim("original", now + 2).state, "duplicate");
+    assert.equal(active.claim("never-forwarded", now + 3).state, "reserved");
+    assert.equal(open().claim("never-forwarded", now + 4).state, "duplicate");
+    assert.equal(fs.readdirSync(dir).length, 1);
+  });
+}

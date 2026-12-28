@@ -6,25 +6,36 @@ const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { syncParent, ensureParent, sameRevision } = require("./metadata");
-const { log } = require("./util");
+const { fileErrorCode, log } = require("./util");
+
+/**
+ * @typedef {{at: number}} Claim
+ * @typedef {{size: number, rowCount: number, digest: string, claim: Claim | null, staged: fs.Stats}} Update
+ * @typedef {{state: "failed" | "unknown" | "duplicate" | "full"} |
+ *   {state: "reserved", ready?: Promise<boolean>, onResult: (result: {ok: boolean, code?: string}) => void}} Reservation
+ */
 
 const MAX_CLAIMS = 4096;
 const COMPACT_AFTER = MAX_CLAIMS + 512;
 const MAX_BYTES = COMPACT_AFTER * 96;
+/** @param {string} file */
 const fileOf = file => file.slice(0, -5) + ".sends";
+/** @param {string} digest @param {number} at */
 const lineFor = (digest, at) => JSON.stringify([digest, at]) + "\n";
 
+/** @param {string} line @returns {[string, number]} */
 function readRow(line) {
-  const row = JSON.parse(line);
+  const row = /** @type {unknown} */ (JSON.parse(line));
   if (!Array.isArray(row) || row.length !== 2 || typeof row[0] !== "string" ||
-      !/^[\w-]{43}$/.test(row[0]) || !Number.isSafeInteger(row[1]) || !row[1]) {
+      !/^[\w-]{43}$/.test(row[0]) || typeof row[1] !== "number" || !Number.isSafeInteger(row[1]) || !row[1]) {
     throw new Error("invalid send ledger entry");
   }
-  return row;
+  return [row[0], row[1]];
 }
 
 // A copied ledger can have an older timestamp than its contents. Never
 // discard a recent handoff or try to repair a partial row during a sweep.
+/** @param {string} file @param {number} size @param {number} cutoff */
 function expiredLedger(file, size, cutoff) {
   if (size > MAX_BYTES) return false;
   const rows = fs.readFileSync(file, "utf8").split("\n");
@@ -33,16 +44,25 @@ function expiredLedger(file, size, cutoff) {
 }
 
 class SendLedger {
+  /** @param {string} file @param {number} ttl */
   constructor(file, ttl) {
     this.file = fileOf(file);
     this.scope = path.basename(path.dirname(path.dirname(file))) + "/" + path.basename(file);
     this.ttl = ttl;
+    /** @type {Map<string, Claim>} */
     this.current = new Map();
+    /** @type {fs.Stats | undefined} */
+    this.revision = undefined;
+    this.rows = 0;
+    this.bytes = 0;
+    this.syncing = false;
     this.loaded = false;
     this.warning = false;
+    /** @type {Map<string, Claim>} */
     this._deferredReleases = new Map();
   }
 
+  /** @param {string} cid */
   _digest(cid) {
     return crypto.createHash("sha256").update(this.scope + "\n" + cid).digest("base64url");
   }
@@ -53,6 +73,7 @@ class SendLedger {
     return info;
   }
 
+  /** @param {number} now */
   _load(now) {
     const info = this._stat();
     if (this.loaded && sameRevision(info, this.revision)) return;
@@ -66,6 +87,7 @@ class SendLedger {
     else if (partial && !/^\[(?:"(?:[\w-]{0,42}|[\w-]{43}(?:"(?:,-?\d{0,16})?)?))?$/.test(partial)) {
       throw new Error("unrecognized send ledger tail");
     }
+    /** @type {Map<string, Claim>} */
     const current = new Map();
     for (const line of lines) {
       const [digest, at] = readRow(line);
@@ -85,6 +107,7 @@ class SendLedger {
       if (!released && saved?.at !== prior.at) throw new Error("recent handoffs missing");
       current.set(digest, prior);
     }
+    /** @type {[string, Claim][]} */
     const appliedDeferred = [];
     for (const [digest, claim] of this._deferredReleases) {
       if (current.get(digest) === claim) {
@@ -116,23 +139,24 @@ class SendLedger {
       const body = Array.from(this.current, ([digest, claim]) => lineFor(digest, claim.at)).join("");
       fs.writeFileSync(tmp, body, { mode: 0o600, flag: "wx", flush: true });
       const size = Buffer.byteLength(body);
-      if (fs.statSync(tmp).size !== size) throw new Error("short ledger rewrite");
+      const staged = fs.lstatSync(tmp);
+      if (!staged.isFile() || staged.nlink !== 1 || staged.size !== size) throw new Error("short ledger rewrite");
       if (!sameRevision(this.revision, this._stat())) throw new Error("send ledger changed during compaction");
       fs.renameSync(tmp, this.file);
-      this.revision = this._stat();
-      syncParent(this.file);
+      this._confirmInstall(staged);
       this.bytes = size;
       this.rows = this.current.size;
     } catch (error) {
-      if (error.code !== "EEXIST") {
+      if (fileErrorCode(error) !== "EEXIST") {
         try { fs.unlinkSync(tmp); } catch {}
       }
       throw error;
     }
   }
 
+  /** @param {unknown} error */
   _failed(error) {
-    if (!this.warning) log("unable to verify message handoffs:", error.code || "io");
+    if (!this.warning) log("unable to verify message handoffs:", fileErrorCode(error) || "io");
     this.loaded = false;
     this.warning = true;
   }
@@ -140,6 +164,7 @@ class SendLedger {
   // Stage the updated ledger in a sibling temp file so the live ledger is
   // never modified before fsync succeeds and is never held open across an
   // async fsync (allowing atomic external replacements on Windows too).
+  /** @param {string} digest @param {number} at @param {boolean} [defer] @param {Claim | null} [claim] @returns {boolean | Promise<boolean>} */
   _append(digest, at, defer = false, claim = null) {
     if (at < 0 && this.syncing) {
       if (claim) this._deferredReleases.set(digest, claim);
@@ -171,7 +196,7 @@ class SendLedger {
       if (size) fs.appendFileSync(fd, body);
       const staged = fs.fstatSync(fd);
       if (staged.size !== size) throw new Error("short ledger append");
-      const update = { size, rowCount, digest, claim };
+      const update = { size, rowCount, digest, claim, staged };
       if (!defer) {
         const open = fd;
         fd = null;
@@ -187,7 +212,7 @@ class SendLedger {
       return this._flush(fd, tmp, priorRevision, update);
     } catch (error) {
       if (fd != null) try { fs.closeSync(fd); } catch {}
-      if (tmp && !keepTmp && error.code !== "EEXIST") {
+      if (tmp && !keepTmp && fileErrorCode(error) !== "EEXIST") {
         try { fs.unlinkSync(tmp); } catch {}
       }
       this._failed(error);
@@ -195,15 +220,29 @@ class SendLedger {
     }
   }
 
+  /** @param {fs.Stats | undefined} expected */
   _verifyRevision(expected) {
     const now = this._stat();
     if (!sameRevision(now, expected)) throw new Error("ledger replaced during flush");
   }
 
-  _installed({ size, rowCount, digest, claim }) {
+  // Rename updates ctime. Compare the installed file to the staged
+  // inode and content metadata after the directory sync completes.
+  /** @param {fs.Stats} staged */
+  _confirmInstall(staged) {
+    syncParent(this.file);
+    const saved = this._stat();
+    if (!saved || saved.dev !== staged.dev || saved.ino !== staged.ino ||
+        saved.size !== staged.size || saved.mtimeMs !== staged.mtimeMs) {
+      throw new Error("saved send ledger unavailable");
+    }
+    this.revision = saved;
+  }
+
+  /** @param {Update} update */
+  _installed({ size, rowCount, digest, claim, staged }) {
     try {
-      this.revision = this._stat();
-      syncParent(this.file);
+      this._confirmInstall(staged);
     } catch (error) {
       // The rename succeeded. This request was either never dispatched
       // or explicitly rejected. Reconcile only this claim when the
@@ -221,6 +260,7 @@ class SendLedger {
 
   _flushDeferredReleases() {
     if (!this._deferredReleases.size) return;
+    /** @type {[string, Claim][]} */
     const removed = [];
     for (const [digest, claim] of this._deferredReleases) {
       if (this.current.get(digest) === claim) {
@@ -237,11 +277,12 @@ class SendLedger {
     }
   }
 
+  /** @param {number} fd @param {string} tmp @param {fs.Stats | undefined} priorRevision @param {Update} update */
   async _flush(fd, tmp, priorRevision, update) {
     let committed = false;
     try {
       try {
-        await new Promise((resolve, reject) => fs.fsync(fd, error => error ? reject(error) : resolve()));
+        await new Promise((resolve, reject) => fs.fsync(fd, error => error ? reject(error) : resolve(undefined)));
       } finally { fs.closeSync(fd); }
       if (!this.loaded) return false;
       this._verifyRevision(priorRevision);
@@ -262,6 +303,7 @@ class SendLedger {
     }
   }
 
+  /** @param {number} now */
   _prune(now) {
     for (const [digest, claim] of this.current) {
       if (now - claim.at >= this.ttl) this.current.delete(digest);
@@ -270,6 +312,7 @@ class SendLedger {
 
   // The browser may switch from prompt to steer or legacy message on a
   // retry. Scope all three by cid, regardless of their command cache keys.
+  /** @param {string} cid @param {number} now @param {boolean} [defer] @returns {Reservation} */
   claim(cid, now, defer = false) {
     if (this.syncing) return { state: "failed" };
     try { this._load(now); }
@@ -290,7 +333,7 @@ class SendLedger {
       state: "reserved",
       // Failed durability prevents dispatch. Keep the old handoffs, but
       // don't require a restored file to include the never-sent write.
-      ...(defer ? { ready: saved.then(ok => {
+      ...(saved !== true ? { ready: saved.then(ok => {
         if (!ok && this.current.get(digest) === claim && this._deferredReleases.get(digest) !== claim) {
           this.current.delete(digest);
         }
@@ -314,6 +357,7 @@ class SendLedger {
     };
   }
 
+  /** @param {number} now */
   sweep(now) {
     if (!this.loaded || this.syncing) return;
     this._prune(now);
