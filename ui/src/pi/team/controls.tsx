@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useId, useRef, useState, type ReactNode }
 import { Check, Copy, Eye, EyeOff, Search, X } from "lucide-react"
 import { nativeCopyText } from "@/platform/android"
 import { t } from "@/i18n/index"
-import { sharedInput } from "./sharedInput"
+import { isImeKey, sharedInput } from "./sharedInput"
 import type { TeamProblem } from "./api"
 
 export function Problem({ problem }: { problem: TeamProblem }) {
@@ -131,7 +131,7 @@ export const SearchField = memo(function SearchField({ label, filter, commit }: 
           autoComplete="off" {...sharedInput(setInput, setProblem)}
           onCompositionStart={() => compose(true)} onCompositionEnd={() => compose(false)}
           onKeyDown={event => {
-            if (event.key !== "Enter" || composing || event.nativeEvent.isComposing) return
+            if (event.key !== "Enter" || composing || isImeKey(event.nativeEvent)) return
             event.preventDefault()
             if (input.trim() !== filter) commit(input.trim())
           }} />

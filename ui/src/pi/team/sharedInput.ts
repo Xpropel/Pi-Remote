@@ -3,6 +3,11 @@ import { t } from "@/i18n/index"
 import { hasTeamCredential } from "./generated/models"
 import type { TeamProblem } from "./api"
 
+// Safari can clear isComposing before the Enter that accepts a candidate.
+export function isImeKey(event: KeyboardEvent) {
+  return event.isComposing || event.keyCode === 229
+}
+
 // Inspect paste data before maxLength can cut off a key. Check the proposed
 // value too for autofill, drag-and-drop, and a key split over several edits.
 type TextField = HTMLInputElement | HTMLTextAreaElement

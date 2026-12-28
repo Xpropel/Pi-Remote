@@ -9,7 +9,7 @@ import { useDeviceTimeZone } from "./useDeviceTimeZone"
 import { problemOf, rejectedWrite, TeamError, type TeamProblem, has, type CurrentProject, type History, type TaskStatus, type TeamClient } from "./api"
 import { Dialog, KeyField, Problem } from "./controls"
 import { DraftTag } from "./DraftStatus"
-import { sharedInput } from "./sharedInput"
+import { isImeKey, sharedInput } from "./sharedInput"
 import { draftLimitMessage, taskNames } from "./labels"
 import { MessageSearchDialog } from "./MessageSearchDialog"
 import { sourceWindow } from "./messageSearch"
@@ -850,7 +850,7 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
             }}
             onKeyDown={e => {
               if (!retry && !review && !uncertain && e.key === "Enter" && !e.shiftKey &&
-                !e.nativeEvent.isComposing && window.matchMedia("(pointer:fine)").matches) {
+                !isImeKey(e.nativeEvent) && window.matchMedia("(pointer:fine)").matches) {
                 e.preventDefault()
                 e.currentTarget.form?.requestSubmit()
               }

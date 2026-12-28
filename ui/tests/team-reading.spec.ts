@@ -108,6 +108,66 @@ test("closing search, returning to live messages, switching sessions and changin
   }
 })
 
+test("searching again reveals new hits even when both searches check the same number of messages", async ({ page }) => {
+  await button(page, "Search messages").click()
+  const input = page.getByRole("searchbox", { name: "Search messages" })
+  await input.fill("计划")
+  await input.press("Enter")
+  const hits = page.locator(".pt-search-hit")
+  await expect(hits.first()).toContainText("Release 计划 60")
+  await hits.last().scrollIntoViewIfNeeded()
+  await expect(hits.first()).not.toBeInViewport()
+  await page.evaluate(() => Reflect.get(window, "finishReply")("新增计划"))
+  await button(page, "Search again").click()
+  await expect(hits.first()).toContainText("新增计划")
+  await expect(hits.first()).toBeInViewport()
+  expect(await reads(page)).toEqual(["find 60", "find 61"])
+})
+
+test("confirming an IME candidate leaves the message as a draft until the next Enter", async ({ page }) => {
+  const input = page.getByRole("textbox", { name: "Message", exact: true })
+  await input.fill("明天发版")
+  const counts = await input.evaluate(el => {
+    let submitted = 0
+    el.closest("form")!.addEventListener("submit", event => {
+      event.preventDefault()
+      event.stopPropagation()
+      submitted++
+    })
+    const enter = (keyCode: number, isComposing: boolean) => {
+      el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode, isComposing, bubbles: true, cancelable: true }))
+      return submitted
+    }
+    return [enter(13, true), enter(229, false), enter(13, false)]
+  })
+  expect(counts).toEqual([0, 0, 1])
+  await input.press("Shift+Enter")
+  await expect(input).toHaveValue("明天发版\n")
+})
+
+test("IME Enter stays with the filter and does not start a message search", async ({ page }) => {
+  const confirm = (el: Element) => {
+    const native = el.dispatchEvent(new KeyboardEvent("keydown", {
+      key: "Enter", keyCode: 229, isComposing: false, bubbles: true, cancelable: true,
+    }))
+    // Simulate implicit submission before keyup. Synthetic keys have no browser default action.
+    el.closest("form")?.requestSubmit()
+    el.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", bubbles: true }))
+    return native
+  }
+  const sessions = page.getByRole("searchbox", { name: "Search sessions" })
+  await sessions.fill("计划")
+  expect(await sessions.evaluate(confirm)).toBe(true)
+  await button(page, "Search messages").click()
+  const input = page.getByRole("searchbox", { name: "Search messages" })
+  await input.fill("计划")
+  expect(await input.evaluate(confirm)).toBe(true)
+  expect(await reads(page)).toEqual([])
+  await input.press("Enter")
+  await expect(page.locator(".pt-search-hit").first()).toBeVisible()
+  expect(await reads(page)).toEqual(["find 60"])
+})
+
 test("the keyboard returns to the opener or the reading area when a control disappears", async ({ page }) => {
   const trigger = button(page, "Search messages")
   const list = page.getByRole("region", { name: "Conversation" })
@@ -129,6 +189,18 @@ test("the keyboard returns to the opener or the reading area when a control disa
 
 test.describe("turning a phone sideways", () => {
   test.use({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
+  test("paging in either direction reveals the first hit inside the scrollable dialog", async ({ page }) => {
+    await page.setViewportSize({ width: 600, height: 320 })
+    await find(page)
+    const first = page.locator(".pt-search-hit").first()
+    await expect(first).toContainText("Release 计划 36")
+    await expect(first).toBeInViewport()
+    await button(page, "Newer").tap()
+    await expect(first).toContainText("Release 计划 60")
+    await expect(first).toBeInViewport()
+    expect(await reads(page)).toEqual(["find 60", "find 36"])
+  })
+
   test("the source and the selected search result stay clear of sticky controls", async ({ page }) => {
     await find(page)
     const hit = page.getByRole("button", { name: /Release 计划 20/ })

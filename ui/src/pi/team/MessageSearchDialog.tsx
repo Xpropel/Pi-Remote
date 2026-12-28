@@ -5,7 +5,7 @@ import { problemOf, TeamError, type History, type TeamClient, type TeamProblem }
 import { Dialog, Problem } from "./controls"
 import { limits, searchTerm, type MessageMatch } from "./generated/models"
 import { findMessages, type SearchBatch, type SearchPosition } from "./messageSearch"
-import { sharedInput } from "./sharedInput"
+import { isImeKey, sharedInput } from "./sharedInput"
 
 // Preserve the first page because repeating a cursorless search would
 // include later commits. Keep one recent page for instant Back and only
@@ -31,6 +31,12 @@ export function MessageSearchDialog({ visible, client, threadId, projectId, proj
   const request = useRef<AbortController>(null)
   const hint = useId()
   const page = history?.page
+  useLayoutEffect(() => {
+    // A fresh search can check the same number of rows. Reveal its first
+    // hit in either the list or the landscape dialog. Returning from a
+    // message keeps the same page and restores the selected hit below.
+    results.current?.firstElementChild?.scrollIntoView({ block: "nearest" })
+  }, [page])
   useEffect(() => {
     if (!visible) return
     const list = results.current
@@ -130,7 +136,7 @@ export function MessageSearchDialog({ visible, client, threadId, projectId, proj
             onCompositionStart={() => { composing.current = true }}
             onCompositionEnd={() => { composing.current = false }}
             onKeyDown={event => {
-              confirming.current = event.key === "Enter" && (composing.current || event.nativeEvent.isComposing)
+              confirming.current = event.key === "Enter" && (composing.current || isImeKey(event.nativeEvent))
             }}
             onKeyUp={() => { confirming.current = false }}
             onBlur={() => { composing.current = false; confirming.current = false }}
@@ -158,7 +164,7 @@ export function MessageSearchDialog({ visible, client, threadId, projectId, proj
       {page && (
         <>
           {page.items.length ? (
-            <div ref={results} className="pt-card pt-scroll pt-find-results" key={page.checked}>
+            <div ref={results} className="pt-card pt-scroll pt-find-results">
               {page.items.map(hit => (
                 <button type="button" className="pt-item pt-search-hit" key={hit.seq} title={t("Open message")}
                   aria-current={place?.seq === hit.seq ? true : undefined}
