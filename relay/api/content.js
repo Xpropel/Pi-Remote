@@ -1,5 +1,5 @@
 "use strict";
-const { contentPage } = require("./contract.mjs");
+const { contentPage, FILE_READ_MS } = require("./contract.mjs");
 const { ReadFailure } = require("./replies");
 const { limits } = require("../protocol.json");
 const { visibleSessions, pageStart } = require("../sessionPages");
@@ -104,7 +104,7 @@ function searchContent(scope, socket, params, reader) {
       return reader.reply(accept({ results: [], scannedFiles: 0, skippedFiles: 0, partialFiles: 0 }));
     }
     host.request({
-      device, type: "content_search", result: "content_result", cancel: "content_cancel", timeout: 12000,
+      device, type: "content_search", result: "content_result", cancel: "content_cancel", timeout: FILE_READ_MS.search,
       params: { files: files.map(({ id, fileRevision, clearedAt }) => ({ id, fileRevision, clearedAt })), limit, query: params.query },
     }, reader, accept);
   }

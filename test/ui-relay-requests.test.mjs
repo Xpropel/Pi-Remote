@@ -255,6 +255,54 @@ test("deadlines include throttled time and cancel unfinished host scans exactly 
   assert.equal(client.size, 0)
 })
 
+for (const [op, args, result, hostWait] of [
+  ["sessions.searchContent", { query: "report" }, {
+    revision: A, totalFiles: 1, scannedFiles: 1, partialFiles: 0, skippedFiles: 0,
+    nextCursor: null, truncated: false, results: [],
+  }, 12_000],
+  ["sessions.export", { sessionId: "report", fileRevision: "r1", clearedAt: 0 }, {
+    sessionId: "report", fileRevision: "r1", format: "text", bytes: 2, chars: 2, text: "ok",
+  }, 20_000],
+]) {
+  test(op + " leaves time for the relay file inspection before the computer's reply", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    const { ws, query, client, reply } = transport()
+    const input = { deviceId: "d", accessRevision, ...args }
+    const read = query(op, input)
+    const completion = read.then(value => value, error => error.code)
+    const request = ws.sent[0]
+    // Both consecutive stages are within their own deadlines.
+    t.mock.timers.tick(9_500)
+    t.mock.timers.tick(hostWait - 5_000)
+    assert.equal(ws.sent.length, 1, "the viewer must not cancel a valid reply")
+    const response = { deviceId: "d", ...result }
+    reply(request, response)
+    assert.deepEqual(await completion, response)
+    assert.equal(client.size, 0)
+    t.mock.timers.tick(15_000)
+    assert.equal(ws.sent.length, 1)
+  })
+
+  test(op + " withdraws a stalled read exactly once with and without a relay inspection", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    const { ws, query, client } = transport()
+    for (const inspected of [true, false]) {
+      const extra = op === "sessions.export" ? { binding: accessRevision } : { query: { enc: 1, ct: "fixture" } }
+      const input = { deviceId: "d", accessRevision, ...args, ...(!inspected && extra) }
+      const stalled = rejected(query(op, input), "timeout")
+      const request = ws.sent.at(-1)
+      assert.equal(request.type, "query")
+      t.mock.timers.tick(hostWait + 2_000 + (inspected ? 10_000 : 0) - 1)
+      assert.equal(ws.sent.at(-1), request)
+      t.mock.timers.tick(1)
+      await stalled
+      assert.deepEqual(ws.sent.at(-1), { type: "cancel", op, id: request.id })
+      assert.equal(client.size, 0)
+    }
+    assert.equal(ws.sent.length, 4)
+  })
+}
+
 test("bounded background slots leave foreground room and queued readers promote and cancel independently", async () => {
   const { query, ws, client, reply } = transport()
   const tasks = ["a","b","c","d"].map(deviceId => query("sessions.check", { accessRevision, deviceId, ids: ["x"] }, { background: true }))

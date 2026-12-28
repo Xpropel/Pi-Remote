@@ -73,6 +73,10 @@ function object                  (fields   , extensions = false) {
 }
 
 export const DATA_PROTOCOL = 5
+// A plaintext search or export may need two consecutive reads. The
+// relay finishes inspecting its local history before it starts the host
+// request. A viewer's single deadline must allow for both stages.
+export const FILE_READ_MS = { inspection: 10_000, search: 12_000, export: 20_000 }
 export const DATA_LIMITS = {
   roomCommandBytes: 8388608, roomCommandCtMax: 11534336, livePreviewCtMax: 262144,
   messageDeliveryCtMax: 2048, messageDeliveryBytes: 1024,

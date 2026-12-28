@@ -1,7 +1,7 @@
 "use strict";
 
 const { inspectPage, mayRead } = require("../store/searchPrivacy");
-const { limits } = require("../protocol.json");
+const { FILE_READ_MS } = require("./contract.mjs");
 const { ReadFailure } = require("./replies");
 
 // Probes retain only file identity and scan state. Sharing a probe must
@@ -20,7 +20,7 @@ function inspect(scope, device, reader, key, rows, submit) {
     if (state.active >= MAX_ACTIVE) throw new ReadFailure("busy", 250);
     const controller = new AbortController();
     const readers = new Set();
-    const timer = setTimeout(() => { controller.abort(); complete("timeout"); }, limits.sessionPreviewWaitMs);
+    const timer = setTimeout(() => { controller.abort(); complete("timeout"); }, FILE_READ_MS.inspection);
     timer.unref?.();
     batch = { controller, readers, timer };
     state.jobs.set(id, batch);

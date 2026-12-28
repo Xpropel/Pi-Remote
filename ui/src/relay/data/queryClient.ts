@@ -10,7 +10,7 @@ import { MutationClient, type AuthorizeOperation } from "./mutationClient.ts"
 import { ControllerFeed } from "./controllerFeed.ts"
 import { ComputerUsage } from "./computerUsage.ts"
 import { PreviewStream, type WatchPreview } from "./previewStream.ts"
-import { isQueryFrame, isResultFrame, type QueryMap, type QueryOp, type QueryFrame } from "./contract.generated.ts"
+import { FILE_READ_MS, isQueryFrame, isResultFrame, type QueryMap, type QueryOp, type QueryFrame } from "./contract.generated.ts"
 
 const READS = ["pairings.lookup", "viewers.list", "sessions.get", "sessions.export", "sessions.list", "sessions.search", "sessions.searchContent", "sessions.check", "usage.get", "roster.get", "profile.read",
   "mcp.servers", "models.providers", "models.list", "models.discover", "schedules.list", "schedules.text"] as const satisfies readonly QueryOp[]
@@ -35,13 +35,29 @@ type Job = {
 const MAX_ACTIVE = 4
 const MAX_BACKGROUND = 2
 const MAX_CONTENT = 2
-const CONTENT_TIMEOUT_MS = 14_000
-const EXPORT_TIMEOUT_MS = 22_000
+const FILE_REPLY_MARGIN_MS = 2_000
 const MODEL_TIMEOUT_MS = 12_000
 const DISCOVERY_TIMEOUT_MS = 18_000
 const MAX_JOBS = 128
 const MAX_RETRIES = 2
 const REFILL_MARGIN_MS = 25
+
+function readTimeout({ op, params }: Job) {
+  switch (op) {
+    case "usage.get": return USAGE_VIEWER_TIMEOUT_MS
+    case "sessions.searchContent": {
+      const inspect = "query" in params && typeof params.query === "string"
+      return FILE_READ_MS.search + FILE_REPLY_MARGIN_MS + (inspect ? FILE_READ_MS.inspection : 0)
+    }
+    case "sessions.export":
+      return FILE_READ_MS.export + FILE_REPLY_MARGIN_MS + ("binding" in params ? 0 : FILE_READ_MS.inspection)
+    case "models.discover": return DISCOVERY_TIMEOUT_MS
+    case "models.list":
+    case "models.providers":
+    case "mcp.servers": return MODEL_TIMEOUT_MS
+    default: return GET_SESSIONS_TIMEOUT_MS
+  }
+}
 
 function offline() { return new RelayError("offline", t("Connection disconnected")) }
 export function invalidData() { return new RelayError("invalid_response", t("Incomplete server response. Please try again.")) }
@@ -167,9 +183,7 @@ export class QueryClient {
     job.timer = setTimeout(() => {
       this.withdraw(job)
       job.readers.reject(new RelayError("timeout", COPY.requestTimeout))
-    }, op === "usage.get" ? USAGE_VIEWER_TIMEOUT_MS : op === "sessions.searchContent" ? CONTENT_TIMEOUT_MS :
-      op === "sessions.export" ? EXPORT_TIMEOUT_MS : op === "models.discover" ? DISCOVERY_TIMEOUT_MS :
-      op === "models.list" || op === "models.providers" || op === "mcp.servers" ? MODEL_TIMEOUT_MS : GET_SESSIONS_TIMEOUT_MS)
+    }, readTimeout(job))
     const result = job.readers.join(signal)
     this.pump()
     return result as Promise<Data<O>>

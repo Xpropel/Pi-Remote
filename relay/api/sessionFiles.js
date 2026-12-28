@@ -1,5 +1,5 @@
 "use strict";
-const { isSessionFileData, isSessionFileFrame, isRoomSwitch } = require("./contract.mjs");
+const { FILE_READ_MS, isSessionFileData, isSessionFileFrame, isRoomSwitch } = require("./contract.mjs");
 const { ReadFailure } = require("./replies");
 const { contentGrant } = require("./settings");
 const { validCiphertext } = require("../protectedPayload");
@@ -76,7 +76,7 @@ function exportSession(scope, socket, { op, params }, reader) {
     authorize(checks);
     host.request({
       device, params: args, type: "session_file", result: "session_file_result",
-      cancel: "session_file_cancel", timeout: 20000, check: isSessionFileFrame,
+      cancel: "session_file_cancel", timeout: FILE_READ_MS.export, check: isSessionFileFrame,
     }, reader, data => {
       if (!sameReply(op, params, data) || data.fileRevision !== params.fileRevision || data.format !== args.format) return null;
       authorize(checks);
