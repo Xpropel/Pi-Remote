@@ -6,7 +6,8 @@ interface Props {
   scope?: string
   beforeAppend?: () => void
   children: ReactNode
-  onRead: (value: true) => void
+  /** Omit when the surrounding transcript already watches selections. */
+  onRead?: (value: true) => void
 }
 
 type SelectionPin = {
@@ -99,12 +100,12 @@ export class LiveReplyBody extends Component<Props, Record<string, never>, Selec
     const selection = root?.ownerDocument.getSelection()
     if (!root || !selection || selection.isCollapsed || !root.contains(selection.anchorNode)) return
     root.ownerDocument.removeEventListener("selectionchange", this.remember)
-    this.props.onRead(true)
+    this.props.onRead?.(true)
   }
 
   private watch(live?: boolean) {
     const doc = this.node.current?.ownerDocument
-    if (live) doc?.addEventListener("selectionchange", this.remember)
+    if (live && this.props.onRead) doc?.addEventListener("selectionchange", this.remember)
     else doc?.removeEventListener("selectionchange", this.remember)
   }
 
@@ -132,7 +133,9 @@ export class LiveReplyBody extends Component<Props, Record<string, never>, Selec
   }
 
   componentDidUpdate(previous: Props, _state: Record<string, never>, pin?: SelectionPin | null) {
-    if (previous.item.live !== this.props.item.live) this.watch(this.props.item.live)
+    if (previous.item.live !== this.props.item.live || !!previous.onRead !== !!this.props.onRead) {
+      this.watch(this.props.item.live)
+    }
     if (pin && this.node.current) restore(this.node.current, pin)
   }
 

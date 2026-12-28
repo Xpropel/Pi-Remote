@@ -37,9 +37,12 @@ const messages: History["messages"] = Array.from({ length: 60 }, (_, index) => {
     body: user ? "Question " + seq : (seq === 20 ? long : paragraph) + "Release 计划 " + seq + "\n\n" + paragraph,
   }
 })
+// Successive previews must identify distinct tasks, including when the next
+// one starts before the reader has cleared the previous preview.
+const liveTask = () => "live-" + (messages.length + 1)
 const history = (id: string, projectId: string, end: number): History => ({
   thread: { id, projectId, title: "Team" },
-  running: messages.at(-1)?.taskId === "live" ? null : channel.preview.get()?.id ?? null, more: end > 40,
+  running: id === "plans" && channel.preview.get()?.id === liveTask() ? liveTask() : null, more: end > 40,
   messages: id === "plans" ? messages.slice(Math.max(0, end - 40), end) : [],
 })
 const client = {
@@ -99,13 +102,15 @@ export function Reader() {
         }
       },
       finishReply: (body: string) => {
-        messages.push({ ...messages[1], seq: messages.length + 1, taskId: "live", body })
+        messages.push({ ...messages[1], seq: messages.length + 1, taskId: liveTask(), body })
         publish(n => n + 1)
       },
       appendReply: (text: string) => {
         const preview = channel.preview
-        const offset = preview.get()?.bytes ?? 0
-        preview.append("Studio", "plans", { taskId: "live", text, offset }, false)
+        const taskId = liveTask()
+        const prior = preview.get()
+        const offset = prior?.id === taskId ? prior.bytes : 0
+        preview.append("Studio", "plans", { taskId, text, offset }, false)
         if (!offset) publish(n => n + 1)
       },
     })

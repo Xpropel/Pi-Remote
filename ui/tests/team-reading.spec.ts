@@ -15,7 +15,7 @@ test.beforeAll(async () => {
     resolve: { alias: { "@": resolve(root, "src") } },
     build: { write: false, minify: false, target: "esnext", rolldownOptions: {
       input: resolve(root, "tests/team-reading.fixture.tsx"),
-      // No code fences in this fixture. Skip the lazy syntax grammars.
+      // Plain text and built-in grammars need no lazy Shiki downloads.
       external: ["shiki"],
       output: { entryFileNames: "main.js", assetFileNames: "[name][extname]" },
     } },
@@ -127,6 +127,65 @@ for (const width of [320, 1366]) test.describe("Reading at " + width, () => {
     await append(page, "More details. ".repeat(120) + "\n\nTail after resuming")
     await expect(list.getByText("Tail after resuming", { exact: true })).toBeInViewport()
     expect(await reads(page)).toEqual(["find 60", "open 60"])
+  })
+
+  test("reading expanded live code survives further rows, the closing fence and the final answer", async ({ page }) => {
+    const rows = Array.from({ length: 128 }, (_, i) => "Release notes  " + "Review " + i + " 交付 🚀 " + "value ".repeat(26) + "end")
+    const code = rows.join("\n")
+    const start = "Example\n\n~~~text\n" + code
+    const added = "\nExtra code line"
+    const end = "\n~~~\n\nFinished review"
+    const pane = page.locator('[data-pi-part="code-block"]')
+    const content = pane.locator("code")
+    // Observe the text passed to Copy without touching the system clipboard.
+    await page.evaluate(() => Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: async (text: string) => { Reflect.set(window, "copied", text) } },
+    }))
+    const copied = (expected: string) => page.evaluate(text => Reflect.get(window, "copied") === text, expected)
+    await append(page, start)
+    await expect(content).toHaveText(rows.slice(0, 13).join("\n"))
+    await button(page, "Copy code").click()
+    await expect.poll(() => copied(code)).toBe(true)
+    await button(page, "Expand code").click()
+    await expect(content).toContainText("Review 127")
+    await content.evaluate(el => {
+      const text = el.firstChild as Text
+      const start = text.data.indexOf("Review 67")
+      const selection = getSelection()!
+      selection.setBaseAndExtent(text, start + "Review 67".length, text, start)
+      el.parentElement!.scrollLeft = 110
+      const list = el.closest(".pt-transcript")!
+      list.scrollTop += selection.getRangeAt(0).getBoundingClientRect().top - list.getBoundingClientRect().top - 90
+    })
+    const read = () => content.evaluate(el => {
+      const selection = getSelection()!
+      const rect = selection.rangeCount ? selection.getRangeAt(0).getBoundingClientRect() : null
+      return { text: selection.toString(), backwards: selection.anchorOffset > selection.focusOffset,
+        left: el.parentElement!.scrollLeft, y: rect?.y, visible: !!rect && el.contains(document.elementFromPoint(rect.x + 4, rect.y + 5)) }
+    })
+    await frames(page)
+    const selected = await read()
+    expect(selected).toMatchObject({ text: "Review 67", backwards: true, left: 110, visible: true })
+    const stillReading = async () => {
+      const current = await read()
+      expect(current).toMatchObject({ text: "Review 67", backwards: true, left: 110, visible: true })
+      expect(Math.abs(current.y! - selected.y!)).toBeLessThan(3)
+    }
+    await append(page, added)
+    await expect(content).toContainText("Extra code line")
+    await stillReading()
+    if (phone) {
+      await append(page, end)
+      await expect(page.locator(".pt-transcript")).toContainText("Finished review")
+      await stillReading()
+    }
+    // A result can also arrive directly, before the last preview fragment.
+    await page.evaluate(body => Reflect.get(window, "finishReply")(body), start + added + end + " · Final")
+    await expect(page.locator(".pt-transcript")).toContainText("Finished review · Final")
+    await expect(button(page, "Collapse code")).toBeVisible()
+    await stillReading()
+    await button(page, "Copy code").click()
+    await expect.poll(() => copied(code + added)).toBe(true)
   })
 
   test("usage keeps chosen UTC days across periods and respects explicit collapse", async ({ page }) => {
@@ -738,6 +797,80 @@ test.describe("streaming and reopening team reports", () => {
     const code = page.locator('.pt-transcript [data-pi-part="code-block"] code')
     expect(await code.textContent()).toBe(body)
     await expect(page.locator(".pt-transcript table")).toHaveCount(0)
+  })
+
+  test("code choices stay with their fence and task as older and newer messages arrive", async ({ page }) => {
+    const section = (name: string) => "~~~text\n" + Array.from({ length: 32 }, (_, i) => name + " " + i).join("\n")
+    const initial = section("First") + "\n~~~\n\nAnother example\n\n" + section("Second")
+    await append(page, initial)
+    const panes = page.locator('[data-pi-part="code-block"]')
+    const first = panes.nth(0), second = panes.nth(1)
+    await first.getByRole("button", { name: "Expand code" }).tap()
+    await first.getByRole("button", { name: "Collapse code" }).tap()
+    await second.getByRole("button", { name: "Expand code" }).tap()
+    await page.evaluate(body => Reflect.get(window, "finishReply")(body), initial + "\n~~~\n\nDone")
+    await expect(page.locator(".pt-transcript")).toContainText("Done")
+    await expect(first).not.toContainText("First 31")
+    await expect(second).toContainText("Second 31")
+    await button(page, "Earlier messages").tap()
+    await expect(page.locator('.pt-thread article[data-team-message="1"]')).toHaveCount(1)
+    await append(page, initial)
+    await expect(panes).toHaveCount(4)
+    await expect(second).toContainText("Second 31")
+    await expect(panes.last()).not.toContainText("Second 31")
+    const previous = second.locator("code")
+    await previous.evaluate(el => {
+      const text = el.firstChild as Text
+      getSelection()!.setBaseAndExtent(text, 0, text, 8)
+    })
+    await append(page, "\n~~~\n\nNext answer")
+    await expect(page.locator(".pt-transcript")).toContainText("Next answer")
+    expect(await previous.evaluate(el => {
+      const selection = getSelection()!
+      return el.contains(selection.anchorNode) && selection.toString() === "Second 0"
+    })).toBe(true)
+    const draft = page.getByRole("textbox", { name: "Message", exact: true })
+    await draft.fill("Keep this draft")
+    await draft.evaluate(el => (el as HTMLTextAreaElement).setSelectionRange(5, 9))
+    await append(page, " continues")
+    await expect(page.locator(".pt-transcript")).toContainText("Next answer continues")
+    await expect(draft).toBeFocused()
+    expect(await draft.evaluate((el: HTMLTextAreaElement) => [el.selectionStart, el.selectionEnd])).toEqual([5, 9])
+    await button(page, "List").tap()
+    await button(page, "Project notes").tap()
+    await expect(panes).toHaveCount(0)
+    await button(page, "List").tap()
+    await button(page, "发布计划").tap()
+    await expect(panes).toHaveCount(4)
+    await expect(button(page, "Expand code")).toHaveCount(4)
+  })
+
+  test("selecting short live code pauses following without reselecting a corrected answer", async ({ page }) => {
+    const initial = "~~~text\nWritten answer\nReady for review"
+    await append(page, initial)
+    const code = page.locator(".pt-transcript code")
+    await expect(code).toContainText("Ready")
+    const select = () => code.evaluate(el => {
+      const text = el.firstChild as Text
+      const offset = text.data.indexOf("Ready")
+      getSelection()!.setBaseAndExtent(text, offset, text, offset + 5)
+    })
+    const latest = button(page, "Jump to latest")
+    await select()
+    await expect(latest).toBeVisible()
+    await latest.tap()
+    await expect(latest).toHaveCount(0)
+    await select()
+    await expect(latest).toBeVisible()
+    const top = (await code.boundingBox())!.y
+    await append(page, "\n~~~\n\n" + "More detail. ".repeat(220))
+    await expect(page.locator(".pt-transcript")).toContainText("More detail.")
+    await frames(page)
+    expect(await page.evaluate(() => getSelection()?.toString())).toBe("Ready")
+    expect(Math.abs((await code.boundingBox())!.y - top)).toBeLessThan(3)
+    await page.evaluate(() => Reflect.get(window, "finishReply")("~~~text\nWritten answer\nFixed for review\n~~~"))
+    await expect(code).toContainText("Fixed")
+    expect(await page.evaluate(() => getSelection()?.toString())).toBe("")
   })
 
   test("offscreen reports stay searchable, preserve selection and keep page boundaries while scrolling", async ({ page }) => {

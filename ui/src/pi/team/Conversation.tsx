@@ -2,6 +2,8 @@ import { Component, memo, useCallback, useEffect, useId, useLayoutEffect, useRef
 import { ArrowDownToLine, ArrowUp, Clock3, List, Maximize2, Minimize2, Search, Trash2 } from "lucide-react"
 import { PiUserTurn } from "@/components/pi/conversation/PiTurnParts"
 import { PiReply } from "@/components/pi/conversation/PiReply"
+import { FileRefOriginContext } from "@/components/pi/conversation/actions"
+import { LiveReplyBody } from "@/components/pi/conversation/LiveReplyBody"
 import { t } from "@/i18n/index"
 import { hasTeamCredential, historyStates, prompt, type MessageMatch } from "./generated/models"
 import { localScheduleTimes, toLocalInputValue, utcOffset } from "@/relay/schedule"
@@ -149,6 +151,24 @@ const UserMessage = memo(function UserMessage({ item }: { item: Msg }) {
 
 const empty = () => undefined
 
+// Each team task has one answer. Keep the same origin while a live code
+// fence becomes Markdown so its disclosure and horizontal position survive.
+const PreviewBody = memo(function PreviewBody({ taskId, text, live }: {
+  taskId: string; text: string; live: boolean
+}) {
+  const [origin] = useState(() => ({ itemKey: taskId, blockIndex: 0 }))
+  return (
+    <FileRefOriginContext.Provider value={origin}>
+      {/* PiReply stays mounted. Transcript handles each selection, including
+          one made after jumping back to the latest message. */}
+      <LiveReplyBody scope={taskId}
+        item={{ kind: "assistant", key: taskId, live, blocks: [{ kind: "text", text }] }}>
+        <PiReply text={text} streaming={live} scrollRoot=".pt-transcript" />
+      </LiveReplyBody>
+    </FileRefOriginContext.Provider>
+  )
+})
+
 // Keep the same task's React subtree when a preview becomes a committed
 // answer. Only the live article subscribes, and at most once per paint.
 const Reply = memo(function Reply({ taskId, item, preview, disconnected, stick, earlier, beforeAppend }: {
@@ -157,7 +177,7 @@ const Reply = memo(function Reply({ taskId, item, preview, disconnected, stick, 
 }) {
   // Decide only on mount. A visible preview must not turn back into
   // unformatted source as it commits or moves up the conversation.
-  const [defer] = useState(() => !!earlier && !!item && canDeferReply(item.body))
+  const [mode] = useState(() => !item ? "preview" : earlier && canDeferReply(item.body) ? "defer" : "ready")
   const subscribe = useCallback((notify: () => void) => {
     if (item) return empty
     let frame: number | undefined
@@ -181,8 +201,9 @@ const Reply = memo(function Reply({ taskId, item, preview, disconnected, stick, 
     <article data-sender="assistant" data-team-message={item?.seq} data-reconnecting={disconnected || undefined}>
       {item ? <small><bdi>{item.author}</bdi> · {new Date(item.created).toLocaleString()}</small>
         : <small>Pi · {disconnected ? t("Reconnecting…") : t("Running")}</small>}
-      {defer ? <HistoryReply text={text} />
-        : <PiReply text={text} streaming={!item} scrollRoot=".pt-transcript" />}
+      {mode === "preview" ? <PreviewBody taskId={taskId} text={text} live={!item} />
+        : mode === "defer" ? <HistoryReply text={text} />
+          : <PiReply text={text} streaming={false} scrollRoot=".pt-transcript" />}
       {item?.stopReason === "length" && <small role="status">{t("Length limit reached; reply was truncated")}</small>}
     </article>
   )
@@ -346,8 +367,14 @@ function Transcript({ client, path, data, channel, readError, header, projectRev
     const selected = () => {
       release()
       const selection = document.getSelection()
-      if (!selection?.rangeCount || selection.isCollapsed || selection.anchorNode !== selection.focusNode ||
-        !viewport.contains(selection.anchorNode) || !selection.anchorNode?.parentElement?.closest(".pi-reply-source")) return
+      if (!selection?.rangeCount || selection.isCollapsed || !viewport.contains(selection.anchorNode)) return
+      const node = selection.anchorNode
+      const element = node instanceof Element ? node : node?.parentElement
+      if (follow.current) {
+        const live = element?.closest('article[data-sender="assistant"]:not([data-team-message])')
+        if (live?.contains(selection.focusNode)) pause()
+      }
+      if (node !== selection.focusNode || !element?.closest(".pi-reply-source")) return
       hit = selection.getRangeAt(0)
       anchor.current = null
       pause()
@@ -536,7 +563,7 @@ function Transcript({ client, path, data, channel, readError, header, projectRev
           <ArrowDownToLine size={19} /><span>{t("Jump to latest")}</span>
         </button>
       ), () => search("dialog"))}
-      <div ref={list} className="pt-scroll pt-transcript" role="region" aria-label={t("Conversation")} tabIndex={0} onScroll={event => {
+      <div ref={list} className="pt-scroll pt-transcript" data-pi-scroller="" role="region" aria-label={t("Conversation")} tabIndex={0} onScroll={event => {
         const el = event.currentTarget
         const pin = anchor.current
         if (pin?.scroll !== undefined && Math.abs(el.scrollTop - pin.scroll) > 2) align()
