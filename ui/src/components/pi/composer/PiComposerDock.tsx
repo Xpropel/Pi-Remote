@@ -43,6 +43,7 @@ export interface PiComposerDockProps extends Omit<ComponentProps<"div">, "childr
   statusTrailing?: ReactNode
   /** Trailing button in the input control row (e.g. voice dictation, optional) */
   voiceSlot?: ReactNode
+  voiceLanguage?: string
   /** Top floating status bar during recording / speech recognition (optional; zero DOM overhead when omitted) */
   voiceBanner?: ReactNode
   /** Model picker / + open state (controlled when interactive, paired with onModelOpenChange / onPlusOpenChange) */
@@ -174,6 +175,7 @@ export function PiComposerDock({
   caret,
   statusTrailing,
   voiceSlot,
+  voiceLanguage,
   voiceBanner,
   modelOpen,
   plusOpen,
@@ -299,6 +301,7 @@ export function PiComposerDock({
           plusOpen={plusOpen}
           blockedBy={blockedBy}
           voiceSlot={voiceSlot}
+          voiceLanguage={voiceLanguage}
           topNote={topNote}
           static={isStatic}
           onDraftChange={onDraftChange}

@@ -204,6 +204,7 @@ export interface PiFollowUpComposerProps extends Omit<ComponentProps<"div">, "ch
   modelSlot?: ReactNode
   /** Trailing helper button such as dictation (P4 interactive; zero DOM change when omitted) */
   voiceSlot?: ReactNode
+  voiceLanguage?: string
   /** v1.2 (D-08): answerable approval card waiting for response (see PiComposerDock.blockedBy) */
   blockedBy?: "approval" | null
   /** v1.2 (D-02): reason shown when keyboard is open; placed on the first line of the upper layer (13px, secondary, single-line truncate, above mention chips) */
@@ -288,6 +289,7 @@ export function PiFollowUpComposer({
   plusOpen,
   modelSlot,
   voiceSlot,
+  voiceLanguage,
   blockedBy,
   topNote,
   static: staticProp,
@@ -564,6 +566,7 @@ export function PiFollowUpComposer({
     setVoiceError("")
     hapticImpact("light")
     const session = startVoiceRecognition({
+      lang: voiceLanguage,
       onInterim: (interim) => setVoiceInterim(interim),
       onLevel: (level) => setVoiceLevel(Math.max(0, Math.min(1, level))),
       onError: (code) => showVoiceError(code),

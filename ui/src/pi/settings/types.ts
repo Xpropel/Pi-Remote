@@ -12,6 +12,7 @@
  */
 import type { PiContainerProps } from "@/pi/containers/types"
 import { t } from "../../i18n/index.ts"
+import { LANGUAGE_LABELS, SUPPORTED_LANGUAGES } from "../../i18n/locale.ts"
 
 /* ------------------------------------------------------------------ */
 /* Page IA                                                             */
@@ -155,8 +156,12 @@ export const SETTINGS_NEW_SESSION_MODES = ["agent", "ask"] as const
 export type SettingsNewSessionMode = (typeof SETTINGS_NEW_SESSION_MODES)[number]
 
 /** Interface languages; values are stable persisted preference IDs. */
-export const SETTINGS_LANGUAGES = ["en", "zh-CN", "ja", "ko", "es", "fr"] as const
+export const SETTINGS_LANGUAGES = SUPPORTED_LANGUAGES
 export type SettingsLanguage = (typeof SETTINGS_LANGUAGES)[number]
+export const DICTATION_LANGUAGES = ["auto", ...SETTINGS_LANGUAGES] as const
+export const DICTATION_OPTIONS = DICTATION_LANGUAGES.map(value => ({
+  value, label: value === "auto" ? t("System default") : LANGUAGE_LABELS[value],
+}))
 
 export const SETTINGS_SEND_KEYS = ["enter", "ctrl-enter"] as const
 export type SettingsSendKey = (typeof SETTINGS_SEND_KEYS)[number]
@@ -298,6 +303,7 @@ export interface SettingsPrefs {
   autoArchive: SettingsAutoArchive
   micDevice: string
   speechToText: boolean
+  dictationLanguage: (typeof DICTATION_LANGUAGES)[number]
   dictationShortcut: string
   newSessionMode: SettingsNewSessionMode
   newSessionAutoTitle: boolean

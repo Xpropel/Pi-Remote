@@ -20,6 +20,7 @@ import { switchDisplayStateOf } from "@/pi/model/switchSync"
 import type { PiApprovalGateTier } from "@/pi/model/prefs"
 import { useSettings } from "../../useSettings.ts"
 import { SettingsShortcutCapture } from "../../ui.tsx"
+import { DICTATION_OPTIONS } from "../../types.ts"
 import type { SettingsDeliveryMode, SettingsSendKey, SettingsStartView } from "../../types.ts"
 import {
   autoResizeImagesPatch,
@@ -325,6 +326,12 @@ export function GeneralPage() {
           title={t("Speech-to-text")}
           checked={prefs.speechToText}
           onChange={(checked) => act.setPref("speechToText", checked)}
+        />
+        <MobileSelect
+          label={t("Dictation language")}
+          value={prefs.dictationLanguage}
+          options={DICTATION_OPTIONS}
+          onChange={value => act.setPref("dictationLanguage", value)}
         />
         {!native && (
           <MobileRow title={t("Dictation shortcut")}>

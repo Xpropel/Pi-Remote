@@ -31,6 +31,7 @@ import { useNow } from "@/pi/hooks/useNow"
 import { usePiSettingsPrefs } from "@/pi/hooks/usePiSettingsPrefs"
 import { useVoiceDictation } from "@/pi/hooks/useVoiceDictation"
 import { isAndroidNative } from "@/platform/android"
+import { resolveSpeechLocale } from "@/platform/voice"
 import { hapticImpact, hapticSelection, hapticWarning } from "@/platform/haptics"
 import { useSettingsEffectiveBool } from "@/pi/settings/pages/settingsWriteHooks"
 import { rememberMobileSettingsPage, rememberSettingsPage } from "@/pi/settings/rememberPage"
@@ -1017,6 +1018,9 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
   }
 
   const settingsPrefs = usePiSettingsPrefs({ storage: isStatic ? null : undefined })
+  // Use the same recognition language for the native mic, keyboard
+  // shortcut and relay. Display language changes must not switch it.
+  const voiceLanguage = useMemo(() => resolveSpeechLocale(settingsPrefs.dictationLanguage), [settingsPrefs.dictationLanguage])
   const dictationAllowed = !isStatic && !!roomId && settingsPrefs.speechToText && ui.blockedBy !== "approval" && state !== "S7"
   const dictation = useVoiceDictation({
     roomId,
@@ -1025,7 +1029,7 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
     draft,
     onDraftChange: relay.setDraft,
     shortcut: settingsPrefs.dictationShortcut,
-    language: settingsPrefs.language,
+    language: voiceLanguage,
     disabled: !roomId || ui.blockedBy === "approval" || state === "S7",
     overlayBlocked: !!ui.menu || !!ui.sheet || !!ui.dialog || ui.paletteOpen || ui.search !== null,
     relayUrl: relay.transportUrl ?? relay.relayUrl,
@@ -1234,6 +1238,7 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
         status={status}
         statusTrailing={phone ? undefined : extras?.statusTrailing}
         voiceBanner={relayVoiceBanner}
+        voiceLanguage={voiceLanguage}
         voiceSlot={
           !dictationAllowed ? (
             false

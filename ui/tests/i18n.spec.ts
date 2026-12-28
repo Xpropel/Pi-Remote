@@ -205,3 +205,44 @@ test("phone language menu tolerates a pending scroll and dismisses when its trig
   ])
   await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN")
 })
+
+test.describe("Independent dictation and interface languages", () => {
+  test.use({ locale: "zh-CN" })
+  for (const layout of ["desktop", "phone"] as const) {
+    test(layout + " keeps the selected recognition language through an interface switch", async ({ page }) => {
+      await page.setViewportSize(layout === "phone" ? { width: 390, height: 844 } : { width: 1440, height: 960 })
+      await relayFixture(page)
+      await page.goto("/")
+      await page.getByLabel("Viewer token", { exact: true }).fill("synthetic")
+      await page.getByRole("button", { name: "Connect", exact: true }).click()
+      await openSettings(page, layout)
+      await page.evaluate(() => Reflect.set(window, "samePage", true))
+      const label = "Dictation language"
+      if (layout === "desktop") {
+        const picker = page.getByRole("combobox", { name: label })
+        await expect(picker).toHaveValue("auto")
+        await picker.selectOption("ja")
+        await expect(picker).toHaveValue("ja")
+      } else {
+        const picker = page.getByRole("button", { name: label, exact: true })
+        await expect(picker).toContainText("System default")
+        await picker.scrollIntoViewIfNeeded()
+        await picker.click()
+        const menu = page.getByRole("listbox", { name: label, exact: true })
+        await menu.getByRole("option", { name: "\u65e5\u672c\u8a9e", exact: true }).click()
+        await expect(picker).toContainText("\u65e5\u672c\u8a9e")
+      }
+      const saved = () => page.evaluate(key => JSON.parse(localStorage.getItem(key) || "{}").prefs, SETTINGS)
+      await expect.poll(saved).toMatchObject({ dictationLanguage: "ja", language: "en" })
+      expect(await page.evaluate(() => Reflect.get(window, "samePage"))).toBe(true)
+      await expect(page.locator("html")).toHaveAttribute("lang", "en")
+      await changeSettingsLanguage(page, layout, "en", "zh-CN")
+      await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN")
+      await openSettings(page, layout, "zh-CN")
+      await expect.poll(saved).toMatchObject({ dictationLanguage: "ja", language: "zh-CN" })
+      const translated = "\u542c\u5199\u8bed\u8a00"
+      if (layout === "desktop") await expect(page.getByRole("combobox", { name: translated })).toHaveValue("ja")
+      else await expect(page.getByRole("button", { name: translated })).toContainText("\u65e5\u672c\u8a9e")
+    })
+  }
+})

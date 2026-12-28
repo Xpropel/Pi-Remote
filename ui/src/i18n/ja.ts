@@ -1722,6 +1722,7 @@ export const JA: Record<string, string> = {
   "When “Ask only about listed tools” is selected, the specific tool list is managed by the device-side extension configuration.": "「リスト内のツールのみ確認」を選択した場合、具体的なツールリストはデバイス側の拡張機能設定で管理されます。",
   "Voice input": "音声入力",
   "Speech-to-text": "音声テキスト変換",
+  "Dictation language": "音声入力の言語",
   "Dictation shortcut": "ディクテーションのショートカット",
   "Connection status": "接続状態",
   "Server address": "サーバーアドレス",

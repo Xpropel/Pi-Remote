@@ -1722,6 +1722,7 @@ export const ES: Record<string, string> = {
   "When “Ask only about listed tools” is selected, the specific tool list is managed by the device-side extension configuration.": "Cuando se selecciona «Preguntar solo por las herramientas de la lista», la lista concreta de herramientas la mantiene la configuración de la extensión del dispositivo.",
   "Voice input": "Entrada de voz",
   "Speech-to-text": "Voz a texto",
+  "Dictation language": "Idioma del dictado",
   "Dictation shortcut": "Atajo de dictado",
   "Connection status": "Estado de la conexión",
   "Server address": "Dirección del servidor",

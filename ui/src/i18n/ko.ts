@@ -1722,6 +1722,7 @@ export const KO: Record<string, string> = {
   "When “Ask only about listed tools” is selected, the specific tool list is managed by the device-side extension configuration.": "'목록에 있는 도구만 확인'을 선택하면 구체적인 도구 목록은 기기 측 확장 구성에서 관리합니다.",
   "Voice input": "음성 입력",
   "Speech-to-text": "음성을 텍스트로",
+  "Dictation language": "받아쓰기 언어",
   "Dictation shortcut": "받아쓰기 단축키",
   "Connection status": "연결 상태",
   "Server address": "서버 주소",

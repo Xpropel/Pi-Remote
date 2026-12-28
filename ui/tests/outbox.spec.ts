@@ -73,6 +73,7 @@ async function open(context: BrowserContext, first: Page, gate?: ReconnectGate, 
   await first.goto("/")
   await first.getByLabel("Viewer token", { exact: true }).fill("test-local-viewer")
   await first.getByRole("button", { name: "Connect", exact: true }).click()
+  if ((first.viewportSize()?.width ?? 1440) < 600) await first.locator(`[data-pi-row-key="${room}"]`).first().click()
   await expect(box(first)).toBeVisible()
   return received
 }
@@ -702,3 +703,43 @@ test("uncertain sends require review, then yield to late success, failure or can
   await expect(page.locator('[data-pi-part="user-turn"]').filter({ hasText: "Do not repeat" })).toHaveCount(0)
   expect(host.requests).toHaveLength(3)
 })
+
+for (const [method, language, expected] of [
+  ["shortcut", "auto", "zh-CN"],
+  ["shortcut", "fr", "fr-FR"],
+  ["android", "auto", "zh-CN"],
+  ["android", "fr", "fr-FR"],
+] as const) {
+  test(method + " dictation uses " + expected + " independently of an English interface", async ({ page, context }) => {
+    const mobile = method === "android"
+    await page.setViewportSize(mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 })
+    await page.addInitScript(({ language, mobile }) => {
+      Object.defineProperty(navigator, "language", { get: () => "zh-CN" })
+      Object.defineProperty(navigator, "languages", { get: () => ["zh-CN", "en-US"] })
+      if (language !== "auto") localStorage.setItem("pi_remote_pi_settings_v2", JSON.stringify({
+        v: 1, prefs: { language: "en", dictationLanguage: language },
+      }))
+      const heard: string[] = []
+      Reflect.set(window, "recognizerLocales", heard)
+      if (mobile) {
+        localStorage.setItem("pi_remote_relay_active_url_v1", "ws://" + location.host + "/")
+        Object.assign(window, { androidBridge: { postMessage() {} }, Capacitor: { Plugins: { PiSpeech: {
+          async start(options: { lang: string }) { heard.push(options.lang); return { ok: true } },
+          async abort() { return { ok: true } },
+        } } } })
+      } else {
+        Reflect.set(window, "SpeechRecognition", class {
+          lang = ""
+          start() { heard.push(this.lang) }
+          abort() {}
+        })
+      }
+    }, { language, mobile })
+    const received = await open(context, page)
+    await expect(page.locator("html")).toHaveAttribute("lang", "en")
+    if (mobile) await page.getByRole("button", { name: "Voice input", exact: true }).first().click()
+    else await page.keyboard.press("CapsLock")
+    await expect.poll(() => page.evaluate(() => Reflect.get(window, "recognizerLocales"))).toEqual([expected])
+    expect(received).toEqual([])
+  })
+}

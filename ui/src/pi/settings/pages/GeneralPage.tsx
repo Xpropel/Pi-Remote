@@ -2,7 +2,7 @@
  * Settings > General (design book section 3, v3 final).
  *
  * Status breakdown:
- *   ○ Local prefs (start view / persistent search / language / send key / auto-scroll / auto-archive / two voice options)
+ *   ○ Local prefs (start view / persistent search / language / send key / auto-scroll / auto-archive / voice options)
  *     write immediately to local storage and update UI;
  *   ● Interjection delivery / follow-up delivery / auto-resize images: device-side pi settings written to global settings.json via profile.update;
  *     requires restarting pi to apply, success toast includes reloadHint;
@@ -24,6 +24,7 @@ import { useSettings } from "../useSettings"
 import {
   SETTINGS_AUTO_ARCHIVE,
   SETTINGS_LANGUAGES,
+  DICTATION_OPTIONS,
   type SettingsDeliveryMode,
   type SettingsLanguage,
   type SettingsSendKey,
@@ -355,6 +356,12 @@ export function GeneralPage() {
             onChange={(checked) => act.setPref("speechToText", checked)}
           />
         </SettingsRow>
+        <SettingsSelect
+          label={t("Dictation language")}
+          value={prefs.dictationLanguage}
+          options={DICTATION_OPTIONS}
+          onChange={value => act.setPref("dictationLanguage", value)}
+        />
         <SettingsRow title={t("Dictation shortcut")}>
           <SettingsShortcutCapture
             label={t("Dictation shortcut")}

@@ -1722,6 +1722,7 @@ export const ZH_CN: Record<string, string> = {
   "When “Ask only about listed tools” is selected, the specific tool list is managed by the device-side extension configuration.": "选择「只问名单里的工具」时，具体工具名单由设备端扩展配置维护。",
   "Voice input": "语音输入",
   "Speech-to-text": "语音转文字",
+  "Dictation language": "听写语言",
   "Dictation shortcut": "听写快捷键",
   "Connection status": "连接状态",
   "Server address": "服务器地址",

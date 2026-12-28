@@ -346,6 +346,7 @@ test('resolveSpeechLocale follows resolved app language and falls back to en-US'
     for (const [nav, expected] of navCases) {
       withNavigator(nav, () => {
         assert.equal(resolveSpeechLocale(), expected, JSON.stringify(nav))
+        assert.equal(resolveSpeechLocale('auto'), expected, JSON.stringify(nav))
         assert.equal(resolveSpeechLocale('   '), expected, `blank ${JSON.stringify(nav)}`)
       })
     }
@@ -359,6 +360,7 @@ test('resolveSpeechLocale follows resolved app language and falls back to en-US'
       // Active documentElement.lang wins when populated.
       globalThis.document = { documentElement: { lang: 'ko' } }
       assert.equal(resolveSpeechLocale(), 'ko-KR')
+      assert.equal(resolveSpeechLocale('auto'), 'zh-CN', 'device speech follows the device even when the interface changes')
       // Explicit argument overrides document, saved preference, and navigator.
       assert.equal(resolveSpeechLocale('fr'), 'fr-FR')
       assert.equal(resolveSpeechLocale('zh-TW'), 'zh-CN')
