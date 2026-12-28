@@ -2043,3 +2043,35 @@ test("retired pairing and device commands have no write path", async t => {
     assert.equal((await viewer.type("error", f => f.id === type)).code, "unknown_type");
   }
 });
+
+test("device status reflects one account's own windows, bridges and unregistered sessions in one room pass", () => {
+  const index = {
+    listDevices: accountId => [{ id: "shared", name: accountId + " saved", projects: ["/saved"] }],
+    deviceMembership: () => new Set(["shared"]),
+    hasDeviceToken: () => false,
+  };
+  const devices = new Map([["shared", { accountId: "secondary", name: "Online", online: true, projects: ["/active"] }]]);
+  let visits = 0;
+  const rooms = { map: { *values() {
+    visits++;
+    yield { id: "owned", accountId: "secondary", deviceId: "shared", local: {}, online: true };
+    yield { id: "fallback", accountId: "secondary", online: true };
+  } } };
+  const first = buildDeviceList(index, devices, rooms, "admin");
+  assert.equal(first.length, 1);
+  assert.equal(visits, 1);
+  assert.equal(first[0].name, "admin saved");
+  assert.equal(first[0].accountId, "admin");
+  assert.equal(first[0].online, false);
+  assert.equal(first[0].bridgeOnline, false);
+  assert.deepEqual(first[0].projects, ["/saved"]);
+  assert.deepEqual(deviceCounts(index, devices, "admin"), { online: 0, total: 1, unavailable: false });
+  const second = buildDeviceList(index, devices, rooms, "secondary");
+  assert.equal(visits, 2);
+  assert.equal(second.length, 2);
+  assert.equal(second[0].name, "Online");
+  assert.equal(second[0].bridgeOnline, true);
+  assert.equal(second[0].online, true);
+  assert.deepEqual(second[1], { id: UNREGISTERED_DEVICE, online: true });
+  assert.deepEqual(deviceCounts(index, devices, "secondary"), { online: 1, total: 1, unavailable: false });
+});

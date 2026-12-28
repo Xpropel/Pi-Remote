@@ -653,3 +653,92 @@ test("interleaved rooms over the catalog pool size use each handle before the po
     assert.ok(relay.index.catalogs.live.size <= MAX_OPEN)
   }
 })
+
+test("a broadcast with no open peer skips the catalog, while an owning device sees only its own bare roster", async t => {
+  const { relay, populate, close } = await openDataRelay()
+  t.after(close)
+  const rows = sessionRows(61)
+  populate(rows.slice(0, 30), 30, "pc")
+  populate(rows.slice(30, 60), 30, "other")
+  populate(rows.slice(60), 1, "outside", "another")
+  await nextTurn()
+  const rooms = relay.rooms
+  const snapshots = t.mock.method(rooms, "deviceSnapshot")
+  const lookups = t.mock.method(relay.index, "sessionCatalog")
+  const schedules = t.mock.method(rooms, "schedulesOf")
+  const frames = []
+  const peer = { _deviceId: "pc", _state: { accountId: "admin" }, readyState: 3, send: raw => frames.push(JSON.parse(raw)) }
+  t.mock.method(rooms, "deviceConns", () => [peer])
+  rooms.broadcastRoomList()
+  await nextTurn()
+  assert.equal(lookups.mock.callCount(), 0)
+  assert.equal(snapshots.mock.callCount(), 0)
+  assert.equal(schedules.mock.callCount(), 0)
+  assert.equal(frames.length, 0)
+  const host = rooms.peek(rows[0].id)
+  host.hostInstance = "test-instance"
+  host.lastEvent = { type: "agent_start", at: 22 }
+  peer.readyState = 1
+  rooms.broadcastRoomList()
+  rooms.broadcastRoomList()
+  await nextTurn()
+  assert.deepEqual(lookups.mock.calls.map(call => call.arguments.slice(0, 2)), [["admin", "pc"]])
+  assert.equal(snapshots.mock.callCount(), 1)
+  assert.equal(schedules.mock.callCount(), 0)
+  assert.equal(frames.length, 1)
+  assert.deepEqual(frames[0].devices.map(d => d.id), ["pc"])
+  assert.deepEqual(frames[0].rooms.map(r => r.id), rows.slice(0, 30).map(r => r.id))
+  assert.equal(frames[0].rooms[0].hostInstance, "test-instance")
+  assert.equal(frames[0].rooms[0].firstMessage, rows[0].firstMessage)
+  assert.equal("lastEvent" in frames[0].rooms[0], false)
+  assert.equal("waiting" in frames[0].rooms[0], false)
+  assert.equal("schedules" in frames[0].rooms[0], false)
+  rooms.broadcastRoomList()
+  await nextTurn()
+  assert.equal(frames.length, 1)
+})
+
+test("login, an explicit roster read and a shared live broadcast each take one matching device snapshot", async t => {
+  const { relay, populate, close, connect } = await openDataRelay()
+  t.after(close)
+  const rows = sessionRows(8)
+  populate(rows, rows.length, "pc")
+  populate([{ id: "outside" }], 1, "away", "another")
+  await nextTurn()
+  const rooms = relay.rooms
+  const snapshots = t.mock.method(rooms, "deviceSnapshot")
+  const lookups = t.mock.method(relay.index, "sessionCatalog")
+  const schedules = t.mock.method(rooms, "schedulesOf")
+  const basic = await connect()
+  assert.equal(basic.auth.rooms.length, rows.length)
+  assert.deepEqual(snapshots.mock.calls.map(call => call.arguments[0]), ["admin"])
+  assert.deepEqual(lookups.mock.calls.map(call => call.arguments.slice(0, 2)), [["admin", "pc"]])
+  assert.equal(schedules.mock.callCount(), 0)
+  const page = await basic.call("roster.get")
+  assert.deepEqual(page.rooms, basic.auth.rooms)
+  assert.equal(snapshots.mock.callCount(), 2)
+  assert.equal(schedules.mock.callCount(), 0)
+  const full = await connect(["room.activity", "room.schedule", "room.dialogs", "room.storage", "crypto.content"])
+  assert.equal(snapshots.mock.callCount(), 3)
+  assert.equal(schedules.mock.callCount(), rows.length)
+  assert.equal(full.auth.rooms[0].schedules.length, 0)
+  const room = rooms.peek(rows[0].id)
+  room.sessionName = "renamed"
+  room.lastEvent = { type: "agent_start", at: 31 }
+  room.hostInstance = "host-window"
+  const frames = []
+  const peer = { _deviceId: "pc", _state: { accountId: "admin" }, readyState: 1, send: raw => frames.push(JSON.parse(raw)) }
+  t.mock.method(rooms, "deviceConns", () => [peer])
+  rooms.broadcastRoomList()
+  const [a,b] = await Promise.all([basic.next(roster), full.next(roster)])
+  assert.equal(snapshots.mock.callCount(), 4)
+  assert.equal(schedules.mock.callCount(), rows.length * 2)
+  assert.equal(lookups.mock.callCount(), 4)
+  assert.equal(frames.length, 1)
+  assert.equal(frames[0].rooms[0].hostInstance, "host-window")
+  assert.equal("lastEvent" in frames[0].rooms[0], false)
+  assert.equal("hostInstance" in a.data.rooms.upsert[0], false)
+  assert.equal("hostInstance" in b.data.rooms.upsert[0], false)
+  assert.equal("lastEvent" in a.data.rooms.upsert[0], false)
+  assert.deepEqual(b.data.rooms.upsert[0].lastEvent, room.lastEvent)
+})

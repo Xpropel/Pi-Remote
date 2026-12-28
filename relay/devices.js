@@ -49,14 +49,14 @@ function blankDevice(accountId, id) {
   };
 }
 
-/** room_list scoped to a device window: contains only that device's entry and rooms */
-function roomListForDevice(deviceId, devices, rooms) {
-  const id = String(deviceId || "");
-  return {
-    type: "room_list",
-    devices: (devices || []).filter((device) => device && String(device.id) === id),
-    rooms: (rooms || []).filter((room) => room && String(room.deviceId) === id),
-  };
+/** Rooms are already pruned to this account and the capabilities of a
+ * device window. Partition them once, preserving order and empty rosters. */
+function roomListsByDevice(ids, devices, rooms) {
+  const frames = new Map();
+  for (const id of ids) frames.set(id, { type: "room_list", devices: [], rooms: [] });
+  for (const device of devices) if (device) frames.get(String(device.id))?.devices.push(device);
+  for (const room of rooms) if (room) frames.get(String(room.deviceId))?.rooms.push(room);
+  return frames;
 }
 
 /**
@@ -111,11 +111,8 @@ function deviceCounts(index, devices, accountId = DEFAULT_ACCOUNT) {
   let total = saved ? saved.size - Number(saved.has(UNREGISTERED_DEVICE)) : 0;
   let online = 0;
   for (const [id, device] of devices) {
-    if (id === UNREGISTERED_DEVICE) continue;
-    if (!saved?.has(id)) {
-      if ((device.accountId || DEFAULT_ACCOUNT) !== accountId) continue;
-      total++;
-    }
+    if (id === UNREGISTERED_DEVICE || (device.accountId || DEFAULT_ACCOUNT) !== accountId) continue;
+    if (!saved?.has(id)) total++;
     if (device.online) online++;
   }
   return { online, total, unavailable: !saved };
@@ -162,10 +159,11 @@ function buildDeviceList(index, devices, rooms, accountId = DEFAULT_ACCOUNT) {
   // deliver anything (defect A3-F1), so the roster exposes the distinction
   // and the UI renders it as a degraded state.
   const bridgeIds = new Set();
-  if (rooms && rooms.map) {
-    for (const room of rooms.map.values()) {
-      if (room && room.deviceId && room.local) bridgeIds.add(String(room.deviceId));
-    }
+  let unregisteredOnline = false;
+  for (const room of rooms?.map?.values() ?? []) {
+    if (!room || (room.accountId || DEFAULT_ACCOUNT) !== accountId) continue;
+    if (room.deviceId && room.local) bridgeIds.add(String(room.deviceId));
+    if (!room.deviceId && room.online) unregisteredOnline = true;
   }
   // Device identity key (encryption design section 3.5): fingerprint and addedAt come solely from the
   // index row (public key is public data) and are omitted for keyless devices. Delivery is gated by
@@ -180,7 +178,8 @@ function buildDeviceList(index, devices, rooms, accountId = DEFAULT_ACCOUNT) {
   };
   for (const indexRow of rows) {
     seen.add(indexRow.id);
-    const deviceRecord = devices.get(indexRow.id);
+    const live = devices.get(indexRow.id);
+    const deviceRecord = (live?.accountId || DEFAULT_ACCOUNT) === accountId ? live : undefined;
     const entry = {
       id: indexRow.id,
       ...(deviceRecord?.accessFailed ? {} : projectFields(indexRow.sessionPolicy)),
@@ -236,10 +235,6 @@ function buildDeviceList(index, devices, rooms, accountId = DEFAULT_ACCOUNT) {
       bridgeOnline: bridgeIds.has(String(deviceId)),
     });
   }
-  let unregisteredOnline = false;
-  for (const room of rooms.map.values()) {
-    if (room.online && !room.deviceId) unregisteredOnline = true;
-  }
   // Contract section 4.2: the unregistered device entry is fixed as {id, online}. Display labels/projects
   // are supplied by the frontend. Online status follows its rooms so legacy/ALWAYS_ONLINE extensions that
   // omit deviceId remain usable (frontend composerGate checks device.online).
@@ -247,4 +242,4 @@ function buildDeviceList(index, devices, rooms, accountId = DEFAULT_ACCOUNT) {
   return out;
 }
 
-module.exports = { UNREGISTERED_DEVICE, MAX_DEVICE_NAME, normalizePlatform, normPath, canonicalCwd, cwdAllowed, underRoots, cleanProjects, blankDevice, roomListForDevice, boundAccount, buildDeviceList, deviceCounts };
+module.exports = { UNREGISTERED_DEVICE, MAX_DEVICE_NAME, normalizePlatform, normPath, canonicalCwd, cwdAllowed, underRoots, cleanProjects, blankDevice, roomListsByDevice, boundAccount, buildDeviceList, deviceCounts };

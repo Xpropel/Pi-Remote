@@ -1367,3 +1367,40 @@ for (const [saved, live] of [["delivered", "unknown"], ["unknown", "delivered"]]
     assert.equal(JSON.parse(fs.readFileSync(file)).entries[0].disposition, "delivered");
   });
 }
+
+test("selective roster reads match full projection for every combination of viewer capabilities", t => {
+  const { roomsViewFor, devicesViewFor } = require("../relay/rooms.js");
+  const capabilities = ["room.attention", "room.dialogs", "dialog.respond", "room.activity", "room.schedule",
+    "dialog.multiselect", "room.storage", "crypto.auth", "crypto.content", "crypto.dialog"];
+  const rooms = makeRooms();
+  t.after(() => rooms.dispose());
+  const devices = [{ id: "dev-1", keyFp: "example", keyAddedAt: 7, online: true }];
+  rooms.deviceSnapshot = () => devices;
+  const active = liveRoom(rooms, "first");
+  liveRoom(rooms, "second");
+  liveRoom(rooms, "elsewhere", { accountId: "other" });
+  active.lastEvent = { type: "message_update", at: 17 };
+  active.lastTurnEnd = { kind: "done", at: 9 };
+  active.dialogs = {
+    plain: { kind: "multiselect", dialogId: "a", startedAt: 45, answerable: true, title: "Question" },
+    sealed: { kind: "confirm", dialogId: "b", startedAt: 78, answerable: true, sealed: true, titleEnc: { ct: "example title" } },
+  };
+  rooms.schedulesOf = room => [{ id: "reminder-" + room.id }];
+  rooms.receipts = { stateFor: () => "pending" };
+  rooms._transcriptStore = {
+    encInfo: id => id === "second" ? { ackFp: "example" } : null,
+    capInfo: () => ({ capped: true, warned: true, writeConflict: true, writePending: true, historyIncomplete: true, dropped: 2 }),
+  };
+  const source = rooms.list().filter(row => row.accountId === "admin");
+  assert.equal(source[0].encReason, "awaiting_key");
+  assert.equal(source[1].encReason, "sealed");
+  assert.equal(source[0].waiting.length, 2);
+  for (let mask = 0; mask < 1 << capabilities.length; mask++) {
+    const caps = new Set(capabilities.filter((_, i) => (mask & (1 << i)) !== 0));
+    const socket = { _state: { accountId: "admin", caps } };
+    const view = rooms.rosterFor(socket);
+    assert.deepEqual(view.devices, devicesViewFor(socket, devices), "device mask " + mask);
+    assert.deepEqual(view.rooms, roomsViewFor(socket, source), "room mask " + mask);
+  }
+  assert.deepEqual(rooms.rosterFor({}), { rooms: [], devices: [] });
+});

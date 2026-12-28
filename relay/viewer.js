@@ -30,7 +30,7 @@ const { checkRoom, deviceFileTarget } = require("./fileTarget");
 const { fileGrant } = require("./fileProtection");
 const { validPlainApproval, commandProtection, canDispatch, canSend: canSendProtected } = require("./commandProtection");
 const { allows } = require("./sessionAccess");
-const { inspectLiveHistory, cancelResend, restartResend, sendCachedAssistant, sendCachedAutoRetry, sendCachedUiPrompt, sendCachedDialogs, sendCachedExtStatus, sendCachedCompaction, sendCachedTools, sendCachedToolEnds, sendCachedTaskList, sendCachedAgentState, sendCachedRemoteQueue, pushDialogGate, devicesViewFor, snapshotBodyWithFinalFrames } = require("./rooms");
+const { inspectLiveHistory, cancelResend, restartResend, sendCachedAssistant, sendCachedAutoRetry, sendCachedUiPrompt, sendCachedDialogs, sendCachedExtStatus, sendCachedCompaction, sendCachedTools, sendCachedToolEnds, sendCachedTaskList, sendCachedAgentState, sendCachedRemoteQueue, pushDialogGate, snapshotBodyWithFinalFrames } = require("./rooms");
 const { makeServeWeb, healthBody } = require("./web");
 const { isAllowedPrivateSource, isLoopbackIp } = require("./access");
 const { SttStore, createSttHttpHandler } = require("./stt");
@@ -948,7 +948,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             relayContext.contentKeys.register(socket, "viewer", pend.viewerId, row);
             state.connectedAt = Date.now();
             state.controller = createControllerMeta(state.client, socket._userAgent, { now: state.connectedAt });
-            const authResult = { type: "auth_result", ok: true, proto: PROTOCOL.proto, caps: RELAY_CAPS, boot: rooms.boot, maxPayloadBytes: config.maxPayloadBytes, rooms: rooms.listFor(socket), devices: devicesViewFor(socket, rooms.deviceSnapshot(viewerAccount())), auth: "key", viewerId: pend.viewerId, viewerAdmin: row.admin === true, ackFp: ackTrackerOf(relayContext).knownAckFp(viewerAccount()) };
+            const authResult = { type: "auth_result", ok: true, proto: PROTOCOL.proto, caps: RELAY_CAPS, boot: rooms.boot, maxPayloadBytes: config.maxPayloadBytes, ...rooms.rosterFor(socket), auth: "key", viewerId: pend.viewerId, viewerAdmin: row.admin === true, ackFp: ackTrackerOf(relayContext).knownAckFp(viewerAccount()) };
             if (config.serverName) authResult.serverName = config.serverName;
             sendAuthResult(socket, authResult);
             controllers.changed(state.accountId);
@@ -983,7 +983,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             rooms.viewers.add(socket);
             state.connectedAt = Date.now();
             state.controller = createControllerMeta(state.client, socket._userAgent, { now: state.connectedAt });
-            const authResult = { type: "auth_result", ok: true, proto: PROTOCOL.proto, caps: RELAY_CAPS, boot: rooms.boot, maxPayloadBytes: config.maxPayloadBytes, rooms: rooms.listFor(socket), devices: devicesViewFor(socket, rooms.deviceSnapshot(viewerAccount())) };
+            const authResult = { type: "auth_result", ok: true, proto: PROTOCOL.proto, caps: RELAY_CAPS, boot: rooms.boot, maxPayloadBytes: config.maxPayloadBytes, ...rooms.rosterFor(socket) };
             if (config.serverName) authResult.serverName = config.serverName;
             sendAuthResult(socket, authResult);
             controllers.changed(state.accountId);

@@ -10,7 +10,6 @@ const { mcpRequest } = require("./mcp");
 const { profileRequest, updateProfile } = require("./profile");
 const { searchContent } = require("./content");
 const { editSession, exportSession } = require("./sessionFiles");
-const { devicesViewFor } = require("../rooms");
 const { requestPreview, stopPreview } = require("../sessionArchive");
 const { sessionCheck } = require("./lifecycle");
 const { log } = require("../util");
@@ -280,7 +279,7 @@ class ViewerQueries {
           return respond(socket, frame, config, sessionCheck(frame.params, scope));
         case "roster.get": {
           const projection = {
-            devices: devicesViewFor(socket, rooms.deviceSnapshot(accountId)), rooms: rooms.listFor(socket),
+            ...rooms.rosterFor(socket),
             inbox: rooms.inboxSnapshotFor(socket), cleanupPending: !!rooms.cleanup?.pending.size,
           };
           return rooms.rosters.publish([socket], projection, frame);

@@ -11,7 +11,7 @@ const { prefix } = require("./liveDraft");
 const { DEFAULT_ACCOUNT } = require("./index");
 const { log, safeId } = require("./util");
 const { send, broadcast, hasCap, snapshotBodyFrom, snapshotFrame } = require("./wire");
-const { UNREGISTERED_DEVICE, roomListForDevice } = require("./devices");
+const { UNREGISTERED_DEVICE, roomListsByDevice } = require("./devices");
 const { recordFinalFrame, finalFramesOf, FINAL_FRAMES_TTL_MS, FINAL_FRAMES_MAX_PER_ROOM } = require("./receipts");
 const { armWaiter, settleEntry, finishWaiter, commandTimeoutMs } = require("./commands");
 const { scheduleCid, wireOf: scheduleWireOf } = require("./schedule");
@@ -886,6 +886,7 @@ function broadcastRoomWaiting(rooms, room, config) {
 const ROOM_LIST_CAPS = ["room.attention", "room.dialogs", "dialog.respond", "room.activity", "room.schedule", "dialog.multiselect", "room.storage"];
 // Reserve separate bits after the roster mask. Adding a roster feature
 // must never make two viewers share an inbox or capability-specific view.
+const [ATTENTION, DIALOGS, ANSWER, ACTIVITY, SCHEDULE, MULTI, STORAGE] = ROOM_LIST_CAPS.map((_, i) => 1 << i);
 const AUTH_MASK = 1 << ROOM_LIST_CAPS.length;
 const CONTENT_MASK = AUTH_MASK << 1;
 const DIALOG_MASK = AUTH_MASK << 2;
@@ -894,6 +895,12 @@ function roomListCapKey(socket) {
   let capMask = 0;
   for (let capIndex = 0; capIndex < ROOM_LIST_CAPS.length; capIndex++) if (hasCap(socket, ROOM_LIST_CAPS[capIndex])) capMask |= 1 << capIndex;
   return capMask;
+}
+
+function roomViewMask(socket) {
+  return roomListCapKey(socket)
+    | (hasCap(socket, "crypto.content") ? CONTENT_MASK : 0)
+    | (hasCap(socket, "crypto.dialog") ? DIALOG_MASK : 0);
 }
 
 /** Every viewer needs the registration reference to confirm the exact
@@ -957,13 +964,13 @@ function roomsViewFor(socket, roomList) {
   // sealed titles, nor answer sealed dialogs from the summary.
   const keepSealed = hasCap(socket, "crypto.dialog");
   if (key === (1 << ROOM_LIST_CAPS.length) - 1 && keepEnc && keepSealed) return roomList;
-  const keepAttention = !!(key & 1);
-  const keepDialogs = !!(key & 2);
-  const keepAnswerable = !!(key & 4);
-  const keepActivity = !!(key & 8);
-  const keepSchedule = !!(key & 16);
-  const keepMulti = !!(key & 32);
-  const keepStorage = !!(key & 64);
+  const keepAttention = !!(key & ATTENTION);
+  const keepDialogs = !!(key & DIALOGS);
+  const keepAnswerable = !!(key & ANSWER);
+  const keepActivity = !!(key & ACTIVITY);
+  const keepSchedule = !!(key & SCHEDULE);
+  const keepMulti = !!(key & MULTI);
+  const keepStorage = !!(key & STORAGE);
   return (roomList || []).map((roomEntry) => {
     if (!roomEntry) return roomEntry;
     let out = roomEntry;
@@ -1686,7 +1693,7 @@ class Rooms {
     }
   }
   /** List online rooms plus retained offline rooms (with lastActivity so UI can pick the latest per cwd). */
-  list({ includeOffline = true } = {}) {
+  list({ includeOffline = true, scopes = null } = {}) {
     const cutoff = Date.now() - this.config.roomIdleEvictMs;
     const now = Date.now();
     // Phase 4 T-1: the encReason derivation needs the host roster and the
@@ -1699,7 +1706,8 @@ class Rooms {
       if (!hosts) {
         hosts = new Map();
         try {
-          for (const deviceRecord of this.deviceSnapshot(accountId)) {
+          const devices = scopes?.get(accountId)?.devices ?? this.deviceSnapshot(accountId);
+          for (const deviceRecord of devices) {
             if (deviceRecord && deviceRecord.id) hosts.set(String(deviceRecord.id), deviceRecord);
           }
         } catch {}
@@ -1711,6 +1719,9 @@ class Rooms {
     const metaAckAccounts = new Set();
     const facts = [];
     for (const room of this.map.values()) {
+      const scope = scopes?.get(room.accountId || DEFAULT_ACCOUNT);
+      if (scopes && !scope) continue;
+      if (scope?.onlyDevices && !scope.onlyDevices.has(String(room.deviceId || UNREGISTERED_DEVICE))) continue;
       if (!this._listed(room, cutoff, includeOffline)) continue;
       const encMeta = this._transcriptStore && typeof this._transcriptStore.encInfo === "function"
         ? this._transcriptStore.encInfo(room.id)
@@ -1722,7 +1733,7 @@ class Rooms {
       const capInfo = this._transcriptStore && typeof this._transcriptStore.capInfo === "function"
         ? this._transcriptStore.capInfo(room.id)
         : null;
-      facts.push({ room, session: null, encMeta, capInfo });
+      facts.push({ room, session: null, encMeta, capInfo, mask: scope?.mask ?? -1 });
     }
     this._attachSessions(facts);
     const ackKnownCache = new Map();
@@ -1736,7 +1747,7 @@ class Rooms {
       }
       return ackKnownCache.get(accountId);
     };
-    const out = facts.map(({ room, session, encMeta, capInfo }) => {
+    const out = facts.map(({ room, session, encMeta, capInfo, mask }) => {
       const accountId = room.accountId || DEFAULT_ACCOUNT;
       const deviceId = room.deviceId || UNREGISTERED_DEVICE;
       const entry = {
@@ -1765,40 +1776,45 @@ class Rooms {
         createdAt: room.createdAt || 0,
         // Latest meaningful pi event timestamp (distinct from lastActivity eviction clock)
         eventAt: room.eventAt || 0,
-        // Attention recovery summary (R3-1): kind/at only
-        lastTurnEnd: room.lastTurnEnd ? { kind: room.lastTurnEnd.kind, at: room.lastTurnEnd.at } : null,
-        // Recent event summary (design D section 2.3): pruned by roomsViewFor under room.activity cap
-        lastEvent: room.lastEvent ? { ...room.lastEvent } : null,
-        // Waiting summary (P9 A): computed with canAnswer=true, then pruned per connection by roomsViewFor
-        ...waitingOf(room, true),
-        // Schedules (design D section 3.7): pruned by roomsViewFor under room.schedule cap
-        schedules: this.schedulesOf(room),
-        // Include the content transport mode on every v5 roster.
-        enc: encMeta ? 1 : 0,
-        ...((encMeta || room.contentKeyHost || this.deviceProtectsFiles?.(deviceId)) && { requiresSealedContent: true }),
       };
+      // Materialize only details requested somewhere in this account.
+      // roomsViewFor still applies each recipient's capabilities below.
+      if (mask & ATTENTION) entry.lastTurnEnd = room.lastTurnEnd ? { kind: room.lastTurnEnd.kind, at: room.lastTurnEnd.at } : null;
+      if (mask & ACTIVITY) entry.lastEvent = room.lastEvent ? { ...room.lastEvent } : null;
+      if (mask & DIALOGS) {
+        const { waiting, waitingPrompt } = waitingOf(room, true);
+        entry.waiting = waiting;
+        entry.waitingPrompt = waitingPrompt;
+      }
+      if (mask & SCHEDULE) entry.schedules = this.schedulesOf(room);
+      entry.enc = encMeta ? 1 : 0;
+      if (encMeta || room.contentKeyHost || this.deviceProtectsFiles?.(deviceId)) entry.requiresSealedContent = true;
       // Phase 4 T-1: honest plaintext reason (design section 2.5). Present
       // only in the raw list and stripped with enc by roomsViewFor; omitted
       // entirely when no class can be determined from relay-side facts.
-      const encReason = encReasonOf({
-        encMeta,
-        host: hostFor(accountId, deviceId),
-        accountAckKnown: accountAckKnown(accountId),
-        now,
-        orphanThresholdMs,
-      });
-      if (encReason !== undefined) entry.encReason = encReason;
+      if (mask & CONTENT_MASK) {
+        const encReason = encReasonOf({
+          encMeta,
+          host: hostFor(accountId, deviceId),
+          accountAckKnown: accountAckKnown(accountId),
+          now,
+          orphanThresholdMs,
+        });
+        if (encReason !== undefined) entry.encReason = encReason;
+      }
       // Transcript cap flags (sparse: only the facts that hold are sent, so
       // rooms nowhere near the cap keep their exact previous entry shape).
       if (capInfo) {
-        if (capInfo.historyIncomplete) entry.historyIncomplete = true;
-        if (capInfo.writeConflict) entry.writeConflict = true;
-        if (capInfo.writePending) entry.writePending = true;
+        if (mask & STORAGE) {
+          if (capInfo.historyIncomplete) entry.historyIncomplete = true;
+          if (capInfo.writeConflict) entry.writeConflict = true;
+          if (capInfo.writePending) entry.writePending = true;
+        }
         if (capInfo.capped) entry.fileCapped = true;
         if (capInfo.warned) entry.fileWarned = true;
         if (capInfo.dropped > 0) entry.dropped = capInfo.dropped;
       }
-      const receiptState = this.receipts?.stateFor(room);
+      const receiptState = (mask & STORAGE) && this.receipts?.stateFor(room);
       if (receiptState) entry.receiptState = receiptState;
       // Also sparse: turnStopped flag and extension-reported piVersion
       if (room.online && room.turnStopped) entry.turnStopped = true;
@@ -1808,94 +1824,103 @@ class Rooms {
     });
     return out.sort((left, right) => Number(right.online) - Number(left.online) || left.id.localeCompare(right.id));
   }
-  /** Capability-pruned room list for one socket (shared by auth_result, list_rooms, and broadcasts). */
-  listFor(socket) {
+  /** Login and explicit reads use a single device generation for both
+   * the room metadata and the device rows sent to the viewer. */
+  rosterFor(socket) {
     const accountId = socket?._state?.accountId;
-    if (!accountId) return [];
-    const scoped = this.list().filter(entry => entry.accountId === accountId);
-    return roomsViewFor(socket, scoped);
+    if (!accountId) return { rooms: [], devices: [] };
+    const devices = this.deviceSnapshot(accountId);
+    const scopes = new Map([[accountId, { devices, mask: roomViewMask(socket) }]]);
+    return { rooms: roomsViewFor(socket, this.list({ scopes })), devices: devicesViewFor(socket, devices) };
+  }
+  listFor(socket) {
+    return this.rosterFor(socket).rooms;
+  }
+  _rosterScopes() {
+    const scopes = new Map();
+    const forAccount = (accountId) => {
+      let scope = scopes.get(accountId);
+      if (!scope) {
+        scope = { groups: new Map(), windows: new Map(), rooms: [], devices: [], mask: 0 };
+        scopes.set(accountId, scope);
+      }
+      return scope;
+    };
+    for (const socket of this.viewers) {
+      const accountId = socket._state?.accountId;
+      if (!accountId || socket.readyState !== 1) continue;
+      const scope = forAccount(accountId);
+      const mask = roomViewMask(socket);
+      scope.mask |= mask;
+      const key = mask | (hasCap(socket, "crypto.auth") ? AUTH_MASK : 0);
+      if (!scope.groups.has(key)) scope.groups.set(key, []);
+      scope.groups.get(key).push(socket);
+    }
+    for (const socket of this.deviceConns?.() ?? []) {
+      if (socket?.readyState !== 1) continue;
+      const accountId = socket._state?.accountId || this.deviceAccountOf?.(socket._deviceId);
+      if (!accountId) continue;
+      const { windows } = forAccount(accountId);
+      const id = String(socket._deviceId || "");
+      if (!windows.has(id)) windows.set(id, []);
+      windows.get(id).push(socket);
+    }
+    for (const [accountId, scope] of scopes) {
+      if (!scope.groups.size) scope.onlyDevices = scope.windows;
+      try { scope.devices = this.deviceSnapshot(accountId); }
+      catch (error) { log("device snapshot error:", error.message); }
+    }
+    return scopes;
+  }
+  _publishRoster(scope, inbox) {
+    const views = new Map();
+    const viewFor = (mask, socket) => {
+      if (!views.has(mask)) views.set(mask, roomsViewFor(socket, scope.rooms));
+      return views.get(mask);
+    };
+    let bareDevices;
+    const withoutKeys = () => bareDevices ??= devicesViewFor(null, scope.devices);
+    for (const [key, connections] of scope.groups) {
+      const sample = connections[0];
+      this.rosters.publish(connections, {
+        devices: key & AUTH_MASK ? scope.devices : withoutKeys(),
+        rooms: viewFor(key & ~AUTH_MASK, sample),
+        inbox: inboxViewFor(sample, inbox),
+        cleanupPending: !!this.cleanup?.pending.size,
+      });
+    }
+    if (!scope.windows.size) return;
+    const frames = roomListsByDevice(scope.windows.keys(), withoutKeys(), viewFor(0, null));
+    for (const [id, frame] of frames) {
+      // Process correlation belongs to the owning device only. Never
+      // mutate a row shared with a viewer or another device window.
+      frame.rooms = frame.rooms.map(row => {
+        const hostInstance = row.online && this.map.get(row.id)?.hostInstance;
+        return hostInstance ? { ...row, hostInstance } : row;
+      });
+      const payload = JSON.stringify(frame);
+      for (const socket of scope.windows.get(id)) {
+        if (payload === socket._lastDeviceRoster) continue;
+        if (send(socket, payload, this.config)) {
+          socket._lastDeviceRoster = payload.length <= 256 * 1024 ? payload : null;
+        }
+      }
+    }
   }
   broadcastRoomList() {
-    // Coalesce burst triggers into one broadcast on the next setImmediate
+    // Coalesce burst triggers and use the peers still open at delivery.
     if (this._roomListScheduled) return;
     this._roomListScheduled = true;
     setImmediate(() => {
       this._roomListScheduled = false;
       if (this.disposed) return;
-      const devicesByAccount = new Map();
-      const devicesFor = (accountId) => {
-        if (!accountId) return [];
-        if (!devicesByAccount.has(accountId)) {
-          let list = [];
-          try { list = this.deviceSnapshot(accountId); } catch (rosterError) { log("device snapshot error:", rosterError.message); }
-          devicesByAccount.set(accountId, list);
-        }
-        return devicesByAccount.get(accountId);
-      };
-      const rooms = this.list();
-      // P9 A: group connections by capability mask (+ account scope) and compute each pruned view once.
-      const views = new Map(); // accountScope + capKey (+crypto bits) -> pruned room list
-      const viewFor = (viewerConnection, accountId) => {
-        if (!accountId) return [];
-        const capBits = roomListCapKey(viewerConnection)
-          | (hasCap(viewerConnection, "crypto.content") ? CONTENT_MASK : 0)
-          | (hasCap(viewerConnection, "crypto.dialog") ? DIALOG_MASK : 0);
-        const key = `${accountId}\0${capBits}`;
-        let view = views.get(key);
-        if (!view) {
-          const scoped = rooms.filter(entry => entry.accountId === accountId);
-          view = roomsViewFor(viewerConnection, scoped);
-          views.set(key, view);
-        }
-        return view;
-      };
-      const groups = new Map(); // accountScope + capKey (+inbox/crypto bits) -> { accountId, view, devices, inbox, conns }
-      let cachedInboxSnapshot = null;
-      for (const viewerConnection of this.viewers) {
-        const accountId = viewerConnection._state?.accountId;
-        if (!accountId) continue;
-        const capBits = roomListCapKey(viewerConnection)
-          | (hasCap(viewerConnection, "crypto.auth") ? AUTH_MASK : 0)
-          | (hasCap(viewerConnection, "crypto.content") ? CONTENT_MASK : 0)
-          | (hasCap(viewerConnection, "crypto.dialog") ? DIALOG_MASK : 0);
-        const key = `${accountId}\0${capBits}`;
-        let group = groups.get(key);
-        if (!group) {
-          group = { accountId, view: viewFor(viewerConnection, accountId), devices: devicesViewFor(viewerConnection, devicesFor(accountId)), sample: viewerConnection, conns: [] };
-          groups.set(key, group);
-        }
-        group.conns.push(viewerConnection);
-      }
-      for (const group of groups.values()) {
-        if (!group.conns.length) continue;
-        cachedInboxSnapshot ??= this.inboxSnapshot();
-        const scopedInbox = cachedInboxSnapshot.filter(entry => entry.accountId === group.accountId);
-        const frame = {
-          devices: group.devices, rooms: group.view, inbox: inboxViewFor(group.sample, scopedInbox),
-          cleanupPending: !!this.cleanup?.pending.size,
-        };
-        this.rosters.publish(group.conns, frame);
-      }
-      if (typeof this.deviceConns === "function") {
-        // Device windows only need their own device/rooms with zero extra capabilities.
-        for (const deviceConnection of this.deviceConns()) {
-          if (!deviceConnection || deviceConnection.readyState !== 1) continue;
-          const deviceAccount = deviceConnection._state?.accountId || this.deviceAccountOf?.(deviceConnection._deviceId) || "";
-          if (!deviceAccount) continue;
-          const bareDevices = devicesViewFor(null, devicesFor(deviceAccount));
-          const frame = roomListForDevice(deviceConnection._deviceId, bareDevices, viewFor(null, deviceAccount));
-          // Process correlation belongs to the owning device only. Always
-          // copy before adding it, since roster rows are shared with viewers.
-          frame.rooms = frame.rooms.map(row => {
-            const hostInstance = row.online && this.map.get(row.id)?.hostInstance;
-            return hostInstance ? { ...row, hostInstance } : row;
-          });
-          const payload = JSON.stringify(frame);
-          if (payload === deviceConnection._lastDeviceRoster) continue;
-          if (send(deviceConnection, payload, this.config)) {
-            deviceConnection._lastDeviceRoster = payload.length <= 256 * 1024 ? payload : null;
-          }
-        }
+      const scopes = this._rosterScopes();
+      if (!scopes.size) return;
+      for (const row of this.list({ scopes })) scopes.get(row.accountId).rooms.push(row);
+      let inbox;
+      for (const [accountId, scope] of scopes) {
+        const items = scope.groups.size ? (inbox ??= this.inboxSnapshot()).filter(row => row.accountId === accountId) : [];
+        this._publishRoster(scope, items);
       }
     });
   }
