@@ -742,3 +742,60 @@ test("login, an explicit roster read and a shared live broadcast each take one m
   assert.equal("lastEvent" in a.data.rooms.upsert[0], false)
   assert.deepEqual(b.data.rooms.upsert[0].lastEvent, room.lastEvent)
 })
+
+test("unchanged large device lists stay quiet until a local change or re-registration", async t => {
+  const { once } = await import("node:events")
+  const { relay, populate, connect, close } = await openDataRelay()
+  t.after(close)
+  const rows = sessionRows(700)
+  populate(rows, rows.length, "desktop")
+  populate([{ ...rows[0], id: "other-room" }], 1, "other")
+  const host = await connect([], "local")
+  const register = () => host.send({ type: "device_register", device: {
+    id: "desktop", name: "Local", sessionAccess: "all", platform: "linux", projects: ["/work"],
+  } })
+  const list = frame => frame.type === "room_list"
+  register()
+  const first = await host.next(list)
+  assert.equal(first.rooms.length, rows.length)
+  assert.ok(JSON.stringify(first).length > 256 * 1024)
+  for (let i = 0; i < 3; i++) {
+    relay.rooms.peek("other-room").sessionName = "elsewhere " + i
+    relay.rooms.broadcastRoomList()
+    await nextTurn()
+  }
+  const pong = once(host.socket, "pong")
+  host.socket.ping()
+  await pong
+  assert.equal(host.messages.filter(list).length, 0)
+  const entry = relay.rooms.peek(rows.at(-1).id)
+  for (const name of ["更新 1", "更新 2"]) {
+    entry.sessionName = name
+    relay.rooms.broadcastRoomList()
+    const frame = await host.next(list)
+    assert.equal(frame.rooms.at(-1).name, name)
+  }
+  register()
+  assert.equal((await host.next(list)).rooms.at(-1).name, "更新 2")
+})
+
+test("a failed device send does not consume its roster or retain a large body", async t => {
+  const { relay, populate, close } = await openDataRelay()
+  t.after(close)
+  const rows = sessionRows(700)
+  populate(rows, rows.length, "pc")
+  let attempts = 0
+  const peer = { _deviceId: "pc", _state: { accountId: "admin" }, readyState: 1, send(raw) {
+    attempts++
+    if (attempts === 1) throw new Error("simulated send failure")
+    assert.ok(raw.length > 256 * 1024)
+  } }
+  t.mock.method(relay.rooms, "deviceConns", () => [peer])
+  for (const expected of [1, 2, 2]) {
+    relay.rooms.broadcastRoomList()
+    await nextTurn()
+    assert.equal(attempts, expected)
+  }
+  assert.equal(typeof peer._lastDeviceRoster, "string")
+  assert.ok(peer._lastDeviceRoster.length < 128)
+})

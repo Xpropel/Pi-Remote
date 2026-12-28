@@ -1899,11 +1899,12 @@ class Rooms {
         return hostInstance ? { ...row, hostInstance } : row;
       });
       const payload = JSON.stringify(frame);
+      // Keep a bounded comparison value even when the full roster is
+      // too large to retain. A digest cannot equal a JSON object.
+      const stamp = payload.length <= 256 * 1024 ? payload : crypto.hash("sha256", payload, "base64");
       for (const socket of scope.windows.get(id)) {
-        if (payload === socket._lastDeviceRoster) continue;
-        if (send(socket, payload, this.config)) {
-          socket._lastDeviceRoster = payload.length <= 256 * 1024 ? payload : null;
-        }
+        if (stamp === socket._lastDeviceRoster) continue;
+        if (send(socket, payload, this.config)) socket._lastDeviceRoster = stamp;
       }
     }
   }
