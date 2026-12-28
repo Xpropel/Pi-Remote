@@ -277,6 +277,8 @@ The tool acquires both relay locks before copying. It checks registrations, the 
 
 Back up the original Pi sessions, Pi configuration, installation settings, private credentials and browser identities separately. Keep the release used to make the backup. A failed copy can contain private data. Keep it isolated and retry with a fresh destination. Never point the relay into the backup itself or remove an incomplete-restore marker.
 
+If a restore cannot confirm its final write, leave the destination offline. The tool tries to put back the incomplete-restore marker. A persistent disk error can prevent that write. If you see `restore_uncertain`, keep the folder private even if it has no marker. Resolve the storage fault, verify the original backup and restore into a new directory.
+
 ### Check stored conversations
 
 A backup can faithfully reproduce a log that was already incomplete when copied. For an offline check after a storage outage, run this command with the fingerprint you saved separately.

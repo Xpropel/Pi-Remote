@@ -577,3 +577,77 @@ test("backup checks reject the same undeliverable records as the live transcript
   assert.equal(report.checkpointMismatches, 0);
   assert.equal(report.sequenceBreaks, 0);
 });
+
+test("failure syncing the last restore marker keeps the new copy offline", { skip: process.platform === "win32" }, t => {
+  const { rooms, backup, out, run } = fixture(t);
+  fs.writeFileSync(join(rooms, "saved.jsonl"), '{"k":"msg","m":{"role":"user"},"seq":1}\n');
+  const original = run("--backup", backup);
+  const marker = join(out, ".pi-remote-restore-incomplete");
+  const unlink = fs.unlinkSync, sync = fs.fsyncSync;
+  let armed = false, failed = false;
+  const removal = t.mock.method(fs, "unlinkSync", file => {
+    unlink(file);
+    if (file === marker) armed = true;
+  });
+  const fault = t.mock.method(fs, "fsyncSync", fd => {
+    if (armed && !failed && fs.fstatSync(fd).isDirectory()) {
+      failed = true;
+      throw Object.assign(new Error("late directory error"), { code: "EIO" });
+    }
+    return sync(fd);
+  });
+  try { assert.throws(() => run("--restore-backup", backup, "--out", out), { code: "io" }); }
+  finally { removal.mock.restore(); fault.mock.restore(); }
+  assert.ok(failed);
+  assert.ok(fs.existsSync(marker));
+  assert.throws(() => acquireDataDirLock(join(out, "rooms")), { code: "RESTORE_INCOMPLETE" });
+  assert.equal(run("--verify-backup", backup).sha256, original.sha256);
+  assert.ok(run("--restore-backup", backup, "--out", out + "-again").ok);
+});
+
+test("a short manifest write does not announce a backup that the next verification rejects", t => {
+  const { backup, run, logs } = fixture(t);
+  const target = join(backup, "manifest.json");
+  const write = fs.writeFileSync;
+  const truncate = t.mock.method(fs, "writeFileSync", (file, body, ...args) => {
+    write(file, file === target ? body.slice(0, 12) : body, ...args);
+  });
+  try { assert.throws(() => run("--backup", backup), { code: "io" }); }
+  finally { truncate.mock.restore(); }
+  assert.equal(logs.length, 0);
+  assert.throws(() => run("--verify-backup", backup), { code: "incomplete" });
+});
+
+test("ongoing disk failure after restore publication is reported as uncertain and never retried over the same directory", {
+  skip: process.platform === "win32",
+}, t => {
+  const { backup, out, run, logs, rooms } = fixture(t);
+  fs.writeFileSync(join(rooms, "earlier.jsonl"), '{"k":"msg","seq":1,"m":{"role":"user"}}\n');
+  const created = run("--backup", backup);
+  logs.length = 0;
+  const marker = join(out, ".pi-remote-restore-incomplete");
+  const unlink = fs.unlinkSync, write = fs.writeFileSync, sync = fs.fsyncSync;
+  let refused = false;
+  const lost = t.mock.method(fs, "unlinkSync", file => {
+    unlink(file);
+    if (file === marker) refused = true;
+  });
+  const full = () => Object.assign(Error("storage offline"), { code: "EIO" });
+  const syncFail = t.mock.method(fs, "fsyncSync", fd => {
+    if (refused) throw full();
+    sync(fd);
+  });
+  const noMarker = t.mock.method(fs, "writeFileSync", (file, ...args) => {
+    if (refused && file === marker) throw full();
+    write(file, ...args);
+  });
+  try {
+    assert.throws(() => run("--restore-backup", backup, "--out", out), {
+      code: "restore_uncertain", message: /Do not start it/,
+    });
+  } finally { lost.mock.restore(); syncFail.mock.restore(); noMarker.mock.restore(); }
+  assert.ok(refused);
+  assert.deepEqual(logs, []);
+  assert.throws(() => run("--restore-backup", backup, "--out", out), { code: "destination" });
+  assert.equal(run("--verify-backup", backup, "--check-history").sha256, created.sha256);
+});
