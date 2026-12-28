@@ -7,7 +7,7 @@ const { removedEntries } = require("./metadata");
 const { ScheduleFile } = require("./scheduleFile");
 const { prepareHandoff } = require("./scheduleHandoff");
 const {
-  SCHEDULE_CONFIRM_MS, SAVE_ERROR, UNCONFIRMED, markFailed, newScheduleId, scheduleCid, matchesTarget,
+  SCHEDULE_CONFIRM_MS, SCHEDULE_RETAIN_MS, SAVE_ERROR, UNCONFIRMED, markFailed, newScheduleId, scheduleCid, matchesTarget,
   pastRetention, awaitingReceipt, decodeTable, persistOf, wireOf,
 } = require("./scheduleRecord");
 
@@ -19,19 +19,64 @@ const {
 const EMPTY = Object.freeze([]);
 class ScheduleBucket extends Map {
   #index;
+  #work;
+  #oldestTerminal = Infinity;
 
   set(id, entry) {
     this.#index = undefined;
+    this.touch(entry);
     return super.set(id, entry);
   }
   delete(id) {
-    this.#index = undefined;
+    this.#index = this.#work = undefined;
     return super.delete(id);
   }
   clear() {
-    this.#index = undefined;
+    this.#index = this.#work = undefined;
+    this.#oldestTerminal = Infinity;
     super.clear();
   }
+
+  // A late receipt or a scope change can move the retention boundary.
+  // Remember a lower bound so a replaced row can cause an early scan
+  // but never postpone one. A fresh scan computes the exact bound again.
+  touch(entry) {
+    this.#work = undefined;
+    if (entry.state !== "armed" && entry.state !== "held") {
+      this.#oldestTerminal = Math.min(this.#oldestTerminal, entry.stateAt);
+    }
+  }
+
+  expire(now) {
+    if (now - this.#oldestTerminal <= SCHEDULE_RETAIN_MS) return EMPTY;
+    this.#oldestTerminal = Infinity;
+    const expired = [];
+    for (const [id, entry] of this) {
+      if (pastRetention(entry, now)) {
+        this.delete(id);
+        expired.push(entry);
+      } else if (entry.state !== "armed" && entry.state !== "held") {
+        this.#oldestTerminal = Math.min(this.#oldestTerminal, entry.stateAt);
+      }
+    }
+    return expired;
+  }
+
+  // Recovery flags also clear without a state transition. Compact the
+  // working set in place on each read, in original table order. The
+  // caller takes its own snapshot before running callbacks.
+  candidates() {
+    const work = this.#work ?? [];
+    let count = 0;
+    for (const entry of this.#work ?? this.values()) {
+      if (entry.retireReason !== "access_changed" && (entry.state === "armed" || entry.state === "held" ||
+          entry.deliveryPending || entry._checkReceiptUntil || entry._restoreAlert)) work[count++] = entry;
+    }
+    work.length = count;
+    this.#work = work;
+    return work;
+  }
+
   #project() {
     if (this.#index) return this.#index;
     const rooms = new Map();
@@ -204,14 +249,9 @@ class ScheduleStore {
   }
 
   _pruneBucket(bucket, now) {
-    let changed = false;
-    for (const [id, entry] of bucket) {
-      if (!pastRetention(entry, now)) continue;
-      bucket.delete(id);
-      this._noteDirty(entry);
-      changed = true;
-    }
-    return changed;
+    const expired = bucket.expire(now);
+    for (const entry of expired) this._noteDirty(entry);
+    return expired.length > 0;
   }
 
   /** Retention also applies when no further updates occur in this account. */
@@ -472,9 +512,13 @@ class ScheduleStore {
   restrict(accountId, deviceId) {
     const now = this._now();
     let changed = false;
-    for (const entry of this._load(accountId).values()) {
+    const bucket = this._load(accountId);
+    for (const entry of bucket.values()) {
       if (entry.deviceId && entry.deviceId !== deviceId) continue;
-      if (this._applyAccess(entry, now)) changed = true;
+      if (this._applyAccess(entry, now)) {
+        bucket.touch(entry);
+        changed = true;
+      }
     }
     if (changed) this.saveUpdate(accountId);
   }
@@ -497,6 +541,7 @@ class ScheduleStore {
   /** Persist state transition and mark the room dirty (all engine transitions go through here). */
   update(entry, now = this._now(), writes = null) {
     entry.stateAt = now;
+    this._accounts.get(entry.accountId)?.touch(entry);
     this._noteDirty(entry);
     if (writes) {
       writes.add(entry.accountId);
@@ -529,9 +574,8 @@ class ScheduleStore {
   /** Pending final receipts need a deadline even after retirement. They do not count as armed. */
   armedEntries(includePending = false, includeRecovery = false) {
     const out = [];
-    for (const accountId of this._knownAccounts()) {
-      for (const entry of this._accounts.get(accountId).values()) {
-        if (entry.retireReason === "access_changed") continue;
+    for (const bucket of this._accounts.values()) {
+      for (const entry of bucket.candidates()) {
         if (entry.state === "armed" || (includePending && entry.deliveryPending) || (includeRecovery && (entry.state === "held" || entry._checkReceiptUntil || entry._restoreAlert))) out.push(entry);
       }
     }
@@ -541,7 +585,7 @@ class ScheduleStore {
   armedCount(accountId, roomId = null, includeHeld = false) {
     let armed = 0;
     const bucket = this._load(accountId);
-    for (const entry of roomId ? bucket.room(roomId) : bucket.values()) {
+    for (const entry of roomId ? bucket.room(roomId) : bucket.candidates()) {
       if (entry.state === "armed" || (includeHeld && entry.state === "held")) armed += 1;
     }
     return armed;

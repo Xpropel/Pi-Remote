@@ -132,3 +132,73 @@ test("recovery publishes a resolved alert and a newer replacement without revivi
   fresh.primeAll();
   assert.deepEqual(fresh.snapshot(), w.inbox.snapshot());
 });
+
+test("idle ticks and counts skip retained history right up to its first expiry", () => {
+  const w = makeWorld();
+  const rows = writeHistory(w, ACCT, 1200, "canceled");
+  w.store.primeAll();
+  w.engine.tick();
+  w.engine.tick();
+  let visits = 0;
+  for (const row of rows) {
+    const entry = w.store.get(ACCT, row.id);
+    Object.defineProperty(entry, "state", {
+      configurable: true,
+      get() { visits++; return "retired"; },
+    });
+  }
+  for (let i = 0; i < 20; i++) {
+    w.engine.tick();
+    assert.equal(w.store.armedCount(ACCT, null, true), 0);
+  }
+  w.setNow(rows[0].stateAt + 24 * 60 * 60 * 1000);
+  w.engine.tick();
+  assert.equal(visits, 0);
+  assert.ok(w.store.get(ACCT, rows[0].id));
+  w.advance(1);
+  w.engine.tick();
+  assert.equal(w.store.get(ACCT, rows[0].id), null);
+  assert.ok(w.store.get(ACCT, rows[1].id));
+  const disk = JSON.parse(fs.readFileSync(w.store._file(ACCT), "utf8"));
+  assert.equal(disk.entries.length, rows.length - 1);
+  visits = 0;
+  w.engine.tick();
+  assert.equal(visits, 0);
+});
+
+test("a warm timer list still observes receipt deadlines, an access change and new work", () => {
+  const w = makeWorld();
+  const day = 24 * 60 * 60 * 1000;
+  let shared = true;
+  w.store._access = () => ({ shared });
+  w.addRoom("room");
+  const send = at => w.engine.create(ACCT, { text: "timer", segment: "steer", kind: "once", at,
+    roomId: "room", expireAt: at + day }).entry;
+  const first = send(T0 + 1);
+  w.advance(1);
+  w.engine.tick();
+  w.deliveries[0].done({ ok: true, pending: true });
+  w.engine.tick();
+  assert.equal(w.store.armedCount(ACCT), 0);
+  assert.deepEqual(w.store.armedEntries(true).map(row => row.id), [first.id]);
+  w.advance(10 * 60 * 1000);
+  w.engine.tick();
+  assert.equal(first.state, "failed");
+  assert.equal(w.store.armedEntries(true, true).length, 0);
+  const next = send(w.now() + day);
+  assert.equal(w.store.armedCount(ACCT), 1);
+  shared = false;
+  w.store.restrict(ACCT, "dev-1");
+  assert.equal(w.store.armedCount(ACCT), 0);
+  assert.equal(w.store.armedEntries(true, true).length, 0);
+  shared = true;
+  const third = send(w.now() + day + 2);
+  w.advance(day + 1);
+  w.engine.tick();
+  const disk = JSON.parse(fs.readFileSync(w.store._file(ACCT), "utf8"));
+  assert.deepEqual(disk.entries.map(row => row.id), [third.id]);
+  assert.equal(w.store.findById(next.id), null);
+  w.advance(1);
+  w.engine.tick();
+  assert.deepEqual(w.deliveries.map(row => row.entry.id), [first.id, third.id]);
+});
