@@ -22,8 +22,8 @@ const { unspentTickets } = require("./scheduleHandoff");
  * @typedef {RecordFields & {creationKey?: string, replaces?: string, accessRevision?: string,
  *   unconfirmedFire?: number, canceledBeforeAck?: true, lastCanceled?: true, lastConfirmed?: true,
  *   handoff?: string, inFlight?: true}} Stored
- * @typedef {{fireNo: number, at: number, cid: string, handoff?: string,
- *   confirm?: () => void, cancel?: () => void}} Firing
+ * @typedef {{fireNo: number, at: number, cid: string, handoff?: string} &
+ *   ({confirm?: never, cancel?: never} | {confirm: () => void, cancel: () => void})} Firing
  * @typedef {RecordFields & {creationKey?: string, replaces?: string, _accessRevision?: string,
  *   _firing?: Firing | null, _missedOffline?: boolean, _restoreAlert?: boolean, _interrupted?: boolean,
  *   _unconfirmedFire?: number, _confirmedFire?: number, _canceledFire?: number, _checkReceiptUntil?: number,

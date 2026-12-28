@@ -52,6 +52,14 @@ function receiptTarget(entry) {
   return { id: entry.roomId, deviceId: entry.deviceId, accountId: entry.accountId };
 }
 
+// A whole batch has durable markers before the first call to the
+// host. Only a run with installed callbacks can have a live receipt.
+/** @param {import("./scheduleRecord").Entry} entry */
+function sentRun(entry) {
+  const firing = entry._firing;
+  return firing?.confirm ? firing : undefined;
+}
+
 class ScheduleEngine {
   constructor({ store, inbox = null, now, tickMs, graceMs, startGraceMs } = {}) {
     if (!store) throw new Error("ScheduleEngine requires a ScheduleStore");
@@ -178,7 +186,7 @@ class ScheduleEngine {
     const entry = typeof id === "string" ? this.store.get(accountId, id) : null;
     if (!entry || (entry.state !== "armed" && entry.state !== "held" && !entry._cancelPending)) return null;
     // Once the frame was sent, only the host can cancel its queued copy.
-    if (entry._firing && !(stopTimer && entry.kind === "every")) return { code: "queue_locked", error: "This run was sent to the host. If still pending, cancel it in the queue." };
+    if (sentRun(entry) && !(stopTimer && entry.kind === "every")) return { code: "queue_locked", error: "This run was sent to the host. If still pending, cancel it in the queue." };
     const prior = entry._cancelPending || entry.state;
     // Future runs stopped on the first attempt. A host receipt may
     // have settled the previous run while storage was unavailable.
@@ -192,12 +200,13 @@ class ScheduleEngine {
   /* ---------------- State transitions ---------------- */
 
   _retire(entry, reason, now, writes = null) {
-    if (entry._firing) {
+    const firing = sentRun(entry);
+    if (firing) {
       // Stop future runs now. The host may already be working on this
       // one. Persist the expected receipt with the stopped state so a
       // restart never turns it into a new dispatch or a false cancel.
-      entry.firedCount = entry._firing.fireNo;
-      entry.lastFiredAt = Math.min(entry._firing.at, now);
+      entry.firedCount = firing.fireNo;
+      entry.lastFiredAt = Math.min(firing.at, now);
       entry.deliveryPending = true;
     }
     entry.state = "retired";
@@ -347,7 +356,7 @@ class ScheduleEngine {
       this._changed();
       return true;
     }
-    if (entry._confirmedFire === parsed.fireNo || entry._canceledFire === parsed.fireNo || (entry._firing?.fireNo ?? entry.firedCount) !== parsed.fireNo) return false;
+    if (entry._confirmedFire === parsed.fireNo || entry._canceledFire === parsed.fireNo || (sentRun(entry)?.fireNo ?? entry.firedCount) !== parsed.fireNo) return false;
     this._fail(entry, now, errorText || "Message was not injected");
     this._changed();
     return true;
@@ -361,7 +370,7 @@ class ScheduleEngine {
     if (!parsed) return false;
     const entry = this.store.findById(parsed.scheduleId, sourceRoom);
     if (!entry) return false;
-    const pending = entry._firing?.fireNo ?? (entry.deliveryPending ? entry.firedCount : 0);
+    const pending = sentRun(entry)?.fireNo ?? (entry.deliveryPending ? entry.firedCount : 0);
     if (!pending || pending !== parsed.fireNo || entry._confirmedFire === pending ||
         entry._canceledFire === pending || entry._unconfirmedFire === pending) return false;
     this._fail(entry, now, UNCONFIRMED, pending);
@@ -380,8 +389,9 @@ class ScheduleEngine {
       this._settleLate(entry, parsed.fireNo, true, now);
       return true;
     }
-    if (entry._firing?.fireNo === parsed.fireNo) {
-      entry._firing.cancel();
+    const firing = sentRun(entry);
+    if (firing?.fireNo === parsed.fireNo) {
+      firing.cancel();
       return true;
     }
     if (!entry.deliveryPending || entry.firedCount !== parsed.fireNo) return false;
@@ -421,8 +431,9 @@ class ScheduleEngine {
     }
     // A real injection is stronger than a pending command reply. Commit now:
     // a restart between the two frames must not report this run as interrupted.
-    if (entry._firing?.fireNo === parsed.fireNo) {
-      entry._firing.confirm();
+    const firing = sentRun(entry);
+    if (firing?.fireNo === parsed.fireNo) {
+      firing.confirm();
       return;
     }
     if ((entry.deliveryPending || entry.state === "armed") &&
@@ -610,8 +621,11 @@ class ScheduleEngine {
       }
       this._changed();
     };
-    entry._firing.cancel = () => done({ ok: true, canceled: true });
-    entry._firing.confirm = () => done({ ok: true, confirmed: true });
+    entry._firing = {
+      ...entry._firing,
+      cancel: () => done({ ok: true, canceled: true }),
+      confirm: () => done({ ok: true, confirmed: true }),
+    };
     try {
       this.host.deliver(room, entry, fireNo, outcome => {
         if (!grouped || !this._timer || !outcome?.ok || settled) return done(outcome);

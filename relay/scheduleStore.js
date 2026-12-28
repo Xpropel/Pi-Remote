@@ -294,8 +294,18 @@ class ScheduleStore {
   /** Prepare one account at a time. A failed ticket write or fsync
    * blocks that command and the remaining group. The successful prefix
    * keeps its dispatch markers and can still resolve independently. */
-  dispatchGroup(group, now, deliver) {
-    const accountId = group[0].entry.accountId;
+  dispatchGroup(pending, now, deliver) {
+    const accountId = pending[0]?.entry.accountId;
+    const bucket = this._accounts.get(accountId);
+    if (!bucket) return;
+    // Maintenance listeners and earlier host deliveries may settle,
+    // postpone or remove work after the engine collected the due list.
+    // Never arm an old object, even when a replacement has the same ID.
+    const group = pending.filter(({ entry, fireNo }) =>
+      bucket.get(entry.id) === entry && entry.state === "armed" && !entry.deliveryPending &&
+      !entry._firing && !entry._missedOffline && entry.firedCount + 1 === fireNo &&
+      entry.nextAt <= now && now < entry.expireAt);
+    if (!group.length) return;
     const file = this._file(accountId);
     let handoff;
     let keep = false;

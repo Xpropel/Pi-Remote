@@ -202,3 +202,87 @@ test("a warm timer list still observes receipt deadlines, an access change and n
   w.engine.tick();
   assert.deepEqual(w.deliveries.map(row => row.entry.id), [first.id, third.id]);
 });
+
+for (const action of ["cancel", "purge", "replace", "defer"]) {
+  test("an earlier delivery can " + action + " a later account's work before it gets a handoff", () => {
+    const w = makeWorld();
+    w.addRoom("first");
+    w.addRoom("second", true, "later");
+    function add(account, roomId, text) {
+      return w.engine.create(account, { roomId, text, segment: "steer", kind: "every", intervalMs: 60000 }).entry;
+    }
+    const first = add(ACCT, "first", "first");
+    const changed = add("later", "second", "recalled");
+    const ready = add("later", "second", "kept");
+    const log = [];
+    w.engine.host.deliver = (_room, entry, _number, done) => {
+      log.push(entry.text);
+      if (entry.id === first.id) {
+        if (action === "cancel") assert.equal(w.engine.cancel("later", changed.id).retireReason, "canceled");
+        if (action === "purge") assert.equal(w.store.purgeSessions("later", row => row.id === changed.id), 1);
+        if (action === "replace") {
+          const old = w.store._load("later");
+          old.set(changed.id, { ...changed, text: "replacement", nextAt: w.now() + 60000 });
+          assert.ok(w.store.saveUpdate("later"));
+        }
+        if (action === "defer") {
+          changed.nextAt = w.now() + 60000;
+          assert.ok(w.store.update(changed));
+        }
+      }
+      done({ ok: true, confirmed: true });
+    };
+    w.advance(60000);
+    w.engine.tick();
+    assert.deepEqual(log, ["first", "kept"]);
+    const reopened = new ScheduleStore(w.accountsDir, { now: w.now });
+    reopened.primeAll();
+    assert.equal(reopened.readPending, false);
+    assert.equal(reopened.get("later", ready.id).firedCount, 1);
+    const after = reopened.get("later", changed.id);
+    if (action === "purge") assert.equal(after, null);
+    else {
+      assert.equal(after.state, action === "cancel" ? "retired" : "armed");
+      assert.equal(after.firedCount, 0);
+      assert.equal(after.text, action === "replace" ? "replacement" : "recalled");
+    }
+    w.engine.tick();
+    assert.equal(log.length, 2);
+  });
+}
+
+for (const action of ["end session", "cancel timer", "stop interval"]) {
+  test("prepared work has no outstanding receipt when an earlier same-account callback can " + action, () => {
+    const w = makeWorld();
+    w.addRoom("one");
+    w.addRoom("two");
+    const add = roomId => w.engine.create(ACCT, { roomId, text: roomId, segment: "steer", kind: "every", intervalMs: 60000 }).entry;
+    const first = add("one");
+    const later = add("two");
+    const sent = [];
+    let verdict;
+    w.engine.host.deliver = (_room, entry, _number, done) => {
+      sent.push(entry.id);
+      if (entry === first) {
+        if (action === "end session") verdict = w.engine.retireRoom("two");
+        else verdict = w.engine.cancel(ACCT, later.id, w.now(), action === "stop interval");
+      }
+      done({ ok: true, confirmed: true });
+    };
+    w.advance(60000);
+    w.engine.tick();
+    if (action === "end session") assert.equal(verdict, 1);
+    else assert.equal(verdict?.id, later.id);
+    assert.deepEqual(sent, [first.id]);
+    assert.equal(later.firedCount, 0);
+    assert.equal(later.deliveryPending, undefined);
+    const fresh = new ScheduleStore(w.accountsDir, { now: w.now });
+    fresh.primeAll();
+    assert.equal(fresh.readPending, false);
+    assert.equal(fresh.get(ACCT, later.id)?.firedCount, 0);
+    assert.equal(fresh.get(ACCT, later.id)?.state, "retired");
+    w.advance(10 * 60 * 1000);
+    w.engine.tick();
+    assert.equal(later.state, "retired");
+  });
+}
