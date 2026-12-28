@@ -254,7 +254,10 @@ export class QueryClient {
 
   private withdraw(job: Job) {
     const link = this.connection
-    if (!job.id || (!job.op.startsWith("models.") && job.op !== "usage.get" && job.op !== "profile.read" && job.op !== "sessions.searchContent" && job.op !== "sessions.export") || link?.socket.readyState !== 1) return
+    if (!job.id || link?.socket.readyState !== 1) return
+    // Only these lookups always finish synchronously on the relay. Even
+    // a single session or timer read can wait behind a catalog commit.
+    if (job.op === "roster.get" || job.op === "pairings.lookup" || job.op === "viewers.list") return
     const cancel = JSON.stringify({ type: "cancel", id: job.id, op: job.op })
     try { if (link.channel.acceptsFrame(cancel)) link.socket.send(cancel) }
     catch { /* Socket teardown also withdraws device work. */ }

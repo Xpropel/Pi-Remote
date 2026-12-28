@@ -4,7 +4,7 @@ import { parseSessionUpdate } from "../sessionRemoved.ts"
 import type { Params, Query } from "./queryClient.ts"
 
 type Batch = Params<"sessions.check">
-type Scope = { controller: AbortController; apply: (result: SessionCheck, pushed: boolean) => Promise<boolean> }
+type Scope = { apply: (result: SessionCheck, pushed: boolean) => Promise<boolean> }
 
 function validFor(batch: Batch, result: SessionCheck) {
   if (result.deviceId !== batch.deviceId || result.accessRevision !== batch.accessRevision) return false
@@ -26,18 +26,18 @@ export class SessionChecks {
   private waiting = new Map<string, Set<string>>()
   private delayed = new Map<string, Set<string>>()
   private timer?: ReturnType<typeof setTimeout>
-  private active?: { deviceId: string; ids: Set<string> }
+  private active?: { deviceId: string; ids: Set<string>; controller: AbortController }
 
   constructor(query: Query) { this.query = query }
 
   connect(apply: Scope["apply"]) {
     this.disconnect()
-    this.scope = { controller: new AbortController(), apply }
+    this.scope = { apply }
   }
 
   disconnect() {
-    this.scope?.controller.abort()
     this.scope = undefined
+    this.active?.controller.abort()
     clearTimeout(this.timer)
     this.timer = undefined
     this.active = undefined
@@ -61,7 +61,10 @@ export class SessionChecks {
       if (revisions.get(id) === prior) continue
       this.delayed.delete(id)
       if (!revisions.has(id)) this.waiting.delete(id)
-      if (this.active?.deviceId === id) this.active.ids.clear()
+      if (this.active?.deviceId === id) {
+        this.active.ids.clear()
+        this.active.controller.abort()
+      }
     }
     this.revisions = revisions
     void this.next()
@@ -97,6 +100,9 @@ export class SessionChecks {
       this.delayed.get(deviceId)?.delete(id)
       this.waiting.get(deviceId)?.delete(id)
     }
+    // A partial push still needs the remaining results. Once every
+    // requested ID has a newer answer, give the next computer its turn.
+    if (this.active?.deviceId === deviceId && !this.active.ids.size) this.active.controller.abort()
     const retry = () => { if (this.scope === scope && this.revisions.get(deviceId) === result.accessRevision) this.defer(deviceId, ids) }
     void scope.apply(result, true).then(ok => { if (!ok) retry() }, retry)
     return true
@@ -135,13 +141,13 @@ export class SessionChecks {
       if (group.size) this.waiting.set(deviceId, group)
       const accessRevision = this.revisions.get(deviceId)
       if (!accessRevision || !ids.length) continue
-      const active = { deviceId, ids: new Set(ids) }
+      const active = { deviceId, ids: new Set(ids), controller: new AbortController() }
       this.active = active
       try {
         const batch = { deviceId, accessRevision, ids }
-        const result = await this.query("sessions.check", batch, { signal: scope.controller.signal, background: true })
+        const result = await this.query("sessions.check", batch, { signal: active.controller.signal, background: true })
         if (this.scope !== scope) return
-        if (accessRevision !== this.revisions.get(deviceId)) continue
+        if (active.controller.signal.aborted || accessRevision !== this.revisions.get(deviceId)) continue
         if (!validFor(batch, result)) {
           this.defer(deviceId, active.ids)
           continue
@@ -158,7 +164,7 @@ export class SessionChecks {
         // A retired computer may still have old local drafts. An explicit
         // refusal cannot erase those drafts or trigger a retry loop.
         const retry = !(error && typeof error === "object" && "retryable" in error && error.retryable === false)
-        if (retry && this.scope === scope) this.defer(deviceId, active.ids)
+        if (retry && this.scope === scope && !active.controller.signal.aborted) this.defer(deviceId, active.ids)
       } finally {
         if (this.active === active) this.active = undefined
       }

@@ -1,8 +1,9 @@
 import assert from "node:assert/strict"
-import { getEventListeners } from "node:events"
+import { getEventListeners, once } from "node:events"
 import { setImmediate as flush } from "node:timers/promises"
 import test from "node:test"
 import { openDataRelay, sessionRows } from "./helpers/data-relay.mjs"
+import { holdCatalogCommit, publisher } from "./helpers/catalog.cjs"
 import { CommandChannel } from "../ui/src/relay/commands.ts"
 import { indexSessions, sessionForTarget } from "../ui/src/pi/model/sidebarSource.ts"
 import { RelayError } from "../ui/src/relay/devices.ts"
@@ -525,18 +526,20 @@ test("one trailing refresh, a preserved user request for another page, and indep
   client.connect(ws, channel)
   library.connect(owner, new Map())
   library.roster([device], "d")
-  assert.equal(ws.sent[3].params.cursor, A + ".2", "complete the interrupted continuation")
-  reply(ws.sent[3], page(A, 7, 2, 2))
+  assert.deepEqual(ws.sent[3], { type: "cancel", id: ws.sent[2].id, op: "sessions.list" })
+  assert.equal(ws.sent[4].params.cursor, A + ".2", "complete the interrupted continuation")
+  reply(ws.sent[4], page(A, 7, 2, 2))
   await flush()
   assert.equal(library.snapshot().sessionPages.d.loaded, 4)
   assert.equal(library.snapshot().sessionPages.d.expanded, true)
   library.refresh("d")
   library.connect({ ...owner, loginId: "different" }, new Map())
   library.roster([device], "d")
-  assert.equal(ws.sent[5].params.ifRevision, undefined)
+  assert.deepEqual(ws.sent[6], { type: "cancel", id: ws.sent[5].id, op: "sessions.list" })
+  assert.equal(ws.sent[7].params.ifRevision, undefined)
   assert.deepEqual(Object.keys(library.snapshot().sessionsByDevice), [])
-  reply(ws.sent[4], page(A, 7, 0, 4))
-  reply(ws.sent[5], page(B, 1, 0, 1))
+  reply(ws.sent[5], page(A, 7, 0, 4))
+  reply(ws.sent[7], page(B, 1, 0, 1))
   await flush()
   assert.deepEqual(library.snapshot().sessionsByDevice.d.map(row => row.name), [B])
   library.reset()
@@ -554,15 +557,16 @@ test("a queued page request cannot carry over to a replacement device scope", as
   library.more("d")
   const replaced = { ...device, accessRevision: "b".repeat(32) }
   library.roster([replaced], "d")
-  assert.equal(ws.sent.length, 3)
-  assert.equal(ws.sent[2].params.cursor, undefined)
-  assert.equal(ws.sent[2].params.accessRevision, replaced.accessRevision)
+  assert.equal(ws.sent.length, 4)
+  assert.deepEqual(ws.sent[2], { type: "cancel", id: ws.sent[1].id, op: "sessions.list" })
+  assert.equal(ws.sent[3].params.cursor, undefined)
+  assert.equal(ws.sent[3].params.accessRevision, replaced.accessRevision)
   reply(ws.sent[1], unchanged(A, 7, 2))
-  reply(ws.sent[2], page(B, 8, 0, 2))
+  reply(ws.sent[3], page(B, 8, 0, 2))
   await flush()
   assert.equal(library.snapshot().sessionPages.d.loadingMore, false)
   assert.equal(library.snapshot().sessionPages.d.loaded, 2)
-  assert.equal(ws.sent.length, 3)
+  assert.equal(ws.sent.length, 4)
   library.reset()
 })
 
@@ -1018,8 +1022,61 @@ test("session checks enforce exact device and ID scope, retry just pending work 
   checks.receive(event, () => true)
   await flush()
   t.mock.timers.tick(5000)
-  assert.equal(ws.sent.length, 4)
+  assert.equal(ws.sent.length, 5)
+  assert.deepEqual(ws.sent[4], { type: "cancel", id: ws.sent[3].id, op: "sessions.check" })
   assert.equal(applied.length, 2)
+  assert.equal(client.size, 0)
+})
+
+test("a completely superseded status read releases the next computer without delaying or replaying cleanup", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const { query, ws, reply, client } = transport()
+  const checks = new SessionChecks(query)
+  t.after(() => checks.disconnect())
+  const applied = []
+  checks.connect(async (data, push) => { applied.push([data.deviceId, ...data.removed, push]); return true })
+  const elsewhere = { ...device, id: "elsewhere" }
+  checks.roster([device, elsewhere])
+  checks.add([{ deviceId: "d", ids: ["one", "two"] }, { deviceId: elsewhere.id, ids: ["other"] }])
+  const push = id => checks.receive({ type: "update", op: "sessions.check",
+    data: { accessRevision, deviceId: "d", removed: [id], restored: [], pending: [] } }, () => true)
+  push("two")
+  await flush()
+  assert.equal(ws.sent.length, 1, "the first computer still has one unresolved session")
+  push("one")
+  await flush()
+  assert.deepEqual(ws.sent[1], { type: "cancel", op: "sessions.check", id: ws.sent[0].id })
+  assert.deepEqual(ws.sent[2].params, { deviceId: elsewhere.id, accessRevision, ids: ["other"] })
+  reply(ws.sent[0], { accessRevision, deviceId: "d", removed: [], restored: [["two", 9]], pending: ["one"] })
+  reply(ws.sent[2], { accessRevision, deviceId: elsewhere.id, removed: ["other"], restored: [], pending: [] })
+  await flush()
+  t.mock.timers.tick(15_000)
+  assert.deepEqual(applied, [["d", "two", true], ["d", "one", true], ["elsewhere", "other", false]])
+  assert.equal(ws.sent.length, 3)
+  assert.equal(client.size, 0)
+})
+
+test("an updated computer restarts outstanding checks on the new grant, even after a late retryable failure", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const { query, ws, reply, fail, client } = transport()
+  const checks = new SessionChecks(query)
+  t.after(() => checks.disconnect())
+  const applied = []
+  checks.connect(async data => { applied.push(data); return true })
+  checks.roster([device])
+  checks.add([{ deviceId: "d", ids: ["work"] }])
+  const next = { ...device, accessRevision: "b".repeat(32) }
+  checks.roster([next])
+  await flush()
+  assert.deepEqual(ws.sent[1], { type: "cancel", op: "sessions.check", id: ws.sent[0].id })
+  const request = ws.sent[2]
+  assert.deepEqual(request.params, { deviceId: "d", accessRevision: next.accessRevision, ids: ["work"] })
+  fail(ws.sent[0], "busy", { retryAfterMs: 400 })
+  reply(request, { accessRevision: next.accessRevision, deviceId: "d", removed: [], restored: [], pending: [] })
+  await flush()
+  t.mock.timers.tick(15_000)
+  assert.equal(ws.sent.length, 3)
+  assert.deepEqual(applied, [])
   assert.equal(client.size, 0)
 })
 
@@ -1165,6 +1222,73 @@ test("loading updates do not postpone a preview deadline and a failed decrypt ca
   assert.equal(status().code, "crypto_required")
   close()
   assert.equal(status(), undefined)
+})
+
+test("closing views releases their actual relay readers during a catalog commit and host settings lookup", async t => {
+  const app = await openDataRelay()
+  t.after(app.close)
+  const pc = await app.connect([], "local")
+  const deviceId = "pc"
+  pc.send({ type: "device_register", device: { id: deviceId, platform: "linux", name: "Desk", sessionAccess: "all" } })
+  await pc.next(msg => msg.type === "room_list")
+  const write = publisher(pc)
+  const rows = sessionRows(300)
+  await write.publish(rows, { full: true })
+  const phone = await app.connect(["room.schedule"])
+  const [viewer] = app.relay.rooms.viewers
+  const client = new QueryClient()
+  t.after(() => client.disconnect())
+  const wire = []
+  const ws = {
+    get readyState() { return phone.socket.readyState },
+    send(text) { wire.push(JSON.parse(text)); phone.socket.send(text) },
+  }
+  client.connect(ws, new CommandChannel())
+  phone.socket.on("message", bytes => client.receive(ws, JSON.parse(bytes)))
+  const roundTrip = async () => {
+    const done = once(phone.socket, "pong")
+    phone.socket.ping()
+    await done
+  }
+  const target = { deviceId, accessRevision: phone.grants.get(deviceId) }
+  const roomId = rows[0].id
+  const schedule = { ...target, ifAccountId: phone.auth.accountId, roomId, clearedAt: 0 }
+  const hold = holdCatalogCommit(t, app.relay)
+  rows[0].name = "Revised"
+  const completion = write.publish(rows, { full: true })
+  let active, held
+  try {
+    await hold.ready(completion)
+    const barrier = app.relay.rooms.catalogImports.committing.get(deviceId)
+    active = client.query("sessions.get", { ...target, sessionId: roomId })
+    const shared = new AbortController()
+    const leaving = client.query("sessions.get", { ...target, sessionId: roomId }, { signal: shared.signal })
+    shared.abort()
+    await assert.rejects(leaving, { name: "AbortError" })
+    for (const [op, params] of [
+      ["sessions.list", target], ["sessions.check", { ...target, ids: [roomId] }],
+      ["sessions.search", { ...target, query: "notes" }], ["sessions.get", { ...target, sessionId: rows[1].id }],
+      ["schedules.list", schedule], ["schedules.text", { ...schedule, scheduleId: "sch_12345678" }],
+      ["mcp.servers", target],
+    ]) {
+      const controller = new AbortController()
+      const pending = client.query(op, params, { signal: controller.signal })
+      controller.abort()
+      await assert.rejects(pending, { name: "AbortError" })
+    }
+    await roundTrip()
+    await pc.next(msg => msg.type === "mcp_request")
+    held = [viewer._dataQueries.pending.size, barrier.size]
+  } finally { hold.release() }
+  assert.ok((await completion).catalogDigest)
+  assert.equal((await active).session.name, "Revised")
+  await roundTrip()
+  assert.deepEqual(held, [1, 1], "only the shared lookup still has a reader")
+  assert.equal(viewer._dataQueries.pending.size, 0)
+  assert.equal(client.size, 0)
+  const canceled = wire.filter(isCancelFrame)
+  assert.deepEqual(canceled.map(msg => msg.id), wire.filter(isQueryFrame).slice(1).map(msg => msg.id))
+  assert.equal(phone.messages.filter(msg => msg.type === "result").length, 1)
 })
 
 test("real v5 viewer reads a deep library, applies one edit, rebuilds a damaged delta and verifies a restored row", async t => {
