@@ -51,14 +51,13 @@ function decode(token, scope, keys) {
 
 // All SQL fragments are defined by the repository. Cursors and search text
 // are bound parameters. The boundary row may have moved or been deleted.
+// The caller binds LIMIT last, with a lookahead only if needed.
 /**
- * @template {Row} T
- * @param {{one: Reader["one"], all: (sql: string, ...args: Binding[]) => T[]}} db
  * @param {Pick<import("./request.mjs").Actor, "id" | "revision">} actor
  * @param {Filters} query
  * @param {Selection} selection
  */
-function page(db, actor, query, { kind, target, fields, source, args, prefix = "", onExtra }) {
+function pageQuery(actor, query, { kind, target, fields, source, args }) {
   const { before, after, q } = query;
   const keys = order[kind];
   const scope = digest(JSON.stringify([kind, actor.id, actor.revision, target, q])).slice(0, 24);
@@ -78,9 +77,23 @@ function page(db, actor, query, { kind, target, fields, source, args, prefix = "
     compare(newer) + " (" + keys.map(() => "?").join(",") + ")";
   const direction = ascending !== !!after ? " ASC" : " DESC";
   const sort = keys.map(([column]) => column + direction).join(",");
-  const rows = db.all(prefix + "SELECT " + fields + " " + source +
-    (boundary ? predicate(!!after) : "") + " ORDER BY " + sort + " LIMIT ?",
-    ...args, ...pivot, limits.page + 1);
+  const sql = "SELECT " + fields + " " + source + (boundary ? predicate(!!after) : "") +
+    " ORDER BY " + sort + " LIMIT ?";
+  return { sql, bindings: [...args, ...pivot], cursor, predicate, position };
+}
+
+/**
+ * @template {Row} T
+ * @param {{one: Reader["one"], all: (sql: string, ...args: Binding[]) => T[]}} db
+ * @param {Pick<import("./request.mjs").Actor, "id" | "revision">} actor
+ * @param {Filters} query
+ * @param {Selection} selection
+ */
+function page(db, actor, query, selection) {
+  const { before, after } = query;
+  const { source, args, prefix = "", onExtra } = selection;
+  const { sql, bindings, cursor, predicate, position } = pageQuery(actor, query, selection);
+  const rows = db.all(prefix + sql, ...bindings, limits.page + 1);
   const more = rows.length > limits.page;
   if (more) {
     const extra = rows.pop();
@@ -98,7 +111,7 @@ function page(db, actor, query, { kind, target, fields, source, args, prefix = "
 
 /** @param {Filters} query @param {readonly string[]} columns */
 function search(query, columns) {
-  if (!query.q) return { sql: "", args: [] };
+  if (!query.q) return { sql: "", args: [], usesTeamLower: false };
   // Stored labels are NFC. Keep ASCII and uncased terms in SQLite, whose
   // built-in lower() only converts ASCII. Use the same Unicode folding at
   // both ends for names such as Éléonore and Анна.
@@ -114,7 +127,10 @@ function search(query, columns) {
     const folded = dotted ? `replace(${key},'\u0130','i\u0307')` : key;
     return `instr(${folded},?)>0`;
   };
-  return { sql: " AND (" + columns.map(contains).join(" OR ") + ")", args: columns.map(() => value) };
+  return {
+    sql: " AND (" + columns.map(contains).join(" OR ") + ")",
+    args: columns.map(() => value), usesTeamLower: convert === "team_lower",
+  };
 }
 
-module.exports = { page, search };
+module.exports = { page, pageQuery, search };

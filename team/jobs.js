@@ -4,7 +4,7 @@ const { createHmac } = require("node:crypto");
 const { Projects } = require("./projects");
 const { check, exact, text, requestId, opaqueId, permits, digest, matches } = require("./access");
 
-const { page, search } = require("./pages");
+const { page, pageQuery, search } = require("./pages");
 const { recordUsage } = require("./usage");
 const {
   activeStates, hasTeamCredential, historyStates, limits, prompt, reply, retrySource, taskState, taskStatus, taskIssue,
@@ -21,7 +21,7 @@ const { integer, label, optionalInteger, optionalLabel, flag } = require("./rows
  * @typedef {import("./protocol/contract.mjs").Result<"submitTask">} Receipt
  * @typedef {import("./protocol/contract.mjs").Result<"messages">["items"][number]} Message
  * @typedef {import("./protocol/contract.mjs").Query<"active" | "history">} TaskFilter
- * @typedef {{where: string, args: (string | number)[]}} Criteria
+ * @typedef {{section: TaskSection, where: string, args: (string | number)[]}} Criteria
  * @typedef {{state: "done" | "failed" | "interrupted", text?: string, stopReason?: "length",
  *   issue?: NonNullable<import("./protocol/models.mjs").TaskItem["issue"]>, usage?: import("./usage").Metering}} Completion
  * @typedef {{changedJob?: import("./request.mjs").JobChange, member?: string}} Dispatch
@@ -97,26 +97,79 @@ function live(db, job) {
     allowed(db, job.approver, job.approver_rev, job.project, "approve");
 }
 
-// Many reviews can share an author or conversation. Check each eligible
-// name and title once, then share the matching sequence numbers between
-// the page and count. Intermediate rows contain no prompts or feedback.
-/** @param {Criteria} filter @param {TaskSection} section @param {TaskFilter} query */
-function taskSearch(filter, section, query) {
-  if (section === "reviews" && query.q) {
-    const author = search(query, ["m.name"]), thread = search(query, ["t.title"]);
-    const prefix = `WITH pending AS NOT MATERIALIZED (
-        SELECT j.seq,j.member,j.thread FROM jobs j INDEXED BY approval_page WHERE ${filter.where}
-      ), matching AS MATERIALIZED (
-        SELECT seq FROM pending WHERE member IN (
-          SELECT m.id FROM members m WHERE m.id IN (SELECT member FROM pending)${author.sql}
-        ) OR thread IN (
-          SELECT t.id FROM threads t WHERE t.id IN (SELECT thread FROM pending) AND t.deleted IS NULL${thread.sql}
-        )
-      ) `;
-    return { prefix, where: "j.seq IN matching", args: [...filter.args, ...author.args, ...thread.args] };
+// A cursor can make SQLite prefer member_queue and sort all remaining
+// previews. Keep the scan in sequence order within the current grant.
+const taskTables = {
+  active: "jobs j INDEXED BY active_page",
+  history: "jobs j INDEXED BY history_page",
+  reviews: "jobs j INDEXED BY approval_page",
+};
+const taskFields = `j.seq,j.id,j.member AS memberId,j.thread AS threadId,j.state,j.revision,j.due,j.created,j.updated,j.issue,
+  substr(j.prompt,1,${limits.taskPreviewBytes}) AS preview,octet_length(j.prompt) AS promptBytes,
+  (SELECT name FROM members WHERE id=j.member) AS author,t.title,j.rejection_reason`;
+// Keep ordered jobs first. A small directory can otherwise make SQLite
+// sort every prompt preview before limiting the page after ANALYZE.
+/** @param {string} table @param {string} where */
+const taskSource = (table, where) => `FROM ${table} CROSS JOIN threads t ON t.id=j.thread
+  WHERE t.deleted IS NULL AND ${where}`;
+
+// Keep native title searches on the ordered index. For review authors
+// and Unicode case folding, share the matching IDs so each eligible
+// label crosses the SQLite/JS boundary at most once per request.
+/** @param {Criteria} filter @param {TaskFilter} query */
+function taskMatches(filter, query) {
+  const table = taskTables[filter.section];
+  const title = search(query, ["t.title"]);
+  const reviews = filter.section === "reviews";
+  if (!reviews && !title.usesTeamLower) {
+    return {
+      sql: `matching AS NOT MATERIALIZED (SELECT j.seq ${taskSource(table, filter.where)}${title.sql})`,
+      args: [...filter.args, ...title.args],
+    };
   }
-  const match = search(query, ["t.title"]);
-  return { prefix: "", where: filter.where + match.sql, args: query.q ? [...filter.args, ...match.args] : filter.args };
+  const author = reviews ? search(query, ["m.name"]) : { sql: "", args: [] };
+  const authors = reviews ? `authors AS MATERIALIZED (
+      SELECT m.id FROM members m WHERE m.id IN (SELECT member FROM eligible)${author.sql}
+    ), ` : "";
+  const sql = `eligible AS NOT MATERIALIZED (
+      SELECT j.seq,j.thread${reviews ? ",j.member" : ""} FROM ${table} WHERE ${filter.where}
+    ), ${authors}titles AS MATERIALIZED (
+      SELECT t.id FROM threads t WHERE t.id IN (SELECT thread FROM eligible) AND t.deleted IS NULL${title.sql}
+    ), matching AS NOT MATERIALIZED (
+      SELECT seq FROM eligible WHERE ${reviews ? "member IN authors OR " : ""}thread IN titles
+    )`;
+  return { sql, args: [...filter.args, ...author.args, ...title.args] };
+}
+
+/**
+ * @param {Database} db
+ * @param {Actor} actor
+ * @param {TaskFilter} query
+ * @param {(string | number)[]} target
+ * @param {Criteria} filter
+ */
+function searchTasks(db, actor, query, target, filter) {
+  const matches = taskMatches(filter, query);
+  const { sql, bindings, cursor } = pageQuery(actor, query, {
+    kind: "tasks", target, fields: "j.seq", args: matches.args,
+    source: "FROM matching j WHERE (SELECT total FROM bounds)>0",
+  });
+  // Select one page of job IDs before reading any prompts or feedback.
+  // Keep the aggregate row even if a decision emptied the requested page.
+  const source = taskSource("jobs j", `j.seq IN (${sql})`);
+  const rows = db.all(`WITH ${matches.sql}, bounds AS MATERIALIZED (
+      SELECT count(*) AS total,min(seq) AS oldest,max(seq) AS newest FROM matching
+    )
+    SELECT * FROM bounds LEFT JOIN (SELECT ${taskFields} ${source}) ON TRUE ORDER BY seq DESC`,
+    ...bindings, limits.page);
+  const bounds = rows[0];
+  const total = integer(bounds?.total);
+  if (bounds.seq === null) rows.pop();
+  const first = rows[0], last = rows.at(-1);
+  return { items: rows, total, page: {
+    previous: first && integer(first.seq) < integer(bounds.newest) ? cursor(first) : null,
+    next: last && integer(last.seq) > integer(bounds.oldest) ? cursor(last) : null,
+  } };
 }
 
 /** @param {Row} row @returns {Message} */
@@ -294,18 +347,19 @@ class TeamStore extends Projects {
   taskFilter(actor, project, section) {
     const base = "j.project=? AND j.project_rev=?";
     const args = [project.id, project.revision, actor.id];
-    if (section === "reviews") return { where: base + " AND j.member!=? AND j.state='approval'", args };
+    if (section === "reviews") return { section, where: base + " AND j.member!=? AND j.state='approval'", args };
     const states = section === "active" ? "('queued','approval','running')" : "('interrupted','failed','rejected','missed')";
     return {
-      where: base + " AND j.member=? AND j.member_rev=? AND j.state IN " + states,
+      section, where: base + " AND j.member=? AND j.member_rev=? AND j.state IN " + states,
       args: [...args, actor.revision],
     };
   }
 
-  /** @param {Criteria} filter @param {string} [index] */
-  taskCount({ where, args }, index = "") {
+  /** @param {Criteria} filter */
+  taskCount({ section, where, args }) {
     // Deleting a thread marks every job 'deleted' in the same transaction.
-    return integer(this.db.one(`SELECT count(*) AS n FROM jobs j${index} WHERE ${where}`, ...args)?.n);
+    const table = section === "reviews" ? "jobs j INDEXED BY approval_counts" : taskTables[section];
+    return integer(this.db.one(`SELECT count(*) AS n FROM ${table} WHERE ${where}`, ...args)?.n);
   }
 
   // Status-only projection. The composer never needs the queued text.
@@ -313,7 +367,7 @@ class TeamStore extends Projects {
   taskSummary(actor, projectId) {
     const project = this.project(actor, projectId);
     const { where, args } = this.taskFilter(actor, project, "active");
-    const pending = this.db.all(`SELECT j.id,j.thread AS threadId,j.state,j.revision FROM jobs j WHERE ${where}
+    const pending = this.db.all(`SELECT j.id,j.thread AS threadId,j.state,j.revision FROM ${taskTables.active} WHERE ${where}
       ORDER BY (j.state='running') DESC,j.seq DESC`, ...args);
     check(pending.every(taskStatus.is), "unavailable", 503);
     const reviews = permits(project.bits, "approve") ? this.taskCount(this.taskFilter(actor, project, "reviews")) : 0;
@@ -332,36 +386,21 @@ class TeamStore extends Projects {
     const project = this.project(actor, projectId, section === "reviews" ? "approve" : "view");
     const filter = this.taskFilter(actor, project, section);
     const target = [projectId, project.revision, section];
-    let index = "";
     if (query.state) {
-      // State alone can make SQLite scan this member's matching jobs in
-      // every project. Keep both the page and its count in the current grant.
       check(section !== "reviews");
-      index = section === "active" ? " INDEXED BY active_page" : " INDEXED BY history_page";
       filter.where += " AND j.state=?";
       filter.args.push(query.state);
       target.push(query.state);
     }
-    // Search only metadata already visible in this section. Keep prompts
-    // and private rejection reasons out of both filtering and counting.
-    const { prefix, args, where } = taskSearch(filter, section, query);
-    // Keep jobs first in SQLite's join order and fetch author names only
-    // for displayed rows. After ANALYZE, a small directory can otherwise
-    // cause a sort of the whole history, including every prompt preview.
-    const source = `FROM jobs j${index} CROSS JOIN threads t ON t.id=j.thread
-      WHERE t.deleted IS NULL AND ${where}`;
-    const result = page(this.db, actor, query, {
-      kind: "tasks", target, args, source, prefix,
-      fields: `j.seq,j.id,j.member AS memberId,j.thread AS threadId,j.state,j.revision,j.due,j.created,j.updated,j.issue,
-        substr(j.prompt,1,${limits.taskPreviewBytes}) AS preview,length(CAST(j.prompt AS BLOB)) AS promptBytes,
-        (SELECT name FROM members WHERE id=j.member) AS author,t.title,j.rejection_reason` +
-        (prefix ? ",(SELECT count(*) FROM matching) AS matchTotal" : ""),
-    });
-    let total = result.items.length;
-    if (query.before || query.after || result.page.next) {
-      // A moved cursor can return no rows while earlier matches still exist.
-      if (!query.q) total = this.taskCount(filter, index);
-      else total = integer(result.items[0]?.matchTotal ?? this.db.one(prefix + "SELECT count(*) AS n " + source, ...args)?.n);
+    let result, total;
+    if (query.q) {
+      result = searchTasks(this.db, actor, query, target, filter);
+      total = result.total;
+    } else {
+      result = page(this.db, actor, query, {
+        kind: "tasks", target, fields: taskFields, source: taskSource(taskTables[section], filter.where), args: filter.args,
+      });
+      total = query.before || query.after || result.page.next ? this.taskCount(filter) : result.items.length;
     }
     const items = result.items.map(row => listedTask(row, actor.id, section));
     return { page: result.page, projectId, total, items };

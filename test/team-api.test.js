@@ -1922,7 +1922,7 @@ test("task filters match permitted titles and review authors across pages and bi
   await read(fresh, "history", { ...history, before: rejected.page.next }, 400);
 });
 
-test("review search checks each eligible name and title once for the first page and total", t => {
+test("review search checks each eligible name and title once per page, including moved cursors", t => {
   const { searchKey } = require("../team/protocol/models.mjs");
   const setup = seed(t, 1200);
   const db = openTeam(setup.dir);
@@ -1948,27 +1948,39 @@ test("review search checks each eligible name and title once for the first page 
       checks.push(value);
       return searchKey(value);
     });
-    const read = (q, before) => store.taskPage(owner, setup.projectId, "reviews", { q, before });
+    const read = (q, cursor) => {
+      checks.length = 0;
+      const result = store.taskPage(owner, setup.projectId, "reviews", { q, ...cursor });
+      assert.equal(checks.length, new Set(checks).size);
+      return result;
+    };
     const page = read("ÉQUIPE");
     assert.equal(page.total, 63);
     assert.equal(page.items.length, 40);
     assert.deepEqual(checks.sort(), ["Session 2", "Zoë", "Équipe"].sort());
-    const next = read("ÉQUIPE", page.page.next);
+    const next = read("ÉQUIPE", { before: page.page.next });
     assert.equal(next.total, 63);
+    assert.deepEqual(read("ÉQUIPE", { after: next.page.previous }), page);
     assert.deepEqual(ids([...page.items, ...next.items]), ids(jobs).reverse());
     assert.equal(read("zoë").total, 64);
     // A name match must not keep a retired conversation in the total.
     store.removeThread(owner, setup.thread(2), { proof: setup.first.key, projectRevision: 1, operationId: randomUUID() });
     const remaining = read("zoë");
     assert.equal(remaining.total, 63);
-    assert.equal(read("zoë", remaining.page.next).items.length, 23);
+    assert.equal(read("zoë", { before: remaining.page.next }).items.length, 23);
     assert.equal(read("Unrelated").total, 0);
     for (const item of next.items) store.decide(owner, item.id, {
       operationId: randomUUID(), action: "reject", taskRevision: 1, projectRevision: 1,
     });
-    const emptied = read("ÉQUIPE", page.page.next);
+    const emptied = read("ÉQUIPE", { before: page.page.next });
     assert.equal(emptied.total, 40);
     assert.equal(emptied.items.length, 0);
+    assert.deepEqual(emptied.page, { previous: null, next: null });
+    assert.deepEqual(checks.sort(), ["Zoë", "Équipe"].sort());
+    // The previous anchor is gone. All remaining rows fit on one page.
+    const only = read("ÉQUIPE", { after: next.page.previous });
+    assert.deepEqual(only.items, page.items);
+    assert.deepEqual(only.page, { previous: null, next: null });
   } finally { db.close(); }
 });
 
@@ -1987,6 +1999,15 @@ test("history reads stay within the current revisions and preview only one page 
         SELECT printf('%032x',i),printf('%032x',i),'sample',?,1,?,CASE WHEN i>2000 THEN 2 ELSE 1 END,
           printf('%032x',1+i%32),'Request',1700000000000+i,'missed',1700000000000+i FROM rows`,
       owner.id, setup.projectId);
+      // Many occasional authors bias SQLite's average rows per member.
+      // With a cursor the planner can switch to member_queue and sort
+      // the entire remaining history of this unusually busy author.
+      db.db.exec(`INSERT INTO members(id,name,login,role,active,revision,key_hash,created)
+        SELECT id,title,title,'member',1,1,id,created FROM threads;
+        INSERT INTO grants(member,project,bits) SELECT id,project,3 FROM threads;
+        INSERT INTO jobs(id,request,fingerprint,member,member_rev,project,project_rev,thread,prompt,created,state)
+        SELECT printf('%032x',3000+rowid),id,'sample',id,1,project,2,id,'Other',created,'approval' FROM threads;
+        UPDATE threads SET title='Équipe '||title`);
     });
     db.db.exec("ANALYZE");
     // Instrument the SQL projection so a sort that reads every prompt is
@@ -1996,19 +2017,40 @@ test("history reads stay within the current revisions and preview only one page 
       previews++;
       return value.slice(start - 1, start - 1 + size);
     });
+    const { searchKey } = require("../team/protocol/models.mjs");
+    let titles = 0;
+    db.db.function("team_lower", { deterministic: true, directOnly: true }, value => {
+      titles++;
+      return searchKey(value);
+    });
     const pages = t.mock.method(db, "all"), counts = t.mock.method(db, "one");
-    for (const query of [{}, { state: "missed" }, { state: "missed", q: "session" }]) {
-      previews = 0;
-      const result = store.taskPage(owner, setup.projectId, "history", query);
-      assert.equal(result.total, 256);
-      assert.equal(result.items.length, 40);
-      assert(result.items.every((item, i) => item.seq === 2256 - i && item.preview === "Request" && item.author === owner.name));
-      assert.equal(previews, 41); // One page plus the lookahead.
+    const statements = new Map();
+    for (const query of [{}, { state: "missed" }, { q: "session" }, { q: "ÉQUIPE" }, { state: "missed", q: "ÉQUIPE" }]) {
+      const read = (cursor, start) => {
+        pages.mock.resetCalls();
+        counts.mock.resetCalls();
+        previews = titles = 0;
+        const result = store.taskPage(owner, setup.projectId, "history", { ...query, ...cursor });
+        assert.equal(result.total, 256);
+        assert.equal(result.items.length, 40);
+        assert(result.items.every((item, i) => item.seq === start - i && item.preview === "Request" && item.author === owner.name));
+        // A search already knows both boundaries. Only ordinary pages
+        // with more rows in the requested direction need a lookahead.
+        const more = cursor.after ? result.page.previous : result.page.next;
+        assert.equal(previews, !query.q && more ? 41 : 40);
+        assert.equal(titles, query.q === "ÉQUIPE" ? 32 : 0);
+        const reads = [...pages.mock.calls, ...counts.mock.calls].filter(call => call.arguments[0].includes("FROM jobs j"));
+        assert.equal(reads.length, query.q ? 1 : cursor.before || cursor.after ? 3 : 2);
+        for (const { arguments: [sql, ...args] } of reads) statements.set(sql, args);
+        return result;
+      };
+      const first = read({}, 2256);
+      const second = read({ before: first.page.next }, 2216);
+      const third = read({ before: second.page.next }, 2176);
+      assert.deepEqual(read({ after: third.page.previous }, 2216), second);
+      assert.deepEqual(read({ after: second.page.previous }, 2256), first);
     }
-    const reads = [...pages.mock.calls, ...counts.mock.calls].filter(call => call.arguments[0].includes("FROM jobs j"));
-    assert.equal(reads.length, 6);
-    for (const call of reads) {
-      const [sql, ...args] = call.arguments;
+    for (const [sql, args] of statements) {
       const plan = db.db.prepare("EXPLAIN QUERY PLAN " + sql).all(...args);
       assert(plan.some(row => row.detail.includes("history_page")));
     }
