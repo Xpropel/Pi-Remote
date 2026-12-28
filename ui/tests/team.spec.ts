@@ -1238,14 +1238,23 @@ test("other session activity preserves the visible sidebar while keyboard focus 
   const top = (await reading.boundingBox())!.y
   await answer(9)
   await expect(page.getByText("New reply 9", { exact: true })).toBeVisible()
-  for (let i = 0; i < 7; i++) await f.owner.start(project.id, { title: "New arrival " + i })
-  await expect(first).toHaveAttribute("aria-label", "New arrival 6")
+  const arrivals = Array.from({ length: 7 }, (_, i) => "New arrival " + i)
+  for (const title of arrivals) await f.owner.start(project.id, { title })
+  // Starts in the same millisecond are ordered by the stable ID. Wait
+  // for the complete server page, including all seven new sessions.
+  const current: Result<"threads"> = await f.owner.call("projects/" + project.id + "/threads")
+  expect(current.items.slice(0, arrivals.length).map(row => row.title).sort()).toEqual(arrivals)
+  await expect.poll(() => side.locator("[data-list-row]").evaluateAll(rows =>
+    rows.map(row => row.getAttribute("data-list-row")))).toEqual(current.items.map(row => row.id))
   await expect(reading).toBeInViewport({ ratio: 1 })
   expect(Math.abs((await reading.boundingBox())!.y - top)).toBeLessThan(3)
   await expect(draft).toBeFocused()
   await expect(draft).toHaveValue("Draft on another session")
 
-  await button(page, "Issue 29").focus()
+  await reading.evaluate(el => {
+    if (!(el.previousElementSibling instanceof HTMLButtonElement)) throw new Error("Missing previous session")
+    el.previousElementSibling.focus()
+  })
   await page.keyboard.press("Tab")
   await expect(reading).toBeFocused()
   await answer(28)
