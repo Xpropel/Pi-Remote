@@ -268,6 +268,7 @@ export interface PiFileToolbarProps {
   variant: "desktop" | "phone"
   /** Interactive (P5.4): download button (generated locally in browser, never sent to server) */
   onDownload?: () => void
+  downloading?: boolean
   /** Interactive: open/switch file inline */
   onOpenPath?: (path: string) => void
   /** Interactive: bypass 5-minute temporary cache and re-fetch latest file from device */
@@ -288,6 +289,7 @@ export function PiFileToolbar({
   file,
   variant,
   onDownload,
+  downloading,
   onOpenPath,
   onRefresh,
   markdownPreview,
@@ -327,6 +329,7 @@ export function PiFileToolbar({
     })
   }
   const binary = file.encoding === "base64"
+  const downloadLabel = file.truncated ? t("Download preview only") : t("Download file")
   // "3 KB · TypeScript": specific MIME matches the table first; generic types (e.g. text/plain) fall back to file extension ("Python", "Go", "Shell", PLAN 4.4)
   const meta = `${piBytes(file.size)} · ${fileLangLabelOf(file.mime, file.path)}`
   return (
@@ -470,7 +473,15 @@ export function PiFileToolbar({
             className={cn(phone && TOOLBAR_TOUCH, copiedContent && "text-(--cw-green) hover:text-(--cw-green)")}
             onClick={() => copyFeedback(file.text, "content")}
           />
-          <GhostIconButton label={t("Download file")} title={t("Download file")} icon={<Download />} className={cn(phone && TOOLBAR_TOUCH)} onClick={onDownload} />
+          <GhostIconButton
+            label={downloadLabel}
+            title={downloadLabel}
+            disabled={downloading}
+            aria-busy={downloading}
+            icon={<Download />}
+            className={cn(phone && TOOLBAR_TOUCH)}
+            onClick={onDownload}
+          />
         </span>
       </div>
       {openForm && onOpenPath && (
@@ -576,6 +587,7 @@ export interface PiFilePaneProps {
   truncatedNote?: string
   /** Interactive (P5.4): download button in built-in toolbar */
   onDownload?: () => void
+  downloading?: boolean
   /** Interactive: open/switch file callback for built-in toolbar */
   onOpenPath?: (path: string) => void
   /** Interactive: refresh callback for built-in toolbar */
@@ -602,6 +614,7 @@ export function PiFilePane({
   toolbar = true,
   truncatedNote = t("Showing only the first 256 KB"),
   onDownload,
+  downloading,
   onOpenPath,
   onRefresh,
   highlightRange,
@@ -628,6 +641,7 @@ export function PiFilePane({
           file={file}
           variant={variant}
           onDownload={onDownload}
+          downloading={downloading}
           onOpenPath={onOpenPath}
           onRefresh={onRefresh}
           markdownPreview={markdownPreview}
@@ -648,7 +662,9 @@ export function PiFilePane({
               <>
                 {" "}
                 ·{" "}
-                <button type="button" className={cn("text-(--cw-link) hover:underline", TOUCH_44)} onClick={onDownload}>{t("Download")}</button>
+                <button type="button" className={cn("text-(--cw-link) hover:underline", TOUCH_44)} onClick={onDownload} disabled={downloading}>
+                  {file.truncated ? t("Download preview only") : t("Download")}
+                </button>
               </>
             )}
           </div>

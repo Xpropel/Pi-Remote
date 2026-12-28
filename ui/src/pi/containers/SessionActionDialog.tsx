@@ -11,7 +11,7 @@ import { AdminTokenForm } from "../settings/ProfileAccess.tsx"
 import { adminTokenErrorText, deviceErrorText, errorCode } from "../../relay/devices.ts"
 import type { ExportFormat } from "../../relay/data/sessionFiles.ts"
 import { copyToClipboard } from "./cShared"
-import { useSessionDownload } from "./useSessionDownload"
+import { useSessionDownload } from "./useDownload"
 import { closePiDialog, PI_UI_IDS, piLayoutOf, type PiContainerProps, type Relay } from "./types"
 
 type FileProps = {

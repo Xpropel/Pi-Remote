@@ -652,6 +652,7 @@ export const JA: Record<string, string> = {
   "Content copied": "内容をコピーしました",
   "Copy content": "内容をコピー",
   "Copying text from binary or image files is not supported": "バイナリファイルや画像ファイルのテキストコピーはサポートされていません",
+  "Download preview only": "プレビューのみダウンロード",
   "Download file": "ファイルをダウンロード",
   "Open": "開く",
   "Showing only the first 256 KB": "先頭の 256 KB のみ表示",

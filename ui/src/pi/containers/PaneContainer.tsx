@@ -18,13 +18,13 @@ import { terminalSessionItems, type TerminalItem } from "@/chat/capsules/termina
 import { splitExitTrailer } from "@/components/pi/conversation/tools"
 import { useNow } from "@/pi/hooks/useNow"
 import { createChangesReader, type PiPaneDiffRow } from "@/pi/model/changesView"
-import { fileErrorTextOf, filePayloadOf, type PiFilePayload } from "@/pi/model/filePayload"
+import { fileErrorTextOf, filePayloadBytes, filePayloadOf, type PiFilePayload } from "@/pi/model/filePayload"
 import { formatFileTarget, parseFileTarget } from "@/shell/filePreview"
-import { isAndroidNative, isIosNative, nativeSaveFile, nativeShareFile } from "@/platform/android"
+import { useDownload } from "./useDownload"
 import type { Item } from "@/relay/transcript"
 import { sessionLoaded } from "./cShared"
 import type { PiContainerProps } from "./types"
-import { translate as __piT, tpl } from "../../i18n/index.ts"
+import { translate as __piT } from "../../i18n/index.ts"
 
 /**
  * Right pane / mobile pushed page (plan §7.2 changes-pane / terminal-pane / file-pane, P5.4 lane b): view in ui.pane (act.setPane), file path in ui.file.
@@ -35,7 +35,7 @@ import { translate as __piT, tpl } from "../../i18n/index.ts"
  *   Toolbar: line numbers toggle, copy all output, jump to latest.
  * - Unloaded session (only local record selected): local records contain text only and no tool calls, so empty Changes / Terminal states say "Available after loading" rather than "none".
  * - File: relay.getFile (G10: response fields verified against extension readFileInRoot, see model/filePayload.ts; omit missing fields).
- *   Loading / error ("Load failed · Retry") / text / image; truncation notes "Showing first 5 MB" (extension's real cap); downloads are generated locally in the browser.
+ *   Loading / error ("Load failed · Retry") / text / image; truncation notes "Showing first 5 MB" (extension's real cap); downloads use the active platform and the reviewed payload.
  * Desktop sits in shell pane slot (PiPaneTabs + view, × calls act.setPane(null)); mobile is full page (PiPhonePage + subHeader toolbar, M-10; ‹ returns to chat).
  */
 export function PaneContainer(props: PiContainerProps) {
@@ -103,6 +103,13 @@ export function PaneContainer(props: PiContainerProps) {
   const [mdPreviewState, setMdPreviewState] = useState<{ key: string | null; preview: boolean }>({ key: null, preview: false })
   const mdPreview = mdPreviewState.key === ui.file ? mdPreviewState.preview : false
   const file = useFileView(relay.getFile, view === "file" ? requestPath : null, relay.draftKey)
+  const payload = file.status === "ready" ? file.payload : null
+  const displayPath = payload?.resolvedPath || requestPath || ui.file || ""
+  const preview = useMemo(() => payload ? {
+    result: fileResultOf(payload, displayPath),
+    input: downloadInput(payload, displayPath),
+  } : null, [payload, displayPath])
+  const { onDownload, downloading } = useDownload(preview?.input ?? null, relay.notify)
 
   let body: ReactNode = null
   let subHeader: ReactNode = undefined
@@ -143,10 +150,8 @@ export function PaneContainer(props: PiContainerProps) {
         />
       </>
     )
-  } else {
-    const displayPath = file.payload.resolvedPath || requestPath || ui.file
-    const result = fileResultOf(file.payload, displayPath)
-    const download = () => downloadFile(file.payload, displayPath, relay.notify)
+  } else if (preview) {
+    const { result } = preview
     const isMarkdown = result.encoding === "utf-8" && /\.(?:md|markdown)$/i.test(result.path)
     const toggleMarkdown = isMarkdown
       ? () => setMdPreviewState({ key: ui.file, preview: !mdPreview })
@@ -157,7 +162,8 @@ export function PaneContainer(props: PiContainerProps) {
         variant={variant}
         toolbar={!phone}
         truncatedNote={__piT("File is too large; showing only the first 5 MB")}
-        onDownload={download}
+        onDownload={onDownload}
+        downloading={downloading}
         onOpenPath={openFileTarget}
         onRefresh={file.refresh}
         highlightRange={highlightRange}
@@ -171,7 +177,8 @@ export function PaneContainer(props: PiContainerProps) {
         <PiFileToolbar
           file={result}
           variant="phone"
-          onDownload={download}
+          onDownload={onDownload}
+          downloading={downloading}
           onOpenPath={openFileTarget}
           onRefresh={file.refresh}
           markdownPreview={isMarkdown && mdPreview}
@@ -329,12 +336,9 @@ function jumpToLatest(phone: boolean) {
 
 /** get_file response -> component PiFileResult (compute missing size from received content: UTF-8 bytes for text, decoded bytes for base64) */
 function fileResultOf(payload: PiFilePayload, path: string): PiFileResult {
-  const size =
-    payload.size ??
-    (payload.encoding === "utf8" ? new TextEncoder().encode(payload.data).length : Math.floor((payload.data.length * 3) / 4))
   return {
     path,
-    size,
+    size: filePayloadBytes(payload),
     mime: payload.mimeType,
     encoding: payload.encoding === "utf8" ? "utf-8" : "base64",
     truncated: payload.truncated,
@@ -342,59 +346,18 @@ function fileResultOf(payload: PiFilePayload, path: string): PiFileResult {
   }
 }
 
-/** Download: generate file locally in browser from received content (never re-sent to server); use base filename only */
-function downloadFile(payload: PiFilePayload, path: string, onNotify?: (text: string, tone?: "warn" | "bad") => void) {
-  // Replace control chars and path / OS-reserved chars with underscores (prevents path traversal, matching legacy fileDownloadName)
-  const name = [...(payload.name || piBaseName(path) || "download")].map((ch) => (ch.charCodeAt(0) < 32 || '<>:"/\\|?*'.includes(ch) ? "_" : ch)).join("")
-  if (isIosNative()) {
-    void nativeShareFile({
-      name,
-      data: payload.data,
-      encoding: payload.encoding,
-      mimeType: payload.mimeType,
-    }).then((res) => {
-      if (res.handled && !res.ok) {
-        onNotify?.(__piT("Failed to export file, please retry"), "bad")
-      }
-    })
-    return
+/** Use only the base name. Mark an excerpt before the filename so it
+ * remains recognizable even if the OS shortens a long name. */
+function downloadInput(payload: PiFilePayload, path: string) {
+  const name = [...(payload.name || piBaseName(path) || "download")]
+    .map(ch => ch.charCodeAt(0) < 32 || '<>:"/\\|?*'.includes(ch) ? "_" : ch)
+    .join("")
+  return {
+    name: payload.truncated ? "preview-" + name : name,
+    mimeType: payload.mimeType || (payload.encoding === "utf8" ? "text/plain" : "application/octet-stream"),
+    encoding: payload.encoding,
+    data: payload.data,
   }
-  if (isAndroidNative()) {
-    void nativeSaveFile({
-      name,
-      mimeType: payload.mimeType || (payload.encoding === "utf8" ? "text/plain" : "application/octet-stream"),
-      encoding: payload.encoding,
-      data: payload.data,
-    }).then((res) => {
-      if (res?.saved) {
-        onNotify?.(tpl`Saved to Downloads: ${res.relativePath || `Download/Pi-Remote/${name}`}`)
-      } else {
-        onNotify?.(__piT("Download failed: could not save to device Downloads"), "bad")
-      }
-    })
-    return
-  }
-  let blob: Blob
-  if (payload.encoding === "utf8") blob = new Blob([payload.data], { type: payload.mimeType || "text/plain" })
-  else {
-    try {
-      const bin = atob(payload.data.replace(/\s+/g, ""))
-      const bytes = new Uint8Array(bin.length)
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
-      blob = new Blob([bytes], { type: payload.mimeType || "application/octet-stream" })
-    } catch {
-      onNotify?.(__piT("Download failed: error decoding file contents"), "bad")
-      return
-    }
-  }
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement("a")
-  a.href = url
-  a.download = name
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
 type FileView =

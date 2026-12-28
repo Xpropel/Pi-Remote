@@ -866,8 +866,11 @@ test("Android 16 Live Updates / Fluid Cloud produces 4-state English capsules, 3
     path.join(ROOT, "ui", "src", "pi", "containers", "PaneContainer.tsx"),
     "utf8",
   );
-  assert.match(paneContainer, /isAndroidNative\(\)/);
-  assert.match(paneContainer, /nativeSaveFile\(/);
+  const downloader = fs.readFileSync(path.join(ROOT, "ui", "src", "platform", "download.ts"), "utf8");
+  const action = fs.readFileSync(path.join(ROOT, "ui", "src", "pi", "containers", "useDownload.ts"), "utf8");
+  assert.match(paneContainer, /useDownload\(preview\?\.input/);
+  assert.match(action, /await saveDownload\(input\)/);
+  assert.match(downloader, /if \(isAndroidNative\(\)\)[\s\S]*?await nativeSaveFile\(input\)/);
   assert.match(paneContainer, /file\.status === "loading"/);
 
   // QR scan choice sheet (camera vs album photo) + multi-pass quiet-zone decoder

@@ -411,7 +411,9 @@ test("iOS Dynamic Island ActivityKit plugin, WidgetKit extension, keyboard resum
   assert.match(androidBridgeTs, /export async function nativeShareFile\(/);
   assert.match(androidBridgeTs, /export async function nativePickAndScanQrPhoto\(/);
   const paneContainerTsx = fs.readFileSync(path.join(ROOT, "ui", "src", "pi", "containers", "PaneContainer.tsx"), "utf8");
-  assert.match(paneContainerTsx, /if \(isIosNative\(\)\)[\s\S]*?nativeShareFile\(/);
+  const downloader = fs.readFileSync(path.join(ROOT, "ui", "src", "platform", "download.ts"), "utf8");
+  assert.match(paneContainerTsx, /useDownload\(preview\?\.input/);
+  assert.match(downloader, /if \(isIosNative\(\)\)[\s\S]*?await nativeShareFile\(input\)/);
 
   // First-connect QR scan opens bottom choice Sheet (camera vs album) without requesting camera permission for album
   const loginContainerTsx = fs.readFileSync(path.join(ROOT, "ui", "src", "pi", "containers", "LoginContainer.tsx"), "utf8");

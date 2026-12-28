@@ -652,6 +652,7 @@ export const KO: Record<string, string> = {
   "Content copied": "내용을 복사했어요",
   "Copy content": "내용 복사",
   "Copying text from binary or image files is not supported": "바이너리 또는 이미지 파일은 텍스트 복사를 지원하지 않아요",
+  "Download preview only": "미리보기만 다운로드",
   "Download file": "파일 다운로드",
   "Open": "열기",
   "Showing only the first 256 KB": "처음 256KB만 표시",

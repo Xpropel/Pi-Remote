@@ -652,6 +652,7 @@ export const ZH_CN: Record<string, string> = {
   "Content copied": "已复制内容",
   "Copy content": "复制内容",
   "Copying text from binary or image files is not supported": "二进制或图片文件不支持复制文本",
+  "Download preview only": "仅下载预览",
   "Download file": "下载文件",
   "Open": "打开",
   "Showing only the first 256 KB": "只显示前 256 KB",

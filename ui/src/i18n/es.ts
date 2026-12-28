@@ -652,6 +652,7 @@ export const ES: Record<string, string> = {
   "Content copied": "Contenido copiado",
   "Copy content": "Copiar contenido",
   "Copying text from binary or image files is not supported": "No se puede copiar texto de archivos binarios o de imagen",
+  "Download preview only": "Descargar solo la vista previa",
   "Download file": "Descargar archivo",
   "Open": "Abrir",
   "Showing only the first 256 KB": "Se muestran solo los primeros 256 KB",

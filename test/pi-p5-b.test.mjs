@@ -22,7 +22,7 @@ import {
 } from "../ui/src/pi/model/transcriptView.ts"
 import { changesViewOf, foldRowsOf } from "../ui/src/pi/model/changesView.ts"
 import { changesOfSession } from "../ui/src/pi/model/changes.ts"
-import { fileErrorTextOf, fileImageSrcOf, fileKindOf, filePayloadOf } from "../ui/src/pi/model/filePayload.ts"
+import { fileErrorTextOf, fileImageSrcOf, fileKindOf, filePayloadBytes, filePayloadOf } from "../ui/src/pi/model/filePayload.ts"
 import { approvalEndedOf, approvalReceiptOf } from "../ui/src/pi/model/approvalReceipt.ts"
 import { dialogCardState } from "../ui/src/pi/model/dialogCard.ts"
 import {
@@ -327,6 +327,14 @@ describe("model/filePayload.ts: get_file response (G10, matching extension readF
     assert.equal(fileKindOf(img), "image")
     assert.equal(fileImageSrcOf(img), "data:image/png;base64,AAA")
     assert.equal(fileKindOf({ ...img, mimeType: "application/zip" }), "binary")
+  })
+  test("uses the host size for previews and excludes base64 padding when the original size is unknown", () => {
+    const body = data => filePayloadOf({ encoding: "base64", data })
+    for (const [data, bytes] of [["AA==", 1], ["AAE=", 2], ["A A E\n", 2], ["AAEC", 3], ["", 0]]) {
+      assert.equal(filePayloadBytes(body(data)), bytes)
+    }
+    assert.equal(filePayloadBytes(filePayloadOf({ encoding: "utf8", data: "中📄" })), 7)
+    assert.equal(filePayloadBytes({ ...body("AA=="), size: 512, truncated: true }), 512)
   })
   test("fileErrorTextOf uses fixed copy for known codes, raw text for unsupported, and generic fallback", () => {
     assert.equal(fileErrorTextOf(Object.assign(new Error("File not found"), { code: "not_found" })), "File not found: check that the path is inside the current session directory")

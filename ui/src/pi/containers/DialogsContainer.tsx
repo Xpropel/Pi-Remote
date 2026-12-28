@@ -39,7 +39,7 @@ import { compactionNumbersOf, compactionResultText } from "@/relay/compactionRes
 import { currentSessionIntent, selectedRow } from "../model/sessionActions.ts"
 import { useSettingsDocument } from "../settings/pages/settingsWriteHooks.ts"
 import { commandErrorText, copyToClipboard, currentSessionTitle, useRelayCommand } from "./cShared"
-import { useSessionDownload } from "./useSessionDownload"
+import { useSessionDownload } from "./useDownload"
 import { DisplayOptionsOverlay } from "./DisplayOptionsContainer"
 import { HostDiagContainer } from "./HostDiagContainer"
 import { closePiDialog, PI_UI_IDS, piDialogOf, piLayoutOf, type PiContainerProps, type Relay } from "./types"
@@ -336,7 +336,7 @@ function ExportContainer(props: PiContainerProps) {
   const blocked = shell.target.current ? sessionBlockedReason(relay) : t("Open this session first")
   const res = useRelayCommand(relay.runCommand, blocked ? null : "export_session", undefined, relay.roomId)
   const view = exportViewOf(res.data)
-  const download = useSessionDownload(res.data, "session.txt", !blocked && res.phase === "ready" ? view.text : undefined)
+  const download = useSessionDownload(res.data, view.truncated ? "preview-session.txt" : "session.txt", !blocked && res.phase === "ready" ? view.text : undefined)
   return (
     <PiExportDialog
       viewport={shell.viewport}

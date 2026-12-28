@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { emptyData, historyGrant, viewerHello } from "./personalFrames"
 import { test, expect, type Page } from "@playwright/test"
@@ -17,7 +18,7 @@ async function personal(
   page: Page,
   native: boolean,
   content: string | Record<string, unknown>[] = reply,
-  options: { url?: string; file?: string } = {},
+  options: { url?: string; file?: string; truncated?: boolean } = {},
 ) {
   const reads: string[] = []
   await page.addInitScript(native => {
@@ -46,6 +47,10 @@ async function personal(
           { role: "user", content: "Show the review files", timestamp: Date.now() - 2000 },
           ...(Array.isArray(content) ? content : [{ role: "assistant", content, timestamp: Date.now() }]),
         ] })
+      } else if (type === "command" && command === "export_session") {
+        send({ type: "ack", id, ok: true, data: {
+          text: options.file, truncated: !!options.truncated, chars: options.truncated ? 800000 : options.file?.length,
+        } })
       } else if (type === "command" && command === "get_file") {
         expect(frame).toMatchObject({
           expectedDeviceId: "pc", expectedAccountId: "admin", expectedClearedAt: 0, expectedAccessRevision: historyGrant.accessRevision,
@@ -54,7 +59,7 @@ async function personal(
         reads.push(args.path)
         send({ type: "ack", id, ok: true, data: {
           name: args.path.split("/").pop(), data: options.file ?? "Title\nVerified content\nLast line", mimeType: "text/plain",
-          encoding: "utf8", truncated: false, size: options.file?.length ?? 32,
+          encoding: "utf8", truncated: !!options.truncated, size: options.truncated ? 9 * 1024 * 1024 : options.file?.length ?? 32,
         } })
       } else if (type === "command") {
         send({ type: "ack", id, ok: true, data: { settings: {}, available: [] } })
@@ -585,3 +590,76 @@ test("large file previews keep the full text searchable and wrapped lines number
   await page.keyboard.press("Control+c")
   await expect.poll(() => page.evaluate(async text => (await navigator.clipboard.readText()) === text, expected)).toBe(true)
 })
+
+for (const incomplete of [true, false]) {
+  test("file downloads distinguish the original from a partial preview " + (incomplete ? "(excerpt)" : "(complete)"), async ({ page }) => {
+    await page.setViewportSize({ width: 1380, height: 864 })
+    const file = "第一行,📝\n第二行,ready\n"
+    const reads = await personal(page, false, table, { file, truncated: incomplete })
+    await page.locator("[data-pi-citation-pill]").first().click()
+    const toolbar = page.locator('[data-pi-part="file-toolbar"]:visible')
+    const save = toolbar.getByRole("button", { name: incomplete ? "Download preview only" : "Download file", exact: true })
+    await expect(save).toBeEnabled()
+    const result = page.waitForEvent("download")
+    await save.click()
+    const output = await result
+    expect(output.suggestedFilename()).toBe((incomplete ? "preview-" : "") + table)
+    expect(readFileSync(await output.path(), "utf8")).toBe(file)
+    expect(reads).toEqual([table])
+  })
+}
+
+test("Android waits for one native save of the preview, then allows an explicit retry", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  const downloads: string[] = []
+  page.on("download", file => downloads.push(file.suggestedFilename()))
+  await page.addInitScript(() => {
+    const files: object[] = []
+    Object.assign(window, { files, Capacitor: {
+      PluginHeaders: [{ name: "PiFileSaver", methods: [{ name: "saveFile", rtype: "promise" }] }],
+      async nativePromise(plugin: string, method: string, file: object) {
+        if (plugin !== "PiFileSaver" || method !== "saveFile") return {}
+        files.push(file)
+        return new Promise(resolve => Reflect.set(window, "endFile", resolve))
+      },
+    } })
+  })
+  const data = "文件开头\n👍"
+  const reads = await personal(page, true, table, { file: data, truncated: true })
+  await page.locator("[data-pi-citation-pill]").first().click()
+  const save = page.getByRole("button", { name: "Download preview only", exact: true })
+  await save.click()
+  await expect(save).toBeDisabled()
+  const files = () => page.evaluate(() => Reflect.get(window, "files") as object[])
+  await expect.poll(files).toEqual([{ name: "preview-" + table, data, encoding: "utf8", mimeType: "text/plain" }])
+  await save.evaluate(el => (el as HTMLButtonElement).click())
+  await page.evaluate(() => Reflect.get(window, "endFile")({ saved: false }))
+  await expect(save).toBeEnabled()
+  expect(await files()).toHaveLength(1)
+  await save.click()
+  await expect.poll(async () => (await files()).length).toBe(2)
+  await page.evaluate(() => Reflect.get(window, "endFile")({ saved: true, relativePath: "Download/Pi-Remote/preview-sample.csv" }))
+  await expect(save).toBeEnabled()
+  await expect(page.getByText(/Saved to Downloads: .*preview-sample\.csv/).first()).toBeVisible()
+  expect(reads).toEqual([table])
+  expect(downloads).toEqual([])
+})
+
+for (const truncated of [true, false]) {
+  test("live session download keeps the reviewed text and its completeness " + (truncated ? "(excerpt)" : "(complete)"), async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 870 })
+    const file = "Customer notes\n整理后的要点 📄\n"
+    await personal(page, false, "Ready", { file, truncated })
+    await page.locator('[data-pi-row-key="review"]:visible').first().click({ button: "right" })
+    await page.locator('[data-pi-menu-item="export"]:visible').first().click()
+    const dialog = page.locator('[data-slot="pi-export-dialog"]:visible')
+    await expect(dialog).toContainText("Customer notes")
+    if (truncated) await expect(dialog).toContainText("Export truncated")
+    else await expect(dialog).not.toContainText("Export truncated")
+    const download = page.waitForEvent("download")
+    await page.getByRole("button", { name: /Download \.txt/ }).click()
+    const saved = await download
+    expect(saved.suggestedFilename()).toBe(truncated ? "preview-session.txt" : "session.txt")
+    expect(readFileSync(await saved.path(), "utf8")).toBe(file)
+  })
+}
