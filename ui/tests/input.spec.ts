@@ -4,6 +4,38 @@ import { browserFixture } from "./browserFixture"
 browserFixture("input.fixture.tsx")
 
 for (const observer of [true, false]) {
+  test("multiline drafts skip the width probe and return to one line with " + (observer ? "ResizeObserver" : "manual sizing"), async ({ page }) => {
+    if (!observer) await page.addInitScript(() => { Reflect.deleteProperty(window, "ResizeObserver") })
+    await page.goto("http://127.0.0.1/?composer")
+    const box = page.locator("[data-slot=pi-follow-up-composer]")
+    const input = box.locator("textarea")
+    const probe = box.locator("[data-slot=pi-composer-measure]")
+    const draft = "检查本次改动".repeat(1000)
+    await input.fill(draft + "\n")
+    await expect(box).toHaveAttribute("data-layered", "true")
+    await expect(probe).toHaveText("")
+    const changes = await box.evaluateHandle(el => {
+      let count = 0
+      const observer = new MutationObserver(records => { count += records.length })
+      observer.observe(el, { attributes: true, attributeFilter: ["data-layered"] })
+      return () => { observer.disconnect(); return count }
+    })
+    await page.keyboard.insertText("下一行")
+    await expect(probe).toHaveText("")
+    await input.fill(draft + "\n")
+    await input.press("Backspace")
+    await expect(input).toHaveValue(draft)
+    await expect(probe).toHaveText(draft)
+    await expect(box).toHaveAttribute("data-layered", "true")
+    expect(await changes.evaluate(read => read())).toBe(0)
+    await changes.dispose()
+    await input.fill("短句\n")
+    await input.press("Backspace")
+    await expect(box).toHaveAttribute("data-layered", "false")
+    await expect(input).toHaveValue("短句")
+    await expect(input).toBeFocused()
+  })
+
   test("composition keeps the same textarea, focus and caret with " + (observer ? "ResizeObserver" : "manual sizing"), async ({ page }) => {
     await page.addInitScript(available => {
       if (!available) {

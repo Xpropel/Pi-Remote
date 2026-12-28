@@ -414,7 +414,9 @@ export function PiFollowUpComposer({
   const composingRef = useRef(false)
   const singleControlsReserveRef = useRef(260)
   const [textOverflow, setTextOverflow] = useState(false)
-  const contentTwoLayer = value.includes("\n") || images.length > 0 || mentionList.length > 0
+  const multiline = value.includes("\n")
+  const probeText = multiline ? null : value
+  const contentTwoLayer = multiline || images.length > 0 || mentionList.length > 0
   // Mobile stays two-layer (same as Cursor mobile): on 390px, a single-line pill with "model · thinking" leaves room for only two chars of placeholder;
   // only S7 / approval block (model selector hidden, empty bottom row) stays single-line.
   // Desktop expands to two layers only when text overflows single-line width, contains newlines, or has attachments/mentions -- focusing alone never expands.
@@ -438,6 +440,13 @@ export function PiFollowUpComposer({
       setTextOverflow(false)
       return
     }
+    // A multi-line draft is already expanded. Keep that state while the
+    // first single-line measurement after deleting a newline is pending.
+    const text = valueRef.current
+    if (!text || text.includes("\n")) {
+      setTextOverflow(!!text)
+      return
+    }
     const single = !twoLayerRef.current
     const rootWidth = root.clientWidth
     if (single && rootWidth > 0 && el.clientWidth > 0) {
@@ -449,15 +458,16 @@ export function PiFollowUpComposer({
         : Math.max(80, rootWidth - singleControlsReserveRef.current)
     const textWidth = probe.scrollWidth
     const composing = composingRef.current
-    const text = valueRef.current
     setTextOverflow((prev) =>
       nextComposerTextOverflow({ prev, value: text, textWidth, singleSlotWidth, composing }),
     )
   }, [isStatic, phone])
 
   useLayoutEffect(() => {
-    if (typeof ResizeObserver === "undefined") syncOverflow()
-  }, [syncOverflow, value, twoLayer, model.name, model.thinking, btn.ghostStop])
+    // Both empty and multi-line drafts keep the probe empty, so changing
+    // between them need not produce a resize event.
+    if (typeof ResizeObserver === "undefined" || !probeText) syncOverflow()
+  }, [syncOverflow, probeText, twoLayer, model.name, model.thinking, btn.ghostStop])
 
   useLayoutEffect(() => {
     const root = rootRef.current
@@ -902,7 +912,7 @@ export function PiFollowUpComposer({
         <span aria-hidden="true" className="pointer-events-none invisible absolute top-0 left-0 block h-0 w-0 overflow-hidden">
           <span ref={measureRef} data-slot="pi-composer-measure"
             className={cn("block w-max p-0 whitespace-pre", inputText(variant))}>
-            {value}
+            {probeText}
           </span>
         </span>
       )}

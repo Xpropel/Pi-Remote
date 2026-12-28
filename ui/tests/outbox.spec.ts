@@ -214,6 +214,50 @@ test("a peer save before and during IME composition leaves the committed text in
   }
 })
 
+for (const mention of [false, true]) {
+  test("holding Enter to confirm Chinese input cannot " + (mention ? "choose a file" : "send the draft"), async ({ page, context }) => {
+    const probe: ReceiptProbe = { requests: [], resources: false }
+    await open(context, page, undefined, probe)
+    const editor = box(page)
+    if (mention) {
+      probe.send!({ type: "snapshot", room, rev: "files", seq: 0, busy: false, messages: [
+        { role: "assistant", content: [{ type: "toolCall", id: "read", name: "read", arguments: { path: "/work/报告.md" } }] },
+        { role: "toolResult", toolCallId: "read", toolName: "read", content: "Report" },
+      ] })
+    }
+    const prefix = mention ? "请检查 @" : "请检查"
+    await editor.fill(prefix)
+    const input = await context.newCDPSession(page)
+    try {
+      await input.send("Input.imeSetComposition", { text: "baogao", selectionStart: 6, selectionEnd: 6 })
+      // Stand in for the IME consuming the candidate key before Chromium's
+      // normal textarea action. The key remains down after compositionend.
+      await editor.evaluate(el => el.addEventListener("keydown", event => {
+        if ((event as KeyboardEvent).isComposing) event.preventDefault()
+      }, { once: true }))
+      await page.keyboard.down("Enter")
+      await input.send("Input.insertText", { text: "报告" })
+      await expect(editor).toHaveValue(prefix + "报告")
+      if (mention) await expect(editor).toHaveAttribute("aria-activedescendant", /mention/)
+      await page.keyboard.down("Enter")
+      await page.keyboard.up("Enter")
+      await expect(editor).toHaveValue(prefix + "报告")
+      expect(probe.requests).toHaveLength(0)
+      if (mention) {
+        await editor.press("Enter")
+        await expect(editor).toHaveValue(prefix + "报告.md ")
+      }
+      const complete = prefix + (mention ? "报告.md " : "报告") + "的内容"
+      await page.keyboard.insertText("的内容")
+      await expect(editor).toHaveValue(complete)
+      await editor.press("Enter")
+      await expect.poll(() => probe.requests.map(item => item.args.message)).toEqual([complete])
+    } finally {
+      await input.detach()
+    }
+  })
+}
+
 test("a deferred shared draft cannot follow the editor into another room", async ({ page, context }) => {
   const probe: ReceiptProbe = { requests: [], resources: false }
   await open(context, page, undefined, probe)
