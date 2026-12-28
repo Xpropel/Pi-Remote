@@ -520,7 +520,7 @@ test("history checks keep profiles separate and survive a multibyte character sp
     { k: "msg", seq: 1, m: { role: "system", content: marker } },
     { k: "remote", seq: 2, text: marker },
     { k: "drop", seq: 0, ref: 2 },
-    { k: "msg", seq: 3, enc: 1, role: "user", ct: marker },
+    { k: "msg", seq: 3, enc: 1, role: "user", h: "a".repeat(64), ct: marker },
     { k: "toolmeta", seq: 0 },
     { k: "ckpt", seq: 0, maxSeq: 3, msgCount: 1, rev: "other" },
   ];
@@ -553,5 +553,27 @@ test("an oversized line is counted once and cannot hide the next complete record
   assert.equal(report.oversizedRecords, 1);
   assert.equal(report.invalidRecords, 1);
   assert.equal(report.messages, 1);
+  assert.equal(report.sequenceBreaks, 0);
+});
+
+test("backup checks reject the same undeliverable records as the live transcript reader", () => {
+  const { historyFolder, historyReport } = require("../relay/inspectHistory");
+  const report = historyReport();
+  const log = historyFolder(report, ["message.jsonl"])("message.jsonl");
+  const records = [
+    { k: "msg", m: { role: "user", content: "first" } },
+    { k: "msg", m: null },
+    { k: "remote", text: 42 },
+    { k: "msg", enc: 1, role: "assistant", ct: "incomplete" },
+    { k: "remote", enc: 1, h: "a".repeat(64), ct: "" },
+    { k: "msg", m: { role: "assistant", content: "last" } },
+    { k: "ckpt", seq: 0, maxSeq: 6, msgCount: 2 },
+  ];
+  records.forEach((record, i) => log.push(Buffer.from(JSON.stringify({ seq: i + 1, ...record }) + "\n")));
+  log.finish();
+  assert.equal(report.messages, 2);
+  assert.equal(report.invalidRecords, 4);
+  assert.equal(report.needsReview, 1);
+  assert.equal(report.checkpointMismatches, 0);
   assert.equal(report.sequenceBreaks, 0);
 });

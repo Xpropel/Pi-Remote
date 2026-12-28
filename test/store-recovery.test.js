@@ -5,6 +5,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { RoomStore, hashOf } = require("../relay/store");
+const { loadHashes } = require("../relay/store/recovery");
 const { snapshotBodyFrom } = require("../relay/wire");
 const id = "notes";
 const MB = 1024 * 1024;
@@ -162,6 +163,156 @@ test("reverse reads exclude system rows from both alignment and replay, includin
     assert.deepEqual(snap.items, expected.map(m => JSON.stringify(m)));
   }
 });
+
+test("damaged message bodies stay incomplete across cold scans, disk backfill and restarts", async t => {
+  const { open, dir } = fixture(t);
+  for (const [name, invalid] of [
+    ["missing", { k: "msg" }], ["null", { k: "msg", m: null }], ["array", { k: "msg", m: [] }],
+    ["remote", { k: "remote", text: null }],
+    ["sealed", { k: "msg", enc: 1, role: "assistant", h: "a".repeat(64) }],
+    ["sealed-remote", { k: "remote", enc: 1, ct: "fixture", h: "short" }],
+  ]) {
+    const sealed = invalid.enc === 1;
+    const envelope = n => ({ enc: 1, h: String(n).repeat(64), ct: "item-" + n });
+    const message = n => sealed ? { enc: 1, role: "assistant", h: String(n).repeat(64), ct: "item-" + n } : msg(n, 64);
+    const row = seq => ({ k: "msg", seq, ...(sealed ? message(seq) : { m: message(seq) }) });
+    const remote = (seq, cid) => ({ k: "remote", seq, cid, at: seq, ...(sealed ? envelope(seq) : { text: cid }) });
+    const rows = [
+      { k: "meta", seq: 0, rev: name, ...(sealed ? { enc: 1, ackFp: "a".repeat(16), rckWrap: "fixture" } : {}) },
+      row(1), remote(2, "old"), { seq: 3, ...invalid }, remote(4, "pending"),
+      { k: "drop", seq: 0, ref: 2 }, { k: "toolmeta", seq: 0, toolCallId: "done", endedAt: 7 },
+      row(5), row(6),
+    ];
+    const target = path.join(dir, name + ".jsonl");
+    const original = rows.map(r => JSON.stringify(r) + "\n").join("");
+    fs.writeFileSync(target, original);
+    for (const asyncOpen of [false, true]) {
+      const store = open({ cacheSize: asyncOpen ? 20 : 1, syncScanMaxBytes: asyncOpen ? 0 : MB, ckptMinBytes: 1 });
+      assert.equal(store.info(name).indexing, asyncOpen);
+      await store.whenIndexed(name);
+      const info = store.info(name);
+      assert.ok(info.indexFailed && info.historyIncomplete, name);
+      assert.equal(info.seq, 6);
+      assert.equal(info.msgCount, 3);
+      assert.equal(store.toolEnd(name, "done").endedAt, 7);
+      assert.deepEqual(store.rooms.get(name).pendingRemotes.map(r => r.cid), ["pending"]);
+      const snap = store.snapshot(name, { since: { rev: name, seq: 4 } });
+      const wire = JSON.parse("{" + snapshotBodyFrom(snap) + "}");
+      assert.ok(wire.truncated && wire.historyIncomplete && !wire.delta);
+      const pending = { role: "user", remote: true, timestamp: 4, cid: "pending",
+        ...(sealed ? envelope(4) : { content: [{ type: "text", text: "pending" }] }) };
+      assert.deepEqual(wire.messages, [message(1), pending, message(5), message(6)]);
+      const base = { rev: info.rev, count: info.msgCount, hash: info.lastHash };
+      assert.deepEqual(store.appendMessages(name, base, [message(7)]), { ok: false, reason: "history_incomplete" });
+      await store.close();
+      assert.equal(fs.readFileSync(target, "utf8"), original);
+      assert.equal(fs.existsSync(path.join(dir, name + ".ckpt.json")), false);
+    }
+  }
+});
+
+test("invalid sealed messages in a legacy manifest fall back to the intact log", async t => {
+  const { open, file } = fixture(t);
+  const opts = { segmentMaxBytes: 400 };
+  const store = open(opts);
+  assert.ok(store.setEncMeta(id, { ackFp: "a".repeat(16), rckWrap: "fixture" }));
+  const messages = Array.from({ length: 7 }, (_, i) => ({
+    enc: 1, role: "assistant", h: String(i).repeat(64), ct: "item-" + i,
+  }));
+  write(store, messages);
+  await store.close();
+  const path = file(".index.json");
+  const manifest = JSON.parse(fs.readFileSync(path));
+  const entry = manifest.segments.at(-1).state.recent.at(-1);
+  entry.j = JSON.stringify({ ...JSON.parse(entry.j), h: 42 });
+  fs.writeFileSync(path, JSON.stringify(manifest));
+  const reader = open(opts);
+  assert.equal((await ready(reader)).indexFailed, false);
+  exact(reader, messages);
+});
+
+test("legacy wrapper fields stay out of viewer JSON on both cached and backfilled messages", async t => {
+  const { open, file } = fixture(t);
+  for (const sealed of [false, true]) {
+    const meta = { k: "meta", seq: 0, rev: "older" };
+    if (sealed) Object.assign(meta, { enc: 1, ackFp: "b".repeat(16), rckWrap: "fixture" });
+    const messages = batch(3, 16).map((m, i) => sealed
+      ? { enc: 1, role: "assistant", h: String(i).repeat(64), ct: "item-" + i }
+      : m);
+    const rows = messages.map((m, i) => ({
+      k: "msg", seq: i + 1, ...(sealed ? m : { m }),
+      ...(i === 0 ? { legacy: { key: 1 } } : i === 1 ? { echoRef: 0 } : {}),
+    }));
+    fs.writeFileSync(file(".jsonl"), [meta, ...rows].map(row => JSON.stringify(row) + "\n").join(""));
+    for (const cacheSize of [1, 10]) {
+      const store = open({ cacheSize, segmentMaxBytes: 0 });
+      const snap = store.snapshot(id);
+      assert.equal(snap.truncated, false);
+      const wire = JSON.parse("{" + snapshotBodyFrom(snap) + "}");
+      assert.deepEqual(wire.messages, messages);
+      await store.close();
+    }
+  }
+});
+
+test("a reverse alignment window must stop at an unreadable message", t => {
+  const { open, file } = fixture(t);
+  const messages = batch(12, 48);
+  const rows = messages.map((m, i) => ({ k: "msg", seq: i + 1, m }));
+  delete rows[3].m;
+  fs.writeFileSync(file(".jsonl"), rows.map(row => JSON.stringify(row) + "\n").join(""));
+  const store = open({ cacheSize: 1, segmentMaxBytes: 0 });
+  assert.deepEqual(store.tailHashes(id, messages.length), messages.slice(4).map(hashOf));
+  const base = { rev: store.info(id).rev, count: 1, hash: hashOf(messages[0]) };
+  const overlap = [...messages.slice(1, 3), ...messages.slice(4), msg(12)];
+  assert.deepEqual(store.appendMessages(id, base, overlap), { ok: false, reason: "history_incomplete" });
+});
+
+test("legacy checkpoint anchors keep only the valid suffix after an invalid sealed hash", () => {
+  const valid = "d".repeat(64);
+  for (const bad of [42, "invalid", null]) {
+    const recent = ["e".repeat(64), bad, valid].map(h => ({
+      k: "msg", j: JSON.stringify({ enc: 1, role: "assistant", h, ct: "fixture" }),
+    }));
+    assert.deepEqual(loadHashes({ recent }), [valid]);
+  }
+});
+
+for (const sealed of [false, true]) {
+  test("cache eviction preserves an original after a same-size in-place restore of the " + (sealed ? "sealed" : "active") + " file", async t => {
+    const { open, file } = fixture(t);
+    const target = file(sealed ? ".0001.jsonl" : ".jsonl");
+    const original = batch(3, 32, 10);
+    const changed = batch(3, 32, 20);
+    const before = transcript("saved", original.slice(0, 2));
+    const after = transcript("saved", changed.slice(0, 2));
+    assert.equal(Buffer.byteLength(before), Buffer.byteLength(after));
+    if (sealed) fs.writeFileSync(file(".jsonl"), transcript(null, original.slice(2), 3));
+    const time = new Date(1700000000000);
+    fs.writeFileSync(target, before);
+    fs.utimesSync(target, time, time);
+    let busy = true;
+    const store = open({ cacheInUse: () => busy, cacheTotalMaxBytes: 1 });
+    const expected = sealed ? original : original.slice(0, 2);
+    exact(store, expected);
+    await store.settleCache();
+    const old = fs.statSync(target);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    fs.writeFileSync(target, after);
+    fs.utimesSync(target, time, time);
+    const current = fs.statSync(target);
+    assert.equal(current.ino, old.ino);
+    assert.equal(current.mtimeMs, old.mtimeMs);
+    assert.notEqual(current.ctimeMs, old.ctimeMs);
+    busy = false;
+    store.releaseCache(id);
+    await store.settleCache();
+    assert.equal(store.cacheStats().evicted, 0);
+    assert.equal(store.evictIdle(-1), 0);
+    exact(store, expected);
+    assert.equal(fs.readFileSync(target, "utf8"), after);
+  });
+}
 
 test("a short truncated replay compares only the possible overlap and still requires a pinned suffix", t => {
   const { open } = fixture(t);

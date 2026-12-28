@@ -1,14 +1,40 @@
 "use strict";
 const { sameVersion, fileStamp } = require("./pressure");
+const { validRecordBody } = require("./recovery");
 const fs = require("node:fs");
 
 const BLOCK = 256 * 1024;
 const MB = 1024 * 1024;
 const REMOTE_PREFIX = Buffer.from('{"k":"remote",');
 
+/**
+ * @typedef {import("./pressure").Segment} Segment
+ * @typedef {{remaining: number, exhausted: boolean, messagesOnly: boolean}} ReadBudget
+ * @typedef {import("./recovery").Numbered} Numbered
+ * @typedef {Numbered & import("./recovery").RecordBody & {_line: string}} ReadRecord
+ * @typedef {(record: ReadRecord) => boolean} Visitor
+ */
+
+/** @param {unknown} value @returns {value is Numbered} */
+function numbered(value) {
+  return !!value && typeof value === "object" && "k" in value && (value.k === "msg" || value.k === "remote") &&
+    "seq" in value && Number.isSafeInteger(value.seq);
+}
+
+// Only deliver complete bodies to the snapshot projection. A missing
+// record stays out of its coverage count so the snapshot reports a gap.
+/** @param {Numbered} record @param {string} text @returns {record is ReadRecord} */
+function attachLine(record, text) {
+  if (!validRecordBody(record)) return false;
+  // A stored field with the same name requires ordinary serialization.
+  record._line = Object.hasOwn(record, "_line") ? "" : text;
+  return true;
+}
+
 // The historical read window is independent from the serialized snapshot
 // budget. Tail bytes already in memory, JSONL framing, dropped remote echoes
 // and periodic checkpoints are not part of the requested result.
+/** @param {number} maxBytes @param {number} cachedBytes */
 function snapshotReadLimit(maxBytes, cachedBytes) {
   // Older stores could append a 16 MiB aggregate after just 4 MiB of
   // growth. Allow its worst-case 5:1 framing ratio plus a leading
@@ -19,10 +45,17 @@ function snapshotReadLimit(maxBytes, cachedBytes) {
 // Read newest to oldest. Retain raw fragments until a complete record
 // is available, then join once. A large line split across hundreds of
 // blocks must not recopy its whole suffix on every read.
+/**
+ * @param {number} fd @param {number} size
+ * @param {number} before @param {number} after
+ * @param {ReadBudget} budget @param {Visitor} visit
+ */
 function readRecords(fd, size, before, after, budget, visit) {
   let position = size;
   let bytes = 0;
+  /** @type {Buffer[]} */
   const fragments = [];
+  /** @param {Buffer} first */
   function line(first) {
     const length = first.length + bytes;
     if (!length) return true;
@@ -39,13 +72,16 @@ function readRecords(fd, size, before, after, budget, visit) {
       }
       const raw = fragments.length ? Buffer.concat([first, ...fragments.reverse()], length) : first;
       const text = raw.toString("utf8").trim();
+      /** @type {unknown} */
       let record;
       try { record = JSON.parse(text); } catch { return true; }
-      if (!record || (record.k !== "msg" && record.k !== "remote") || !Number.isSafeInteger(record.seq)) return true;
+      if (!numbered(record)) return true;
       if (record.seq >= before) return true;
       if (record.seq <= after) return false;
       if (budget.messagesOnly && record.k !== "msg") return true;
-      record._line = text;
+      // A snapshot can show earlier neighbors. An alignment window
+      // must not cross a malformed message to reach an older anchor.
+      if (!attachLine(record, text)) return !budget.messagesOnly;
       return visit(record);
     } finally {
       fragments.length = 0;
@@ -82,6 +118,10 @@ function readRecords(fd, size, before, after, budget, visit) {
 
 // A live snapshot may need older messages than the hot cache contains.
 // Never splice a replacement segment into those recent messages.
+/**
+ * @param {Segment} segment @param {number} before @param {number} after
+ * @param {ReadBudget} budget @param {Visitor} visit
+ */
 function visitFile(segment, before, after, budget, visit) {
   const fd = fs.openSync(segment.file, "r");
   try {
@@ -99,6 +139,12 @@ function visitFile(segment, before, after, budget, visit) {
   }
 }
 
+/**
+ * @param {readonly Segment[]} ranges
+ * @param {number} before @param {number} after @param {number} maxBytes
+ * @param {Visitor} visit
+ * @param {{messagesOnly?: boolean}} [options]
+ */
 function visitReverse(ranges, before, after, maxBytes, visit, { messagesOnly = false } = {}) {
   const budget = { remaining: maxBytes, exhausted: false, messagesOnly };
   for (let i = ranges.length - 1; i >= 0; i--) {

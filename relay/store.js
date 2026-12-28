@@ -216,7 +216,7 @@ class RoomStore {
     for (const id of this._prewarmed.keys()) store._dropPrewarmed(id);
     let failed = 0;
     for (const room of this.rooms.values()) {
-      clearTimeout(room.timer);
+      if (room.timer) clearTimeout(room.timer);
       room.timer = null;
       try {
         store._flush(room, { sync: true, allowCheckpoint: false, force: true });

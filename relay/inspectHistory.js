@@ -3,6 +3,7 @@
 // Optional offline inspection of the bytes already being verified. Keep
 // only aggregate counts, never report paths, session IDs or message text.
 const { safeRoomId, CKPT_PAYLOAD_MAX_BYTES } = require("./store/codec");
+const { validRecordBody } = require("./store/recovery");
 const utf8 = new TextDecoder("utf-8", { fatal: true });
 
 /**
@@ -59,10 +60,8 @@ function record(report, room, bytes) {
       if (row.seq !== room.seq + 1) flag(report, room, "sequenceBreaks");
       if (row.seq <= room.seq) return;
       room.seq = row.seq;
+      if (!validRecordBody(row)) return flag(report, room, "invalidRecords");
       if (row.k === "remote") return;
-      if (row.enc === 1 ? typeof row.ct !== "string" : !row.m || typeof row.m !== "object") {
-        return flag(report, room, "invalidRecords");
-      }
       if ((row.enc === 1 ? row.role : row.m.role) === "system") return;
       room.messages++;
       report.messages++;

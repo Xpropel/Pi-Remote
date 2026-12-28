@@ -32,6 +32,7 @@ const {
   cleanToolMeta,
   safeRoomId,
   hashOf,
+  isEnvelope,
   envelopeFrameJson,
   remoteEnvelopeJson,
   encMetaOf,
@@ -40,7 +41,7 @@ const {
   remoteJson,
 } = require("./codec");
 
-const { canSaveState, noteHash, validHashes, loadHashes, restoreSuperseded, boundManifest, pendingBytes } = require("./recovery");
+const { validRecordBody, canSaveState, noteHash, validHashes, loadHashes, restoreSuperseded, boundManifest, pendingBytes } = require("./recovery");
 
 const { currentFiles, saveOpenMetadata, syncReplayed } = require("./cold-open");
 const { rememberBytes } = require("./active-file");
@@ -48,6 +49,43 @@ const { repairTail, repairTailAsync } = require("./tail");
 
 const CHECKPOINT_PREFIX = Buffer.from('{"k":"ckpt",');
 const CHECKPOINT_TAG_OFFSET = CHECKPOINT_PREFIX.indexOf("ckpt");
+
+/**
+ * @typedef {import("./pressure").FileStamp} FileStamp
+ * @typedef {import("./pressure").Segment & {segmentNumber: number, name: string, n?: number}} SealedSegment
+ * @typedef {{seq: number, cid?: string | null, enc?: 1, h?: string, ct?: string, text?: string}} PendingRemote
+ * @typedef {{toolCallId: string, endedAt?: number, isError?: boolean, exit_code?: number,
+ *   wall_time_seconds?: number, termStatus?: "timeout" | "aborted"}} ToolMeta
+ * @typedef {{off: number, len: number, end: number, sum: string}} Checkpoint
+ * @typedef {{
+ *   k: "ckpt", v: number, seq: 0, rev: string, maxSeq: number, msgCount: number, firstHash: string | null,
+ *   lastHash: string | null, headTruncated: boolean, metaWritten: boolean, at: number,
+ *   encMeta: {enc: 1, ackFp?: string, rckWrap?: string} | null, tailHashes?: string[],
+ *   recent: {k: "msg" | "remote", seq: number, j: string}[], pending: PendingRemote[],
+ *   toolMetas: ToolMeta[], superseded: import("./recovery").SeqRange[]
+ * }} SavedState
+ * @typedef {{file: string, bytes: number, events: number, firstSeq: number, lastSeq: number,
+ *   state: SavedState | null}} ManifestEntry
+ * @typedef {{size: number, sum: number}} ObservedBytes
+ * @typedef {{file: string, _fileStamp?: FileStamp | null, _away?: FileStamp | null, _observed?: ObservedBytes | null,
+ *   parts: {file: string, stamp: FileStamp | null}[]}} ReplacementTarget
+ * @typedef {import("./writes").RetryRoom & import("./recovery").RecoveryFlags & import("./recovery").Anchors & {
+ *   file: string, dir: string | null, rev: string | null, metaWritten: boolean, metaLine: string | null,
+ *   metaExtra: Record<string, unknown> | null, headTruncated: boolean, seq: number, msgCount: number, lastActivity: number,
+ *   recent: import("./pressure").CacheEntry[], recentBytes: number, _cacheCharge?: number, _cacheSaved?: number,
+ *   superseded: Set<number>, pendingRemotes: PendingRemote[], toolMetas: Map<string, ToolMeta>, resetFailed: boolean,
+ *   ckpt: Checkpoint | null, _ckptReject: {at: number, bytes: number} | null, _ckptRejectWarnAt: number,
+ *   _ckptWriting: boolean, _sawCheckpoint?: boolean, capWarned: boolean, _capWarned: boolean,
+ *   dirSynced: boolean, _dirSyncRetryAt: number, _dirSyncTries: number, _dirSyncUnsupported?: boolean,
+ *   _indexing: boolean, _indexJob: {id: string, cancelled: boolean, promise: Promise<void>} | null,
+ *   _journal: unknown[] | null, _replaySync?: Promise<void> | null, _encMetaNeedsFlush?: boolean, _scanSkipped?: number,
+ *   segs: SealedSegment[], sealedBytes: number, _manifestEntries: (ManifestEntry | null)[],
+ *   _segLines: number, _segFirstSeq: number, _segLastSeq: number, _diskState: SavedState | null, _diskStateStale: boolean,
+ *   _captureNeed: Set<number> | null, _captureFilled: boolean, _isolated?: boolean, _staging?: boolean,
+ *   _fileStamp?: FileStamp | null, _away?: FileStamp | null, _observed?: ObservedBytes | null, _backingChanged?: boolean,
+ *   _replaceTarget?: ReplacementTarget | null, _pendingPublish?: boolean, _rollbackPending?: boolean, _unsynced?: boolean
+ * }} StoreRoom
+ */
 
 function appendRecent(room, entry) {
   const bytes = entryBytes(entry);
@@ -136,6 +174,7 @@ const indexingMethods = defineMethods({
     this._prewarmed.set(roomId, entry);
   },
 
+  /** @param {string} roomId @param {string} file @returns {StoreRoom} */
   _newRoom(roomId, file) {
     return {
       id: roomId,
@@ -246,13 +285,14 @@ const indexingMethods = defineMethods({
       if (prewarmed) {
         this._dropPrewarmed(roomId);
         if (this._sameTranscript(layout, prewarmed.layout)) {
-          room = prewarmed.room;
-          room.lastActivity = Date.now();
-          room.buf = [];
-          room.timer = null;
-          room.dirSynced = layout.active.exists;
-          this.rooms.set(roomId, room);
-          return room;
+          /** @type {StoreRoom} */
+          const warmed = prewarmed.room;
+          warmed.lastActivity = Date.now();
+          warmed.buf = [];
+          warmed.timer = null;
+          warmed.dirSynced = layout.active.exists;
+          this.rooms.set(roomId, warmed);
+          return warmed;
         }
       }
       // Index job already in flight (prewarm or earlier touch): attach a placeholder instead of scanning twice (R-4).
@@ -419,26 +459,29 @@ const indexingMethods = defineMethods({
         }
         return;
       }
-      if (record.k === "msg" || record.k === "remote") {
-        if (!Number.isSafeInteger(record.seq) || record.seq !== room.seq + 1) {
-          this._markIndexFailed(room, "non-contiguous transcript sequence");
-          if (!Number.isSafeInteger(record.seq) || record.seq <= room.seq) return;
-        }
+      if (record.k !== "msg" && record.k !== "remote") {
+        if (record.seq > room.seq) room.seq = record.seq;
+        return;
       }
-      if (record.seq > room.seq) room.seq = record.seq;
-      if (record.k === "msg" && record.enc === 1 && typeof record.ct === "string") {
+      if (!Number.isSafeInteger(record.seq) || record.seq !== room.seq + 1) {
+        this._markIndexFailed(room, "non-contiguous transcript sequence");
+        if (!Number.isSafeInteger(record.seq) || record.seq <= room.seq) return;
+      }
+      // Keep the physical sequence even for a damaged row. Its neighbors
+      // remain readable, while _finishIndex blocks deltas and appends.
+      room.seq = record.seq;
+      if (!validRecordBody(record)) { indexContext.skipped++; return; }
+      if (record.k === "msg" && record.enc === 1) {
         // Encrypted record (design section 4.1): the body is an opaque envelope.
         // Anchors come from the keyed h the extension computed; the relay never
         // parses a body here, it only counts, caches the line and matches h.
         if (record.role === "system") return;
-        if (typeof record.h === "string" && HMAC_HEX_RE.test(record.h)) {
-          if (indexContext.lastMessages.length) flushScanAnchors(room, indexContext);
-          noteHash(room, record.h);
-        }
+        if (indexContext.lastMessages.length) flushScanAnchors(room, indexContext);
+        noteHash(room, record.h);
         room.msgCount += 1;
         appendRecent(room, this._entryFromRecord(record, trimmed));
         this._indexEcho(room, record, record);
-      } else if (record.k === "msg" && record.m) {
+      } else if (record.k === "msg") {
         if (record.m.role === "system") return;
         if (!room.firstMsgHash) {
           noteHash(room, hashOf(record.m));
@@ -450,11 +493,11 @@ const indexingMethods = defineMethods({
         room.msgCount += 1;
         appendRecent(room, this._entryFromRecord(record, trimmed));
         this._indexEcho(room, record, record.m);
-      } else if (record.k === "remote") {
-        if (record.enc === 1 && typeof record.ct === "string") {
+      } else {
+        if (record.enc === 1) {
           this._rememberRemote(room, { seq: record.seq, h: record.h, ct: record.ct, cid: cleanCid(record.cid) });
         } else {
-          this._rememberRemote(room, { seq: record.seq, text: String(record.text || ""), cid: cleanCid(record.cid) });
+          this._rememberRemote(room, { seq: record.seq, text: record.text, cid: cleanCid(record.cid) });
         }
         appendRecent(room, this._entryFromRecord(record, trimmed));
       }
@@ -686,6 +729,9 @@ const indexingMethods = defineMethods({
       try {
         const value = JSON.parse(cacheEntry.j);
         if (!value || typeof value !== "object" || Array.isArray(value) || typeof value.role !== "string") return "invalid recent message";
+        if (value.enc === 1 && (!isEnvelope(value) || (cacheEntry.k === "msg" && Object.keys(value).length !== 4))) {
+          return "invalid recent envelope";
+        }
       } catch { return "invalid recent JSON"; }
     }
     if (record.encMeta != null) {
@@ -1207,15 +1253,20 @@ const indexingMethods = defineMethods({
       if (record.enc === 1) return { k: "remote", seq: record.seq, h: record.h, json: remoteEnvelopeJson(record) };
       return { k: "remote", seq: record.seq, text: record.text, json: remoteJson(record.text, record.at || 0, cleanCid(record.cid)) };
     }
-    let json = null, prefix;
-    if (line && record.enc === 1 && !record.echoH && line.endsWith("}") && (prefix = MSG_ENC_PREFIX.exec(line))) {
-      // Stored line is {"k":"msg","seq":N,"enc":1,"role":..,"h":..,"ct":..}:
-      // the frame envelope is the same tail behind an {"enc":1, head.
-      json = `{"enc":1,${line.slice(prefix[0].length, -1)}}`;
-    } else if (line && line.endsWith("}") && (prefix = MSG_PREFIX.exec(line))) {
-      json = line.slice(prefix[0].length, -1);
+    const sealed = record.enc === 1;
+    let json = null;
+    if (line && line.endsWith("}")) {
+      const prefix = (sealed ? MSG_ENC_PREFIX : MSG_PREFIX).exec(line);
+      // A prefix alone cannot rule out extra fields after the payload.
+      // Count k, seq and either m or the four public envelope fields.
+      // A leading echoRef and the reverse reader's raw line are internal.
+      if (prefix && Object.keys(record).length === (sealed ? 6 : 3) +
+          Number(prefix[0].includes('"echoRef":')) + Number(record._line === line)) {
+        const body = line.slice(prefix[0].length, -1);
+        json = sealed ? `{"enc":1,${body}}` : body;
+      }
     }
-    if (json === null) json = record.enc === 1 ? envelopeFrameJson(record) : JSON.stringify(record.m);
+    if (json === null) json = sealed ? envelopeFrameJson(record) : JSON.stringify(record.m);
     const entry = { k: "msg", seq: record.seq, json };
     if (record.enc === 1 && typeof record.h === "string") entry.h = record.h;
     return entry;
