@@ -252,23 +252,44 @@ class ScheduleEngine {
   // The schedule and inbox are independent atomic files. Reconcile a
   // partial save only after the durable receipt has been checked. A
   // failed read keeps the work pending until the inbox is available.
-  _restoreAlert(entry, now) {
-    if (!this.inbox?.reconcileSchedule) { delete entry._restoreAlert; return; }
-    let reason;
-    if (entry.state === "failed") reason = entry._unconfirmedFire ? "unconfirmed" : "delivery_failed";
-    else if (entry.retireReason === "missed") reason = "missed";
-    else if (entry.retireReason === "session_ended") reason = this._endedReason(entry);
-    const complete = this.inbox.reconcileSchedule({
-      key: `sched:${entry.id}`, roomId: entry.roomId, accountId: entry.accountId,
-      deviceId: entry.deviceId || null, title: INBOX_TITLES[reason], at: entry.stateAt,
-    }, now);
-    if (!complete) entry._restoreAlert = true;
-    else {
-      delete entry._restoreAlert;
-      if (reason && entry.deviceId && this.inbox.hasScheduleAlert(entry.accountId, entry.roomId, entry.deviceId) &&
-          !this.host.peekRoom?.(entry.roomId)) this.host.restoreRoom?.(entry);
-      this.host.flushInbox?.();
+  _restoreAlerts(entries, now) {
+    const groups = new Map();
+    for (const entry of entries) {
+      if (!this.inbox?.reconcileSchedule) { delete entry._restoreAlert; continue; }
+      let reason;
+      if (entry.state === "failed") reason = entry._unconfirmedFire ? "unconfirmed" : "delivery_failed";
+      else if (entry.retireReason === "missed") reason = "missed";
+      else if (entry.retireReason === "session_ended") reason = this._endedReason(entry);
+      let group = groups.get(entry.accountId);
+      if (!group) {
+        group = { cleanup: this.inbox.needsScheduleCleanup?.(entry.accountId) ?? true, items: [] };
+        groups.set(entry.accountId, group);
+      }
+      if (!reason && !group.cleanup) {
+        delete entry._restoreAlert;
+        continue;
+      }
+      const row = {
+        key: `sched:${entry.id}`, roomId: entry.roomId, accountId: entry.accountId,
+        deviceId: entry.deviceId || null, title: INBOX_TITLES[reason], at: entry.stateAt,
+      };
+      group.items.push({ entry, row });
     }
+    let ready = false;
+    for (const { items: group } of groups.values()) {
+      if (!group.length) continue;
+      const complete = this.inbox.reconcileSchedules
+        ? this.inbox.reconcileSchedules(group.map(item => item.row), now)
+        : group.every(item => this.inbox.reconcileSchedule(item.row, now));
+      for (const { entry, row } of group) {
+        if (!complete) { entry._restoreAlert = true; continue; }
+        delete entry._restoreAlert;
+        ready = true;
+        if (row.title && entry.deviceId && this.inbox.hasScheduleAlert(entry.accountId, entry.roomId, entry.deviceId) &&
+            !this.host.peekRoom?.(entry.roomId)) this.host.restoreRoom?.(entry);
+      }
+    }
+    if (ready) this.host.flushInbox?.();
   }
 
   _endedReason(entry) {
@@ -370,7 +391,7 @@ class ScheduleEngine {
       delete entry.deliveryPending;
       const ended = entry.retireReason === "session_ended";
       this._retire(entry, "canceled", now);
-      if (ended) this._restoreAlert(entry, now);
+      if (ended) this._restoreAlerts([entry], now);
     }
     this._changed();
     return true;
@@ -384,7 +405,7 @@ class ScheduleEngine {
       entry.nextAt = now + entry.intervalMs;
     }
     this.store.update(entry, now);
-    if (entry.retireReason === "session_ended") this._restoreAlert(entry, now);
+    if (entry.retireReason === "session_ended") this._restoreAlerts([entry], now);
   }
 
   /** The extension may confirm injection before the prompt command returns. */
@@ -459,13 +480,19 @@ class ScheduleEngine {
   }
 
   _collectDue(now, due, batch) {
-    for (const entry of this.store.armedEntries(true, true)) {
+    const work = this.store.armedEntries(true, true);
+    let alerts;
+    for (const entry of work) {
+      if (entry.state === "held") continue;
+      if (entry._checkReceiptUntil) this._recoverReceipt(entry, now);
+      if (entry._restoreAlert) (alerts ??= []).push(entry);
+    }
+    if (alerts) this._restoreAlerts(alerts, now);
+    for (const entry of work) {
       if (entry.state === "held") {
         if (entry.deviceId && !this.host.peekRoom?.(entry.roomId)) this.host.restoreRoom?.(entry);
         continue;
       }
-      if (entry._checkReceiptUntil) this._recoverReceipt(entry, now);
-      if (entry._restoreAlert) this._restoreAlert(entry, now);
       if (entry.deviceId && awaitingReceipt(entry) && !this.host.peekRoom?.(entry.roomId)) this.host.restoreRoom?.(entry);
       if (entry.deliveryPending) {
         if (entry.state === "armed" && now >= entry.expireAt) this._retire(entry, "expired", now, batch.writes);

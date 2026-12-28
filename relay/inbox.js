@@ -660,20 +660,64 @@ class InboxStore {
     }
   }
 
+  /** A completed timer with no error can only remove an existing alert.
+   * A failed read must retry before we can rule out a stale notification.
+   * @param {string} accountId */
+  needsScheduleCleanup(accountId) {
+    const bucket = this._load(accountId);
+    if (this.unavailable(accountId)) return true;
+    for (const entry of bucket.entries.values()) if (entry.subkind === "schedule") return true;
+    return false;
+  }
+
   /** A crash can leave the timer newer than its notification. Rebuild
    * only the corresponding schedule row, respecting prior dismissals.
    * Do not replace a restored row with an unrelated target.
    * @param {Alert} raw */
   reconcileSchedule(raw, now = this._now()) {
-    const bucket = this._load(raw.accountId);
-    if (this.unavailable(raw.accountId)) return false;
-    const current = bucket.entries.get(raw.key);
-    if (current && (current.subkind !== "schedule" || current.roomId !== raw.roomId ||
-        current.deviceId !== raw.deviceId)) return true;
-    if (!raw.title) {
-      if (current) this.remove(raw.accountId, raw.key, "resolved", now);
-    } else if (!bucket.tombs.has(raw.key)) {
-      this.upsertScheduleError(raw, now);
+    return this.reconcileSchedules([raw], now);
+  }
+
+  /** A restart can rebuild more alerts than fit in the pending list.
+   * Apply dismissals, replacements and evictions in their original order.
+   * Persist the final ledger once, then publish only visible changes.
+   * @param {readonly Alert[]} rows */
+  reconcileSchedules(rows, now = this._now()) {
+    if (!rows.length) return true;
+    const accountId = rows[0].accountId;
+    if (rows.some(row => row.accountId !== accountId)) return false;
+    const bucket = this._load(accountId);
+    if (this.unavailable(accountId)) return false;
+    const before = new Map(bucket.entries);
+    let changed = false;
+    for (const raw of rows) {
+      const current = bucket.entries.get(raw.key);
+      if (current && (current.subkind !== "schedule" || current.roomId !== raw.roomId ||
+          current.deviceId !== raw.deviceId)) continue;
+      if (!raw.title) {
+        if (!current) continue;
+        bucket.tombs.set(raw.key, { goneAt: now, goneReason: "resolved" });
+        bucket.entries.delete(raw.key);
+        changed = true;
+      } else if (!bucket.tombs.has(raw.key)) {
+        const entry = cleanEntry({ ...raw, kind: "error", subkind: "schedule" });
+        if (this._stageUpsert(entry, now)) changed = true;
+      }
+    }
+    if (!changed) return true;
+    this._persist(accountId, now);
+    // Listener callbacks may replace or dismiss another row. Snapshot
+    // first and check each identity again before publishing it.
+    const updated = [...bucket.entries.values()].filter(entry => before.get(entry.key) !== entry);
+    const removed = [...before.values()].filter(entry => !bucket.entries.has(entry.key));
+    for (const entry of removed) {
+      if (bucket.entries.has(entry.key)) continue;
+      this._noteRemoved(accountId, entry.key);
+      this._emit({ type: "removed", key: entry.key, reason: "resolved", entry: wireOf(entry), at: now });
+    }
+    for (const entry of updated) {
+      const prev = before.get(entry.key);
+      this._publishUpsert({ entry, prev, created: !prev, evicted: [], retained: true }, now);
     }
     return true;
   }
