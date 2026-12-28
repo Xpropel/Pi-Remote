@@ -9,60 +9,97 @@ const { readMetadata, sameRevision, syncDirectory, writeMetadata } = require("./
 const { SendLedger, fileOf: ledgerFile, expiredLedger } = require("./sendLedger");
 const { cleanCid } = require("./store");
 const { sameDirectory } = require("./store/roomDirectory");
-const { log } = require("./util");
+const { fileErrorCode, log } = require("./util");
 
 const FINAL_FRAMES_TTL_MS = 10 * 60 * 1000;
 const FINAL_FRAMES_MAX_PER_ROOM = 200;
-const DISPOSITIONS = new Set(["failed", "delivered", "canceled", "unknown"]);
+const DISPOSITIONS = /** @type {const} */ (["failed", "delivered", "canceled", "unknown"]);
 const SWEEP_MS = 60000;
 const FILE_NAME = /^([a-f0-9]{64})\.(?:json|sends)(?:\.[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.tmp)?$/;
 
+/**
+ * @typedef {{disposition: typeof DISPOSITIONS[number], at: number}} Outcome
+ * @typedef {Outcome & {cid: string}} Receipt
+ * @typedef {Map<string, Outcome>} Frames
+ * @typedef {{finalFrames?: Frames | null}} Holder
+ * @typedef {Holder & {id: string, accountId: string, deviceId?: string | null, replays?: {events: {has(cid: string): boolean}}}} Room
+ * @typedef {{accountId: string, roomId: string, deviceId: string}} Target
+ * @typedef {{file: string, finalFrames: Frames, unreadable: boolean, revision?: fs.Stats, validUntil: number}} Table
+ * @typedef {Table & {target: Target, roomId: string, deleted?: boolean, dirty?: boolean, state?: "unavailable" | "pending",
+ *   acks?: Frames | null, ledger?: SendLedger}} Binding
+ * @typedef {{now?: () => number, isDeleted?: (target: Target) => boolean | undefined, deferSweep?: boolean,
+ *   onSaved?: (roomId: string, frames: Frames, acks: Map<string, string>) => void,
+ *   onStateChange?: (roomId: string, frames: Frames) => void}} ReceiptOptions
+ */
+
+/** @param {unknown} value @returns {value is Outcome["disposition"]} */
+function isDisposition(value) {
+  return DISPOSITIONS.some(item => item === value);
+}
+
+/** @param {string} directory @param {string | null | undefined} deviceId @param {string} roomId */
 function receiptFile(directory, deviceId, roomId) {
   const key = hash("sha256", JSON.stringify([deviceId || UNREGISTERED_DEVICE, roomId]));
   return directory + path.sep + key + ".json";
 }
 
+/** @param {Holder} room @param {number} now */
 function pruneFinalFrames(room, now) {
   const table = room.finalFrames;
   if (!table) return;
   for (const [cid, entry] of table) {
     if (!entry || now - entry.at >= FINAL_FRAMES_TTL_MS) table.delete(cid);
   }
-  while (table.size > FINAL_FRAMES_MAX_PER_ROOM) table.delete(table.keys().next().value);
+  while (table.size > FINAL_FRAMES_MAX_PER_ROOM) {
+    const first = table.keys().next();
+    if (first.done) break;
+    table.delete(first.value);
+  }
 }
 
 // A missing verdict can be corrected. Once an injection, cancellation
 // or failure is known, duplicates cannot move its timestamp or rewrite it.
+/** @param {Holder} room @param {string} cid @param {unknown} disposition @param {number} [now] */
 function acceptsReceipt(room, cid, disposition, now = Date.now()) {
-  if (!room || !cleanCid(cid) || !DISPOSITIONS.has(disposition)) return false;
+  return isDisposition(disposition) && canReplace(room, cid, disposition, now);
+}
+
+/** @param {Holder} room @param {string} cid @param {Outcome["disposition"]} disposition @param {number} now */
+function canReplace(room, cid, disposition, now) {
+  if (!room || !cleanCid(cid)) return false;
   const prior = room.finalFrames?.get(cid);
   return !prior || now - prior.at >= FINAL_FRAMES_TTL_MS ||
     (prior.disposition === "unknown" && disposition !== "unknown");
 }
 
+/** @param {Holder} room @param {string} cid @param {unknown} disposition @param {unknown} [at] */
 function recordFinalFrame(room, cid, disposition, at) {
-  if (!acceptsReceipt(room, cid, disposition)) return false;
+  if (!isDisposition(disposition) || !canReplace(room, cid, disposition, Date.now())) return false;
+  const stamp = typeof at === "number" && Number.isFinite(at) ? Math.trunc(at) : Date.now();
+  if (!Number.isSafeInteger(stamp) || stamp <= 0) return false;
   if (!room.finalFrames) room.finalFrames = new Map();
-  const stamp = typeof at === "number" && Number.isFinite(at) ? at : Date.now();
   room.finalFrames.delete(cid);
   room.finalFrames.set(cid, { disposition, at: stamp });
   pruneFinalFrames(room, Date.now());
   return true;
 }
 
+/** @param {Holder | null | undefined} room @param {number} [now] */
 function finalFramesOf(room, now = Date.now()) {
   if (!room || !room.finalFrames) return [];
   pruneFinalFrames(room, now);
   return [...room.finalFrames].map(([cid, e]) => ({ cid, disposition: e.disposition, at: e.at }));
 }
 
+/** @param {string} file */
 function unlink(file) {
   try { fs.unlinkSync(file); return true; }
-  catch (error) { return error.code === "ENOENT"; }
+  catch (error) { return fileErrorCode(error) === "ENOENT"; }
 }
 
 // Most catalog rows have never had a remote delivery. Avoid throwing
 // twice for each absent pair, but never treat an I/O error as absence.
+/** @param {string} file */
 function unlinkPresent(file) {
   try { return !fs.lstatSync(file, { throwIfNoEntry: false }) || unlink(file); }
   catch { return false; }
@@ -71,10 +108,12 @@ function unlinkPresent(file) {
 // Only a bounded, complete and stable listing can rule out absent
 // pairs in a large cleanup. An incomplete scan falls back to probing
 // the exact names. Directory entries never supply paths for unlink.
+/** @param {string} directory @param {number} limit */
 function sparseReceipts(directory, limit) {
   const stat = () => fs.lstatSync(directory, { bigint: true, throwIfNoEntry: false });
   try {
     const before = stat();
+    /** @type {{version: fs.BigIntStats | undefined, names: Set<string>}} */
     const listing = { version: before, names: new Set() };
     if (!before) return listing;
     if (!before.isDirectory()) return null;
@@ -92,6 +131,7 @@ function sparseReceipts(directory, limit) {
   } catch { return null; }
 }
 
+/** @param {Iterable<string>} files @param {Set<string>} deleting */
 function removeFiles(files, deleting) {
   let saved = true;
   for (const [directory, group] of Map.groupBy(files, path.dirname)) {
@@ -110,7 +150,7 @@ function removeFiles(files, deleting) {
     // visible before the directory change reaches durable storage.
     let synced = true;
     try { syncDirectory(directory); }
-    catch (error) { synced = error.code === "ENOENT"; }
+    catch (error) { synced = fileErrorCode(error) === "ENOENT"; }
     // A directory replacement or an incomplete second listing cannot
     // confirm the initial absence. Retry any name that reappeared.
     const remaining = present && synced ? sparseReceipts(directory, limit) : null;
@@ -124,10 +164,12 @@ function removeFiles(files, deleting) {
   return saved;
 }
 
+/** @param {fs.Stats} a @param {fs.Stats} b */
 const sameFile = (a, b) => a.dev === b.dev && a.ino === b.ino;
 
 // These records only contain short ASCII IDs, dispositions and times.
 const MAX_RECEIPT_BYTES = FINAL_FRAMES_MAX_PER_ROOM * 256 + 1024;
+/** @param {string} file */
 function receiptStat(file) {
   const info = fs.lstatSync(file, { throwIfNoEntry: false });
   if (info && (!info.isFile() || info.nlink !== 1 || info.size > MAX_RECEIPT_BYTES)) {
@@ -136,11 +178,10 @@ function receiptStat(file) {
   return info;
 }
 
-/** @typedef {{cid: string, disposition: "failed" | "delivered" | "canceled" | "unknown", at: number}} Receipt */
 /** @param {unknown} row @returns {row is Receipt} */
 function validReceipt(row) {
   return !!row && typeof row === "object" && "cid" in row && typeof row.cid === "string" && !!cleanCid(row.cid) &&
-    "disposition" in row && typeof row.disposition === "string" && DISPOSITIONS.has(row.disposition) &&
+    "disposition" in row && isDisposition(row.disposition) &&
     "at" in row && typeof row.at === "number" && Number.isSafeInteger(row.at) && row.at > 0;
 }
 
@@ -149,12 +190,14 @@ function validReceiptTable(data) {
   return Array.isArray(data.entries) && data.entries.length <= FINAL_FRAMES_MAX_PER_ROOM && data.entries.every(validReceipt);
 }
 
+/** @param {string} file @param {number} size @param {number} cutoff */
 function expiredReceipts(file, size, cutoff) {
   if (size > MAX_RECEIPT_BYTES) return false;
   const data = JSON.parse(fs.readFileSync(file, "utf8"));
-  return data?.v === 1 && Array.isArray(data.entries) && data.entries.every(row => validReceipt(row) && row.at <= cutoff);
+  return data?.v === 1 && Array.isArray(data.entries) && data.entries.every(/** @param {unknown} row */ row => validReceipt(row) && row.at <= cutoff);
 }
 
+/** @param {string} directory @param {fs.Stats} parent @param {string} name @param {number} cutoff */
 function removeExpired(directory, parent, name, cutoff) {
   const file = path.join(directory, name);
   try {
@@ -172,7 +215,8 @@ function removeExpired(directory, parent, name, cutoff) {
 }
 
 /** Bound both directory reads and work between socket callbacks. A
- * partially read directory is closed on error, shutdown or early return. */
+ * partially read directory is closed on error, shutdown or early return.
+ * @param {string} directory */
 function* children(directory) {
   let dir;
   try {
@@ -180,7 +224,8 @@ function* children(directory) {
     let entry;
     while ((entry = dir.readSync())) yield entry;
   } catch (error) {
-    if (error.code !== "ENOENT") log("receipt sweep incomplete:", error.code || "io");
+    const code = fileErrorCode(error);
+    if (code !== "ENOENT") log("receipt sweep incomplete:", code || "io");
   } finally { dir?.closeSync(); }
 }
 
@@ -191,54 +236,73 @@ function* children(directory) {
  * Failed writes retain only the receipt table for retry, never the room graph.
  */
 class DeliveryReceipts {
+  /** @param {string} accountsDir @param {ReceiptOptions} [options] */
   constructor(accountsDir, { now = Date.now, isDeleted, onSaved, onStateChange, deferSweep = false } = {}) {
     this.dir = accountsDir;
     this.now = now;
     this.onSaved = onSaved;
     this.onStateChange = onStateChange;
     this.isDeleted = isDeleted;
+    /** @type {WeakMap<Room, Binding>} */
     this.bound = new WeakMap();
+    // A replacement with the same message ID needs its own durable
+    // write. Weak membership follows the exact in-memory outcome and
+    // never retains an expired receipt or the room containing it.
+    /** @type {WeakSet<Outcome>} */
+    this.savedFrames = new WeakSet();
     // A command may outlive its room. The old and new bindings must
     // share a table while either still exists, including during a purge.
+    /** @type {Map<string, WeakRef<Binding>>} */
     this.records = new Map();
+    /** @type {Map<string, Binding>} */
     this.pending = new Map();
+    /** @type {Set<string>} */
     this.deleting = new Set();
+    /** @type {Promise<void> | null} */
     this.sweeping = null;
     this.stopped = false;
+    this.lastSweep = this.now();
     if (!deferSweep) this.sweep();
   }
 
+  /** @param {string} accountId */
   _directory(accountId) {
     return path.join(this.dir, safeKey(accountId), "receipts");
   }
 
+  /** @param {string} accountId @param {string | null | undefined} deviceId @param {string} roomId */
   _file(accountId, deviceId, roomId) {
     return receiptFile(this._directory(accountId), deviceId, roomId);
   }
 
+  /** @param {Room} room */
   stateFor(room) {
     return this.bound.get(room)?.state;
   }
 
+  /** @param {Binding} record @param {Binding["state"]} state */
   _setState(record, state) {
     if (state === record.state) return;
     record.state = state;
     this.onStateChange?.(record.roomId, record.finalFrames);
   }
 
+  /** @param {Binding} record */
   _defer(record) {
     this.pending.set(record.file, record);
     this._setState(record, record.unreadable ? "unavailable" : "pending");
   }
 
-  /** Re-registration on another device must never inherit the previous table. */
+  /** Re-registration on another device must never inherit the previous table.
+   * @param {Room} room */
   attach(room) {
     const file = this._file(room.accountId, room.deviceId, room.id);
     const current = this.bound.get(room);
     if (current?.file === file && !current.deleted) return false;
     const existing = this.records.get(file)?.deref();
     const target = { accountId: room.accountId, deviceId: room.deviceId || UNREGISTERED_DEVICE, roomId: room.id };
-    const record = existing || { file, target, roomId: room.id, finalFrames: new Map(), unreadable: false };
+    /** @type {Binding} */
+    const record = existing || { file, target, roomId: room.id, finalFrames: new Map(), unreadable: false, validUntil: 0 };
     this.records.set(file, new WeakRef(record));
     this.bound.set(room, record);
     room.finalFrames = record.finalFrames;
@@ -258,6 +322,7 @@ class DeliveryReceipts {
 
   // A sync client may replace the table without restarting the relay.
   // Defer sends and acknowledgements until retry() verifies both copies.
+  /** @param {Binding} record */
   _unchanged(record) {
     if (record.unreadable) return false;
     try {
@@ -274,6 +339,7 @@ class DeliveryReceipts {
     return false;
   }
 
+  /** @param {Table} record */
   _restore(record) {
     const retry = record.unreadable;
     record.unreadable = true;
@@ -281,7 +347,8 @@ class DeliveryReceipts {
     try {
       info = receiptStat(record.file);
       raw = readMetadata(record.file, validReceiptTable, retry);
-      if (raw === undefined || !sameRevision(info, receiptStat(record.file))) return false;
+      // The read and both file checks must agree, including on absence.
+      if (raw === undefined || Boolean(raw) !== Boolean(info) || !sameRevision(info, receiptStat(record.file))) return false;
     } catch { return false; }
     const now = this.now();
     pruneFinalFrames(record, now);
@@ -305,7 +372,11 @@ class DeliveryReceipts {
       // not make a completed delivery eligible for immediate dispatch.
       if (now - e.at >= FINAL_FRAMES_TTL_MS) continue;
       record.validUntil = Math.max(record.validUntil, e.at + FINAL_FRAMES_TTL_MS);
-      if (!prior.has(e.cid)) record.finalFrames.set(e.cid, { disposition: e.disposition, at: e.at });
+      if (!prior.has(e.cid)) {
+        const frame = { disposition: e.disposition, at: e.at };
+        record.finalFrames.set(e.cid, frame);
+        this.savedFrames.add(frame);
+      }
     }
     // If the initial read failed, give new live receipts priority during recovery.
     for (const [cid, value] of prior) {
@@ -319,6 +390,7 @@ class DeliveryReceipts {
   // Read only the specific binding recorded by a timer. Never resolve a
   // timer from a live room with the same id on a different device.
   // undefined means that a retry is useful. null means no matching final.
+  /** @param {Target} entry @param {string} cid */
   lookup(entry, cid) {
     if (!entry.deviceId || !cleanCid(cid)) return null;
     const removed = this.isDeleted ? this.isDeleted(entry) : false;
@@ -329,39 +401,51 @@ class DeliveryReceipts {
     const pending = this.pending.get(file);
     if (pending) {
       pruneFinalFrames(pending, this.now());
-      const result = pending.finalFrames.get(cid);
-      return result || (pending.unreadable ? undefined : null);
+      // A conflicting copy must be reconciled before a timer commits
+      // a permanent verdict from the in-memory side of the conflict.
+      if (pending.unreadable) return undefined;
+      return pending.finalFrames.get(cid) ?? null;
     }
-    const record = { file, finalFrames: new Map(), unreadable: true };
+    /** @type {Table} */
+    const record = { file, finalFrames: new Map(), unreadable: true, validUntil: 0 };
     return this._restore(record) ? record.finalFrames.get(cid) || null : undefined;
   }
 
   /** A receipt in memory is enough for viewers but not for retiring the
-   * host's recovery copy. Keep only the cid and type, never a socket. */
+   * host's recovery copy. Retain the exact outcome, never a socket.
+   * @param {Room} room @param {{cid: string, eventType: string}} ack @param {{defer?: boolean}} [options] */
   canAcknowledge(room, ack, { defer = true } = {}) {
     const record = this.bound.get(room);
     const known = record?.finalFrames.get(ack.cid);
-    if (!known || record.deleted || ack.eventType !== "remote_message_" + known.disposition) return false;
-    if (!this.pending.has(record.file) && !this.deleting.has(record.file) && this._unchanged(record)) return true;
+    if (!record || !known || record.deleted || ack.eventType !== "remote_message_" + known.disposition ||
+        this.now() - known.at >= FINAL_FRAMES_TTL_MS) return false;
+    if (!this.pending.has(record.file) && !this.deleting.has(record.file) &&
+        this._unchanged(record) && this.savedFrames.has(known)) return true;
     // A replay batch can check prior durable results before saving its
     // new ones. Only the ordered pass may enqueue pending confirmations.
     if (!defer) return false;
     const acks = record.acks ??= new Map();
-    acks.set(ack.cid, ack.eventType);
-    if (acks.size > FINAL_FRAMES_MAX_PER_ROOM) acks.delete(acks.keys().next().value);
+    acks.set(ack.cid, known);
+    if (acks.size > FINAL_FRAMES_MAX_PER_ROOM) {
+      const first = acks.keys().next();
+      if (!first.done) acks.delete(first.value);
+    }
     return false;
   }
 
+  /** @param {Room} room @param {Frames} table */
   isCurrent(room, table) {
     const record = this.bound.get(room);
     return !!record && !record.deleted && room.finalFrames === table && record.finalFrames === table;
   }
 
+  /** @param {Room} room */
   unavailable(room) {
     const record = this.bound.get(room);
     return !!(record && !record.deleted && record.unreadable);
   }
 
+  /** @param {Room} room @param {string} cid @param {boolean} [defer] */
   reserveSend(room, cid, defer = false) {
     const record = this.bound.get(room);
     if (!record || record.deleted || this.deleting.has(record.file) || !cleanCid(cid) || !this._unchanged(record)) {
@@ -372,14 +456,16 @@ class DeliveryReceipts {
     if (room.replays?.events.has(cid) || (final && now - final.at < FINAL_FRAMES_TTL_MS)) return { state: "final" };
     const ledger = record.ledger ??= new SendLedger(record.file, FINAL_FRAMES_TTL_MS);
     const claim = ledger.claim(cid, now, defer);
-    if (claim.ready) {
-      claim.current = () => this.bound.get(room) === record && !record.deleted && this._unchanged(record) &&
+    if ("ready" in claim && claim.ready) {
+      const current = () => this.bound.get(room) === record && !record.deleted && this._unchanged(record) &&
         !this.deleting.has(record.file) && !room.replays?.events.has(cid) &&
         (!record.finalFrames.has(cid) || record.finalFrames.get(cid) === final);
+      return { ...claim, current };
     }
     return claim;
   }
 
+  /** @param {Room} room */
   save(room) {
     const record = this.bound.get(room);
     if (!record || record.deleted) return;
@@ -388,10 +474,12 @@ class DeliveryReceipts {
     else this._write(record);
   }
 
+  /** @param {Binding} record */
   _write(record) {
     const file = record.file;
     const entries = finalFramesOf(record, this.now());
     if (record.deleted || this.deleting.has(file) || !this._unchanged(record)) return;
+    /** @type {import("./metadata").WriteProgress} */
     const progress = {
       verifyCurrent: () => {
         if (!this._unchanged(record)) throw new Error("receipts changed during write");
@@ -401,9 +489,10 @@ class DeliveryReceipts {
       if (entries.length) {
         writeMetadata(file, { v: 1, entries }, progress);
         const saved = receiptStat(file);
-        if (!saved || !sameFile(saved, progress.staged) || saved.size !== progress.staged.size ||
+        if (!saved || !progress.staged || !sameFile(saved, progress.staged) || saved.size !== progress.staged.size ||
             saved.mtimeMs !== progress.staged.mtimeMs) throw new Error("saved receipts unavailable");
         record.revision = saved;
+        for (const frame of record.finalFrames.values()) this.savedFrames.add(frame);
         record.validUntil = Math.max(...entries.map(entry => entry.at)) + FINAL_FRAMES_TTL_MS;
       } else {
         if (!unlink(file)) throw new Error("remove expired receipt failed");
@@ -416,18 +505,29 @@ class DeliveryReceipts {
       this._setState(record, undefined);
     } catch (error) {
       if (progress.installed) record.unreadable = true;
-      if (!this.pending.has(file)) log("receipt write failed; will retry:", error.code || "io");
+      if (!this.pending.has(file)) log("receipt write failed; will retry:", fileErrorCode(error) || "io");
       this._defer(record);
       return;
     }
     if (record.acks?.size) {
-      const acks = record.acks;
+      // A correction can replace an unknown result, and the same ID
+      // can legitimately return after the original outcome expires.
+      /** @type {Map<string, string>} */
+      const acks = new Map();
+      const now = this.now();
+      for (const [cid, outcome] of record.acks) {
+        if (record.finalFrames.get(cid) === outcome && now - outcome.at < FINAL_FRAMES_TTL_MS) {
+          acks.set(cid, "remote_message_" + outcome.disposition);
+        }
+      }
       record.acks = null;
+      if (!acks.size) return;
       try { this.onSaved?.(record.roomId, record.finalFrames, acks); }
-      catch (error) { log("Could not acknowledge saved delivery receipts:", error.code || "send"); }
+      catch (error) { log("Could not acknowledge saved delivery receipts:", fileErrorCode(error) || "send"); }
     }
   }
 
+  /** @param {string} accountId @param {string | null | undefined} deviceId @param {Iterable<string>} ids */
   remove(accountId, deviceId, ids) {
     const files = [];
     const directory = this._directory(accountId);
@@ -467,6 +567,7 @@ class DeliveryReceipts {
     return false;
   }
 
+  /** @param {(roomId: string, frames: Frames, recovered: Receipt[]) => void} [onRecovered] */
   retry(onRecovered) {
     if (this.deleting.size) removeFiles(this.deleting, this.deleting);
     for (const record of this.pending.values()) {
@@ -492,7 +593,7 @@ class DeliveryReceipts {
     if (this.stopped || this.sweeping) return this.sweeping;
     this.lastSweep = this.now();
     this.sweeping = this._sweep().catch(error => {
-      log("receipt sweep incomplete:", error.code || "io");
+      log("receipt sweep incomplete:", fileErrorCode(error) || "io");
     }).finally(() => { this.sweeping = null; });
     return this.sweeping;
   }

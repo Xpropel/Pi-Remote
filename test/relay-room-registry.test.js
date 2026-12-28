@@ -1404,3 +1404,103 @@ test("selective roster reads match full projection for every combination of view
   }
   assert.deepEqual(rooms.rosterFor({}), { rooms: [], devices: [] });
 });
+
+test("confirmation of a delivery waits for the exact saved outcome and stops after expiration", t => {
+  const { store, room, restart, advance } = handoffs(t);
+  const at = store.now();
+  const tentative = { cid: "outcome", eventType: "remote_message_unknown" };
+  const complete = { cid: "outcome", eventType: "remote_message_delivered" };
+  recordFinalFrame(room, tentative.cid, "unknown", at);
+  assert.equal(store.canAcknowledge(room, tentative, { defer: false }), false);
+  store.save(room);
+  assert.equal(store.canAcknowledge(room, tentative), true);
+  recordFinalFrame(room, complete.cid, "delivered", at);
+  assert.equal(store.canAcknowledge(room, complete, { defer: false }), false);
+  assert.equal(store.canAcknowledge(room, tentative), false);
+  store.save(room);
+  assert.equal(store.canAcknowledge(room, complete), true);
+  const restored = restart();
+  assert.equal(restored.canAcknowledge(room, complete), true);
+  advance(FINAL_FRAMES_TTL_MS);
+  assert.equal(restored.canAcknowledge(room, complete), false);
+});
+
+test("fractional host timestamps are stored as valid milliseconds and remain readable after a restart", t => {
+  const { room, store, restart, file } = handoffs(t);
+  const at = store.now();
+  recordFinalFrame(room, "first", "delivered", at);
+  recordFinalFrame(room, "next", "failed", at + 0.625);
+  store.save(room);
+  const rows = JSON.parse(fs.readFileSync(file, "utf8")).entries;
+  assert.deepEqual(rows.map(row => row.at), [at, at]);
+  const recovered = restart();
+  assert.equal(recovered.unavailable(room), false);
+  assert.deepEqual(finalFramesOf(room, at), rows);
+});
+
+test("a transient miss between two matching file checks preserves prior delivery history on retry", t => {
+  const { store, room, file, restart } = handoffs(t);
+  recordFinalFrame(room, "early", "delivered", store.now());
+  store.save(room);
+  const original = fs.readFileSync(file);
+  const read = fs.readFileSync;
+  const missing = t.mock.method(fs, "readFileSync", (name, ...args) => {
+    if (name === file) throw Object.assign(Error("temporarily absent"), { code: "ENOENT" });
+    return read(name, ...args);
+  });
+  const current = restart();
+  missing.mock.restore();
+  assert.ok(current.unavailable(room));
+  recordFinalFrame(room, "later", "failed", current.now());
+  current.save(room);
+  assert.deepEqual(fs.readFileSync(file), original);
+  current.retry();
+  assert.equal(current.unavailable(room), false);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")).entries.map(row => row.cid), ["early", "later"]);
+});
+
+test("a scheduled delivery cannot settle on a disputed receipt while a table is unavailable", t => {
+  const { store, room, file } = handoffs(t);
+  const at = store.now();
+  const target = { accountId: room.accountId, roomId: room.id, deviceId: room.deviceId };
+  recordFinalFrame(room, "scheduled", "delivered", at);
+  store.save(room);
+  const pending = fs.readFileSync(file);
+  fs.writeFileSync(file, JSON.stringify({ v: 1, entries: [{ cid: "scheduled", disposition: "canceled", at }] }));
+  store.save(room);
+  store.retry();
+  assert.ok(store.unavailable(room));
+  assert.equal(store.lookup(target, "scheduled"), undefined);
+  fs.writeFileSync(file, pending);
+  store.retry();
+  assert.equal(store.lookup(target, "scheduled").disposition, "delivered");
+});
+
+test("a deferred host confirmation belongs only to the result that requested it", t => {
+  const { store, room, advance } = handoffs(t);
+  const confirmed = [];
+  store.onSaved = (_, __, acks) => confirmed.push(...acks);
+  const ack = { cid: "reused", eventType: "remote_message_delivered" };
+  recordFinalFrame(room, ack.cid, "delivered", store.now());
+  assert.equal(store.canAcknowledge(room, ack), false);
+  advance(FINAL_FRAMES_TTL_MS);
+  assert.deepEqual(finalFramesOf(room, store.now()), []);
+  recordFinalFrame(room, ack.cid, "delivered", store.now());
+  store.save(room);
+  assert.deepEqual(confirmed, []);
+  assert.equal(store.canAcknowledge(room, ack), true);
+});
+
+test("a changed verdict drops its deferred confirmation without losing an unrelated one", t => {
+  const { store, room } = handoffs(t);
+  const confirmed = [];
+  store.onSaved = (_, __, acks) => confirmed.push(...acks);
+  for (const cid of ["first", "second"]) {
+    recordFinalFrame(room, cid, "unknown", store.now());
+    assert.equal(store.canAcknowledge(room, { cid, eventType: "remote_message_unknown" }), false);
+  }
+  recordFinalFrame(room, "first", "failed", store.now());
+  store.save(room);
+  assert.deepEqual(confirmed, [["second", "remote_message_unknown"]]);
+  assert.equal(store.canAcknowledge(room, { cid: "first", eventType: "remote_message_failed" }), true);
+});
