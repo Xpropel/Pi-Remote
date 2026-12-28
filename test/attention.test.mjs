@@ -69,6 +69,22 @@ const DIALOGS = [
   { dialogId: "d-1", kind: "confirm", title: "Delete this file?", startedAt: 100 },
 ]
 
+test("an empty authoritative inbox skips room scans without hiding non-ledger signals", () => {
+  let reads = 0
+  const rooms = [{ ...room("room-a"), get previewOnly() { reads++; return false } }]
+  const clean = snapshot({ rooms, inbox: [] })
+  assert.deepEqual(attentionItemsOf(clean), [])
+  assert.equal(reads, 0)
+  const prompt = { kind: "confirm", title: "Answer", startedAt: 1 }
+  assert.equal(attentionItemsOf({ ...clean, uiPrompt: prompt })[0].kind, "waiting")
+  assert.equal(attentionItemsOf({ ...clean, dialogs: [{ ...prompt, dialogId: "one" }] })[0].kind, "waiting")
+  const end = { roomId: "room-b", seq: 3, at: 42, error: true }
+  assert.equal(attentionItemsOf({ ...clean, turnEnd: end })[0].kind, "error")
+  assert.equal(attentionItemsOf({ ...clean, roomTurnEnds: [end] })[0].kind, "error")
+  assert.equal(attentionItemsOf({ ...clean, selectedDevice: { ...clean.selectedDevice, online: false } })[0].kind, "device-offline")
+  assert.equal(attentionItemsOf(snapshot({ rooms: [room("room-b", { waitingPrompt: prompt })] }))[0].kind, "waiting")
+})
+
 test("multiple signals coexist: dialog + other-room error + device offline ordered stably by priority", () => {
   const items = attentionItemsOf(
     snapshot({

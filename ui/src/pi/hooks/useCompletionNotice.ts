@@ -100,10 +100,11 @@ function recordSeen(set: Set<string>, key: string): void {
 export function completionSignalsOf(
   relay: Pick<TurnEndRelay, "roomId" | "turnEnd" | "roomTurnEnds" | "rooms">,
 ): TurnEndSignal[] {
-  const activeRoomIds =
-    relay.rooms && relay.rooms.length > 0
-      ? new Set(relay.rooms.filter((room) => room.online !== false).map((room) => room.id))
-      : null
+  if (!relay.turnEnd && !relay.roomTurnEnds?.length) return []
+  const activeRoomIds = relay.rooms?.length ? new Set<string>() : null
+  if (activeRoomIds) {
+    for (const room of relay.rooms ?? []) if (room.online !== false) activeRoomIds.add(room.id)
+  }
   const byRoom = new Map<string, TurnEndSignal>()
   for (const entry of relay.roomTurnEnds ?? []) {
     if (!entry || !entry.roomId) continue

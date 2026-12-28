@@ -118,10 +118,19 @@ function dialogWaitingText(kind: string): string {
 
 /** Snapshot -> pending list. Sole attention derivation across the UI; counts only read its length. */
 export function attentionItemsOf(snapshot: AttentionSnapshot): AttentionItem[] {
+  // An absent inbox still needs room waiting summaries. An explicitly
+  // empty one is authoritative, even when the roster contains old prompts.
+  if (snapshot.inbox?.length === 0 && !snapshot.dialogs.length && !snapshot.uiPrompt &&
+      !snapshot.turnEnd && !snapshot.roomTurnEnds?.length &&
+      (!snapshot.selectedDevice || snapshot.selectedDevice.online)) return []
+
   const items: AttentionItem[] = []
-  const roomsById = new Map(snapshot.rooms.filter(room => !room.previewOnly).map(room => [room.id, room]))
-  const currentRoomId = snapshot.rooms.some(room => room.previewOnly && room.id === snapshot.currentRoomId)
-    ? "" : snapshot.currentRoomId
+  const roomsById = new Map<string, RoomInfo>()
+  let currentRoomId = snapshot.currentRoomId
+  for (const room of snapshot.rooms) {
+    if (!room.previewOnly) roomsById.set(room.id, room)
+    else if (room.id === currentRoomId) currentRoomId = ""
+  }
   const currentRoom = currentRoomId ? roomsById.get(currentRoomId) : undefined
   const currentDeviceId = currentRoom?.deviceId ?? snapshot.selectedDevice?.id ?? null
 
