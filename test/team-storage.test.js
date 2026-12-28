@@ -709,6 +709,101 @@ test("array and named audit reads agree for nulls, related names, filters and bo
   assert.equal(all.mock.callCount(), 4);
 });
 
+test("exact activity IDs merge both ordered indexes without repeating a request that also matches its target", t => {
+  const profile = fixture(t);
+  const db = openTeam(profile.dir);
+  cleanup(t, () => db.close());
+  const store = new TeamStore(db);
+  const actor = store.session(store.login({ key: profile.first.key }).session);
+  const id = "a".repeat(32), other = "b".repeat(32);
+  const expected = [];
+  db.write(() => {
+    for (let n = 0; n < 240; n++) {
+      const target = n % 2 ? id : other;
+      const request = n % 3 === 0 ? id : n % 5 === 0 ? null : other;
+      const row = db.run("INSERT INTO audit(created,actor,action,target,version,request_id) VALUES(1,?,'dispatch',?,1,?)",
+        actor.id, target, request);
+      if (target === id || request === id) expected.unshift(row.lastInsertRowid);
+    }
+  });
+  const reads = t.mock.method(db, "projected");
+  const read = cursor => {
+    const page = store.auditPage(actor, { q: id.toUpperCase(), ...cursor });
+    const [, sql, ...args] = reads.mock.calls.at(-1).arguments;
+    const plan = db.db.prepare("EXPLAIN QUERY PLAN " + sql).all(...args).map(row => row.detail);
+    for (const index of ["audit_requests", "audit_targets"]) assert(plan.some(detail => detail.includes(index)));
+    assert(!plan.some(detail => detail.includes("TEMP B-TREE")));
+    if (!cursor) {
+      const statement = db.db.prepare(sql);
+      for (const size of [1, 7, 41]) {
+        const subset = statement.all(...args.slice(0, -1), size);
+        assert.deepEqual(subset.map(row => row.seq), expected.slice(0, size));
+      }
+    }
+    return page;
+  };
+  const rows = [];
+  let page = read();
+  for (;;) {
+    rows.push(...page.items.map(row => row.seq));
+    assert(rows.length <= expected.length);
+    if (!page.page.next) break;
+    const next = read({ before: page.page.next });
+    assert.deepEqual(read({ after: next.page.previous }), page);
+    page = next;
+  }
+  assert.deepEqual(rows, expected);
+});
+
+test("sparse activity refreshes probe the saved sequence numbers after the initial directory grows", t => {
+  const profile = fixture(t);
+  const db = openTeam(profile.dir);
+  cleanup(t, () => db.close());
+  const store = new TeamStore(db);
+  db.db.exec("ANALYZE");
+  const actor = store.session(store.login({ key: profile.first.key }).session);
+  const project = "c".repeat(32);
+  db.write(() => {
+    db.run("INSERT INTO projects(id,device,name,active,revision) VALUES(?,'Desk','Équipe',1,1)", project);
+    db.audit(actor.id, "register_project", project);
+    db.audit(null, "publish_files", project);
+    for (let i = 0; i < 1200; i++) db.audit(actor.id, "dispatch");
+  });
+  const { searchKey } = require("../team/protocol/models.mjs");
+  let folds = 0;
+  db.db.function("team_lower", { deterministic: true, directOnly: true }, name => {
+    folds++;
+    return searchKey(name);
+  });
+  const reads = t.mock.method(db, "projected");
+  const query = { q: "E\u0301QUIPE", labels: ["publish_files"] };
+  const read = () => store.auditPage(actor, query);
+  const first = read();
+  assert.deepEqual(first.items.map(row => row.action), ["publish_files", "register_project"]);
+  assert(folds > 0);
+  folds = 0;
+  assert.deepEqual(read(), first);
+  assert.equal(folds, 0);
+  db.write(() => {
+    for (let i = 0; i < 510; i++) db.audit(actor.id, "dispatch");
+    db.audit(null, "publish_files");
+    db.audit(actor.id, "assign_owner", project, actor.id);
+  });
+  const changed = read();
+  assert.deepEqual(changed.items.map(row => row.action), ["assign_owner", "publish_files", "publish_files", "register_project"]);
+  assert(folds > 0);
+  for (const call of reads.mock.calls.slice(1)) {
+    const [, sql, ...args] = call.arguments;
+    const plan = db.db.prepare("EXPLAIN QUERY PLAN " + sql).all(...args);
+    assert(plan.some(row => row.detail.includes("SEARCH a USING INTEGER PRIMARY KEY")));
+    assert(plan.some(row => row.detail.includes("SEARCH m USING INDEX")));
+  }
+  assert.deepEqual(changed, new TeamStore(db).auditPage(actor, query));
+  // Gaps must not pull a previously selected event into the new tail.
+  db.run("INSERT INTO audit(seq,created,action,version) SELECT max(seq)+4,1,'publish_files',1 FROM audit");
+  assert.deepEqual(read(), new TeamStore(db).auditPage(actor, query));
+});
+
 test("idle expiry is read-only and checks pending claims independently of invitation deadlines", t => {
   const setup = fixture(t);
   const db = openTeam(setup.dir);

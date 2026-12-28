@@ -62,19 +62,36 @@ const activeWork = "state IN ('queued','approval','running')";
 const authored = "member=? AND " + activeWork;
 const approved = "approver=? AND " + activeWork;
 
-/** @param {AuditQuery} query @returns {{sql: string, args: Binding[], exact?: boolean, prefix?: string}} */
+// Merge the two index scans in sequence order. An event matching both
+// identifiers belongs to the first scan, while older events may lack a
+// request ID. Each cursor bounds both scans before joining display names.
+const auditById = `(
+  SELECT * FROM audit INDEXED BY audit_requests WHERE request_id=?
+  UNION ALL
+  SELECT * FROM audit INDEXED BY audit_targets WHERE target=? AND request_id IS NOT target
+) a`;
+
+// A first page saves at most one lookahead. Separate key lookups keep
+// SQLite from scanning the entire history per ID after an early ANALYZE.
+// Limit the new tail before checking for sequence gaps or filtering it.
+const auditWindow = `selected AS MATERIALIZED (
+  ${"SELECT a.* FROM audit a WHERE a.seq=? UNION ALL ".repeat(limits.page + 1)}
+  SELECT * FROM (SELECT * FROM audit WHERE seq<=? ORDER BY seq DESC LIMIT +?) WHERE seq>?
+)`;
+
+/** @param {AuditQuery} query @returns {{sql: string, args: Binding[], exact?: boolean, named?: string}} */
 function auditSearch(query) {
   const key = query.q && searchKey(query.q);
   if (key && resourceId.is(key)) {
-    return { exact: true, sql: " AND (a.request_id=? OR a.target=?)", args: [key, key] };
+    return { exact: true, sql: "", args: [key, key] };
   }
   const terms = [], args = [];
-  let prefix = "";
+  let named = "";
   if (key) {
     // Match each directory name once. Only the selected audit rows need
     // the four joins for display, even for a very rare action or name.
     const names = search(query, ["name"]);
-    prefix = `WITH named AS MATERIALIZED (SELECT id FROM members WHERE 1${names.sql}) `;
+    named = `named AS MATERIALIZED (SELECT id FROM members WHERE 1${names.sql})`;
     terms.push("instr(lower(a.action),?)>0", "a.actor IN named", "a.related_member IN named",
       `a.target IN (SELECT id FROM named UNION ALL SELECT id FROM projects WHERE 1${names.sql})`);
     args.push(...names.args, key, ...names.args);
@@ -88,7 +105,7 @@ function auditSearch(query) {
       args.push(JSON.stringify(actions));
     }
   }
-  return { prefix, args, sql: terms.length ? " AND (" + terms.join(" OR ") + ")" : "" };
+  return { named, args, sql: terms.length ? " AND (" + terms.join(" OR ") + ")" : "" };
 }
 // Member keys, redemption codes, session tokens and host keys have separate
 // namespaces. A valid member key never authenticates a device, or vice versa.
@@ -97,7 +114,7 @@ class Membership {
   constructor(db, options = {}) {
     this.db = db;
     this.readers = directoryReaders(db);
-    /** @type {Map<string, {rows: string, head: number}>} */
+    /** @type {Map<string, {rows: number[], head: number}>} */
     this.auditWindows = new Map();
     this.id = db.team().id;
     this.requireAdminProof = options.requireAdminProof !== false;
@@ -394,7 +411,7 @@ class Membership {
   /** @param {Actor} actor @param {AuditQuery} [query] */
   auditPage(actor, query = {}) {
     this.currentAdmin(actor);
-    const filter = auditSearch(query);
+    let filter = auditSearch(query);
     // The live activity view refreshes its first page during every burst.
     // Audit rows only append. For a sparse result, re-read those sequence
     // numbers and new entries under the same filter and current authority.
@@ -402,8 +419,10 @@ class Membership {
     // names, search terms or display rows. Ignore uncommitted snapshots.
     /** @type {number | undefined} */
     let extra;
-    let key, head = 0, narrow = "";
-    if (!query.before && !query.after && filter.sql && !filter.exact && !this.db.db.isTransaction) {
+    let key, head = 0;
+    let events = filter.exact ? auditById : "audit a";
+    const tables = [];
+    if (!query.before && !query.after && filter.sql && !this.db.db.isTransaction) {
       const snapshot = this.db.one(
         "SELECT version,(SELECT coalesce(max(seq),0) FROM audit) AS latest FROM team WHERE singleton=1");
       const version = integer(snapshot?.version);
@@ -411,31 +430,43 @@ class Membership {
       key = digest(JSON.stringify([actor.id, actor.revision, actor.hash, version, query.q, query.labels]));
       const prior = this.auditWindows.get(key);
       if (prior && head >= prior.head && head - prior.head <= AUDIT_DELTA) {
-        narrow = " AND a.seq IN (SELECT value FROM json_each(?) UNION ALL SELECT seq FROM audit WHERE seq>?)";
-        filter.args.push(prior.rows, prior.head);
+        // Only the same directory version and unchanged log can reuse
+        // every match without repeating the directory search.
+        if (head === prior.head) filter = { sql: "", args: [] };
+        // Keep one statement shape for all page sizes. NULL matches no key.
+        const rows = Array.from({ length: limits.page + 1 }, (_, i) => prior.rows[i] ?? null);
+        tables.push(auditWindow);
+        filter.args.unshift(...rows, head, head - prior.head, prior.head);
+        events = "selected a";
       }
     }
+    if (filter.named) tables.push(filter.named);
+    // Hint the unique ID lookups even if statistics describe one member.
     const result = page(this.readers.audit, actor, query, {
-      kind: "audit", target: query.labels, prefix: filter.prefix,
+      kind: "audit", target: query.labels, prefix: tables.length ? "WITH " + tables.join(",") + " " : "",
       onExtra: row => { extra = integer(row.seq); },
       fields: auditFields,
-      source: `FROM audit a LEFT JOIN members m ON a.actor=m.id LEFT JOIN members person ON person.id=a.target
-        LEFT JOIN projects p ON p.id=a.target LEFT JOIN members related ON related.id=a.related_member
-        WHERE 1` + filter.sql + narrow, args: filter.args,
+      source: `FROM ${events}
+        LEFT JOIN members m ON unlikely(a.actor=m.id)
+        LEFT JOIN members person ON unlikely(person.id=a.target)
+        LEFT JOIN projects p ON unlikely(p.id=a.target)
+        LEFT JOIN members related ON unlikely(related.id=a.related_member)
+        WHERE 1` + filter.sql, args: filter.args,
     });
     const { items } = result;
     if (key) {
       this.auditWindows.delete(key);
       // Keep one lookahead sequence to prove there is another page even
       // when no new event matches. Dense pages are cheap to read directly.
-      if (!extra || head - extra > AUDIT_DELTA) {
+      // Skip a cold read that observed an append after its snapshot.
+      if ((items[0]?.seq ?? 0) <= head && (!extra || head - extra > AUDIT_DELTA)) {
         const rows = items.map(row => row.seq);
         if (extra) rows.push(extra);
         if (this.auditWindows.size >= AUDIT_WINDOWS) {
           const oldest = this.auditWindows.keys().next();
           if (!oldest.done) this.auditWindows.delete(oldest.value);
         }
-        this.auditWindows.set(key, { head, rows: JSON.stringify(rows) });
+        this.auditWindows.set(key, { head, rows });
       }
     }
     return { items, page: result.page };
