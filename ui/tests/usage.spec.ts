@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test"
+import { browserFixture } from "./browserFixture"
 import { computer } from "./profileComputer"
 
 test.use({ hasTouch: true })
@@ -137,6 +138,15 @@ for (const phone of [false, true]) {
       await expect(body.locator("[data-usage-date][data-today]")).toHaveCount(1)
       const today = received[0].today!
       expect(received[0].days).toBe(3)
+      const stats = body.locator(".sm-stats, .settings-usage-stats")
+      await expect(stats.getByText("Accumulating data", { exact: true })).toHaveCount(2)
+      await expect(stats).not.toContainText("Compared with the previous 30 days")
+      if (phone) {
+        const labels = stats.locator(".sm-stat-label")
+        await expect(labels).toHaveCount(4)
+        expect(await labels.evaluateAll(items => items.filter(item => item.scrollWidth > item.clientWidth + 1)
+          .map(item => item.textContent))).toEqual([])
+      }
 
       // These two zones are exactly one calendar day apart. Choose the one
       // that disagrees with the computer, regardless of where the test runs.
@@ -226,4 +236,15 @@ test("the activity window can be full without a partial-scan warning or another 
   } finally {
     await close()
   }
+})
+
+test.describe("Cumulative activity", () => {
+  browserFixture("../src/pi/dev/usage/devPreview.tsx")
+  test("the monthly comparison presents a percentage with the corresponding calendar range", async ({ page }) => {
+    await page.goto("http://127.0.0.1/?fixture=longtail&view=cumulative&metric=messages&overrides=0")
+    const note = page.locator(".pi-usage-cum .pi-usage-chart-note").last()
+    await expect(note).toContainText("411")
+    await expect(note).toContainText("127% of the monthly average")
+    await expect(note).toContainText("2025-10 – 2026-09")
+  })
 })

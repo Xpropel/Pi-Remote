@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { cumulativeUsage } from "../ui/src/pi/usage/calendar.ts"
+import { cumulativeUsage, monthlyComparison, previousUsage } from "../ui/src/pi/usage/calendar.ts"
 import { formatTokenCount, formatCount, usageDeltaOf, heatmapScaleOf, localDayKey, dayKeyDiff } from "../ui/src/pi/usage/format.ts"
 import { sizeOfVp, usagePreviewOverridesOf, usagePreviewPageInputOf, usagePreviewParamsOf } from "../ui/src/pi/dev/usage/preview.ts"
 import { piUsageEmptySnapshot, validateUsageSnapshot } from "../ui/src/pi/usage/validate.ts"
@@ -51,6 +51,32 @@ test("localDayKey/dayKeyDiff: local calendar days", () => {
   const b = localDayKey(new Date(2026, 9, 27, 0, 10).getTime())
   assert.equal(a, "2026-10-26")
   assert.equal(dayKeyDiff(a, b), 1)
+})
+
+test("the previous 30 calendar days exclude both neighboring days across February 29", () => {
+  const day = (date, value) => ({ date, tokens: { total: value }, messages: { user: 2 * value } })
+  const rows = [
+    day("2024-01-30", 100), day("2024-01-31", 1), day("2024-02-29", 2),
+    day("2024-03-01", 200), day("2024-03-30", 300),
+  ]
+  assert.deepEqual(previousUsage(rows, "2024-03-30"), { tokens: 3, messages: 6 })
+  assert.deepEqual(previousUsage(rows.slice(3), "2024-03-30"), { tokens: 0, messages: 0 })
+})
+
+test("monthly usage includes empty months, omits a clipped start and avoids incomplete comparisons", () => {
+  const day = (date, total) => ({ date, tokens: { total }, messages: { user: 1 }, sessions: 2 })
+  const days = [day("2023-12-15", 120), day("2024-02-29", 60), day("2024-04-01", 90)]
+  const snapshot = { days, range: {}, coverage: { truncated: false, skippedFiles: 0, errors: 0 } }
+  const compare = (data, metric = "tokens") => monthlyComparison(data, "2024-04-05", metric)
+  assert.deepEqual(compare(snapshot), { current: 90, comparison: { ratio: 2, period: "2023-12 – 2024-03" } })
+  assert.deepEqual(compare({ ...snapshot, range: { hasEarlierDays: true } }),
+    { current: 90, comparison: { ratio: 4.5, period: "2024-01 – 2024-03" } })
+  const oneMonth = { ...snapshot, days: [day("2024-03-01", 0), days[2]], range: { hasEarlierDays: true } }
+  assert.deepEqual(compare(oneMonth), { current: 90 })
+  assert.deepEqual(compare(oneMonth, "sessions"), { current: 2, comparison: { ratio: 1, period: "2024-03" } })
+  for (const coverage of [{ skippedFiles: 1 }, { errors: 1 }, { truncated: true }]) {
+    assert.deepEqual(compare({ ...snapshot, coverage }, "messages"), { current: 1 })
+  }
 })
 
 test("cumulative usage spans leap day, carries gaps and ends on the computer snapshot day", () => {

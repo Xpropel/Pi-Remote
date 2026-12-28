@@ -1,5 +1,5 @@
 import { USAGE_UNAVAILABLE as REASON_COPY } from "./activityStatus.ts"
-import { calendarTarget, cumulativeUsage, heatmapWeekDates, usageValue as metricOf, weeklyUsage, type UsageMetric } from "./calendar.ts"
+import { calendarTarget, cumulativeUsage, heatmapWeekDates, monthlyComparison, previousUsage, usageValue as metricOf, weeklyUsage, type UsageMetric } from "./calendar.ts"
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react"
 import "./usage.css"
 import { PiNumberTicker, PiSkeleton, PiSparkline } from "@/components/pi/shared/PiMicroWidgets"
@@ -122,13 +122,9 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
   // Low-23: keep coverage / snapshot time / truncation visible so partial scans are never presented as complete totals.
   const coverageText = usageCoverageText(snapshot)
   const errorSummary = errorSummaryOf(real.error)
-  // Last 30 days = local calendar days today-29..today (not record slice, which shifts on missing days)
-  const prevStart = addDaysToDayKey(todayKey, -59)
-  const prevEnd = addDaysToDayKey(todayKey, -30)
-  const prev30 = days.filter((day) => day.date >= prevStart && day.date <= prevEnd)
   // Cards/details consume contract summary directly (extension aggregates the 30-day window; never recompute from sparse days)
   const totals = snapshot.summary.totals
-  const prevTotals = prev30.reduce((acc, day) => ({ tokens: acc.tokens + day.tokens.total, messages: acc.messages + day.messages.user, sessions: acc.sessions + day.sessions }), { tokens: 0, messages: 0, sessions: 0 })
+  const prevTotals = useMemo(() => previousUsage(days, todayKey), [days, todayKey])
   const heat = useMemo(() => heatmapScaleOf(days.map((day) => metricOf(day, metric))), [days, metric])
   const dates = useMemo(() => heatmapWeekDates(todayKey, 52), [todayKey])
   const weeks = useMemo(() => {
@@ -177,25 +173,15 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
   const latestWeek = { start: weekBuckets[weekBuckets.length - 1]?.start ?? todayKey, end: todayKey, value: weekBuckets[weekBuckets.length - 1]?.value ?? 0 }
   const cumulative = useMemo(() => view === "cumulative" ? cumulativeUsage(days, todayKey, metric) : null,
     [view, days, todayKey, metric])
-  // Cumulative insight: this month's additions vs. previous months
-  const monthlyTotals = new Map<string, number>()
-  for (const day of days) monthlyTotals.set(day.date.slice(0, 7), (monthlyTotals.get(day.date.slice(0, 7)) ?? 0) + metricOf(day, metric))
-  const currentMonthKey = todayKey.slice(0, 7)
-  const currentMonthValue = monthlyTotals.get(currentMonthKey) ?? 0
-  const prevMonths = [...monthlyTotals.entries()].filter(([month]) => month < currentMonthKey).map(([, value]) => value)
-  const prevMonthsSum = prevMonths.reduce((n, value) => n + value, 0)
-  const prevMonthsAvg = prevMonths.length ? prevMonthsSum / prevMonths.length : 0
-  const monthLabel = tpl`Month ${Number(currentMonthKey.slice(5, 7))}`
-  const cumulativeInsight =
-    days.length === 0
-      ? ""
-      : currentMonthValue === 0
-        ? t("No new {1} for {0} yet", [monthLabel, METRIC_LABEL[metric]])
-        : prevMonths.length === 0
-          ? tpl`${formatTokenCount(currentMonthValue)} new ${METRIC_LABEL[metric]} this month`
-          : currentMonthValue > prevMonthsSum
-            ? tpl`${formatTokenCount(currentMonthValue)} new ${METRIC_LABEL[metric]} this month, more than the previous ${prevMonths.length} months combined`
-            : t("{0} new {1} this month, about {3} times the average of the previous {2} months", [formatTokenCount(currentMonthValue), METRIC_LABEL[metric], prevMonths.length, formatPercent(prevMonthsAvg ? currentMonthValue / prevMonthsAvg : 0)])
+  const cumulativeInsight = useMemo(() => {
+    if (view !== "cumulative" || !snapshot.days.length) return ""
+    const { current, comparison } = monthlyComparison(snapshot, todayKey, metric)
+    const label = metric === "tokens" ? t("Total tokens") : metric === "messages" ? t("Messages sent") : t("Sessions")
+    const value = metric === "tokens" ? formatTokenCount(current) : formatCount(current)
+    if (!comparison) return t("{0} this month · {1}", [label, value])
+    const share = current && comparison.ratio < 0.005 ? "<1%" : formatPercent(comparison.ratio)
+    return t("{0} this month · {1} ({2} of the monthly average for {3})", [label, value, share, comparison.period])
+  }, [snapshot, todayKey, view, metric])
   const delta = (current: number, previous: number) => {
     const info = usageDeltaOf(current, previous)
     return short || empty ? t("Accumulating data") : info.show ? tpl`${info.text} vs. previous 30 days` : t("Accumulating data")

@@ -9,7 +9,7 @@
  */
 import { useMemo, type ReactNode } from "react"
 import { UsageHeatmap } from "../../usage/UsageHeatmap.tsx"
-import { cumulativeUsage, weeklyUsage } from "../../usage/calendar.ts"
+import { cumulativeUsage, previousUsage, weeklyUsage } from "../../usage/calendar.ts"
 import {
   addDaysToDayKey,
   formatCount,
@@ -81,6 +81,7 @@ export function UsagePage() {
   const snapshot: UsageSnapshotV1 | null = usage.snapshot
   const status = usageStatus(usage, deviceId, settingsDeviceOfflineOf(relay))
   const todayKey = usageTodayDayKey(snapshot)
+  const prevTotals = useMemo(() => previousUsage(snapshot?.days ?? [], todayKey), [snapshot, todayKey])
   const cumulative = useMemo(() => view === "cumulative" && snapshot
     ? cumulativeUsage(snapshot.days, todayKey, metric) : null, [view, snapshot, todayKey, metric])
 
@@ -143,13 +144,6 @@ export function UsagePage() {
   // days is sparse (only recorded dates): measure history span from the first recorded day, not array length.
   const short = days[0].date > addDaysToDayKey(todayKey, -29)
   const totals = snapshot.summary.totals
-  const prevStart = addDaysToDayKey(todayKey, -59)
-  const prevEnd = addDaysToDayKey(todayKey, -30)
-  const prev30 = days.filter((day) => day.date >= prevStart && day.date <= prevEnd)
-  const prevTotals = prev30.reduce(
-    (acc, day) => ({ tokens: acc.tokens + day.tokens.total, messages: acc.messages + day.messages.user }),
-    { tokens: 0, messages: 0 },
-  )
   const tokenMain = tokenParts(totals.tokens)
   const deltaNode = (current: number, previous: number): ReactNode => {
     if (short) return t("Accumulating data")

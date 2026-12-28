@@ -17,7 +17,7 @@ import type { UsageDay } from "@/pi/usage/types"
 import { settingsDeviceOfflineOf } from "../../model.ts"
 import { useSettings } from "../../useSettings.ts"
 import { UsageHeatmap } from "../../../usage/UsageHeatmap.tsx"
-import { usageValue as metricValueOf, weeklyUsage, type UsageMetric } from "../../../usage/calendar.ts"
+import { previousUsage, usageValue as metricValueOf, weeklyUsage, type UsageMetric } from "../../../usage/calendar.ts"
 import { MOBILE_SETTINGS_METRICS } from "../types.ts"
 import {
   MobileActionRow,
@@ -56,12 +56,6 @@ function formatDayHuman(dayKey: string): string {
 
 function sumDays(days: readonly UsageDay[], metric: UsageMetric): number {
   return days.reduce((total, day) => total + metricValueOf(day, metric), 0)
-}
-
-function previousWindow(days: readonly UsageDay[], todayKey: string): UsageDay[] {
-  const start = addDaysToDayKey(todayKey, -59)
-  const end = addDaysToDayKey(todayKey, -30)
-  return days.filter((day) => day.date >= start && day.date <= end)
 }
 
 function WeeklyBars({ days, todayKey, metric }: { days: readonly UsageDay[]; todayKey: string; metric: UsageMetric }) {
@@ -125,14 +119,16 @@ export function UsagePage() {
   const snapshot = usage.snapshot
   const metric = prefs.usageMetric
   const range = prefs.usageRange
-  const todayKey = snapshot ? usageTodayDayKey(snapshot) : usageTodayDayKey(null)
+  const { todayKey, previous } = useMemo(() => {
+    const anchor = usageTodayDayKey(snapshot)
+    return { todayKey: anchor, previous: previousUsage(snapshot?.days ?? [], anchor) }
+  }, [snapshot])
   const quotaSummary = monthlyQuotaSummaryOf(snapshot, todayKey, prefs.monthlyTokenBudget)
   const totals = snapshot?.summary.totals
   const activeDays = totals?.activeDays ?? 0
   const activeRatio = Math.min(100, Math.round((activeDays / 30) * 100))
-  const previous = snapshot ? previousWindow(snapshot.days, todayKey) : []
-  const tokenDelta = snapshot ? usageDeltaOf(totals?.tokens ?? 0, previous.reduce((sum, day) => sum + day.tokens.total, 0)) : null
-  const messageDelta = snapshot ? usageDeltaOf(totals?.messagesUser ?? 0, previous.reduce((sum, day) => sum + day.messages.user, 0)) : null
+  const tokenDelta = usageDeltaOf(totals?.tokens ?? 0, previous.tokens)
+  const messageDelta = usageDeltaOf(totals?.messagesUser ?? 0, previous.messages)
   const models = snapshot?.summary.models ?? []
   const modelTotal = models.reduce((sum, row) => sum + row.tokens, 0)
   const topModels = models.slice(0, 3)
@@ -168,14 +164,14 @@ export function UsagePage() {
             <div className="sm-stat sm-stat--hero">
               <div className="sm-stat-head">
                 <span className="sm-stat-label">{t("Total tokens")}</span>
-                {tokenDelta?.show ? (
+                {tokenDelta.show ? (
                   <span className={`sm-delta sm-delta--${tokenDelta.dir}`}>{tokenDelta.text}</span>
                 ) : null}
               </div>
               <div className="sm-stat-hero-body">
                 <div>
                   <div className="sm-stat-number">{formatTokenCount(totals?.tokens ?? 0)}</div>
-                  <div className="sm-stat-aside">{t("Compared with the previous 30 days")}</div>
+                  <div className="sm-stat-aside">{tokenDelta.show ? t("Compared with the previous 30 days") : tokenDelta.text}</div>
                 </div>
                 <TokenSparkline days={snapshot.days} todayKey={todayKey} />
               </div>
@@ -184,8 +180,8 @@ export function UsagePage() {
               label={t("Messages sent")}
               value={formatCount(totals?.messagesUser ?? 0)}
               unit={t("items")}
-              delta={messageDelta?.show ? { text: messageDelta.text, dir: messageDelta.dir } : undefined}
-              aside={t("Compared with the previous 30 days")}
+              delta={messageDelta.show ? { text: messageDelta.text, dir: messageDelta.dir } : undefined}
+              aside={messageDelta.show ? t("Compared with the previous 30 days") : messageDelta.text}
             />
             <MobileStatCard label={t("Active days")} value={activeDays} unit={t("/ 30 days")} aside={tpl`${activeRatio}%`} />
             <MobileStatCard
