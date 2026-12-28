@@ -151,11 +151,9 @@ export function LoginContainer(props: Pick<PiContainerProps, "act" | "variant" |
     const restore = deletedServer
     setDeletedServer(null)
     void nativeHapticConfirm()
+    // Undo restores the saved address only. Another relay or a new pairing
+    // may already be in the form, even if the removed entry was selected.
     relay.restoreSavedServer?.(restore)
-    setPair(null)
-    setServerValue(restore.url)
-    setServerError("")
-    setValue("")
   }
 
   const showScanOptions = async () => {
@@ -451,6 +449,7 @@ export function LoginContainer(props: Pick<PiContainerProps, "act" | "variant" |
       {deletedServer && (
         <PiUndoToast
           message={tpl`Removed ${deletedServer.name || deletedServer.host}`}
+          undoLabel={t("Undo")}
           onUndo={handleUndoDeleteServer}
           onDismiss={() => {
             if (undoTimerRef.current != null) {

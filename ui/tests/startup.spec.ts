@@ -214,6 +214,68 @@ async function delayedInput(page: Page) {
 const oldLink = "http://127.0.0.1:7798/#t=older-viewer-fixture"
 const currentLink = "http://127.0.0.1:7799/#t=newer-viewer-fixture"
 
+test.describe("editing a relay on a small phone", () => {
+  test.use({ viewport: { width: 320, height: 568 }, hasTouch: true, isMobile: true })
+
+  test("undo restores only the deleted address and leaves a different pairing in progress", async ({ page }) => {
+    await page.addInitScript(() => {
+      localStorage.setItem("pi_remote_relay_servers_v1", JSON.stringify([
+        { name: "Home", url: "ws://127.0.0.1:7797/", token: "saved-test-value" },
+        { name: "Office", url: "ws://127.0.0.1:7798/" },
+      ]))
+    })
+    const { sockets, address, token } = await delayedInput(page)
+    const saved = page.locator('[data-cw-id="pi-login-saved-servers"]')
+    const home = saved.getByRole("button", { name: "Home", exact: true })
+    const office = saved.getByRole("button", { name: "Office", exact: true })
+    const remove = saved.getByRole("button", { name: "Remove saved server · Home", exact: true })
+    await home.tap()
+    await expect(token).toHaveValue("saved-test-value")
+    const target = (await remove.boundingBox())!
+    expect(Math.min(target.width, target.height)).toBeGreaterThanOrEqual(44)
+    await remove.tap()
+    await expect(home).toHaveCount(0)
+    await expect(token).toHaveValue("")
+    await address.fill("http://127.0.0.1:7798/#pair=K7Q4MX2P")
+    await token.fill("manual-entry")
+    await page.getByRole("button", { name: "Undo", exact: true }).tap()
+    await expect(home).toHaveAttribute("aria-pressed", "false")
+    await expect(office).toHaveAttribute("aria-pressed", "true")
+    await expect(address).toHaveValue("ws://127.0.0.1:7798/")
+    await expect(token).toHaveValue("manual-entry")
+    await expect(page.getByRole("status")).toContainText("review this computer")
+    await home.tap()
+    await expect(token).toHaveValue("")
+    await expect(page.getByText("Sign in to review this computer", { exact: false })).toHaveCount(0)
+    expect(sockets).toEqual([])
+  })
+
+  test("an invalid address explains why Connect is disabled without swallowing a corrective paste", async ({ page }) => {
+    const { sockets, address, token, paste, count, finish } = await delayedInput(page)
+    const connect = page.getByRole("button", { name: "Connect", exact: true })
+    const alert = page.getByRole("alert")
+    await address.fill("127.0.0.1:78000")
+    await expect(alert).toHaveCount(0)
+    await address.press("Enter")
+    await expect(address).toHaveAccessibleDescription(/Invalid server address/)
+    await token.fill("manual-entry")
+    await expect(address).toHaveAttribute("aria-invalid", "true")
+    await expect(connect).toBeDisabled()
+    await address.fill("127.0.0.1 :7002")
+    await address.press("Tab")
+    await expect(alert).toContainText("cannot contain spaces")
+    await address.fill("127.0.0.1:78000")
+    await expect(alert).toHaveCount(0)
+    await paste.tap()
+    await expect.poll(() => count("pasted")).toBe(1)
+    await finish("pasted", currentLink)
+    await expect(address).toHaveValue("ws://127.0.0.1:7799/")
+    await expect(alert).toHaveCount(0)
+    await expect(connect).toBeEnabled()
+    expect(sockets).toEqual([])
+  })
+})
+
 test("a delayed clipboard result cannot replace a later paste or manual edit", async ({ page }) => {
   const { sockets, paste, address, token, count, finish } = await delayedInput(page)
   await paste.click()
