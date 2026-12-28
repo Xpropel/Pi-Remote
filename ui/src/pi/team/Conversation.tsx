@@ -630,12 +630,21 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
   const instant = fixedDue ?? (times.length === 1 ? times[0] : times.find(at => String(at) === occurrence))
   const [issue, report] = useState<{ source?: string; problem: TeamProblem; limit?: boolean }>()
   const local = issue?.source === retry?.taskId ? issue : undefined
-  const error = local?.problem ?? draft.problem
+  const error = local?.problem ?? draft.rejectedEdit ?? draft.problem
   const setError = (problem?: TeamProblem) => report(problem && { source: retry?.taskId, problem })
-  const limit = () => report({ source: retry?.taskId, problem: { message: draftLimitMessage() }, limit: true })
+  const limit = () => {
+    if (drafts.get(path) !== draft) return
+    const problem = { message: draftLimitMessage() }
+    // The editor still contains the previous text. Keep it blocked across
+    // session changes until a successful edit or an explicit dismissal.
+    if (message && !busy && !uncertain) {
+      if (!draft.rejectedEdit) drafts.put(project.id, project.revision, path, { ...draft, rejectedEdit: problem })
+      setError(undefined)
+    } else report({ source: retry?.taskId, problem, limit: true })
+  }
   const input = useRef<HTMLTextAreaElement>(null)
   const sensitive = !!retry && hasTeamCredential(message)
-  const blocked = local?.limit || error?.privateText
+  const blocked = local?.limit || !!draft.rejectedEdit || error?.privateText
   // Keep editing available when the team service disconnects. A computer
   // may be offline independently and can still receive server-queued work.
   const canSend = ready && !busy && !review && !!message.trim() && authorized && !sensitive && !blocked
@@ -691,15 +700,38 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
   useLayoutEffect(() => {
     const el = input.current
     if (!el) return
-    if (retry?.taskId) {
+    const position = drafts.position(path)
+    if (position) {
+      el.setSelectionRange(position.start, position.end, position.direction)
+      el.scrollTop = position.top
+    } else if (retry?.taskId) {
       el.setSelectionRange(0, 0)
       el.scrollTop = 0
     }
-  }, [path, retry?.taskId])
+  }, [drafts, path, retry?.taskId])
+  useLayoutEffect(() => {
+    const el = input.current
+    if (!el) return
+    // A task editor can temporarily replace this draft without leaving
+    // the session. Back navigation can also unmount a still-focused field.
+    const remember = () => {
+      const current = drafts.get(path)
+      if (!current.message || current.message !== el.value) return
+      drafts.remember(path, current, {
+        start: el.selectionStart, end: el.selectionEnd, direction: el.selectionDirection, top: el.scrollTop,
+      })
+    }
+    el.addEventListener("blur", remember)
+    return () => {
+      el.removeEventListener("blur", remember)
+      remember()
+    }
+  }, [drafts, path])
   const change = (patch: Partial<typeof draft>) => {
     if (busy || uncertain || drafts.get(path) !== draft) return
     if (!drafts.put(project.id, project.revision, path, {
       ...draft, ...patch, problem: undefined, review: undefined, operationId: undefined, submittedDue: undefined,
+      rejectedEdit: patch.message === undefined ? draft.rejectedEdit : undefined,
     })) return limit()
     setError(undefined)
   }
@@ -802,7 +834,9 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
           <button type="button" className="pt-link" onClick={() => {
             if (drafts.get(path) !== draft) return
             setError(undefined)
-            if (draft.problem?.privateText) drafts.put(project.id, project.revision, path, { ...draft, problem: undefined })
+            if (draft.rejectedEdit || draft.problem?.privateText) drafts.put(project.id, project.revision, path, {
+              ...draft, rejectedEdit: undefined, problem: draft.problem?.privateText ? undefined : draft.problem,
+            })
           }}>{t("Dismiss")}</button>
         )}
         {review ? (
@@ -852,7 +886,8 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
               if (!retry && !review && !uncertain && e.key === "Enter" && !e.shiftKey &&
                 !isImeKey(e.nativeEvent) && window.matchMedia("(pointer:fine)").matches) {
                 e.preventDefault()
-                e.currentTarget.form?.requestSubmit()
+                // A held IME confirmation may repeat after compositionend.
+                if (!e.repeat) e.currentTarget.form?.requestSubmit()
               }
             }} />
           {retry?.replacePending && !uncertain

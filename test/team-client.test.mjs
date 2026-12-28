@@ -1033,6 +1033,38 @@ test("local draft status distinguishes pending receipts, failures and held revis
   skip()
 })
 
+test("editor positions stay with their exact draft and do not notify text or status subscribers", () => {
+  const drafts = new TeamDrafts()
+  const initial = { message: "Original notes", scheduled: false, due: "" }
+  drafts.put("project", 1, "a", initial)
+  const position = { start: 1, end: 7, top: 60, direction: "backward" }
+  let updates = 0
+  drafts.subscribe(() => updates++)
+  drafts.subscribeStatus(() => updates++)
+  drafts.remember("a", initial, position)
+  assert.equal(updates, 0)
+  assert.equal(drafts.position("a"), position)
+  assert.equal(drafts.position("b"), undefined)
+
+  const item = { id: "job", threadId: "a", own: true, state: "rejected", due: null, revision: 1 }
+  for (const submit of [false, true]) {
+    assert.equal(drafts.revise("project", 1, item, initial.message), "ready")
+    assert.equal(drafts.position("a"), undefined)
+    drafts.remember("a", drafts.get("a"), { ...position, top: 20 })
+    if (submit) {
+      drafts.put("project", 1, "a", { ...drafts.get("a"), operationId: "retry", busy: true })
+      drafts.settle("a", "retry", true)
+    } else drafts.cancelRevision("a", item.id)
+    assert.equal(drafts.position("a"), position)
+  }
+  drafts.put("project", 1, "a", { ...initial, message: "Different notes" })
+  drafts.remember("a", initial, position)
+  assert.equal(drafts.position("a"), undefined)
+  drafts.remember("a", drafts.get("a"), position)
+  drafts.prune(() => false)
+  assert.equal(drafts.position("a"), undefined)
+})
+
 test("a full local draft store rejects only the new edit and still accepts receipts, shrinkage and pruning", () => {
   const drafts = new TeamDrafts()
   const put = (path, message, patch = {}) => drafts.put("local", 1, path, { scheduled: false, due: "", message, ...patch })
