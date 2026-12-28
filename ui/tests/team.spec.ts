@@ -3043,12 +3043,59 @@ test("the phone usage view separates missing prices and reports, changes scope o
   await confirm(page, "30 days")
   await expect(totals).toHaveText(["3", "280", /USD\s*0\.000309/])
   await dialog(page).getByText("Daily totals", { exact: true }).click()
-  await expect(dialog(page).locator(".pt-usage-day").first()).toBeVisible()
+  const days = dialog(page).locator(".pt-usage-day")
+  await days.first().locator("summary").click()
+  await expect(days.first().locator("dd")).toHaveCount(4)
   expect(await dialog(page).evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
+  const before = await days.first().innerText()
+  await run(f.owner, 1)
+  await confirm(page, "Refresh")
+  await expect(totals).toHaveText(["4", "420", /USD\s*0\.00031/])
+  await expect(days.first()).not.toHaveText(before, { useInnerText: true })
+  await expect(days.locator("dd")).toHaveCount(4)
+  await confirm(page, "My usage")
+  await expect(totals).toHaveText(["3", "280", /USD\s*0\.000001/])
+  await expect(days).toHaveCount(0)
   expect(reads.map(row => [row.searchParams.get("scope"), row.searchParams.get("days")])).toEqual([
-    ["mine", "7"], ["mine", "7"], ["project", "7"], ["project", "30"],
+    ["mine", "7"], ["mine", "7"], ["project", "7"], ["project", "30"], ["project", "30"], ["mine", "30"],
   ])
   await noCredentials(page)
+})
+
+test("a failed usage report accepts only one retry while the phone waits for data", async ({ browser }) => {
+  const f = await setup()
+  await f.project("Usage desk")
+  const page = await browser.newPage({ viewport: { width: 320, height: 568 }, isMobile: true, hasTouch: true, serviceWorkers: "block" })
+  after.push(() => page.close())
+  const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+  let reads = 0
+  await page.route(url => url.pathname.endsWith("/usage"), async route => {
+    reads++
+    if (reads === 1) return route.fulfill({ status: 503, json: {
+      ok: false, requestId: "a".repeat(32), error: { code: "unavailable", retryable: false },
+    } })
+    if (reads === 2) { started.resolve(); await release.promise }
+    await route.continue()
+  })
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await page.getByRole("button", { name: /Usage desk/ }).tap()
+  await button(page, "Usage").tap()
+  const popup = dialog(page)
+  await expect(popup.getByRole("alert")).toBeVisible()
+  const retry = popup.locator(".pt-usage-tools .pt-link")
+  try {
+    await retry.tap()
+    await started.promise
+    await expect(retry).toBeDisabled()
+    await expect(retry).toHaveAttribute("aria-busy", "true")
+    await expect(popup.getByRole("alert")).toHaveCount(0)
+    const { x, y, width, height } = (await retry.boundingBox())!
+    for (let i = 0; i < 2; i++) await page.touchscreen.tap(x + width / 2, y + height / 2)
+  } finally { release.resolve() }
+  await expect(popup).toContainText("No completed replies in this period.")
+  await expect(retry).toBeEnabled()
+  expect(reads).toBe(2)
 })
 
 test("revoking access while a usage read is pending clears the report and rejects the delayed body", async ({ page }) => {

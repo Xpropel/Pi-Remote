@@ -1,4 +1,4 @@
-import { memo, useState } from "react"
+import { memo, useCallback, useMemo, useState } from "react"
 import { getLanguage, t } from "@/i18n/index"
 import { has, type CurrentProject, type TeamClient } from "./api"
 import { Dialog } from "./controls"
@@ -38,7 +38,7 @@ export function Usage({ client, project, channel, close }: Props) {
   const valid = data?.projectRevision === project.revision
   const problem = error || (data && !valid ? t("The server changed. Review the latest details and try again.") : undefined)
   const report = valid && !problem ? data : undefined
-  const refreshing = !problem && generation !== revision + channel.connection
+  const refreshing = generation !== revision + channel.connection
   return (
     <Dialog title={t("Usage")} close={close} className="pt-usage-dialog">
       <div className="pt-stack pt-usage">
@@ -53,19 +53,18 @@ export function Usage({ client, project, channel, close }: Props) {
           <button className="pt-action" type="button" aria-pressed={days === "7"} onClick={() => period("7")}>{t("7 days")}</button>
           <button className="pt-action" type="button" aria-pressed={days === "30"} onClick={() => period("30")}>{t("30 days")}</button>
           <button className="pt-link" type="button" disabled={refreshing} aria-busy={refreshing} onClick={() => refresh(n => n + 1)}>
-            {refreshing && report ? t("Refreshing…") : t("Refresh")}
+            {refreshing && (report || problem) ? t("Refreshing…") : t("Refresh")}
           </button>
         </div>
-        {problem ? <p className="pt-error" role="alert">{problem}</p>
-          : !report ? <small role="status">{t("Loading…")}</small> : <Report report={report} />}
+        {problem && !refreshing ? <p className="pt-error" role="alert">{problem}</p>
+          : !report && <small role="status">{t("Loading…")}</small>}
+        <Report key={[project.id, project.revision, scope].join(":")} report={report} />
       </div>
     </Dialog>
   )
 }
 
-// Keep the report independent of unrelated task updates and live chat.
-const Report = memo(function Report({ report }: { report: Result<"usage"> }) {
-  const lang = getLanguage()
+function formatters(lang: string) {
   const date = new Intl.DateTimeFormat(lang, { dateStyle: "medium", timeZone: "UTC" }).format
   const through = new Intl.DateTimeFormat(lang, { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" }).format
   const number = new Intl.NumberFormat(lang).format
@@ -77,6 +76,29 @@ const Report = memo(function Report({ report }: { report: Result<"usage"> }) {
   const amount = (row: UsageDay) => row.estimatedUsdMicros === null ? t("Unavailable")
     : currency(`${row.estimatedUsdMicros}e-6` as Intl.StringNumericLiteral)
   const tokens = (row: UsageDay) => row.reported ? number(total(row)) : t("Unavailable")
+  return { date, through, number, tokens, amount }
+}
+
+type Formats = ReturnType<typeof formatters>
+
+// Keep expansion choices across period changes without retaining any rows
+// while a new report loads. Changing project, revision or scope resets them.
+const Report = memo(function Report({ report }: { report?: Result<"usage"> }) {
+  const lang = getLanguage()
+  const format = useMemo(() => formatters(lang), [lang])
+  return (
+    <>
+      {report && <Summary report={report} format={format} />}
+      <DailyTotals items={report?.items} format={format} />
+      {report && <small>{t("Days start at 00:00 UTC. Deleting a session keeps its usage totals.")}{" "}
+        {report.scope === "mine" ? t("Personal totals restart after a key or permission change.")
+          : t("Project totals restart after replacing the worker.")}</small>}
+    </>
+  )
+})
+
+function Summary({ report, format }: { report: Result<"usage">; format: Formats }) {
+  const { date, through, number, tokens, amount } = format
   const stats = summarize(report.items)
   return (
     <>
@@ -97,15 +119,11 @@ const Report = memo(function Report({ report }: { report: Result<"usage"> }) {
           </div>
           {!!stats.reported && <TokenParts row={stats} number={number} />}
           <small>{t("Estimates cover only replies with a reported price. Check your provider for actual charges.")}</small>
-          <DailyTotals items={report.items} date={date} number={number} tokens={tokens} amount={amount} />
         </>
       )}
-      <small>{t("Days start at 00:00 UTC. Deleting a session keeps its usage totals.")}{" "}
-        {report.scope === "mine" ? t("Personal totals restart after a key or permission change.")
-          : t("Project totals restart after replacing the worker.")}</small>
     </>
   )
-})
+}
 
 type NumberText = (value: number) => string
 
@@ -120,35 +138,51 @@ function TokenParts({ row, number }: { row: UsageDay; number: NumberText }) {
   )
 }
 
-function DailyTotals({ items, date, number, tokens, amount }: {
-  items: UsageDay[]; date: NumberText; number: NumberText; tokens: (row: UsageDay) => string; amount: (row: UsageDay) => string
-}) {
-  const [open, expand] = useState(false)
+function DailyTotals({ items, format }: { items?: UsageDay[]; format: Formats }) {
+  // null means the whole section is closed. A set records just the open UTC days.
+  const [expanded, setExpanded] = useState<ReadonlySet<number> | null>(null)
+  const toggle = useCallback((day: number, open: boolean) => {
+    setExpanded(previous => {
+      if (!previous || previous.has(day) === open) return previous
+      const next = new Set(previous)
+      if (open) next.add(day)
+      else next.delete(day)
+      return next
+    })
+  }, [])
+  if (!items?.length) return null
   return (
-    <details onToggle={event => expand(event.currentTarget.open)}>
+    <details open={!!expanded} onToggle={event => {
+      const open = event.currentTarget.open
+      if (event.target === event.currentTarget && open !== !!expanded) setExpanded(open ? new Set() : null)
+    }}>
       <summary>{t("Daily totals")}</summary>
-      {open && items.map(row => {
-        const day = date(row.day)
-        return (
-          <div className="pt-usage-day" key={row.day}>
-            <strong><time dateTime={new Date(row.day).toISOString()}>{day}</time></strong>
-            <small>{t("Completed replies")} · {number(row.replies)}</small>
-            <small>{t("Reported tokens")} · {tokens(row)} ({number(row.reported)} / {number(row.replies)})</small>
-            <small>{t("Estimated cost")} · {amount(row)} ({number(row.priced)} / {number(row.replies)})</small>
-            {!!row.reported && <DayDetails row={row} number={number} day={day} />}
-          </div>
-        )
-      })}
+      {expanded && items.map(row => (
+        <DailyRow key={row.day} {...row} format={format} open={expanded.has(row.day)} toggle={toggle} />
+      ))}
     </details>
   )
 }
 
-function DayDetails({ row, number, day }: { row: UsageDay; number: NumberText; day: string }) {
-  const [open, expand] = useState(false)
+// New responses have new objects. Compare the actual daily counters, so a
+// refresh that changes today need not reformat every earlier day.
+const DailyRow = memo(function DailyRow({ format, open, toggle, ...row }: UsageDay & {
+  format: Formats; open: boolean; toggle: (day: number, open: boolean) => void
+}) {
+  const { date, number, tokens, amount } = format
+  const day = date(row.day)
   return (
-    <details onToggle={event => expand(event.currentTarget.open)}>
-      <summary aria-label={t("Usage details") + " · " + day}>{t("Usage details")}</summary>
-      {open && <TokenParts row={row} number={number} />}
-    </details>
+    <div className="pt-usage-day">
+      <strong><time dateTime={new Date(row.day).toISOString()}>{day}</time></strong>
+      <small>{t("Completed replies")} · {number(row.replies)}</small>
+      <small>{t("Reported tokens")} · {tokens(row)} ({number(row.reported)} / {number(row.replies)})</small>
+      <small>{t("Estimated cost")} · {amount(row)} ({number(row.priced)} / {number(row.replies)})</small>
+      {!!row.reported && (
+        <details open={open} onToggle={event => toggle(row.day, event.currentTarget.open)}>
+          <summary aria-label={t("Usage details") + " · " + day}>{t("Usage details")}</summary>
+          {open && <TokenParts row={row} number={number} />}
+        </details>
+      )}
+    </div>
   )
-}
+})
