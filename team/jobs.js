@@ -235,7 +235,10 @@ class TeamStore extends Projects {
     // (since, +inf), while both navigation directions stay nearest the cursor.
     // Size at most one page and its lookahead using SQLite metadata.
     // Do not copy a large body into JS just to discover it cannot fit.
-    const range = ` FROM messages WHERE thread=? AND seq>? AND seq<? ORDER BY seq ${forward ? "ASC" : "DESC"} LIMIT ?`;
+    // When ANALYZE sees one busy thread, opening an empty thread can
+    // otherwise scan every message. Keep both reads on the thread index.
+    const range = ` FROM messages INDEXED BY thread_messages
+      WHERE thread=? AND seq>? AND seq<? ORDER BY seq ${forward ? "ASC" : "DESC"} LIMIT ?`;
     const sizes = this.db.all("SELECT octet_length(body) AS bytes" + range, id, lower, upper, limits.page + 1);
     let count = 0, remaining = limits.historyBytes;
     for (const row of sizes) {
@@ -254,7 +257,9 @@ class TeamStore extends Projects {
       this.db.one("SELECT 1 FROM messages WHERE thread=? AND seq>? LIMIT 1", id, last.seq);
     const older = !forward ? more : first &&
       this.db.one("SELECT 1 FROM messages WHERE thread=? AND seq<? LIMIT 1", id, first.seq);
-    const running = this.db.one("SELECT id FROM jobs WHERE thread=? AND state='running'", id);
+    // The same statistics can trigger a scan of every completed job
+    // just to check the running task on an unchanged tail.
+    const running = this.db.one("SELECT id FROM jobs INDEXED BY thread_queue WHERE thread=? AND state='running'", id);
     return {
       thread: { id, projectId: thread.project, title: thread.title }, items, running: running ? label(running.id) : null,
       page: { next: older && first ? String(first.seq) : null, previous: newer && last ? String(last.seq) : null },

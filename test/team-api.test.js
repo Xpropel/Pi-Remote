@@ -1921,6 +1921,53 @@ test("transcript pages materialize only visible messages in either direction, in
   } finally { db.close(); }
 });
 
+test("transcript pages and running task checks stay scoped to one thread after ANALYZE", t => {
+  const setup = seed(t, 2);
+  const db = openTeam(setup.dir);
+  try {
+    const store = new TeamStore(db);
+    const owner = store.session(store.login({ key: setup.first.key }).session);
+    const thread = setup.thread(1);
+    const add = (id, state) => {
+      db.run(`INSERT INTO jobs(id,request,fingerprint,member,member_rev,project,project_rev,thread,prompt,created,state)
+        VALUES(?,?,?,?,1,?,1,?,'',1,?)`, id, id, id, owner.id, setup.projectId, thread, state);
+      db.run("INSERT INTO messages(thread,job,role,author,body,created) VALUES(?,?,'user','Owner','Question',1)", thread, id);
+      if (state === "done") {
+        db.run("INSERT INTO messages(thread,job,role,author,body,created) VALUES(?,?,'assistant','Pi','Answer',1)", thread, id);
+      }
+    };
+    db.write(() => {
+      for (let i = 0; i < 128; i++) add(setup.thread(100 + i), "done");
+    });
+    db.db.exec("ANALYZE");
+    const reads = t.mock.method(db, "one");
+    const pages = t.mock.method(db, "all");
+    const latest = store.history(owner, thread);
+    assert.equal(latest.running, null);
+    assert.deepEqual(store.history(owner, setup.thread(2)).items, []);
+    const older = store.history(owner, thread, { before: latest.page.next });
+    assert.deepEqual(store.history(owner, thread, { after: older.page.previous }), latest);
+    const active = setup.thread(300);
+    db.write(() => add(active, "running"));
+    const arriving = store.history(owner, thread, { since: String(latest.items.at(-1).seq) });
+    assert.deepEqual(arriving.items.map(row => row.taskId), [active]);
+    const since = String(arriving.items[0].seq);
+    const waiting = store.history(owner, thread, { since });
+    assert.deepEqual(waiting.items, []);
+    assert.equal(waiting.running, active);
+    db.run("UPDATE jobs SET state='interrupted' WHERE id=?", active);
+    assert.deepEqual(store.history(owner, thread, { since }), { ...waiting, running: null });
+    const plan = ([sql, ...args]) => db.db.prepare("EXPLAIN QUERY PLAN " + sql).all(...args);
+    const probe = reads.mock.calls.find(call => call.arguments[0].includes("state='running'"));
+    assert(probe && plan(probe.arguments).some(row => row.detail.includes("SEARCH jobs USING INDEX thread_queue")));
+    const ranges = pages.mock.calls.filter(call => call.arguments[0].includes("FROM messages"));
+    assert(ranges.length > 0);
+    for (const call of ranges) {
+      assert(plan(call.arguments).some(row => row.detail.includes("SEARCH messages USING INDEX thread_messages")));
+    }
+  } finally { db.close(); }
+});
+
 test("restart reconciliation scans active work and interrupts only dispatched requests", t => {
   const setup = seed(t, 1);
   const db = openTeam(setup.dir);
