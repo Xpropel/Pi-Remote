@@ -34,8 +34,10 @@ function usage(db, schema, version) {
   // The same retained, completed assistant replies are counted by the v5
   // migration. Older databases do not contain per-reply provider metrics.
   if (version < 5) {
-    const { replies } = totals(db, `SELECT count(*) AS replies FROM ${schema}.jobs j
-      JOIN ${schema}.messages m ON m.job=j.id AND m.role='assistant' WHERE j.state='done'`);
+    // Read the covering (job,role) index and look up each assistant's
+    // job once, even when the backup's statistics describe a single job.
+    const { replies } = totals(db, `SELECT count(*) AS replies FROM ${schema}.messages m
+      WHERE m.role='assistant' AND (SELECT state FROM ${schema}.jobs WHERE id=m.job)='done'`);
     return { replies, reported: 0, priced: 0,
       input: null, output: null, cacheRead: null, cacheWrite: null, estimatedUsdMicros: null };
   }
@@ -95,36 +97,42 @@ function compare(db, a, b) {
   const same = totals(db, `SELECT count(*) AS teams FROM main.team a
     JOIN later.team b ON a.singleton=b.singleton AND a.id=b.id WHERE a.singleton=1`);
   check(same.teams === 1, "different_backup_team");
+  // Either snapshot may have statistics from the first few records.
+  // Hint the selective key equality so SQLite probes the matching index
+  // instead of scanning both tables in a nested loop.
   const members = changes(a.members.total, b.members.total, totals(db, `SELECT count(*) AS matched,
     count(*) FILTER (WHERE a.role<>b.role OR a.active<>b.active OR a.revision<>b.revision
       OR a.name<>b.name OR a.login<>b.login) AS changed
-    FROM main.members a JOIN later.members b ON a.id=b.id`));
+    FROM main.members a JOIN later.members b ON unlikely(a.id=b.id)`));
   const oldOwner = a.schema >= 4 ? "a.owner" : "NULL";
   const newOwner = b.schema >= 4 ? "b.owner" : "NULL";
+  // Initial enrollment need not change the revision, owner or approval
+  // setting. Compare only whether a host is enrolled.
   const projects = changes(a.projects.total, b.projects.total, totals(db, `SELECT count(*) AS matched,
     count(*) FILTER (WHERE a.active<>b.active OR a.approval<>b.approval OR a.revision<>b.revision
-      OR a.name<>b.name OR a.device<>b.device OR ${oldOwner} IS NOT ${newOwner}) AS changed
-    FROM main.projects a JOIN later.projects b ON a.id=b.id`));
+      OR a.name<>b.name OR a.device<>b.device OR ${oldOwner} IS NOT ${newOwner}
+      OR (a.host_hash IS NOT NULL)<>(b.host_hash IS NOT NULL)) AS changed
+    FROM main.projects a JOIN later.projects b ON unlikely(a.id=b.id)`));
   const permissions = totals(db, `SELECT count(*) AS matched,
     count(*) FILTER (WHERE a.bits<>b.bits) AS changed,
     count(*) FILTER (WHERE (a.bits & ~b.bits)<>0) AS reduced
-    FROM main.grants a JOIN later.grants b ON a.project=b.project AND a.member=b.member`);
+    FROM main.grants a JOIN later.grants b ON unlikely(a.project=b.project) AND a.member=b.member`);
   const grants = changes(a.grants, b.grants, permissions);
   const sessions = changes(a.sessions.total, b.sessions.total, totals(db, `SELECT count(*) AS matched,
     count(*) FILTER (WHERE a.deleted IS NOT b.deleted OR a.title<>b.title OR a.project<>b.project) AS changed
-    FROM main.threads a JOIN later.threads b ON a.id=b.id`));
+    FROM main.threads a JOIN later.threads b ON unlikely(a.id=b.id)`));
   const oldStop = a.schema >= 2 ? "a.stop_reason" : "NULL";
   const newStop = b.schema >= 2 ? "b.stop_reason" : "NULL";
   const messages = changes(a.messages, b.messages, totals(db, `SELECT count(*) AS matched,
     count(*) FILTER (WHERE a.thread<>b.thread OR a.author<>b.author OR a.body<>b.body
       OR ${oldStop} IS NOT ${newStop}) AS changed
-    FROM main.messages a JOIN later.messages b ON a.job=b.job AND a.role=b.role`));
+    FROM main.messages a JOIN later.messages b ON unlikely(a.job=b.job) AND a.role=b.role`));
   const shared = totals(db, `SELECT count(*) AS matched, count(*) FILTER (WHERE a.state<>b.state) AS changed,
     count(*) FILTER (WHERE a.state IN ('queued','running','approval')) AS pending,
     count(*) FILTER (WHERE a.state IN ('queued','running','approval')
       AND b.state NOT IN ('queued','running','approval')) AS closed,
     count(*) FILTER (WHERE a.state IN ('queued','running','approval') AND b.state='cancelled') AS cancelled
-    FROM main.jobs a JOIN later.jobs b ON a.id=b.id`);
+    FROM main.jobs a JOIN later.jobs b ON unlikely(a.id=b.id)`);
   const tasks = changes(a.tasks.total, b.tasks.total, shared);
   return {
     changes: { members, projects, grants, sessions, messages, tasks },

@@ -132,6 +132,21 @@ test("the live writer is exclusive and a second initialization never replaces th
   }
 });
 
+// Trace the actual verification SQL, including the immutable attached copy.
+function recordPlans(t, match) {
+  const { DatabaseSync } = require("node:sqlite");
+  const plans = [];
+  const prepare = DatabaseSync.prototype.prepare;
+  const reads = t.mock.method(DatabaseSync.prototype, "prepare", function (sql) {
+    if (match(sql)) plans.push(prepare.call(this, "EXPLAIN QUERY PLAN " + sql).all().map(row => row.detail));
+    return prepare.call(this, sql);
+  });
+  return () => {
+    reads.mock.restore();
+    return plans;
+  };
+}
+
 test("offline team upgrade keeps a verified old snapshot and rolls back failed schema changes", async t => {
   const { upgradeTeam } = require("../team/upgrade");
   const f = fixture(t);
@@ -139,7 +154,7 @@ test("offline team upgrade keeps a verified old snapshot and rolls back failed s
   const old = openTeam(f.dir);
   try {
     asVersion3(old);
-    old.db.exec("CREATE INDEX project_grants ON jobs(state)");
+    old.db.exec("ANALYZE; CREATE INDEX project_grants ON jobs(state)");
   } finally { old.close(); }
 
   await assert.rejects(upgradeTeam(f.dir, file), { code: "upgrade_failed" });
@@ -154,7 +169,11 @@ test("offline team upgrade keeps a verified old snapshot and rolls back failed s
   await assert.rejects(upgradeTeam(f.dir, file), { code: "output_exists" });
   assert.deepEqual(fs.readFileSync(file), bytes);
   const fixed = join(f.root, "before-corrected.sqlite");
+  const finishTrace = recordPlans(t, sql => sql.includes(" AS sameRows"));
   const report = await upgradeTeam(f.dir, fixed);
+  const plans = finishTrace();
+  assert(plans.length > 0);
+  for (const plan of plans) assert(plan.some(step => step.startsWith("SEARCH b ")), plan.join("\n"));
   assert.equal(report.status, "upgraded");
   assert.equal(report.fromSchema, 3);
   assert.equal(report.current.schema, 5);
@@ -172,6 +191,8 @@ test("offline team upgrade keeps a verified old snapshot and rolls back failed s
 for (const [label, edit] of [
   ["member", "UPDATE main.members SET name='Unexpected edit'"],
   ["audit", "UPDATE main.audit SET version=version+1"],
+  ["audit primary key", "UPDATE main.audit SET seq=seq+100"],
+  ["nullable message field", "UPDATE main.messages SET stop_reason='length'"],
   ["usage attribution", "UPDATE main.usage_days SET day=day+86400000"],
 ]) {
   test("offline team upgrade rolls back " + label + " changes before commit and retains the snapshot", async t => {
@@ -204,6 +225,8 @@ for (const [label, edit] of [
       assert.equal(reopened.one("PRAGMA user_version").user_version, 4);
       assert.equal(reopened.one("SELECT name FROM members").name, "Owner");
       assert.equal(reopened.one("SELECT version FROM audit ORDER BY seq LIMIT 1").version, 1);
+      assert.equal(reopened.one("SELECT seq FROM audit").seq, 1);
+      assert.equal(reopened.one("SELECT stop_reason FROM messages").stop_reason, null);
       assert.equal(reopened.one("SELECT 1 FROM sqlite_schema WHERE name='usage_days'"), undefined);
     } finally { reopened.close(); }
   });
@@ -312,6 +335,51 @@ test("team backup inspection finds a cancelled task, changed permissions and new
   assert.equal(changed.rollback.oldGrantsWithExtraRights, 0);
   assert.equal(inspectTeamBackup(edited, after).rollback.oldGrantsWithExtraRights, 1);
   assert.equal(JSON.stringify(changed).includes("Changed"), false);
+});
+
+test("backup comparison detects enrollment without an owner and uses record keys after early statistics", async t => {
+  const { root, dir, first } = fixture(t);
+  const before = join(root, "earlier.sqlite"), after = join(root, "later.sqlite");
+  const db = openTeam(dir);
+  let pending;
+  try {
+    const store = new TeamStore(db);
+    const actor = store.session(store.login({ key: first.key }).session);
+    const propose = name => store.propose(actor, { device: "Office", name, version: db.team().version, proof: first.key });
+    const project = propose("First"), hostKey = issue("host", first.id);
+    store.enroll({ projectId: project.id, code: project.code, hostKey, approval: false, grantOwner: true, files: [] });
+    const worker = store.host(hostKey);
+    const thread = store.start(actor, project.id, { title: "Notes", operationId: randomUUID(), projectRevision: 1 });
+    const job = store.submit(actor, thread.id, { message: "Question", operationId: randomUUID(), projectRevision: 1 });
+    store.dispatch(worker, job.id);
+    // One record per table when the first request reached the worker.
+    db.db.exec("ANALYZE");
+    store.finish(worker, job.id, { state: "done", text: "Reply" });
+    pending = propose("Second");
+    asVersion4(db);
+  } finally { db.close(); }
+  await backupTeam(dir, before);
+  const current = openTeam(dir);
+  try {
+    new TeamStore(current).enroll({ projectId: pending.id, code: pending.code, hostKey: issue("host", first.id),
+      approval: false, grantOwner: false, files: [] });
+  } finally { current.close(); }
+  await backupTeam(dir, after);
+
+  const finishTrace = recordPlans(t, sql => sql.includes(" AS matched") || sql.includes(" AS replies FROM"));
+  const report = inspectTeamBackup(before, after);
+  const plans = finishTrace();
+  assert.equal(report.backup.usage.replies, 1);
+  assert.deepEqual(report.backup.usage, report.comparison.usage);
+  assert.equal(report.backup.restore.hostsToEnroll, 1);
+  assert.equal(report.comparison.restore.hostsToEnroll, 2);
+  assert.deepEqual(report.changes.projects, { added: 0, removed: 0, changed: 1 });
+  assert.deepEqual(inspectTeamBackup(after, before).changes.projects, report.changes.projects);
+  assert.equal(inspectTeamBackup(after, after).changes.projects.changed, 0);
+  assert.equal(plans.length, 7);
+  for (const plan of plans) {
+    assert(plan.some(step => step.startsWith("SEARCH ") && !step.includes("AUTOMATIC")), plan.join("\n"));
+  }
 });
 
 test("team backup comparison checks the database identity and never accepts missing or inconsistent snapshots", async t => {
@@ -1292,6 +1360,7 @@ test("cleanup selects obsolete history before reading task text sizes in sequenc
       const project = opaqueId(), thread = opaqueId();
       db.run("INSERT INTO projects(id,device,name,active,revision) VALUES(?,'Device','Name',1,2)", project);
       db.run("INSERT INTO threads(id,project,title,created,updated) VALUES(?,?,'Title',1,1)", thread, project);
+      db.db.exec("ANALYZE");
       db.run(`WITH RECURSIVE tasks(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM tasks WHERE i<1000)
         INSERT INTO jobs(id,request,fingerprint,member,member_rev,project,project_rev,thread,prompt,created,state,rejection_reason)
         SELECT printf('%032x',i),printf('%032x',i),'sample',?,1,?,CASE WHEN i=1 THEN 2 ELSE 1 END,?,
@@ -1312,6 +1381,7 @@ test("cleanup selects obsolete history before reading task text sizes in sequenc
   assert.equal(preview.tasks, 2);
   assert.equal(preview.textBytes, Buffer.byteLength("原文Note 💬"));
   assert(plan.some(row => row.detail.includes("history_page")));
+  assert(!plan.some(row => /^SCAN [mp]\b/.test(row.detail)));
   assert(!plan.some(row => row.detail.includes("TEMP B-TREE FOR ORDER BY")));
   assert.equal(cleanupTeam(dir, { ...filter, confirm: preview.confirmation }).tasks, 2);
   assert.equal(cleanupTeam(dir).confirmation, null);

@@ -14,9 +14,13 @@ const { historyStates } = require("./protocol/models.mjs");
 // irreversibility just because a grant or worker is currently absent.
 // Select obsolete IDs using the revisions in the partial history index.
 // The outer lookup keeps confirmation order without sorting task metadata.
+// Early statistics can make SQLite scan both directories for every
+// task. Drive both passes from the jobs and probe each revision by ID.
+/** @param {"h" | "j"} job */
+const revisions = job => ` CROSS JOIN members m ON unlikely(m.id=${job}.member)
+  CROSS JOIN projects p ON unlikely(p.id=${job}.project)`;
 const candidates = ` WHERE j.seq IN (
-  SELECT h.seq FROM jobs h INDEXED BY history_page
-  JOIN members m ON m.id=h.member JOIN projects p ON p.id=h.project
+  SELECT h.seq FROM jobs h INDEXED BY history_page${revisions("h")}
   WHERE h.state IN ('interrupted','failed','rejected','missed')
     AND (h.member_rev<m.revision OR h.project_rev<p.revision)
 ) AND j.state IN (SELECT value FROM json_each(?)) AND (? IS NULL OR j.updated<?)
@@ -53,7 +57,7 @@ function plan(db, identity, filter) {
   const rows = db.prepare("SELECT j.seq,j.id,j.fingerprint,j.state,j.revision,j.updated," +
     "j.member_rev,j.project_rev,m.revision AS member,p.revision AS project," +
     "octet_length(j.prompt)+coalesce(octet_length(j.rejection_reason),0) AS bytes " +
-    "FROM jobs j JOIN members m ON m.id=j.member JOIN projects p ON p.id=j.project" +
+    "FROM jobs j" + revisions("j") +
     candidates + " ORDER BY j.seq");
   for (const row of rows.iterate(...filter.bindings)) {
     if (typeof row.state !== "string" || !Object.hasOwn(states, row.state) ||

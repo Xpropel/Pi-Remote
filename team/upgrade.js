@@ -40,15 +40,17 @@ function checkExistingRows(db, version) {
     const keys = columns.filter(field => field.pk).map(field => column(field.name));
     check(keys.length > 0, "unsupported_database");
     const match = keys.map(key => `a.${key}=b.${key}`).join(" AND ");
-    const changed = columns.filter(field => !field.pk).map(field => {
+    // With early ANALYZE statistics a LEFT JOIN can scan the entire live
+    // table per saved row, even for integer primary keys. A scalar lookup
+    // returns NULL for a missing key, 0 for a change and 1 for a match.
+    const same = columns.filter(field => !field.pk).map(field => {
       const name = column(field.name);
-      return `a.${name} IS NOT b.${name}`;
-    });
-    const mismatch = [`b.${keys[0]} IS NULL`, ...changed].join(" OR ");
+      return `a.${name} IS b.${name}`;
+    }).join(" AND ") || "1";
     const verified = db.prepare(`SELECT
       (SELECT count(*) FROM later.${table})=(SELECT count(*) FROM main.${table}) AS sameCount,
-      NOT EXISTS(SELECT 1 FROM later.${table} a LEFT JOIN main.${table} b ON ${match}
-        WHERE ${mismatch}) AS sameRows`).get();
+      NOT EXISTS(SELECT 1 FROM later.${table} a
+        WHERE (SELECT ${same} FROM main.${table} b WHERE ${match}) IS NOT 1) AS sameRows`).get();
     check(verified?.sameCount === 1 && verified.sameRows === 1, "upgrade_mismatch");
   }
 }
