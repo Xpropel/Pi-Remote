@@ -1,4 +1,4 @@
-import { memo, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { memo, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { flushSync } from "react-dom"
 import { sessionRanges, sessionWindow } from "../../model/sessionWindow.ts"
 import type { PiSidebarSession } from "../types.ts"
@@ -41,12 +41,18 @@ export const SessionRows = memo(function SessionRows({ className, sessions, rend
   const [focused, setFocused] = useState<string | null>(null)
   const [menu, setMenu] = useState<string | null>(null)
 
+  // Keep the observer attached when a roster update changes only row data.
+  // A menu opened after a reorder must still resolve against the latest list.
+  const openMenuKey = useEffectEvent((root: HTMLElement) => {
+    const active = root.querySelector("[data-menu-open]")?.closest<HTMLElement>("[data-session-index]")
+    return active ? sessions[Number(active.dataset.sessionIndex)]?.key ?? null : null
+  })
+
   useLayoutEffect(() => {
     if (!windowed) return
     const root = host.current
     const scroll = root?.closest<HTMLElement>(".sb-scroll,.pm-home-scroll,.pm-drawer-scroll")
-    const first = root?.querySelector<HTMLElement>("[data-session-index]")
-    if (!root || !first || !scroll) return
+    if (!root || !scroll) return
 
     let pitch = 0, gap = 0, height = 0, top = 0
     let lastStart = -1, lastEnd = -1
@@ -60,10 +66,9 @@ export const SessionRows = memo(function SessionRows({ className, sessions, rend
         ((lastStart > 0 && offset < lastStart * pitch) || (lastEnd < count && offset + height > lastEnd * pitch))
       lastStart = next.start
       lastEnd = next.end
-      const active = root.querySelector("[data-menu-open]")?.closest<HTMLElement>("[data-session-index]")
-      const key = active ? sessions[Number(active.dataset.sessionIndex)]?.key : null
+      const key = openMenuKey(root)
       const apply = () => {
-        setMenu(key ?? null)
+        setMenu(key)
         setView(prev => prev.start === next.start && prev.end === next.end &&
           prev.pitch === pitch && prev.gap === gap ? prev : next)
       }
@@ -71,7 +76,8 @@ export const SessionRows = memo(function SessionRows({ className, sessions, rend
       else apply()
     }
     const measure = () => {
-      const firstHeight = first.getBoundingClientRect().height
+      const first = root.querySelector<HTMLElement>("[data-session-index]")
+      const firstHeight = first?.getBoundingClientRect().height
       if (!firstHeight || !scroll.clientHeight) return
       gap = parseFloat(getComputedStyle(root).rowGap) || 0
       pitch = firstHeight + gap
@@ -84,7 +90,9 @@ export const SessionRows = memo(function SessionRows({ className, sessions, rend
     scroll.addEventListener("scroll", onScroll, { passive: true })
     const observer = typeof ResizeObserver === "function" ? new ResizeObserver(measure) : null
     observer?.observe(scroll)
-    observer?.observe(first)
+    // The list includes its mounted rows. Observing it survives the first
+    // row moving out of the window and catches density or font changes.
+    observer?.observe(root)
     const layout = root.closest(".sb-sections,.pm-home-folders,.pm-drawer-section")
     if (layout) observer?.observe(layout)
     if (!observer) window.addEventListener("resize", measure)
@@ -93,7 +101,7 @@ export const SessionRows = memo(function SessionRows({ className, sessions, rend
       observer?.disconnect()
       if (!observer) window.removeEventListener("resize", measure)
     }
-  }, [windowed, count, sessions])
+  }, [windowed, count])
 
   const keep = useMemo(() => {
     if (!windowed) return []

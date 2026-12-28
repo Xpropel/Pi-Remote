@@ -534,6 +534,46 @@ test("the command palette searches beyond the first 50 rows without moving the l
 })
 
 
+test("phone list keeps its measurement across title changes and remeasures a new row height", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  const host = await library(page)
+  try {
+    await host.login()
+    const list = page.locator(".pm-chats-list")
+    const scroll = page.locator(".pm-home-scroll")
+    await expect(list.locator('[data-session-index="0"]')).toHaveAttribute("aria-setsize", "100")
+    const height = await list.evaluate(async el => {
+      await new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done())))
+      const measure = el.getBoundingClientRect.bind(el)
+      el.dataset.measured = "0"
+      el.getBoundingClientRect = () => {
+        el.dataset.measured = String(Number(el.dataset.measured) + 1)
+        return measure()
+      }
+      return el.scrollHeight
+    })
+    for (const i of [2, 3, 4]) {
+      const title = "New name " + i
+      await host.rename(i, title)
+      await expect(list.locator('[data-session-index="0"]')).toContainText(title)
+    }
+    // Updating text at a fixed pitch must not force a synchronous layout.
+    await expect(list).toHaveAttribute("data-measured", "0")
+    // The first session changed. Size changes must still be noticed even
+    // when that original row leaves the mounted window.
+    await scroll.evaluate(el => { el.scrollTop = el.scrollHeight })
+    await expect(list.locator('[data-session-index="95"]')).toBeInViewport()
+    await page.addStyleTag({ content: ".pm-chats-list .pm-swipe { min-height: 80px !important }" })
+    await expect.poll(() => list.evaluate(el => el.scrollHeight)).toBeGreaterThan(height + 1800)
+    await scroll.evaluate(el => { el.scrollTop = el.scrollHeight })
+    await expect(list.locator('[data-session-index="95"]')).toBeInViewport()
+    await visitRows(page, ".pm-home-scroll", 100)
+  } finally {
+    await page.close()
+    await host.close()
+  }
+})
+
 // A trackpad or touch scroll can leave the keyboard cursor far outside
 // the mounted range. Both Tab directions must reach the adjacent session.
 async function checkPhoneTabOrder(page: Page, scroll: Locator) {
