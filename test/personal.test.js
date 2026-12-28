@@ -1799,6 +1799,79 @@ test("an incomplete bundle never overwrites a custom index or follows a receipt 
   assert.throws(() => lib.inspectWeb(root), /regular file/);
 });
 
+test("offline diagnosis reports only pending cleanup counts and never attempts recovery", async t => {
+  const { root, env, setup } = fixture(t);
+  const { SessionCleanup } = require("../relay/sessionCleanup.js");
+  setup();
+  const config = path.join(root, "relay/config.json");
+  const account = "private-sample-owner";
+  const file = path.join(root, ".env");
+  fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace(/^PI_REMOTE_ACCOUNT=.*$/m, "PI_REMOTE_ACCOUNT=" + account));
+  fs.writeFileSync(config, JSON.stringify({ ...JSON.parse(fs.readFileSync(config)), accountsDir: "./storage elsewhere", accountId: account }));
+  const base = path.join(root, "storage elsewhere");
+  const queue = new SessionCleanup(base, account);
+  const inspect = async () => {
+    const report = await offlineDiagnosis(root, env);
+    assert.equal(report.checks.find(c => c.id === "configuration").status, "ok");
+    assert.equal(report.checks.find(c => c.id === "ports").code, "stopped");
+    for (const label of [root, "storage elsewhere", account, "private-device", "private-session"]) assert.ok(!JSON.stringify(report).includes(label));
+    return report.checks.find(c => c.id === "cleanup");
+  };
+  assert.equal(await inspect(), undefined);
+  assert.equal(fs.existsSync(base), false);
+  const other = new SessionCleanup(base, "different");
+  assert.ok(other.begin("different", "other", ["other"]));
+  assert.equal(await inspect(), undefined);
+  assert.ok(queue.begin(account, "private-device", ["private-session", "second"]));
+  const saved = fs.readFileSync(queue.file);
+  const info = fs.statSync(queue.file);
+  const pending = await inspect();
+  assert.equal(pending?.status, "warn");
+  assert.equal(pending?.code, "cleanup_pending");
+  assert.match(pending.message, /2 sessions/);
+  assert.match(pending.action, /restart|start/i);
+  assert.match(pending.action, /do not delete/i);
+  assert.deepEqual(fs.readFileSync(queue.file), saved);
+  assert.equal(fs.statSync(queue.file).mtimeMs, info.mtimeMs);
+  const doc = JSON.parse(saved);
+  for (const bytes of [saved.subarray(0, 20), Buffer.from(JSON.stringify({ ...doc, accountId: "other" }))]) {
+    fs.writeFileSync(queue.file, bytes);
+    const damaged = await inspect();
+    assert.equal(damaged?.status, "fail");
+    assert.equal(damaged?.code, "cleanup_unreadable");
+    assert.match(damaged.action, /preserve|keep/i);
+    assert.deepEqual(fs.readFileSync(queue.file), bytes);
+  }
+  fs.writeFileSync(queue.file, JSON.stringify({ ...doc, entries: [] }));
+  assert.equal(await inspect(), undefined);
+  fs.writeFileSync(queue.file, JSON.stringify({ ...doc, entries: doc.entries.slice(0, 1) }));
+  assert.match((await inspect()).message, /1 session\b/);
+});
+
+test("diagnosis does not read an active relay's cleanup journal", async t => {
+  const { root, env, setup } = fixture(t);
+  setup();
+  const { SessionCleanup } = require("../relay/sessionCleanup.js");
+  const queue = new SessionCleanup(path.join(root, "data/accounts"), "admin");
+  assert.ok(queue.begin("admin", "desk", ["notes"]));
+  const read = fs.readFileSync;
+  let reads = 0;
+  const observer = t.mock.method(fs, "readFileSync", (file, ...options) => {
+    if (file === queue.file) reads++;
+    return read(file, ...options);
+  });
+  try {
+    for (const state of ["ready", "conflict"]) {
+      const report = await require("../deploy/lib/personal-diagnostics.cjs").diagnose({
+        root, env, nodeReady: true, inspectPi,
+        inspect: async () => ({ state, webReady: true }), probeTailscale: () => null, probeFirewall: () => null,
+      });
+      assert.ok(!report.checks.some(c => c.id === "cleanup"));
+    }
+  } finally { observer.mock.restore(); }
+  assert.equal(reads, 0);
+});
+
 test("personal diagnostics identify damaged local registrations without creating, repairing or revealing files", async t => {
   const { root, setup } = fixture(t);
   setup();

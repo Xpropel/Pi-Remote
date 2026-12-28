@@ -294,6 +294,8 @@ Select an unloaded session to read a preview without starting Pi. Updated client
 
 If a Trash move fails, check the file on the device. An incomplete directory scan retains earlier entries. **Relay cleanup is pending** means the device has confirmed removal. Check disk space and permissions on the relay. It retries its own cleanup, including after restart when it saved the pending record. Keep `pending-removals.json` with the account files and avoid sending another delete. Copies in backups or in the system Trash follow your own retention policy.
 
+With the relay stopped, `npm run personal -- --diagnose` checks the selected account’s pending cleanup file without modifying it. If a count appears, check storage and restart the relay to resume cleanup. If the file cannot be verified, keep the original account directory and check permissions and your last verified backup before restarting.
+
 #### A viewer falls behind
 
 The browser may skip intermediate updates on a slow connection. It can catch up on the current response without reloading the session. Very large previews show only part of the text. A stalled viewer reconnects independently. Other viewers and Pi can keep working. If the result of an action is unclear, check it in Pi before repeating it.

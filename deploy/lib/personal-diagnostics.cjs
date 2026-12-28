@@ -286,6 +286,33 @@ function windowState(add, root, profile, pair, env) {
   }
 }
 
+/** @param {string} root @param {RelayConfig} config */
+function accountDirectory(root, config) {
+  const { safeKey } = require("../../relay/index.js");
+  return path.resolve(root, config.accountsDir || "data/accounts", safeKey(normalizeAccount(config.accountId)));
+}
+
+// Only inspect the selected account while both listeners are idle. A
+// running relay owns its cleanup queue and reports live storage status.
+/** @param {Add} add @param {string} root @param {RelayConfig} config */
+function checkOfflineCleanup(add, root, config) {
+  try {
+    const directory = accountDirectory(root, config);
+    const file = path.join(directory, "pending-removals.json");
+    if (!fs.lstatSync(file, { throwIfNoEntry: false })) return;
+    const { inspectCleanupJournal } = require("../../relay/sessionCleanup.js");
+    const count = inspectCleanupJournal(file, path.basename(directory));
+    if (count) {
+      add("cleanup", "warn", "cleanup_pending",
+        "Relay cleanup is pending for " + count + (count === 1 ? " session." : " sessions."),
+        "Check disk space and write access. Start the relay to resume cleanup. Do not delete the original sessions again.");
+    }
+  } catch {
+    add("cleanup", "fail", "cleanup_unreadable", "Cannot verify pending relay cleanup.",
+      "Keep pending-removals.json and the original account files. Check file access and your last verified backup before restarting.");
+  }
+}
+
 /** @param {Add} add @param {string} root @param {RelayConfig} config */
 function checkRegistrations(add, root, config) {
   // Never run migrations or reveal an account, ID, path or error detail
@@ -294,8 +321,7 @@ function checkRegistrations(add, root, config) {
   let failed = false;
   try {
     const { inspectCredentials } = require("../../relay/credentialFiles.js");
-    const { safeKey } = require("../../relay/index.js");
-    const dir = path.resolve(root, config.accountsDir || "data/accounts", safeKey(normalizeAccount(config.accountId)));
+    const dir = accountDirectory(root, config);
     for (const [kind, name, label] of [
       ["account", "../index.jsonl", "Account registrations"],
       ["device", "devices.jsonl", "Computer registrations"],
@@ -335,7 +361,10 @@ async function checkPorts(add, root, pair, window, inspect) {
     const result = await inspect(pair.config, { root });
     if (result.state === "offline") {
       if (window?.running) add("ports", "fail", "unreachable", "The window is open but both ports are idle.", "Check --status after startup and review the local relay service.");
-      else add("ports", "info", "stopped", "Stopped. Both local ports are idle.");
+      else {
+        add("ports", "info", "stopped", "Stopped. Both local ports are idle.");
+        checkOfflineCleanup(add, root, pair.config);
+      }
     } else if (result.state !== "ready") {
       add("ports", "fail", "conflict", "The two ports do not belong to one verified relay for this installation.",
         "Check npm run personal -- --status. Stop only your own service or select two free ports with --ports.");
