@@ -410,6 +410,97 @@ test("public model pages reuse the selected catalog, including across simultaneo
   assert.equal(reads, 4);
 });
 
+test("model continuations keep custom overrides and reuse ordered public matches", async t => {
+  const id = n => "row-" + String(n).padStart(3, "0");
+  const name = "Équipe 共通";
+  const stock = Array.from({ length: 321 }, (_, i) => ({ id: id(i), name: i % 3 ? name : "Пример" })).reverse();
+  const c = fixture(t, { installed: { local: stock } });
+  const custom = [{ id: id(1), name: "替换" }, { id: id(2) + "a", name }, { id: id(400), name }];
+  write(c.models, { providers: { local: { name: "Gallery", models: custom } } });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const expected = stock.filter(row => row.name === name && row.id !== id(1)).map(row => row.id);
+  expected.push(id(2) + "a", id(400));
+  expected.sort();
+
+  const { installed } = require("../deploy/lib/attach-model-catalog.cjs");
+  const stockMap = (await installed(c.ctl)).providers.get("local");
+  const keys = t.mock.method(stockMap, "keys"), get = t.mock.method(stockMap, "get");
+  const found = [], limit = 37;
+  let cursor;
+  do {
+    keys.mock.resetCalls();
+    get.mock.resetCalls();
+    const page = await c.list({ provider: "local", query: "ÉQUIPE", limit, ...(cursor ? { cursor } : {}) });
+    assert.equal(page.total, expected.length);
+    // The first read builds the public projection. The next prepares its
+    // order and matches. Later pages visit only the visible models.
+    if (found.length >= 2 * limit) {
+      assert.equal(keys.mock.callCount(), 0);
+      assert(get.mock.callCount() <= page.models.length);
+    }
+    found.push(...page.models);
+    assert(found.length <= expected.length);
+    cursor = page.nextCursor;
+  } while (cursor);
+  assert.deepEqual(found.map(row => row.id), expected);
+  assert.deepEqual(found.filter(row => row.editable).map(row => row.id), [id(2) + "a", id(400)]);
+  assert.deepEqual((await c.list({ provider: "local", query: "替换" })).models.map(row => row.id), [id(1)]);
+  assert.equal((await c.list({ provider: "local", query: "ПримЕР" })).total, 107);
+  assert.equal((await c.list({ provider: "local", query: "GALLERY" })).total, 323);
+});
+
+test("installed IDs and a large custom list keep their combined order within the public view", async t => {
+  const rows = prefix => Array.from({ length: 2100 }, (_, i) => ({ id: prefix + String(i).padStart(4, "0") }));
+  const c = fixture(t, { installed: { local: rows("builtin-") } });
+  write(c.models, { providers: { local: { models: rows("custom-") } } });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { installed } = require("../deploy/lib/attach-model-catalog.cjs");
+  const keys = t.mock.method((await installed(c.ctl)).providers.get("local"), "keys");
+  const query = { provider: "local", limit: 100 };
+  const first = await c.list(query);
+  const second = await c.list({ ...query, cursor: first.nextCursor });
+  keys.mock.resetCalls();
+  const third = await c.list({ ...query, cursor: second.nextCursor });
+  assert.equal(third.total, 4200);
+  assert.equal(third.models[0].id, "builtin-0200");
+  assert.equal(keys.mock.callCount(), 0);
+});
+
+test("installed model order follows a replaced directory and keeps same-name models separate across providers", t => {
+  const { pageFor } = require("../deploy/lib/attach-model-catalog.cjs");
+  const rows = ids => new Map(ids.map(id => [id, { id, name: "共通" }]));
+  const group = (id, configured, builtins) => ({
+    info: { id, configured, modelCount: builtins.size, availableCount: configured ? builtins.size : 0 },
+    builtins, custom: new Map(),
+  });
+  const installed = rows(["z", "a", "m"]);
+  const keys = t.mock.method(installed, "keys");
+  const directory = builtins => ({
+    catalog: "installed", revision: "a".repeat(32),
+    entries: new Map([
+      ["first", group("first", false, rows(["a"]))],
+      ["third", group("third", true, rows(["b"]))],
+      ["second", group("second", true, builtins)],
+    ]),
+  });
+  const frame = { op: "models.list", deviceId: "lab", limit: 2 };
+  const first = pageFor(frame, directory(installed));
+  assert.equal(first.total, 5);
+  assert.deepEqual(first.models.map(row => row.id), ["a", "m"]);
+  const last = pageFor({ ...frame, limit: 3, cursor: first.nextCursor }, directory(installed));
+  assert.deepEqual(last.models.map(row => [row.provider, row.id]), [["second", "z"], ["third", "b"], ["first", "a"]]);
+  assert.equal(last.nextCursor, null);
+  assert.equal(keys.mock.callCount(), 1);
+  const available = pageFor({ ...frame, query: "共通", availableOnly: true }, directory(installed));
+  assert.equal(available.total, 4);
+  const summary = pageFor({ ...frame, op: "models.providers", limit: 1 }, directory(installed));
+  assert.equal(summary.total, 3);
+  assert.equal(summary.availableCount, 4);
+  assert.equal(summary.providers[0].id, "second");
+  const fresh = pageFor(frame, directory(rows(["z", "b", "n"])));
+  assert.deepEqual(fresh.models.map(row => row.id), ["b", "n"]);
+});
+
 test("local catalog edits, a newly present document and switching Pi profiles invalidate the public view", async t => {
   const c = fixture(t);
   const rows = [{ id: "A" }, { id: "B" }, { id: "C" }];

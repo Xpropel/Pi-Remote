@@ -168,6 +168,50 @@ function snapshot(ctl, directory, documents, epoch = ctl.modelEpoch || 0, observ
   return { revision: digest.digest("hex").slice(0, 32), catalog: directory.catalog, entries };
 }
 
+// Installed maps contain only public rows and are replaced on reload.
+// Retain only references to the IDs already owned by each installation.
+const installedOrders = new WeakMap();
+
+function modelOrder(state, entry) {
+  if (entry.order) return entry.order;
+  const { custom, builtins } = entry;
+  let order = custom.size ? undefined : installedOrders.get(builtins);
+  if (!order) {
+    if (custom.size && builtins.size) {
+      const ids = new Set(builtins.keys());
+      for (const id of custom.keys()) ids.add(id);
+      order = [...ids].sort();
+    } else order = [...(custom.size ? custom : builtins).keys()].sort();
+    if (!custom.size && order.length <= VIEW_ROWS) installedOrders.set(builtins, order);
+  }
+  // The projection reserves space for orders covered by its custom rows.
+  const cost = builtins.size <= custom.size ? 0 : order.length;
+  if (state.projected && cost <= state.remainingIds) {
+    state.remainingIds -= cost;
+    entry.order = order;
+  }
+  return order;
+}
+
+function matchingIds(state, entry, term, fingerprint) {
+  if (entry.matches?.fingerprint === fingerprint) return entry.matches.ids;
+  const ids = modelOrder(state, entry).filter(id => {
+    if (id.toLowerCase().includes(term)) return true;
+    const raw = entry.custom.get(id) || entry.builtins.get(id);
+    return typeof raw.name === "string" && raw.name.toLowerCase().includes(term);
+  });
+  // Keep one subset per indexed provider. The cursor fingerprint binds
+  // it to the active filters without retaining the search text.
+  if (entry.order) {
+    const budget = state.remainingIds + (entry.matches?.ids.length ?? 0);
+    if (ids.length <= budget) {
+      state.remainingIds = budget - ids.length;
+      entry.matches = { fingerprint, ids };
+    }
+  }
+  return ids;
+}
+
 function pageFor(frame, state) {
   const { op, deviceId, cursor, limit = 50, query = "", provider, availableOnly = false } = frame;
   const { revision, catalog } = state;
@@ -177,9 +221,12 @@ function pageFor(frame, state) {
     .update(JSON.stringify([deviceId, revision, op, term, provider, availableOnly])).digest("base64url").slice(0, 16);
   const offset = cursor ? Number(cursor.slice(17)) : 0;
   if (cursor && !cursor.startsWith(fingerprint + ".")) throw fail("stale_cursor");
-  const entries = provider ? [state.entries.get(provider)] : [...state.entries.values()];
+  const entries = provider ? [state.entries.get(provider)] : state.orderedProviders || [...state.entries.values()];
   if (provider && !entries[0]) throw fail("not_found");
-  entries.sort((a, b) => Number(b.info.configured) - Number(a.info.configured) || compare(a.info.id, b.info.id));
+  if (!provider && !state.orderedProviders) {
+    entries.sort((a, b) => Number(b.info.configured) - Number(a.info.configured) || compare(a.info.id, b.info.id));
+    if (state.projected) state.orderedProviders = entries;
+  }
   const result = [];
   let bytes = 0, total = 0, availableCount = 0, full = false;
   function include(row) {
@@ -197,22 +244,17 @@ function pageFor(frame, state) {
       if (total++ >= offset && !full) include(info);
       continue;
     }
-    if (availableOnly && !info.configured) continue;
-    if (!term && (full || total + info.modelCount <= offset)) {
+    if (!info.modelCount || (availableOnly && !info.configured)) continue;
+    if (group && (full || total + info.modelCount <= offset)) {
       total += info.modelCount;
       continue;
     }
-    let order = entry.order;
-    if (!order) {
-      order = custom.size ? [...new Set([...builtins.keys(), ...custom.keys()])].sort() : [...builtins.keys()].sort();
-      if (state.projected && custom.size && builtins.size <= custom.size) entry.order = order;
-    }
-    for (const id of order) {
-      const raw = custom.get(id) || builtins.get(id);
-      if (!group && !id.toLowerCase().includes(term) &&
-          !(typeof raw.name === "string" && raw.name.toLowerCase().includes(term))) continue;
-      if (total++ < offset || full) continue;
-      const editable = custom.has(id);
+    const order = group ? modelOrder(state, entry) : matchingIds(state, entry, term, fingerprint);
+    const start = Math.max(0, offset - total);
+    total += order.length;
+    for (let i = start; !full && i < order.length; i++) {
+      const id = order[i], editable = custom.has(id);
+      const raw = editable ? custom.get(id) : builtins.get(id);
       include({ provider: info.id, available: info.configured, editable, ...(editable && !state.projected ? spec(raw) : raw) });
     }
   }
@@ -255,6 +297,10 @@ function source(ctl) {
 }
 
 async function projection(state, detail, bytes, current) {
+  // A provider with at least as many custom as installed models needs
+  // at most two IDs per custom row. Reserve its combined order first.
+  // Other orders and filtered subsets share the remaining references.
+  let remainingIds = VIEW_ROWS * 2;
   let rows = state.entries.size;
   if (rows > VIEW_ROWS) return;
   const entries = new Map();
@@ -273,6 +319,7 @@ async function projection(state, detail, bytes, current) {
     if (!(detail === true || detail === info.id)) continue;
     rows += custom.size;
     if (rows > VIEW_ROWS) return;
+    if (builtins.size <= custom.size) remainingIds -= info.modelCount;
     // Limit transient string copies as well as the retained map. On a
     // longer rebuild let ordinary device commands and cancellation run.
     const chunk = [];
@@ -293,7 +340,7 @@ async function projection(state, detail, bytes, current) {
       }
     }
   }
-  return { catalog: state.catalog, revision: state.revision, entries, projected: true };
+  return { catalog: state.catalog, revision: state.revision, entries, projected: true, remainingIds };
 }
 
 function unchangedEnvironment(ctl, missing) {
