@@ -281,6 +281,63 @@ test("day boundary uses local timezone: same UTC instant lands on different days
   }
 })
 
+test("seasonal offset changes preserve local dates while the day window and timezone rules stay current", async t => {
+  const tz = process.env.TZ
+  t.after(() => { if (tz === undefined) delete process.env.TZ; else process.env.TZ = tz })
+  process.env.TZ = "America/New_York"
+  for (const [transition, before, after] of [
+    [Date.UTC(2027, 2, 14, 7), -300, -240],
+    [Date.UTC(2027, 10, 7, 6), -240, -300],
+  ]) {
+    const sessionRoot = mkTemp(), cachePath = path.join(sessionRoot, "days.json")
+    t.after(() => fs.rmSync(sessionRoot, { recursive: true, force: true }))
+    const options = { sessionRoot, cachePath, memo: {} }
+    const summer = Date.UTC(2026, 6, 15, 4, 30)
+    const winter = Date.UTC(2027, 0, 15, 4, 30)
+    writeSession(sessionRoot, "seasons", [
+      sessionRow(summer), msg("user", winter),
+      msg("assistant", transition - 29 * 86400000, { usage: usageOf(60) }),
+      msg("assistant", transition - 1, { usage: usageOf(5) }),
+    ])
+    const first = await scanUsage({ ...options, now: transition - 1 })
+    assert.deepEqual(first.snapshot.days.slice(0, 2).map(row => row.date), ["2026-07-15", "2027-01-14"])
+    assert.equal(first.snapshot.timezone.offsetMinutes, before)
+    assert.equal(first.snapshot.summary.totals.tokens, 65)
+    for (const memo of [options.memo, {}]) {
+      const next = await scanUsage({ ...options, now: transition, memo })
+      assert.equal(next.snapshot.timezone.offsetMinutes, after)
+      assert.equal(next.diagnostics.cacheHitFiles, process.versions.tz || memo !== options.memo ? 1 : 0)
+      assert.deepEqual(next.snapshot.days, first.snapshot.days)
+    }
+    const tomorrow = await scanUsage({ ...options, now: transition + 86400000 })
+    assert.equal(tomorrow.snapshot.summary.totals.tokens, 5)
+    assert.equal(tomorrow.diagnostics.parsedFiles, 0)
+
+    const data = JSON.parse(fs.readFileSync(cachePath, "utf8"))
+    data.timezone.rules = "earlier-rules"
+    fs.writeFileSync(cachePath, JSON.stringify(data))
+    const rechecked = await scanUsage({ ...options, now: transition + 86400000 })
+    assert.equal(rechecked.diagnostics.parsedFiles, 1)
+    assert.deepEqual(rechecked.snapshot.days, first.snapshot.days)
+    // A legacy cache lacks a timezone rules version. Its original offset
+    // must still match before it can provide even a single day's counts.
+    data.timezone = first.snapshot.timezone
+    fs.writeFileSync(cachePath, JSON.stringify(data))
+    const legacy = { ...options, memo: {} }
+    assert.equal((await scanUsage({ ...legacy, now: transition - 1 })).diagnostics.cacheHitFiles, 1)
+    assert.equal((await scanUsage({ ...options, memo: {}, now: transition })).diagnostics.parsedFiles, 1)
+    // After the repeated hour, Bogotá has New York's offset but no
+    // summer transition. July's early UTC entry belongs to a different day.
+    if (after === -300) {
+      process.env.TZ = "America/Bogota"
+      const moved = await scanUsage({ ...options, now: transition + 86400000 })
+      assert.equal(moved.snapshot.timezone.offsetMinutes, after)
+      assert.equal(moved.diagnostics.parsedFiles, 1)
+      assert.equal(moved.snapshot.days[0].date, "2026-07-14")
+    }
+  }
+})
+
 test("model switching and long tail: ignores model_change rows, groups by assistant.model, caps at 8", async () => {
   const root = mkTemp()
   try {

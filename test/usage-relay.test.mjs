@@ -32,9 +32,9 @@ async function setup(t, { root, accountsDir } = dirs(t)) {
   const harness = await openDataRelay({ accountsDir })
   t.after(harness.close)
   const { connect } = harness
-  const register = async () => {
+  const register = async (id = deviceId) => {
     const host = await connect([], "local")
-    host.send({ type: "device_register", device: { sessionAccess: "all", id: deviceId, name: "Computer", platform: process.platform, projects: [root] } })
+    host.send({ type: "device_register", device: { sessionAccess: "all", id, name: "Computer", platform: process.platform, projects: [root] } })
     await host.next()
     return host
   }
@@ -228,6 +228,87 @@ test("conditional usage reads recheck grants, distinguish new reports and keep f
   assert.equal(retained.stale, true)
   assert.equal(retained.snapshotId, updated.snapshotId)
   assert.ok(!Object.hasOwn(retained, "snapshot"))
+})
+
+test("a conditional read at local midnight refreshes only the computer whose reporting window moved", async t => {
+  const local = dirs(t)
+  const midnight = Date.UTC(2027, 0, 1) - 345 * 60000
+  let now = midnight - 60000
+  // The relay clock need not agree with either computer.
+  t.mock.method(Date, "now", () => now + 3600000)
+  const { host, a, b, register } = await setup(t, local)
+  const second = { deviceId: "second" }
+  const west = await register(second.deviceId)
+  await a.call("roster.get")
+  const folder = path.join(local.root, "sessions", "--sample--")
+  fs.mkdirSync(folder, { recursive: true })
+  const rows = [29, 0].map(days => ({
+    type: "message", timestamp: now - days * 86400000,
+    message: { role: "assistant", model: "sample", provider: "local", usage: { totalTokens: days ? 1000 : 5 } },
+  }))
+  rows.unshift({ type: "session", version: 3, id: "sample", cwd: local.root, timestamp: rows[0].timestamp })
+  fs.writeFileSync(path.join(folder, "sample.jsonl"), rows.map(row => JSON.stringify(row)).join("\n") + "\n")
+  const read = async () => (await usageScanSnapshot({
+    sessionRoot: path.dirname(folder), deviceId, now, cachePath: path.join(local.root, "days.json"),
+  })).snapshot
+  const tz = process.env.TZ
+  t.after(() => { if (tz === undefined) delete process.env.TZ; else process.env.TZ = tz })
+  process.env.TZ = "Asia/Kathmandu"
+  const east = await read()
+  const load = a.call("usage.get", target)
+  const first = await host.next(scan)
+  now += 2000 // The scan consumes part of the remaining minute.
+  host.send(result(first, east))
+  const original = await load
+  assert.equal(original.snapshot.summary.totals.tokens, 1005)
+  const condition = { ...target, ifSnapshotId: original.snapshotId }
+  const other = a.call("usage.get", second)
+  const utc = usageEmptySnapshot({ ...second, now })
+  utc.timezone = { id: "UTC", offsetMinutes: 0 }
+  west.send(result(await west.next(scan), utc))
+  const retained = { ...second, ifSnapshotId: (await other).snapshotId }
+  const westExpiry = now + 5 * 60000
+  now = midnight - 1
+  assert.equal((await a.call("usage.get", condition)).unchanged, true)
+  now++
+  const regular = a.call("usage.get", target)
+  const conditional = b.call("usage.get", condition)
+  await Promise.all([sync(a), sync(b)])
+  await sync(host)
+  assert.equal(host.messages.filter(scan).length, 1)
+  host.send(result(await host.next(scan), await read()))
+  const updated = await regular
+  assert.equal(updated.snapshot.summary.totals.tokens, 5)
+  assert.notEqual(updated.snapshotId, original.snapshotId)
+  assert.deepEqual(await conditional, updated)
+  assert.equal((await a.call("usage.get", retained)).unchanged, true)
+  assert.equal(west.messages.filter(scan).length, 0)
+  now = westExpiry
+  const fallback = a.call("usage.get", retained)
+  west.send({ ...await west.next(scan), type: "usage_snapshot", ok: false, code: "unsupported" })
+  assert.equal((await fallback).stale, true)
+})
+
+test("a shared scan that finishes after midnight is already stale when it arrives", async t => {
+  let now = Date.UTC(2027, 0, 1) - 1
+  t.mock.method(Date, "now", () => now)
+  const { host, a, b } = await setup(t)
+  const yesterday = usageEmptySnapshot({ deviceId, now })
+  yesterday.timezone = { id: "UTC", offsetMinutes: 0 }
+  const former = a.call("usage.get", target)
+  const pending = await host.next(scan)
+  now++
+  const joined = b.call("usage.get", target)
+  await sync(b)
+  host.send(result(pending, yesterday))
+  const received = await former
+  assert.equal(received.stale, true)
+  assert.deepEqual(await joined, received)
+  const next = a.call("usage.get", { ...target, ifSnapshotId: received.snapshotId })
+  host.send(result(await host.next(scan), usageEmptySnapshot({ deviceId, now })))
+  const current = await next
+  assert.equal(current.stale, false)
+  assert.notEqual(current.snapshotId, received.snapshotId)
 })
 
 test("each reader of a merged usage scan gets its own conditional decision on fallback", async t => {

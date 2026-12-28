@@ -67,6 +67,13 @@ function timezone(now) {
   return { id, offsetMinutes: -new Date(now).getTimezoneOffset() || 0 };
 }
 
+// Each entry uses the offset at its own timestamp. A seasonal clock
+// change leaves those dates intact. Match named zones by their timezone
+// database release, keeping the offset check when the rules are unknown.
+function cacheTimezone(zone) {
+  return zone.id !== "local" && process.versions.tz ? { id: zone.id, rules: process.versions.tz } : zone;
+}
+
 function bucket(days, day) {
   return days[day] ??= {
     tokens: { total: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -301,13 +308,18 @@ async function readCache(file, zone, expected, signal, remember) {
       offset += bytesRead;
     }
     if (cacheStamp(file) !== expected) return empty();
-    const header = Buffer.from(cacheHeader(zone));
-    if (!raw.subarray(0, header.length).equals(header)) {
+    // Older v5 documents carry only the observed offset. Accept those
+    // under the same exact zone and offset as the original reader.
+    const zones = [cacheTimezone(zone), zone];
+    const header = zones.map(key => Buffer.from(cacheHeader(key)))
+      .find(prefix => raw.subarray(0, prefix.length).equals(prefix));
+    if (!header) {
       // Small edited documents can still contain individually valid entries.
       if (raw.length > 64 * 1024) return empty();
       const data = JSON.parse(raw.toString("utf8"));
-      if (data?.v !== CACHE_VERSION || data.timezone?.id !== zone.id ||
-          data.timezone?.offsetMinutes !== zone.offsetMinutes || !object(data.files)) return empty();
+      const saved = data?.timezone;
+      if (data?.v !== CACHE_VERSION || !object(data.files) || !zones.some(key =>
+        saved?.id === key.id && saved.rules === key.rules && saved.offsetMinutes === key.offsetMinutes)) return empty();
       return new Map(Object.entries(data.files));
     }
     if (raw.subarray(-4).toString() !== "\n}}\n") return empty();
@@ -610,7 +622,8 @@ async function usageScanSnapshot(options) {
   const incomplete = () => { coverage.truncated = true; coverage.errors++; };
   const disk = useCache && cachePath;
   const original = disk ? cacheStamp(cachePath) : null;
-  const identityKey = disk && memo ? hash([scopeId, deviceId, cachePath, snapshot.timezone, today, maxFileBytes, maxFiles]) : null;
+  const zone = cacheTimezone(snapshot.timezone);
+  const identityKey = disk && memo ? hash([scopeId, deviceId, cachePath, zone, today, maxFileBytes, maxFiles]) : null;
   const digest = identityKey ? createHash("sha256").update(identityKey) : null;
   const recent = identityKey && original && memo.key === identityKey && memo.stamp === original;
   function ready() {
@@ -823,7 +836,7 @@ async function usageScanSnapshot(options) {
     if (delta) since = memo.since || Date.now();
   }
   if (disk && !delta && (coverage.parsedFiles || cachedFiles !== records.length || memo?.delta)) {
-    saved = await writeCache(cachePath, snapshot.timezone, records, original, signal, positions);
+    saved = await writeCache(cachePath, zone, records, original, signal, positions);
   }
   const result = ready();
   if (identity && saved && !coverage.truncated) {

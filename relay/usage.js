@@ -21,7 +21,7 @@ const MAX_MEMORY = 16;
  * @import { Reader } from "./api/queries"
  * @typedef {{ok: true, snapshot: UsageSnapshot} | {ok: false, errors: string[]}} Validation
  * @typedef {Extract<UsageData, {available: false}>["reason"]} Unavailable
- * @typedef {{snapshotId: string, receivedAt: number, snapshot: UsageSnapshot, owner?: string | null, accessRevision: string}} Entry
+ * @typedef {{snapshotId: string, receivedAt: number, freshUntil: number, snapshot: UsageSnapshot, owner?: string | null, accessRevision: string}} Entry
  * @typedef {{readers: Map<Reader, string | undefined>, owner: string, accessRevision: string,
  *   cancel: () => void, fail: (code: string) => void, reply: (snapshot: UsageSnapshot) => void}} Scan
  */
@@ -32,6 +32,8 @@ const keyOf = (account, device) => hash("sha256", JSON.stringify([account, devic
 const reject = error => ({ ok: false, errors: [error] });
 /** @param {number} ms */
 const dayKey = ms => new Date(ms).toISOString().slice(0, 10);
+/** @param {UsageSnapshot} snapshot */
+const localTime = snapshot => snapshot.generatedAt + snapshot.timezone.offsetMinutes * 60000;
 
 /** @param {unknown} raw @param {string} [deviceId] @returns {Validation} */
 function validateUsageSnapshot(raw, deviceId) {
@@ -56,7 +58,7 @@ function validateTotals(raw, deviceId) {
   if (range.days !== days.length || range.firstDay !== (days[0]?.date ?? null) ||
       range.lastDay !== (days.at(-1)?.date ?? null)) return reject("range does not match days");
   if (coverage.parsedFiles + coverage.cacheHitFiles + coverage.skippedFiles !== coverage.files) return reject("invalid coverage");
-  const receivedDay = raw.generatedAt + raw.timezone.offsetMinutes * 60000;
+  const receivedDay = localTime(raw);
   if (receivedDay > 253402300799999) return reject("invalid generatedAt");
   const today = dayKey(receivedDay);
   const start = dayKey(receivedDay - 29 * DAY_MS);
@@ -121,8 +123,10 @@ const reportId = () => randomBytes(16).toString("hex");
  */
 function response(deviceId, cached, reason, ifSnapshotId) {
   if (!cached) return { deviceId, available: false, reason: reason ?? "no_data" };
-  const { receivedAt, snapshotId } = cached;
-  const data = /** @type {const} */ ({ deviceId, available: true, receivedAt, snapshotId, stale: !!reason });
+  const { receivedAt, snapshotId, freshUntil } = cached;
+  // A reader can join yesterday's in-flight scan just after midnight.
+  const stale = !!reason || receivedAt >= freshUntil;
+  const data = /** @type {const} */ ({ deviceId, available: true, receivedAt, snapshotId, stale });
   if (snapshotId === ifSnapshotId) return { ...data, unchanged: true };
   return { ...data, snapshot: cached.snapshot };
 }
@@ -189,17 +193,26 @@ class UsageBroker {
           !Number.isSafeInteger(row.receivedAt) || row.receivedAt <= 0) return null;
       const checked = validateUsageSnapshot(row.snapshot, deviceId);
       if (!checked.ok || !completeCoverage(checked.snapshot)) return null;
-      return this.remember(key, { snapshotId: reportId(), receivedAt: row.receivedAt, snapshot: checked.snapshot, accessRevision });
+      return this.remember(key, {
+        snapshotId: reportId(), receivedAt: row.receivedAt, freshUntil: 0, snapshot: checked.snapshot, accessRevision,
+      });
     } catch { return null; }
   }
 
   /**
    * @param {string} accountId @param {string} deviceId @param {UsageSnapshot} snapshot
-   * @param {string} owner @param {string} accessRevision
+   * @param {string} owner @param {string} accessRevision @param {number} [requestedAt]
    */
-  writeCache(accountId, deviceId, snapshot, owner, accessRevision) {
+  writeCache(accountId, deviceId, snapshot, owner, accessRevision, requestedAt) {
     const receivedAt = Date.now();
-    const entry = { snapshotId: reportId(), receivedAt, snapshot, owner, accessRevision };
+    // Totals and streaks change at the computer's midnight even without a
+    // file edit. Anchor its remaining day to the start of this request so
+    // a slow scan or different system clocks cannot extend that window.
+    const local = localTime(snapshot);
+    const remaining = (Math.floor(local / DAY_MS) + 1) * DAY_MS - local;
+    const start = Math.min(requestedAt ?? receivedAt, receivedAt);
+    const freshUntil = Math.min(receivedAt + USAGE_CACHE_TTL_MS, start + remaining);
+    const entry = { snapshotId: reportId(), receivedAt, freshUntil, snapshot, owner, accessRevision };
     // A short scan is useful now, but cannot replace the last verified
     // offline report or satisfy a later request as fresh.
     if (!completeCoverage(snapshot)) {
@@ -222,6 +235,7 @@ class UsageBroker {
    * @param {string} accessRevision @param {Entry | null} cached
    */
   _scan(key, accountId, deviceId, owner, accessRevision, cached) {
+    const requestedAt = Date.now();
     /** @type {Scan["readers"]} */
     const readers = new Map();
     const finish = () => this.pending.get(key) === job && this.pending.delete(key);
@@ -246,7 +260,8 @@ class UsageBroker {
         for (const peer of readers.keys()) peer.fail(code);
       },
       reply: snapshot => {
-        if (this.pending.get(key) === job) complete(this.writeCache(accountId, deviceId, snapshot, owner, accessRevision), null);
+        if (this.pending.get(key) !== job) return;
+        complete(this.writeCache(accountId, deviceId, snapshot, owner, accessRevision, requestedAt), null);
       },
     };
     return job;
@@ -273,8 +288,8 @@ class UsageBroker {
       job.fail(job.accessRevision === accessRevision ? "device_offline" : "access_changed");
       job = undefined;
     }
-    const age = cached ? Date.now() - cached.receivedAt : Infinity;
-    if (cached && !force && cached.owner === owner && age >= 0 && age < USAGE_CACHE_TTL_MS) {
+    const now = Date.now();
+    if (cached && !force && cached.owner === owner && now >= cached.receivedAt && now < cached.freshUntil) {
       return reader.reply(response(deviceId, cached, null, condition));
     }
     const starting = !job;

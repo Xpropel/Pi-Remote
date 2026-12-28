@@ -45,7 +45,7 @@ The request timeout is 8 seconds. The scanner aims to finish within 75% of that 
 
 ## Cache and isolation
 
-The computer keeps incremental per-file contributions in `<agentDir>/usage-days-v5.json` and checks its source scope before reuse. The relay stores complete reports under `data/accounts/usage/`, keyed by a digest of the account and device. It checks the embedded account, device, access revision and schema on read. A valid cache entry is fresh for five minutes only while its original attachment still owns the device. A disconnected computer, timeout or unsupported refresh can yield a valid older report marked `stale:true`. Files from a prior access revision cannot be reused.
+The computer keeps incremental per-file contributions in `<agentDir>/usage-days-v5.json` and checks its source scope before reuse. When Node provides a named time zone and a time zone database version, both must match. A seasonal clock change alone leaves previously dated records usable. For older cache entries or unknown rules the offset must also match. The relay stores complete reports under `data/accounts/usage/`, keyed by a digest of the account and device. It checks the embedded account, device, access revision and schema on read. The relay can reuse a complete report for up to five minutes while its original attachment still owns the computer. Reuse stops at the computer’s local midnight. A scan requested before midnight may arrive too late to be current. Its result is marked `stale: true` and the next read can refresh it. A disconnected computer, timeout or unsupported refresh can yield a valid older report marked `stale:true`. Files from a prior access revision cannot be reused.
 
 Run the scanner, validation and WebSocket scenarios together.
 
