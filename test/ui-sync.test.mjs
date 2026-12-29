@@ -3200,6 +3200,32 @@ test("a room reply belongs to the selection and cannot replace more recent field
   assert(order.start("get_state","a")("model","a"))
 })
 
+test("an edit receipt can restore only its own complete pending text, regardless of frame order", async () => {
+  const { confirmedQueueEdit } = await import("../ui/src/relay/remoteQueue.ts")
+  const first = remoteQueueFixture.items[0]
+  const text = "stored ".repeat(800) + "🌱"
+  const row = { ...first, text: text.slice(0, 4000), truncated: true, textLen: text.length, textHash: "new" }
+  const start = { rev: 10, items: [{ ...row, textHash: "old" }] }
+  const response = { ok: true, rev: 11, item: row }
+  const edit = (current, data = response) => confirmedQueueEdit(start, current, row.id, text, data)
+  for (const current of [start, { rev: 11, items: [row] }, { rev: 13, items: [row, remoteQueueFixture.items[1]] }]) {
+    const next = edit(current)
+    assert.equal(next.text, text)
+    assert.equal(next.truncated, false)
+    assert.equal(next.cid, row.cid)
+    assert.equal(current.items[0].text.length, 4000)
+  }
+  for (const change of [{ textHash: "newer" }, { cid: "elsewhere" }, { id: "removed" }, { status: "injected" }, { status: "failed" }]) {
+    assert.equal(edit({ rev: 12, items: [{ ...row, ...change }] }), null)
+  }
+  assert.equal(edit({ rev: 0, items: [row] }), null)
+  assert.equal(edit({ rev: 12, items: [] }), null)
+  assert.equal(edit(start, { ...response, rev: start.rev }), null)
+  for (const change of [{ id: "another" }, { textHash: undefined }, { textLen: 4100 }, { text: "different" }, { truncated: false }]) {
+    assert.equal(edit(start, { ...response, item: { ...row, ...change } }), null)
+  }
+})
+
 test("queue-sync cannot replace the original optimistic text with a clipped preview", () => {
   const text="x".repeat(4000)+" Read the full tail"
   const original=reduceTranscript(emptyTranscript(),{type:"echo",cid:"cid-clip",text})

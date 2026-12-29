@@ -128,6 +128,24 @@ export function parseRemoteQueueState(event: unknown): RemoteQueueState | null {
   return { rev: rev != null && rev >= 0 ? Math.floor(rev) : 0, items }
 }
 
+/** A state frame can arrive on either side of the edit reply. Use the
+ * submitted body only for that confirmed version. Never put the full text
+ * into the bounded queue snapshot or overwrite a newer edit or removal. */
+export function confirmedQueueEdit(
+  before: RemoteQueueState, current: RemoteQueueState, id: string, text: string, result: unknown,
+): RemoteQueueItem | null {
+  if (!isRecord(result) || result.ok !== true || typeof result.rev !== "number" ||
+    !Number.isSafeInteger(result.rev) || result.rev <= before.rev || current.rev < before.rev) return null
+  const saved = parseItem(result.item)
+  if (!saved?.cid || !saved.textHash || saved.id !== id || saved.status !== "pending") return null
+  const source = before.items.find(item => item.id === id)
+  const latest = current.items.find(item => item.id === id)
+  if (source?.status !== "pending" || source.cid !== saved.cid || latest?.status !== "pending" || latest.cid !== saved.cid) return null
+  if (current.rev >= result.rev && latest.textHash !== saved.textHash) return null
+  if (saved.truncated ? saved.textLen !== text.length || !text.startsWith(saved.text) : saved.text !== text) return null
+  return { ...saved, text, truncated: false, textLen: text.length }
+}
+
 export function remoteQueuePendingCount(items: readonly RemoteQueueItem[]): number {
   return items.reduce((count, item) => count + (item.status === "pending" ? 1 : 0), 0)
 }

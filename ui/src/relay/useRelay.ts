@@ -134,7 +134,7 @@ import {
 import { resolveDialogEvent } from "./dialogCrypto"
 import { createMobileNavSync, navStatusText, type NavStatus } from "./mobileNavSync"
 import type { PiMobileNavMode } from "@/pi/mobile/types"
-import { emptyRemoteQueue, parseRemoteQueueState, type RemoteQueueState } from "./remoteQueue"
+import { confirmedQueueEdit, emptyRemoteQueue, parseRemoteQueueState, type RemoteQueueState } from "./remoteQueue"
 import { compactionNumbersOf } from "./compactionResult"
 import { bindNewSessionDraft, clearDraftImages, clearTabDrafts, dropSentDraftImages, readEditorDraft, purgeSessionDrafts, sessionDraftKey, sessionDraftOwner } from "./drafts"
 import { mergeForkDraft, resourceExecArgs } from "../chat/slashParse"
@@ -3896,8 +3896,16 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
     const target = String(id || "").trim()
     if (!target) throw new RelayError("bad_args", t("Pending message ID is empty"))
     if (!String(text || "").trim()) throw new RelayError("bad_args", t("Queued message cannot be empty"))
-    return runCommand("queue_edit", { id: target, text, ...(baseHash ? { baseHash } : {}) })
-  }, [runCommand])
+    const room = roomRef.current
+    const owner = commandTarget(room)
+    const before = remoteQueueRef.current
+    const result = await runCommand("queue_edit", { id: target, text, ...(baseHash ? { baseHash } : {}) })
+    if (owner && roomRef.current === room && !stopRef.current && loginSession.id === loginId && sameTarget(owner, commandTarget(room))) {
+      const saved = confirmedQueueEdit(before, remoteQueueRef.current, target, text, result)
+      if (saved?.cid && localEchoCidsRef.current.has(saved.cid)) dispatch({ type: "queue-sync", items: [saved] })
+    }
+    return result
+  }, [commandTarget, dispatch, loginId, loginSession, runCommand])
 
   /** Called on selection/device switch or user cancel: void queue immediately so even a completed start never auto-opens or sends. */
   const cancelLazySend = useCallback((restore = false) => {

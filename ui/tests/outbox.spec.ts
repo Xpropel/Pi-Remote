@@ -14,6 +14,7 @@ type Submitted = {
 type ReceiptProbe = {
   send?: (frame: object) => void
   resources: boolean
+  queue?: (id: string, command: string, args: Record<string, unknown>) => void
   requests: Submitted[]
 }
 
@@ -54,6 +55,10 @@ async function open(context: BrowserContext, first: Page, gate?: ReconnectGate, 
           return send({ type: "ack", room: target, id, ok: true, data: { commands: [
             { name: "inspect", source: "extension" }, { name: "rubric", source: "prompt" },
           ] } })
+        }
+        if (probe?.queue && msg.command.startsWith("queue_")) {
+          probe.queue(id, msg.command, msg.args ?? {})
+          return
         }
         if (probe && ["prompt", "steer", "follow_up"].includes(msg.command)) {
           probe.requests.push(msg)
@@ -492,7 +497,63 @@ async function manualReceipts(context: BrowserContext, page: Page) {
     await box(page).press("Enter")
     return submitted(n)
   }
-  return { event, step, snapshot, receipt, requests, submit, submitted }
+  return { event, step, snapshot, receipt, requests, submit, submitted, probe, send }
+}
+
+for (const order of ["event first", "ack first", "newer edit"] as const) {
+  test(`a clipped edit updates only the matching pending message (${order})`, async ({ page, context }) => {
+    const host = await manualReceipts(context, page)
+    const prefix = "Queue " + "测试🌱".repeat(1040)
+    const original = prefix + " old text"
+    const edited = prefix + " revised"
+    const cid = await host.submit(original)
+    const id = "rq_000000000001"
+    const row = page.locator('[data-pi-part="user-turn"]').filter({ hasText: "Queue " })
+    const project = (text: string, textHash: string) => ({
+      id, cid, text: text.slice(0, 4000), textHash, textLen: text.length, truncated: text.length > 4000,
+      segment: "follow_up", status: "pending", source: "web", at: 1, images: [],
+    })
+    let version = 1, value = original
+    const entry = () => project(value, "version-" + version)
+    const snapshot = () => ({ rev: version, items: [entry()] })
+    const publish = () => host.event({ type: "remote_queue_state", ...snapshot() })
+    host.probe.queue = (request, command, args) => {
+      const reply = (data: object) => host.send({ type: "ack", id: request, ok: true, data })
+      if (command === "queue_get") {
+        if (!args.full) return reply(snapshot())
+        return reply({ ok: true, rev: version, item: { ...entry(), text: value, truncated: false } })
+      }
+      expect(command).toBe("queue_edit")
+      expect(args.id).toBe(id)
+      expect(args.baseHash).toBe("version-1")
+      expect(args.text === edited).toBe(true)
+      value = edited
+      version++
+      const data = { ok: true, rev: version, item: entry() }
+      if (order !== "ack first") publish()
+      if (order === "newer edit") { version++; value = "Queue changed on desktop"; publish() }
+      reply(data)
+      if (order === "ack first") publish()
+    }
+    host.step(0, "queued")
+    publish()
+    await expect(row).toHaveAttribute("data-status", "queued")
+    await expect(row).toContainText("old text")
+    await box(page).fill("Unrelated draft")
+    await row.hover()
+    await row.getByRole("button", { name: "Edit", exact: true }).click()
+    const editor = page.locator('[data-cw-id="pi-queue-edit"]:visible')
+    await expect(editor).toHaveValue(original)
+    await editor.fill(edited)
+    await page.locator('[data-cw-id="pi-queue-panel"]:visible').getByRole("button", { name: "Save", exact: true }).click()
+    await expect(editor).toHaveCount(0)
+    await page.keyboard.press("Escape")
+    await expect(row).toContainText(order === "newer edit" ? "changed on desktop" : "revised")
+    await expect(row).not.toContainText("old text")
+    await expect(row).toHaveAttribute("data-status", "queued")
+    await expect(box(page)).toHaveValue("Unrelated draft")
+    expect(host.requests.length).toBe(1)
+  })
 }
 
 test("a started prompt stays visible until a terminal receipt, even across queue removal and a full resync", async ({ page, context }) => {
