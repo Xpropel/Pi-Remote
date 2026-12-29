@@ -1510,6 +1510,92 @@ test("delivery identity: preflight and both lifecycle frames for one message can
   } finally { quiet(bridge); }
 });
 
+test("delivery identity: a slow user end keeps its original cid and leaves an identical request pending", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  // MockTimers advances Date but does not advance the monotonic clock.
+  t.mock.method(performance, "now", () => Date.now());
+  const { bridge, sent } = wired();
+  try {
+    for (const cid of ["a", "b"]) await bridge.executeCommand("prompt", { message: "same", cid });
+    const message = { role: "user", content: "same", timestamp: 15 };
+    const confirmed = () => events(sent, "remote_message_delivered").map(e => e.cid);
+    bridge.forward({ type: "message_start", message });
+    t.mock.timers.tick(15_001);
+    bridge.forward({ type: "message_end", message: { ...message } });
+    assert.deepEqual(confirmed(), ["a"]);
+    assert.deepEqual(bridge.pendingDeliveries.map(item => item.cid), ["b"]);
+    assert.deepEqual(events(sent, "message_end").map(e => e.cid), ["a"]);
+    t.mock.timers.tick(15_001);
+    bridge.forward({ type: "message_end", message: { ...message } });
+    assert.deepEqual(confirmed(), ["a"], "a repeated end cannot confirm b");
+    bridge.forward({ type: "message_end", message: { ...message, timestamp: 16 } });
+    assert.deepEqual(confirmed(), ["a", "b"], "a distinct end without a start still settles");
+    assert.deepEqual(events(sent, "message_end").map(e => e.cid), ["a", undefined, "b"]);
+    assert.equal(bridge.pendingDeliveries.length, 0);
+  } finally { quiet(bridge); }
+});
+
+test("delivery identity: exact timestamps outrank recent text-only starts and never extend their grace period", async t => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const { bridge, sent } = wired();
+  try {
+    for (const cid of ["no-stamp", "stamped", "next"]) await bridge.executeCommand("prompt", { message: "same", cid });
+    const message = { role: "user", content: "same" };
+    const stamped = { ...message, timestamp: 42 };
+    bridge.trackDelivery({ type: "message_start", message });
+    bridge.trackDelivery({ type: "message_start", message: stamped });
+    assert.equal(bridge.trackDelivery({ type: "message_end", message: { ...stamped } }), "stamped");
+    assert.equal(bridge.trackDelivery({ type: "message_end", message: { ...stamped } }), undefined);
+    now += 15_001;
+    assert.equal(bridge.trackDelivery({ type: "message_end", message }), "next");
+    assert.deepEqual(events(sent, "remote_message_delivered").map(e => e.cid), ["no-stamp", "stamped", "next"]);
+  } finally { quiet(bridge); }
+});
+
+test("delivery identity: an unfinished stamped message survives completed traffic but not a session change", async t => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const { bridge, sent } = wired();
+  try {
+    await bridge.executeCommand("prompt", { message: "same", cid: "old" });
+    const message = { role: "user", content: "same", timestamp: 12 };
+    bridge.trackDelivery({ type: "message_start", message });
+    for (let i = 0; i < 60; i++) {
+      bridge.trackDelivery({ type: "message_end", message: { ...message, content: "other", timestamp: 20 + i } });
+    }
+    now += 610_000;
+    await bridge.executeCommand("prompt", { message: "same", cid: "pending" });
+    assert.equal(bridge.trackDelivery({ type: "message_end", message: { ...message } }), "old");
+    assert.deepEqual(bridge.pendingDeliveries.map(item => item.cid), ["pending"]);
+    bridge.abandonDeliveries("switch");
+    bridge.roomId = "another";
+    await bridge.executeCommand("prompt", { message: "same", cid: "new" });
+    assert.equal(bridge.trackDelivery({ type: "message_end", message: { ...message } }), "new");
+    assert.deepEqual(events(sent, "remote_message_delivered").map(e => e.cid), ["old", "new"]);
+  } finally { quiet(bridge); }
+});
+
+test("delivery identity: a delayed local end and two remote pairs in one millisecond keep their owners", async t => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const { bridge, sent } = wired();
+  try {
+    const message = { role: "user", content: "same", timestamp: 15 };
+    bridge.noteQueuedInput({ type: "input", source: "rpc", text: message.content });
+    bridge.trackDelivery({ type: "message_start", message });
+    for (const cid of ["first", "second"]) await bridge.executeCommand("prompt", { message: message.content, cid });
+    now += 15_001;
+    assert.equal(bridge.trackDelivery({ type: "message_end", message: { ...message } }), undefined);
+    assert.equal(events(sent, "remote_message_delivered").length, 0);
+    for (const cid of ["first", "second"]) {
+      bridge.trackDelivery({ type: "message_start", message: { ...message } });
+      assert.equal(bridge.trackDelivery({ type: "message_end", message: { ...message } }), cid);
+    }
+    assert.deepEqual(events(sent, "remote_message_delivered").map(e => e.cid), ["first", "second"]);
+  } finally { quiet(bridge); }
+});
+
 test("delivery identity: a late end matching a previously started user message cannot consume the next request", async () => {
   const { bridge, sent } = wired();
   try {

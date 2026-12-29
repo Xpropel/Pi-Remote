@@ -181,6 +181,10 @@ The following table describes an ordinary request without the lookup flag.
   A deliberate new send uses a fresh `cid`, even for identical text. Preflight failures do not consume a `cid`.
 - Every protocol 5 viewer receives terminal receipts for its subscriptions, including `delivery_receipts` when the relay recovers a previously unavailable report. A viewer does not need to negotiate an extra flag for message IDs.
 - A computer can identify the exact remote command behind a user `message_end`. In this case it adds `event.cid`. In an encrypted room it also attaches `event.delivery` with `enc:1` and a ciphertext of up to 2,048 base64 characters. The sealed object is at most 1,024 bytes and contains `type:"message.delivery"`, `room`, `cid` and `bodyHash`. The last field is the lowercase hexadecimal SHA-256 digest of the ASCII string `event.message.ct`. Verify every field before using the association.
+- A user `message_start` and its matching `message_end` represent a single delivery. The extension
+  pairs the Pi timestamp with the message content across slow hooks. It keeps up to 50 entries per
+  session, evicting completed pairs first. When either timestamp is missing, the fallback match lasts
+  15 seconds. A distinct end-only message can still confirm its own request.
 - A local user entry carries neither field. Equal text or an equal message hash does not prove that a pending remote request was delivered. The relay stores its replacement decision as an internal sequence reference. The user message on disk and in snapshots contains neither the delivery proof nor the ID. A definitive receipt independently resolves its own echo, including after a reconnect.
 - Before handing a viewer message to the host, the relay appends a timestamp and scoped ID digest to a private
   `.sends` journal. The account, device and room select the file. The same ten-minute window protects up to

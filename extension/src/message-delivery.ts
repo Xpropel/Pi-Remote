@@ -21,6 +21,7 @@ type DeliveryState = {
   sources: Origin[]; starts: StartMark[]; overflow: boolean;
   context?: AsyncLocalStorage<symbol>; active: number;
 };
+const MAX_USER_MARKS = 50;
 const attempts = new WeakMap<object, Attempt>();
 const deliveryStates = new WeakMap<object, DeliveryState>();
 const deferredBatches = new WeakSet<object>();
@@ -205,6 +206,24 @@ function consumeUserOrigin(bridge: any, state: DeliveryState, shape: MessageShap
   return cid;
 }
 
+// Pi can await other hooks between start and end. Only a match missing
+// a timestamp needs a short grace period. Prefer an exact open pair over
+// a repeated end, and either over an ambiguous text-only match.
+function matchingStart(starts: StartMark[], shape: MessageShape, stamp: number | null, now: number) {
+  let duplicate: StartMark | undefined;
+  let recent: StartMark | undefined;
+  for (const mark of starts) {
+    if (stamp !== null && mark.stamp !== null) {
+      if (stamp !== mark.stamp || !sameShape(mark.shape, shape)) continue;
+      if (!mark.ended) return mark;
+      duplicate = mark;
+    } else if (!recent && !mark.ended && now - mark.at <= DELIVERY_TIMEOUT_MS && sameShape(mark.shape, shape)) {
+      recent = mark;
+    }
+  }
+  return duplicate ?? recent;
+}
+
 /** Correlate a fresh user entry once. Only a completed user message may
  * carry the resulting cid. A start and its matching end are not two
  * deliveries, even for identical prompts submitted within one tick. */
@@ -247,16 +266,23 @@ export function bridgeTrackDelivery(bridge: any, event: any): string | undefined
   const shape = deliveryShape(text, images);
   const now = performance.now();
   const starts = state.starts;
-  while (starts.length && now - starts[0].at > DELIVERY_TIMEOUT_MS) starts.shift();
   const stamp = Number.isFinite(message.timestamp) ? message.timestamp : null;
   if (type === "message_end") {
-    const same = (start: StartMark) => sameShape(start.shape, shape) && (stamp == null || start.stamp == null || start.stamp === stamp);
-    const started = starts.find(mark => !mark.ended && same(mark));
-    if (started) { started.ended = true; return started.cid; }
-    if (stamp !== null && starts.some(mark => mark.ended && mark.stamp === stamp && same(mark))) return;
+    const started = matchingStart(starts, shape, stamp, now);
+    if (started?.ended) return;
+    if (started) {
+      started.ended = true;
+      started.stamp ??= stamp;
+      return started.cid;
+    }
   }
   const cid = consumeUserOrigin(bridge, state, shape, text, stamp);
+  if (type === "message_end" && stamp === null) return cid;
+  if (starts.length >= MAX_USER_MARKS) {
+    // Bound both active pairs and duplicate suppression in one ledger.
+    const disposable = starts.findIndex(mark => mark.ended || (mark.stamp === null && now - mark.at > DELIVERY_TIMEOUT_MS));
+    starts.splice(Math.max(0, disposable), 1);
+  }
   starts.push({ stamp, shape, cid, at: now, ended: type === "message_end" });
-  if (starts.length > 50) starts.shift();
   if (type === "message_end") return cid;
 }
