@@ -11710,7 +11710,13 @@ export function bridgeTrackDelivery(bridge: any, event: any) {
   if (!seen) return;
   const now = Date.now();
   const starts = bridge.startedUserMessages;
-  while (starts.length && now - starts[0].at > DELIVERY_TIMEOUT_MS) starts.shift();
+  // Keep timestamped starts until paired, evicted by the cap, or cleared on session change so
+  // a delayed message_end (>15s) cannot fall through and acknowledge a second identical request.
+  for (let idx = starts.length - 1; idx >= 0; idx--) {
+    if (starts[idx].stamp == null && now - starts[idx].at > DELIVERY_TIMEOUT_MS) {
+      starts.splice(idx, 1);
+    }
+  }
   const stamp = Number.isFinite(message.timestamp) ? message.timestamp : null;
   const digest = crypto.createHash("sha256").update(seen).digest("hex");
   if (type === "message_start") {

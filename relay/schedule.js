@@ -247,6 +247,7 @@ class ScheduleEngine {
   // Reconcile the count but never silently re-arm a stopped recurring timer.
   _settleLate(entry, fireNo, canceled, now) {
     delete entry._unconfirmedFire;
+    delete entry.deliveryPending;
     // A canceled command recovered without a queue acknowledgement
     // has a verdict but must not increment the accepted run count.
     if (canceled) entry._canceledFire = fireNo;
@@ -311,6 +312,10 @@ class ScheduleEngine {
       return true;
     }
     if (!entry.deliveryPending || entry.firedCount !== parsed.fireNo) return false;
+    if (entry.state === "armed" && now - (entry.lastFiredAt ?? entry.stateAt) >= SCHEDULE_CONFIRM_MS) {
+      this._settleLate(entry, parsed.fireNo, true, now);
+      return true;
+    }
     entry._canceledFire = parsed.fireNo;
     if (entry.state === "armed") {
       this._resumeInterval(entry, now);
@@ -353,6 +358,11 @@ class ScheduleEngine {
     }
     if ((entry.deliveryPending || entry.state === "armed") &&
         entry.firedCount === parsed.fireNo && entry._confirmedFire !== parsed.fireNo && entry._canceledFire !== parsed.fireNo) {
+      if (entry.state === "armed" && entry.deliveryPending &&
+          now - (entry.lastFiredAt ?? entry.stateAt) >= SCHEDULE_CONFIRM_MS) {
+        this._settleLate(entry, parsed.fireNo, false, now);
+        return;
+      }
       entry._confirmedFire = parsed.fireNo;
       this._resumeInterval(entry, now);
       this._changed();
@@ -381,9 +391,10 @@ class ScheduleEngine {
       delete entry._interrupted;
       entry._unconfirmedFire = fireNo;
     }
-    if (receipt.disposition === "delivered") this.noteRemoteDelivered(cid, now);
-    else if (receipt.disposition === "canceled") this.noteRemoteCanceled(cid, now);
-    else this.noteRemoteFailed(cid, "Message was not injected", now);
+    const settledAt = Number.isFinite(receipt.at) ? receipt.at : now;
+    if (receipt.disposition === "delivered") this.noteRemoteDelivered(cid, settledAt);
+    else if (receipt.disposition === "canceled") this.noteRemoteCanceled(cid, settledAt);
+    else this.noteRemoteFailed(cid, "Message was not injected", settledAt);
   }
 
   /* ---------------- tick and delivery ---------------- */

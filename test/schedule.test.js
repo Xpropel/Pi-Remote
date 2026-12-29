@@ -748,9 +748,65 @@ test("recurring pending run stops on timeout with no automatic restart after a l
   assert.equal(w.store.listRoom(ACCT,"r")[0].deliveryUnknown,true);
   w.engine.noteRemoteDelivered(scheduleCid(task,1),w.now(),room);
   assert.equal(task.retireReason,"confirmed_late");
+  assert.ok(!task.deliveryPending);
   assert.equal(w.inboxEntries().length,0);
   w.advance(60000);w.engine.tick();
   assert.equal(w.deliveries.length,1);
+});
+
+test("recurring pending run stops regardless of whether late receipt arrives before or after overdue tick", () => {
+  for (const tickFirst of [true, false]) {
+    const w = makeWorld(), room = w.addRoom("r");
+    const task = createEvery(w, "r", 60000);
+    w.advance(60000);
+    w.engine.tick();
+    w.deliveries[0].done({ ok: true, pending: true });
+    w.advance(600001);
+    if (tickFirst) w.engine.tick();
+    w.engine.noteRemoteDelivered(scheduleCid(task, 1), w.now(), room);
+    assert.equal(task.state, "retired");
+    assert.equal(task.retireReason, "confirmed_late");
+    assert.ok(!task.deliveryPending);
+    w.engine.tick();
+    w.advance(60000);
+    w.engine.tick();
+    assert.equal(w.deliveries.length, 1);
+  }
+  // Overdue cancel before tick also retires instead of re-arming.
+  const wc = makeWorld(), rc = wc.addRoom("r");
+  const tc = createEvery(wc, "r", 60000);
+  wc.advance(60000); wc.engine.tick();
+  wc.deliveries[0].done({ ok: true, pending: true });
+  wc.advance(600001);
+  assert.equal(wc.engine.noteRemoteCanceled(scheduleCid(tc, 1), wc.now(), rc), true);
+  assert.equal(tc.retireReason, "canceled");
+  assert.ok(!tc.deliveryPending);
+  wc.advance(60000); wc.engine.tick();
+  assert.equal(wc.deliveries.length, 1);
+});
+
+test("receipt recovery evaluates the 10-minute deadline against receipt.at rather than recovery time", () => {
+  for (const [offsetMs, expectedState] of [[599999, "armed"], [600001, "retired"]]) {
+    const w = makeWorld();
+    w.addRoom("r");
+    const task = createEvery(w, "r", 60000);
+    w.advance(60000); w.engine.tick();
+    w.deliveries[0].done({ ok: true, pending: true });
+    const receiptAt = task.lastFiredAt + offsetMs;
+    const store = new ScheduleStore(w.accountsDir, { now: w.now });
+    store.primeAll();
+    const engine = new ScheduleEngine({ store, inbox: w.inbox, now: w.now, startGraceMs: 0 });
+    engine.bindHost({
+      ...w.engine.host,
+      lookupReceipt: (_entry, cid) => (cid === scheduleCid(task, 1) ? { disposition: "delivered", at: receiptAt } : null),
+    });
+    const loaded = store.get(ACCT, task.id);
+    loaded._checkReceiptUntil = task.lastFiredAt + 700000;
+    w.setNow(task.lastFiredAt + 650000);
+    engine.tick();
+    assert.equal(loaded.state, expectedState, `offsetMs=${offsetMs}`);
+    if (expectedState === "retired") assert.equal(loaded.retireReason, "confirmed_late");
+  }
 });
 
 test("recurring pending run can be stopped or expire while its last queued prompt awaits confirmation", () => {

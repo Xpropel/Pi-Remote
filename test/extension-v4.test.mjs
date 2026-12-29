@@ -2299,6 +2299,23 @@ test("delivery identity: a late end matching a previously started user message c
   } finally { quiet(bridge); }
 });
 
+test("delivery identity: delayed end (>15s) leaves the second identical request pending", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  const { bridge, sent } = wired();
+  try {
+    for (const cid of ["a", "b"]) {
+      await bridge.executeCommand("prompt", { message: "same", cid });
+    }
+    const message = { role: "user", content: "same", timestamp: 15 };
+    bridge.trackDelivery({ type: "message_start", message });
+    t.mock.timers.tick(15001);
+    bridge.trackDelivery({ type: "message_end", message: { ...message } });
+    assert.deepEqual(events(sent, "remote_message_delivered").map(e => e.cid), ["a"]);
+    assert.equal(bridge.pendingDeliveries.length, 1);
+    assert.equal(bridge.pendingDeliveries[0].cid, "b");
+  } finally { quiet(bridge); }
+});
+
 test("delivery identity: messages with a shared long prefix, image hints and abort matching retain distinct identities", async () => {
   const { bridge, sent } = wired();
   try {
