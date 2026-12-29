@@ -5,7 +5,9 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { ACCT, T0, makeWorld } = require("./helpers/schedule");
 const { InboxStore, INBOX_PENDING_MAX } = require("../relay/inbox");
-const { ScheduleStore, ScheduleEngine } = require("../relay/schedule");
+const { ScheduleStore, ScheduleEngine, scheduleCid } = require("../relay/schedule");
+const { Rooms } = require("../relay/rooms");
+const { DeliveryReceipts, FINAL_FRAMES_TTL_MS } = require("../relay/receipts");
 
 function writeHistory(w, accountId, count, reason = "missed") {
   const file = w.store._file(accountId);
@@ -33,6 +35,73 @@ function pendingBatch(w, accountId, count) {
   fs.writeFileSync(file, JSON.stringify({ v: 1, accountId, entries }));
   return entries;
 }
+
+test("a restart reads each unchanged receipt file once without sharing outcomes across accounts", t => {
+  const w = makeWorld();
+  const tasks = [...pendingBatch(w, ACCT, 30), ...pendingBatch(w, "second", 5)];
+  w.advance(650_000);
+  const createReceipts = () => new DeliveryReceipts(w.accountsDir, { now: w.now, deferSweep: true });
+  const writer = createReceipts();
+  for (const room of w.rooms.values()) {
+    writer.attach(room);
+    for (const entry of tasks.filter(row => row.roomId === room.id)) {
+      const disposition = entry.accountId === ACCT ? "delivered" : "canceled";
+      room.finalFrames.set(scheduleCid(entry, 1), { disposition, at: T0 + 599_999 });
+    }
+    writer.save(room);
+  }
+  assert.equal(writer.pending.size, 0);
+  const rooms = new Rooms({});
+  rooms.receipts = createReceipts();
+  const reads = t.mock.method(rooms.receipts, "_restore");
+  w.store.primeAll();
+  const host = w.engine.host;
+  rooms.bindSchedule(w.engine);
+  w.engine.bindHost({ ...host, lookupReceipt: w.engine.host.lookupReceipt });
+  w.engine.tick();
+  for (const task of tasks) {
+    const entry = w.store.get(task.accountId, task.id);
+    assert.equal(entry.state, "armed");
+    assert.equal(entry.nextAt, w.now() + 60_000);
+    assert.equal(task.accountId === ACCT ? entry._confirmedFire : entry._canceledFire, 1);
+  }
+  assert.equal(w.deliveries.length, 0);
+  assert.equal(reads.mock.callCount(), 4);
+});
+
+test("receipt batches retry unreadable files and observe replacement, deletion and expiry", t => {
+  const w = makeWorld();
+  let removed = false;
+  const reader = new DeliveryReceipts(w.accountsDir, { now: w.now, deferSweep: true, isDeleted: () => removed });
+  const reads = t.mock.method(reader, "_restore");
+  const target = { accountId: ACCT, deviceId: "computer", roomId: "room" };
+  const file = reader._file(ACCT, target.deviceId, target.roomId);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const replace = disposition => {
+    fs.writeFileSync(file + ".new", JSON.stringify({ v: 1, entries: [{ cid: "first", disposition, at: T0 }] }));
+    fs.renameSync(file + ".new", file);
+  };
+  const batch = new Map();
+  const lookup = () => reader.lookup(target, "first", batch);
+  fs.writeFileSync(file, "{");
+  assert.equal(lookup(), undefined);
+  replace("unknown");
+  assert.equal(lookup().disposition, "unknown");
+  assert.equal(reader.lookup(target, "second", batch), null);
+  assert.equal(reads.mock.callCount(), 2);
+  replace("delivered");
+  assert.equal(lookup().disposition, "delivered");
+  removed = true;
+  assert.equal(lookup(), null);
+  removed = false;
+  assert.equal(reader.lookup({ ...target, deviceId: "elsewhere" }, "first", batch), null);
+  assert.equal(lookup().disposition, "delivered");
+  w.advance(FINAL_FRAMES_TTL_MS);
+  assert.equal(lookup(), null);
+  fs.unlinkSync(file);
+  assert.equal(lookup(), null);
+  assert.equal(reads.mock.callCount(), 5);
+});
 
 test("one recovery pass commits mixed receipt outcomes once per account before publishing alerts", t => {
   const w = makeWorld();

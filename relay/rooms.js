@@ -1336,11 +1336,11 @@ class Rooms {
     this.schedule.bindHost({
       paused: () => this.cleanup?.unavailable === true,
       replayPending,
-      lookupReceipt: (entry, cid) => {
+      lookupReceipt: (entry, cid, batch) => {
         if (replayPending(entry, cid)) return undefined;
         if (!this.receipts || !entry.deviceId) return null;
         const { accountId, deviceId, roomId, createdAt } = entry;
-        return this.receipts.lookup({ accountId, deviceId, roomId, createdAt }, cid);
+        return this.receipts.lookup({ accountId, deviceId, roomId, createdAt }, cid, batch);
       },
       restoreRoom: entry => this.restoreScheduledRoom(entry),
       peekRoom: (roomId) => this.peek(roomId),

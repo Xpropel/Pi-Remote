@@ -49,7 +49,7 @@ const INBOX_TITLES = {
  *   {ok: false, unknown?: boolean, error?: string, confirmed?: never, canceled?: never}} Delivery
  * @typedef {(outcome: Delivery, writes?: Set<string> | null) => void} Done
  * @typedef {{entry: Entry, room: Room, fireNo: number}} Due
- * @typedef {import("./receipts").Outcome} Receipt
+ * @import { Outcome as Receipt, ReceiptBatch } from "./receipts"
  * @typedef {keyof typeof INBOX_TITLES} AlertReason
  * @typedef {[Entry, AlertReason]} Notice
  * @typedef {{writes: Set<string>, alerts: Notice[]}} Maintenance
@@ -57,7 +57,7 @@ const INBOX_TITLES = {
  * @typedef {{paused?: () => boolean, peekRoom?: (id: string) => Room | null | undefined,
  *   restoreRoom?: (entry: Entry) => Room | null | undefined,
  *   replayPending?: (entry: Entry, cid: string) => boolean,
- *   lookupReceipt?: (entry: Entry, cid: string) => Receipt | null | undefined,
+ *   lookupReceipt?: (entry: Entry, cid: string, reads?: ReceiptBatch) => Receipt | null | undefined,
  *   deliver: (room: Room, entry: Entry, fireNo: number, done: (outcome: Delivery) => void) => void,
  *   flushInbox?: () => void, onDirty?: () => void}} Host
  * @typedef {{store: ScheduleStore, inbox?: InboxStore | null, now?: () => number,
@@ -511,8 +511,8 @@ class ScheduleEngine {
   // The terminal receipt and the schedule update are separate atomic
   // writes. A process exit between them may leave the latter behind.
   // Only reconcile the exact run and binding, never dispatch to find out.
-  /** @param {Entry} entry @param {number} now @param {Set<string>} writes */
-  _recoverReceipt(entry, now, writes) {
+  /** @param {Entry} entry @param {number} now @param {Set<string>} writes @param {ReceiptBatch} reads */
+  _recoverReceipt(entry, now, writes, reads) {
     const fireNo = entry._unconfirmedFire || (entry.deliveryPending ? entry.firedCount : 0);
     const retryUntil = entry._checkReceiptUntil;
     delete entry._checkReceiptUntil;
@@ -520,7 +520,7 @@ class ScheduleEngine {
     const cid = scheduleCid(entry, fireNo);
     const target = receiptTarget(entry);
     let receipt;
-    try { receipt = this.host.lookupReceipt(entry, cid); }
+    try { receipt = this.host.lookupReceipt(entry, cid, reads); }
     catch { /* An unavailable read follows the same bounded retry path. */ }
     if (receipt === undefined) {
       if (retryUntil && now < retryUntil) entry._checkReceiptUntil = retryUntil;
@@ -563,9 +563,11 @@ class ScheduleEngine {
     const work = this.store.armedEntries(true, true);
     /** @type {Entry[] | undefined} */
     let alerts;
+    /** @type {ReceiptBatch | undefined} */
+    let reads;
     for (const entry of work) {
       if (entry.state === "held") continue;
-      if (entry._checkReceiptUntil) this._recoverReceipt(entry, now, batch.writes);
+      if (entry._checkReceiptUntil) this._recoverReceipt(entry, now, batch.writes, reads ??= new Map());
       if (entry._restoreAlert) (alerts ??= []).push(entry);
     }
     if (alerts) {

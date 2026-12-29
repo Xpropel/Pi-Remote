@@ -15,6 +15,8 @@ const FINAL_FRAMES_TTL_MS = 10 * 60 * 1000;
 const FINAL_FRAMES_MAX_PER_ROOM = 200;
 const DISPOSITIONS = /** @type {const} */ (["failed", "delivered", "canceled", "unknown"]);
 const SWEEP_MS = 60000;
+// A large recovery can include many accounts and retired tasks.
+const MAX_BATCH_TABLES = 32;
 const FILE_NAME = /^([a-f0-9]{64})\.(?:json|sends)(?:\.[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.tmp)?$/;
 
 /**
@@ -25,6 +27,7 @@ const FILE_NAME = /^([a-f0-9]{64})\.(?:json|sends)(?:\.[a-f0-9]{8}(?:-[a-f0-9]{4
  * @typedef {Holder & {id: string, accountId: string, deviceId?: string | null, replays?: {events: {has(cid: string): boolean}}}} Room
  * @typedef {{accountId: string, roomId: string, deviceId: string}} Target
  * @typedef {{file: string, finalFrames: Frames, unreadable: boolean, revision?: fs.Stats, validUntil: number}} Table
+ * @typedef {Map<string, Table>} ReceiptBatch
  * @typedef {Table & {target: Target, roomId: string, deleted?: boolean, dirty?: boolean, state?: "unavailable" | "pending",
  *   acks?: Frames | null, ledger?: SendLedger}} Binding
  * @typedef {{now?: () => number, isDeleted?: (target: Target) => boolean | undefined, deferSweep?: boolean,
@@ -394,8 +397,8 @@ class DeliveryReceipts {
   // Read only the specific binding recorded by a timer. Never resolve a
   // timer from a live room with the same id on a different device.
   // undefined means that a retry is useful. null means no matching final.
-  /** @param {Target & {createdAt?: number}} entry @param {string} cid */
-  lookup(entry, cid) {
+  /** @param {Target & {createdAt?: number}} entry @param {string} cid @param {ReceiptBatch} [batch] */
+  lookup(entry, cid, batch) {
     if (!entry.deviceId || !cleanCid(cid)) return null;
     const removed = this.isDeleted ? this.isDeleted(entry) : false;
     if (removed === undefined) return undefined;
@@ -410,9 +413,25 @@ class DeliveryReceipts {
       if (pending.unreadable) return undefined;
       return pending.finalFrames.get(cid) ?? null;
     }
+    // Reuse validated JSON only within one synchronous recovery pass.
+    // A replacement or removal must take effect even between two timers.
+    const cached = batch?.get(file);
+    if (cached) {
+      try {
+        if (sameRevision(cached.revision, receiptStat(file))) {
+          const receipt = cached.finalFrames.get(cid);
+          return receipt && this.now() - receipt.at < FINAL_FRAMES_TTL_MS ? receipt : null;
+        }
+      } catch { return undefined; }
+    }
     /** @type {Table} */
     const record = { file, finalFrames: new Map(), unreadable: true, validUntil: 0 };
-    return this._restore(record) ? record.finalFrames.get(cid) || null : undefined;
+    if (!this._restore(record)) return undefined;
+    if (batch) {
+      if (batch.size >= MAX_BATCH_TABLES) batch.clear();
+      batch.set(file, record);
+    }
+    return record.finalFrames.get(cid) ?? null;
   }
 
   /** A receipt in memory is enough for viewers but not for retiring the
