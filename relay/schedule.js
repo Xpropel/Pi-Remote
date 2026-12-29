@@ -49,6 +49,7 @@ const INBOX_TITLES = {
  *   {ok: false, unknown?: boolean, error?: string, confirmed?: never, canceled?: never}} Delivery
  * @typedef {(outcome: Delivery, writes?: Set<string> | null) => void} Done
  * @typedef {{entry: Entry, room: Room, fireNo: number}} Due
+ * @typedef {import("./receipts").Outcome} Receipt
  * @typedef {keyof typeof INBOX_TITLES} AlertReason
  * @typedef {[Entry, AlertReason]} Notice
  * @typedef {{writes: Set<string>, alerts: Notice[]}} Maintenance
@@ -56,7 +57,7 @@ const INBOX_TITLES = {
  * @typedef {{paused?: () => boolean, peekRoom?: (id: string) => Room | null | undefined,
  *   restoreRoom?: (entry: Entry) => Room | null | undefined,
  *   replayPending?: (entry: Entry, cid: string) => boolean,
- *   lookupReceipt?: (entry: Entry, cid: string) => import("./receipts").Outcome | null | undefined,
+ *   lookupReceipt?: (entry: Entry, cid: string) => Receipt | null | undefined,
  *   deliver: (room: Room, entry: Entry, fireNo: number, done: (outcome: Delivery) => void) => void,
  *   flushInbox?: () => void, onDirty?: () => void}} Host
  * @typedef {{store: ScheduleStore, inbox?: InboxStore | null, now?: () => number,
@@ -279,12 +280,18 @@ class ScheduleEngine {
     return this.store.update(entry, now, writes);
   }
 
-  /** @param {Entry} entry @param {number} now @param {unknown} errorText @param {number} [unconfirmedFire] @param {Maintenance | null} [batch] */
-  _fail(entry, now, errorText, unconfirmedFire = 0, batch = null) {
+  /** @param {Entry} entry @param {number} now @param {unknown} errorText
+   * @param {number} unconfirmedFire @param {Set<string> | null} [writes] */
+  _recordFailure(entry, now, errorText, unconfirmedFire, writes) {
     const stopped = unconfirmedFire && entry.deliveryPending && previousStop(entry, now);
     markFailed(entry, errorText, unconfirmedFire);
     if (stopped) entry.retireReason = stopped;
-    this.store.update(entry, now, batch?.writes);
+    this.store.update(entry, now, writes);
+  }
+
+  /** @param {Entry} entry @param {number} now @param {unknown} errorText @param {number} [unconfirmedFire] @param {Maintenance | null} [batch] */
+  _fail(entry, now, errorText, unconfirmedFire = 0, batch = null) {
+    this._recordFailure(entry, now, errorText, unconfirmedFire, batch?.writes);
     const reason = unconfirmedFire ? "unconfirmed" : "delivery_failed";
     if (batch) batch.alerts.push([entry, reason]);
     else this._inboxErrors([[entry, reason]], now);
@@ -385,8 +392,9 @@ class ScheduleEngine {
 
   // Only a precisely identified late verdict can resolve an uncertain run.
   // Reconcile the count but never silently re-arm a stopped recurring timer.
-  /** @param {Entry} entry @param {number} fireNo @param {boolean} canceled @param {number} now @param {number} observedAt */
-  _settleLate(entry, fireNo, canceled, now, observedAt) {
+  /** @param {Entry} entry @param {number} fireNo @param {boolean} canceled
+   * @param {number} now @param {number} observedAt @param {Set<string> | null} writes */
+  _settleLate(entry, fireNo, canceled, now, observedAt, writes) {
     const stopped = previousStop(entry, now);
     delete entry.deliveryPending;
     delete entry._unconfirmedFire;
@@ -400,10 +408,7 @@ class ScheduleEngine {
     }
     const final = entry.kind === "once" || (entry.maxFires && fireNo >= entry.maxFires);
     const resolved = stopped ?? (final ? "max_fires" : "confirmed_late");
-    this._retire(entry, canceled ? "canceled" : resolved, now);
-    if (entry.retireReason === "session_ended") this._restoreAlerts([entry], now);
-    else if (this.inbox?.remove?.(entry.accountId, `sched:${entry.id}`, "resolved", now)) this.host?.flushInbox?.();
-    this._changed();
+    this._retire(entry, canceled ? "canceled" : resolved, now, writes);
   }
 
   /** Session ended/reset: retire armed entries for the departing account and computer.
@@ -423,142 +428,106 @@ class ScheduleEngine {
     return entries.length;
   }
 
-  /**
-   * Delivery failure reported via remote_message_failed (correlated by cid): the command ack may already have
-   * succeeded (queued on the extension), so a later injection failure must still halt the schedule (section 3.4).
-   * Fails either the in-flight fire or the latest counted fire; stale/unrelated cids are ignored.
-   * @param {unknown} cid @param {string} [errorText] @param {number} [now] @param {Target | null} [sourceRoom] */
+  /** @param {unknown} cid @param {string} [errorText] @param {number} [now] @param {Target | null} [sourceRoom] */
   noteRemoteFailed(cid, errorText, now = this._now(), sourceRoom = null) {
-    const parsed = parseScheduleCid(cid);
-    if (!parsed) return false;
-    const entry = this.store.findById(parsed.scheduleId, sourceRoom);
-    if (!entry) return false;
-    if (entry.state !== "armed" && !entry.deliveryPending && entry._unconfirmedFire !== parsed.fireNo) return false;
-    if (entry._unconfirmedFire === parsed.fireNo) {
-      this._fail(entry, now, errorText || "Message was not injected");
-      this._changed();
-      return true;
-    }
-    if (entry._confirmedFire === parsed.fireNo || entry._canceledFire === parsed.fireNo || (sentRun(entry)?.fireNo ?? entry.firedCount) !== parsed.fireNo) return false;
-    this._fail(entry, now, errorText || "Message was not injected");
-    this._changed();
-    return true;
+    return this._receive(cid, sourceRoom, now, { disposition: "failed", at: now }, errorText);
   }
 
-  // An extension can finish processing its queue without evidence
-  // linking a Pi user event to this request. Hold future runs immediately.
-  // The only valid correction is a later verdict for the same firing.
   /** @param {unknown} cid @param {number} [now] @param {Target | null} [sourceRoom] */
   noteRemoteUnknown(cid, now = this._now(), sourceRoom = null) {
-    const parsed = parseScheduleCid(cid);
-    if (!parsed) return false;
-    const entry = this.store.findById(parsed.scheduleId, sourceRoom);
-    if (!entry) return false;
-    const pending = sentRun(entry)?.fireNo ?? (entry.deliveryPending ? entry.firedCount : 0);
-    if (!pending || pending !== parsed.fireNo || entry._confirmedFire === pending ||
-        entry._canceledFire === pending || entry._unconfirmedFire === pending) return false;
-    this._fail(entry, now, UNCONFIRMED, pending);
-    this._changed();
-    return true;
+    return this._receive(cid, sourceRoom, now, { disposition: "unknown", at: now });
   }
 
-  /** Canceling an individual queued run is distinct from stopping a timer.
-   * An on-time cancellation keeps future intervals armed. Never undo a confirmed run.
-   * @param {unknown} cid @param {number} [now] @param {Target | null} [sourceRoom] @param {number} [observedAt] */
+  /** @param {unknown} cid @param {number} [now] @param {Target | null} [sourceRoom] @param {number} [observedAt] */
   noteRemoteCanceled(cid, now = this._now(), sourceRoom = null, observedAt = now) {
+    return this._receive(cid, sourceRoom, now, { disposition: "canceled", at: observedAt });
+  }
+
+  /** @param {unknown} cid @param {number} [now] @param {Target | null} [sourceRoom] @param {number} [observedAt] */
+  noteRemoteDelivered(cid, now = this._now(), sourceRoom = null, observedAt = now) {
+    this._receive(cid, sourceRoom, now, { disposition: "delivered", at: observedAt });
+  }
+
+  /** Live and recovered receipts share the same target, firing and finality checks.
+   * Recovery batches only the writes. An in-flight host reply still commits immediately.
+   * @param {unknown} cid @param {Target | null} sourceRoom @param {number} now
+   * @param {Receipt} receipt @param {string} [errorText] @param {Set<string> | null} [writes] */
+  _receive(cid, sourceRoom, now, receipt, errorText = "", writes = null) {
     const parsed = parseScheduleCid(cid);
     if (!parsed) return false;
+    const { fireNo } = parsed;
     const entry = this.store.findById(parsed.scheduleId, sourceRoom);
-    if (!entry) return false;
-    if (lateVerdict(entry, parsed.fireNo, observedAt)) {
-      this._settleLate(entry, parsed.fireNo, true, now, observedAt);
-      return true;
-    }
+    if (!entry || entry._confirmedFire === fireNo || entry._canceledFire === fireNo) return false;
+    const { disposition, at } = receipt;
     const firing = sentRun(entry);
-    if (firing?.fireNo === parsed.fireNo) {
-      firing.cancel();
+    const uncertain = entry._unconfirmedFire === fireNo;
+    if (!uncertain && ((entry.state !== "armed" && !entry.deliveryPending) ||
+        (firing?.fireNo ?? entry.firedCount) !== fireNo)) return false;
+    if (firing && (disposition === "canceled" || disposition === "delivered")) {
+      if (disposition === "canceled") firing.cancel();
+      else firing.confirm();
       return true;
     }
-    if (!entry.deliveryPending || entry.firedCount !== parsed.fireNo) return false;
-    entry._canceledFire = parsed.fireNo;
-    if (entry.state === "armed") {
-      this._resumeInterval(entry, now);
+
+    if (disposition === "failed" || disposition === "unknown") {
+      const unknown = disposition === "unknown";
+      if (unknown && (uncertain || (!firing && !entry.deliveryPending))) return false;
+      const failure = unknown ? UNCONFIRMED : errorText || "Message was not injected";
+      if (writes) this._recordFailure(entry, now, failure, unknown ? fireNo : 0, writes);
+      else this._fail(entry, now, failure, unknown ? fireNo : 0);
     } else {
-      delete entry.deliveryPending;
+      if (disposition !== "delivered" && disposition !== "canceled") return false;
+      const canceled = disposition === "canceled";
       const ended = entry.retireReason === "session_ended";
-      this._retire(entry, "canceled", now);
-      if (ended) this._restoreAlerts([entry], now);
+      const late = lateVerdict(entry, fireNo, at);
+      if (late) this._settleLate(entry, fireNo, canceled, now, at, writes);
+      else {
+        if (canceled && !entry.deliveryPending) return false;
+        if (canceled) entry._canceledFire = fireNo;
+        else entry._confirmedFire = fireNo;
+        this._resumeInterval(entry, now, writes);
+      }
+      if (!writes && (late || ended)) this._restoreAlerts([entry], now);
     }
-    this._changed();
+    if (writes) entry._restoreAlert = true;
+    else this._changed();
     return true;
   }
 
-  /** Skip intervals missed while the previous prompt waited in the host queue.
-   * A final or manually stopped timer must stay stopped after a late verdict.
-   * @param {Entry} entry @param {number} now */
-  _resumeInterval(entry, now) {
+  /** Skip missed intervals. Canceling the queued copy of an active run
+   * leaves the timer armed, but never resumes a stopped or expired timer.
+   * @param {Entry} entry @param {number} now @param {Set<string> | null} writes */
+  _resumeInterval(entry, now, writes) {
     delete entry.deliveryPending;
-    if (entry.state === "armed" && now >= entry.expireAt) {
-      this._retire(entry, entry._canceledFire === entry.firedCount ? "canceled" : "expired", now);
-      return;
-    }
-    if (entry.state === "armed" && entry.kind === "every" && entry.nextAt <= now) {
+    if (entry.state !== "armed" || now >= entry.expireAt) {
+      if (entry._canceledFire === entry.firedCount) return this._retire(entry, "canceled", now, writes);
+      if (entry.state === "armed") return this._retire(entry, "expired", now, writes);
+    } else if (entry.kind === "every" && entry.nextAt <= now) {
       entry.nextAt = followingRun(entry, now);
     }
-    this.store.update(entry, now);
-    if (entry.retireReason === "session_ended") this._restoreAlerts([entry], now);
-  }
-
-  /** The extension may confirm injection before the prompt command returns.
-   * @param {unknown} cid @param {number} [now] @param {Target | null} [sourceRoom] @param {number} [observedAt] */
-  noteRemoteDelivered(cid, now = this._now(), sourceRoom = null, observedAt = now) {
-    const parsed = parseScheduleCid(cid);
-    if (!parsed) return;
-    const entry = this.store.findById(parsed.scheduleId, sourceRoom);
-    if (!entry) return;
-    if (lateVerdict(entry, parsed.fireNo, observedAt)) {
-      this._settleLate(entry, parsed.fireNo, false, now, observedAt);
-      return;
-    }
-    // A real injection is stronger than a pending command reply. Commit now:
-    // a restart between the two frames must not report this run as interrupted.
-    const firing = sentRun(entry);
-    if (firing?.fireNo === parsed.fireNo) {
-      firing.confirm();
-      return;
-    }
-    if ((entry.deliveryPending || entry.state === "armed") &&
-        entry.firedCount === parsed.fireNo && entry._confirmedFire !== parsed.fireNo && entry._canceledFire !== parsed.fireNo) {
-      entry._confirmedFire = parsed.fireNo;
-      this._resumeInterval(entry, now);
-      this._changed();
-    }
+    this.store.update(entry, now, writes);
   }
 
   // The terminal receipt and the schedule update are separate atomic
   // writes. A process exit between them may leave the latter behind.
   // Only reconcile the exact run and binding, never dispatch to find out.
-  /** @param {Entry} entry @param {number} now */
-  _recoverReceipt(entry, now) {
+  /** @param {Entry} entry @param {number} now @param {Set<string>} writes */
+  _recoverReceipt(entry, now, writes) {
     const fireNo = entry._unconfirmedFire || (entry.deliveryPending ? entry.firedCount : 0);
     const retryUntil = entry._checkReceiptUntil;
     delete entry._checkReceiptUntil;
     if (!fireNo || !this.host?.lookupReceipt) return;
     const cid = scheduleCid(entry, fireNo);
-    const receipt = this.host.lookupReceipt(entry, cid);
+    const target = receiptTarget(entry);
+    let receipt;
+    try { receipt = this.host.lookupReceipt(entry, cid); }
+    catch { /* An unavailable read follows the same bounded retry path. */ }
     if (receipt === undefined) {
       if (retryUntil && now < retryUntil) entry._checkReceiptUntil = retryUntil;
       return;
     }
     if (!receipt || receipt.at < entry.createdAt) return;
-    const target = receiptTarget(entry);
-    if (receipt.disposition === "unknown") {
-      this.noteRemoteUnknown(cid, now, target);
-      return;
-    }
-    if (receipt.disposition === "delivered") this.noteRemoteDelivered(cid, now, target, receipt.at);
-    else if (receipt.disposition === "canceled") this.noteRemoteCanceled(cid, now, target, receipt.at);
-    else this.noteRemoteFailed(cid, "Message was not injected", now, target);
+    this._receive(cid, target, now, receipt, "", writes);
   }
 
   /* ---------------- tick and delivery ---------------- */
@@ -596,10 +565,18 @@ class ScheduleEngine {
     let alerts;
     for (const entry of work) {
       if (entry.state === "held") continue;
-      if (entry._checkReceiptUntil) this._recoverReceipt(entry, now);
+      if (entry._checkReceiptUntil) this._recoverReceipt(entry, now, batch.writes);
       if (entry._restoreAlert) (alerts ??= []).push(entry);
     }
-    if (alerts) this._restoreAlerts(alerts, now);
+    if (alerts) {
+      // Publish only the final recovered rows. A listener can synchronously
+      // examine any other timer in this account as soon as it gets an alert.
+      for (const accountId of batch.writes) this.store.saveUpdate(accountId);
+      batch.writes.clear();
+      // A failed table save leaves _restoreAlert set. Retry only that
+      // account after its write succeeds, without replaying other notices.
+      this._restoreAlerts(alerts.filter(entry => this.store.saved(entry.accountId)), now);
+    }
     for (const entry of work) {
       if (entry.state === "held") {
         if (entry.deviceId && !this.host.peekRoom?.(entry.roomId)) this.host.restoreRoom?.(entry);

@@ -20,6 +20,132 @@ function writeHistory(w, accountId, count, reason = "missed") {
   return entries;
 }
 
+function pendingBatch(w, accountId, count) {
+  const file = w.store._file(accountId);
+  const entries = Array.from({ length: count }, (_, i) => ({
+    id: "sch_" + i.toString(16).padStart(16, "0"), accountId, roomId: accountId + "-r" + Math.floor(i / 10),
+    deviceId: "dev-1", text: "task " + i, segment: "steer", kind: "every", intervalMs: 60_000,
+    nextAt: T0 + 60_000, firedCount: 1, lastFiredAt: T0, deliveryPending: true,
+    createdAt: T0 - 60_000, stateAt: T0, state: "armed", expireAt: T0 + 3_600_000,
+  }));
+  for (const row of entries) w.addRoom(row.roomId, true, accountId);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ v: 1, accountId, entries }));
+  return entries;
+}
+
+test("one recovery pass commits mixed receipt outcomes once per account before publishing alerts", t => {
+  const w = makeWorld();
+  const tasks = [...pendingBatch(w, ACCT, 30), ...pendingBatch(w, "second", 5)];
+  w.advance(650_000);
+  w.store.primeAll();
+  const verdicts = ["delivered", "canceled", "failed", "unknown", "late"];
+  const expected = task => verdicts[parseInt(task.id.slice(4), 16) % verdicts.length];
+  w.engine.host.lookupReceipt = (entry, cid) => {
+    assert.equal(cid, entry.id + "_1");
+    const verdict = expected(entry);
+    return verdict === "late" ? { disposition: "delivered", at: T0 + 600_001 }
+      : { disposition: verdict, at: T0 + 599_999 };
+  };
+  const saves = t.mock.method(w.store, "_persist");
+  const alerts = t.mock.method(w.inbox, "_persist");
+  const dirty = t.mock.method(w.engine.host, "onDirty");
+  const observed = [];
+  w.inbox.onTransition(change => {
+    const disk = JSON.parse(fs.readFileSync(w.store._file(change.entry.accountId), "utf8"));
+    observed.push(disk.entries.every(row => !row.deliveryPending));
+  });
+  w.engine.tick();
+  assert.equal(w.deliveries.length, 0);
+  assert.deepEqual(saves.mock.calls.map(call => call.arguments[0]).sort(), [ACCT, "second"]);
+  assert.deepEqual(alerts.mock.calls.map(call => call.arguments[0]).sort(), [ACCT, "second"]);
+  assert.equal(dirty.mock.callCount(), 1);
+  assert.equal(observed.length, 14);
+  assert.ok(observed.every(Boolean));
+  const fresh = new ScheduleStore(w.accountsDir, { now: w.now });
+  fresh.primeAll();
+  for (const task of tasks) {
+    const entry = fresh.get(task.accountId, task.id);
+    const verdict = expected(task);
+    assert.equal(entry.firedCount, 1);
+    assert.ok(!entry.deliveryPending);
+    if (verdict === "delivered" || verdict === "canceled") {
+      assert.equal(entry.state, "armed");
+      assert.equal(entry.nextAt, w.now() + 60_000);
+      assert.equal(verdict === "delivered" ? entry._confirmedFire : entry._canceledFire, 1);
+    } else if (verdict === "late") assert.equal(entry.retireReason, "confirmed_late");
+    else {
+      assert.equal(entry.state, "failed");
+      assert.equal(entry._unconfirmedFire, verdict === "unknown" ? 1 : undefined);
+    }
+  }
+  w.engine.tick();
+  assert.equal(saves.mock.callCount(), 2);
+  assert.equal(alerts.mock.callCount(), 2);
+});
+
+test("recovery retries an unavailable receipt separately and a failed table write cannot repeat a run", t => {
+  const w = makeWorld();
+  const [delayed, first] = pendingBatch(w, ACCT, 2);
+  const [other] = pendingBatch(w, "second", 1);
+  w.advance(650_000);
+  w.store.primeAll();
+  let available = false;
+  const lookup = t.mock.method(w.engine.host, "peekRoom");
+  w.engine.host.lookupReceipt = entry => {
+    if (!available && entry.accountId === ACCT && entry.id === delayed.id) throw new Error("transient receipt error");
+    return { disposition: "delivered", at: T0 + 599_999 };
+  };
+  const persist = w.store._persist.bind(w.store);
+  const blocked = t.mock.method(w.store, "_persist", id => id === ACCT ? false : persist(id));
+  assert.doesNotThrow(() => w.engine.tick());
+  assert.equal(w.store.get(ACCT, delayed.id).deliveryPending, true);
+  assert.equal(w.store.get(ACCT, first.id)._confirmedFire, 1);
+  assert.equal(w.store.saved(ACCT), false);
+  assert.equal(new ScheduleStore(w.accountsDir, { now: w.now }).get("second", other.id)._confirmedFire, 1);
+  assert.ok(lookup.mock.callCount() > 0);
+  available = true;
+  w.advance(1_000);
+  w.engine.tick();
+  assert.equal(w.store.get(ACCT, delayed.id)._confirmedFire, 1);
+  assert.equal(w.inboxEntries().length, 0);
+  assert.equal(w.deliveries.length, 0);
+  blocked.mock.restore();
+  w.engine.tick();
+  assert.ok(w.store.saved(ACCT));
+  const fresh = new ScheduleStore(w.accountsDir, { now: w.now });
+  assert.equal(fresh.get(ACCT, delayed.id)._confirmedFire, 1);
+  w.advance(59_000);
+  w.engine.tick();
+  assert.deepEqual(w.deliveries.map(item => [item.entry.accountId, item.fireNo]).sort(), [[ACCT, 2], ["second", 2]]);
+  w.advance(1_000);
+  w.engine.tick();
+  assert.equal(w.deliveries.length, 3);
+  assert.ok(w.deliveries.every(item => item.fireNo === 2));
+});
+
+test("recovered failure notices wait for their account's schedule save and publish once after retry", t => {
+  const w = makeWorld();
+  pendingBatch(w, ACCT, 2);
+  pendingBatch(w, "second", 2);
+  w.store.primeAll();
+  w.engine.host.lookupReceipt = () => ({ disposition: "failed", at: T0 });
+  const persist = w.store._persist.bind(w.store);
+  const blocked = t.mock.method(w.store, "_persist", id => id === ACCT ? false : persist(id));
+  const notified = [];
+  w.inbox.onTransition(change => notified.push(change.entry.accountId));
+  w.engine.tick();
+  w.engine.tick();
+  assert.deepEqual(notified, ["second", "second"]);
+  assert.equal(w.store.saved(ACCT), false);
+  blocked.mock.restore();
+  w.engine.tick();
+  w.engine.tick();
+  assert.deepEqual(notified, ["second", "second", ACCT, ACCT]);
+  assert.equal(w.deliveries.length, 0);
+  assert.equal(w.store.armedEntries(true, true).length, 0);
+});
+
 test("startup commits only surviving schedule alerts once per account and restores just those rooms", t => {
   const w = makeWorld();
   const history = writeHistory(w, ACCT, INBOX_PENDING_MAX + 30);
