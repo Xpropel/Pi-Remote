@@ -1027,6 +1027,91 @@ test("recurring pending run can be stopped or expire while its last queued promp
   }
 });
 
+for (const reason of ["canceled", "session_ended", "expired", "max_fires"]) {
+  test(`a delayed confirmation preserves ${reason} through timeout, an uncertain verdict and restart`, () => {
+    for (const order of ["receipt first", "timeout first", "restart", "unknown"]) {
+      const w = makeWorld(), room = w.addRoom("r");
+      const task = createEvery(w, room.id, 60_000, {
+        ...(reason === "expired" && { expireAt: T0 + 65_000 }),
+        ...(reason === "max_fires" && { maxFires: 1 }),
+      });
+      w.advance(60_000);
+      w.engine.tick();
+      w.deliveries[0].done({ ok: true, pending: true });
+      const cid = scheduleCid(task, 1);
+      const firedAt = w.now();
+      if (reason === "canceled") w.engine.cancel(ACCT, task.id);
+      if (reason === "session_ended") w.engine.retireRoom(room.id);
+      let engine = w.engine;
+      if (order === "unknown") {
+        w.advance(5000);
+        assert.equal(engine.noteRemoteUnknown(cid, w.now(), room), true);
+      }
+      w.setNow(firedAt + 600_001);
+      if (order !== "receipt first") {
+        engine.tick();
+        const waiting = w.store.listRoom(ACCT, room.id)[0];
+        assert.equal(waiting.deliveryUnknown, true);
+        assert.equal(waiting.retireReason, "delivery_failed");
+        assert.equal(w.inboxEntries().length, 1);
+        if (order === "restart") {
+          const store = new ScheduleStore(w.accountsDir, { now: w.now });
+          store.primeAll();
+          engine = new ScheduleEngine({ store, inbox: w.inbox, now: w.now });
+          engine.bindHost(w.engine.host);
+          engine.tick();
+        }
+      }
+      engine.noteRemoteDelivered(cid, w.now(), room);
+      engine.noteRemoteDelivered(cid, w.now(), room);
+      w.advance(60_000);
+      engine.tick();
+      const saved = new ScheduleStore(w.accountsDir, { now: w.now }).listRoom(ACCT, room.id)[0];
+      assert.equal(saved.state, "retired", order);
+      assert.equal(saved.retireReason, reason, order);
+      assert.equal(saved.lastDelivery, "delivered", order);
+      assert.equal(saved.deliveryUnknown, undefined);
+      assert.equal(saved.lastFiredAt, firedAt, order);
+      assert.equal(w.deliveries.length, 1);
+      const alerts = w.inboxEntries();
+      assert.equal(alerts.length, reason === "session_ended" ? 1 : 0, order);
+      if (alerts.length) assert.match(alerts[0].title, /session ended.*Pi received/i);
+    }
+  });
+}
+
+test("when a long pause spans expiry and confirmation, the earlier deadline determines the outcome", () => {
+  for (const untilExpiry of [599_999, 600_000, 600_001]) {
+    for (const tickFirst of [true, false]) {
+      const w = makeWorld(), room = w.addRoom("r");
+      const task = createEvery(w, room.id, 60_000, { expireAt: T0 + 60_000 + untilExpiry });
+      w.advance(60_000);
+      w.engine.tick();
+      w.deliveries[0].done({ ok: true, pending: true });
+      w.advance(650_000);
+      if (tickFirst) w.engine.tick();
+      w.engine.noteRemoteDelivered(scheduleCid(task, 1), w.now(), room);
+      assert.equal(task.retireReason, untilExpiry <= 600_000 ? "expired" : "confirmed_late");
+      assert.equal(w.deliveries.length, 1);
+    }
+  }
+});
+
+test("a receipt from before expiry cannot publish an armed timer after expiry", () => {
+  const w = makeWorld(), room = w.addRoom("r");
+  const task = createEvery(w, room.id, 60_000, { expireAt: T0 + 65_000 });
+  w.advance(60_000);
+  w.engine.tick();
+  w.deliveries[0].done({ ok: true, pending: true });
+  w.advance(6000);
+  w.engine.noteRemoteDelivered(scheduleCid(task, 1), w.now(), room, T0 + 64_999);
+  const saved = new ScheduleStore(w.accountsDir, { now: w.now }).listRoom(ACCT, room.id)[0];
+  assert.equal(saved.state, "retired");
+  assert.equal(saved.retireReason, "expired");
+  assert.equal(saved.lastDelivery, "delivered");
+  assert.equal(w.store.armedCount(ACCT), 0);
+});
+
 test("offline lifetime: missing bound hosts use the once grace and expiry, with no early cancellation", t => {
   const w = makeWorld();
   t.after(() => fs.rmSync(path.dirname(w.accountsDir), { recursive: true, force: true }));

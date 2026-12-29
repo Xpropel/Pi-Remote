@@ -77,15 +77,26 @@ function receiptTarget(entry) {
 
 // The relay timestamps receipts before persistence and replay batching.
 // Use that clock for the cutoff, and processing time for the next interval.
-/** @param {Entry} entry @param {number} at */
-function confirmationExpired(entry, at) {
-  return at - (entry.lastFiredAt ?? entry.stateAt) >= SCHEDULE_CONFIRM_MS;
+/** @param {Entry} entry */
+function confirmationDeadline(entry) {
+  return (entry.lastFiredAt ?? entry.stateAt) + SCHEDULE_CONFIRM_MS;
+}
+
+// The timer can stop independently of the last queued message. A failed
+// stop has no durable result to restore. If both automatic deadlines passed
+// while the relay slept, the first one wins, with expiry winning a tie.
+/** @param {Entry} entry @param {number} now */
+function previousStop(entry, now) {
+  if (entry._cancelPending) return;
+  const reason = entry.retireReason;
+  if (reason === "canceled" || reason === "session_ended" || reason === "expired" || reason === "max_fires") return reason;
+  if (entry.deliveryPending && now >= entry.expireAt && entry.expireAt <= confirmationDeadline(entry)) return "expired";
 }
 
 /** @param {Entry} entry @param {number} fireNo @param {number} observedAt */
 function lateVerdict(entry, fireNo, observedAt) {
   return entry._unconfirmedFire === fireNo || (entry.state === "armed" && entry.deliveryPending &&
-    entry.firedCount === fireNo && confirmationExpired(entry, observedAt));
+    entry.firedCount === fireNo && observedAt >= confirmationDeadline(entry));
 }
 
 // A whole batch has durable markers before the first call to the
@@ -270,7 +281,9 @@ class ScheduleEngine {
 
   /** @param {Entry} entry @param {number} now @param {unknown} errorText @param {number} [unconfirmedFire] @param {Maintenance | null} [batch] */
   _fail(entry, now, errorText, unconfirmedFire = 0, batch = null) {
+    const stopped = unconfirmedFire && entry.deliveryPending && previousStop(entry, now);
     markFailed(entry, errorText, unconfirmedFire);
+    if (stopped) entry.retireReason = stopped;
     this.store.update(entry, now, batch?.writes);
     const reason = unconfirmedFire ? "unconfirmed" : "delivery_failed";
     if (batch) batch.alerts.push([entry, reason]);
@@ -374,6 +387,7 @@ class ScheduleEngine {
   // Reconcile the count but never silently re-arm a stopped recurring timer.
   /** @param {Entry} entry @param {number} fireNo @param {boolean} canceled @param {number} now @param {number} observedAt */
   _settleLate(entry, fireNo, canceled, now, observedAt) {
+    const stopped = previousStop(entry, now);
     delete entry.deliveryPending;
     delete entry._unconfirmedFire;
     // A canceled command recovered without a queue acknowledgement
@@ -382,11 +396,13 @@ class ScheduleEngine {
     else {
       entry.firedCount = fireNo;
       entry._confirmedFire = fireNo;
-      entry.lastFiredAt = observedAt;
+      if (!stopped) entry.lastFiredAt = observedAt;
     }
     const final = entry.kind === "once" || (entry.maxFires && fireNo >= entry.maxFires);
-    this._retire(entry, canceled ? "canceled" : final ? "max_fires" : "confirmed_late", now);
-    if (this.inbox?.remove?.(entry.accountId, `sched:${entry.id}`, "resolved", now)) this.host?.flushInbox?.();
+    const resolved = stopped ?? (final ? "max_fires" : "confirmed_late");
+    this._retire(entry, canceled ? "canceled" : resolved, now);
+    if (entry.retireReason === "session_ended") this._restoreAlerts([entry], now);
+    else if (this.inbox?.remove?.(entry.accountId, `sched:${entry.id}`, "resolved", now)) this.host?.flushInbox?.();
     this._changed();
   }
 
@@ -482,6 +498,10 @@ class ScheduleEngine {
    * @param {Entry} entry @param {number} now */
   _resumeInterval(entry, now) {
     delete entry.deliveryPending;
+    if (entry.state === "armed" && now >= entry.expireAt) {
+      this._retire(entry, entry._canceledFire === entry.firedCount ? "canceled" : "expired", now);
+      return;
+    }
     if (entry.state === "armed" && entry.kind === "every" && entry.nextAt <= now) {
       entry.nextAt = followingRun(entry, now);
     }
@@ -587,8 +607,11 @@ class ScheduleEngine {
       }
       if (entry.deviceId && awaitingReceipt(entry) && !this.host.peekRoom?.(entry.roomId)) this.host.restoreRoom?.(entry);
       if (entry.deliveryPending) {
-        if (entry.state === "armed" && now >= entry.expireAt) this._retire(entry, "expired", now, batch.writes);
-        if (confirmationExpired(entry, now)) {
+        const deadline = confirmationDeadline(entry);
+        if (entry.state === "armed" && now >= entry.expireAt && entry.expireAt <= deadline) {
+          this._retire(entry, "expired", now, batch.writes);
+        }
+        if (now >= deadline) {
           // Never fire while a recovery read or buffered replay is outstanding.
           // An on-time receipt may already exist. Only the bounded startup
           // retry window or a pending batch may defer this timeout.

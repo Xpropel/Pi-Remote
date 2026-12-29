@@ -219,6 +219,10 @@ The following table describes an ordinary request without the lookup flag.
   During startup, an unreadable receipt keeps dispatch paused for up to ten minutes while the
   relay retries the read. If a timely receipt is recovered after an interval was missed, the
   next run is one interval after recovery. Missed runs never accumulate.
+  If the timer already stopped, an uncertain last delivery still reports `deliveryUnknown`.
+  A later confirmed delivery restores the original stop reason and the queued run time.
+  When expiry and the confirmation deadline both pass during a pause, the earlier deadline
+  determines why the timer stopped. Expiry wins a tie.
 - A verified personal backup restore changes each active schedule to `state:"held"` in the recovered
   copy. These records occupy their original slots but cannot fire, even after a later restart. Use
   `schedules.text` for explicit review, `schedules.cancel` to dismiss, or `schedules.create` with

@@ -327,7 +327,11 @@ function wireOf(entry) {
     if (entry._confirmedFire === entry.firedCount) wire.lastDelivery = "delivered";
     if (entry._canceledFire === entry.firedCount) wire.lastDelivery = "canceled";
   }
-  if (entry._unconfirmedFire) wire.deliveryUnknown = true;
+  // A stored stop reason is relevant again only once the verdict arrives.
+  if (entry._unconfirmedFire) {
+    wire.deliveryUnknown = true;
+    wire.retireReason = "delivery_failed";
+  }
   // A failed cancel is paused here, but the last durable version is still armed.
   // Keep the cancel action available until a retry commits the new state.
   if (entry._cancelPending) {
