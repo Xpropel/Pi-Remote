@@ -1,5 +1,5 @@
 import { emptyData, historyGrant, viewerHello } from "./personalFrames"
-import { expect, test, type Page, type WebSocketRoute } from "@playwright/test"
+import { expect, test, type Page, type Request, type Route, type WebSocketRoute } from "@playwright/test"
 
 const deviceId = "home"
 const active = "notes"
@@ -153,15 +153,34 @@ const relayId = "abc12345".repeat(4)
 
 // A successful HTTP check proves neither WebSocket support nor authentication.
 // Exercise both an unreachable primary and proxies that reject the upgrade.
-for (const scenario of [
+const failoverCases: { label: string; blocked: string[]; expireFirst?: boolean }[] = [
   { label: "a quick socket failure keeps a pending route probe and STT follows the authenticated relay", blocked: [] },
+  { label: "an expired probe retries the primary until the alternate address is verified", blocked: [], expireFirst: true },
   { label: "a primary that serves health checks but fails WebSockets yields to the slower working route", blocked: [primary] },
   { label: "two proxies that fail WebSockets cannot starve a third working route", blocked: proxies },
-]) {
+]
+for (const scenario of failoverCases) {
   test(scenario.label, async ({ page }) => {
     const attempts: string[] = []
     const speech: string[] = []
+    const failed = [...new Set([primary, ...scenario.blocked])]
+    if (scenario.expireFirst) failed.push(primary)
     const fallbackUrls = [other, ...scenario.blocked.filter(url => url !== primary), alternate]
+
+    // Wait for the socket to fail while the alternate check is in flight.
+    // A busy test host can otherwise turn a nominally short delay into a
+    // real timeout and legitimately cause a second attempt at the primary.
+    const start = Date.now()
+    await page.clock.install({ time: start })
+    await page.clock.pauseAt(start + 60_000)
+    const pending: Route[] = []
+    let completed = 0
+    let closed = 0
+    const finish = (request: Request) => {
+      if (request.method() === "GET" && /^http:\/\/127\.0\.0\.1:719[1-5]\/healthz$/.test(request.url())) completed++
+    }
+    page.on("requestfinished", finish)
+    page.on("requestfailed", finish)
     await page.setViewportSize({ width: 390, height: 844 })
     await page.addInitScript(({ primary, fallbackUrls, relayId }) => {
       localStorage.setItem("pi_remote_relay_active_url_v1", primary)
@@ -179,12 +198,16 @@ for (const scenario of [
         return route.fulfill({ headers, json: { configured: false, providers: [] } })
       }
       if (url.port === "7191" && !scenario.blocked.includes(primary)) return route.abort()
-      if (url.port === "7192") await new Promise(resolve => setTimeout(resolve, 150))
+      if (url.port === "7192" && url.pathname === "/healthz" && pending.length < failed.length) { pending.push(route); return }
       return route.fulfill({ headers, json: { ok: true, relayId: url.port === "7193" ? "f".repeat(32) : relayId } })
     })
-    await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:719[1-5]\//, ws => {
+    await page.routeWebSocket(/^ws:\/\/127\.0\.0\.1:719[1-5]\//, async ws => {
       attempts.push(ws.url())
-      if (ws.url() !== alternate) { void ws.close(); return }
+      if (ws.url() !== alternate) {
+        await ws.close()
+        closed++
+        return
+      }
       ws.onMessage(raw => {
         const frame = JSON.parse(String(raw))
         if (frame.type === "auth") ws.send(JSON.stringify({
@@ -193,13 +216,32 @@ for (const scenario of [
       })
     })
     await page.goto("/")
+    for (let i = 0; i < failed.length; i++) {
+      const probes = (i + 1) * (1 + fallbackUrls.length)
+      // Allow the initial lazy-loaded shell to finish mounting.
+      await expect.poll(async () => {
+        if (!i && !pending.length) await page.clock.runFor(100)
+        return pending.length
+      }).toBe(i + 1)
+      await expect.poll(() => closed).toBe(i + 1)
+      await expect.poll(() => completed).toBe(probes - 1)
+      // Finish on either side of the 700ms probe deadline, then run
+      // the connection backoff (1s, 2s, 4s) without waiting in real time.
+      const delay = scenario.expireFirst && i === 0 ? 800 : 150
+      await page.clock.fastForward(delay)
+      await pending[i].fulfill({ headers, json: { ok: true, relayId } })
+      await expect.poll(() => completed).toBe(probes)
+      await page.clock.fastForward(1000 * 2 ** i)
+    }
+    await expect.poll(() => attempts.at(-1)).toBe(alternate)
+    await page.clock.resume()
     await page.getByRole("button", { name: "Settings", exact: true }).click({ timeout: 15_000 })
     await page.getByRole("button", { name: "General", exact: true }).click()
     await expect.poll(() => speech.length).toBeGreaterThan(0)
     expect(speech.every(port => port === "7192")).toBe(true)
     expect(attempts[0]).toBe(primary)
     expect(attempts.at(-1)).toBe(alternate)
-    expect(attempts.slice(0, -1).sort()).toEqual([...new Set([primary, ...scenario.blocked])].sort())
+    expect(attempts.slice(0, -1).sort()).toEqual(failed.sort())
     expect(await page.evaluate(() => JSON.parse(localStorage.getItem("pi_remote_login_v2")!).url)).toBe(primary)
   })
 }
