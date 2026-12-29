@@ -55,6 +55,7 @@ const INBOX_TITLES = {
  * @typedef {{cleanup: boolean, items: {entry: Entry, row: Alert}[]}} Recovery
  * @typedef {{paused?: () => boolean, peekRoom?: (id: string) => Room | null | undefined,
  *   restoreRoom?: (entry: Entry) => Room | null | undefined,
+ *   replayPending?: (entry: Entry, cid: string) => boolean,
  *   lookupReceipt?: (entry: Entry, cid: string) => import("./receipts").Outcome | null | undefined,
  *   deliver: (room: Room, entry: Entry, fireNo: number, done: (outcome: Delivery) => void) => void,
  *   flushInbox?: () => void, onDirty?: () => void}} Host
@@ -72,6 +73,19 @@ const CREATION_UNKNOWN = "Creation unconfirmed. Check the schedule list before c
 /** @param {Entry} entry */
 function receiptTarget(entry) {
   return { id: entry.roomId, deviceId: entry.deviceId, accountId: entry.accountId };
+}
+
+// The relay timestamps receipts before persistence and replay batching.
+// Use that clock for the cutoff, and processing time for the next interval.
+/** @param {Entry} entry @param {number} at */
+function confirmationExpired(entry, at) {
+  return at - (entry.lastFiredAt ?? entry.stateAt) >= SCHEDULE_CONFIRM_MS;
+}
+
+/** @param {Entry} entry @param {number} fireNo @param {number} observedAt */
+function lateVerdict(entry, fireNo, observedAt) {
+  return entry._unconfirmedFire === fireNo || (entry.state === "armed" && entry.deliveryPending &&
+    entry.firedCount === fireNo && confirmationExpired(entry, observedAt));
 }
 
 // A whole batch has durable markers before the first call to the
@@ -358,8 +372,9 @@ class ScheduleEngine {
 
   // Only a precisely identified late verdict can resolve an uncertain run.
   // Reconcile the count but never silently re-arm a stopped recurring timer.
-  /** @param {Entry} entry @param {number} fireNo @param {boolean} canceled @param {number} now */
-  _settleLate(entry, fireNo, canceled, now) {
+  /** @param {Entry} entry @param {number} fireNo @param {boolean} canceled @param {number} now @param {number} observedAt */
+  _settleLate(entry, fireNo, canceled, now, observedAt) {
+    delete entry.deliveryPending;
     delete entry._unconfirmedFire;
     // A canceled command recovered without a queue acknowledgement
     // has a verdict but must not increment the accepted run count.
@@ -367,7 +382,7 @@ class ScheduleEngine {
     else {
       entry.firedCount = fireNo;
       entry._confirmedFire = fireNo;
-      entry.lastFiredAt = now;
+      entry.lastFiredAt = observedAt;
     }
     const final = entry.kind === "once" || (entry.maxFires && fireNo >= entry.maxFires);
     this._retire(entry, canceled ? "canceled" : final ? "max_fires" : "confirmed_late", now);
@@ -432,15 +447,15 @@ class ScheduleEngine {
   }
 
   /** Canceling an individual queued run is distinct from stopping a timer.
-   * Future intervals stay armed. Never turn a past confirmed run into a cancellation.
-   * @param {unknown} cid @param {number} [now] @param {Target | null} [sourceRoom] */
-  noteRemoteCanceled(cid, now = this._now(), sourceRoom = null) {
+   * An on-time cancellation keeps future intervals armed. Never undo a confirmed run.
+   * @param {unknown} cid @param {number} [now] @param {Target | null} [sourceRoom] @param {number} [observedAt] */
+  noteRemoteCanceled(cid, now = this._now(), sourceRoom = null, observedAt = now) {
     const parsed = parseScheduleCid(cid);
     if (!parsed) return false;
     const entry = this.store.findById(parsed.scheduleId, sourceRoom);
     if (!entry) return false;
-    if (entry._unconfirmedFire === parsed.fireNo) {
-      this._settleLate(entry, parsed.fireNo, true, now);
+    if (lateVerdict(entry, parsed.fireNo, observedAt)) {
+      this._settleLate(entry, parsed.fireNo, true, now, observedAt);
       return true;
     }
     const firing = sentRun(entry);
@@ -475,14 +490,14 @@ class ScheduleEngine {
   }
 
   /** The extension may confirm injection before the prompt command returns.
-   * @param {unknown} cid @param {number} [now] @param {Target | null} [sourceRoom] */
-  noteRemoteDelivered(cid, now = this._now(), sourceRoom = null) {
+   * @param {unknown} cid @param {number} [now] @param {Target | null} [sourceRoom] @param {number} [observedAt] */
+  noteRemoteDelivered(cid, now = this._now(), sourceRoom = null, observedAt = now) {
     const parsed = parseScheduleCid(cid);
     if (!parsed) return;
     const entry = this.store.findById(parsed.scheduleId, sourceRoom);
     if (!entry) return;
-    if (entry._unconfirmedFire === parsed.fireNo) {
-      this._settleLate(entry, parsed.fireNo, false, now);
+    if (lateVerdict(entry, parsed.fireNo, observedAt)) {
+      this._settleLate(entry, parsed.fireNo, false, now, observedAt);
       return;
     }
     // A real injection is stronger than a pending command reply. Commit now:
@@ -521,8 +536,8 @@ class ScheduleEngine {
       this.noteRemoteUnknown(cid, now, target);
       return;
     }
-    if (receipt.disposition === "delivered") this.noteRemoteDelivered(cid, now, target);
-    else if (receipt.disposition === "canceled") this.noteRemoteCanceled(cid, now, target);
+    if (receipt.disposition === "delivered") this.noteRemoteDelivered(cid, now, target, receipt.at);
+    else if (receipt.disposition === "canceled") this.noteRemoteCanceled(cid, now, target, receipt.at);
     else this.noteRemoteFailed(cid, "Message was not injected", now, target);
   }
 
@@ -573,7 +588,12 @@ class ScheduleEngine {
       if (entry.deviceId && awaitingReceipt(entry) && !this.host.peekRoom?.(entry.roomId)) this.host.restoreRoom?.(entry);
       if (entry.deliveryPending) {
         if (entry.state === "armed" && now >= entry.expireAt) this._retire(entry, "expired", now, batch.writes);
-        if (now - (entry.lastFiredAt ?? entry.stateAt) >= SCHEDULE_CONFIRM_MS) {
+        if (confirmationExpired(entry, now)) {
+          // Never fire while a recovery read or buffered replay is outstanding.
+          // An on-time receipt may already exist. Only the bounded startup
+          // retry window or a pending batch may defer this timeout.
+          if (entry.state === "armed" && (entry._checkReceiptUntil ||
+              this.host.replayPending?.(entry, scheduleCid(entry, entry.firedCount)))) continue;
           this._fail(entry, now, UNCONFIRMED, entry.firedCount, batch);
         }
         continue;

@@ -905,6 +905,93 @@ test("recurring pending run blocks overlap through restart and resumes from a la
   assert.equal(w.deliveries.length,3);
 });
 
+for (const verdict of ["delivered", "canceled"]) {
+  for (const elapsed of [599_999, 600_000, 600_001]) {
+    test(`recurring ${verdict} at ${elapsed}ms has the same outcome before a tick, after a tick and after recovery`, () => {
+      const timely = elapsed < 600_000;
+      for (const order of ["receipt first", "tick first", "restart", "retry read"]) {
+        const w = makeWorld();
+        const room = w.addRoom("r");
+        const task = createEvery(w, room.id, 60_000);
+        const cid = scheduleCid(task, 1);
+        w.advance(60_000);
+        w.engine.tick();
+        w.deliveries[0].done({ ok: true, pending: true });
+        w.advance(elapsed);
+        const at = w.now();
+        let engine = w.engine;
+        if (order === "restart" || order === "retry read") {
+          w.setNow(task.lastFiredAt + 650_000);
+          const store = new ScheduleStore(w.accountsDir, { now: w.now });
+          store.primeAll();
+          engine = new ScheduleEngine({ store, inbox: w.inbox, now: w.now });
+          let readable = order === "restart";
+          engine.bindHost({
+            ...w.engine.host,
+            lookupReceipt(entry, requested) {
+              assert.equal(requested, cid);
+              return readable ? { disposition: verdict, at } : undefined;
+            },
+          });
+          if (!readable) {
+            engine.tick();
+            assert.equal(w.deliveries.length, 1);
+            w.advance(1000);
+            readable = true;
+          }
+        } else {
+          if (order === "tick first") engine.tick();
+          if (verdict === "delivered") engine.noteRemoteDelivered(cid, at, room);
+          else assert.ok(engine.noteRemoteCanceled(cid, at, room));
+        }
+        engine.tick();
+        assert.equal(w.deliveries.length, 1, order);
+        assert.equal(w.inboxEntries().length, 0, order);
+        const saved = new ScheduleStore(w.accountsDir, { now: w.now }).listRoom(ACCT, room.id)[0];
+        assert.equal(saved.state, timely ? "armed" : "retired", order);
+        assert.equal(saved.retireReason, timely ? undefined : verdict === "delivered" ? "confirmed_late" : "canceled", order);
+        assert.equal(saved.lastDelivery, verdict, order);
+        assert.equal(saved.firedCount, 1, order);
+        assert.equal(saved.deliveryPending, undefined, order);
+        if (timely) assert.equal(saved.nextAt, w.now() + 60_000, order);
+        w.advance(60_000);
+        engine.noteRemoteDelivered(cid, w.now(), room);
+        engine.tick();
+        assert.equal(w.deliveries.length, timely ? 2 : 1, order);
+      }
+    });
+  }
+}
+
+test("an unreadable receipt pauses a restored interval only for the bounded recovery window", () => {
+  const w = makeWorld();
+  const room = w.addRoom("r");
+  const task = createEvery(w, room.id, 60_000);
+  w.advance(60_000);
+  w.engine.tick();
+  w.deliveries[0].done({ ok: true, pending: true });
+  w.advance(650_000);
+  const store = new ScheduleStore(w.accountsDir, { now: w.now });
+  store.primeAll();
+  const engine = new ScheduleEngine({ store, inbox: w.inbox, now: w.now });
+  engine.bindHost({ ...w.engine.host, lookupReceipt: () => undefined });
+  engine.tick();
+  w.advance(599_999);
+  engine.tick();
+  assert.equal(store.get(ACCT, task.id).deliveryPending, true);
+  assert.equal(w.inboxEntries().length, 0);
+  w.advance(1);
+  engine.tick();
+  assert.equal(store.listRoom(ACCT, room.id)[0].deliveryUnknown, true);
+  assert.equal(w.inboxEntries().length, 1);
+  engine.noteRemoteDelivered(scheduleCid(task, 1), w.now(), room);
+  assert.equal(store.get(ACCT, task.id).retireReason, "confirmed_late");
+  assert.equal(w.inboxEntries().length, 0);
+  w.advance(60_000);
+  engine.tick();
+  assert.equal(w.deliveries.length, 1);
+});
+
 test("recurring pending run stops on timeout with no automatic restart after a late injection", () => {
   const w=makeWorld(),room=w.addRoom("r");
   const task=createEvery(w,"r",60000);

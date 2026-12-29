@@ -776,8 +776,9 @@ function observeRoomTurnEvent(room, event, now = Date.now()) {
   if ((type === "remote_message_failed" || type === "remote_message_delivered" || type === "remote_message_canceled" ||
        type === "remote_message_unknown") && typeof event.cid === "string" && room._scheduleRef) {
     try {
-      if (type === "remote_message_delivered") room._scheduleRef.engine.noteRemoteDelivered(event.cid, now, room);
-      else if (type === "remote_message_canceled") room._scheduleRef.engine.noteRemoteCanceled(event.cid, now, room);
+      // local.js replaces the device timestamp at receipt, before any disk or replay batch delay.
+      if (type === "remote_message_delivered") room._scheduleRef.engine.noteRemoteDelivered(event.cid, now, room, event.at);
+      else if (type === "remote_message_canceled") room._scheduleRef.engine.noteRemoteCanceled(event.cid, now, room, event.at);
       else if (type === "remote_message_unknown") room._scheduleRef.engine.noteRemoteUnknown(event.cid, now, room);
       else room._scheduleRef.engine.noteRemoteFailed(event.cid, typeof event.error === "string" ? event.error : "", now, room);
     } catch {}
@@ -1331,10 +1332,12 @@ class Rooms {
   bindSchedule(engine) {
     this.schedule = engine || null;
     if (!this.schedule) return;
+    const replayPending = (entry, cid) => this.peek(entry.roomId)?.replays?.events.has(cid) === true;
     this.schedule.bindHost({
       paused: () => this.cleanup?.unavailable === true,
+      replayPending,
       lookupReceipt: (entry, cid) => {
-        if (this.peek(entry.roomId)?.replays?.events.has(cid)) return undefined;
+        if (replayPending(entry, cid)) return undefined;
         if (!this.receipts || !entry.deviceId) return null;
         const { accountId, deviceId, roomId, createdAt } = entry;
         return this.receipts.lookup({ accountId, deviceId, roomId, createdAt }, cid);

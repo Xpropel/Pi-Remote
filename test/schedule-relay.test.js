@@ -963,6 +963,59 @@ for (const verdict of ["delivered", "canceled", "failed", "wrong device", "anoth
   });
 }
 
+test("recurring recovery honors saved relay times across two restarts without dispatching missed intervals", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const dir = tmpDir();
+  const options = { dataDir: dir, scheduleTickMs: 60_000 };
+  let relay = await boot(options);
+  t.after(async () => { await relay.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const host = await reconnectScheduleHost(relay, "before-crash");
+  const { v } = await viewer(relay, CAPS);
+  t.after(() => { host.close(); v.close(); });
+  const room = relay.rooms.peek(R1);
+  const tasks = [599_999, 600_000, 600_001].map(elapsed => {
+    const { entry } = relay.schedule.create(room.accountId, {
+      roomId: R1, text: "Heartbeat", kind: "every", intervalMs: 60_000, segment: "steer",
+    });
+    return { elapsed, id: entry.id };
+  });
+  now += 60_000;
+  relay.schedule.tick();
+  for (const { id } of tasks) {
+    const cmd = await host.type("command", f => f.args?.cid === id + "_1");
+    host.send({ type: "command_result", room: R1, id: cmd.id, ok: true, data: { disposition: "queued" } });
+  }
+  await v.schedules(f => f.schedules.filter(row => row.deliveryPending).length === tasks.length);
+  // Simulate a crash after saving the receipts, before updating the schedule table.
+  const queuedAt = now;
+  for (const { elapsed, id } of tasks) {
+    now = queuedAt + elapsed;
+    relay.rooms.rememberFinal(room, id + "_1", "delivered", now);
+  }
+  host.close();
+  v.close();
+  now = queuedAt + 650_000;
+  for (let restart = 0; restart < 2; restart++) {
+    await relay.close();
+    relay = await boot(options);
+    const rows = relay.schedule.store.listRoom(room.accountId, R1);
+    for (const { id, elapsed } of tasks) {
+      const row = rows.find(item => item.id === id);
+      assert.equal(row.lastDelivery, "delivered");
+      assert.equal(row.firedCount, 1);
+      if (elapsed < 600_000) {
+        assert.equal(row.state, "armed");
+        assert.equal(row.nextAt, now + 60_000);
+      } else {
+        assert.equal(row.retireReason, "confirmed_late");
+        assert.equal(row.lastFiredAt, queuedAt + elapsed);
+      }
+    }
+    assert.equal(relay.inbox.snapshot().length, 0);
+  }
+});
+
 test("receipt recovery: disk failure withholds host acknowledgement until a successful write or replay", async t => {
   const relay = await boot({ scheduleTickMs: 60000 });
   const dir = relay.cfg.dataDir;
@@ -1035,7 +1088,43 @@ async function replayRoom(t) {
   const file = receipts._file(room.accountId, room.deviceId, room.id);
   const events = () => v.frames.filter(f => f.type === "room_event" && f.event?.type.startsWith("remote_message")).map(f => f.event);
   const replies = () => host.frames.filter(f => f.type === "message_receipt").map(f => f.cid);
-  return { room, receipts, file, host, v, events, replies, replay };
+  return { relay, room, receipts, file, host, v, events, replies, replay };
+}
+
+for (const elapsed of [599_999, 600_000]) {
+  test(`recurring replay received at ${elapsed}ms keeps the relay timestamp across a tick before the batch flush`, async t => {
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    const { relay, room, host, v, replay } = await replayRoom(t);
+    const ack = await query(v, { op: "schedules.create", roomId: R1, text: "Heartbeat", kind: "every", intervalMs: 60_000, segment: "steer" });
+    assert.equal(ack.ok, true);
+    const id = ack.data.id;
+    const cid = id + "_1";
+    now += 60_000;
+    relay.schedule.tick();
+    const cmd = await host.type("command", f => f.args?.cid === cid);
+    host.send({ type: "command_result", room: R1, id: cmd.id, ok: true, data: { disposition: "queued" } });
+    await v.schedules(f => f.schedules.some(e => e.id === id && e.deliveryPending));
+
+    // The socket accepted a receipt, but it has not flushed the replay batch yet.
+    now += elapsed;
+    const receivedAt = now;
+    let queuedAt;
+    room.local.once("message", () => {
+      queuedAt = room.replays?.events.get(cid)?.at;
+      now += 20;
+      relay.schedule.tick();
+    });
+    replay(cid);
+    await host.type("message_receipt", f => f.cid === cid);
+    assert.equal(queuedAt, receivedAt);
+    assert.equal(room.finalFrames.get(cid).at, receivedAt, "the extension's own timestamp is ignored");
+    const row = relay.schedule.store.listRoom(room.accountId, R1).find(item => item.id === id);
+    assert.equal(row.lastDelivery, "delivered");
+    assert.equal(row.retireReason, elapsed < 600_000 ? undefined : "confirmed_late");
+    if (elapsed < 600_000) assert.equal(row.nextAt, now + 60_000);
+    assert.equal(relay.inbox.snapshot().some(item => item.key === "sched:" + id), false);
+  });
 }
 
 test("recovery persists each burst before live traffic, excludes invalid metadata and suppresses repeated alerts", async t => {

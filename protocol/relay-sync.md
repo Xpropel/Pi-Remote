@@ -212,9 +212,13 @@ The following table describes an ordinary request without the lookup flag.
   any prompt is forwarded. New schedules for rooms without a device ID use the roster's
   “Unregistered device” identity. Earlier records with no device binding retain room-only matching.
 - A periodic prompt with `deliveryPending` pauses the next dispatch until the previous run is
-  injected or canceled in the host queue. If it missed an interval, its next deadline is one
-  interval after the verdict. After ten minutes without a verdict, the timer stops and reports
-  `deliveryUnknown`. Late confirmation can correct its outcome without restarting the timer.
+  injected or canceled in the host queue. A receipt must reach the relay before
+  `lastFiredAt + 600000` (milliseconds). The cutoff uses the relay's receipt time even when a
+  batch flush or restart delays processing. A receipt at or after the cutoff can correct the
+  outcome but cannot restart the timer. A missing verdict stops the timer with `deliveryUnknown`.
+  During startup, an unreadable receipt keeps dispatch paused for up to ten minutes while the
+  relay retries the read. If a timely receipt is recovered after an interval was missed, the
+  next run is one interval after recovery. Missed runs never accumulate.
 - A verified personal backup restore changes each active schedule to `state:"held"` in the recovered
   copy. These records occupy their original slots but cannot fire, even after a later restart. Use
   `schedules.text` for explicit review, `schedules.cancel` to dismiss, or `schedules.create` with

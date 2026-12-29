@@ -305,7 +305,9 @@ for (const route of ["acknowledgement", "reconnect", "late receipt"]) {
     const w = makeWorld();
     const room = w.addRoom("clock", route !== "reconnect");
     const end = 8640000000000000;
-    const intervalMs = (end - 2 - T0) / (route === "late receipt" ? 2 : 1);
+    // Miss the second tick by 1 ms while still inside the confirmation window.
+    if (route === "late receipt") w.setNow(end - 2 - 120_000);
+    const intervalMs = route === "late receipt" ? 60_000 : end - 2 - T0;
     const timer = w.engine.create(ACCT, { roomId: "clock", text: "last tick", segment: "steer",
       kind: "every", intervalMs, expireAt: end }).entry;
     w.setNow(timer.nextAt);
