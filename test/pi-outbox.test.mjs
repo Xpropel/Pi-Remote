@@ -652,6 +652,52 @@ test("a legacy queue upgrade preserves foreign rows and never automatically repl
     JSON.stringify({ v: 1, rooms: { same: [{ ...rows[0], mode: "bad" }] } })]) assert.equal(completeOutbox(bad), null)
 })
 
+test("a burst of peer queue changes needs one outstanding read and a final check, even during the second read", async () => {
+  const { queueRefresh } = await import("../ui/src/relay/outboxDatabase.ts")
+  const reads = []
+  const queue = queueRefresh(() => new Promise(resolve => reads.push(resolve)))
+  const done = queue.refresh()
+  for (let n = 0; n < 60; n++) void queue.refresh()
+  assert.equal(reads.length, 1)
+  reads[0]()
+  await Promise.resolve()
+  assert.equal(reads.length, 2)
+  void queue.refresh()
+  reads[1]()
+  await Promise.resolve()
+  assert.equal(reads.length, 3)
+  void queue.refresh()
+  queue.close()
+  reads[2]()
+  await done
+  await queue.refresh()
+  assert.equal(reads.length, 3, "a retired observer cannot reopen the login queue")
+})
+
+test("an old database open or close event cannot displace the current queue handle", async () => {
+  const { outboxConnection } = await import("../ui/src/relay/outboxDatabase.ts")
+  const queue = outboxConnection()
+  const make = () => ({ closed: 0, close() { this.closed++ } })
+  const first = make(), second = make(), late = make()
+  const scope = queue.generation
+  queue.keep(first, scope)
+  queue.keep(late, scope)
+  assert.equal(queue.database, first)
+  first.onversionchange()
+  assert.equal(first.closed, 1)
+  assert.equal(queue.database, undefined)
+  queue.keep(late, scope)
+  assert.equal(queue.database, undefined)
+  queue.keep(second, queue.generation)
+  first.onclose()
+  assert.equal(queue.database, second)
+  assert.equal(second.closed, 0)
+  queue.close()
+  queue.close()
+  assert.equal(second.closed, 1)
+  assert.equal(late.closed, 0, "the transaction owning a private connection closes it")
+})
+
 test("a locally delayed handoff can only settle the original claim, without resurrecting a final receipt", async () => {
   const { pendingSettlements } = await import("../ui/src/relay/outboxDatabase.ts")
   const { reconcileOutbox } = await import("../ui/src/pi/model/outbox.ts")

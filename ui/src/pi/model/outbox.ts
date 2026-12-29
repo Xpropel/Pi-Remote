@@ -483,6 +483,11 @@ export function parseOutbox(raw: string | null | undefined): OutboxState {
   } catch {
     return EMPTY_OUTBOX
   }
+  return parseOutboxData(data)
+}
+
+/** Validate decoded data once for both tolerant display and strict storage reads. */
+export function parseOutboxData(data: unknown): OutboxState {
   if (!isRecord(data) || data.v !== 1 || !isRecord(data.rooms)) return EMPTY_OUTBOX
   const cids = new Set<string>()
   const keys = new Set<string>()

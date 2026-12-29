@@ -290,6 +290,68 @@ test("a deferred shared draft cannot follow the editor into another room", async
   expect(probe.requests).toEqual([])
 })
 
+test("peer refreshes stay read-only and an upgrade or pagehide releases the shared queue connection", async ({ page, context }) => {
+  await context.addInitScript(() => {
+    const counts = { opens: 0, reads: 0, writes: 0 }
+    Reflect.set(window, "queueCounts", counts)
+    const open = IDBFactory.prototype.open
+    IDBFactory.prototype.open = function (...args: Parameters<typeof open>) {
+      if (args[0] === "pi-remote:outbox" && args[1] === 2) counts.opens++
+      return open.apply(this, args)
+    }
+    const transaction = IDBDatabase.prototype.transaction
+    IDBDatabase.prototype.transaction = function (...args: Parameters<typeof transaction>) {
+      const tx = transaction.apply(this, args)
+      if (this.name === "pi-remote:outbox" && args[1] === "readonly") counts.reads++
+      if (this.name === "pi-remote:outbox" && args[1] === "readwrite") counts.writes++
+      return tx
+    }
+  })
+  const counts = () => page.evaluate(() => Reflect.get(window, "queueCounts") as { opens: number; reads: number; writes: number })
+  const sent = await open(context, page)
+  await context.setOffline(true)
+  const enqueue = async (text: string) => {
+    await box(page).fill(text)
+    await box(page).press("Enter")
+    await expect(box(page)).toHaveValue("")
+  }
+  await enqueue("First")
+  const before = await counts()
+  await page.evaluate(() => {
+    for (let i = 0; i < 20; i++) dispatchEvent(new StorageEvent("storage", { key: "pi_remote_outbox_changed_v2" }))
+  })
+  await expect.poll(async () => (await counts()).reads).toBeGreaterThan(before.reads)
+  await enqueue("Second")
+  const refreshed = await counts()
+  expect(refreshed.opens).toBe(before.opens)
+  expect(refreshed.reads - before.reads).toBeLessThanOrEqual(2)
+  expect(refreshed.writes).toBe(before.writes + 1)
+  // A different page can request an upgrade. Abort it here to check
+  // that the next write reopens the same version with both rows intact.
+  const outcome = await page.evaluate(() => new Promise<string>((resolve, reject) => {
+    const request = indexedDB.open("pi-remote:outbox", 3)
+    request.onblocked = () => reject(new Error("Queue blocked an upgrade"))
+    request.onupgradeneeded = () => request.transaction!.abort()
+    request.onerror = () => resolve(request.error!.name)
+    request.onsuccess = () => { request.result.close(); reject(new Error("Unexpected upgrade")) }
+  }))
+  expect(outcome).toBe("AbortError")
+  await enqueue("Third")
+  const reopened = await counts()
+  expect(reopened.opens).toBe(refreshed.opens + 1)
+  await page.evaluate(() => {
+    dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }))
+    dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }))
+  })
+  await expect.poll(async () => (await counts()).opens).toBeGreaterThan(reopened.opens)
+  const messages = ["First", "Second", "Third"]
+  await expect.poll(() => saved(page)).toEqual(messages)
+  expect(sent).toEqual([])
+  await context.setOffline(false)
+  await expect.poll(() => saved(page)).toEqual([])
+  expect(sent.map(item => item.text)).toEqual(messages)
+})
+
 test("a successful write request followed by a transaction abort leaves the input untouched", async ({ page, context }) => {
   const sent = await open(context, page)
   await context.setOffline(true)
