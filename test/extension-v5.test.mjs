@@ -2082,6 +2082,148 @@ test("losing status throughout an interrupt keeps the selected item for the next
   } finally { quiet(bridge); }
 });
 
+for (const failure of ["model changed", "throw", "reject"]) {
+  test(`Send now releases later prompts when Pi settled but the selected prompt failed (${failure})`, async () => {
+    const { bridge, delivered, sent, setIdle } = wiredBusy();
+    const gate = Promise.withResolvers();
+    const rejected = Promise.withResolvers();
+    try {
+      const choice = { model: { provider: "fixture", modelId: "m" } };
+      bridge.ctx.model.provider = "fixture";
+      await bridge.cmdSendLike("follow_up", { message: "first", cid: "first" });
+      const { queueId } = await bridge.cmdSendLike("steer", { message: "selected", cid: "selected", expectedSelection: choice });
+      await bridge.cmdSendLike("steer", { message: "last", cid: "last" });
+      const send = bridge.pi.sendUserMessage;
+      let attempts = 0;
+      bridge.pi.sendUserMessage = (content, options) => {
+        if (content !== "selected") return send(content, options);
+        attempts++;
+        if (failure === "reject") return rejected.promise;
+        throw new Error("Pi declined this prompt");
+      };
+      bridge.ctx.abort = () => gate.promise;
+      const sending = bridge.cmdQueueSend({ id: queueId });
+      setIdle(true);
+      bridge.forward({ type: "agent_settled", aborted: true });
+      if (failure === "model changed") bridge.ctx.model.id = "other";
+      assert.equal(delivered.length, 0);
+      gate.resolve();
+      if (failure === "reject") {
+        assert.equal((await sending).item.status, "injected");
+        assert.equal(delivered.length, 0, "wait until Pi actually rejects the prompt");
+        rejected.reject(new Error("Pi declined this prompt"));
+        await new Promise(resolve => setImmediate(resolve));
+      } else {
+        await assert.rejects(sending, { code: failure === "throw" ? "internal" : "not_ready" });
+      }
+      assert.deepEqual(events(sent, "remote_message_failed").map(row => row.cid), ["selected"]);
+      assert.deepEqual(delivered.map(row => row.content), ["first", "last"]);
+      assert.deepEqual(lastQueue(sent).items.map(row => row.status), ["injected", "failed", "injected"]);
+      bridge.forward({ type: "agent_settled" });
+      assert.equal(delivered.length, 2);
+      assert.equal(attempts, failure === "model changed" ? 0 : 1);
+    } finally { gate.resolve(); rejected.resolve(); quiet(bridge); }
+  });
+}
+
+for (const state of ["no settlement", "busy again", "settled and idle"]) {
+  test(`a rejected Send now interrupt preserves edit versions and queue order (${state})`, async () => {
+    const { bridge, delivered, sent, setIdle } = wiredBusy();
+    const gate = Promise.withResolvers();
+    try {
+      await bridge.cmdSendLike("follow_up", { message: "first", cid: "first" });
+      const { queueId } = await bridge.cmdSendLike("follow_up", { message: "second", cid: "second" });
+      await bridge.cmdSendLike("steer", { message: "last", cid: "last" });
+      bridge.ctx.abort = () => gate.promise;
+      const sending = bridge.cmdQueueSend({ id: queueId });
+      const baseHash = bridge.cmdQueueGet({ id: queueId }).item.textHash;
+      bridge.cmdQueueEdit({ id: queueId, baseHash, text: "edited" });
+      assert.throws(() => bridge.cmdQueueEdit({ id: queueId, baseHash, text: "stale" }), { code: "queue_conflict" });
+      setIdle(true);
+      if (state !== "no settlement") bridge.forward({ type: "agent_settled" });
+      if (state === "busy again") setIdle(false);
+      assert.equal(delivered.length, 0);
+      gate.reject(new Error("Pi already stopped"));
+      if (state === "settled and idle") {
+        const reply = await sending;
+        assert.equal(reply.item.text, "edited");
+        assert.equal(reply.item.status, "injected");
+      } else {
+        await assert.rejects(sending, /Pi already stopped/);
+        assert.equal(delivered.length, 0);
+      }
+      setIdle(true);
+      bridge.forward({ type: "agent_settled" });
+      assert.deepEqual(delivered.map(row => row.content), ["first", "edited", "last"]);
+      assert.deepEqual(delivered.map(row => row.opts.deliverAs), ["followUp", "followUp", "steer"]);
+      assert.equal(events(sent, "remote_message_delivered").length, 0);
+      assert.equal(events(sent, "remote_message_failed").length, 0);
+    } finally { gate.resolve(); quiet(bridge); }
+  });
+}
+
+test("a new steer cannot pass the pending queue while Send now holds an idle settlement", async () => {
+  const { bridge, delivered, setIdle } = wiredBusy();
+  const gate = Promise.withResolvers();
+  try {
+    const { queueId } = await bridge.cmdSendLike("steer", { message: "withdraw", cid: "withdraw" });
+    await bridge.cmdSendLike("follow_up", { message: "first", cid: "first" });
+    bridge.ctx.abort = () => gate.promise;
+    const sending = bridge.cmdQueueSend({ id: queueId });
+    setIdle(true);
+    bridge.forward({ type: "agent_settled", aborted: true });
+    bridge.cmdQueueCancel({ id: queueId });
+    const fresh = await bridge.cmdSendLike("steer", { message: "second", cid: "second" });
+    assert.equal(fresh.disposition, "queued");
+    assert.equal(delivered.length, 0);
+    gate.reject(new Error("Pi already stopped"));
+    assert.equal((await sending).canceled, true);
+    assert.deepEqual(delivered.map(row => row.content), ["first", "second"]);
+  } finally { gate.resolve(); quiet(bridge); }
+});
+
+test("Stop supersedes Send now even when Pi settled before the interrupt failed", async () => {
+  const { bridge, delivered, sent, setIdle } = wiredBusy();
+  const gate = Promise.withResolvers();
+  try {
+    const { queueId } = await bridge.cmdSendLike("steer", { message: "selected", cid: "selected" });
+    await bridge.cmdSendLike("follow_up", { message: "later", cid: "later" });
+    bridge.ctx.abort = () => gate.promise;
+    const sending = bridge.cmdQueueSend({ id: queueId });
+    setIdle(true);
+    bridge.forward({ type: "agent_settled", aborted: true });
+    bridge.ctx.abort = () => {};
+    await bridge.cmdAbort();
+    gate.reject(new Error("Pi already stopped"));
+    await assert.rejects(sending, { code: "aborted", message: /Stopped; pending message was not delivered/ });
+    bridge.forward({ type: "agent_settled" });
+    assert.equal(delivered.length, 0);
+    assert.deepEqual(events(sent, "remote_message_failed").map(row => [row.cid, row.code]),
+      [["selected", "aborted"], ["later", "aborted"]]);
+  } finally { gate.resolve(); quiet(bridge); }
+});
+
+test("a held settlement cannot revive a timed-out Send now on late abort completion", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { bridge, delivered, setIdle } = wiredBusy();
+  const gate = Promise.withResolvers();
+  try {
+    const { queueId } = await bridge.cmdSendLike("steer", { message: "pending", cid: "pending" });
+    bridge.ctx.abort = () => gate.promise;
+    const sending = assert.rejects(bridge.cmdQueueSend({ id: queueId }), { code: "busy" });
+    setIdle(true);
+    bridge.forward({ type: "agent_settled", aborted: true });
+    t.mock.timers.tick(10_000);
+    await sending;
+    gate.resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(delivered.length, 0);
+    assert.equal(bridge.findRemoteQueueItem(queueId).status, "pending");
+    bridge.forward({ type: "agent_settled" });
+    assert.deepEqual(delivered.map(row => row.content), ["pending"]);
+  } finally { gate.resolve(); quiet(bridge); }
+});
+
 test("canceling send-now does not strand a same-room follow-up when Pi settles before abort returns", async () => {
   const { bridge, delivered, sent, setIdle } = wiredBusy();
   const gate = Promise.withResolvers();

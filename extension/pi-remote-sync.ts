@@ -215,6 +215,10 @@ const PROTOCOL = {
       "message": "Queue timed out; command was not executed",
       "retryable": true
     },
+    "aborted": {
+      "message": "This pending message has been canceled",
+      "retryable": false
+    },
     "queue_locked": {
       "message": "This message has already been injected into pi and cannot be edited or canceled",
       "retryable": false
@@ -11732,6 +11736,7 @@ export function bridgeDeliverText(bridge: any, text: string, behavior: string, i
         if (watch) bridge.failRemote(watch.text, String(e?.message || e), null, cid, remoteErrorCode(e));
         // Expanded injections have no pending echo bubble, so failures can only be logged; sync errors still become command_result via the throw below.
         else if (expand) log("Expanded command injection failed:", remoteErrorCode(e));
+        if (queueId) resumeInterruptedQueue(bridge, queueId);
       });
     }
     return dispatch;
@@ -12158,6 +12163,21 @@ function interruptIdle(bridge: any): boolean | undefined {
   return undefined;
 }
 
+// Remember only the boundary held back by this Send now. A delayed
+// rejection must never release a newer turn or another session's queue.
+const queueInterrupts = new WeakMap<object, { id: string; room: string; session: number; settled: boolean }>();
+
+function resumeInterruptedQueue(bridge: any, id: string) {
+  const wait = queueInterrupts.get(bridge);
+  if (!wait || wait.id !== id) return;
+  queueInterrupts.delete(bridge);
+  if (wait.settled && wait.room === bridge.roomId && wait.session === bridge.sessionRevision &&
+      !bridge.pendingStop && !bridge.remoteQueueInterrupting && !bridge.closing && !bridge.shareBlocked &&
+      checkSessionBinding(bridge) && interruptIdle(bridge)) {
+    bridge.flushRemoteQueue("idle");
+  }
+}
+
 /** queue_send: user explicitly clicked "Send now" — abort the current run first, then send this message as a new prompt.
  *  pi's steer only inserts after the current assistant turn's tools finish and does not interrupt running tools;
  *  truly immediate sending must abort and wait until idle. */
@@ -12182,6 +12202,8 @@ export async function bridgeCmdQueueSend(bridge: any, args: any) {
     let retire!: () => void;
     const retired = new Promise<void>(resolve => { retire = resolve; });
     bridge.retireQueueInterrupt = retire;
+    queueInterrupts.set(bridge, { id, room: bridge.roomId, session: bridge.sessionRevision, settled: false });
+    let rejection: { error: unknown } | undefined;
     // One elapsed-time budget covers both the host's response and the
     // subsequent idle transition. Never inject from a late resolution.
     const deadline = performance.now() + INTERRUPT_WAIT_MS;
@@ -12200,23 +12222,21 @@ export async function bridgeCmdQueueSend(bridge: any, args: any) {
       }
     } catch (error) {
       if (bridge.retireQueueInterrupt === retire && !bridge.pendingStop && !interruptIdle(bridge)) bridge.turnStopped = false;
-      if (!item.canceled) {
-        if (remoteErrorCode(error) === "timeout") {
+      if (item.status === "pending" && !item.canceled) {
+        if (remoteErrorCode(error) === "timeout" || performance.now() >= deadline) {
+          if (bridge.retireQueueInterrupt === retire) queueInterrupts.delete(bridge);
           throw new RemoteError("busy", "Interrupting the current operation timed out; the message is still pending. Please try again later.");
         }
-        throw error;
+        rejection = { error };
       }
     } finally {
-      if (bridge.retireQueueInterrupt === retire) {
-        bridge.retireQueueInterrupt = null;
-        // Pi can emit agent_settled while abort() is still pending. The
-        // interrupt guard held back the queue, and a withdrawn selection
-        // will not start a new turn to provide another boundary.
-        if (item.canceled && item.sessionRevision === bridge.sessionRevision &&
-            !bridge.closing && !bridge.shareBlocked && checkSessionBinding(bridge) && interruptIdle(bridge)) {
-          bridge.flushRemoteQueue("idle");
-        }
-      }
+      if (bridge.retireQueueInterrupt === retire) bridge.retireQueueInterrupt = null;
+    }
+    // A canceled selection or rejected abort will not start a new
+    // turn. If Pi actually settled, restore the normal FIFO boundary.
+    if (item.canceled || rejection) {
+      resumeInterruptedQueue(bridge, id);
+      if (rejection && item.status === "pending") throw rejection.error;
     }
   }
   // During the abort wait, the item may have been canceled (queue_cancel jumps the queue) or failed by stop/session switch:
@@ -12230,14 +12250,23 @@ export async function bridgeCmdQueueSend(bridge: any, args: any) {
   if (item.status !== "pending") throw new RemoteError(item.code || "internal", item.error || "Injection failed");
   // Recheck passed: mark injected and send; failures mark it failed.
   bridge.injectRemoteQueueItem(item, true);
-  if (item.status === "failed") throw new RemoteError(item.code || "internal", item.error || "Injection failed");
+  if (item.status === "failed") {
+    resumeInterruptedQueue(bridge, id);
+    throw new RemoteError(item.code || "internal", item.error || "Injection failed");
+  }
   return { ok: true, rev: bridge.remoteQueueRev, item: projectRemoteQueueItem(item) };
 }
 
 /** Flush at turn boundary: turn_end releases only steer; agent_settled/idle releases all in FIFO order.
  *  Stop at the first item whose segment isn't eligible yet so ordering is strictly preserved. */
 export function bridgeFlushRemoteQueue(bridge: any, kind: "turn_end" | "settled" | "idle" = "idle") {
-  if (bridge.pendingStop || bridge.remoteQueueFlushing || bridge.remoteQueueInterrupting || !bridge.roomId) return;
+  if (bridge.pendingStop || bridge.remoteQueueFlushing || !bridge.roomId) return;
+  if (bridge.remoteQueueInterrupting) {
+    const wait = queueInterrupts.get(bridge);
+    if (wait && kind !== "idle") wait.settled = kind === "settled";
+    return;
+  }
+  queueInterrupts.delete(bridge);
   const allowFollowUp = kind !== "turn_end";
   const batch: RemoteQueueItem[] = [];
   for (const item of bridge.remoteQueue) {
@@ -12262,6 +12291,7 @@ export function bridgeFlushRemoteQueue(bridge: any, kind: "turn_end" | "settled"
 /** Session end/switch: buffers do not cross sessions. Fail old pending items and emit failure frames for those with cid. */
 export function bridgeResetRemoteQueueForSession(bridge: any, error: string, code: string, room?: string | null) {
   bridge.pendingStop = null;
+  queueInterrupts.delete(bridge);
   bridge.retireQueueInterrupt?.();
   bridge.retireQueueInterrupt = null;
   bridge.failAllPendingRemoteQueue(error, code, room);
@@ -12411,7 +12441,10 @@ export async function bridgeCmdSendLike(bridge: any, kind: string, args: any) {
       }
     }
   }
-  const idle = bridge.isIdleNow();
+  // Pi may report idle before abort returns. Keep new sends behind
+  // the queue until the selected prompt or the held settlement runs.
+  if (bridge.remoteQueueInterrupting && expandPromptTemplates) throw new RemoteError("busy", STOP_IN_PROGRESS);
+  const idle = !bridge.remoteQueueInterrupting && bridge.isIdleNow();
   if (!idle && behavior !== "steer" && behavior !== "followUp") {
     throw new RemoteError("busy", "Session is busy: specify streamingBehavior (steer = insert after current turn / followUp = wait until finished)");
   }
@@ -12532,6 +12565,7 @@ export async function bridgeCmdAbort(bridge: any) {
   const deadline = performance.now() + INTERRUPT_WAIT_MS;
   const current = () => bridge.pendingStop === stop && bridge.roomId === room &&
     session === bridge.sessionRevision && checkSessionBinding(bridge);
+  queueInterrupts.delete(bridge);
   bridge.pendingStop = stop;
   try {
     const snap = bridge.captureAbortQueue();

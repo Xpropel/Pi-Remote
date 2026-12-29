@@ -202,6 +202,10 @@ const PROTOCOL = {
       "message": "Queue timed out; command was not executed",
       "retryable": true
     },
+    "aborted": {
+      "message": "This pending message has been canceled",
+      "retryable": false
+    },
     "queue_locked": {
       "message": "This message has already been injected into pi and cannot be edited or canceled",
       "retryable": false

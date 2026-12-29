@@ -262,6 +262,46 @@ test("queue receipts stay small and only a list read may shorten text under a 32
   assert.deepEqual(bridge.remoteQueue.map(item => item.text), [...prompts, extra]);
 });
 
+test("a Stop that supersedes Send now reports an explicit abort instead of an internal failure", async t => {
+  const v = viewer();
+  const before = { idle: ctx.isIdle, abort: ctx.abort };
+  const gate = Promise.withResolvers();
+  const count = sentToPi.length;
+  let pending = false;
+  t.after(() => {
+    v.ws.terminate();
+    ctx.isIdle = before.idle;
+    ctx.abort = before.abort;
+    gate.resolve();
+  });
+  await v.opened;
+  v.send({ type: "auth", role: "viewer", token: "vt", proto: 5, caps: ["err.v5"] });
+  await v.take(f => f.type === "auth_result" && f.ok, "auth");
+  v.send({ type: "subscribe", room: ROOM });
+  await v.take(f => f.type === "subscribed", "subscribe");
+  const request = (id, command, args) => v.send({ type: "command", id, room: ROOM, command, args, dedupeKey: id });
+  const outcome = id => v.take(f => f.type === "ack" && f.id === id, id);
+  ctx.isIdle = () => false;
+  ctx.abort = () => { pending = true; return gate.promise; };
+  request("to-stop", "steer", { message: "Leave this queued", cid: "to-stop" });
+  const queued = await outcome("to-stop");
+  assert.ok(queued.ok, queued.code);
+  request("rush", "queue_send", { id: queued.data.queueId });
+  await until(() => pending, 3000, "host interrupt");
+  ctx.isIdle = () => true;
+  bridge.forward({ type: "agent_settled", aborted: true });
+  ctx.abort = () => {};
+  request("stop-now", "abort", {});
+  const stopped = await outcome("stop-now");
+  assert.ok(stopped.ok, stopped.code);
+  gate.reject(new Error("Pi already stopped"));
+  const reply = await outcome("rush");
+  assert.deepEqual([reply.ok, reply.code, !!reply.retryable], [false, "aborted", false]);
+  const failed = await v.take(f => f.event?.type === "remote_message_failed" && f.event.cid === "to-stop", "stopped entry");
+  assert.equal(failed.event.code, "aborted");
+  assert.equal(sentToPi.length, count);
+});
+
 test("pairing flow: a real computer enrolls once, verifies its device binding and stops on revocation", async t => {
   const attach = require("../deploy/attach.cjs");
   const v = viewer();

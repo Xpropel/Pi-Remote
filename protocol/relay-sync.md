@@ -186,6 +186,10 @@ The following table describes an ordinary request without the lookup flag.
   the viewer connection. Item IDs, order, status, original `textLen` and edit versions survive this step.
   Fetch a truncated entry with `queue_get { id, full: true }` before editing. A full-text read that exceeds
   the connection limit returns `payload_too_large` and leaves the original entry intact.
+- During `queue_send` an interrupt may wait for Pi to finish its current turn. New arrivals keep their
+  queue position. If `abort` stops the selected item before injection, its command fails with `aborted`
+  and is not retryable. The affected message IDs receive their own failure receipts. With an observed
+  end of turn and a confirmed idle host, a rejected selection can release the other queued messages.
 - Every protocol 5 viewer receives terminal receipts for its subscriptions, including `delivery_receipts` when the relay recovers a previously unavailable report. A viewer does not need to negotiate an extra flag for message IDs.
 - A computer can identify the exact remote command behind a user `message_end`. In this case it adds `event.cid`. In an encrypted room it also attaches `event.delivery` with `enc:1` and a ciphertext of up to 2,048 base64 characters. The sealed object is at most 1,024 bytes and contains `type:"message.delivery"`, `room`, `cid` and `bodyHash`. The last field is the lowercase hexadecimal SHA-256 digest of the ASCII string `event.message.ct`. Verify every field before using the association.
 - A user `message_start` and its matching `message_end` represent a single delivery. The extension
