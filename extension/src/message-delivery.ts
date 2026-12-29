@@ -210,18 +210,17 @@ function consumeUserOrigin(bridge: any, state: DeliveryState, shape: MessageShap
 // a timestamp needs a short grace period. Prefer an exact open pair over
 // a repeated end, and either over an ambiguous text-only match.
 function matchingStart(starts: StartMark[], shape: MessageShape, stamp: number | null, now: number) {
-  let duplicate: StartMark | undefined;
   let recent: StartMark | undefined;
   for (const mark of starts) {
+    if (mark.ended) continue;
     if (stamp !== null && mark.stamp !== null) {
-      if (stamp !== mark.stamp || !sameShape(mark.shape, shape)) continue;
-      if (!mark.ended) return mark;
-      duplicate = mark;
-    } else if (!recent && !mark.ended && now - mark.at <= DELIVERY_TIMEOUT_MS && sameShape(mark.shape, shape)) {
+      if (stamp === mark.stamp && sameShape(mark.shape, shape)) return mark;
+    } else if (!recent && now - mark.at <= DELIVERY_TIMEOUT_MS && sameShape(mark.shape, shape)) {
       recent = mark;
     }
   }
-  return duplicate ?? recent;
+  if (stamp === null) return recent;
+  return starts.find(mark => mark.ended && mark.stamp === stamp && sameShape(mark.shape, shape)) ?? recent;
 }
 
 /** Correlate a fresh user entry once. Only a completed user message may
@@ -280,8 +279,10 @@ export function bridgeTrackDelivery(bridge: any, event: any): string | undefined
   if (type === "message_end" && stamp === null) return cid;
   if (starts.length >= MAX_USER_MARKS) {
     // Bound both active pairs and duplicate suppression in one ledger.
-    const disposable = starts.findIndex(mark => mark.ended || (mark.stamp === null && now - mark.at > DELIVERY_TIMEOUT_MS));
-    starts.splice(Math.max(0, disposable), 1);
+    const index = starts[0].ended ? 0 : starts.findIndex(mark =>
+      mark.ended || (mark.stamp === null && now - mark.at > DELIVERY_TIMEOUT_MS));
+    if (index > 0) starts.splice(index, 1);
+    else starts.shift();
   }
   starts.push({ stamp, shape, cid, at: now, ended: type === "message_end" });
   if (type === "message_end") return cid;
