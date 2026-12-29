@@ -2185,6 +2185,51 @@ test("review search checks each eligible name and title once per page, including
   } finally { db.close(); }
 });
 
+test("task pages look up titles and previews by key after a one-thread team grows", t => {
+  const setup = seed(t, 1);
+  const db = openTeam(setup.dir);
+  try {
+    const store = new TeamStore(db);
+    const owner = store.session(store.login({ key: setup.first.key }).session);
+    const addTasks = first => db.run(`INSERT INTO jobs(id,request,fingerprint,member,member_rev,project,project_rev,thread,prompt,created,state)
+      SELECT id,id,'sample',?,1,project,1,id,'Request',created,'failed' FROM threads
+      WHERE rowid BETWEEN ? AND 96 ORDER BY rowid`, owner.id, first);
+    addTasks(1);
+    db.db.exec("ANALYZE");
+    db.write(() => {
+      db.run(`WITH RECURSIVE rows(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM rows WHERE i<512)
+        INSERT INTO threads(id,project,title,created,updated)
+        SELECT printf('%032x',i),?,CASE WHEN i%2=0 THEN 'Équipe' ELSE 'Other' END,i,i FROM rows`, setup.projectId);
+      addTasks(2);
+      const other = setup.thread(1000);
+      db.run("INSERT INTO projects(id,device,name,active,revision) VALUES(?,'Desk','Other',1,1)", other);
+      db.run("INSERT INTO threads(id,project,title,created,updated) VALUES(?,?,'Équipe',1,1)", other, other);
+      db.run(`INSERT INTO jobs(id,request,fingerprint,member,member_rev,project,project_rev,thread,prompt,created,state)
+        SELECT printf('%032x',1000+rowid),printf('%032x',1000+rowid),'sample',?,1,?,1,?,'Other',created,'failed'
+        FROM threads`, owner.id, other, other);
+    });
+    const pages = t.mock.method(db, "all"), probes = t.mock.method(db, "one");
+    for (const query of [{}, { q: "quipe" }, { q: "ÉQUIPE" }]) {
+      const read = cursor => store.taskPage(owner, setup.projectId, "history", { ...query, ...cursor });
+      const first = read();
+      const second = read({ before: first.page.next });
+      assert.deepEqual(read({ after: second.page.previous }), first);
+      const expected = Array.from({ length: 96 }, (_, i) => 96 - i).filter(n => !query.q || n % 2 === 0);
+      assert.equal(first.total, expected.length);
+      assert.equal(second.total, expected.length);
+      assert.deepEqual([...first.items, ...second.items].map(item => item.seq), expected.slice(0, 80));
+    }
+    const reads = [...pages.mock.calls, ...probes.mock.calls].filter(call => call.arguments[0].includes("JOIN threads t"));
+    assert(reads.length >= 9);
+    for (const { arguments: [sql, ...args] } of reads) {
+      const plan = db.db.prepare("EXPLAIN QUERY PLAN " + sql).all(...args);
+      assert(plan.some(row => /^SEARCH t .*\(id=\?\)/.test(row.detail)));
+      assert(plan.some(row => row.detail.includes("SEARCH j USING INDEX history_page")));
+      assert(!plan.some(row => /^SCAN [tj]\b/.test(row.detail)));
+    }
+  } finally { db.close(); }
+});
+
 test("history reads stay within the current revisions and preview only one page after ANALYZE", t => {
   const setup = seed(t, 32);
   const db = openTeam(setup.dir);

@@ -107,10 +107,11 @@ const taskTables = {
 const taskFields = `j.seq,j.id,j.member AS memberId,j.thread AS threadId,j.state,j.revision,j.due,j.created,j.updated,j.issue,
   substr(j.prompt,1,${limits.taskPreviewBytes}) AS preview,octet_length(j.prompt) AS promptBytes,
   (SELECT name FROM members WHERE id=j.member) AS author,t.title,j.rejection_reason`;
-// Keep ordered jobs first. A small directory can otherwise make SQLite
-// sort every prompt preview before limiting the page after ANALYZE.
+// Keep ordered jobs first to avoid sorting every prompt preview. If
+// ANALYZE saw just one thread, SQLite can scan the growing directory for
+// each job. Hint the ID lookups here and in the shared title filter.
 /** @param {string} table @param {string} where */
-const taskSource = (table, where) => `FROM ${table} CROSS JOIN threads t ON t.id=j.thread
+const taskSource = (table, where) => `FROM ${table} CROSS JOIN threads t ON unlikely(t.id=j.thread)
   WHERE t.deleted IS NULL AND ${where}`;
 
 // Keep native title searches on the ordered index. For review authors
@@ -134,7 +135,7 @@ function taskMatches(filter, query) {
   const sql = `eligible AS NOT MATERIALIZED (
       SELECT j.seq,j.thread${reviews ? ",j.member" : ""} FROM ${table} WHERE ${filter.where}
     ), ${authors}titles AS MATERIALIZED (
-      SELECT t.id FROM threads t WHERE t.id IN (SELECT thread FROM eligible) AND t.deleted IS NULL${title.sql}
+      SELECT t.id FROM threads t WHERE unlikely(t.id IN (SELECT thread FROM eligible)) AND t.deleted IS NULL${title.sql}
     ), matching AS NOT MATERIALIZED (
       SELECT seq FROM eligible WHERE ${reviews ? "member IN authors OR " : ""}thread IN titles
     )`;
@@ -156,12 +157,14 @@ function searchTasks(db, actor, query, target, filter) {
   });
   // Select one page of job IDs before reading any prompts or feedback.
   // Keep the aggregate row even if a decision emptied the requested page.
-  const source = taskSource("jobs j", `j.seq IN (${sql})`);
+  // Repeat the scope so the preview lookup can use the same partial
+  // index. With early statistics a bare seq IN can scan every project.
+  const source = taskSource(taskTables[filter.section], `j.seq IN (${sql}) AND ${filter.where}`);
   const rows = db.all(`WITH ${matches.sql}, bounds AS MATERIALIZED (
       SELECT count(*) AS total,min(seq) AS oldest,max(seq) AS newest FROM matching
     )
     SELECT * FROM bounds LEFT JOIN (SELECT ${taskFields} ${source}) ON TRUE ORDER BY seq DESC`,
-    ...bindings, limits.page);
+    ...bindings, limits.page, ...filter.args);
   const bounds = rows[0];
   const total = integer(bounds?.total);
   if (bounds.seq === null) rows.pop();
