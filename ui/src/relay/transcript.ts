@@ -491,7 +491,13 @@ export const BASH_OUTPUT_MAX_CHARS = 200_000
 
 /** Keep only the tail (newest lines) of bash output, bounded to BASH_OUTPUT_MAX_CHARS */
 export function bashOutputTail(output: string): string {
-  return output.length > BASH_OUTPUT_MAX_CHARS ? output.slice(output.length - BASH_OUTPUT_MAX_CHARS) : output
+  if (output.length <= BASH_OUTPUT_MAX_CHARS) return output
+  const start = textBoundary(output, output.length - BASH_OUTPUT_MAX_CHARS, 1)
+  const tail = output.slice(start)
+  // V8 may back a small slice with the entire original log. Re-slice a
+  // tail-sized string for large inputs only, avoiding an extra copy on
+  // every ordinary append to a full terminal.
+  return output.length >= 2 * BASH_OUTPUT_MAX_CHARS ? (" " + tail).slice(1) : tail
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

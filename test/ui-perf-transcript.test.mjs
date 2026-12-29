@@ -21,6 +21,8 @@ import {
   TRANSCRIPT_MAX_BYTES,
   TRANSCRIPT_MAX_ITEMS,
 } from "../ui/src/relay/transcript.ts"
+import { createTranscriptBatch } from "../ui/src/relay/transcriptBatch.ts"
+import { TRANSCRIPT_DELTA_FLUSH_MS, TRANSCRIPT_DELTA_MAX_PENDING } from "../ui/src/relay/relayTypes.ts"
 import { PI_TRANSCRIPT_WINDOW, TRANSCRIPT_OVERLAP } from "../ui/src/pi/model/transcriptWindow.ts"
 
 import { earlierPage, newerPage, positionedPage } from "../ui/src/pi/model/readingPage.ts"
@@ -183,6 +185,45 @@ describe("medium-3: per-item bash output cap (keeps tail) + batch action", () =>
     assert.equal(output.endsWith(huge.slice(-10)), true)
   })
 
+  test("a terminal cut never keeps only the second half of an emoji, including across frame boundaries", () => {
+    const tail = "x".repeat(BASH_OUTPUT_MAX_CHARS - 1)
+    const output = "prefix🐾" + tail
+    const single = reduceTranscript(emptyTranscript(), { type: "bash-delta", delta: output })
+    assert.equal(bashOutputTail(output), tail)
+    assert.equal(bashItems(single)[0].output, tail)
+    for (const parts of [["prefix🐾", tail], ["prefix\ud83d", "\udc3e" + tail]]) {
+      let sequential = emptyTranscript()
+      for (const delta of parts) sequential = reduceTranscript(sequential, { type: "bash-delta", delta })
+      const grouped = reduceTranscript(emptyTranscript(), { type: "bash-delta-batch", deltas: parts })
+      assert.equal(bashItems(sequential)[0].output, tail)
+      assert.deepEqual(grouped, sequential)
+    }
+    const exact = "🐾" + tail.slice(1)
+    assert.equal(bashOutputTail("extra" + exact), exact, "keep a whole pair when it fits exactly")
+    const settled = reduceTranscript(single, { type: "message-end", message: bashExecution(output) })
+    assert.equal(bashItems(settled).length, 1)
+    assert.equal(bashItems(settled)[0].output, tail)
+    assert.equal(settled.bashKey, null)
+    const replay = reduceTranscript(emptyTranscript(), { type: "snapshot", messages: [bashExecution(output)] })
+    assert.equal(bashItems(replay)[0].output, tail)
+  })
+
+  test("a large chunk cannot bring back an earlier character after a surrogate was trimmed", t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    const suffix = "x".repeat(BASH_OUTPUT_MAX_CHARS - 1)
+    const output = "z".repeat(2 * BASH_OUTPUT_MAX_CHARS) + "🐾" + suffix
+    let state = emptyTranscript()
+    const batch = createTranscriptBatch(action => { state = reduceTranscript(state, action) })
+    batch.dispatch({ type: "bash-delta", delta: "obsolete" })
+    batch.dispatch({ type: "bash-delta", delta: "earlier" })
+    batch.dispatch({ type: "bash-delta", delta: output })
+    assert.equal(bashItems(state)[0].output, suffix)
+    const confirmed = "q".repeat(2 * BASH_OUTPUT_MAX_CHARS) + "🚀" + suffix
+    batch.dispatch({ type: "message-end", message: bashExecution(confirmed) })
+    assert.equal(bashItems(state)[0].output, suffix)
+    assert.equal(state.bashKey, null)
+  })
+
   test("settled bashExecution output is also tail-capped", () => {
     const huge = "q".repeat(BASH_OUTPUT_MAX_CHARS + 700)
     const state = reduceTranscript(emptyTranscript(), { type: "snapshot", messages: [bashExecution(huge)] })
@@ -201,6 +242,133 @@ describe("medium-3: per-item bash output cap (keeps tail) + batch action", () =>
     assert.equal(active.items.length, TRANSCRIPT_MAX_ITEMS)
     assert.ok(active.items.at(-1).output.endsWith("done"))
     assert.equal(historyDroppedOf(active), 1)
+  })
+})
+
+describe("relay streaming dispatch", () => {
+  test("one timer batches consecutive Bash deltas without delaying the first deadline", t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    const actions = []
+    const batch = createTranscriptBatch(action => actions.push(action))
+    batch.dispatch({ type: "bash-delta", delta: "first\n" })
+    t.mock.timers.tick(TRANSCRIPT_DELTA_FLUSH_MS - 1)
+    for (let i = 0; i < 250; i++) batch.dispatch({ type: "bash-delta", delta: "line " + i + "\n" })
+    assert.deepEqual(actions, [{ type: "bash-delta", delta: "first\n" }], "the first line is immediate")
+    t.mock.timers.tick(1)
+    assert.equal(actions.length, 2)
+    assert.equal(actions[1].type, "bash-delta-batch")
+    assert.equal(actions[1].deltas.length, 250)
+    assert.equal(actions[1].deltas.at(-1), "line 249\n")
+    batch.dispatch({ type: "bash-delta", delta: "" })
+    t.mock.timers.tick(TRANSCRIPT_DELTA_FLUSH_MS)
+    assert.equal(actions.length, 2)
+    batch.dispatch({ type: "bash-delta", delta: "single line" })
+    assert.deepEqual(actions[2], { type: "bash-delta", delta: "single line" })
+  })
+
+  test("assistant deltas retain their existing deadline and queue limit", t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    const actions = []
+    const batch = createTranscriptBatch(action => actions.push(action))
+    const text = delta => ({ type: "message-update", event: { type: "text_delta", delta } })
+    batch.dispatch(text("typing"))
+    assert.equal(actions.length, 0)
+    t.mock.timers.tick(TRANSCRIPT_DELTA_FLUSH_MS)
+    assert.deepEqual(actions.shift(), { type: "message-update-batch", events: [text("typing").event] })
+    for (let i = 0; i < TRANSCRIPT_DELTA_MAX_PENDING; i++) batch.dispatch(text("x"))
+    assert.equal(actions.length, 1)
+    assert.equal(actions[0].events.length, TRANSCRIPT_DELTA_MAX_PENDING)
+    batch.clear()
+  })
+
+  test("assistant, tool, shell and reconnect boundaries preserve action order and final output", t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    const start = { role: "assistant", content: [], timestamp: stamp(), stopReason: "pending" }
+    const input = [
+      { type: "message-start", message: start },
+      { type: "message-update", event: { type: "text_delta", contentIndex: 0, delta: "Before" } },
+      { type: "bash-delta", delta: "one" },
+      { type: "bash-delta", delta: " two" },
+      { type: "message-update", event: { type: "text_delta", contentIndex: 0, delta: " after" } },
+      { type: "tool", id: "t1", patch: { name: "read", outputText: "tool data" } },
+      { type: "bash-delta", delta: " three" },
+      { type: "append", messages: [bashExecution("final output")] },
+      { type: "bash-delta", delta: "next stream" },
+      { type: "message-end", message: bashExecution("next final", "pwd") },
+    ]
+    let actual = emptyTranscript()
+    const batch = createTranscriptBatch(action => { actual = reduceTranscript(actual, action) })
+    let expected = emptyTranscript()
+    for (const action of input) {
+      expected = reduceTranscript(expected, action)
+      batch.dispatch(action)
+      if (action.type !== "message-update" && action.type !== "bash-delta") assert.deepEqual(actual, expected)
+    }
+    t.mock.timers.tick(2 * TRANSCRIPT_DELTA_FLUSH_MS)
+    assert.deepEqual(actual, expected)
+    assert.deepEqual(actual.items.filter(item => item.kind === "bash").map(item => item.output), ["final output", "next final"])
+  })
+
+  test("replacement snapshots, room changes and unmount discard pending work and retire the old timer", t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    const actions = []
+    const batch = createTranscriptBatch(action => actions.push(action))
+    for (const boundary of [{ type: "snapshot", messages: [user("new room")] }, { type: "reset" }]) {
+      batch.dispatch({ type: "bash-delta", delta: "first line" })
+      assert.equal(actions.shift().delta, "first line")
+      batch.dispatch({ type: "bash-delta", delta: "old output" })
+      batch.dispatch(boundary)
+      assert.deepEqual(actions.splice(0), [boundary])
+      batch.dispatch({ type: "message-update", event: { type: "text_delta", delta: "old text" } })
+      batch.dispatch(boundary)
+      assert.deepEqual(actions.splice(0), [boundary])
+    }
+    batch.dispatch({ type: "bash-delta", delta: "first line" })
+    assert.equal(actions.shift().delta, "first line")
+    batch.dispatch({ type: "bash-delta", delta: "unmounted" })
+    t.mock.timers.tick(TRANSCRIPT_DELTA_FLUSH_MS - 1)
+    batch.clear()
+    batch.dispatch({ type: "bash-delta", delta: "first line" })
+    assert.equal(actions.shift().delta, "first line")
+    batch.dispatch({ type: "bash-delta", delta: "fresh" })
+    t.mock.timers.tick(1)
+    assert.equal(actions.length, 0)
+    t.mock.timers.tick(TRANSCRIPT_DELTA_FLUSH_MS)
+    assert.deepEqual(actions, [{ type: "bash-delta-batch", deltas: ["fresh"] }])
+  })
+
+  test("throttled timers cannot retain an unbounded shell backlog, including oversized frames", t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    const original = reduceTranscript(emptyTranscript(), {
+      type: "snapshot", messages: Array.from({ length: 72 }, () => user("a".repeat(60_000))),
+    })
+    let expected = original, actual = original
+    const actions = []
+    const batch = createTranscriptBatch(action => {
+      actions.push(action)
+      actual = reduceTranscript(actual, action)
+    })
+    const send = delta => {
+      const action = { type: "bash-delta", delta }
+      expected = reduceTranscript(expected, action)
+      batch.dispatch(action)
+    }
+    send("head")
+    assert.equal(actions.shift().delta, "head")
+    for (let i = 0; i < TRANSCRIPT_DELTA_MAX_PENDING; i++) send("w")
+    assert.equal(actions.length, 1)
+    send("x".repeat(BASH_OUTPUT_MAX_CHARS / 2))
+    send("y".repeat(BASH_OUTPUT_MAX_CHARS / 2))
+    assert.equal(actions.length, 2)
+    send("z".repeat(BASH_OUTPUT_MAX_CHARS * 2) + " done")
+    assert.equal(actions.length, 3)
+    assert.equal(actions.at(-1).deltas.length, 1, "an oversized frame flushes without waiting for the timer")
+    assert.deepEqual(actual, expected)
+    assert.equal(historyDroppedOf(actual), historyDroppedOf(expected))
+    assert.equal(actual.items.at(-1).output.length, BASH_OUTPUT_MAX_CHARS)
+    assert.ok(actual.items.at(-1).output.endsWith(" done"))
+    t.mock.timers.tick(TRANSCRIPT_DELTA_FLUSH_MS)
+    assert.equal(actions.length, 3)
   })
 })
 
