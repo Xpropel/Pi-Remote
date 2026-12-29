@@ -72,6 +72,17 @@ const post = Worker.prototype.postMessage
 async function measure(name, run) {
   global.gc?.()
   phase = { cacheRead: 0, cacheWritten: 0, readers: new Map() }
+  // Only trace the two comparable single-file updates. Worker batches
+  // and the startup measurements should not pay for this instrumentation.
+  const parse = JSON.parse
+  let toolRows
+  if (name === "tools" || name === "tools-repeat") {
+    toolRows = 0
+    JSON.parse = (raw, ...rest) => {
+      if (typeof raw === "string" && raw.startsWith('{"type":"message","id":"tool-')) toolRows++
+      return parse(raw, ...rest)
+    }
+  }
   const gaps = []
   const start = performance.now(), cpu = process.cpuUsage()
   let last = start
@@ -83,7 +94,10 @@ async function measure(name, run) {
     for (const worker of phase.readers.keys()) worker.ref()
     await Promise.all(phase.readers.values())
     tick()
-  } finally { clearInterval(timer) }
+  } finally {
+    clearInterval(timer)
+    JSON.parse = parse
+  }
   const elapsedMs = round(last - start), spent = process.cpuUsage(cpu)
   const { cacheRead, cacheWritten, readers } = phase
   assert.ok(readers.size <= 1)
@@ -103,7 +117,7 @@ async function measure(name, run) {
   console.log(JSON.stringify({ phase: name, files, projects, toolMiB, elapsedMs, cpuMs: round((spent.user + spent.system) / 1000),
     gap99Ms: round(gaps[Math.ceil(gaps.length * .99) - 1]), gapMaxMs: round(gaps.at(-1)),
     rssMiB: mib(memory.rss), heapMiB: mib(memory.heapUsed), gc: !!global.gc, readers: readers.size,
-    cacheRead, cacheWritten, parsed: report?.coverage.parsedFiles, reused: report?.coverage.cacheHitFiles }))
+    cacheRead, cacheWritten, toolRows, parsed: report?.coverage.parsedFiles, reused: report?.coverage.cacheHitFiles }))
 }
 
 try {
@@ -173,7 +187,7 @@ try {
     item.last = next
   }
   for (const [name, indexes] of [["other", [31]], ["active", [1]], ["repeat", [1]],
-    ["sixteen", Array.from({ length: 16 }, (_, i) => i + 1)], ["tools", [0]]]) {
+    ["sixteen", Array.from({ length: 16 }, (_, i) => i + 1)], ["tools", [0]], ["tools-repeat", [0]]]) {
     indexes.forEach(append)
     await measure(name, scan)
   }

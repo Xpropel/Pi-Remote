@@ -33,6 +33,11 @@ const WORKER_BYTES = 512 * 1024;
 const DELTA_AGE = 60_000;
 const TURN_MS = 3;
 const MIN_INDEX = 512;
+// Only retain counters for a few large active sessions. Each verified
+// prefix is private to the scan context and never goes into the disk cache.
+const PREFIX_MIN_BYTES = 1024 * 1024;
+const PREFIX_LIMIT = 8;
+const PREFIX_COUNTER_BYTES = 32 * 1024;
 // The symbol keeps this temporary byte position out of the JSON file.
 // With a 16 MiB cache, offset * 2^16 + length is an exact safe integer.
 const LINE = Symbol("cache position");
@@ -94,13 +99,31 @@ function modelLabel(value, max) {
 // Pi stores role, usage and model information on each completed message.
 // One file counts once on its header day. Activity on later days still
 // participates in the streak. No tool, attachment, cost or text is copied.
-async function contribution(item, today, signal, deadline, workerRead = false) {
-  const days = {}, models = {};
+async function contribution(item, today, signal, deadline, workerRead = false, prefixes) {
+  let days = {}, models = {};
   const modelNames = new Set();
   let lastPair, lastKey;
   let sessionDay = null, errors = 0;
   let inheritedBefore = null;
-  const run = await scanRows(item, { signal, deadline, workerRead, maxLineBytes: MAX_LINE_BYTES, skipImageData: true }, row => {
+  // A cold import may have thousands of static histories. Track only
+  // currently open sessions or files already observed growing. A stale
+  // activity hint can affect this optimization, never the chosen files.
+  const trackPrefix = !!prefixes && prefixes.remaining > 0 && item.size >= PREFIX_MIN_BYTES &&
+    (item.active || item.growing || item.previous?.size < item.size);
+  const previous = trackPrefix && prefixes.entries.get(item.key);
+  if (trackPrefix) prefixes.remaining--;
+  // Restore a private copy only after scanRows verifies the old bytes.
+  // A canceled or superseded request must not modify the last good totals.
+  const prefix = previous ? {
+    size: previous.size, digest: previous.digest,
+    restore() {
+      ({ days, models, sessionDay } = JSON.parse(previous.counters));
+      for (const day of Object.values(models)) for (const key of Object.keys(day)) modelNames.add(key);
+    },
+  } : undefined;
+  const run = await scanRows(item, {
+    signal, deadline, workerRead, maxLineBytes: MAX_LINE_BYTES, skipImageData: true, trackPrefix, prefix,
+  }, row => {
     if (!object(row)) { errors++; return; }
     if (row.type === "session") {
       // A scan can cross midnight while Pi creates a fork. The first
@@ -160,6 +183,18 @@ async function contribution(item, today, signal, deadline, workerRead = false) {
   // A deadline is retriable. Never cache a partial prefix as a complete
   // contribution. Stable malformed lines are counted in coverage.
   if (run.bytes < item.size || (run.partial && performance.now() >= deadline)) return null;
+  // Freeze just the completed, unambiguous prefix before crediting the
+  // session day. This makes the final increment happen exactly once, even
+  // after repeated appends. A fork still inside copied turns needs a rescan.
+  if (run.digest && !errors && sessionDay && inheritedBefore === null) {
+    const counters = JSON.stringify({ days, models, sessionDay });
+    if (Buffer.byteLength(counters) <= PREFIX_COUNTER_BYTES) {
+      const entries = prefixes.entries;
+      entries.delete(item.key);
+      if (entries.size >= PREFIX_LIMIT) entries.delete(entries.keys().next().value);
+      entries.set(item.key, { size: item.size, digest: run.digest, counters });
+    }
+  }
   sessionDay ||= Object.keys(days).sort()[0];
   if (sessionDay && sessionDay <= today) bucket(days, sessionDay).sessions++;
   const totalErrors = errors + run.invalid + run.discarded;
@@ -528,7 +563,7 @@ async function updateCounters(memo, items, options) {
     const nextHints = hints.slice();
     for (const item of changes) {
       if (performance.now() >= deadline) return;
-      item.record = await contribution(item, today, signal, deadline);
+      item.record = await contribution(item, today, signal, deadline, false, options.prefixes);
       if (!item.record || item.record.errors) return;
       mergeRecord(merged, models, first, item.record);
       nextHints[item.index] = hint(item);
@@ -696,8 +731,13 @@ async function usageScanSnapshot(options) {
     return ready();
   }
 
+  const prefixes = identityKey && !coverage.truncated
+    ? { entries: new Map(recent ? memo.prefixes : undefined), remaining: PREFIX_LIMIT }
+    : null;
   if (recent && !coverage.truncated && memo.offsets) {
-    const update = await updateCounters(memo, candidates, { cachePath, identityKey, today, deadline, signal, scopeId, maxFileBytes });
+    const update = await updateCounters(memo, candidates, {
+      cachePath, identityKey, today, deadline, signal, scopeId, maxFileBytes, prefixes,
+    });
     if (update && await unchanged()) {
       const next = { ...coverage, parsedFiles: update.parsed, cacheHitFiles: candidates.length - update.parsed };
       const data = summary(update.merged, update.models, today);
@@ -709,7 +749,7 @@ async function usageScanSnapshot(options) {
         Object.assign(snapshot, data, { cache });
         Object.assign(coverage, next);
         const result = ready();
-        Object.assign(memo, { identity, offsets: update.offsets, delta: update.delta,
+        Object.assign(memo, { identity, offsets: update.offsets, delta: update.delta, prefixes: prefixes.entries,
           since: memo.since || Date.now(), summary: JSON.stringify(data) });
         return result;
       }
@@ -734,7 +774,13 @@ async function usageScanSnapshot(options) {
     item.key = hash([scopeId, item.file]);
     const cached = cache.get(item.key);
     if (validEntry(item, cached, today, checked)) accept(item, cached, true);
-    else pending.push(item);
+    else {
+      if (prefixes && item.size >= PREFIX_MIN_BYTES) {
+        item.active = indexed?.get(item.file)?.row?.active === true;
+        item.growing = count(cached?.size) && cached.size < item.size;
+      }
+      pending.push(item);
+    }
   }
   const cachedFiles = cache.size;
   cache.clear();
@@ -743,7 +789,7 @@ async function usageScanSnapshot(options) {
   // unchanged files are reused on the next refresh after a short scan.
   const parse = async item => {
     try {
-      const entry = await contribution(item, today, signal, deadline);
+      const entry = await contribution(item, today, signal, deadline, false, prefixes);
       if (entry) accept(item, entry, false);
       else skip(1);
     } catch { skip(1); }
@@ -841,7 +887,8 @@ async function usageScanSnapshot(options) {
   const result = ready();
   if (identity && saved && !coverage.truncated) {
     const models = positions && packModels(tokensByModel);
-    Object.assign(memo, { key: identityKey, identity, stamp: saved, offsets: models ? { ...positions, models } : undefined,
+    Object.assign(memo, { key: identityKey, identity, stamp: saved, prefixes: prefixes?.entries,
+      offsets: models ? { ...positions, models } : undefined,
       delta, since: delta ? since : undefined,
       summary: JSON.stringify(data) });
   }

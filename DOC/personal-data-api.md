@@ -280,6 +280,10 @@ Send `usage.get` with the selected `deviceId` and `accessRevision`. A full repor
 
 Forks and clones add sessions. Copied turns that predate the new session do not add messages or tokens. Run `node test/labs/personal-pi.mjs` with Pi installed and the viewer built to check the four sessions against five local model requests.
 
+For an open or growing log of at least 1 MiB the computer can keep a bounded in-memory copy of the counters through the last complete line. On growth it reads and checks every byte of the old prefix before counting only the new rows. Rewrites fall back to a full scan. The new scan still counts as one parsed file. A restart can discard these hints without changing the on-disk cache format.
+
+Run `node --expose-gc test/labs/attach-usage.mjs 1200 8 4` to compare consecutive appends to the same synthetic tool log. The `tools` and `tools-repeat` phases report the number of old tool rows decoded, along with elapsed time, CPU time and memory.
+
 To reproduce the payload comparison with 366 days of synthetic local messages, run `node test/labs/relay-usage.mjs`. It measures uncompressed viewer response bytes and checks that repeated reads use a single scan. Add `--long-history` to exercise the 400-day display limit with 401 days of activity.
 
 ## Computer publication

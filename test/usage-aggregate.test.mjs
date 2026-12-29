@@ -45,6 +45,227 @@ function writeSession(root, name, rows) {
   return file
 }
 
+function liveUsageLog(t, { inherited = false, terminated = true } = {}) {
+  const root = mkTemp()
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const base = inherited ? SESSION_DAY - 60_000 : SESSION_DAY
+  const rows = [
+    { ...sessionRow(), ...(inherited ? { parentSession: "parent" } : {}) },
+    msg("user", base, { id: "original-question", content: "sample-private-body" }),
+    ...Array.from({ length: 1600 }, (_, i) => msg("user", base + 1, { id: "item-" + i, content: "测试".repeat(125) })),
+    msg("assistant", base + 2, { id: "last-output", usage: usageOf(200), model: "old" }),
+  ]
+  const file = writeSession(root, "active", rows)
+  if (!terminated) fs.truncateSync(file, fs.statSync(file).size - 1)
+  assert.ok(fs.statSync(file).size > 1024 * 1024)
+  const options = { sessionRoot: root, now: SESSION_DAY + 86400000, cachePath: path.join(root, "cache.json"), memo: {},
+    indexed: new Map([[file, { row: { active: true } }]]),
+  }
+  const append = (...events) => fs.appendFileSync(file, events.map(row => JSON.stringify(row) + "\n").join(""))
+  const snapshot = async (params = {}) => (await scanUsage({ ...options, ...params })).snapshot
+  async function matchesFresh(result) {
+    const full = await snapshot({ useCache: false, memo: undefined })
+    for (const key of ["days", "range", "summary"]) assert.deepEqual(result[key], full[key])
+    for (const key of ["errors", "truncated", "files", "skippedFiles"]) {
+      assert.equal(result.coverage[key], full.coverage[key])
+    }
+  }
+  return { file, options, snapshot, append, matchesFresh }
+}
+
+test("a growing usage log verifies the old bytes but parses only new messages across refreshes", async t => {
+  const { snapshot, append, options, matchesFresh } = liveUsageLog(t)
+  const first = await snapshot()
+  assert.equal(first.summary.totals.tokens, 200)
+  for (let n = 0; n < 3; n++) {
+    append(msg("user", SESSION_DAY + 500 + n), msg("assistant", SESSION_DAY + 86400000, {
+      model: "new", usage: usageOf(30 + n),
+    }))
+    let decoded = 0
+    const parse = JSON.parse
+    const tracker = t.mock.method(JSON, "parse", (raw, ...rest) => {
+      if (typeof raw === "string" && raw.startsWith('{"type":"message"')) decoded++
+      return parse(raw, ...rest)
+    })
+    let next
+    try { next = await snapshot() } finally { tracker.mock.restore() }
+    assert.equal(decoded, 2)
+    assert.equal(next.coverage.parsedFiles, 1)
+    assert.equal(next.days[0].sessions, 1)
+    assert.equal(next.days[1].sessions, 0)
+    assert.equal(next.summary.totals.tokens, [230, 261, 293][n])
+    await matchesFresh(next)
+    assert.equal((await snapshot()).coverage.parsedFiles, 0)
+  }
+  const disk = fs.readFileSync(options.cachePath, "utf8")
+  assert.doesNotMatch(disk, /sample-private-body|original-question/)
+  assert.doesNotMatch(JSON.stringify(options.memo, (_, v) => v instanceof Map ? [...v] : v), /sample-private-body|original-question/)
+  assert.equal((await snapshot({ memo: {} })).coverage.parsedFiles, 0)
+})
+
+test("growth after a replacement near the end of an old usage prefix invalidates its counters", async t => {
+  const { snapshot, append, file, matchesFresh } = liveUsageLog(t)
+  await snapshot()
+  const old = fs.readFileSync(file, "utf8")
+  const changed = old.replace('"totalTokens":200', '"totalTokens":400').replace('"model":"old"', '"model":"fix"')
+  assert.notEqual(changed, old)
+  assert.equal(Buffer.byteLength(changed), Buffer.byteLength(old))
+  fs.writeFileSync(file, changed)
+  append(msg("assistant", SESSION_DAY, { usage: usageOf(7) }))
+  const next = await snapshot()
+  assert.equal(next.summary.totals.tokens, 407)
+  await matchesFresh(next)
+  // After a truncate the old excerpt must never mask a smaller session.
+  fs.writeFileSync(file, JSON.stringify(sessionRow()) + "\n")
+  append(msg("assistant", SESSION_DAY, { usage: usageOf(33) }))
+  const shorter = await snapshot()
+  assert.equal(shorter.summary.totals.tokens, 33)
+  await matchesFresh(shorter)
+})
+
+test("usage appends respect an unfinished final line and the inherited prefix of a long fork", async t => {
+  const open = liveUsageLog(t, { terminated: false })
+  await open.snapshot()
+  fs.appendFileSync(open.file, "unexpected continuation\n")
+  open.append(msg("assistant", SESSION_DAY, { usage: usageOf(40) }))
+  const broken = await open.snapshot()
+  assert.equal(broken.summary.totals.tokens, 40)
+  assert.ok(broken.coverage.truncated)
+  await open.matchesFresh(broken)
+
+  const fork = liveUsageLog(t, { inherited: true })
+  assert.equal((await fork.snapshot()).summary.totals.tokens, 0)
+  fork.append(msg("assistant", SESSION_DAY - 1, { usage: usageOf(5000) }),
+    msg("assistant", SESSION_DAY, { usage: usageOf(31) }))
+  const result = await fork.snapshot()
+  assert.equal(result.summary.totals.tokens, 31)
+  await fork.matchesFresh(result)
+})
+
+test("large appends in an indexed usage library reuse checked totals across the disk checkpoint", async t => {
+  const { snapshot, options, append, matchesFresh } = liveUsageLog(t)
+  for (let i = 0; i < 512; i++) writeSession(options.sessionRoot, "small-" + i, [sessionRow()])
+  await snapshot()
+  const { memo } = options
+  assert.ok(memo.offsets)
+  const initial = fs.readFileSync(options.cachePath)
+  append(msg("assistant", SESSION_DAY + 10, { model: "existing", usage: usageOf(121) }))
+  const next = await snapshot()
+  assert.ok(memo.delta)
+  assert.equal(next.coverage.cacheHitFiles, 512)
+  assert.equal(next.summary.totals.tokens, 321)
+  assert.deepEqual(fs.readFileSync(options.cachePath), initial)
+  // The next disk checkpoint must include both the in-memory update
+  // and a newly appended message. Restart with an empty in-memory memo.
+  memo.since = Date.now() - 61_000
+  append(msg("assistant", SESSION_DAY + 100, { model: "next", usage: usageOf(47) }))
+  const checked = await snapshot()
+  assert.equal(checked.summary.totals.tokens, 368)
+  assert.equal(memo.delta, undefined)
+  await matchesFresh(checked)
+  const restarted = await snapshot({ memo: {} })
+  assert.equal(restarted.coverage.cacheHitFiles, 513)
+  assert.deepEqual(restarted.days, checked.days)
+})
+
+test("verified usage counters stay bounded and exclude complete log lines and decoded image content", async t => {
+  const root = mkTemp()
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const options = { sessionRoot: root, cachePath: path.join(root, "cache.json"), memo: {}, now: SESSION_DAY }
+  const files = []
+  const content = [{ type: "text", text: "private-image-caption" },
+    { type: "image", mimeType: "image/png", data: "AZa9+/".repeat(180000) }]
+  for (let n = 0; n < 10; n++) {
+    files.push(writeSession(root, "photos-" + n, [sessionRow(), msg("user", SESSION_DAY, { content })]))
+  }
+  // A static cold import should never pay to fingerprint every log.
+  const initial = await scanUsage(options)
+  assert.equal(initial.snapshot.summary.totals.sessions, 10)
+  assert.equal(options.memo.prefixes.size, 0)
+  for (const f of files) fs.appendFileSync(f, JSON.stringify(msg("user", SESSION_DAY)) + "\n")
+  await scanUsage(options)
+  const entries = options.memo.prefixes
+  assert.ok(entries.size > 0 && entries.size <= 8)
+  for (const state of entries.values()) {
+    assert.ok(Buffer.byteLength(state.counters) <= 32 * 1024)
+    assert.doesNotMatch(JSON.stringify(state), /private-image-caption|AZa9|\.jsonl/)
+  }
+  for (const f of files) {
+    fs.appendFileSync(f, JSON.stringify(msg("assistant", SESSION_DAY, { usage: usageOf(7), content })) + "\n")
+  }
+  const edited = await scanUsage(options)
+  const fresh = await scanUsage({ ...options, useCache: false, memo: undefined })
+  assert.equal(edited.snapshot.summary.totals.tokens, 70)
+  assert.deepEqual(edited.snapshot.days, fresh.snapshot.days)
+  assert.ok(options.memo.prefixes.size <= 8)
+})
+
+test("an append starting halfway through a block keeps the full reader's image and line limits", async t => {
+  const root = mkTemp(), block = 64 * 1024
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const file = writeSession(root, "half", [sessionRow()])
+  const options = { sessionRoot: root, cachePath: path.join(root, "cache.json"), memo: {}, now: SESSION_DAY,
+    indexed: new Map([[file, { row: { active: true } }]]),
+  }
+  fs.appendFileSync(file, " ".repeat(20 * block + block / 2 - fs.statSync(file).size - 1) + "\n")
+  await scanUsage(options)
+  assert.equal(options.memo.prefixes.size, 1)
+  // Four complete base64 blocks are skippable. Dropping an extra partial
+  // block would incorrectly let this row through the 8 MiB line limit.
+  const message = JSON.stringify(msg("user", SESSION_DAY, {
+    content: [{ type: "text", text: "@" }, { type: "image", data: "A".repeat(5 * block) }],
+  }))
+  const length = 132 * block + 64
+  fs.appendFileSync(file, message.replace("@", "x".repeat(length - message.length + 1)) + "\n")
+  const full = await scanUsage({ ...options, memo: undefined, useCache: false })
+  const open = fs.promises.open
+  t.mock.method(fs.promises, "open", async (target, ...args) => {
+    const handle = await open(target, ...args)
+    if (target === file) {
+      const read = handle.read.bind(handle)
+      handle.read = (buffer, offset, bytes, position) =>
+        read(buffer, offset, Math.min(bytes, block + 127), position)
+    }
+    return handle
+  })
+  const added = await scanUsage(options)
+  assert.equal(full.snapshot.coverage.errors, 1)
+  assert.equal(added.snapshot.coverage.errors, 1)
+  assert.equal(added.snapshot.coverage.truncated, true)
+  assert.deepEqual(added.snapshot.days, full.snapshot.days)
+})
+
+test("canceling while verifying a long usage prefix never publishes a partially read update", async t => {
+  const { snapshot, file, append, options, matchesFresh } = liveUsageLog(t)
+  await snapshot()
+  const previous = fs.readFileSync(options.cachePath)
+  const stamp = options.memo.identity
+  append(msg("assistant", SESSION_DAY + 1, { usage: usageOf(13) }))
+  const cancel = new AbortController()
+  const open = fs.promises.open
+  let closed = 0
+  const patch = t.mock.method(fs.promises, "open", async (path, ...args) => {
+    const handle = await open(path, ...args)
+    if (path !== file) return handle
+    const read = handle.read.bind(handle)
+    const close = handle.close.bind(handle)
+    handle.read = async (...input) => {
+      const data = await read(...input)
+      cancel.abort()
+      return data
+    }
+    handle.close = async () => { closed++; return close() }
+    return handle
+  })
+  try { await assert.rejects(snapshot({ signal: cancel.signal }), { name: "AbortError" }) }
+  finally { patch.mock.restore() }
+  assert.equal(closed, 1)
+  assert.equal(options.memo.identity, stamp)
+  assert.deepEqual(fs.readFileSync(options.cachePath), previous)
+  await matchesFresh(await snapshot())
+})
+
+
 test("basic counting: user counts role=user only; assistant usage counts tokens/models; sessions grouped by header day", async () => {
   const root = mkTemp()
   try {
