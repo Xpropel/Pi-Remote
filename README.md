@@ -502,6 +502,8 @@ node test/labs/transcript-browser.mjs --cpu 2 --rows 900 --shape tools --rounds 
 node test/labs/team-browser.mjs --cpu 2 --shape markdown --rounds 3
 ```
 
+For the personal browser lab, add `--stream list` to exercise 385 formatted items and a final correction, or `--stream terminal` to read an earlier command line while output continues. The terminal trial checks the complete text and the draft, then verifies that scrolling back to the bottom resumes following new output.
+
 After building the UI, run `node test/labs/personal-link.mjs` to approve a computer in Chromium, sign in with the saved device key and cancel a separate request. With Pi installed, `node test/labs/personal-pi.mjs` sends five messages through a local test model. It switches real Pi sessions, clones the latest reply and forks an earlier one, then checks draft recovery, context and usage totals. Both use temporary profiles. The [team checks](DOC/team-api.md#storage-and-verification) cover shared sessions, permissions and long conversations.
 
 To exercise both packaged applications on Linux, install Pi, Chromium for Playwright and the `zip` and `unzip` tools. The optional check installs a device copy in a temporary home and starts Pi. It verifies that the installed extension starts the personal relay, then enrolls a separate team worker with the packaged server. Each browser session sends one request to a local test model. The standard archive check runs without Pi when you omit `--with-pi`.

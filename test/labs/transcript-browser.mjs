@@ -13,9 +13,10 @@ const { values } = parseArgs({ options: {
   cpu: { type: "string", default: "2" },
   width: { type: "string", default: "390" },
   rows: { type: "string", default: "900" },
+  stream: { type: "string", default: "reply" },
   shape: { type: "string", default: "tools" },
 } })
-const { shape } = values
+const { shape, stream } = values
 const rounds = Number(values.rounds), rate = Number(values.cpu)
 const rows = Number(values.rows), width = Number(values.width)
 assert(Number.isInteger(rounds) && rounds >= 1 && rounds <= 10)
@@ -23,6 +24,7 @@ assert(Number.isInteger(rate) && rate >= 1 && rate <= 8)
 assert(Number.isInteger(width) && width >= 320 && width <= 1920)
 assert(Number.isInteger(rows) && rows >= 2 && rows <= 2000 && rows % 2 === 0)
 assert(["text", "tools"].includes(shape))
+assert(["reply", "list", "terminal"].includes(stream))
 const room = "local-chat", deviceId = "desk", label = "Local review"
 const bursts = 24, fragments = 48
 
@@ -67,6 +69,71 @@ async function seed(app) {
   return event => host.send({ type: "event", room, event })
 }
 
+// A running local command can have thousands of short output lines. Read
+// the middle while it grows, then move to the bottom to resume following.
+async function terminalTrial({ page, editor, emit, measure, timestamp, draft }) {
+  const send = delta => emit({ type: "bash_execution_update", delta })
+  const card = page.locator('[data-pi-part="transcript"] [data-pi-part="terminal-card"]').last()
+  const panel = card.locator('[data-pi-part="terminal-output"]')
+  let output = "First output\n"
+  send(output)
+  await card.locator("button[aria-expanded]").first().click()
+  await panel.waitFor()
+  await editor.focus()
+  const delays = []
+  const scroll = next => panel.evaluate(async (el, next) => {
+    if (next !== null) {
+      el.scrollTop = next === "end" ? el.scrollHeight : next
+      await new Promise(resolve => requestAnimationFrame(resolve))
+    }
+    return { top: el.scrollTop, remaining: el.scrollHeight - el.clientHeight - el.scrollTop }
+  }, next)
+  let anchor, reading, following
+  const sample = await measure(async () => {
+    for (let i = 0; i < bursts; i++) {
+      const marker = "end-" + String(i).padStart(3, "0")
+      const at = performance.now()
+      for (let j = 0; j < fragments; j++) {
+        const delta = "Step " + i + "." + j + "\nfirst\n中文\n" + (j === fragments - 1 ? marker : "last") + "\n"
+        output += delta
+        send(delta)
+      }
+      if (i % 3 === 0) {
+        await page.keyboard.insertText("!")
+        draft += "!"
+      }
+      await page.waitForFunction(text => document.querySelector('[data-pi-part="transcript"] [data-pi-part="terminal-output"]')
+        ?.textContent?.includes(text), marker)
+      delays.push(performance.now() - at)
+      if (i === 6) anchor = await scroll(240)
+      if (i === 15) {
+        reading = await scroll(null)
+        await scroll("end")
+      }
+    }
+    following = await scroll(null)
+    emit({ type: "message_end", message: { role: "bashExecution", command: "local-check", output, exitCode: 0, timestamp } })
+    emit({ type: "agent_settled" })
+    await card.getByText("local-check", { exact: true }).waitFor()
+  })
+  assert.equal(await editor.inputValue(), draft)
+  assert.equal(await panel.innerText(), output.slice(0, -1))
+  assert.ok(anchor.top > 0 && anchor.remaining > 0)
+  assert.equal(reading.top, anchor.top)
+  assert.ok(following.remaining <= 2)
+  assert.equal(await page.getByText("local-check", { exact: true }).count(), 1)
+  const nodes = await panel.locator("*").count()
+  return { ...sample, burstP95Ms: p95(delays), replyChars: output.length, draftChars: draft.length, nodes, anchor, reading, following }
+}
+
+function replyDelta(i, j, marker) {
+  const end = j === fragments - 1
+  if (stream !== "list") return end ? " " + marker + " " : j % 3 ? "abc" : "中"
+  if (j % 3 === 0) return "- **Review " + i + "." + Math.floor(j / 3) + "** "
+  if (j % 3 === 1) return "confirm that the long answer preserves every item on a narrow screen"
+  return (end ? " " + marker : "") + "\n"
+}
+
 async function trial(browser) {
   const app = await openDataRelay({ ratePerSec: 2000, rateBurst: 4000 })
   let page
@@ -98,19 +165,25 @@ async function trial(browser) {
     const message = { role: "assistant", timestamp, provider: "local", model: "example" }
     const update = fields => emit({ type: "message_update", assistantMessageEvent: { contentIndex: 0, ...fields } })
     emit({ type: "message_end", message: { role: "user", timestamp: timestamp - 1, content: "Measure the stream" } })
+    if (stream === "terminal") {
+      const response = await terminalTrial({ page, editor, emit, measure, timestamp, draft })
+      assert.deepEqual(errors, [])
+      return response
+    }
     emit({ type: "agent_start" })
     emit({ type: "message_start", message: { ...message, content: [] } })
     update({ type: "text_start" })
-    let answer = "First answer "
+    const listing = stream === "list"
+    let answer = listing ? "- **First answer**\n" : "First answer "
     update({ type: "text_delta", delta: answer })
-    await page.getByText(answer.trim()).first().waitFor()
+    await page.getByText("First answer", { exact: true }).first().waitFor()
     const delays = []
     const sample = await measure(async () => {
       for (let i = 0; i < bursts; i++) {
         const marker = "end-" + String(i).padStart(3, "0")
         const at = performance.now()
         for (let j = 0; j < fragments; j++) {
-          const delta = j === fragments - 1 ? " " + marker + " " : j % 3 ? "abc" : "中"
+          const delta = replyDelta(i, j, marker)
           answer += delta
           update({ type: "text_delta", delta })
         }
@@ -126,12 +199,21 @@ async function trial(browser) {
         delays.push(performance.now() - at)
       }
       update({ type: "text_end", content: answer })
+      // Wait for the authoritative message, including a final correction
+      // that the streamed text alone can never satisfy.
+      if (listing) answer = answer.trimEnd() + " · confirmed\n"
       emit({ type: "message_end", message: { ...message, content: [{ type: "text", text: answer }], stopReason: "stop" } })
       emit({ type: "agent_settled" })
-      await page.getByText(answer.trim(), { exact: true }).waitFor()
+      if (listing) {
+        await page.locator('[data-pi-part="assistant"] li').filter({ hasText: "· confirmed" }).waitFor()
+      } else await page.getByText(answer.trim(), { exact: true }).waitFor()
     })
     assert.equal(await editor.inputValue(), draft)
-    assert.equal(await page.getByText(answer.trim(), { exact: true }).count(), 1)
+    if (listing) {
+      const reply = page.locator('[data-pi-part="assistant"]').last()
+      assert.equal(await reply.locator("ul").count(), 1)
+      assert.deepEqual(await reply.locator("li").allTextContents(), answer.trimEnd().split("\n").map(row => row.slice(2).replaceAll("**", "")))
+    } else assert.equal(await page.getByText(answer.trim(), { exact: true }).count(), 1)
     assert.deepEqual(errors, [])
     return { ...sample, burstP95Ms: p95(delays), replyChars: answer.length, draftChars: draft.length }
   } finally {
@@ -144,7 +226,7 @@ const browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_C
 try {
   const trials = []
   for (let i = 0; i < rounds; i++) trials.push(await trial(browser))
-  console.log(JSON.stringify({ node: process.version, chromium: browser.version(), width, rate, rows, shape, bursts, fragments,
+  console.log(JSON.stringify({ node: process.version, chromium: browser.version(), width, rate, rows, shape, stream, bursts, fragments,
     trials, averageTaskMs: round(trials.reduce((n, t) => n + t.taskMs, 0) / trials.length) }, null, 2))
 } finally {
   await browser.close()

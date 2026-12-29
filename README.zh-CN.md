@@ -502,6 +502,8 @@ node test/labs/transcript-browser.mjs --cpu 2 --rows 900 --shape tools --rounds 
 node test/labs/team-browser.mjs --cpu 2 --shape markdown --rounds 3
 ```
 
+个人模式浏览器测试可以加上 `--stream list`，检查 385 个带格式的列表项和最后一次修正。加上 `--stream terminal` 可以模拟命令持续输出时上滑阅读，再回到底部跟随新输出。测试会核对完整输出、草稿和滚动位置。
+
 构建网页后，运行 `node test/labs/personal-link.mjs`，用 Chromium 批准电脑配对，验证设备密钥登录，再取消另一条申请。安装 Pi 后，`node test/labs/personal-pi.mjs` 会通过本机测试模型发送五条消息，切换真实 Pi 会话、复制最新回复并从较早回复创建分支，然后检查草稿恢复、上下文和用量总计。两者都使用临时配置。[团队版验证](DOC/team-api.md#storage-and-verification)覆盖共享会话、权限与长对话。
 
 Linux 上安装 Pi、Playwright 的 Chromium 浏览器、`zip` 和 `unzip` 后，可以运行下面的命令测试两个版本的安装包。测试在临时用户目录安装设备端，验证 Pi 自动启动，再将单独的团队工作进程接入打包后的服务器。两次浏览器测试各向本地测试模型发送一条请求。省略 `--with-pi` 时只做常规压缩包检查，无需安装 Pi。
