@@ -266,23 +266,46 @@ test("a real trash process moves the selected file instead of permanently unlink
   assert.equal(fs.existsSync(destination), true);
 });
 
-test("duplicate, changed, unlinked and newly unauthorized files cannot be substituted for a listed revision", async t => {
-  const { invoke, file, folder, id, config } = await fixture(t, { project: true });
+// A revision conflict schedules catalog reconciliation. Keep each initial
+// selection independent so another case's refresh cannot retire it early.
+test("a duplicate session file prevents renaming either copy", async t => {
+  const { invoke, file, folder, id, original } = await fixture(t, { project: true });
   const duplicate = path.join(folder, "456_" + id + ".jsonl");
+  const contents = fs.readFileSync(file);
   fs.copyFileSync(file, duplicate);
-  assert.equal((await invoke("rename", { name: "other" })).code, "revision_conflict");
-  fs.unlinkSync(duplicate);
-  fs.writeFileSync(config, '{"sessionDir":"new-folder"}');
-  assert.equal((await invoke("export")).code, "session_outside_root");
-  fs.writeFileSync(config, '{"sessionDir":"history"}');
-  const old = fs.statSync(file);
-  const source = fs.readFileSync(file, "utf8");
-  fs.writeFileSync(file, source.replace("Question one", "Question two"));
-  fs.utimesSync(file, old.atime, old.mtime);
-  assert.equal((await invoke("delete", { requireTrash: false })).code, "revision_conflict");
-  fs.unlinkSync(file);
-  assert.equal((await invoke("export")).code, "revision_conflict");
+  assert.equal((await invoke("rename", { name: "other", fileRevision: original })).code, "revision_conflict");
+  assert.deepEqual(fs.readFileSync(file), contents);
+  assert.deepEqual(fs.readFileSync(duplicate), contents);
 });
+
+test("a same-size rewrite with the old mtime cannot be deleted using the listed revision", async t => {
+  const { ctl, invoke, file, original, row } = await fixture(t, { project: true });
+  const old = fs.statSync(file);
+  const changed = fs.readFileSync(file, "utf8").replace("Question one", "Question two");
+  fs.writeFileSync(file, changed);
+  fs.utimesSync(file, old.atime, old.mtime);
+  const selection = { requireTrash: false, fileRevision: original };
+  assert.equal((await invoke("delete", selection)).code, "revision_conflict");
+  await ctl.publishLibrary();
+  assert.notEqual(row().fileRevision, original);
+  assert.equal((await invoke("delete", selection)).code, "revision_conflict");
+  assert.equal(fs.readFileSync(file, "utf8"), changed);
+});
+
+for (const moved of [true, false]) {
+  const cause = moved ? "changing the selected project folder" : "removing a session file";
+  test(cause + " blocks the listed revision before and after a catalog refresh", async t => {
+    const { ctl, invoke, file, config, row, original } = await fixture(t, { project: true });
+    if (moved) fs.writeFileSync(config, '{"sessionDir":"new-folder"}');
+    else fs.unlinkSync(file);
+    const selection = { fileRevision: original };
+    assert.equal((await invoke("export", selection)).code, moved ? "session_outside_root" : "revision_conflict");
+    await ctl.publishLibrary();
+    assert.equal(row(), undefined);
+    assert.equal((await invoke("export", selection)).code, "not_found");
+    assert.equal(fs.existsSync(file), moved);
+  });
+}
 
 test("session file and directory links are refused before content can be read or written", async t => {
   const { file, root, folder, invoke } = await fixture(t);
