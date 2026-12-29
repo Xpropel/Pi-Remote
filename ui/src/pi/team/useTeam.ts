@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react"
+import { watchAppVisibility } from "@/platform/appVisibility"
+import { isNativeApp } from "@/platform/android"
 import { describe, TeamError, type Resource, type TeamClient, type ViewerMutation } from "./api"
 import type { Body, Params } from "./generated/contract"
 import { sockets, viewerEvent, viewerReady, type Change, type Subscribe } from "./generated/events"
@@ -122,7 +124,9 @@ export function useTeamChannel(
   const [revisions, setRevisions] = useState(initial)
   const [preview] = useState(() => new TeamPreview())
   const selection = useRef({ project, thread, admin, devices })
-  const tryAgain = useRef<() => void>(() => {})
+  const wakeSocket = useRef<(refreshOpen: boolean) => void>(() => {})
+  const resume = useCallback(() => wakeSocket.current(false), [])
+  const retry = useCallback(() => wakeSocket.current(true), [])
   const subscribe = useRef<() => void>(() => {})
   const dirty = useRef(new Set<Revision>())
   const batch = useRef<number | undefined>(undefined)
@@ -218,7 +222,7 @@ export function useTeamChannel(
   }, [project, thread, admin, devices, preview])
 
   useEffect(() => {
-    let stopped = false, subscribed = false, retry = 400, lastFrame = 0
+    let stopped = false, subscribed = false, retryDelay = 400, lastFrame = 0
     let timer: number | undefined
     let current: WebSocket | undefined
     function connect() {
@@ -287,7 +291,7 @@ export function useTeamChannel(
             } else setConfirmed(active)
             if (!subscribed) {
               subscribed = true
-              retry = 400
+              retryDelay = 400
               setDisconnected(false)
               setConnected(true)
               setConnection(n => n + 1)
@@ -325,18 +329,18 @@ export function useTeamChannel(
           preview.clear()
           return client.onExpired?.()
         }
-        timer = window.setTimeout(connect, retry + Math.floor(Math.random() * 200))
-        retry = Math.min(12000, retry * 2)
+        timer = window.setTimeout(connect, retryDelay + Math.floor(Math.random() * 200))
+        retryDelay = Math.min(12000, retryDelay * 2)
       }
     }
-    function wake() {
+    function wake(refreshOpen: boolean) {
       if (document.hidden || stopped || !client.active) return
       if (current?.readyState === WebSocket.OPEN) {
         if (Date.now() - lastFrame > 75000) current.close()
         // Visibility can return just after the online event. Until the
         // current socket confirms its first selection, HTTP would still
         // read the prior grant. That confirmation already refreshes once.
-        else if (subscribed) refresh()
+        else if (subscribed && refreshOpen) refresh()
       } else if (!current || current.readyState === WebSocket.CLOSED) {
         clearTimeout(timer)
         connect()
@@ -347,14 +351,25 @@ export function useTeamChannel(
       setDisconnected(true)
       current?.close()
     }
-    tryAgain.current = wake
+    wakeSocket.current = wake
     const monitor = window.setInterval(() => {
       if (current?.readyState === WebSocket.OPEN && Date.now() - lastFrame > 75000) offline()
     }, 15000)
     connect()
-    window.addEventListener("online", wake)
+    // On a WebView, visibility and native activity arrive independently.
+    // Refresh once when both are present. Late native signals still
+    // check the transport. A new socket already refreshes when its first
+    // subscription is confirmed. Keep both recovery paths on the web.
+    let foreground = true
+    const unwatch = isNativeApp() ? watchAppVisibility(visible => {
+      const returning = visible && !foreground
+      foreground = visible
+      if (returning) wake(true)
+    }) : undefined
+    const online = unwatch ? resume : retry
+    if (!unwatch) document.addEventListener("visibilitychange", retry)
+    window.addEventListener("online", online)
     window.addEventListener("offline", offline)
-    document.addEventListener("visibilitychange", wake)
     return () => {
       stopped = true
       clearTimeout(timer)
@@ -364,16 +379,17 @@ export function useTeamChannel(
       transcript.current = undefined
       clearInterval(monitor)
       current?.close()
-      window.removeEventListener("online", wake)
+      unwatch?.()
+      window.removeEventListener("online", online)
       window.removeEventListener("offline", offline)
-      document.removeEventListener("visibilitychange", wake)
+      document.removeEventListener("visibilitychange", retry)
     }
-  }, [client, changed, refresh, preview, flush])
+  }, [client, changed, refresh, preview, flush, resume, retry])
   const projectReady = confirmed?.project === project && confirmed.admin === admin
   return {
     connected, connection, disconnected, projectReady, threadReady: projectReady && confirmed.thread === thread,
     devicesReady: connected && !!confirmed?.devices,
-    retry: () => tryAgain.current(), ...revisions, refresh, changed, flushChanges: flush,
+    retry, resume, ...revisions, refresh, changed, flushChanges: flush,
     preview, observeMessages,
   }
 }

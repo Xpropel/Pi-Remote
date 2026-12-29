@@ -159,7 +159,7 @@ function Workspace({ client, signOut, phone }: { client: TeamClient; signOut: ()
       return true
     }
   })
-  useEffect(() => attachAndroidAppListeners({ onBack: () => backRef.current(), onResume: channel.refresh }), [channel.refresh])
+  useEffect(() => attachAndroidAppListeners({ onBack: () => backRef.current(), onResume: channel.resume }), [channel.resume])
 
   return (
     <section className="pt-shell">

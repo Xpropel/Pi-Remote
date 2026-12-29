@@ -4406,6 +4406,109 @@ test("replacing an open snapshot preserves the conversation, draft and live task
   await expect(page.getByText("Shared files updated")).toHaveCount(2)
 })
 
+test("a native return revalidates an open snapshot once, keeps the reading position and honors replacement", async ({ page }) => {
+  const f = await setup()
+  const project = await f.project("Lab")
+  const session = await f.owner.start(project.id, { title: "Reading" })
+  const name = "report.txt"
+  const content = Array.from({ length: 1200 }, (_, n) => "Line " + n + " — weekly report").join("\n")
+  await replaceSnapshots(f, project, [{ name, content }])
+  await page.addInitScript(() => {
+    Object.assign(window, {
+      androidBridge: { postMessage() {} },
+      Capacitor: {
+        PluginHeaders: [{ name: "App", methods: [
+          { name: "addListener", rtype: "callback" }, { name: "removeListener", rtype: "promise" },
+          { name: "getState", rtype: "promise" }, { name: "getLaunchUrl", rtype: "promise" },
+        ] }],
+        nativeCallback(plugin: string, method: string, opts: { eventName: string }, callback: unknown) {
+          if (plugin === "App" && method === "addListener" && opts.eventName === "appStateChange") {
+            Reflect.set(window, "reportActivity", callback)
+          }
+          return opts.eventName
+        },
+        async nativePromise(_plugin: string, method: string) { return method === "getState" ? { isActive: true } : {} },
+      },
+    })
+  })
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await page.getByRole("button", { name: /Workspace/ }).click()
+  await button(page, session.title).click()
+  const draft = field(page, "Message")
+  await draft.fill("Keep this through the switch")
+  await button(page, name).click()
+  const file = dialog(page).locator(".pt-file")
+  await expect(file).toContainText("Line 1199")
+  await file.evaluate(el => { el.scrollTop = 2400 })
+  const path = f.api + "projects/" + project.id
+  const reads: string[] = []
+  page.on("request", req => {
+    if (req.method() !== "GET" || !req.url().startsWith(f.api)) return
+    const url = req.url().split("?")[0]
+    reads.push(url.includes("/files/") ? "file" : url === path ? "project" : url.split("/").at(-1)!)
+  })
+  const signal = (kind: "suspend" | "visible" | "active" | "online" | "visibleBeforeEvent") => page.evaluate(async kind => {
+    const native = (isActive: boolean) => Reflect.get(window, "reportActivity")({ isActive })
+    if (kind === "suspend") native(false)
+    if (kind === "active") native(true)
+    else if (kind === "online") window.dispatchEvent(new Event("online"))
+    else {
+      const hidden = kind === "suspend"
+      Object.defineProperty(document, "hidden", { configurable: true, value: hidden })
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: hidden ? "hidden" : "visible" })
+      if (kind !== "visibleBeforeEvent") document.dispatchEvent(new Event("visibilitychange"))
+    }
+    for (let i = 0; i < 4; i++) await new Promise(requestAnimationFrame)
+  }, kind)
+  const position = () => file.evaluate(el => el.scrollTop)
+  for (const first of ["active", "visible", "visibleBeforeEvent"] as const) {
+    reads.length = 0
+    await signal("suspend")
+    await signal(first)
+    await signal("online")
+    expect(reads).toEqual([])
+    const loaded = page.waitForResponse(res => res.url().startsWith(path + "/files/"))
+    await signal(first === "active" ? "visible" : "active")
+    await loaded
+    await expect.poll(position).toBe(2400)
+    if (first === "visibleBeforeEvent") await signal("visible")
+    await signal("online")
+    expect(reads.slice().sort()).toEqual(["file", "messages", "project", "summary", "threads"])
+  }
+
+  // A suspended WebView may never mark its document hidden.
+  reads.length = 0
+  await page.evaluate(() => Reflect.get(window, "reportActivity")({ isActive: false }))
+  const resumed = page.waitForResponse(res => res.url().startsWith(path + "/files/"))
+  await signal("active")
+  await resumed
+  await expect.poll(position).toBe(2400)
+  expect(reads.slice().sort()).toEqual(["file", "messages", "project", "summary", "threads"])
+
+  // A failed read still has a deliberate retry, independent of visibility.
+  await page.route(path + "/files/*", route => route.abort("failed"), { times: 2 })
+  await signal("suspend")
+  await signal("active")
+  await signal("visible")
+  await expect(file).toHaveCount(0)
+  await confirm(page, "Retry")
+  await expect.poll(position).toBe(2400)
+
+  // Revocation and replacement are never held back by background status.
+  await signal("suspend")
+  await replaceSnapshots(f, project, [{ name, content: "Revised\n" + content }])
+  await expect(file).toHaveCount(0)
+  await expect(dialog(page)).toContainText("This file has changed")
+  await signal("visible")
+  await signal("active")
+  await confirm(page, "Open updated file")
+  await expect(file).toContainText("Revised")
+  await expect.poll(position).toBe(0)
+  await confirm(page, "Close")
+  await expect(draft).toHaveValue("Keep this through the switch")
+})
+
 test("a withdrawn file response is released even while its dialog remains open", async ({ page }) => {
   const f = await setup()
   const project = await f.project("Desk")

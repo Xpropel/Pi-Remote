@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type MouseEvent } from "react"
+import { useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type MouseEvent, type RefObject } from "react"
 import { ChartColumn, Clock3, MessageSquare, Plus } from "lucide-react"
 import { t } from "@/i18n/index"
 import { FileTypeIcon } from "@/components/kit/diff/FileTypeIcon"
@@ -16,6 +16,7 @@ import { useListReturn, usePager } from "./Pager"
 import { useTeamData, useViewAction, type Channel } from "./useTeam"
 
 type FilePreview = { kind: "file"; file: FileItem; line?: number; endLine?: number }
+type FilePlace = { id: string; top: number }
 type FilePanel =
   | FilePreview
   | { kind: "ambiguous"; name: string; files: FileItem[]; line?: number; endLine?: number }
@@ -314,6 +315,7 @@ function SnapshotDialog({ client, projectId, channel, selected, files, error, op
   client: TeamClient; projectId: string; channel: Channel; selected: FilePreview
   files?: FileItem[]; error?: string; open: (file: FileItem) => void; close: () => void
 }) {
+  const place = useRef<FilePlace | null>(null)
   const current = files?.find(file => file.id === selected.file.id && file.name === selected.file.name)
   const preview = useTeamData(client, current ? client.resource("file", { projectId, fileId: current.id }) : undefined,
     channel.connection, { connection: channel.files })
@@ -342,20 +344,31 @@ function SnapshotDialog({ client, projectId, channel, selected, files, error, op
     }
     if (!current || !preview.data) return <p role="status">{t("Loading…")}</p>
     if (preview.data.name !== current.name) return <p role="alert">{t("The team service returned invalid data. Try again.")}</p>
-    return <Snapshot preview={selected} content={preview.data.content} />
+    return <Snapshot preview={selected} content={preview.data.content} place={place} />
   }
   return <Dialog title={current?.name ?? t("Shared files")} close={close}>{content()}</Dialog>
 }
 
-function Snapshot({ preview, content }: { preview: FilePreview; content: string }) {
+function Snapshot({ preview, content, place }: {
+  preview: FilePreview; content: string; place: RefObject<FilePlace | null>
+}) {
+  const body = useRef<HTMLPreElement>(null)
   const mark = useRef<HTMLElement>(null)
-  const { line, endLine } = preview
-  useEffect(() => { mark.current?.scrollIntoView({ block: "center" }) }, [line, content])
+  const { line, endLine, file: { id } } = preview
+  useLayoutEffect(() => {
+    const node = body.current
+    if (!node) return
+    // Rechecking a grant removes the old body. Retain just the position
+    // within this dialog and restore it only for the same immutable file.
+    if (place.current?.id === id) node.scrollTop = place.current.top
+    else mark.current?.scrollIntoView({ block: "center" })
+    return () => { place.current = { id, top: node.scrollTop } }
+  }, [id, line, place])
   const rows = line ? content.split("\n") : []
-  if (!line || line > rows.length) return <pre className="pt-file">{content}</pre>
+  if (!line || line > rows.length) return <pre ref={body} className="pt-file">{content}</pre>
   const end = Math.min(rows.length, endLine || line)
   return (
-    <pre className="pt-file">
+    <pre ref={body} className="pt-file">
       {line > 1 && rows.slice(0, line - 1).join("\n") + "\n"}
       <mark ref={mark} data-pi-line={line}>{rows.slice(line - 1, end).join("\n")}</mark>
       {end < rows.length && "\n" + rows.slice(end).join("\n")}
