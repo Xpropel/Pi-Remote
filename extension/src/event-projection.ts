@@ -631,7 +631,10 @@ export function projectEvent(event: any): any {
         const { content, cut } = tailContent(pr.content, PARTIAL_TAIL_CHARS);
         const npr: any = { ...pr, content: shrinkDeep(content) };
         if (cut) npr.truncatedHead = true;
-        if ("details" in npr && safeLen(npr.details) > HEAVY_FIELD_CHARS) npr.details = summarizeField(npr.details, safeLen(npr.details));
+        if ("details" in npr) {
+          const chars = safeLen(npr.details);
+          if (chars > HEAVY_FIELD_CHARS) npr.details = summarizeField(npr.details, chars);
+        }
         return { ...event, partialResult: npr };
       }
       return capHeavyFields(event, []);

@@ -111,6 +111,36 @@ test("the Pi extension and browser only infer retries for transient provider fai
   }
 })
 
+test("projectEvent: measure tool update details once and preserve the exact serialized boundary", () => {
+  const { HEAVY_FIELD_CHARS } = jiti(new URL("../extension/src/constants.ts", import.meta.url).pathname)
+  const update = (details) => {
+    const partialResult = Object.freeze({ content: [{ type: "text", text: "stream" }], details })
+    const event = Object.freeze({ type: "tool_execution_update", partialResult })
+    const result = ext.projectEvent(event).partialResult
+    assert.equal(partialResult.details, details)
+    assert.equal(result.content[0].text, "stream")
+    return result.details
+  }
+  const fits = ["x".repeat(HEAVY_FIELD_CHARS - 4)]
+  assert.equal(JSON.stringify(fits).length, HEAVY_FIELD_CHARS)
+  assert.equal(update(fits), fits)
+
+  // Some Pi tools materialize their details lazily. A second serialization
+  // would both repeat the work and report the size of a different snapshot.
+  let calls = 0
+  const details = {
+    toJSON() { return ++calls === 1 ? "x".repeat(HEAVY_FIELD_CHARS - 1) : null },
+  }
+  assert.deepEqual(update(details), {
+    omitted: true, kind: "object", length: undefined, chars: HEAVY_FIELD_CHARS + 1,
+  })
+  assert.equal(calls, 1)
+
+  const circular = []
+  circular.push(circular)
+  assert.deepEqual(update(circular), { omitted: true, kind: "array", length: 1, chars: Number.MAX_SAFE_INTEGER })
+})
+
 test("projectEvent: turn_end omits O(session) context and replaces large images without mutating source objects", () => {
   const image = { type: "image", mimeType: "image/png", data: bigPng }
   const message = { role: "assistant", content: [{ type: "text", text: "hi" }] }
