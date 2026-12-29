@@ -212,7 +212,10 @@ async function observe(ctl, op, scope, file, refresh) {
       prepareIndex(ctl, prior, op.content.tag, currentStamp, append ? op : null);
     if (index) op.indexed = true;
     if (index?.prior) index.reuseExcerpt = !!(prior.row.firstMessage || prior.row.firstMessageEnc || op.content.tag === "locked");
-    const archive = await readLibraryMetadata(file, () => catalog.current(ctl, op), index, observed, admit);
+    let previewWindow;
+    const remember = !prior && !index && stat.size > LARGE && op.content.tag !== "locked"
+      ? range => { previewWindow = range; } : undefined;
+    const archive = await readLibraryMetadata(file, () => catalog.current(ctl, op), index, observed, admit, remember);
     if (!archive) {
       if (!excluded) return unrelated(ctl, op, file, prior, project, refresh);
       if (currentStamp !== stamp(file)) throw new Error("Session changed while reading");
@@ -251,6 +254,7 @@ async function observe(ctl, op, scope, file, refresh) {
     if (owners) row.projectFile = true;
     if (index && catalog.current(ctl, op)) index.commit();
     record = { file, id: row.id, project, contentTag: op.content.tag, stamp: currentStamp, row };
+    if (previewWindow) record.previewWindow = previewWindow;
     if (append && (observed || index?.next?.linear || (!index && prior.liveWeight))) {
       record.liveWeight = index?.weight ?? prior.liveWeight ?? SessionIndexes.estimate(row.messageCount);
     }
@@ -739,6 +743,7 @@ async function readPreview(ctl, id, read, current) {
   const { record, code } = authorized(ctl, history.forRecord(ctl, ctl.publishedSessions.get(id)), id, read.fileRevision, mode);
   if (code) return code === "revision_conflict" ? "session_switched" : "not_found";
   const index = prepareIndex(ctl, record, mode.tag, record.stamp);
+  if (index && !index.prior && record.previewWindow) index.window = { ...record.previewWindow, row: record.row };
   const selection = history.selection(ctl);
   const sources = ctl.advertisedSources;
   const keyFile = ctl.keyFilePath;

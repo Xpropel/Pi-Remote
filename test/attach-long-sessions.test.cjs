@@ -855,6 +855,49 @@ test("a changed identity file blocks the old selection at delivery even without 
   assert.ok(!JSON.stringify(frames).includes(marker));
 });
 
+test("a first preview skips old tools and preserves a mixed tail only for the exact published revision", async t => {
+  const { ctl, frames, file, append, row, hint } = fixture(t);
+  let parent = "title";
+  for (let i = 0; i < 240; i++) {
+    const role = i % 11 === 0 ? "toolResult" : i % 2 ? "assistant" : "user";
+    const entry = message("tail" + i, parent, role, marker + "-" + i + "🌿" + "x".repeat(1200));
+    if (i === 1) Object.assign(entry.message, { provider: "local", model: "recent", thinkingLevel: "high" });
+    append(entry);
+    parent = entry.id;
+  }
+  await ctl.publishLibrary();
+  assert.equal(ctl.libraryIndexes, null);
+  const published = ctl.publishedSessions.get(id);
+  assert.ok(published.previewWindow);
+  assert.ok(!JSON.stringify(published.previewWindow).includes(marker));
+  assert.equal(Object.hasOwn(row(), "previewWindow"), false);
+  const expected = ctl.archiveWire(library.readArchive(file));
+  assert.ok(expected.truncated);
+  // Treat a mismatched count as a hint failure and read the full branch.
+  const index = { unchanged: true, window: { ...published.previewWindow, row: row(), rows: 0 } };
+  const fallback = await library.readLibraryPreview(file, () => true, index);
+  assert.equal(index.next.window, undefined);
+  assert.deepEqual(ctl.archiveWire(fallback), expected);
+  assert.deepEqual(library.readArchive(file, { index, textBudget: 48 }).messages,
+    library.readArchive(file, { textBudget: 48 }).messages);
+  assert.equal(index.next.window, undefined);
+  const reads = countReads(t);
+  await preview(ctl, id, "mixed-tail");
+  const firstBytes = reads();
+  assert.deepEqual(frames.at(-1).session, expected);
+  assert.ok(firstBytes > 0 && firstBytes < fs.statSync(file).size / 2, "do not reread the hidden tool body");
+  assert.equal(ctl.libraryIndexes.entries.get(file).digest, undefined);
+  assert.ok(!JSON.stringify(ctl.libraryIndexes.entries.get(file)).includes(marker));
+  await preview(ctl, id, "mixed-again");
+  assert.deepEqual(frames.at(-1).session, expected);
+  append(message("replacement", "question", "assistant", "Selected another branch"));
+  await preview(ctl, id, "mixed-stale");
+  assert.equal(frames.at(-1).code, "session_switched");
+  await hint();
+  await preview(ctl, id, "mixed-replaced");
+  assert.deepEqual(frames.at(-1).session.messages.map(item => item.id), ["question", "replacement"]);
+});
+
 test("a dense history learns only visible positions on demand, rereads selected messages and resets on a branch switch", async t => {
   const { openAckJson } = require("../deploy/lib/attach-launch.cjs");
   const { ctl, frames, file, cwd, append, row, hint } = fixture(t, { small: true });
@@ -888,7 +931,11 @@ test("a dense history learns only visible positions on demand, rereads selected 
     assert.ok(!JSON.stringify(ctl.libraryIndexes.entries.get(file)).includes(marker));
     assert.ok(ctl.libraryIndexes.bytes + (ctl.libraryIndexes.scratch?.length || 0) <= 8 * 1024 * 1024);
   };
+  const coldReads = countReads(t);
   await preview(ctl, id, "static");
+  const amount = coldReads();
+  assert.ok(amount > 0 && amount < fs.statSync(file).size * 0.6,
+    "the first preview of an unchanged dense log reads its visible tail and first question");
   await checkRepeat("static-repeat");
   const initial = ctl.libraryIndexes.entries.get(file);
   assert.equal(initial.digest, undefined);

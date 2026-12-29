@@ -186,6 +186,17 @@ function* buildActiveBranch(entries, { byId = null, leafId = null } = {}) {
     }
   }
   if (!cur) return [...entries];
+  // A common Pi log is already in branch order. Unique IDs, a real
+  // root, the selected final leaf and every parent link must agree.
+  // Only return the original array for a verified linear branch so the
+  // preview can safely use file order. Fall back to the cancellable walk.
+  if (map.size === entries.length && cur === entries.at(-1) && entries[0]?.parentId === null) {
+    let i = 1;
+    while (i < entries.length && entries[i].parentId === entries[i - 1].id) {
+      if (++i % 512 === 0) yield;
+    }
+    if (i === entries.length) return entries;
+  }
   const out = [];
   const seen = new Set();
   while (cur && typeof cur.id === "string" && !seen.has(cur.id)) {
@@ -292,8 +303,8 @@ function readArchive(file, options = {}) {
   return stream.collect(archiveSteps(file, options));
 }
 
-function readLibraryMetadata(file, current, index, observed, admit) {
-  const steps = archiveSteps(file, { requireHeader: true, metadataOnly: true, index, observed, admit });
+function readLibraryMetadata(file, current, index, observed, admit, rememberWindow) {
+  const steps = archiveSteps(file, { requireHeader: true, metadataOnly: true, index, observed, admit, rememberWindow });
   return observed && observed.size <= 65536n ? stream.collect(steps) : stream.collectAsync(steps, current);
 }
 
@@ -325,7 +336,8 @@ function* archiveSteps(file, options) {
   if (cached) parsed = cached.parsed;
   else if ((index && !learn) || stat.size > stream.LARGE) {
     parsed = yield* stream.scan(file, stat, { strict: false, textOf, clipPreview, perMessage,
-      index, admit: options.admit, metadataOnly: options.metadataOnly, preview: !options.metadataOnly });
+      index, admit: options.admit, metadataOnly: options.metadataOnly, preview: !options.metadataOnly,
+      window: preview && !index.prior ? index.window : undefined });
     if (!parsed) return null;
   } else {
     const raw = yield* stream.contents(file, stat, false, options.admit, false, learn ? index : null);
@@ -342,12 +354,18 @@ function* archiveSteps(file, options) {
   }
   const next = index?.next;
   const previous = next?.retained?.linear;
-  const branch = cached ? cached.preview.entries : previous ? entries : yield* buildActiveBranch(entries, { byId, leafId });
-  const models = cached ? cached.linear.models : modelState(branch, previous?.models);
+  const window = next?.window;
+  // A compact index or an exact, contiguous preview window already
+  // identifies the suffix in branch order. Other files need a parent walk.
+  const branch = cached ? cached.preview.entries :
+    previous || window ? entries : yield* buildActiveBranch(entries, { byId, leafId });
+  const models = window ? { lastModel: window.row.lastModel, lastThinkingLevel: window.row.lastThinkingLevel }
+    : cached ? cached.linear.models : modelState(branch, previous?.models);
   const { lastModel, lastThinkingLevel } = models;
   const messages = [];
-  let messageCount = cached ? cached.linear.messageCount - branch.length : previous?.messageCount || 0;
-  let firstMessage = null, firstUser = cached?.preview.firstUser;
+  let messageCount = window ? window.row.messageCount - window.count :
+    cached ? cached.linear.messageCount - branch.length : previous?.messageCount || 0;
+  let firstMessage = null, firstUser = window?.first ?? cached?.preview.firstUser;
   if (previous?.hasFirstUser) index.sameExcerpt = true;
   for (const entry of branch) {
     if (entry?.type !== "message" || !entry.message) continue;
@@ -363,7 +381,9 @@ function* archiveSteps(file, options) {
     messageCount++;
     if (!options.metadataOnly) messages.push({ id: String(entry.id || messages.length), role, entry, text, length });
   }
-  if (next) {
+  if (window) {
+    next.linear = { entryCount: window.entryCount, messageCount, models, hasFirstUser: !!firstUser };
+  } else if (next) {
     // The active totals can stand in for the prefix only when its
     // parent chain reaches a real root and the selected leaf is known.
     const compact = options.metadataOnly ? (previous ||
@@ -407,6 +427,10 @@ function* archiveSteps(file, options) {
   if (options.metadataOnly) {
     // Do not retain a slice of a large user message or duplicate the
     // already-owned absolute path in every confirmed observation.
+    if (options.rememberWindow && messageCount * perMessage > budget) {
+      const range = stream.previewWindow(parsed, branch, firstUser, budget, metadata.sizeBytes);
+      if (range) options.rememberWindow(range);
+    }
     const detached = JSON.parse(JSON.stringify(metadata));
     detached.path = file;
     return detached;
@@ -425,7 +449,8 @@ function* archiveSteps(file, options) {
     if (fd !== null) stream.check(fd, stat);
     for (let n = start; n < messages.length; n++) {
       const { id, role, entry, text } = messages[n];
-      const body = fd === null ? text : clipPreview(textOf(stream.readEntry(fd, entry, true).message).trim(), perMessage);
+      const body = window ? entry.previewText :
+        fd === null ? text : clipPreview(textOf(stream.readEntry(fd, entry, true).message).trim(), perMessage);
       const timestamp = parseTimestampMs(entry.timestamp);
       if (entry === firstUser && !metadata.firstMessage) metadata.firstMessage = clipPreview(body, 80);
       kept.push({ id, role, text: body, ...(timestamp !== undefined && { timestamp }) });

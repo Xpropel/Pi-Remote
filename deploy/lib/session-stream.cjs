@@ -311,6 +311,39 @@ class SessionIndexes {
   }
 }
 
+// During discovery keep only the byte boundary of a dense, contiguous
+// visible tail and the first question's position. Never build a table of
+// offsets for an unopened history. A branch, gap or large record falls
+// back to the regular preview. The selection is local to a file revision.
+function previewWindow(parsed, branch, firstUser, budget, size) {
+  const { entries } = parsed;
+  // buildActiveBranch returns the original array only after checking
+  // uniqueness, the root and selected leaf, and every parent link.
+  if (!parsed.streamed || entries !== branch) return;
+  let start, count = 0, omitted = false;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (!entry.chars) continue;
+    if (entry.chars > budget) { omitted = true; break; }
+    count++;
+    if (entry[position].length > CHUNK || SessionIndexes.exceedsBudget(count)) return;
+    budget -= entry.chars;
+    start = i;
+  }
+  if (!omitted || start === undefined) return;
+  const offset = entries[start][position].offset;
+  if (size - offset > LARGE || offset < size / 2) return;
+  let first;
+  if (firstUser && firstUser[position].offset < offset) {
+    const point = firstUser[position];
+    if (point.length >= CHUNK || typeof firstUser.id !== "string" || firstUser.id.length > 128) return;
+    // Detach even a short ID from its decoded input line.
+    const id = JSON.parse(JSON.stringify(firstUser.id));
+    first = { type: "message", id, message: { role: "user" }, [position]: point };
+  }
+  return { offset, count, rows: entries.length - start, entryCount: entries.length, first };
+}
+
 // File growth is not evidence of append. Confirm every old byte from
 // the already checked descriptor before reusing even one parent link.
 // A mismatch simply falls back to the ordinary full parser.
@@ -363,14 +396,15 @@ function* scan(file, observed, options) {
   // A first preview needs line offsets only. Hash a changing file when
   // it may benefit from reuse on a later append, never a static library.
   let hash = index && !index.unchanged ? createHash("sha256") : null;
-  let retained, first, priorRows = 0;
+  let retained, first, window, priorRows = 0;
   let entries = [], byId = new Map();
   const labels = new Map();
   let header, leafId = null, name = "", lineNo = 0, excerpt = false;
   const decoder = strict ? new TextDecoder("utf-8", { fatal: true }) : null;
-  const consume = (bytes, offset) => {
+  const consume = (bytes, offset, from = 0, to = bytes.length) => {
     lineNo++;
-    const raw = (decoder ? decoder.decode(bytes) : bytes.toString("utf8")).trim();
+    const length = to - from;
+    const raw = (decoder ? decoder.decode(bytes.subarray(from, to)) : bytes.toString("utf8", from, to)).trim();
     if (!raw) return;
     let value;
     try { value = JSON.parse(raw); } catch { /* Report line number only. */ }
@@ -387,7 +421,7 @@ function* scan(file, observed, options) {
     if (strict && value.type === "session") throw new Error("Multiple session headers");
     if (entries.length + priorRows >= MAX_ENTRIES) throw new Error("Too many session entries for a file preview");
     const { type, id, timestamp } = value;
-    const entry = { type, id, timestamp, [position]: { offset, length: bytes.length } };
+    const entry = { type, id, timestamp, [position]: { offset, length } };
     if (Object.hasOwn(value, "parentId")) entry.parentId = value.parentId;
     if (type === "leaf") leafId = value.leafId || value.leaf || leafId;
     if (typeof id === "string" && id) {
@@ -405,15 +439,18 @@ function* scan(file, observed, options) {
       const m = value.message;
       entry.message = { role: m.role, provider: m.provider, modelId: m.modelId || m.model, thinkingLevel: m.thinkingLevel };
       if (!strict && (m.role === "user" || m.role === "assistant")) {
-        if (bytes.length >= CHUNK && Array.isArray(m.content) && m.content.some(b => b?.type === "image")) {
-          entry[position].images = imageSpans(bytes);
+        if (length >= CHUNK && Array.isArray(m.content) && m.content.some(b => b?.type === "image")) {
+          entry[position].images = imageSpans(bytes.subarray(from, to));
         }
         const text = clipPreview(textOf(m).trim(), perMessage);
         entry.chars = text.length;
+        // The selected window is already bounded. Avoid decoding its
+        // messages twice. rememberPreview retains only their positions.
+        if (window) entry.previewText = text;
         // Only one excerpt is displayed. A different active branch
         // can reread its first question by position. Keep a detached
         // excerpt for large records to avoid decoding them twice.
-        if (text && m.role === "user" && (!excerpt || bytes.length >= CHUNK)) {
+        if (text && m.role === "user" && (!excerpt || length >= CHUNK)) {
           entry.summary = Buffer.from(clipPreview(text, 80)).toString();
           excerpt = true;
         }
@@ -429,6 +466,15 @@ function* scan(file, observed, options) {
     // Only the offset index needs numeric sizes and timestamps.
     stat = typeof observed.size === "bigint" ? fs.fstatSync(fd) : observed;
     if (admit && !admit(readHeader(fd, stat.size)?.header ?? null)) return null;
+    if (options.window) {
+      const actual = readHeader(fd, stat.size)?.header;
+      if (actual?.type === "session" && actual.id === options.window.row.id) {
+        window = options.window;
+        header = actual;
+        name = window.row.name || "";
+        start = window.offset;
+      }
+    }
     const usable = !prior?.linear || (options.metadataOnly && (stat.size <= LARGE || prior.stat.size > LARGE) &&
       (index.reuseExcerpt || !prior.linear.hasFirstUser));
     if (hash && prior?.digest && usable && prior.parsed.endsWithNewline && stat.size > prior.stat.size &&
@@ -459,12 +505,16 @@ function* scan(file, observed, options) {
       while (line < n) {
         const delimiter = block.indexOf(10, line);
         const end = delimiter < 0 ? n : delimiter;
-        const part = data.subarray(line, end);
-        span += part.length;
+        span += end - line;
         if (span > MAX_LINE) throw new Error("Session entry exceeds the 64 MiB line limit");
-        if (delimiter < 0) { carry.push(part); break; }
-        consume(carry.length ? Buffer.concat([...carry, part], span) : part, start);
-        carry = [];
+        // Decode complete lines directly from the read buffer. Only
+        // split records need a list of fragments and a single join.
+        if (delimiter < 0) { carry.push(data.subarray(line, end)); break; }
+        if (carry.length) {
+          carry.push(data.subarray(line, end));
+          consume(Buffer.concat(carry, span), start);
+          carry.length = 0;
+        } else consume(data, start, line, end);
         span = 0;
         line = end + 1;
         start = pos + line;
@@ -479,6 +529,10 @@ function* scan(file, observed, options) {
     if (span) consume(Buffer.concat(carry, span), start);
     check(fd, observed);
   } finally { fs.closeSync(fd); }
+  if (window && (entries.length !== window.rows ||
+      entries.reduce((count, entry) => count + (entry.chars ? 1 : 0), 0) !== window.count)) {
+    return yield* scan(file, observed, { ...options, window: undefined });
+  }
   if (retained?.linear && !continuesBranch(retained, entries, byId, leafId)) {
     // A new leaf, gap or duplicate ID requires the full parent walk.
     index.prior = null;
@@ -486,7 +540,7 @@ function* scan(file, observed, options) {
   }
   if (!header) throw new Error("Missing Pi session header");
   const parsed = { header, entries, byId, labels, name, leafId, endsWithNewline: last === 10, streamed: true };
-  if (index) index.next = { parsed, stat, first, digest: hash?.digest("hex"), retained };
+  if (index) index.next = { parsed, stat, first, digest: hash?.digest("hex"), retained, window };
   return parsed;
 }
 
@@ -513,4 +567,4 @@ async function collectAsync(iterator, current = () => true, turnMs = 7) {
   } finally { iterator.return(); }
 }
 
-module.exports = { SessionIndexes, LARGE, sameVersion, check, open, readHeader, contents, readEntry, scan, collect, collectAsync };
+module.exports = { SessionIndexes, previewWindow, LARGE, sameVersion, check, open, readHeader, contents, readEntry, scan, collect, collectAsync };
