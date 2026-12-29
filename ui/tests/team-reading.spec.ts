@@ -607,6 +607,53 @@ const frames = (page: Page) => page.evaluate(async () => {
   for (let i = 0; i < 6; i++) await new Promise(requestAnimationFrame)
 })
 
+test("a long plain list keeps its numbering, selection and position as later items arrive", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 720 })
+  const text = Array.from({ length: 120 }, (_, i) => (i + 7) + ". 发布计划 " + i + " · Review the release notes.").join("\n")
+  await append(page, text)
+  const list = page.locator(".pt-transcript ol")
+  await expect(list).toHaveCount(1)
+  await expect(list).toHaveAttribute("start", "7")
+  const rows = list.getByRole("listitem")
+  await expect(rows).toHaveCount(120)
+  const item = rows.nth(20)
+  const original = await item.elementHandle()
+  await item.evaluate(el => {
+    el.scrollIntoView({ block: "center" })
+    getSelection()!.setBaseAndExtent(el.firstChild!, "发布计划 20".length, el.firstChild!, 0)
+  })
+  await frames(page)
+  const top = (await item.boundingBox())!.y
+  const stillReading = async () => {
+    await frames(page)
+    await expect(item).toBeInViewport()
+    expect(Math.abs((await item.boundingBox())!.y - top)).toBeLessThan(3)
+    expect(await page.evaluate(() => getSelection()?.toString())).toBe("发布计划 20")
+  }
+  await append(page, "\n127. ")
+  await stillReading()
+  await expect(rows).toHaveCount(120)
+  await append(page, "下一步")
+  await expect(rows.last()).toHaveText("下一步")
+  expect(await original.evaluate(el => el.isConnected)).toBe(true)
+  await stillReading()
+  const complete = text + "\n127. 下一步"
+  await page.evaluate(body => Reflect.get(window, "finishReply")(body), complete)
+  await expect(page.locator(".pt-transcript article[data-team-message] ol")).toHaveCount(1)
+  await stillReading()
+  await button(page, "Jump to latest").click()
+  await append(page, "- Review the release notes\n".repeat(100))
+  const bullets = page.locator(".pt-transcript ul")
+  await expect(bullets.getByRole("listitem")).toHaveCount(100)
+  await bullets.getByRole("listitem").last().evaluate(el => {
+    getSelection()!.setBaseAndExtent(el.firstChild!, 0, el.firstChild!, 6)
+  })
+  await append(page, "- **Verified**")
+  await expect(bullets.locator("li strong")).toHaveText("Verified")
+  await expect(bullets.getByRole("listitem")).toHaveCount(101)
+  expect(await page.evaluate(() => getSelection()?.toString())).toBe("Review")
+})
+
 for (const fallback of [false, true]) test.describe(fallback ? "Older WebView composer" : "Native field sizing", () => {
   test.use({ viewport: { width: 600, height: 780 }, isMobile: true, hasTouch: true })
 

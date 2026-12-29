@@ -6,7 +6,7 @@ import fs from "node:fs"
 import path from "node:path"
 import { pathToFileURL, fileURLToPath } from "node:url"
 import { closeOpenMarkdown, stableChunksOf } from "../ui/src/components/pi/conversation/streamChunks.ts"
-import { plainParagraph, plainTableRows, replySections } from "../ui/src/components/pi/conversation/replySections.ts"
+import { plainList, plainParagraph, plainTableRows, replySections } from "../ui/src/components/pi/conversation/replySections.ts"
 import { splitStreamingMarkdown } from "../ui/src/components/ui/streaming-markdown-core.ts"
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
@@ -21,6 +21,49 @@ test("incremental text keeps CJK punctuation, joined emoji and combining marks i
   assert.equal(chunks.join(""), text)
   assert(chunks.slice(0, -1).every(chunk => chunk.endsWith("，")))
   assert.deepEqual(plainParagraph("零💬".repeat(1800)), ["零💬".repeat(1800)])
+})
+
+test("long tight lists keep native numbering, Unicode item text and the streaming marker holdback", () => {
+  const rows = Array.from({ length: 120 }, (_, i) => "发布计划 " + i + " · Check mobile devices 👩🏻‍💻 é.")
+  for (const newline of ["\n", "\r\n"]) {
+    for (const start of [undefined, 0, 1, 27]) {
+      const text = rows.map((item, i) => (start === undefined ? "-" : (start + i) + ".") + " " + item).join(newline)
+      const [list] = marked.lexer(text)
+      assert.equal(list.type, "list")
+      assert.equal(list.loose, false)
+      assert.equal(list.ordered ? list.start : undefined, start)
+      const expected = { rows: list.items.map(item => item.text), start }
+      assert.deepEqual(expected.rows, rows)
+      assert.deepEqual(plainList(text), expected)
+      assert.deepEqual(plainList(text + newline), expected)
+      for (const marker of start === undefined ? ["-", "- "] : ["1", "121", "121.", "121. "]) {
+        const input = text + newline + marker
+        assert.equal(closeOpenMarkdown(input), text + newline)
+        assert.deepEqual(plainList(input, true), expected)
+        assert.equal(plainList(input), null)
+        assert.equal(plainList(input + newline, true), null)
+      }
+      const next = text + newline + (start === undefined ? "- " : "1. ") + "新增任务 "
+      assert.deepEqual(plainList(next, true), { rows: [...rows, "新增任务"], start })
+    }
+  }
+})
+
+test("ambiguous, loose, nested and formatted lists stay on the Markdown path", () => {
+  const text = "- Review the release notes\n".repeat(100)
+  for (const line of [
+    "", "   ", "  - nested", "- - nested", "- 1. nested", "- 3) nested", "-     indented", "-\titem",
+    "- [ ] to do", "- [x] done", "- > quote", "- # heading", "- ---", "- \x60\x60\x60js", "- <div>",
+    "- Item **bold**", "- Item _italic_", "- Item ~~old~~", "- Item \x60code\x60", "- Item &amp; more",
+    "- Item [link](page)", "- See src/main.ts", "- Read README.md", "- Open www.example.com",
+    "- Visit https://example.test", "- Contact user@example.org", "- Item \\*", "- Item\0", "- Item\u00a0",
+    "+ different bullet", "1. numbered now", "continuation", "~~~text", "| Table |",
+  ]) {
+    for (const live of [false, true]) assert.equal(plainList(text + line + "\n- Last", live), null, line)
+  }
+  assert.equal(plainList("- One\n- Two"), null)
+  assert.equal(plainList(text.replaceAll("- ", "1234567890. ")), null)
+  assert.equal(plainList("~~~text\n" + text + "~~~"), null)
 })
 
 test("long plain tables keep one accessible header and every GFM cell including empty values", () => {

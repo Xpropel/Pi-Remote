@@ -67,6 +67,29 @@ export function plainParagraph(text: string): string[] | null {
   return parts
 }
 
+// A tight, single-level list can grow by one item without reparsing the
+// entire block. Require one space and a letter after each marker to rule
+// out nested lists, indented blocks and other Markdown at the item start.
+export function plainList(text: string, streaming = false) {
+  if (text.length < TARGET) return null
+  const ordered = text[0] !== "-"
+  const marker = ordered ? /^\d{1,9}\. (?=\p{L})/u : /^- (?=\p{L})/u
+  if (!marker.test(text)) return null
+  if (/[\x60\\<>[\]#_*~|&@/]|\.\S|\r(?!\n)|[^\S \r\n]/.test(text) || text.includes("\0")) return null
+  const rows = text.split(/\r?\n/)
+  const last = rows.at(-1)!
+  // Match closeOpenMarkdown's holdback of an unfinished final marker.
+  if (!last || (streaming && (ordered ? /^\d{1,9}\.? *$/ : /^- *$/).test(last))) rows.pop()
+  if (rows.length < 8) return null
+  const start = ordered ? Number.parseInt(rows[0], 10) : undefined
+  for (let i = 0; i < rows.length; i++) {
+    const prefix = marker.exec(rows[i])
+    if (!prefix) return null
+    rows[i] = rows[i].slice(prefix[0].length).trimEnd()
+  }
+  return { rows, start }
+}
+
 // A complete rectangular table of unformatted cells needs no inline parser.
 // Reject escapes, links, entities, alignment and continuation rows. Leave
 // malformed tables to the Markdown parser. If the current stream ends in

@@ -15,6 +15,7 @@ import { formatFileTarget, looksLikeFilePath, parseFileLinkTarget, parseFileTarg
 import { FileRefOriginContext, usePiTranscriptActions } from "./actions"
 import { PiDisclosure } from "./PiCard"
 import { PiCodeBlock } from "./PiCodeBlock"
+import { plainList } from "./replySections"
 import { closeOpenMarkdown, stableChunksOf } from "./streamChunks"
 import { T_SECONDARY, TOUCH_44, TOUCH_44_TEXT } from "./styles"
 import type { PiInline, PiProseNode } from "@/components/pi/shared/types"
@@ -364,6 +365,17 @@ export function PlainReplyTable({ rows }: { rows: readonly string[] }) {
       </ReplyTable>
     </AgentProse>
   )
+}
+
+// Match the text nodes between Markdown list items so a selection keeps
+// the same offsets if a later item needs the full Markdown renderer.
+const PlainListItem = memo(function PlainListItem({ text }: { text: string }) {
+  return <><li>{linkifyBareFileChildren(text)}</li>{"\n"}</>
+})
+
+function PlainReplyList({ rows, start }: NonNullable<ReturnType<typeof plainList>>) {
+  const items = rows.map((text, i) => <PlainListItem key={i} text={text} />)
+  return start === undefined ? <ul>{"\n"}{items}</ul> : <ol start={start === 1 ? undefined : start}>{"\n"}{items}</ol>
 }
 
 // Source line numbers remain stable when a live fence moves between
@@ -752,9 +764,10 @@ function PiFold({
 
 /** Assistant prose (D05 / D06; compose from kit: AgentProse, CodeChip, FileChip, InlineLink). No caret bar while streaming. */
 export function PiProse({ nodes, markdown, lineOffset = 0, streaming, cut, fold, className }: PiProseProps) {
+  const list = markdown && !cut ? plainList(markdown, streaming) : null
   const prose = (
     <AgentProse>
-      {markdown != null ? (
+      {list ? <PlainReplyList {...list} /> : markdown != null ? (
         streaming ? (
           <StreamingMarkdown text={markdown} lineOffset={lineOffset} />
         ) : (
