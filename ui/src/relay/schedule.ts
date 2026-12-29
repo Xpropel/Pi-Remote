@@ -128,6 +128,27 @@ export function localScheduleTimes(value: string): number[] {
   return [...candidates].sort((left, right) => left - right)
 }
 
+export const deviceTimeZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone
+
+// Keep the displayed date, offset and possible instants from the same zone.
+// Typing in the message must not reinterpret an otherwise unchanged time.
+export function scheduleTime(when: string, zone = deviceTimeZone(), choice?: number, submitted = false) {
+  const times = localScheduleTimes(when).map(at => ({ at, offset: utcOffset(at) }))
+  const instant = times.length === 1 ? times[0].at : times.find(time => time.at === choice)?.at
+  return { when, zone, times, instant, submitted }
+}
+
+export function inDeviceZone(time: ReturnType<typeof scheduleTime>) {
+  const zone = deviceTimeZone()
+  if (time.zone === zone) return time
+  // An unsent local minute follows the phone. Once submitted, show the
+  // same instant in the new zone, including the correct repeated hour.
+  if (time.submitted && time.instant !== undefined) {
+    return scheduleTime(toLocalInputValue(time.instant), zone, time.instant, true)
+  }
+  return scheduleTime(time.when, zone, time.times.length > 1 ? time.instant : undefined)
+}
+
 export function formatClock(at: number): string {
   const d = new Date(at)
   return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`

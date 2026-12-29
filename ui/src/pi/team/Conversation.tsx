@@ -1,4 +1,4 @@
-import { Component, memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react"
+import { Component, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react"
 import { ArrowDownToLine, ArrowUp, Clock3, List, Maximize2, Minimize2, Search, Trash2 } from "lucide-react"
 import { PiUserTurn } from "@/components/pi/conversation/PiTurnParts"
 import { PiReply } from "@/components/pi/conversation/PiReply"
@@ -6,7 +6,7 @@ import { FileRefOriginContext } from "@/components/pi/conversation/actions"
 import { LiveReplyBody } from "@/components/pi/conversation/LiveReplyBody"
 import { t } from "@/i18n/index"
 import { hasTeamCredential, historyStates, prompt, type MessageMatch } from "./generated/models"
-import { localScheduleTimes, toLocalInputValue, utcOffset } from "@/relay/schedule"
+import { deviceTimeZone, inDeviceZone, scheduleTime, toLocalInputValue } from "@/relay/schedule"
 import { useDeviceTimeZone } from "./useDeviceTimeZone"
 import { problemOf, rejectedWrite, TeamError, type TeamProblem, has, type CurrentProject, type History, type TaskStatus, type TeamClient } from "./api"
 import { Dialog, KeyField, Problem } from "./controls"
@@ -612,8 +612,8 @@ function Transcript({ client, path, data, channel, readError, header, projectRev
   )
 }
 
-function scheduleError(times: number[], selected: number | undefined, now = Date.now()) {
-  if (!times.length) return t("This time does not exist in your time zone. Choose another time.")
+function scheduleError(time: ReturnType<typeof scheduleTime>, selected: number | undefined, now = Date.now()) {
+  if (!time.times.length) return t("This time does not exist in your time zone. Choose another time.")
   if (selected === undefined) return t("This time occurs twice. Choose the UTC offset.")
   if (selected <= now) return t("Choose a time in the future.")
   return ""
@@ -650,12 +650,15 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
   const { drafts } = client
   const draft = useSyncExternalStore(drafts.subscribe, () => drafts.get(path))
   const { message, scheduled, busy, retry, review } = draft
-  const zone = useDeviceTimeZone(scheduled)
-  // Existing schedules and unconfirmed sends have a fixed instant. Display
-  // that instant in the device's current zone, including a repeated hour.
+  const [zone, setZone] = useDeviceTimeZone(scheduled)
+  // A new local minute follows the device. Existing tasks and lost receipts
+  // retain their exact instant, including any sub-minute part of the due time.
   const fixedDue = draft.submittedDue ?? draft.originalDue
-  const due = fixedDue === undefined ? draft.due : toLocalInputValue(fixedDue)
-  const occurrence = fixedDue === undefined ? draft.occurrence : String(fixedDue - fixedDue % 60_000)
+  const time = useMemo(() => {
+    if (fixedDue !== undefined) return scheduleTime(toLocalInputValue(fixedDue), zone, fixedDue - fixedDue % 60_000, true)
+    return scheduleTime(draft.due, zone, Number(draft.occurrence))
+  }, [draft.due, draft.occurrence, fixedDue, zone])
+  const { when: due, times } = time
   const ready = channel.connected && channel.threadReady
   // A lost response can leave the source cancelled or dismissed. In that case an
   // unchanged operation ID is the only way to recover its receipt safely.
@@ -668,8 +671,6 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
       ? row.state === retry.replacePending && row.dispatched === null
       : historyStates.some(state => state === row.state))
   const authorized = !retry || (ready && (uncertain || (matched && !status.error && status.generation === channel.taskStatus)))
-  const times = scheduled && due ? localScheduleTimes(due) : []
-  const instant = fixedDue ?? (times.length === 1 ? times[0] : times.find(at => String(at) === occurrence))
   const [issue, report] = useState<{ source?: string; problem: TeamProblem; rejected?: boolean }>()
   const local = issue?.source === retry?.taskId ? issue : undefined
   const error = local?.problem ?? draft.rejectedEdit ?? draft.problem
@@ -790,10 +791,17 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
       setError({ message: t("Enter a message of up to 32 KB.") })
       return
     }
-    const date = scheduled ? instant : undefined
+    const date = scheduled ? fixedDue ?? time.instant : undefined
     if (scheduled && !draft.operationId) {
-      const problem = scheduleError(times, date)
+      const current = inDeviceZone(time)
+      if (current !== time) setZone(current.zone)
+      const instant = fixedDue ?? current.instant
+      const problem = scheduleError(current, instant)
       if (problem) { setError({ message: problem }); return }
+      if (instant !== date) {
+        setError({ message: t("Your time zone changed. Review the scheduled time and try again.") })
+        return
+      }
     }
     const operationId = draft.operationId || crypto.randomUUID()
     if (!drafts.put(project.id, project.revision, path, {
@@ -861,14 +869,17 @@ function Composer({ client, channel, path, project, tasks, cutoff }: {
           <div className="pt-field">
             <label className="pt-field">{t("Send at local time")}
               <input type="datetime-local" required value={due} disabled={busy || uncertain}
-                onChange={e => change({ due: e.target.value, occurrence: "", originalDue: undefined })} />
+                onChange={e => {
+                  setZone(deviceTimeZone())
+                  change({ due: e.target.value, occurrence: "", originalDue: undefined })
+                }} />
             </label>
-            <small>{zone}{times.length === 1 && ` · ${utcOffset(times[0])}`}</small>
+            <small>{zone}{times.length === 1 && ` · ${times[0].offset}`}</small>
             {times.length > 1 && (
-              <select aria-label={t("UTC offset")} value={occurrence} disabled={busy || uncertain}
+              <select aria-label={t("UTC offset")} value={time.instant ?? ""} disabled={busy || uncertain}
                 onChange={event => change({ due, occurrence: event.currentTarget.value, originalDue: undefined })}>
                 <option value="">{t("UTC offset")}</option>
-                {times.map(at => <option key={at} value={at}>{utcOffset(at)}</option>)}
+                {times.map(({ at, offset }) => <option key={at} value={at}>{offset}</option>)}
               </select>
             )}
           </div>

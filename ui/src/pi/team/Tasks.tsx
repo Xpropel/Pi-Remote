@@ -24,7 +24,7 @@ const active = (item: Pending) => activeStates.some(state => state === item.stat
 const TaskDates = createContext<Intl.DateTimeFormat | null>(null)
 
 export function Tasks({ summary, startReviews, ...props }: TaskProps & { summary: TaskSummary; startReviews: boolean }) {
-  const timeZone = useDeviceTimeZone()
+  const [timeZone] = useDeviceTimeZone()
   const dates = useMemo(() => new Intl.DateTimeFormat(getLanguage(), { dateStyle: "medium", timeStyle: "long", timeZone }), [timeZone])
   const counts = { active: summary.pending.length, reviews: summary.reviews, history: summary.history }
   const sections = (["active", "reviews", "history"] as const).filter(name => counts[name] || (startReviews && name === "reviews"))
