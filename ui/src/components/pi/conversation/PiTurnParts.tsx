@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
+import { useCallback, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { t } from "@/i18n"
 import { GhostIconButton, InlineLink, MediaImage, UserMessage } from "@/components/kit"
 import { PiDeliveryReview } from "@/components/pi/shared/PiDeliveryReview"
@@ -12,7 +12,7 @@ import { itemEndOf } from "./turns"
 import { hapticSelection, hapticSuccess } from "@/platform/haptics"
 import { compressedImageText, remoteImageRef } from "@/conversation/remoteImage"
 import { piImageSrcOf, usePiTranscriptActions } from "./actions"
-import { PI_COPIED_MS } from "./clipboard"
+import { useCopyFeedback } from "./useCopyFeedback"
 import { T_ERROR, T_SECONDARY, TOUCH_44_TEXT } from "./styles"
 import type { PiAssistantItem, PiImagePart, PiUserItem } from "@/components/pi/shared/types"
 
@@ -368,25 +368,11 @@ export function PiReplyActions({
   const end = !isStatic && fixed == null && item ? itemEndOf(item) : undefined
   const btn = cn(phone && REPLY_TOUCH, "text-(--cw-text-3)")
   const actions = usePiTranscriptActions()
-  // Keep checkmark visible for 1.2s after copying (same as code block copy button)
-  const [copiedNow, setCopiedNow] = useState(false)
   const [forking, setForking] = useState(false)
-  const timer = useRef<number | undefined>(undefined)
-  useEffect(() => () => window.clearTimeout(timer.current), [])
-  const copied = copiedProp || copiedNow
+  const feedback = useCopyFeedback(item)
+  const copied = copiedProp || feedback.copied
   const copyReply = actions?.copyReply
-  const onCopy =
-    copyReply && item
-      ? () => {
-          void copyReply(item).then((ok) => {
-            if (!ok) return
-            hapticSuccess()
-            setCopiedNow(true)
-            window.clearTimeout(timer.current)
-            timer.current = window.setTimeout(() => setCopiedNow(false), PI_COPIED_MS)
-          })
-        }
-      : undefined
+  const onCopy = copyReply && item ? () => void feedback.confirm(copyReply(item), hapticSuccess) : undefined
   const regenerate = actions?.regenerate
   const onRegenerate = regenerate
     ? () => {

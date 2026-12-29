@@ -8,7 +8,8 @@ import type { FileRefOrigin } from "@/shell/filePreview"
 import { FileRefOriginContext } from "./actions"
 import { observeTranscript } from "./observeTranscript"
 import { DeferredCodeHighlight, useCachedHighlightLines, useCodeColors } from "./useCachedHighlightLines"
-import { piCopyText, PI_COPIED_MS } from "./clipboard"
+import { piCopyText } from "./clipboard"
+import { useCopyFeedback } from "./useCopyFeedback"
 import { CARD, CARD_DIVIDER, CARD_GAP, CARD_HEAD, CARD_HEAD_H, CARD_PEEK, PiCardFoot, PiCardPeekFade } from "./PiCard"
 import { T_SECONDARY } from "./styles"
 import { translate as __piT } from "../../../i18n/index.ts"
@@ -162,21 +163,9 @@ export function PiCodeBlock({ code: text, sourceLine, lang = "plain", foldAfter 
   }, [open, origin, sourceLine])
   const clipped = foldable && !open
   const route = highlightRouteOf(lang)
-  // Interactive: copy writes to clipboard (P5.4, P4 handoff) with checkmark for 1.2s; static reads `copied` prop only.
-  const [copiedNow, setCopiedNow] = useState(false)
-  const timer = useRef<number | undefined>(undefined)
-  useEffect(() => () => window.clearTimeout(timer.current), [])
-  const copied = copiedProp || copiedNow
-  const copy = isStatic
-    ? undefined
-    : () => {
-        void piCopyText(text).then((ok) => {
-          if (!ok) return
-          setCopiedNow(true)
-          window.clearTimeout(timer.current)
-          timer.current = window.setTimeout(() => setCopiedNow(false), PI_COPIED_MS)
-        })
-      }
+  const feedback = useCopyFeedback(text)
+  const copied = copiedProp || feedback.copied
+  const copy = isStatic ? undefined : () => void feedback.confirm(piCopyText(text))
   // Header language label: display name for known langs (TypeScript, Shell...), raw fence string for unknown, "Plain text" when omitted so header is never empty.
   const label = highlightLabelOf(lang) ?? lang
   const shownLabel = label === __piT("Plain text") ? "Plain text" : label

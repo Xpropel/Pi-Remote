@@ -271,6 +271,52 @@ test("live subagents stay on the running question before and after the first fra
   expect(host.sends).toEqual([])
 })
 
+test("late clipboard confirmations belong to the original reply and code only", async ({ page }) => {
+  const host = await openConversation(page, "light", false)
+  await page.evaluate(() => {
+    const writes: string[] = []
+    const pending = Promise.withResolvers<void>()
+    Reflect.set(window, "testCopy", { writes, finish: pending.resolve })
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
+      writeText(text: string) {
+        writes.push(text)
+        return pending.promise
+      },
+    } })
+  })
+  const writes = () => page.evaluate(() => Reflect.get(window, "testCopy").writes as string[])
+  const replace = async (answer: string) => {
+    host.replaceHistory([
+      { role: "user", timestamp: 1700000000000, content: "Current version" },
+      { role: "assistant", timestamp: 1700000001000, content: answer + "\n\n```text\nCode " + answer + "\n```" },
+    ])
+    await expect(page.getByText(answer, { exact: true })).toBeVisible()
+  }
+  const transcript = page.locator(scroller + ' [data-pi-part="transcript"]')
+  const reply = transcript.getByRole("button", { name: "Copy reply", exact: true })
+  const code = transcript.getByRole("button", { name: "Copy code", exact: true })
+  await replace("Before")
+  await reply.click()
+  await code.click()
+  await expect.poll(writes).toEqual(["Before\n\n```text\nCode Before\n```", "Code Before"])
+  await replace("After")
+  await page.evaluate(async () => {
+    Reflect.get(window, "testCopy").finish()
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+  })
+  // Inspect immediately. Polling until the feedback clears could mask a
+  // success indicator that was briefly applied to the wrong content.
+  expect(await transcript.getByRole("button", { name: "Copied", exact: true }).count()).toBe(0)
+  await reply.click()
+  await expect(transcript.locator('[data-cw-id="pi-reply-copy"]')).toHaveAttribute("data-copied", "true")
+  await code.click()
+  await expect(transcript.locator('[data-pi-part="code-head"]').getByRole("button", { name: "Copied" })).toBeVisible()
+  await expect.poll(async () => (await writes()).slice(2)).toEqual(["After\n\n```text\nCode After\n```", "Code After"])
+  await replace("Newest")
+  expect(await transcript.getByRole("button", { name: "Copied", exact: true }).count()).toBe(0)
+  expect(host.sends).toEqual([])
+})
+
 test("a replacement history cannot inherit the last live thinking duration from the same slot", async ({ page }) => {
   const stamp = Date.now()
   await page.clock.setFixedTime(stamp)
