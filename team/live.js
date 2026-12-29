@@ -29,15 +29,19 @@ function soleAuthor(previous, member) {
   return previous === undefined || previous === member ? member : null;
 }
 
-// Both fanout paths resolve the same current authority. A single recipient
-// can use the login index directly without preparing a JSON collection.
-const recipientFields = "SELECT l.hash,m.id,m.role,CASE WHEN p.id IS NULL THEN 0 ELSE g.bits END AS bits ";
-const recipientAccess = "JOIN members m ON m.id=l.member " +
-  "LEFT JOIN grants g ON g.member=m.id AND g.project=? " +
+// Start with the selected logins, then look up their members and grants.
+// Statistics from a one-person team can otherwise make SQLite scan every
+// login for every member on each preview. The selectivity hints also
+// keep SQLite from recompiling the statement when the project or login
+// is bound again. Only batches need the login hashes back for matching.
+const recipientFields = "m.id,m.role,CASE WHEN p.id IS NULL THEN 0 ELSE g.bits END AS bits ";
+const recipientAccess = "CROSS JOIN members m ON unlikely(m.id=l.member) " +
+  "LEFT JOIN grants g ON g.member=m.id AND unlikely(g.project=?) " +
   "LEFT JOIN projects p ON p.id=g.project AND p.active=1 AND p.host_hash IS NOT NULL " +
   "WHERE m.active=1 AND m.revision=l.revision AND m.key_hash IS NOT NULL";
-const singleRecipient = recipientFields + "FROM logins l " + recipientAccess + " AND l.hash=?";
-const multipleRecipients = recipientFields + "FROM json_each(?) keys JOIN logins l ON l.hash=keys.value " + recipientAccess;
+const singleRecipient = "SELECT " + recipientFields + "FROM logins l " + recipientAccess + " AND unlikely(l.hash=?)";
+const multipleRecipients = "SELECT l.hash," + recipientFields +
+  "FROM json_each(?) keys CROSS JOIN logins l ON unlikely(l.hash=keys.value) " + recipientAccess;
 
 /** @param {import("./rows").Row} row @returns {Recipient} */
 function recipient(row) {

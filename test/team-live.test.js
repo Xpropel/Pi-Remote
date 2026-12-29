@@ -403,6 +403,69 @@ test("viewer credentials and subscriptions are constrained to their v2 channel",
   assert.equal((await closed)[0], 4001);
 });
 
+test("live delivery looks up only the selected logins and their current grants after a team grows", t => {
+  const setup = fixture(t);
+  const db = openTeam(setup.dir);
+  const store = new TeamStore(db);
+  const live = new TeamLive(store, {});
+  cleanup(t, () => { live.close(); db.close(); });
+  const session = store.login({ key: setup.first.key }).session;
+  const owner = store.session(session);
+  const guard = () => ({ proof: setup.first.key, version: db.team().version });
+  const enroll = name => {
+    const project = store.propose(owner, { ...guard(), name, device: "Desk" });
+    store.enroll({ projectId: project.id, code: project.code, hostKey: issue("host", setup.first.id),
+      grantOwner: true, approval: false, files: [] });
+    return project.id;
+  };
+  const first = enroll("First");
+  db.db.exec("ANALYZE");
+  const second = enroll("Second");
+  const join = (name, project, bits) => {
+    const ticket = store.invite(owner, { proof: setup.first.key, name, operationId: opaqueId(),
+      initialGrants: { [project]: { ownerId: owner.id, projectRevision: 1, bits } } });
+    return store.join({ name, code: ticket.code }).key;
+  };
+  const login = key => store.login({ key }).session;
+  const writer = join("Writer", first, 3);
+  const shared = login(writer), independent = login(writer), reader = login(join("Reader", second, 1));
+  const connect = token => live.attachViewer({
+    readyState: WebSocket.OPEN, bufferedAmount: 0, send() {},
+    close(code) { this.code = code; this.readyState = WebSocket.CLOSED; },
+  }, { type: "authenticate", token });
+  // Two tabs share a login. The same writer also has a separate device.
+  const peers = [session, shared, shared, independent, reader].map(connect);
+  const one = t.mock.method(db, "one"), many = t.mock.method(db, "all");
+  const read = (project, only) => {
+    one.mock.resetCalls();
+    many.mock.resetCalls();
+    const bits = [];
+    live.deliver(project, peer => !only || peer === only, (peer, actor) => {
+      assert.equal(peer.member, actor.id);
+      bits.push(actor.bits);
+    });
+    const calls = [...one.mock.calls, ...many.mock.calls];
+    assert.equal(calls.length, 1);
+    const [sql, ...args] = calls[0].arguments;
+    const plan = db.db.prepare("EXPLAIN QUERY PLAN " + sql).all(...args).map(row => row.detail).join("\n");
+    assert.match(plan, /SEARCH l .*\(hash=\?\)/);
+    assert.match(plan, /SEARCH m .*\(id=\?\)/);
+    assert.match(plan, /SEARCH g .*\((?:project=\? AND member=\?|member=\? AND project=\?)\)/);
+    return bits;
+  };
+  assert.deepEqual(read(first), [127, 3, 3, 3, 0]);
+  assert.deepEqual(read(second, peers[4]), [1]);
+  assert.deepEqual(read(second), [127, 0, 0, 0, 1]);
+  assert.deepEqual(read(null), [0, 0, 0, 0, 0]);
+  db.db.exec("ANALYZE");
+  store.logout(store.session(shared));
+  assert.deepEqual(read(first), [127, 3, 0]);
+  assert.deepEqual(peers.slice(1, 3).map(peer => peer.socket.code), [4001, 4001]);
+  store.resetHost(owner, first, { ...guard(), projectRevision: 1 });
+  assert.deepEqual(read(first), [0, 0, 0]);
+  assert.deepEqual(read(second), [127, 0, 1]);
+});
+
 // A real SQLite store and real fanout with controlled transport pressure.
 // Kernel socket buffer sizes vary by platform, so force the slow peer to
 // approach the limit without making CI transfer megabytes of padding.
