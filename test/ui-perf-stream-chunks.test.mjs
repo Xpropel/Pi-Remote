@@ -6,7 +6,7 @@ import fs from "node:fs"
 import path from "node:path"
 import { pathToFileURL, fileURLToPath } from "node:url"
 import { closeOpenMarkdown, stableChunksOf } from "../ui/src/components/pi/conversation/streamChunks.ts"
-import { plainList, plainParagraph, plainTableRows, replySections } from "../ui/src/components/pi/conversation/replySections.ts"
+import { plainList, plainParagraph, plainTableRows, replySections, streamingListGroups } from "../ui/src/components/pi/conversation/replySections.ts"
 import { splitStreamingMarkdown } from "../ui/src/components/ui/streaming-markdown-core.ts"
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
@@ -64,6 +64,37 @@ test("ambiguous, loose, nested and formatted lists stay on the Markdown path", (
   assert.equal(plainList("- One\n- Two"), null)
   assert.equal(plainList(text.replaceAll("- ", "1234567890. ")), null)
   assert.equal(plainList("~~~text\n" + text + "~~~"), null)
+})
+
+test("only the last Markdown list group changes as a new item streams in", () => {
+  for (const start of [undefined, 13]) {
+    const marker = i => start === undefined ? "-" : (start + i) + "."
+    const lines = Array.from({ length: 125 }, (_, i) => marker(i) + " **发布计划 " + i + "** · See `src/report.ts:14` for details.")
+    const text = lines.join("\r\n")
+    const groups = streamingListGroups(text)
+    assert.equal(groups.start, start)
+    assert(groups.parts.length > 2)
+    assert.equal(groups.parts.join("\n"), lines.join("\n"))
+    const next = text + "\r\n" + marker(lines.length) + " "
+    assert.deepEqual(streamingListGroups(closeOpenMarkdown(next)), groups)
+    for (const suffix of ["**更", "**更新**", "**更新** and _notes_", "**更新** and _notes_ for [next](notes.md)"]) {
+      const changed = streamingListGroups(closeOpenMarkdown(next + suffix))
+      assert.deepEqual(changed.parts.slice(0, groups.parts.length - 1), groups.parts.slice(0, -1))
+      assert.equal(changed.parts.join("\n"), closeOpenMarkdown(next + suffix).replaceAll("\r\n", "\n"))
+    }
+  }
+})
+
+test("list grouping leaves block structure, tasks, references and line breaks to the whole Markdown block", () => {
+  const rows = Array(100).fill("- **Review** the mobile release notes for this week")
+  for (const line of [
+    "", "continued", "  - nested", "- 1. nested", "- > quote", "- # heading", "- ---", "+ mixed", "3. ordered",
+    "- [ ] task", "- [x] done", "- [ref]: /path", "- See [^note]", "- HTML <hr>", "- ```ts", "- ~~~js",
+    "- Break  ", "- Break\\", "- Tab\there", "- Lone\rreturn",
+  ]) {
+    assert.equal(streamingListGroups(rows.with(15, line).join("\n")), null, line)
+  }
+  assert.equal(streamingListGroups(rows.slice(0, 3).join("\n")), null)
 })
 
 test("long plain tables keep one accessible header and every GFM cell including empty values", () => {

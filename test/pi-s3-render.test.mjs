@@ -211,6 +211,22 @@ describe("PiProse streaming char-by-char render (react-dom/server)", () => {
     assert.equal(findAll(tree, isCodeBlock).length, 1)
   })
 
+  test("streaming rich lists match the single final Markdown list including separators and file references", () => {
+    for (const start of [undefined, 0, 1, 17]) {
+      const marker = i => start === undefined ? "-" : (i + start) + "."
+      const rows = Array.from({ length: 65 }, (_, i) =>
+        marker(i) + " **更新 " + i + "** · Review _pending_ changes in `src/report.ts:19` and [notes](docs/release.md#L7).")
+      const markdown = rows.join("\r\n")
+      const final = proseHtml({ markdown })
+      const live = text => proseHtml({ markdown: text, streaming: true })
+      assert.equal(live(markdown), final)
+      assert.equal(live(markdown + "\r\n" + marker(rows.length) + " "), final)
+      assert.equal((final.match(/<(?:ul|ol)[ >]/g) ?? []).length, 1)
+      assert.equal((final.match(/<li>/g) ?? []).length, rows.length)
+      if (start !== undefined && start !== 1) assert(final.includes('<ol start="' + start + '">'))
+    }
+  })
+
   test("links: incomplete URL renders link text only without href; becomes a real link once complete without shifting text", () => {
     const at = (s) => parse(proseHtml({ markdown: s, streaming: true }))
     for (const s of ["See [do", "See [docs]", "See [docs](", "See [docs](https:/"]) {

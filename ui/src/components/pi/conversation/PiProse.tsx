@@ -15,7 +15,7 @@ import { formatFileTarget, looksLikeFilePath, parseFileLinkTarget, parseFileTarg
 import { FileRefOriginContext, usePiTranscriptActions } from "./actions"
 import { PiDisclosure } from "./PiCard"
 import { PiCodeBlock } from "./PiCodeBlock"
-import { plainList } from "./replySections"
+import { plainList, streamingListGroups } from "./replySections"
 import { closeOpenMarkdown, stableChunksOf } from "./streamChunks"
 import { T_SECONDARY, TOUCH_44, TOUCH_44_TEXT } from "./styles"
 import type { PiInline, PiProseNode } from "@/components/pi/shared/types"
@@ -373,9 +373,12 @@ const PlainListItem = memo(function PlainListItem({ text }: { text: string }) {
   return <><li>{linkifyBareFileChildren(text)}</li>{"\n"}</>
 })
 
+function ReplyList({ start, children }: { start?: number; children: ReactNode }) {
+  return start === undefined ? <ul>{"\n"}{children}</ul> : <ol start={start === 1 ? undefined : start}>{"\n"}{children}</ol>
+}
+
 function PlainReplyList({ rows, start }: NonNullable<ReturnType<typeof plainList>>) {
-  const items = rows.map((text, i) => <PlainListItem key={i} text={text} />)
-  return start === undefined ? <ul>{"\n"}{items}</ul> : <ol start={start === 1 ? undefined : start}>{"\n"}{items}</ol>
+  return <ReplyList start={start}>{rows.map((text, i) => <PlainListItem key={i} text={text} />)}</ReplyList>
 }
 
 // Source line numbers remain stable when a live fence moves between
@@ -584,6 +587,12 @@ const REPLY_LOOK: MarkdownLook = {
   components: MD_COMPONENTS,
   openCode: (text, lang, line) => <PiCodeBlock key={line} code={text} lang={lang} sourceLine={line} streaming />,
 }
+// ReplyList owns the single list and its initial newline. Each Markdown
+// group supplies normal li elements, including the newline after each one.
+function ListItems({ children }: { children?: ReactNode }) {
+  return Array.isArray(children) && children[0] === "\n" ? children.slice(1) : children
+}
+const LIST_LOOK: MarkdownLook = { ...REPLY_LOOK, components: { ...MD_COMPONENTS, ul: ListItems, ol: ListItems } }
 const THINKING_LOOK: MarkdownLook = { components: THINKING_COMPONENTS, openCode: (text) => <ThinkingCode text={text} /> }
 /** Shared MarkdownBlock / StreamingMarkdown appearance for replies and thinking (defaults to reply) */
 const LookContext = createContext<MarkdownLook>(REPLY_LOOK)
@@ -651,13 +660,20 @@ function StreamingMarkdown({ text, lineOffset = 0 }: { text: string; lineOffset?
     }
     return { head: closeOpenMarkdown(split.tail), open: null, lang: "plain" }
   }, [split.tail])
+  const list = look === REPLY_LOOK && tail.open === null && streamingListGroups(tail.head)
   return (
     <>
       {chunks.map((chunk, index) => {
         const body = <MarkdownBlock key={index} content={chunk} />
         return bases?.[index] ? <CodeBase.Provider key={index} value={bases[index]}>{body}</CodeBase.Provider> : body
       })}
-      {tail.head.trim() && <MarkdownBlock content={tail.head} lineOffset={activeBase} />}
+      {list ? (
+        <ReplyList start={list.start}>
+          <LookContext.Provider value={LIST_LOOK}>
+            {list.parts.map((content, index) => <MarkdownBlock key={index} content={content} />)}
+          </LookContext.Provider>
+        </ReplyList>
+      ) : tail.head.trim() && <MarkdownBlock content={tail.head} lineOffset={activeBase} />}
       {tail.open != null && look.openCode(tail.open, tail.lang, activeBase + lineBreaks(tail.head) + 1)}
     </>
   )

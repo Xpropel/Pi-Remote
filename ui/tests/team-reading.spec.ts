@@ -654,6 +654,49 @@ test("a long plain list keeps its numbering, selection and position as later ite
   expect(await page.evaluate(() => getSelection()?.toString())).toBe("Review")
 })
 
+test("a selection across rich list items survives a partial marker, new formatting and the final reply", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 760 })
+  const text = Array.from({ length: 85 }, (_, i) =>
+    (i + 9) + ". **发布计划 " + i + "** · Review _pending_ changes in `src/report.ts:14` this week.").join("\n")
+  await append(page, text)
+  const list = page.locator(".pt-transcript ol")
+  const items = list.locator(":scope > li")
+  await expect(items).toHaveCount(85)
+  await expect(list).toHaveAttribute("start", "9")
+  const item = items.nth(15)
+  const original = await item.elementHandle()
+  const selection = await item.evaluate(el => {
+    el.scrollIntoView({ block: "center" })
+    const first = el.querySelector("strong")!.firstChild!
+    const second = el.nextElementSibling!.querySelector("strong")!.firstChild!
+    getSelection()!.setBaseAndExtent(second, second.textContent!.length, first, 0)
+    return getSelection()!.toString()
+  })
+  expect(selection).toContain("发布计划 15")
+  expect(selection).toContain("发布计划 16")
+  await frames(page)
+  const top = (await item.boundingBox())!.y
+  const check = async () => {
+    await frames(page)
+    await expect(list).toHaveCount(1)
+    expect(Math.abs((await item.boundingBox())!.y - top)).toBeLessThan(3)
+    expect(await page.evaluate(() => getSelection()?.toString())).toBe(selection)
+    expect(await item.evaluate(el => el.nextElementSibling!.contains(getSelection()!.anchorNode))).toBe(true)
+  }
+  await append(page, "\n94. **")
+  await check()
+  await expect(items).toHaveCount(85)
+  await append(page, "新增")
+  await expect(items.last().locator("strong")).toHaveText("新增")
+  await append(page, "** and ~~resolved~~")
+  await expect(items.last().locator("del")).toHaveText("resolved")
+  expect(await original.evaluate(el => el.isConnected)).toBe(true)
+  await check()
+  await page.evaluate(body => Reflect.get(window, "finishReply")(body), text + "\n94. **新增** and ~~resolved~~")
+  await expect(page.locator(".pt-transcript article[data-team-message] ol > li")).toHaveCount(86)
+  await check()
+})
+
 for (const fallback of [false, true]) test.describe(fallback ? "Older WebView composer" : "Native field sizing", () => {
   test.use({ viewport: { width: 600, height: 780 }, isMobile: true, hasTouch: true })
 

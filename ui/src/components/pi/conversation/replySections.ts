@@ -90,6 +90,26 @@ export function plainList(text: string, streaming = false) {
   return { rows, start }
 }
 
+// Only partition a tight list of independent single-line items. A letter
+// (possibly after inline punctuation) rules out a nested block, task or
+// thematic break. Leave definitions, HTML and explicit breaks unsplit.
+// Keep every marker and all inline syntax for the normal Markdown parser.
+const LIST_GROUP_ROWS = 16
+export function streamingListGroups(text: string) {
+  if (text.length < REPLY_SECTION_THRESHOLD) return null
+  const ordered = text[0] !== "-"
+  const marker = ordered ? /^\d{1,9}\. (?=[*_~\x60]{0,2}\p{L})/u : /^- (?=[*_~\x60]{0,2}\p{L})/u
+  if (!marker.test(text) || /\]:|\[\^|[<>\t]|\r(?!\n)|(?:\\|  )\r?\n|\x60{3}|~{3}/.test(text)) return null
+  const rows = text.split(/\r?\n/)
+  if (!rows.at(-1)) rows.pop()
+  if (rows.length <= LIST_GROUP_ROWS || !rows.every(row => marker.test(row))) return null
+  const parts: string[] = []
+  for (let i = 0; i < rows.length; i += LIST_GROUP_ROWS) {
+    parts.push(rows.slice(i, i + LIST_GROUP_ROWS).join("\n"))
+  }
+  return { parts, start: ordered ? Number.parseInt(rows[0], 10) : undefined }
+}
+
 // A complete rectangular table of unformatted cells needs no inline parser.
 // Reject escapes, links, entities, alignment and continuation rows. Leave
 // malformed tables to the Markdown parser. If the current stream ends in
