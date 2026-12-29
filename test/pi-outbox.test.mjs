@@ -23,6 +23,7 @@ import {
   outboxSize,
   parseOutbox,
   saveOutbox,
+  sameOutbox,
   serializeOutbox,
 } from "../ui/src/pi/model/outbox.ts"
 import { CommandChannel } from "../ui/src/relay/commands.ts"
@@ -650,6 +651,33 @@ test("a legacy queue upgrade preserves foreign rows and never automatically repl
   assert.equal(nextReplay(result.state, "same", foreign), null)
   for (const bad of ["{", '{"v":3,"rooms":{}}', '{"v":1,"rooms":[]}', JSON.stringify({ v: 1, rooms: { same: [...rows, rows[1]] } }),
     JSON.stringify({ v: 1, rooms: { same: [{ ...rows[0], mode: "bad" }] } })]) assert.equal(completeOutbox(bad), null)
+})
+
+test("a passive queue update may skip only when each room has the same entries in the same order", () => {
+  const target = { deviceId: "work", relayId: "ws://local", accountId: "me", accessRevision: "a".repeat(32) }
+  const state = reduce(EMPTY_OUTBOX, enq("room", 1, { target }), enq("room", 2, { target }), enq("other", 3))
+  const copy = structuredClone(state)
+  assert.ok(sameOutbox(state, copy))
+  assert.ok(sameOutbox(EMPTY_OUTBOX, { byRoom: {} }))
+  assert.equal(sameOutbox(state, EMPTY_OUTBOX), false)
+  copy.byRoom.room.reverse()
+  assert.equal(sameOutbox(state, copy), false)
+  const claim = reduce(state, { type: "replay", roomId: "room", target, cid: "c1", owner: "writer", at: 5040 })
+  assert.equal(sameOutbox(state, claim), false)
+  const [first, second] = claim.byRoom.room
+  assert.equal(first.claim, "writer")
+  const changed = update => ({ byRoom: { ...claim.byRoom, room: [{ ...first, ...update }, second] } })
+  for (const update of [
+    { claim: "replacement" }, { status: "failed", error: "retry" }, { unknown: true }, { claimedAt: 5041 },
+    { accessRevision: "b".repeat(32) }, { clearedAt: 8 }, { deviceId: "home" }, { relayId: "ws://elsewhere" },
+    { text: "Edited elsewhere" }, { cid: "other" }, { dedupeKey: "another" }, { mode: "steer" },
+  ]) {
+    assert.equal(sameOutbox(claim, changed(update)), false)
+    assert.equal(sameOutbox(changed(update), claim), false)
+  }
+  const fewer = { byRoom: { ...claim.byRoom, room: [first] } }
+  assert.equal(sameOutbox(claim, fewer), false)
+  assert.equal(sameOutbox({ byRoom: { constructor: [first] } }, { byRoom: { other: [first] } }), false)
 })
 
 test("a burst of peer queue changes needs one outstanding read and a final check, even during the second read", async () => {

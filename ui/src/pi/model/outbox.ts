@@ -512,6 +512,28 @@ export function parseOutboxData(data: unknown): OutboxState {
   return { byRoom }
 }
 
+/** Peer notifications can describe a version this tab has already read.
+ * Compare the ordered rows and every stored field, including ownership
+ * and target revisions. Do not keep another serialized copy of the text. */
+export function sameOutbox(previous: OutboxState, next: OutboxState): boolean {
+  if (previous === next) return true
+  const rooms = Object.keys(previous.byRoom)
+  if (rooms.length !== Object.keys(next.byRoom).length) return false
+  for (const room of rooms) {
+    if (!Object.hasOwn(next.byRoom, room)) return false
+    const before = previous.byRoom[room], after = next.byRoom[room]
+    if (before.length !== after.length) return false
+    for (let index = 0; index < before.length; index++) {
+      const a = before[index], b = after[index]
+      if (a === b) continue
+      const fields = Object.keys(a) as (keyof OutboxEntry)[]
+      if (fields.length !== Object.keys(b).length ||
+          fields.some(key => !Object.hasOwn(b, key) || a[key] !== b[key])) return false
+    }
+  }
+  return true
+}
+
 export function serializeOutbox(state: OutboxState): string {
   const rooms: Record<string, unknown[]> = Object.create(null)
   for (const [roomId, list] of Object.entries(state.byRoom)) {

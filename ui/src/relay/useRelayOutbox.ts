@@ -9,6 +9,7 @@ import {
   createOutboxLoginGuard,
   OUTBOX_STORAGE_KEY,
   reconcileOutbox,
+  sameOutbox,
   createOutboxCancellationGuard,
   createOutboxReceipts,
   newOutboxOwner,
@@ -153,6 +154,7 @@ export function useRelayOutbox(args: UseRelayOutboxArgs) {
       changed()
     }
     if (migrate) loadingQueue.current = false
+    if (passive && sameOutbox(outboxRef.current, result.state)) return outboxRef.current
     // Other tabs can cancel or replace a failed queue entry while this
     // tab is reviewing its retry. Remove only obsolete local failures,
     // never a direct send or a bubble that a late receipt already settled.
