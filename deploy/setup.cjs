@@ -51,7 +51,7 @@ const relayLine = `PI_REMOTE_RELAY=${relayUrl || extractUrl(text) || "ws://127.0
 // Functional replacement so sequences like $& or $1 in a token are not interpreted as replacement patterns.
 text = text.replace(/^PI_REMOTE_RELAY=.*$/m, () => relayLine);
 text = text.replace(/^PI_REMOTE_TOKEN=.*$/m, () => `PI_REMOTE_TOKEN=${localToken}`);
-text = text.replace(/^PI_REMOTE_PROJECTS=[ \t]*$/m, () => `PI_REMOTE_PROJECTS=${ROOT}`);
+text = withDefaultProject(text, ROOT);
 
 // .env holds the local/device token: create with owner-only read/write (0600). Existing files keep their content,
 // but permissions must be tightened; warn explicitly if chmod fails instead of silently leaving tokens readable by others.
@@ -141,6 +141,36 @@ function buildLocalRelayConfig({ root = ROOT, hostname = os.hostname(), randomBy
   return cfg;
 }
 
+function withDefaultProject(text, root) {
+  return text.replace(/^PI_REMOTE_PROJECTS=[ \t]*$/m, () => {
+    if (!require("./lib/attach-env.cjs").isWorkspacePath(root)) {
+      throw new Error("Cannot use this installation directory as a single project. Choose a shorter path without semicolons, control characters or trailing spaces, or run npm run personal -- --workspace=<folder> with a different project.");
+    }
+    return `PI_REMOTE_PROJECTS=${root}`;
+  });
+}
+
+// A preview must use the same initial project list and the same template
+// checks as setup. Existing installations no longer need this file.
+function localTemplate(root, folders) {
+  const { decodeText } = require("./lib/personal-config.cjs");
+  const { parseEnv, withEnvValues } = require("./lib/attach-env.cjs");
+  let text = decodeText(fs.readFileSync(path.join(root, ".env.example")), ".env.example").replace(/^\uFEFF/, "");
+  for (const name of ["PI_REMOTE_RELAY", "PI_REMOTE_TOKEN", "PI_REMOTE_PROJECTS"]) {
+    const lines = text.split(/\r?\n/).filter(line => line.split("=", 1)[0].trim() === name);
+    if (lines.length !== 1 || !lines[0].startsWith(name + "=")) {
+      throw new Error("Invalid .env.example. Expected exactly one " + name + " entry.");
+    }
+  }
+  if (folders) text = withEnvValues(text, folders);
+  text = withDefaultProject(text, root);
+  const vars = parseEnv(text);
+  if (!vars.PI_REMOTE_PROJECTS || (folders && Object.keys(folders).some(key => vars[key] !== folders[key]))) {
+    throw new Error("The .env.example template did not produce a usable project list.");
+  }
+  return { text, vars };
+}
+
 function setupLocal(options = {}) {
   const root = options.root || ROOT;
   const force = options.force === true;
@@ -148,7 +178,6 @@ function setupLocal(options = {}) {
   const writeError = options.writeErr || ((line) => console.error(line));
   const configPath = path.join(root, "relay", "config.json");
   const localEnvPath = path.join(root, ".env");
-  const localExamplePath = path.join(root, ".env.example");
 
   recoverSetup(root);
   const existing = [];
@@ -164,6 +193,7 @@ function setupLocal(options = {}) {
     writeError("Warning: --force rebuild rotates all three relay tokens. Existing pairing/login tokens become invalid immediately; devices must re-pair via attach --link.");
   }
 
+  let { text } = localTemplate(root, options.folders);
   const config = buildLocalRelayConfig({ root, hostname: options.hostname, randomBytes: options.randomBytes, tailscale: options.tailscale === true, lan: options.lan === true, allowRemoteExec: options.allowRemoteExec === true, publicUrl: options.publicUrl || "" });
   if (options.localOnly) {
     config.viewerHost = "127.0.0.1";
@@ -171,18 +201,9 @@ function setupLocal(options = {}) {
   }
   fs.mkdirSync(path.dirname(configPath), { recursive: true });
   // Device .env: generated from template with the same replacement rules as the legacy flow; relay is pinned to loopback and token is the new localToken.
-  let text = fs.readFileSync(localExamplePath, "utf8").replace(/^\uFEFF/, "");
-  for (const name of ["PI_REMOTE_RELAY", "PI_REMOTE_TOKEN", "PI_REMOTE_PROJECTS"]) {
-    const lines = text.split(/\r?\n/).filter(line => line.split("=", 1)[0].trim() === name);
-    if (lines.length !== 1 || !lines[0].startsWith(name + "=")) {
-      throw new Error("Invalid .env.example. Expected exactly one " + name + " entry.");
-    }
-  }
   text = text.replace(/^PI_REMOTE_RELAY=.*$/m, () => "PI_REMOTE_RELAY=ws://127.0.0.1:7001");
   const localToken = config.localToken;
   text = text.replace(/^PI_REMOTE_TOKEN=.*$/m, () => "PI_REMOTE_TOKEN=" + localToken);
-  text = text.replace(/^PI_REMOTE_PROJECTS=[ \t]*$/m, () => `PI_REMOTE_PROJECTS=${root}`);
-  if (options.folders) text = require("./lib/attach-env.cjs").withEnvValues(text, options.folders);
   const device = require("./lib/attach-env.cjs").parseEnv(text);
   if (device.PI_REMOTE_TOKEN !== config.localToken || device.PI_REMOTE_RELAY !== "ws://127.0.0.1:7001" ||
       !device.PI_REMOTE_PROJECTS) throw new Error("The device template did not produce a usable local configuration.");
@@ -271,7 +292,7 @@ function main(argv) {
   return 0;
 }
 
-module.exports = { main, legacyMain, setupLocal, buildLocalRelayConfig, cleanLocalServerName };
+module.exports = { main, legacyMain, setupLocal, localTemplate, buildLocalRelayConfig, cleanLocalServerName };
 
 if (require.main === module) {
   const code = main(process.argv.slice(2));

@@ -10,12 +10,14 @@ const { prepareRuntime, probePi, runtimeReady } = require("../deploy/lib/persona
 const { kitProtocol, extension } = require("./helpers/device-kit.cjs");
 const inspectPi = () => "1.10.0";
 
-function fixture(t) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi personal 一-"));
+function fixture(t, folder = "") {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi personal 一-"));
+  const root = path.join(base, folder);
+  if (folder) fs.mkdirSync(root);
   const agent = path.join(root, "profile");
   const env = { PI_REMOTE_PI_BIN: process.execPath, PI_CODING_AGENT_DIR: agent };
   const logs = [], commands = [];
-  t.after(() => fs.rmSync(root, { force: true, recursive: true }));
+  t.after(() => fs.rmSync(base, { force: true, recursive: true }));
   for (const dir of ["deploy", "relay", "extension", "ui"]) fs.mkdirSync(path.join(root, dir));
   fs.copyFileSync(path.resolve(__dirname, "../.env.example"), path.join(root, ".env.example"));
   kitProtocol(root, "export default function sample() {}");
@@ -126,6 +128,45 @@ test("local setup validates the full template before writing either file", t => 
     assert.equal(fs.existsSync(path.join(root, ".env")), false);
   }
 });
+
+test("personal preview and first install reject damaged templates before preparing dependencies", t => {
+  const { root, setup, commands } = fixture(t);
+  const file = path.join(root, ".env.example");
+  const original = fs.readFileSync(file);
+  for (const invalid of [Buffer.concat([original, Buffer.from([0xff])]), original + "\nPI_REMOTE_PROJECTS=another\n", null]) {
+    if (invalid === null) fs.unlinkSync(file);
+    else fs.writeFileSync(file, invalid);
+    for (const args of [["--plan"], []]) {
+      assert.throws(() => setup(args), /\.env\.example/);
+      assert.deepEqual(commands, []);
+      for (const name of ["relay/config.json", ".env", "node_modules", "web"]) assert.ok(!fs.existsSync(path.join(root, name)));
+    }
+  }
+  fs.writeFileSync(file, original);
+  setup();
+  fs.unlinkSync(file);
+  setup(["--plan"]);
+  setup(["--check"]);
+});
+
+for (const folder of process.platform === "win32" ? ["Pi;Remote"] : ["Pi;Remote", "Pi Remote "]) {
+  test("a default project path must round-trip without splitting or trimming " + JSON.stringify(folder), t => {
+    const { root, setup, commands } = fixture(t, folder);
+    for (const action of [() => setup(["--plan"]), () => setup(), () => setupLocal({ root, ...noOutput })]) {
+      assert.throws(action, /--workspace/);
+      assert.deepEqual(commands, []);
+      for (const name of ["relay/config.json", ".env"]) assert.ok(!fs.existsSync(path.join(root, name)));
+    }
+    const project = path.join(path.dirname(root), "工作 #1");
+    fs.mkdirSync(project);
+    const args = ["--workspace=" + project];
+    setup(["--plan", ...args]);
+    setup(args);
+    setup(["--check"]);
+    const { loadConfig } = require("../deploy/lib/attach-env.cjs");
+    assert.deepEqual(loadConfig(path.join(root, ".env"), {}).projects, [fs.realpathSync.native(project)]);
+  });
+}
 
 test("a rejected device write leaves the entire prior configuration intact, even with explicit replacement", t => {
   const { root } = fixture(t);
@@ -683,6 +724,44 @@ test("setup, preview and inspection agree on which profile Pi and the relay will
   setup(["--check"]);
 });
 
+test("relocation leaves all files untouched if a new path would split or trim a project", t => {
+  const { root, setup, env, run } = fixture(t);
+  setup();
+  const files = ["relay/config.json", ".env", "profile/pi-remote.json"];
+  const state = dir => files.map(name => fs.readFileSync(path.join(dir, name)));
+  const before = state(root);
+  for (const suffix of process.platform === "win32" ? [";new"] : [";new", " new "]) {
+    const moved = root + suffix;
+    fs.renameSync(root, moved);
+    env.PI_CODING_AGENT_DIR = path.join(moved, "profile");
+    try {
+      assert.throws(() => configure({ root: moved, env, args: ["--relocate"], run, inspectPi, write() {} }), /PI_REMOTE_PROJECTS/);
+      assert.ok(state(moved).every((bytes, i) => bytes.equals(before[i])));
+    } finally { fs.renameSync(moved, root); }
+  }
+});
+
+test("relative project entries keep their meaning when a checkout moves", t => {
+  const { root, env, setup, run } = fixture(t);
+  setup();
+  const file = path.join(root, ".env");
+  const update = fs.readFileSync(file, "utf8").replace(/^PI_REMOTE_PROJECTS=.*$/m, "PI_REMOTE_PROJECTS=.");
+  fs.writeFileSync(file, update);
+  const moved = root + ";moved";
+  fs.renameSync(root, moved);
+  t.after(() => fs.rmSync(moved, { recursive: true, force: true }));
+  env.PI_CODING_AGENT_DIR = path.join(moved, "profile");
+  const relocate = () => configure({ root: moved, env, args: ["--relocate"], run, inspectPi, write() {} });
+  assert.throws(relocate, /PI_REMOTE_PROJECTS/);
+  const next = path.join(moved, ".env");
+  assert.equal(fs.readFileSync(next, "utf8"), update);
+  // A sibling still resolves to a single folder. Disabled browsing is
+  // an option, not a project path relative to the installation.
+  fs.writeFileSync(next, update.replace(/^PI_REMOTE_PROJECTS=.*$/m, "PI_REMOTE_PROJECTS=..") + "\nPI_REMOTE_BROWSE_ROOTS=off\n");
+  relocate();
+  assert.equal(parseEnv(fs.readFileSync(next, "utf8")).PI_REMOTE_PROJECTS, "..");
+});
+
 test("a whole-install move preserves local identity, opt-outs, external paths and comments", t => {
   const { root, setup, agent, env, run } = fixture(t);
   setup();
@@ -697,7 +776,7 @@ test("a whole-install move preserves local identity, opt-outs, external paths an
   fs.appendFileSync(file, "\n# " + root + "\n PI_REMOTE_BROWSE_ROOTS = '" + root + " ; " + root + "-other'  \nPI_REMOTE_LOG=./local.log\n");
   const orig = "\uFEFF" + fs.readFileSync(file, "utf8").replace(/\r?\n/g, "\r\n");
   fs.writeFileSync(file, orig);
-  const dest = root + " new $&";
+  const dest = root + (process.platform === "win32" ? " new $1" : " new $&");
   fs.renameSync(root, dest);
   t.after(() => fs.rmSync(dest, { force: true, recursive: true }));
   env.PI_CODING_AGENT_DIR = path.join(dest, "profile");

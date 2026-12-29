@@ -3,7 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { recoverChanges, saveChanges } = require("./local-config.cjs");
-const { inspectAttachWindow, attachPidAlive, resolveAttachFile, parseEnv } = require("./attach-env.cjs");
+const { inspectAttachWindow, attachPidAlive, resolveAttachFile, parseEnv, isWorkspacePath } = require("./attach-env.cjs");
 const { relayPathKeys, readObjectFile, readPairSnapshot, validateProfile, validateEnvironment } = require("./personal-config.cjs");
 const { acquireDataDirLock, releaseDataDirLock } = require("../../relay/dirLock.js");
 
@@ -42,8 +42,15 @@ function rebaseEnv(text, previous, current) {
       const name = part.trim();
       if (!name) return part;
       const target = rebase(name, previous, current);
-      if (lists.has(key) && name !== target && target.includes(";")) {
-        throw new Error("A semicolon in this path would split " + key + ". Choose another directory.");
+      if (lists.has(key)) {
+        const disabled = key === "PI_REMOTE_BROWSE_ROOTS" && /^(off|false|0)$/i.test(name);
+        const home = name === "~" || name.startsWith("~/") || (process.platform === "win32" && name.startsWith("~\\"));
+        // A relative project can stay unchanged on disk while its
+        // resolved path becomes unrepresentable in the launcher.
+        const resolved = path.resolve(current, target);
+        if (!disabled && !home && path.resolve(previous, name) !== resolved && !isWorkspacePath(resolved)) {
+          throw new Error("The new path cannot be saved as a single folder in " + key + ". Choose a shorter path without semicolons, control characters or trailing spaces.");
+        }
       }
       return part.replace(name, () => target);
     };

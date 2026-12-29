@@ -199,6 +199,7 @@ npm run personal -- --plan --workspace="../My project"
 npm run personal -- --workspace="../My project"
 ```
 
+- A semicolon separates projects in the device configuration. If the installation folder contains a semicolon or ends in a space, choose a different project with `--workspace` before installing. For a move, choose a destination that keeps each project path intact.
 - Each `--workspace` adds a folder to the **replacement list** for this command. Repeat it for up to eight folders. The browser can open their subfolders. Relative paths start at the checkout. Run the preview first.
 - Add `--projects-only` to allow starts only in the exact folders. With no `--workspace`, `npm run personal -- --projects-only` keeps the current project list and switches off folder browsing.
 - These settings govern folder browsing and remote launches. An already running Pi session, its tools and the session library have their own access. Keep viewer credentials private. The diagnostics report folder counts without exposing paths.

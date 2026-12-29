@@ -4,7 +4,7 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { sessionAccess, parseEnv, parseBrowseRoots, splitProjects, BROWSE_ROOTS_MAX, unsafePath, withEnvValues } = require("./attach-env.cjs");
+const { sessionAccess, parseEnv, parseBrowseRoots, splitProjects, BROWSE_ROOTS_MAX, isWorkspacePath, withEnvValues } = require("./attach-env.cjs");
 const { profileDirectories, pinnedSessionProjects } = require("./config-io.cjs");
 const { withStoppedRelay } = require("./personal-move.cjs");
 const { saveChanges } = require("./local-config.cjs");
@@ -13,7 +13,6 @@ const { readPairSnapshot, validateEnvironment } = require("./personal-config.cjs
 /** @import {LocalOptions, Snapshot, Variables} from "./personal-config.cjs" */
 
 const PROJECT_LIMIT = 64;
-const PATH_LIMIT = 1024;
 const NEXT = "Run npm run personal -- --plan --workspace=\"/path/to/project\" with an existing folder. Use --projects-only to share just those projects.";
 
 /** @param {Variables} vars @param {NodeJS.ProcessEnv} env */
@@ -62,7 +61,7 @@ function folderOptions(args, root) {
       directory = fs.realpathSync.native(resolved);
       if (!usableDirectory(directory)) throw new Error();
     } catch { throw new Error("A workspace folder is missing, unreadable or not a directory. Check the path and permissions."); }
-    if (directory.includes(";") || directory.length > PATH_LIMIT || unsafePath(directory) || directory.trim() !== directory) {
+    if (!isWorkspacePath(directory)) {
       throw new Error("The workspace path cannot be represented in the device configuration. Check path characters and length.");
     }
     unique.add(directory);
@@ -114,7 +113,7 @@ function describeFolders(root, vars, env) {
   const unavailable = directory => {
     if (checked.has(directory)) return false;
     checked.add(directory);
-    return directory.length > PATH_LIMIT || unsafePath(directory) || !usableDirectory(directory);
+    return !isWorkspacePath(directory) || !usableDirectory(directory);
   };
   const shared = limited ? pinnedSessionProjects(directories, process.platform, fs).size : null;
   const problem = directories.length > PROJECT_LIMIT || directories.some(unavailable) ||

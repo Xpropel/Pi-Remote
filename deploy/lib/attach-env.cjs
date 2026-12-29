@@ -84,6 +84,14 @@ function unsafePath(p, platform = HOST_PLATFORM) {
   return (platform === "win32" ? UNSAFE_PATH : UNSAFE_PATH_POSIX).test(String(p));
 }
 
+// A project must survive both .env parsing and the launcher's list
+// separator without becoming a different folder or multiple entries.
+/** @param {string} directory */
+function isWorkspacePath(directory) {
+  return directory.length > 0 && directory.length <= 1024 && directory.trim() === directory &&
+    !/[;\x00-\x1f\x7f]/.test(directory) && !unsafePath(directory);
+}
+
 /** Device platform identifier (device_register.platform): win32->windows, darwin->macos, otherwise Node's name (linux...). */
 function platformId(platform = HOST_PLATFORM) {
   if (platform === "win32") return "windows";
@@ -1273,6 +1281,7 @@ module.exports = {
   DEVICE_KEY_FILE_NAME,
   DEVICE_KEY_PATH_VAR,
   unsafePath,
+  isWorkspacePath,
   platformId,
   defaultDeviceName,
   keepAwakeWanted,

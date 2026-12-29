@@ -179,7 +179,7 @@ function install({ root, env, write, run, inspectPi, check, status, preview, reb
   }
   const { changeFolders, reportFolders, effectiveFolders } = require("./lib/personal-folders.cjs");
   const { recoverSetup } = require("./lib/local-config.cjs");
-  const { setupLocal } = require("./setup.cjs");
+  const { setupLocal, localTemplate } = require("./setup.cjs");
   const { initEnvFile, autoProfilePath, resolvePiBinary } = require("./lib/attach-env.cjs");
   const { recoverSync, extensionMatches, extensionStatus, syncProfile, installError } = require("./lib/sync-profile.cjs");
   const { inspectWeb } = require("./lib/personal-web.cjs");
@@ -208,6 +208,7 @@ function install({ root, env, write, run, inspectPi, check, status, preview, reb
   if (!move) validateEnvironment(root, profileFile, env, pair);
   if (pair) require("../relay/access").validateAccess(effectiveNetwork(pair.config, env, getInterfaces));
   if (folders && snapshot && profile && !preview) return changeFolders({ root, env, profileFile, folders, write, snapshot });
+  const initial = !pair && !check ? localTemplate(root, folders) : null;
   const installedExtension = extensionStatus(source, dest);
   if (installedExtension.problem && !replaceExtension) {
     const issue = require("./lib/extension-runtime.cjs").conflict(installedExtension.problem, "npm run personal -- --replace-extension");
@@ -229,7 +230,7 @@ function install({ root, env, write, run, inspectPi, check, status, preview, reb
       web.changed || (!web.intact && !web.saved) ? "Build and verify the web app." : "Repair damaged web files from the verified copy.");
     write(!pair ? "Create local credentials and a device ID." : "Keep the existing credentials and initialize any missing device ID.");
     if (folders?.PI_REMOTE_PROJECTS) write("Replace the configured project list.");
-    reportFolders(root, { ...(pair?.vars || { PI_REMOTE_PROJECTS: root }), ...folders }, env, write);
+    reportFolders(root, { ...(pair?.vars || initial?.vars), ...folders }, env, write);
     if (pair) {
       const effective = effectiveNetwork(pair.config, env, getInterfaces);
       reportNetwork(effective, write, getInterfaces);
