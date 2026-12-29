@@ -109,7 +109,10 @@ export function CursorUnifiedSidebar({ p, theme, drawer }: { p: PiContainerProps
     if (!isStatic && !archiveView && currentGroupId) revealFolder(currentGroupId)
   }, [isStatic, archiveView, currentGroupId, revealFolder])
 
+  // Sidebar callbacks share a closure. Keep the transcript out of it
+  // when memoized rows survive several updates to the conversation.
   const { roomId, selectedDeviceId, selectRoom, selectListedSession, selectDevice, pushNotice } = relay
+  const { devices, rooms, sessionsByDevice, notify } = relay
   const closeDrawer = drawer?.close
   const openRowByKey = useCallback((key: string) => {
     const session = byKey.get(key)
@@ -129,7 +132,9 @@ export function CursorUnifiedSidebar({ p, theme, drawer }: { p: PiContainerProps
     const hit = hits.find((h) => h.id === hitId)
     if (hit) {
       act.setSearch(null)
-      openBodySearchHit(relay, hit, () => act.openSession())
+      openBodySearchHit({
+        roomId, selectedDeviceId, selectRoom, selectListedSession, selectDevice, devices, rooms, sessionsByDevice, notify,
+      }, hit, act.openSession)
     }
   }
 
@@ -156,7 +161,7 @@ export function CursorUnifiedSidebar({ p, theme, drawer }: { p: PiContainerProps
       act.newSession()
     }),
     newSessionInGroup,
-    selectDevice: (id) => { relay.selectDevice(id); act.openSession() },
+    selectDevice: (id) => { selectDevice(id); act.openSession() },
     toggleDeviceMenu: (open) => setDeviceMenuOpen(open ?? !deviceMenuOpen),
     addDevice: () => act.openDialog({ id: PI_UI_IDS.pairing }),
     openDeviceHub: leave(() => act.openDeviceHub()),
