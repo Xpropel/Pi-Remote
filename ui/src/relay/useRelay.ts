@@ -134,7 +134,10 @@ import {
 import { resolveDialogEvent } from "./dialogCrypto"
 import { createMobileNavSync, navStatusText, type NavStatus } from "./mobileNavSync"
 import type { PiMobileNavMode } from "@/pi/mobile/types"
-import { confirmedQueueEdit, emptyRemoteQueue, parseRemoteQueueState, type RemoteQueueState } from "./remoteQueue"
+import {
+  changedQueueEchoes, confirmedQueueEdit, emptyRemoteQueue, parseRemoteQueueState,
+  type QueueEcho, type RemoteQueueItem, type RemoteQueueState,
+} from "./remoteQueue"
 import { compactionNumbersOf } from "./compactionResult"
 import { bindNewSessionDraft, clearDraftImages, clearTabDrafts, dropSentDraftImages, readEditorDraft, purgeSessionDrafts, sessionDraftKey, sessionDraftOwner } from "./drafts"
 import { mergeForkDraft, resourceExecArgs } from "../chat/slashParse"
@@ -485,27 +488,6 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
     localEchoCidsRef.current.add(cid)
     capGrowingSet(localEchoCidsRef.current, LOCAL_ECHO_CIDS_MAX)
   }, [])
-  /** Applied queue-entry signatures (cid -> status|text|error): skips reducer when identical state repeats. */
-  const lastQueueSyncRef = useRef(new Map<string, string>())
-  const hasLocalQueueCid = useCallback((items: readonly { cid?: string; status?: string; text?: string; error?: string }[]) => {
-    if (!localEchoCidsRef.current.size) return false
-    let needed = false
-    for (const item of items) {
-      if (!item.cid || !localEchoCidsRef.current.has(item.cid)) continue
-      const signature = `${item.status ?? ""}|${item.text ?? ""}|${item.error ?? ""}`
-      if (lastQueueSyncRef.current.get(item.cid) === signature) continue
-      lastQueueSyncRef.current.delete(item.cid)
-      lastQueueSyncRef.current.set(item.cid, signature)
-      needed = true
-    }
-    // Cap signature map to local cid limit so long-lived tabs do not grow with queue history
-    while (lastQueueSyncRef.current.size > LOCAL_ECHO_CIDS_MAX) {
-      const oldest = lastQueueSyncRef.current.keys().next().value
-      if (typeof oldest !== "string") break
-      lastQueueSyncRef.current.delete(oldest)
-    }
-    return needed
-  }, [])
   const [sendMode, setSendModeState] = useState<SendMode>(() => parseSendMode(safeStore.get(SEND_MODE_KEY)))
   const sendModeRef = useRef<SendMode>(sendMode)
   const setSendMode = useCallback((mode: SendMode) => {
@@ -532,6 +514,11 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
   const [lastFailure, setLastFailure] = useState<{ retryable: boolean; text: string; at: number } | null>(null)
   const [failurePulse, setFailurePulse] = useState(false)
   const { transcript, dispatch } = useRelayTranscriptBatch()
+  const lastQueueSyncRef = useRef(new Map<string, QueueEcho>())
+  const syncQueueEchoes = useCallback((items: readonly RemoteQueueItem[]) => {
+    const updates = changedQueueEchoes(items, localEchoCidsRef.current, lastQueueSyncRef.current)
+    if (updates.length) dispatch({ type: "queue-sync", items: updates })
+  }, [dispatch])
   const {
     terminalItems, setTerminalItems, activeToolCalls, setActiveToolCalls, terminalMetaRevision,
     terminalIdsRef, terminalEndMetaRef, terminalHistoryIdsRef, terminalHistoryPendingRef,
@@ -1259,7 +1246,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
               }
             }
             // Enter reducer only when cid matches a local optimistic bubble (see localEchoCidsRef comment)
-            if (hasLocalQueueCid(next.items)) dispatch({ type: "queue-sync", items: next.items })
+            syncQueueEchoes(next.items)
           }
           break
         }
@@ -1422,7 +1409,7 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
       terminalIdsRef,
       setActiveToolCalls,
       pushNotice,
-      hasLocalQueueCid,
+      syncQueueEchoes,
       hasFinal,
       messageStartSeen,
       noteDirectAwaiting,
@@ -3876,8 +3863,8 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
     remoteQueueRef.current = next
     setRemoteQueueState(next)
     // queue_get response also enters reducer only when matching a local optimistic bubble (avoids full transcript scan)
-    if (hasLocalQueueCid(next.items)) dispatch({ type: "queue-sync", items: next.items })
-  }, [dispatch, hasLocalQueueCid])
+    syncQueueEchoes(next.items)
+  }, [syncQueueEchoes])
 
   const { refreshRemoteQueue, queueFetchFullText, queueSendNow, queueCancel } = useRelayRemoteQueue({
     commands: { get: "queue_get", send: "queue_send", cancel: "queue_cancel" },
@@ -3902,10 +3889,10 @@ export function useRelay(account: RelayLoginState, phoneEntry?: { deviceId?: str
     const result = await runCommand("queue_edit", { id: target, text, ...(baseHash ? { baseHash } : {}) })
     if (owner && roomRef.current === room && !stopRef.current && loginSession.id === loginId && sameTarget(owner, commandTarget(room))) {
       const saved = confirmedQueueEdit(before, remoteQueueRef.current, target, text, result)
-      if (saved?.cid && localEchoCidsRef.current.has(saved.cid)) dispatch({ type: "queue-sync", items: [saved] })
+      if (saved) syncQueueEchoes([saved])
     }
     return result
-  }, [commandTarget, dispatch, loginId, loginSession, runCommand])
+  }, [commandTarget, loginId, loginSession, runCommand, syncQueueEchoes])
 
   /** Called on selection/device switch or user cancel: void queue immediately so even a completed start never auto-opens or sends. */
   const cancelLazySend = useCallback((restore = false) => {

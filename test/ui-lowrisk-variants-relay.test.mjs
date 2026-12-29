@@ -12,6 +12,8 @@ import path from "node:path"
 import { fileURLToPath } from "node:url"
 
 import { capGrowingSet } from "../ui/src/relay/relayHelpers.ts"
+import { changedQueueEchoes } from "../ui/src/relay/remoteQueue.ts"
+import { LOCAL_ECHO_CIDS_MAX } from "../ui/src/relay/relayTypes.ts"
 import { purgeSignalDecision } from "../ui/src/pi/containers/purgeSignal.ts"
 import { variantFallbackTheme } from "../ui/src/pi/variants/fallback.ts"
 import { DRAFTS_STORAGE_KEY, newSessionDraftOf, setNewSessionDraft, subscribeNewSessionDraft } from "../ui/src/relay/drafts.ts"
@@ -270,13 +272,45 @@ describe("12) main effect clears timers on unmount", () => {
 
 describe("13) queue-sync dispatches only when matching local optimistic bubble exists", () => {
   const src = read("ui/src/relay/useRelay.ts")
-  test("checks local cid + signature before dispatching queue-sync", () => {
-    assert.match(src, /const localEchoCidsRef = useRef\(new Set<string>\(\)\)/)
-    assert.match(src, /const hasLocalQueueCid = useCallback\(/)
-    assert.match(src, /const lastQueueSyncRef = useRef\(new Map<string, string>\(\)\)/)
-    assert.match(src, /lastQueueSyncRef\.current\.get\(item\.cid\) === signature/)
-    assert.equal((src.match(/if \(hasLocalQueueCid\(next\.items\)\) dispatch\(\{ type: "queue-sync"/g) ?? []).length, 2, "both remote_queue_state and queue_get must check first")
-    assert.equal((src.match(/dispatch\(\{ type: "queue-sync"/g) ?? []).length, 2, "no unconditional dispatch")
+  test("events, refreshes and confirmed edits share one guarded dispatch", () => {
+    assert.match(src, /changedQueueEchoes\(items, localEchoCidsRef\.current, lastQueueSyncRef\.current\)/)
+    assert.match(src, /if \(updates\.length\) dispatch\(\{ type: "queue-sync", items: updates/)
+    assert.equal((src.match(/dispatch\(\{ type: "queue-sync"/g) ?? []).length, 1)
+    assert.equal((src.match(/syncQueueEchoes\(next\.items\)/g) ?? []).length, 2)
+    assert.match(src, /if \(saved\) syncQueueEchoes\(\[saved\]\)/)
+  })
+  test("unchanged and foreign rows do not trigger work, but a full text for the same preview does", () => {
+    const seen = new Map()
+    const local = new Set(["mine"])
+    const preview = { id: "queued", cid: "mine", text: "same", textHash: "v1", truncated: true, status: "pending" }
+    const other = { ...preview, cid: "theirs" }
+    const changed = (...items) => changedQueueEchoes(items, local, seen)
+    assert.deepEqual(changed(other, { ...preview, cid: undefined }), [])
+    assert.equal(seen.size, 0)
+    assert.deepEqual(changed(other, preview), [preview])
+    assert.deepEqual(changed({ ...preview }, other), [])
+    const saved = { ...preview, text: "same" + "🌱".repeat(200_000), truncated: false }
+    assert.deepEqual(changed(saved), [saved])
+    assert.ok(JSON.stringify([...seen]).length < 256, "version checks do not retain a long body")
+    assert.deepEqual(changed(preview, saved), [])
+    const edit = { ...preview, textHash: "v2" }
+    assert.deepEqual(changed(edit), [edit])
+    const failure = { ...edit, status: "failed", error: "stopped" }
+    assert.deepEqual(changed(failure), [failure])
+    assert.deepEqual(changed(failure), [])
+  })
+  test("unversioned text still updates and the last seen set stays bounded across a long session", () => {
+    const seen = new Map()
+    for (let i = 0; i <= LOCAL_ECHO_CIDS_MAX; i++) {
+      const cid = "local-" + i
+      const item = { id: cid, cid, text: "one", status: "pending" }
+      const change = entry => changedQueueEchoes([entry], new Set([cid]), seen)
+      assert.equal(change(item).length, 1)
+      assert.equal(change(item).length, 0)
+      assert.equal(change({ ...item, text: "two" }).length, 1)
+    }
+    assert.equal(seen.size, LOCAL_ECHO_CIDS_MAX)
+    assert.equal(seen.has("local-0"), false)
   })
   test("every echo bubble cid is recorded (send / replay / lazy / queued)", () => {
     assert.equal((src.match(/noteLocalEchoCid\(/g) ?? []).length >= 4, true)
