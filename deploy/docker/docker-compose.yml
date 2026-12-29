@@ -32,6 +32,14 @@ services:
       PI_REMOTE_VIEWER_TOKEN: ${PI_REMOTE_VIEWER_TOKEN:?set PI_REMOTE_VIEWER_TOKEN in .env}
       PI_REMOTE_ADMIN_TOKEN: ${PI_REMOTE_ADMIN_TOKEN:-}
       PI_REMOTE_SERVER_NAME: ${PI_REMOTE_SERVER_NAME:-}
+      # Optional personal policy. Blank values keep the relay defaults.
+      # The Tailscale overlay supplies its own shared-login default.
+      PI_REMOTE_ALLOW_LEGACY_LOCAL: ${PI_REMOTE_ALLOW_LEGACY_LOCAL:-}
+      PI_REMOTE_REQUIRE_ADMIN_FOR_COMMANDS: ${PI_REMOTE_REQUIRE_ADMIN_FOR_COMMANDS:-}
+      PI_REMOTE_REQUIRE_ADMIN_FOR_STT: ${PI_REMOTE_REQUIRE_ADMIN_FOR_STT:-}
+      PI_REMOTE_ALLOW_BASH: ${PI_REMOTE_ALLOW_BASH:-}
+      PI_REMOTE_ALLOW_SHELL: ${PI_REMOTE_ALLOW_SHELL:-}
+      PI_REMOTE_DISABLE_SHELL: ${PI_REMOTE_DISABLE_SHELL:-}
       # Transcript persistence stays off unless explicitly enabled in
       # .env (PI_REMOTE_PERSIST_TRANSCRIPTS=1); empty means "unset".
       PI_REMOTE_PERSIST_TRANSCRIPTS: ${PI_REMOTE_PERSIST_TRANSCRIPTS:-}

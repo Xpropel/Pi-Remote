@@ -78,6 +78,18 @@ When the health check returns `"ok":true`, open [the viewer](http://127.0.0.1:70
 
 The build uses the public npm registry and verifies each package against its lockfile. For another compatible registry, run `docker compose build --build-arg NPM_REGISTRY=https://registry.npmmirror.com`. Keep credentials out of build arguments. After the base image and all required packages have been cached on this builder, `docker compose build --build-arg NPM_CONFIG_OFFLINE=true` can reuse those downloads.
 
+### Optional personal relay settings
+
+Both the standard Compose file and the Tailscale overlay read the following options from `.env`. Leave them commented out to keep the existing defaults. To apply changes, run `docker compose up -d` with the same Compose files you used to start the relay.
+
+| Setting | Effect |
+| --- | --- |
+| `PI_REMOTE_REQUIRE_ADMIN_FOR_COMMANDS=1` | Require administrator approval for host management commands. Configure a distinct `PI_REMOTE_ADMIN_TOKEN` first. |
+| `PI_REMOTE_REQUIRE_ADMIN_FOR_STT=1` | Require administrator approval to change or test speech-to-text settings. Transcription remains available to viewers. |
+| `PI_REMOTE_DISABLE_SHELL=1` | Turn off both remote Bash and the interactive terminal. This overrides the two individual switches. |
+| `PI_REMOTE_ALLOW_BASH=0` or `PI_REMOTE_ALLOW_SHELL=0` | Turn off just the selected command interface. |
+| `PI_REMOTE_ALLOW_LEGACY_LOCAL=0` | Disable shared computer login. Pair each Pi computer first. This is the Tailscale default. |
+
 ## Connect a phone on your private network
 
 | Service | Host mapping in the new template | Purpose |
@@ -101,7 +113,7 @@ docker compose -f docker-compose.yml -f docker-compose.tailscale.yml up -d
 tailscale serve --bg https / http://127.0.0.1:7002
 ```
 
-Open the `https://<machine>.<tailnet>.ts.net/` URL printed by `tailscale serve` on your phone or browser (WireGuard-encrypted with trusted HTTPS, no public ports needed). Inside the container, both `PI_REMOTE_LOCAL_HOST` and `PI_REMOTE_VIEWER_HOST` stay `0.0.0.0` so Docker's port forwarding can reach the container interface, while host-side isolation is enforced by binding both published ports to `127.0.0.1`. You can optionally toggle `PI_REMOTE_REQUIRE_ADMIN_FOR_COMMANDS=1`, `PI_REMOTE_REQUIRE_ADMIN_FOR_STT=1`, `PI_REMOTE_ALLOW_BASH=0`, or `PI_REMOTE_ALLOW_SHELL=0` in `.env`.
+Open the `https://<machine>.<tailnet>.ts.net/` URL printed by `tailscale serve` on your phone or browser (WireGuard-encrypted with trusted HTTPS, no public ports needed). Inside the container, both `PI_REMOTE_LOCAL_HOST` and `PI_REMOTE_VIEWER_HOST` stay `0.0.0.0` so Docker's port forwarding can reach the container interface, while host-side isolation is enforced by binding both published ports to `127.0.0.1`.
 
 ## QR codes and optional tunnels
 
