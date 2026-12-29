@@ -485,7 +485,7 @@ function Transcript({ client, path, data: tail, channel, readError, header, proj
       if (direction === "earlier") {
         const page = await client.earlier(path, first, controller.signal, data.thread.projectId)
         if (controller.signal.aborted) return
-        next = addEarlierPage(base, page)
+        next = addEarlierPage(base, page, last.current.messages[0]?.seq)
         if (list.current) remember(messageNode(list.current, first))
       } else {
         const after = base.messages.at(-1)!.seq

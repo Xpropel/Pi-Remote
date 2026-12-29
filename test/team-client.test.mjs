@@ -777,6 +777,28 @@ test("a reading window holds one page while a sparse live transcript rolls over 
   assert.equal(fillInterval(closed, all.slice(160, 165), all[159].seq), closed)
 })
 
+test("paging back from a search hit inside a sparse live page only reports real gaps", () => {
+  const total = readingLimit.rows + 2 * limits.page
+  const rows = Array.from({ length: total }, (_, i) => message(1 + i * 3))
+  const page = end => ({
+    thread, running: null, more: end > limits.page, messages: rows.slice(Math.max(0, end - limits.page), end),
+  })
+  const tail = page(total)
+  // Opening the penultimate hit supplies its own successor. The search
+  // page also contains the row immediately before the live page.
+  let held = { ...holdPage(page(total - 1)), boundary: { older: rows.at(-2).seq, newer: rows.at(-1).seq } }
+  while (held.more) {
+    held = addEarlierPage(held, page(rows.indexOf(held.messages[0])), tail.messages[0].seq)
+  }
+  assert.equal(visibleRows(held, tail).gap, true)
+  const missing = rows.slice(readingLimit.rows, -limits.page)
+  assert.equal(missing.length, limits.page)
+  const filled = fillInterval(held, missing, rows.at(-1).seq)
+  const joined = visibleRows(filled, tail)
+  assert.deepEqual([...joined.first, ...joined.recent], rows.slice(limits.page))
+  assert.equal(joined.gap, false)
+})
+
 test("activity requests preserve ordered labels and reject rows outside the selected union", async t => {
   const requests = []
   const item = { seq: 37, created: 1700000000000, actor: null, action: "publish_files", version: 1,
