@@ -215,7 +215,7 @@ function install({ root, env, write, run, inspectPi, check, status, preview, reb
     if (!preview) throw issue;
     return write("Setup would stop. " + issue.message + " Add --plan to preview the replacement.");
   }
-  const piBin = resolvePiBinary(path.join(root, ".env"), env, move?.vars || pair?.vars);
+  const piBin = resolvePiBinary(path.join(root, ".env"), env, move?.vars || pair?.vars || initial?.vars);
   const piEnv = { ...env, PI_REMOTE_PI_BIN: piBin };
   const { version: piVersion, warning } = inspectPi ? { version: inspectPi(piEnv) } : inspectRuntime(piEnv);
   if (warning) write("[WARN] " + warning + " Use a compatible Node.js version when starting Pi.");
@@ -254,7 +254,7 @@ function install({ root, env, write, run, inspectPi, check, status, preview, reb
       write("Reconnected Pi to the moved installation. Existing credentials and data were kept.");
     }
     if (!pair) {
-      const made = setupLocal({ root, localOnly: true, folders, writeOut() {} });
+      const made = setupLocal({ root, localOnly: true, folders, expectedTemplate: initial.text, writeOut() {} });
       if (made.code !== 0) throw new Error("Could not initialize this computer.");
     }
     initEnvFile(path.join(root, ".env"), { env: {} });

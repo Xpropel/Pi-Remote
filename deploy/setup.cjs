@@ -194,6 +194,11 @@ function setupLocal(options = {}) {
   }
 
   let { text } = localTemplate(root, options.folders);
+  // Preparing dependencies can take time. Never save a different Pi
+  // executable or workspace list from the one personal setup inspected.
+  if (options.expectedTemplate !== undefined && text !== options.expectedTemplate) {
+    throw new Error(".env.example changed during installation. Review the template and rerun npm run personal.");
+  }
   const config = buildLocalRelayConfig({ root, hostname: options.hostname, randomBytes: options.randomBytes, tailscale: options.tailscale === true, lan: options.lan === true, allowRemoteExec: options.allowRemoteExec === true, publicUrl: options.publicUrl || "" });
   if (options.localOnly) {
     config.viewerHost = "127.0.0.1";

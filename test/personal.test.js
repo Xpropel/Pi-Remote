@@ -1335,6 +1335,49 @@ test("personal workspace selection validates before install, preserves credentia
   assert.equal(fs.readFileSync(envFile,"utf8"),beforeDiagnosis);
 });
 
+test("personal preview and first install inspect the Pi selected by the template, then keep the installed choice", t => {
+  const { root, env, run, commands } = fixture(t);
+  const template = path.join(root, ".env.example");
+  const file = path.join(root, ".env");
+  const original = fs.readFileSync(template, "utf8");
+  const selected = path.resolve(root, "tools/Pi 一/pi");
+  fs.writeFileSync(template, original + '\nPI_REMOTE_PI_BIN="./tools/Pi 一/pi"\n');
+  const seen = [];
+  const inspect = actual => {
+    seen.push(actual.PI_REMOTE_PI_BIN);
+    assert.equal(actual.PI_REMOTE_LABEL, undefined);
+    return "1.10.0";
+  };
+  const install = args => configure({ root, env, run, args, inspectPi: inspect, write() {} });
+  install(["--plan"]);
+  assert.deepEqual(seen, [selected]);
+  assert.deepEqual(commands, []);
+  assert.ok(!fs.existsSync(file));
+  install([]);
+  assert.deepEqual(seen, [selected, selected]);
+  const { loadConfig } = require("../deploy/lib/attach-env.cjs");
+  assert.equal(loadConfig(file, env).piBin, selected);
+
+  fs.writeFileSync(template, original + "\nPI_REMOTE_PI_BIN=./other/pi\n");
+  for (const args of [["--plan"], [], ["--check"]]) install(args);
+  assert.deepEqual(seen, Array(5).fill(selected));
+  assert.equal(loadConfig(file, env).piBin, selected);
+  assert.equal(env.PI_REMOTE_PI_BIN, process.execPath);
+});
+
+test("first install stops if the template changes after inspecting Pi", t => {
+  const { root, env, run } = fixture(t);
+  const template = path.join(root, ".env.example");
+  const inspect = () => {
+    fs.appendFileSync(template, "\nPI_REMOTE_PI_BIN=./other/pi\n");
+    return "1.10.0";
+  };
+  assert.throws(() => configure({ root, env, run, inspectPi: inspect, write() {} }), /\.env\.example.*changed/i);
+  for (const name of [".env", "relay/config.json", "profile/pi-remote.json"]) {
+    assert.ok(!fs.existsSync(path.join(root, name)));
+  }
+});
+
 test("all checks use the same file-selected Pi, without forwarding project secrets to the probe", async t => {
   const { root, env, run, setup } = fixture(t);
   setup();
