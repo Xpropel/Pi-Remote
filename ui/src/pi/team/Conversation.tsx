@@ -229,10 +229,16 @@ class Thread extends Component<ThreadProps> {
   render() { return <div className="pt-thread">{this.props.children}</div> }
 }
 
-function Transcript({ client, path, data, channel, readError, header, projectRevision }: {
+function Transcript({ client, path, data: tail, channel, readError, header, projectRevision }: {
   client: TeamClient; path: string; data: History; channel: Channel; readError?: string; projectRevision: number
   header: (jump?: ReactNode, find?: () => void) => ReactNode
 }) {
+  // A verified search result may arrive before an in-flight tail read.
+  // Keep the newer page even if the reader jumps back before that read
+  // completes. Never show both the answer and its old running preview.
+  const [ahead, promote] = useState<History>()
+  const data = ahead && (ahead.messages.at(-1)?.seq ?? 0) > (tail.messages.at(-1)?.seq ?? 0) ? ahead : tail
+  if (ahead && data === tail) promote(undefined)
   const [held, hold] = useState<ReadingWindow>()
   const gapLabel = useId()
   const [searchView, search] = useState<"dialog" | "source">()
@@ -452,6 +458,12 @@ function Transcript({ client, path, data, channel, readError, header, projectRev
     leavePage(el)
     follow.current = false
     setAway(true)
+    if (hit.seq > (last.current.messages.at(-1)?.seq ?? 0)) {
+      // A backward page ends at the hit. Its running ID can refer to an
+      // even newer question outside this page. Wait for that question.
+      const running = hit.role === "user" && hit.taskId === page.running ? page.running : null
+      promote({ ...page, running })
+    }
     hold({
       messages: page.messages, more: page.more,
       boundary: hit.newer ? { older: hit.seq, newer: hit.newer } : undefined,

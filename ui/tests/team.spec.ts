@@ -5064,6 +5064,61 @@ async function holdTeamLookup(page: Page, url: string) {
   return { started: started.promise, cancelled, resume: () => { release.resolve(); return finished.promise } }
 }
 
+test("a search that overtakes the live transcript replaces the running preview exactly once", async ({ page }) => {
+  const f = await setup()
+  const project = await f.project("Search while streaming")
+  const session = await f.owner.start(project.id, { title: "Reporting" })
+  const worker = await f.connect(project.key, true)
+  await page.goto(f.base)
+  await login(page, f.owner.key)
+  await page.getByRole("button", { name: /Workspace/ }).click()
+  await button(page, session.title).click()
+  const list = page.locator(".pt-transcript")
+  const replies = list.locator('article[data-sender="assistant"]')
+  const task = await f.owner.submit(session.id, { operationId: crypto.randomUUID(), message: "Check the numbers" })
+  await worker.wait("offer")
+  worker.send({ type: "claim", taskId: task.id })
+  await worker.wait("run")
+  worker.send({ type: "progress", taskId: task.id, offset: 0, text: "Cobalt" })
+  await expect(replies).toContainText("Cobalt")
+  await field(page, "Message").fill("Preserve the next question")
+  const release = Promise.withResolvers<void>()
+  let pending = false
+  await page.route(url => url.pathname.endsWith("/" + session.id + "/messages") && url.searchParams.has("since"), async route => {
+    pending = true
+    await release.promise
+    await route.continue()
+  })
+  try {
+    worker.send({ type: "result", taskId: task.id, state: "done", text: "Cobalt figures are ready" })
+    await expect.poll(() => pending).toBe(true)
+    await button(page, "Search messages").click()
+    await dialog(page).getByRole("searchbox").fill("figures")
+    await confirm(page, "Search")
+    await dialog(page).locator(".pt-search-hit").click()
+    await expect(list.locator(".pt-found mark")).toHaveText("figures")
+    await expect(replies).toHaveCount(1)
+    await expect(list).not.toContainText("Pi · Running")
+    await button(page, "Show formatted message").click()
+    await expect(replies).toHaveCount(1)
+    await expect(replies).toContainText("Cobalt figures are ready")
+    await button(page, "Jump to latest").click()
+    await expect(replies).toContainText("Cobalt figures are ready")
+    await expect(list).not.toContainText("Pi · Running")
+  } finally { release.resolve() }
+  const next = await f.owner.submit(session.id, { operationId: crypto.randomUUID(), message: "Follow up" })
+  await worker.wait("offer")
+  worker.send({ type: "claim", taskId: next.id })
+  await worker.wait("run")
+  await expect(list).toContainText("Follow up")
+  await expect(list).toContainText("Pi · Running")
+  worker.send({ type: "result", taskId: next.id, state: "done", text: "Second answer" })
+  await expect(list).toContainText("Second answer")
+  await expect(list).not.toContainText("Pi · Running")
+  await expect(replies).toHaveCount(2)
+  await expect(field(page, "Message")).toHaveValue("Preserve the next question")
+})
+
 test("a phone searches only on request, opens the exact earlier source and returns to the live draft", async ({ browser }) => {
   const f = await setup()
   const { session, target, add } = await longTeamArchive(f, 42)
