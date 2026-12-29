@@ -328,6 +328,109 @@ test("a short truncated replay compares only the possible overlap and still requ
   assert.equal(store.seedOrMerge(id, [msg(250)], { truncated: true }).reason, "history_conflict");
 });
 
+test("continuous snapshots track a sequence range without adding every cached row to a set", t => {
+  const { open } = fixture(t);
+  const store = open({ persist: false });
+  const messages = batch(2000, 32);
+  store.seedOrMerge(id, messages);
+  const since = { rev: store.info(id).rev, seq: 500 };
+  const add = Set.prototype.add;
+  let added = 0;
+  const tracker = t.mock.method(Set.prototype, "add", function (key) {
+    if (Number.isSafeInteger(key)) added++;
+    return add.call(this, key);
+  });
+  const snap = store.snapshot(id, { since });
+  tracker.mock.restore();
+  assert.ok(snap.delta && !snap.truncated);
+  assert.deepEqual(snap.items, messages.slice(500).map(m => JSON.stringify(m)));
+  assert.equal(added, 0);
+});
+
+test("repeated backfill skips the unchanged hot suffix and retains the complete split record", t => {
+  const { open } = fixture(t);
+  const store = open({ cacheSize: 2600, segmentMaxBytes: 0 });
+  const messages = batch(2605, 300);
+  messages[4].content = "中🧭\n".repeat(43000);
+  store.seedOrMerge(id, messages);
+  const since = { rev: store.info(id).rev, seq: 4 };
+  const first = measureReads(t, () => store.snapshot(id, { since }));
+  assert.ok(first.value.delta && !first.value.truncated);
+  assert.deepEqual(first.value.items, messages.slice(4).map(m => JSON.stringify(m)));
+
+  const parse = t.mock.method(JSON, "parse");
+  const full = measureReads(t, () => store.snapshot(id));
+  parse.mock.restore();
+  assert.ok(!full.value.delta && !full.value.truncated);
+  assert.deepEqual(full.value.items, messages.map(m => JSON.stringify(m)));
+  assert.ok(full.bytes < first.bytes / 2, "skip the cached blocks");
+  assert.ok(parse.mock.callCount() <= 6, "only the five older messages need decoding");
+  const next = msg(2605, 80);
+  store.record(id, { type: "message_end", message: next });
+  exact(store, [...messages, next]);
+});
+
+test("reverse hints preserve byte limits and recheck cache cutoffs and file versions", t => {
+  const { file } = fixture(t);
+  const { visitReverse } = require("../relay/store/reverse");
+  const { fileStamp } = require("../relay/store/pressure");
+  const name = file(".jsonl");
+  const head = JSON.stringify({ k: "msg", seq: 1, m: msg(1, 32) }) + "\n";
+  const tail = [
+    { k: "remote", seq: 2, text: "still pending" },
+    { k: "msg", seq: 3, m: msg(3, 700000) },
+  ].map(row => JSON.stringify(row) + "\n").join("");
+  fs.writeFileSync(name, head + tail);
+  const stamp = fileStamp(name);
+  const ranges = [{ file: name, bytes: stamp.size, stamp }];
+  const read = (before = 3, budget = stamp.size, messagesOnly = false) => {
+    const ids = [];
+    const result = visitReverse(ranges, before, 0, budget, row => {
+      ids.push(row.seq);
+      return true;
+    }, { messagesOnly });
+    return { ...result, ids };
+  };
+  assert.deepEqual(read(3, stamp.size, true).ids, [1]);
+  assert.deepEqual(read().ids, [2, 1]);
+  const bytes = Buffer.byteLength(tail);
+  // A complete line needs its leading separator unless it starts the file.
+  for (const budget of [0, 100, 256 * 1024, bytes]) {
+    assert.deepEqual(read(3, budget), { ids: [], scanned: budget, more: true });
+  }
+  assert.deepEqual(read(3, bytes + 1), { ids: [2], scanned: bytes + 1, more: true });
+  assert.deepEqual(read(4).ids, [3, 2, 1]);
+  assert.deepEqual(read().ids, [2, 1]);
+
+  const original = fs.readSync;
+  const change = t.mock.method(fs, "readSync", function (...args) {
+    const n = original.apply(this, args);
+    fs.utimesSync(name, 1700000000, 1700000000);
+    return n;
+  }, { times: 1 });
+  assert.throws(() => read(), /changed during read/);
+  change.mock.restore();
+  assert.throws(() => read(), /changed before read/);
+});
+
+test("repeated backfill keeps distinct neighbors around damaged, duplicate and system rows", t => {
+  const { open, file } = fixture(t);
+  const row = seq => ({ k: "msg", seq, m: msg(seq, 20) });
+  const rows = [
+    { k: "meta", seq: 0, rev: "original" }, row(1),
+    { k: "msg", seq: 2, m: { role: "system", content: "omit" } },
+    { k: "remote", seq: 3, text: "settled" }, { k: "drop", seq: 0, ref: 3 },
+    row(4), row(4), { k: "msg", seq: 5, m: null }, row(6), row(6), row(7),
+  ];
+  fs.writeFileSync(file(".jsonl"), rows.map(r => JSON.stringify(r) + "\n").join(""));
+  const store = open({ cacheSize: 1, segmentMaxBytes: 0 });
+  for (let i = 0; i < 2; i++) {
+    const snap = store.snapshot(id);
+    assert.ok(snap.truncated && snap.historyIncomplete);
+    assert.deepEqual(snap.items, [1, 4, 6, 7].map(seq => JSON.stringify(row(seq).m)));
+  }
+});
+
 test("a capped delta reuses the full snapshot suffix for both item and byte limits", t => {
   const { open } = fixture(t);
   const store = open({ cacheSize: 2, segmentMaxBytes: 0 });

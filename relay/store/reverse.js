@@ -10,10 +10,16 @@ const REMOTE_PREFIX = Buffer.from('{"k":"remote",');
 /**
  * @typedef {import("./pressure").Segment} Segment
  * @typedef {{remaining: number, exhausted: boolean, messagesOnly: boolean}} ReadBudget
+ * @typedef {{before: number, bytes: number}} CachedSuffix
  * @typedef {import("./recovery").Numbered} Numbered
  * @typedef {Numbered & import("./recovery").RecordBody & {_line: string}} ReadRecord
  * @typedef {(record: ReadRecord) => boolean} Visitor
  */
+
+// Only a byte count survives a read. Replacing a segment's version
+// releases its hint, and a different cache cutoff requires a new scan.
+/** @type {WeakMap<import("./pressure").FileStamp, CachedSuffix>} */
+const cachedSuffixes = new WeakMap();
 
 /** @param {unknown} value @returns {value is Numbered} */
 function numbered(value) {
@@ -48,15 +54,21 @@ function snapshotReadLimit(maxBytes, cachedBytes) {
 /**
  * @param {number} fd @param {number} size
  * @param {number} before @param {number} after
- * @param {ReadBudget} budget @param {Visitor} visit
+ * @param {ReadBudget} budget @param {Visitor} visit @param {CachedSuffix} suffix
  */
-function readRecords(fd, size, before, after, budget, visit) {
-  let position = size;
+function readRecords(fd, size, before, after, budget, visit, suffix) {
+  // Charge skipped blocks to the same historical read window. Keep
+  // the original block boundaries, including for split JSONL records.
+  const skip = budget.remaining > 0 ? Math.min(suffix.bytes, budget.remaining) : 0;
+  const uncachedEnd = size - skip;
+  let position = size - Math.floor(skip / BLOCK) * BLOCK;
+  budget.remaining -= size - position;
+  let found = false;
   let bytes = 0;
   /** @type {Buffer[]} */
   const fragments = [];
-  /** @param {Buffer} first */
-  function line(first) {
+  /** @param {Buffer} first @param {number} end */
+  function line(first, end) {
     const length = first.length + bytes;
     if (!length) return true;
     try {
@@ -77,6 +89,12 @@ function readRecords(fd, size, before, after, budget, visit) {
       try { record = JSON.parse(text); } catch { return true; }
       if (!numbered(record)) return true;
       if (record.seq >= before) return true;
+      // The next reader may request a different base sequence or
+      // delivery limit. Retain this entire record for that decision.
+      if (!found) {
+        suffix.bytes = size - (position + end + bytes);
+        found = true;
+      }
       if (record.seq <= after) return false;
       if (budget.messagesOnly && record.k !== "msg") return true;
       // A snapshot can show earlier neighbors. An alignment window
@@ -99,14 +117,19 @@ function readRecords(fd, size, before, after, budget, visit) {
       read += n;
     }
     budget.remaining -= length;
-    let end = length;
+    // Ignore the already verified part of the first block.
+    let end = Math.min(length, uncachedEnd - position);
     while (end > 0) {
       const nl = chunk.lastIndexOf(10, end - 1);
       if (nl < 0) break;
-      if (!line(chunk.subarray(nl + 1, end))) return false;
+      if (!line(chunk.subarray(nl + 1, end), end)) return false;
       end = nl;
     }
-    if (position === 0) return line(chunk.subarray(0, end));
+    if (position === 0) {
+      const result = line(chunk.subarray(0, end), end);
+      if (!found) suffix.bytes = size;
+      return result;
+    }
     if (end > 0) {
       fragments.push(chunk.subarray(0, end));
       bytes += end;
@@ -129,10 +152,16 @@ function visitFile(segment, before, after, budget, visit) {
     if (!opened || opened.size !== segment.bytes || (segment.stamp && !sameVersion(segment.stamp, opened))) {
       throw new Error("Transcript segment changed before read");
     }
-    const result = readRecords(fd, opened.size, before, after, budget, visit);
+    // Alignment reads skip remote rows, so their cutoffs cannot be
+    // reused by a snapshot. Keep all version checks even on a hit.
+    const stamp = budget.messagesOnly ? null : segment.stamp;
+    const previous = stamp && cachedSuffixes.get(stamp);
+    const suffix = { before, bytes: previous?.before === before ? previous.bytes : 0 };
+    const result = readRecords(fd, opened.size, before, after, budget, visit, suffix);
     if (!sameVersion(opened, fileStamp(fd)) || !sameVersion(opened, fileStamp(segment.file))) {
       throw new Error("Transcript segment changed during read");
     }
+    if (stamp && suffix.bytes) cachedSuffixes.set(stamp, suffix);
     return result;
   } finally {
     fs.closeSync(fd);

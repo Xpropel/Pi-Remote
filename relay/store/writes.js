@@ -1623,14 +1623,28 @@ const writeMethods = defineMethods({
       return true;
     };
     let limited = false;
-    // Track distinct seq numbers for gap detection so duplicate records never mask a missing seq.
-    const covered = new Set();
+    // A normal snapshot is one descending range. After the first gap,
+    // count distinct IDs outside that range so duplicates cannot mask it.
+    let contiguous = 0;
+    let sparse;
+    const cover = seq => {
+      if (!sparse && seq === room.seq - contiguous) {
+        contiguous++;
+        return true;
+      }
+      if (seq <= room.seq && seq > room.seq - contiguous) return false;
+      sparse ??= new Set();
+      if (sparse.has(seq)) return false;
+      sparse.add(seq);
+      return true;
+    };
+    const incomplete = () => contiguous + (sparse?.size || 0) < room.seq - after;
     const cache = room.recent;
     let cacheIndex = cache.length - 1;
     for (; cacheIndex >= 0; cacheIndex--) {
       const cacheEntry = cache[cacheIndex];
       if (cacheEntry.seq <= after) break;
-      covered.add(cacheEntry.seq);
+      cover(cacheEntry.seq);
       if (!this._deliverable(room, cacheEntry)) continue;
       if (!pick(cacheEntry)) { limited = true; break; }
     }
@@ -1643,14 +1657,13 @@ const writeMethods = defineMethods({
       const budget = snapshotReadLimit(maxBytes, room.recentBytes);
       try {
         visitReverse(this._segRanges(room), before, after, budget, record => {
-          if (covered.has(record.seq)) return true;
-          covered.add(record.seq);
+          if (!cover(record.seq)) return true;
           const ignored = record.k === "remote" ? room.superseded.has(record.seq) : systemMessage(record);
           if (!ignored && !pick(this._entryFromRecord(record, record._line))) {
             limited = true;
             return false;
           }
-          return covered.size < room.seq - after;
+          return incomplete();
         });
       } catch (error) {
         picked.length = cached;
@@ -1659,7 +1672,7 @@ const writeMethods = defineMethods({
       }
     }
     // Fallback: fewer distinct seqs than the span length indicates a gap; report truncated so the UI knows.
-    return { items: picked.reverse(), truncated: limited || covered.size < room.seq - after, limited };
+    return { items: picked.reverse(), truncated: limited || incomplete(), limited };
   },
 
   /** Legacy helper: returns parsed messages (for tests/debug; relay hot path uses snapshot()). */
