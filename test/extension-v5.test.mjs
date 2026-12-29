@@ -2016,6 +2016,72 @@ for (const expired of [false, true]) {
   });
 }
 
+test("Send now never treats an unreadable initial Pi state as idle", async () => {
+  const { bridge, delivered } = wiredBusy();
+  try {
+    const { queueId } = await bridge.cmdSendLike("steer", { message: "ask once", cid: "unknown-idle" });
+    let stops = 0;
+    bridge.ctx.abort = () => { stops++ };
+    bridge.ctx.isIdle = () => { throw new Error("not ready") };
+    await assert.rejects(bridge.cmdQueueSend({ id: queueId }), { code: "busy" });
+    assert.equal(stops, 0);
+    assert.equal(delivered.length, 0);
+    assert.equal(bridge.findRemoteQueueItem(queueId).status, "pending");
+    bridge.ctx.isIdle = () => true;
+    await bridge.cmdQueueSend({ id: queueId });
+    assert.equal(delivered.length, 1);
+  } finally { quiet(bridge); }
+});
+
+for (const action of ["Send now", "Stop"]) {
+  test(`${action} waits for a positive idle signal after Pi temporarily loses status`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { bridge, delivered } = wiredBusy();
+    try {
+      const { queueId } = await bridge.cmdSendLike("follow_up", { message: "next", cid: "next" });
+      let finished = false;
+      bridge.ctx.abort = () => { bridge.ctx.isIdle = () => { throw new Error("unavailable") } };
+      const stop = action === "Stop";
+      const result = (stop ? bridge.cmdAbort() : bridge.cmdQueueSend({ id: queueId }))
+        .finally(() => { finished = true });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(finished, false);
+      assert.equal(delivered.length, 0);
+      bridge.ctx.isIdle = () => false;
+      t.mock.timers.tick(150);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(finished, false);
+      bridge.ctx.isIdle = () => true;
+      t.mock.timers.tick(150);
+      assert.ok((await result).ok);
+      assert.equal(delivered.length, stop ? 0 : 1);
+      assert.equal(bridge.pendingStop, null);
+      assert.equal(bridge.remoteQueueInterrupting, false);
+    } finally { quiet(bridge); }
+  });
+}
+
+test("losing status throughout an interrupt keeps the selected item for the next real boundary", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let elapsed = 0;
+  t.mock.method(performance, "now", () => elapsed);
+  const { bridge, delivered } = wiredBusy();
+  try {
+    const { queueId } = await bridge.cmdSendLike("steer", { message: "next", cid: "queued" });
+    bridge.ctx.abort = () => { bridge.ctx.isIdle = () => undefined; };
+    const result = assert.rejects(bridge.cmdQueueSend({ id: queueId }), { code: "busy" });
+    elapsed = 10_000;
+    t.mock.timers.tick(elapsed);
+    await result;
+    assert.equal(bridge.remoteQueueInterrupting, false);
+    assert.equal(bridge.findRemoteQueueItem(queueId).status, "pending");
+    assert.equal(delivered.length, 0);
+    bridge.ctx.isIdle = () => true;
+    bridge.forward({ type: "agent_settled" });
+    assert.equal(delivered.length, 1);
+  } finally { quiet(bridge); }
+});
+
 test("canceling send-now does not strand a same-room follow-up when Pi settles before abort returns", async () => {
   const { bridge, delivered, sent, setIdle } = wiredBusy();
   const gate = Promise.withResolvers();

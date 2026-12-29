@@ -572,6 +572,16 @@ export function bridgeInjectRemoteQueueItem(bridge: any, item: RemoteQueueItem, 
   }
 }
 
+// A cached busy flag helps render the UI but cannot confirm a stop or
+// authorize a new prompt. The Pi context may temporarily be unavailable.
+function interruptIdle(bridge: any): boolean | undefined {
+  try {
+    const idle = bridge.ctx?.isIdle?.();
+    if (typeof idle === "boolean") return idle;
+  } catch { /* Wait for a positive reading after the interrupt. */ }
+  return undefined;
+}
+
 /** queue_send: user explicitly clicked "Send now" — abort the current run first, then send this message as a new prompt.
  *  pi's steer only inserts after the current assistant turn's tools finish and does not interrupt running tools;
  *  truly immediate sending must abort and wait until idle. */
@@ -585,8 +595,9 @@ export async function bridgeCmdQueueSend(bridge: any, args: any) {
   // Do not abort a running turn for an item we already know cannot run.
   const mismatch = queuedSessionError(bridge, item) || promptSelectionError(bridge, item.expectedSelection, item.images);
   if (mismatch) throw mismatch;
-  const interrupt = args?.interrupt !== false;
-  if (interrupt && !bridge.isIdleNow()) {
+  const idle = args?.interrupt === false ? true : interruptIdle(bridge);
+  if (idle === undefined) throw new RemoteError("busy", "Pi could not confirm its status. The message is still pending.");
+  if (!idle) {
     if (!bridge.ctx || typeof bridge.ctx.abort !== "function") {
       throw new RemoteError("unsupported", "Interrupt is not supported in the current context; cannot send immediately");
     }
@@ -608,13 +619,11 @@ export async function bridgeCmdQueueSend(bridge: any, args: any) {
           bridge.remoteQueue.includes(item) && !queuedSessionError(bridge, item)) {
         const left = deadline - performance.now();
         if (left <= 0) throw new RemoteError("timeout");
-        let idle;
-        try { idle = typeof bridge.ctx.isIdle === "function" ? bridge.ctx.isIdle() : true; } catch { idle = true; }
-        if (idle) break;
+        if (interruptIdle(bridge)) break;
         await new Promise((res) => setTimeout(res, Math.min(150, left)));
       }
     } catch (error) {
-      if (bridge.retireQueueInterrupt === retire && !bridge.pendingStop && !bridge.isIdleNow()) bridge.turnStopped = false;
+      if (bridge.retireQueueInterrupt === retire && !bridge.pendingStop && !interruptIdle(bridge)) bridge.turnStopped = false;
       if (!item.canceled) {
         if (remoteErrorCode(error) === "timeout") {
           throw new RemoteError("busy", "Interrupting the current operation timed out; the message is still pending. Please try again later.");
@@ -628,7 +637,7 @@ export async function bridgeCmdQueueSend(bridge: any, args: any) {
         // interrupt guard held back the queue, and a withdrawn selection
         // will not start a new turn to provide another boundary.
         if (item.canceled && item.sessionRevision === bridge.sessionRevision &&
-            !bridge.closing && !bridge.shareBlocked && checkSessionBinding(bridge) && bridge.isIdleNow()) {
+            !bridge.closing && !bridge.shareBlocked && checkSessionBinding(bridge) && interruptIdle(bridge)) {
           bridge.flushRemoteQueue("idle");
         }
       }
@@ -960,14 +969,14 @@ export async function bridgeCmdAbort(bridge: any) {
     if (!current()) throw new RemoteError("session_switched");
     bridge.handBackAbortedQueue(snap);
     while (current()) {
-      if (typeof bridge.ctx?.isIdle !== "function" || bridge.isIdleNow()) return { ok: true };
+      if (interruptIdle(bridge)) return { ok: true };
       const remaining = deadline - performance.now();
       if (remaining <= 0) throw new RemoteError("timeout", "The host did not stop in time. Check the session before trying again.");
       await new Promise((resolve) => setTimeout(resolve, Math.min(150, remaining)));
     }
     throw new RemoteError("session_switched");
   } catch (error) {
-    if (current() && !bridge.isIdleNow()) bridge.turnStopped = false;
+    if (current() && !interruptIdle(bridge)) bridge.turnStopped = false;
     throw error;
   } finally {
     if (bridge.pendingStop === stop) {
