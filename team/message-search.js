@@ -98,9 +98,11 @@ function bodyProjection(term) {
 /** @param {Reader} db @param {string} threadId @param {number} before @param {string} term */
 function* candidates(db, threadId, before, term) {
   const { sql, args } = bodyProjection(term);
+  // The row budget must also hold on an empty or sparse thread. After
+  // ANALYZE a rowid scan can cross every other thread before yielding.
   const query = `SELECT seq,role,author,created,job AS taskId,octet_length(body) AS bytes,
     CASE WHEN octet_length(body)<=? THEN ${sql} END AS body
-    FROM messages WHERE thread=? AND seq<? ORDER BY seq DESC LIMIT ?`;
+    FROM messages INDEXED BY thread_messages WHERE thread=? AND seq<? ORDER BY seq DESC LIMIT ?`;
   let remaining = limits.searchBytes, rows = limits.searchRows;
   while (rows && remaining) {
     const inline = Math.min(limits.responseBytes, Math.ceil(remaining / 2));

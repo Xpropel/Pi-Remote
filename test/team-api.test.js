@@ -1961,7 +1961,7 @@ test("transcript pages materialize only visible messages in either direction, in
   } finally { db.close(); }
 });
 
-test("transcript pages and running task checks stay scoped to one thread after ANALYZE", t => {
+test("transcript pages, message searches and running task checks stay scoped to one thread after ANALYZE", t => {
   const setup = seed(t, 2);
   const db = openTeam(setup.dir);
   try {
@@ -1982,6 +1982,7 @@ test("transcript pages and running task checks stay scoped to one thread after A
     db.db.exec("ANALYZE");
     const reads = t.mock.method(db, "one");
     const pages = t.mock.method(db, "all");
+    const scans = t.mock.method(db, "iterate");
     const latest = store.history(owner, thread);
     assert.equal(latest.running, null);
     assert.deepEqual(store.history(owner, setup.thread(2)).items, []);
@@ -2000,9 +2001,22 @@ test("transcript pages and running task checks stay scoped to one thread after A
     const plan = ([sql, ...args]) => db.db.prepare("EXPLAIN QUERY PLAN " + sql).all(...args);
     const probe = reads.mock.calls.find(call => call.arguments[0].includes("state='running'"));
     assert(probe && plan(probe.arguments).some(row => row.detail.includes("SEARCH jobs USING INDEX thread_queue")));
+    // After ANALYZE the rowid range can look cheapest for a hot thread,
+    // but then one search of a blank thread walks all other conversations.
+    const { searchMessages } = require("../team/message-search");
+    const request = { projectRevision: 1, term: "answer" };
+    const empty = searchMessages(store, owner, setup.thread(2), request);
+    assert.equal(empty.scan.count, 0);
+    assert.equal(empty.page.next, null);
+    const found = searchMessages(store, owner, thread, request);
+    assert.ok(found.page.next);
+    const next = searchMessages(store, owner, thread, { ...request, cursor: found.page.next });
+    assert.ok(next.scan.first < found.scan.last);
     const ranges = pages.mock.calls.filter(call => call.arguments[0].includes("FROM messages"));
+    const searches = scans.mock.calls.filter(call => call.arguments[0].includes("FROM messages"));
     assert(ranges.length > 0);
-    for (const call of ranges) {
+    assert(searches.length >= 3);
+    for (const call of [...ranges, ...searches]) {
       assert(plan(call.arguments).some(row => row.detail.includes("SEARCH messages USING INDEX thread_messages")));
     }
   } finally { db.close(); }
