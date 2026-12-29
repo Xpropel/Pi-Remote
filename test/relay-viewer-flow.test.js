@@ -123,16 +123,45 @@ test("oversized deltas become whole-record suffixes and preserve the newest rece
   assert.equal(fit({ type: "auth_result", ok: true, rooms: [{ id: "x", label: "x".repeat(2000) }] }, 400).ok, false);
 });
 
-test("live prefix never splits an emoji, including at escaped JSON boundaries", () => {
-  const text = "a📝语言\n\"📝\\\t📝📝📝abcdef";
-  for (let max = 0; max <= 56; max++) {
-    let expected = "";
-    for (const letter of text) {
-      if (Buffer.byteLength(JSON.stringify(expected + letter)) - 2 > max) break;
-      expected += letter;
+test("live prefix fits every byte boundary including JSON escapes, emoji and unpaired surrogates", () => {
+  for (const text of [
+    "a📝语言\n\"📝\\\t📝📝📝abcdef",
+    Array.from({ length: 32 }, (_, i) => String.fromCharCode(i)).join("") + "\"\\/",
+    "\x7f\x80\u07ff\u0800\ud7ff\ue000\uffff\u{10000}\u{10ffff}",
+    "\ud800a\udfff🧭\ud801\ud802b\udc00\ud800",
+  ]) {
+    const bytes = Buffer.byteLength(JSON.stringify(text)) - 2;
+    for (let max = 0; max <= bytes + 1; max++) {
+      let expected = "";
+      for (const letter of text) {
+        if (Buffer.byteLength(JSON.stringify(expected + letter)) - 2 > max) break;
+        expected += letter;
+      }
+      // The replay copy drops a trailing high surrogate and replaces
+      // other unpaired units when copying the selected UTF-8 bytes.
+      const copy = expected.replace(/[\uD800-\uDBFF]$/, "").toWellFormed();
+      assert.equal(prefix(text, max), copy, "byte budget " + max);
     }
-    assert.equal(prefix(text, max), expected, "byte budget " + max);
   }
+});
+
+test("long assistant completions do not repeatedly serialize growing prefixes", t => {
+  const room = {};
+  rememberAssistantStart(room, { message: { role: "assistant" } });
+  const content = "中🧭\n\"".repeat(100000);
+  const stringify = JSON.stringify;
+  let encodes = 0;
+  const tracker = t.mock.method(JSON, "stringify", (value, ...args) => {
+    if (typeof value === "string") encodes++;
+    return stringify(value, ...args);
+  });
+  rememberAssistantDelta(room, { assistantMessageEvent: { type: "text_end", content } }, cfg);
+  tracker.mock.restore();
+  const { blocks, partial, bytes } = room.assistantDraft;
+  assert.ok(partial && content.startsWith(blocks[0].text) && blocks[0].text.isWellFormed());
+  assert.equal(bytes, Buffer.byteLength(stringify(blocks[0].text)) - 2);
+  assert.ok(bytes > 0 && bytes <= cfg.maxPayloadBytes);
+  assert.ok(encodes <= 1, "only the retained text needs a final byte count");
 });
 
 test("bounded replay spans sparse indexes and tool fields, hides plaintext for sealed sessions", t => {

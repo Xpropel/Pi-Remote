@@ -36,14 +36,28 @@ function shorten(row, cap) {
   return next;
 }
 
-// Size the actual JSON including escaping and the viewer envelope. Never
-// drop individual entries or their edit versions to make a snapshot fit.
+// Reject only candidates whose text alone cannot fit. Each UTF-16
+// unit costs at least one byte in JSON, including paired surrogates.
+/** @param {Preview[]} rows @param {number} budget */
+function textExceedsBudget(rows, budget) {
+  for (const row of rows) {
+    if (typeof row.text === "string") budget -= row.text.length;
+    if (typeof row.error === "string") budget -= row.error.length;
+    if (budget < 0) return true;
+  }
+  return false;
+}
+
+// Keep checking candidates in order. Truncation adds metadata, so a
+// shorter preview can cost more bytes than the preceding one.
 /** @param {Preview[]} items @param {number} budget @param {(rows: Preview[]) => string} encode */
 function fit(items, budget, encode) {
   let rows = items;
   for (let cap = 2048; ; cap = cap ? Math.floor(cap / 2) : -1) {
-    const frame = encode(rows);
-    if (Buffer.byteLength(frame) <= budget) return { rows, frame };
+    if (!textExceedsBudget(rows, budget)) {
+      const frame = encode(rows);
+      if (Buffer.byteLength(frame) <= budget) return { rows, frame };
+    }
     if (cap < 0) return { rows, frame: null };
     rows = items.map(item => shorten(item, cap));
   }

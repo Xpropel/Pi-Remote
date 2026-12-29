@@ -86,7 +86,16 @@ function terminalQueue(room, event, config) {
   const followUp = event.followUp.slice(0, ROOM_STATE_CACHE_MAX_ITEMS);
   const at = Date.now();
   const budget = queueBudget(config);
+  const count = steering.length + followUp.length;
   for (let limit = 8000; limit > 0; limit = Math.floor(limit / 2)) {
+    // UTF-8 JSON needs at least one byte per UTF-16 unit. A clipped
+    // row's three-byte ellipsis covers even a removed high surrogate.
+    if (count * limit > budget) {
+      let minimum = 0;
+      for (const row of steering) minimum += Math.min(row.content.length, limit);
+      for (const row of followUp) minimum += Math.min(row.content.length, limit);
+      if (minimum > budget) continue;
+    }
     const preview = ({ content }) => ({
       role: "user", content: content.length <= limit ? content : queuePreview(content, limit - 1) + "…",
     });

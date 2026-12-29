@@ -442,10 +442,23 @@ for (const maxPayloadBytes of [256 * 1024, 16 * 1024]) {
       c.send({ type: "event", room: ROOM, event: { type: "queue_update", steering, followUp } });
       return (await v.type("room_event", f => f.event.type === "queue_update")).event;
     };
-    await publish([row("obsolete")], []);
+    const small = await publish([row("obsolete")], []);
+    assert.deepEqual(small.steering, [row("obsolete")]);
     const steering = Array.from({ length: 18 }, (_, i) => row("current-" + i + " " + "排🧭\n".repeat(1950)));
     const followUp = [row("short"), row("follow " + "测试".repeat(3900))];
+    const stringify = JSON.stringify;
+    const encoded = [];
+    const tracker = t.mock.method(JSON, "stringify", (frame, ...args) => {
+      if (frame?.type === "room_event" && frame.event?.type === "queue_update") {
+        const rows = frame.event.steering.concat(frame.event.followUp);
+        encoded.push(rows.reduce((n, row) => n + row.content.length, 0));
+      }
+      return stringify(frame, ...args);
+    });
     const live = await publish(steering, followUp);
+    tracker.mock.restore();
+    assert.ok(encoded.length && encoded.every(chars => chars <= maxPayloadBytes),
+      "skip candidates that exceed the budget even before JSON encoding");
     const { v: late } = await viewer(relay);
     t.after(() => late.close());
     late.send({ type: "subscribe", room: ROOM });
@@ -3078,6 +3091,44 @@ for (const viewerMaxBufferBytes of [32 * 1024, 1024 * 1024]) {
     assert.deepEqual((await read(late, "remote_queue_state")).items, live.items);
   });
 }
+
+test("editable previews respect the exact byte budget when shorter rows add more metadata", t => {
+  const { queueReadResult, remoteQueueFrame } = require("../relay/queueFrames");
+  const text = "x".repeat(127) + "🧭" + "尾".repeat(4000);
+  const large = { id: "long", text, error: "\n\"\\".repeat(100), textHash: "v1" };
+  const short = Array.from({ length: 16 }, (_, i) => ({ id: String(i), text: "a".repeat(65) }));
+  const items = [large, ...short];
+  const expected = [{ ...large, text: text.slice(0, 127), error: large.error.slice(0, 128),
+    truncated: true, textLen: text.length }, ...short];
+  const bytes = rows => Buffer.byteLength(JSON.stringify({
+    type: "room_event", room: ROOM, event: { type: "remote_queue_state", rev: 1, items: rows },
+  }));
+  const budget = bytes(expected);
+  const smaller = items.map(item => ({ ...item, text: item.text.slice(0, 64),
+    ...(item.error && { error: item.error.slice(0, 64) }), truncated: true, textLen: item.text.length }));
+  assert.ok(bytes(smaller) > budget, "adding truncation markers makes the 64-unit preview larger");
+
+  const stringify = JSON.stringify;
+  const encoded = [];
+  const tracker = t.mock.method(JSON, "stringify", (frame, ...args) => {
+    const rows = frame?.event?.items ?? frame?.items;
+    if (rows) encoded.push(rows.reduce((n, row) => n + row.text.length + (row.error?.length ?? 0), 0));
+    return stringify(frame, ...args);
+  });
+  const view = remoteQueueFrame(ROOM, { rev: 1, items }, { maxPayloadBytes: budget });
+  const data = { rev: 1, items: expected };
+  const readBudget = Buffer.byteLength(stringify(data));
+  const read = queueReadResult({ waiters: [] }, { rev: 1, items }, { maxPayloadBytes: readBudget });
+  tracker.mock.restore();
+  assert.ok(encoded.length && encoded.every(chars => chars <= budget));
+  assert.equal(Buffer.byteLength(view.frame), budget);
+  assert.deepEqual(view.event.items, expected);
+  assert.deepEqual(read, { ok: true, data });
+  const tight = remoteQueueFrame(ROOM, { rev: 1, items }, { maxPayloadBytes: budget - 1 });
+  assert.ok(Buffer.byteLength(tight.frame) < budget);
+  assert.equal(JSON.parse(tight.frame).event.items[0].text.length, 32);
+  assert.equal(large.text, text);
+});
 
 test("a budget too small for queue metadata reports an error without clearing pending work", () => {
   const { queueReadResult, remoteQueueFrame } = require("../relay/queueFrames");
