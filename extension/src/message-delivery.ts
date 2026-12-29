@@ -11,7 +11,7 @@ import { remoteEchoMatchesText } from "./crypto";
 type InputLane = "direct" | "steer" | "followUp";
 type MessageShape = { text: string; images: string; count: number };
 export type DeliveryWatch = {
-  text: string; timer?: ReturnType<typeof setTimeout>;
+  text: string; timer?: ReturnType<typeof setTimeout>; delivered?: boolean;
   room: string | null; cid: string | null; queueId: string | null;
 };
 type Attempt = { token: symbol; state: DeliveryState; shape: MessageShape; expanded: boolean; deferred: boolean; observed: boolean };
@@ -148,8 +148,6 @@ export function unknownDelivery(bridge: any, watch: any) {
   releaseUserInput(watch);
   const cid = validCid(watch?.cid);
   if (!cid || !bridge.roomId || watch.room !== bridge.roomId) return;
-  const prior = bridge.pendingMessageReceipts.get(cid);
-  if (prior && prior.type !== "remote_message_unknown") return;
   bridge.flushPending();
   bridge.sendEvent({ type: "remote_message_unknown", cid, at: Date.now() }, true);
 }
@@ -253,6 +251,9 @@ function consumeUserOrigin(bridge: any, state: DeliveryState, shape: MessageShap
   if (!owner.token) return;
   const watch = bridge.pendingDeliveries.find((entry: any) => attempts.get(entry)?.token === owner.token);
   if (!watch || watch.room !== bridge.roomId || !bridge.dropDeliveryEntry(watch)) return;
+  // An acknowledgement may clear the replay record before the send
+  // call returns. Keep the acceptance on this exact attempt as well.
+  watch.delivered = true;
   const cid = validCid(watch.cid);
   if (cid) {
     bridge.flushPending();

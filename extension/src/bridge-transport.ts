@@ -803,6 +803,7 @@ export function bridgeSendEvent(bridge: any, ev: any, essential: boolean) {
   // A snapshot can recover messages but cannot reconstruct the client id of
   // a delivery that finished while the transport was down. Keep only its verdict.
   const receipt = rememberMessageReceipt(bridge, ev);
+  if (receipt === false) return;
   if (ev?.type === "remote_message_unknown") {
     if (!receipt) return;
     ev = { type: "remote_message_unknown", cid: receipt, at: Date.now() };

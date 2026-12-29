@@ -621,6 +621,42 @@ test("message retries with the same cid survive socket replacement without dupli
   }
 });
 
+for (const terminal of ["delivered", "canceled", "failed", "unknown"]) {
+  test(`a long wait followed by ${terminal} renews the retry window even after receipt acknowledgement`, async t => {
+    let now = 0;
+    t.mock.method(performance, "now", () => now);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { bridge, sent, setIdle } = wiredBusy();
+    try {
+      const args = { message: "once only", cid: "long-run" };
+      const { queueId } = await bridge.cmdSendLike("steer", args);
+      const response = Promise.withResolvers();
+      bridge.pi.sendUserMessage = content => { acceptedInput(bridge, content); return response.promise; };
+      if (terminal !== "canceled") {
+        setIdle(true);
+        bridge.flushRemoteQueue("idle");
+      }
+      now = 660_000;
+      if (terminal === "canceled") bridge.cmdQueueCancel({ id: queueId });
+      if (terminal === "delivered") bridge.trackDelivery({ type: "message_start", message: { role: "user", content: args.message } });
+      if (terminal === "unknown") t.mock.timers.tick(now);
+      if (terminal === "failed") response.reject(new Error("declined"));
+      else response.resolve();
+      await Promise.resolve();
+      const eventType = "remote_message_" + terminal;
+      assert.equal(events(sent, eventType).length, 1);
+      bridge.handle({ type: "message_receipt", room: "r1", cid: args.cid, eventType });
+      assert.equal(bridge.pendingMessageReceipts.size, 0);
+      now += 599_999;
+      await assert.rejects(bridge.cmdSendLike("steer", args), { code: "result_unknown" });
+      now += 1;
+      setIdle(true);
+      bridge.pi.sendUserMessage = () => {};
+      assert.equal((await bridge.cmdSendLike("prompt", args)).disposition, "started");
+    } finally { quiet(bridge); }
+  });
+}
+
 test("a failed preflight can retry its cid, but a canceled queue item cannot be resurrected", async () => {
   const { bridge, delivered } = wiredBusy();
   try {
@@ -749,6 +785,55 @@ test("remote queue: turn_end injects steer only, agent_settled drains follow_up 
   } finally {
     quiet(bridge);
   }
+});
+
+for (const mode of ["sync", "async"]) {
+  test(`remote queue: a later ${mode} error cannot undo accepted Pi input`, async () => {
+    const { bridge, sent, setIdle } = wiredBusy();
+    let injections = 0;
+    try {
+      const args = { message: "already visible", cid: "accepted" };
+      bridge.pi.sendUserMessage = content => {
+        injections++;
+        acceptedInput(bridge, content);
+        bridge.trackDelivery({ type: "message_start", message: { role: "user", content, timestamp: 123 } });
+        const error = new Error("later failure in the model turn");
+        if (mode === "sync") throw error;
+        return Promise.reject(error);
+      };
+      const { queueId } = await bridge.cmdSendLike("steer", args);
+      setIdle(true);
+      bridge.flushRemoteQueue("idle");
+      await Promise.resolve();
+      assert.equal(bridge.cmdQueueGet().items.find(item => item.id === queueId).status, "injected");
+      assert.equal(lastQueue(sent).items.find(item => item.id === queueId).status, "injected");
+      assert.deepEqual(events(sent, "remote_message_delivered").map(event => event.cid), [args.cid]);
+      assert.equal(events(sent, "remote_message_failed").length, 0);
+      assert.equal(bridge.pendingMessageReceipts.get(args.cid)?.type, "remote_message_delivered");
+      await assert.rejects(bridge.cmdSendLike("prompt", args), { code: "result_unknown" });
+      assert.equal(injections, 1);
+    } finally { quiet(bridge); }
+  });
+}
+
+test("direct delivery wins over a subsequent throw even after the receipt has been acknowledged", async () => {
+  const { bridge, sent } = wired();
+  try {
+    let injections = 0;
+    bridge.pi.sendUserMessage = content => {
+      injections++;
+      acceptedInput(bridge, content);
+      bridge.trackDelivery({ type: "message_end", message: { role: "user", content, timestamp: 42 } });
+      bridge.handle({ type: "message_receipt", room: "r1", cid: "direct", eventType: "remote_message_delivered" });
+      throw new Error("post-delivery hook");
+    };
+    const args = { message: "direct input", cid: "direct" };
+    assert.equal((await bridge.cmdSendLike("prompt", args)).disposition, "started");
+    assert.equal(events(sent, "remote_message_failed").length, 0);
+    assert.equal(bridge.pendingMessageReceipts.size, 0);
+    await assert.rejects(bridge.cmdSendLike("prompt", args), { code: "result_unknown" });
+    assert.equal(injections, 1);
+  } finally { quiet(bridge); }
 });
 
 test("remote queue: injection failure marks item failed and broadcasts; queue_get exposes reason and terminal state is locked", async () => {
@@ -2800,6 +2885,28 @@ test("a busy template uses the prepared Pi queue timestamp and payload, never th
       await assert.rejects(bridge.executeCommand("prompt", args), { code: "result_unknown" });
     } finally { quiet(bridge); }
   }
+});
+
+test("definitive receipts keep their original time and verdict until acknowledged or expired", () => {
+  const { bridge, sent } = wired();
+  try {
+    const finalTypes = ["remote_message_delivered", "remote_message_failed", "remote_message_canceled"];
+    for (const [index, type] of finalTypes.entries()) {
+      const cid = "once-" + index;
+      bridge.sendEvent({ type, cid }, true);
+      const receipt = bridge.pendingMessageReceipts.get(cid);
+      for (const next of [...finalTypes, "remote_message_unknown"]) bridge.sendEvent({ type: next, cid }, true);
+      assert.equal(bridge.pendingMessageReceipts.get(cid), receipt);
+      assert.deepEqual(sent.filter(frame => frame.event?.cid === cid).map(frame => frame.event.type), [type]);
+      receipt.observed -= 600_001;
+      bridge.sendEvent({ type: "remote_message_unknown", cid }, true);
+      assert.equal(bridge.pendingMessageReceipts.get(cid).type, "remote_message_unknown");
+    }
+    bridge.sendEvent({ type: "remote_message_delivered", cid: "same-id" }, true);
+    bridge.roomId = "different";
+    bridge.sendEvent({ type: "remote_message_canceled", cid: "same-id" }, true);
+    assert.equal(bridge.pendingMessageReceipts.get("same-id").type, "remote_message_canceled");
+  } finally { quiet(bridge); }
 });
 
 test("an unconfirmed receipt keeps no body, replays once and cannot downgrade a definitive result", () => {

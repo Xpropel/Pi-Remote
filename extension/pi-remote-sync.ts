@@ -11248,7 +11248,7 @@ export function validPromptArgs(command: unknown, args: unknown): boolean {
 type InputLane = "direct" | "steer" | "followUp";
 type MessageShape = { text: string; images: string; count: number };
 export type DeliveryWatch = {
-  text: string; timer?: ReturnType<typeof setTimeout>;
+  text: string; timer?: ReturnType<typeof setTimeout>; delivered?: boolean;
   room: string | null; cid: string | null; queueId: string | null;
 };
 type Attempt = { token: symbol; state: DeliveryState; shape: MessageShape; expanded: boolean; deferred: boolean; observed: boolean };
@@ -11385,8 +11385,6 @@ export function unknownDelivery(bridge: any, watch: any) {
   releaseUserInput(watch);
   const cid = validCid(watch?.cid);
   if (!cid || !bridge.roomId || watch.room !== bridge.roomId) return;
-  const prior = bridge.pendingMessageReceipts.get(cid);
-  if (prior && prior.type !== "remote_message_unknown") return;
   bridge.flushPending();
   bridge.sendEvent({ type: "remote_message_unknown", cid, at: Date.now() }, true);
 }
@@ -11490,6 +11488,9 @@ function consumeUserOrigin(bridge: any, state: DeliveryState, shape: MessageShap
   if (!owner.token) return;
   const watch = bridge.pendingDeliveries.find((entry: any) => attempts.get(entry)?.token === owner.token);
   if (!watch || watch.room !== bridge.roomId || !bridge.dropDeliveryEntry(watch)) return;
+  // An acknowledgement may clear the replay record before the send
+  // call returns. Keep the acceptance on this exact attempt as well.
+  watch.delivered = true;
   const cid = validCid(watch.cid);
   if (cid) {
     bridge.flushPending();
@@ -11609,17 +11610,25 @@ function receiptScope(bridge: any) {
 }
 
 /** Only terminal metadata is recoverable. In particular, never cache a failure's
- * free-form error, body text, attachment data or the original event object. */
-export function rememberMessageReceipt(bridge: any, event: any): string | undefined {
+ * free-form error, body text, attachment data or the original event object.
+ * Return false to suppress a duplicate or conflicting live event too. */
+export function rememberMessageReceipt(bridge: any, event: any): string | false | undefined {
   if (!MESSAGE_FINAL_TYPES.has(event?.type)) return;
   const cid = validCid(event.cid);
   if (!cid) return;
   const pending = bridge.pendingMessageReceipts;
-  if (event.type === "remote_message_unknown" && pending.has(cid) && pending.get(cid).type !== event.type) return;
+  const scope = receiptScope(bridge);
+  const observed = performance.now();
+  const prior = pending.get(cid);
+  if (prior?.scope === scope && observed - prior.observed < ACCEPTED_CID_TTL_MS &&
+      (prior.type !== "remote_message_unknown" || prior.type === event.type)) return false;
+  // A long turn can outlive the original acceptance. Protect the
+  // result even if the acknowledgement immediately clears replay.
+  rememberAcceptedCid(bridge, cid);
   pending.delete(cid);
   // Elapsed time in this process is independent of wall-clock corrections.
   // Keep the calendar timestamp only for the outgoing event.
-  pending.set(cid, { type: event.type, scope: receiptScope(bridge), at: Date.now(), observed: performance.now() });
+  pending.set(cid, { type: event.type, scope, at: Date.now(), observed });
   if (pending.size > MESSAGE_FINAL_LIMIT) pending.delete(pending.keys().next().value);
   return cid;
 }
@@ -11718,14 +11727,18 @@ export function bridgeDeliverText(bridge: any, text: string, behavior: string, i
     rememberAcceptedCid(bridge, cid);
     if (r && typeof r.catch === "function") {
       r.catch((e: any) => {
+        if (watch && !rejectDelivery(bridge, watch)) return;
         bridge.markRemoteQueueFailed(queueId, String(e?.message || e), remoteErrorCode(e));
-        if (watch && rejectDelivery(bridge, watch)) bridge.failRemote(watch.text, String(e?.message || e), null, cid, remoteErrorCode(e));
+        if (watch) bridge.failRemote(watch.text, String(e?.message || e), null, cid, remoteErrorCode(e));
         // Expanded injections have no pending echo bubble, so failures can only be logged; sync errors still become command_result via the throw below.
         else if (expand) log("Expanded command injection failed:", remoteErrorCode(e));
       });
     }
     return dispatch;
   } catch (e: any) {
+    // Pi can emit the matching user message synchronously and then
+    // throw while starting the model turn. The input was already sent.
+    if (watch?.delivered) return dispatch;
     if (watch) rejectDelivery(bridge, watch);
     const m = String(e?.message || e);
     const err = /stale/i.test(m) ? new RemoteError("session_switched", "pi reference is stale (session switched or reloaded); message was not delivered") : new RemoteError(remoteErrorCode(e), m);
@@ -15635,6 +15648,7 @@ export function bridgeSendEvent(bridge: any, ev: any, essential: boolean) {
   // A snapshot can recover messages but cannot reconstruct the client id of
   // a delivery that finished while the transport was down. Keep only its verdict.
   const receipt = rememberMessageReceipt(bridge, ev);
+  if (receipt === false) return;
   if (ev?.type === "remote_message_unknown") {
     if (!receipt) return;
     ev = { type: "remote_message_unknown", cid: receipt, at: Date.now() };

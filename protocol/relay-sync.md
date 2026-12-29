@@ -176,6 +176,8 @@ The following table describes an ordinary request without the lookup flag.
 
 - `cid` identifies one message in a room across `prompt`, `steer` and `follow_up`. A bare `message` frame is rejected.
   The extension tracks pending sends and remembers up to 256 recent acceptances per bridge for 10 minutes across socket reconnects.
+  Recording a terminal receipt starts a fresh ten-minute window for that ID, even if the message waited
+  longer than ten minutes in Pi. Acknowledging the receipt clears its replay copy without shortening this window.
   A repeated command for a pending message returns the existing queue item. Other known repeats return `result_unknown`
   because acceptance alone does not confirm delivery.
   A deliberate new send uses a fresh `cid`, even for identical text. Preflight failures do not consume a `cid`.
@@ -205,7 +207,9 @@ The following table describes an ordinary request without the lookup flag.
   memory. The relay responds with `message_receipt{room,cid,eventType}` after processing the event.
   A reconnect can resend the verdict for the same account, device, room and branch epoch after
   `room_registered`. This never queues another command. The replay omits user content and error details.
-  Receiving the same verdict again only acknowledges it. A host restart loses any in-memory results
+  A matched user message confirms delivery even if Pi reports a subsequent model or extension error.
+  Only an unknown outcome may be replaced with a definitive verdict. Duplicate reports leave the original
+  timestamp intact. Receiving the same verdict again only acknowledges it. A host restart loses any in-memory results
   that never reached the relay.
 - The relay checks the room's encryption state and plaintext policy at creation and again at
   dispatch. A change that disallows plaintext stops the timer and adds an inbox warning before

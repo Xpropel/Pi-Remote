@@ -34,17 +34,25 @@ function receiptScope(bridge: any) {
 }
 
 /** Only terminal metadata is recoverable. In particular, never cache a failure's
- * free-form error, body text, attachment data or the original event object. */
-export function rememberMessageReceipt(bridge: any, event: any): string | undefined {
+ * free-form error, body text, attachment data or the original event object.
+ * Return false to suppress a duplicate or conflicting live event too. */
+export function rememberMessageReceipt(bridge: any, event: any): string | false | undefined {
   if (!MESSAGE_FINAL_TYPES.has(event?.type)) return;
   const cid = validCid(event.cid);
   if (!cid) return;
   const pending = bridge.pendingMessageReceipts;
-  if (event.type === "remote_message_unknown" && pending.has(cid) && pending.get(cid).type !== event.type) return;
+  const scope = receiptScope(bridge);
+  const observed = performance.now();
+  const prior = pending.get(cid);
+  if (prior?.scope === scope && observed - prior.observed < ACCEPTED_CID_TTL_MS &&
+      (prior.type !== "remote_message_unknown" || prior.type === event.type)) return false;
+  // A long turn can outlive the original acceptance. Protect the
+  // result even if the acknowledgement immediately clears replay.
+  rememberAcceptedCid(bridge, cid);
   pending.delete(cid);
   // Elapsed time in this process is independent of wall-clock corrections.
   // Keep the calendar timestamp only for the outgoing event.
-  pending.set(cid, { type: event.type, scope: receiptScope(bridge), at: Date.now(), observed: performance.now() });
+  pending.set(cid, { type: event.type, scope, at: Date.now(), observed });
   if (pending.size > MESSAGE_FINAL_LIMIT) pending.delete(pending.keys().next().value);
   return cid;
 }
@@ -143,14 +151,18 @@ export function bridgeDeliverText(bridge: any, text: string, behavior: string, i
     rememberAcceptedCid(bridge, cid);
     if (r && typeof r.catch === "function") {
       r.catch((e: any) => {
+        if (watch && !rejectDelivery(bridge, watch)) return;
         bridge.markRemoteQueueFailed(queueId, String(e?.message || e), remoteErrorCode(e));
-        if (watch && rejectDelivery(bridge, watch)) bridge.failRemote(watch.text, String(e?.message || e), null, cid, remoteErrorCode(e));
+        if (watch) bridge.failRemote(watch.text, String(e?.message || e), null, cid, remoteErrorCode(e));
         // Expanded injections have no pending echo bubble, so failures can only be logged; sync errors still become command_result via the throw below.
         else if (expand) log("Expanded command injection failed:", remoteErrorCode(e));
       });
     }
     return dispatch;
   } catch (e: any) {
+    // Pi can emit the matching user message synchronously and then
+    // throw while starting the model turn. The input was already sent.
+    if (watch?.delivered) return dispatch;
     if (watch) rejectDelivery(bridge, watch);
     const m = String(e?.message || e);
     const err = /stale/i.test(m) ? new RemoteError("session_switched", "pi reference is stale (session switched or reloaded); message was not delivered") : new RemoteError(remoteErrorCode(e), m);
