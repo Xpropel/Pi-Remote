@@ -445,7 +445,6 @@ function TranscriptContent({ src, items, hidden, nextPage, newer = 0, newerLabel
     cancelRunningLabel,
     foldLong = false,
   } = src
-  const phone = variant === "phone"
   const turns = splitTurns(items)
   // Memoize expanded/folded Sets by prop identity so 1s clock ticks and 50ms stream batches stop creating new Sets
   // and breaking ItemView memoization (UI perf med-1).
@@ -453,21 +452,9 @@ function TranscriptContent({ src, items, hidden, nextPage, newer = 0, newerLabel
   const fold = useMemo(() => new Set(folded), [folded])
   const runningTurn = runningTurnOf(turns, running != null, newer)
   const retryTurn = retryTurnOf(turns, running != null, newer)
-  const renderAttemptItem = (item: PiItem) => (
-    <ItemView
-      key={item.key}
-      item={item}
-      variant={variant}
-      density={density}
-      open={open}
-      fold={fold}
-      foldLong={foldLong}
-      subagentSlot={null}
-      replyMeta={null}
-      showRetry={false}
-      onOpenImage={openImage}
-    />
-  )
+  const display = useMemo(() => ({
+    sessionKey: src.sessionKey, beforeAppend, variant, density, open, fold, foldLong, openImage,
+  }), [src.sessionKey, beforeAppend, variant, density, open, fold, foldLong, openImage])
   return (
     <>
       {topLine}
@@ -486,47 +473,23 @@ function TranscriptContent({ src, items, hidden, nextPage, newer = 0, newerLabel
         // Turn duration start/end rules live in turnDurationOf (turns.ts): when a queued message interrupts, the previous turn ends at injection time.
         const duration = isRunningTurn ? null : turnDurationOf(turns, ti)
         const lastAssistant = lastAssistantOf(turn)
-        const hasTurnText = !turn.rest.some(it => it.kind === "assistant" && it.truncated) && turn.rest.some(
-          (it) => it.kind === "assistant" && it.blocks.some((b) => b.kind === "text" && b.text.trim().length > 0),
-        )
-        let subagentsPlaced = !isRunningTurn || !subagents || subagents.length === 0
         return (
-          // 24px gap between turns (collapses with user card top 16px), visibly wider than intra-turn 6/8px spacing.
-          <div key={turn.user?.key ?? `t${ti}`} data-pi-part="turn" className={cn("group/turn", vi > 0 && "mt-(--cw-space-6)")}>
-            {turn.user && <Question item={turn.user} imageHeight={phone ? 120 : 160} onOpenImage={openImage} />}
-            {duration != null && duration > 0 && <PiReceipt>Worked for {piDuration(duration, { zero: true })}</PiReceipt>}
-            {attempts.length > 0 && <RetriedAttempts attempts={attempts} retrying={isRunningTurn} renderItem={renderAttemptItem} />}
-            <DeferredCodeHighlight.Provider value={!!onShowEarlier && ti < turns.length - 8}>
-              <TurnTextContext.Provider value={hasTurnText}>
-                {turn.rest.map((item) => {
-                  let sub: ReactNode = null
-                  if (!subagentsPlaced && item.kind === "assistant") {
-                    subagentsPlaced = true
-                    sub = <SubagentRows subagents={subagents ?? []} now={now} />
-                  }
-                  return (
-                    <ItemView
-                      key={item.key}
-                      item={item}
-                      scope={src.sessionKey}
-                      beforeAppend={beforeAppend}
-                      variant={variant}
-                      density={density}
-                      open={open}
-                      fold={fold}
-                      foldLong={foldLong}
-                      subagentSlot={sub}
-                      replyMeta={!isRunningTurn && item === lastAssistant ? replyMeta(item, now) : null}
-                      thinkingSince={isRunningTurn && item === lastAssistant ? thinkingSince : undefined}
-                      showRetry={ti === retryTurn}
-                      onOpenImage={openImage}
-                    />
-                  )
-                })}
-              </TurnTextContext.Provider>
-            </DeferredCodeHighlight.Provider>
-            {!subagentsPlaced && <SubagentRows subagents={subagents ?? []} now={now} />}
-          </div>
+          // Pass the gap instead of the row index. When the window
+          // shifts, only the first visible turn loses its top margin.
+          <TranscriptTurn
+            key={turn.user?.key ?? `t${ti}`}
+            src={display}
+            user={turn.user}
+            body={turn.rest.length === 1 ? turn.rest[0] : turn.rest}
+            attempts={attempts.length ? attempts : undefined}
+            gap={vi > 0 && "mt-(--cw-space-6)"}
+            duration={duration}
+            deferred={!!onShowEarlier && ti < turns.length - 8}
+            showRetry={ti === retryTurn}
+            lastAssistant={lastAssistant}
+            meta={!isRunningTurn && lastAssistant ? replyMeta(lastAssistant, now) : null}
+            active={isRunningTurn ? { subagents, now, thinkingSince } : undefined}
+          />
         )
       })}
       {newerStatus ? <PiStreamTopLine lines={[{ ...newerStatus, onAction: onShowNewer }]} /> : newer > 0 ? (
@@ -550,6 +513,86 @@ function TranscriptContent({ src, items, hidden, nextPage, newer = 0, newerLabel
     </>
   )
 }
+
+interface TranscriptTurnProps {
+  src: Pick<ItemViewProps, "beforeAppend" | "variant" | "density" | "open" | "fold" | "foldLong"> & {
+    sessionKey?: string
+    openImage?: PiOpenImage
+  }
+  user?: Turn["user"]
+  body: PiItem | PiItem[]
+  attempts?: readonly Turn[]
+  gap: string | false
+  duration: number | null
+  deferred: boolean
+  showRetry: boolean
+  lastAssistant?: PiAssistantItem
+  meta: string | null
+  active?: Pick<PiTranscriptProps, "subagents" | "now" | "thinkingSince">
+}
+
+// A usual turn is one question and one reply. Passing those original
+// objects separately lets memo skip the complete row during editing and
+// streaming. Recompute multi-item turns, retries and the active row.
+const TranscriptTurn = memo(function TranscriptTurn({
+  src, user, body, attempts = [], gap, duration, deferred, showRetry, lastAssistant, meta, active,
+}: TranscriptTurnProps) {
+  const { beforeAppend, variant, density, open, fold, foldLong, openImage } = src
+  const isRunningTurn = !!active
+  const rest = Array.isArray(body) ? body : [body]
+  const renderAttemptItem = (item: PiItem) => (
+    <ItemView
+      key={item.key}
+      item={item}
+      variant={variant}
+      density={density}
+      open={open}
+      fold={fold}
+      foldLong={foldLong}
+      subagentSlot={null}
+      replyMeta={null}
+      showRetry={false}
+      onOpenImage={openImage}
+    />
+  )
+  const hasTurnText = !rest.some(it => it.kind === "assistant" && it.truncated) && rest.some(
+    (it) => it.kind === "assistant" && it.blocks.some((b) => b.kind === "text" && b.text.trim().length > 0),
+  )
+  // Show live subagents at the first assistant item, or below a
+  // question that is still waiting for the first assistant fragment.
+  const agents = active?.subagents?.length ? <SubagentRows subagents={active.subagents} now={active.now} /> : null
+  const firstAssistant = agents ? rest.findIndex(item => item.kind === "assistant") : -1
+  return (
+    <div data-pi-part="turn" className={cn("group/turn", gap)}>
+      {user && <Question item={user} imageHeight={variant === "phone" ? 120 : 160} onOpenImage={openImage} />}
+      {duration != null && duration > 0 && <PiReceipt>Worked for {piDuration(duration, { zero: true })}</PiReceipt>}
+      {attempts.length > 0 && <RetriedAttempts attempts={attempts} retrying={isRunningTurn} renderItem={renderAttemptItem} />}
+      <DeferredCodeHighlight.Provider value={deferred}>
+        <TurnTextContext.Provider value={hasTurnText}>
+          {rest.map((item, index) => (
+            <ItemView
+              key={item.key}
+              item={item}
+              scope={src.sessionKey}
+              beforeAppend={beforeAppend}
+              variant={variant}
+              density={density}
+              open={open}
+              fold={fold}
+              foldLong={foldLong}
+              subagentSlot={index === firstAssistant ? agents : null}
+              replyMeta={item === lastAssistant ? meta : null}
+              thinkingSince={item === lastAssistant ? active?.thinkingSince : undefined}
+              showRetry={showRetry}
+              onOpenImage={openImage}
+            />
+          ))}
+        </TurnTextContext.Provider>
+      </DeferredCodeHighlight.Provider>
+      {firstAssistant < 0 && agents}
+    </div>
+  )
+})
 
 function replyMeta(item: PiAssistantItem, now: number): string {
   const end = itemEndOf(item)

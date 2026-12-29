@@ -189,6 +189,88 @@ test("a fresh running turn and reconnect countdown start at the actual time afte
   await expect(status.getByRole("link", { name: "Reconnect now" })).toBeVisible()
 })
 
+test("a retried question keeps its first attempt open and moves Regenerate to the latest answer", async ({ page }) => {
+  const host = await openConversation(page, "light", true)
+  const list = page.locator(scroller)
+  // An error offers a text link. A successful answer has a toolbar button.
+  const action = { name: "Regenerate", exact: true }
+  const retry = list.getByRole("link", action).or(list.getByRole("button", action))
+  const draft = page.locator('textarea[data-cw-id="pi-composer-input"]:visible')
+  await draft.fill("Unsent draft")
+  const stamp = Date.now() - 12_000
+  const question = (at: number) => host.event({
+    type: "message_end", message: { role: "user", timestamp: stamp + at, content: "Recheck the plan" },
+  })
+  const reply = { role: "assistant", provider: "local", model: "test" }
+  question(0)
+  host.event({ type: "message_end", message: {
+    ...reply, timestamp: stamp + 1_000, stopReason: "error", errorMessage: "Request interrupted", content: "First partial answer",
+  } })
+  await expect(list.getByText("First partial answer", { exact: true })).toBeVisible()
+  await expect(retry).toHaveCount(1)
+
+  question(2_000)
+  host.event({ type: "agent_start" })
+  const message = { ...reply, timestamp: stamp + 5_000 }
+  host.event({ type: "message_start", message: { ...message, content: [] } })
+  const attempts = list.locator('[data-pi-part="retried-attempts"]')
+  await attempts.getByRole("button", { name: /Previous attempt failed, retrying/ }).click()
+  await expect(attempts.getByText("First partial answer", { exact: true })).toBeVisible()
+  await expect(retry).toHaveCount(0)
+  const delta = (event: object) => host.event({ type: "message_update", assistantMessageEvent: { contentIndex: 0, ...event } })
+  delta({ type: "text_start" })
+  delta({ type: "text_delta", delta: "Preliminary" })
+  await expect(list.getByText("Preliminary", { exact: true })).toBeVisible()
+  host.event({ type: "message_end", message: { ...message, content: "Corrected answer", stopReason: "stop" } })
+  host.event({ type: "agent_end" })
+  const turn = list.locator('[data-pi-part="turn"]').filter({ hasText: "Corrected answer" })
+  await expect(attempts.getByRole("button", { name: /Previous attempt failed, retried/ })).toHaveAttribute("aria-expanded", "true")
+  await expect(list.getByText("Preliminary", { exact: true })).toHaveCount(0)
+  await expect(attempts.getByText("First partial answer", { exact: true })).toBeVisible()
+  await expect(turn.getByText("Worked for 3s", { exact: true })).toBeVisible()
+  await expect(turn.getByRole("button", { name: "Regenerate" })).toBeVisible()
+
+  // Repeating a successful question must create a separate turn.
+  question(6_000)
+  host.event({ type: "message_end", message: { ...reply, timestamp: stamp + 8_000, content: "Another answer", stopReason: "stop" } })
+  await expect(list.getByText("Another answer", { exact: true })).toBeVisible()
+  await expect(list.getByText("Recheck the plan", { exact: true })).toHaveCount(2)
+  await expect(attempts.getByText("First partial answer", { exact: true })).toBeVisible()
+  await expect(turn.getByRole("button", { name: "Regenerate" })).toHaveCount(0)
+  await expect(retry).toHaveCount(1)
+  await expect(draft).toHaveValue("Unsent draft")
+  expect(host.sends).toEqual([])
+})
+
+
+test("live subagents stay on the running question before and after the first fragment", async ({ page }) => {
+  const host = await openConversation(page, "light", true)
+  const start = Date.now()
+  const list = page.locator(scroller)
+  const active = list.locator('[data-pi-part="turn"]').filter({ hasText: "Compare files" })
+  const agents = list.locator('[data-pi-part="subagent"]')
+  const worker = { id: "review", name: "Reviewer", task: "Read changes", startedAt: start, status: "running" }
+  host.event({ type: "message_end", message: { role: "user", timestamp: start, content: "Compare files" } })
+  host.event({ type: "agent_start" })
+  host.event({ type: "agent_state", agents: [worker] })
+  await expect(agents).toHaveCount(1)
+  await expect(active.getByText("Read changes")).toBeVisible()
+  const message = { role: "assistant", timestamp: start + 1000, provider: "local", model: "test" }
+  host.event({ type: "message_start", message: { ...message, content: [] } })
+  host.event({ type: "message_update", assistantMessageEvent: { contentIndex: 0, type: "text_start" } })
+  host.event({ type: "message_update", assistantMessageEvent: { contentIndex: 0, type: "text_delta", delta: "Looking" } })
+  await expect(active.getByText("Looking", { exact: true })).toBeVisible()
+  await expect(agents).toHaveCount(1)
+  await expect(active.locator('[data-pi-part="assistant"] [data-pi-part="subagent"]')).toHaveText(/Read changes/)
+  host.event({ type: "agent_state", agents: [{ ...worker, task: "Write summary" }] })
+  await expect(agents).toHaveText(/Write summary/)
+  host.event({ type: "message_end", message: { ...message, content: "Files match", stopReason: "stop" } })
+  host.event({ type: "agent_end" })
+  await expect(active.getByText("Files match", { exact: true })).toBeVisible()
+  await expect(agents).toHaveCount(0)
+  expect(host.sends).toEqual([])
+})
+
 test("a replacement history cannot inherit the last live thinking duration from the same slot", async ({ page }) => {
   const stamp = Date.now()
   await page.clock.setFixedTime(stamp)
