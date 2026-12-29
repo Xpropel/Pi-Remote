@@ -11,6 +11,7 @@ import { checkSessionBinding, formatBytes } from "./session-files";
 import { settingsFilePath, settingsReadFile } from "./config-bridge";
 
 /* ---------- Remote message injection ---------- */
+const INTERRUPT_WAIT_MS = 10_000;
 const STOP_IN_PROGRESS = "A stop request is in progress. Wait for the host before sending another message.";
 const ACCEPTED_CID_TTL_MS = 10 * 60 * 1000;
 const ACCEPTED_CID_LIMIT = 256;
@@ -188,18 +189,14 @@ export function bridgeDropDelivery(bridge: any, text: string): boolean {
 }
 
 export function bridgeWatchDelivery(bridge: any, text: string, cid?: string, queueId?: string): DeliveryWatch {
-  const entry: DeliveryWatch = { text, at: Date.now(), room: bridge.roomId, cid: cid || null, queueId: queueId || null };
+  const entry: DeliveryWatch = { text, room: bridge.roomId, cid: cid || null, queueId: queueId || null };
   const check = () => {
     if (!bridge.pendingDeliveries.includes(entry)) return;
-    // Still busy: queued messages wait until the current tool/turn ends, so **keep waiting unconditionally**.
-    // The old 10-minute wall-clock limit falsely failed messages during long turns and never reversed when later consumed, causing duplicate resends.
+    // The initial timer already waited the full grace period. Do not
+    // extend it after a clock correction. A busy turn has no time limit.
     if (!bridge.isIdleNow()) {
       entry.timer = setTimeout(check, DELIVERY_TIMEOUT_MS);
-      return;
-    }
-    // Idle now: allow one queue-consumption window; fail only if the user message still hasn't appeared past the total wait cap.
-    if (Date.now() - entry.at < DELIVERY_MAX_WAIT_MS) {
-      entry.timer = setTimeout(check, DELIVERY_TIMEOUT_MS);
+      entry.timer.unref?.();
       return;
     }
     bridge.pendingDeliveries.splice(bridge.pendingDeliveries.indexOf(entry), 1);
@@ -580,20 +577,31 @@ export async function bridgeCmdQueueSend(bridge: any, args: any) {
     let retire!: () => void;
     const retired = new Promise<void>(resolve => { retire = resolve; });
     bridge.retireQueueInterrupt = retire;
+    // One elapsed-time budget covers both the host's response and the
+    // subsequent idle transition. Never inject from a late resolution.
+    const deadline = performance.now() + INTERRUPT_WAIT_MS;
     try {
       bridge.noteTurnStopped("remote");
       const r = bridge.ctx.abort();
-      if (r && typeof r.then === "function") await Promise.race([r, retired]);
-      const t0 = Date.now();
+      if (r && typeof r.then === "function") {
+        await bridge.withTimeout(Promise.race([r, retired]), Math.max(1, deadline - performance.now()), "abort");
+      }
       while (bridge.retireQueueInterrupt === retire && item.status === "pending" && !item.canceled &&
           bridge.remoteQueue.includes(item) && !queuedSessionError(bridge, item)) {
-        if (Date.now() - t0 >= 10000) {
-          throw new RemoteError("busy", "Interrupting the current operation timed out; the message is still pending. Please try again later.");
-        }
+        const left = deadline - performance.now();
+        if (left <= 0) throw new RemoteError("timeout");
         let idle;
         try { idle = typeof bridge.ctx.isIdle === "function" ? bridge.ctx.isIdle() : true; } catch { idle = true; }
         if (idle) break;
-        await new Promise((res) => setTimeout(res, 150));
+        await new Promise((res) => setTimeout(res, Math.min(150, left)));
+      }
+    } catch (error) {
+      if (bridge.retireQueueInterrupt === retire && !bridge.pendingStop && !bridge.isIdleNow()) bridge.turnStopped = false;
+      if (!item.canceled) {
+        if (remoteErrorCode(error) === "timeout") {
+          throw new RemoteError("busy", "Interrupting the current operation timed out; the message is still pending. Please try again later.");
+        }
+        throw error;
       }
     } finally {
       if (bridge.retireQueueInterrupt === retire) {
@@ -916,7 +924,7 @@ export async function bridgeCmdAbort(bridge: any) {
   const room = bridge.roomId;
   const session = bridge.sessionRevision;
   const stop = new Set<DeliveryWatch>();
-  const deadline = Date.now() + 10000;
+  const deadline = performance.now() + INTERRUPT_WAIT_MS;
   const current = () => bridge.pendingStop === stop && bridge.roomId === room &&
     session === bridge.sessionRevision && checkSessionBinding(bridge);
   bridge.pendingStop = stop;
@@ -928,12 +936,12 @@ export async function bridgeCmdAbort(bridge: any) {
     bridge.failAllPendingRemoteQueue("Stopped; pending message was not delivered to the session", "aborted");
     bridge.noteTurnStopped("remote");
     const r = bridge.ctx.abort();
-    if (r && typeof r.then === "function") await bridge.withTimeout(r, 10000, "abort");
+    if (r && typeof r.then === "function") await bridge.withTimeout(r, Math.max(1, deadline - performance.now()), "abort");
     if (!current()) throw new RemoteError("session_switched");
     bridge.handBackAbortedQueue(snap);
     while (current()) {
       if (typeof bridge.ctx?.isIdle !== "function" || bridge.isIdleNow()) return { ok: true };
-      const remaining = deadline - Date.now();
+      const remaining = deadline - performance.now();
       if (remaining <= 0) throw new RemoteError("timeout", "The host did not stop in time. Check the session before trying again.");
       await new Promise((resolve) => setTimeout(resolve, Math.min(150, remaining)));
     }

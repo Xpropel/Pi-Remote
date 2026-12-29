@@ -1816,6 +1816,81 @@ test("an old interrupt wait is retired by a room switch and cannot unlock the ne
   } finally { old.resolve(); current.resolve(); quiet(bridge); }
 });
 
+for (const cancel of [false, true]) {
+  test(`a stalled Send now interrupt releases the normal queue${cancel ? " after cancellation" : ""}`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let elapsed = 0;
+    t.mock.method(performance, "now", () => elapsed);
+    const { bridge, delivered, setIdle } = wiredBusy();
+    const abort = Promise.withResolvers();
+    try {
+      const first = await bridge.cmdSendLike("steer", { message: "first", cid: "one" });
+      await bridge.cmdSendLike("follow_up", { message: "next", cid: "two" });
+      bridge.ctx.abort = () => abort.promise;
+      const result = bridge.cmdQueueSend({ id: first.queueId }).catch(e => e);
+      if (cancel) bridge.cmdQueueCancel({ id: first.queueId });
+      elapsed = 10_000;
+      t.mock.timers.tick(elapsed);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(bridge.remoteQueueInterrupting, false, "a lost host response cannot freeze all future prompts");
+      const reply = await result;
+      if (cancel) assert.equal(reply.canceled, true);
+      else {
+        assert.equal(reply.code, "busy");
+        assert.equal(bridge.findRemoteQueueItem(first.queueId).status, "pending");
+      }
+      assert.equal(delivered.length, 0);
+      setIdle(true);
+      bridge.forward({ type: "agent_settled" });
+      abort.resolve();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(delivered.map(row => row.content), cancel ? ["next"] : ["first", "next"]);
+    } finally { abort.resolve(); quiet(bridge); }
+  });
+}
+
+test("an idle delivery watch expires after elapsed time even when the computer clock moves back", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let wall = 2_000_000_000_000;
+  t.mock.method(Date, "now", () => wall);
+  const { bridge, sent } = wired();
+  try {
+    bridge.watchDelivery("pending", "clock");
+    wall -= 3600_000;
+    t.mock.timers.tick(599_999);
+    assert.equal(bridge.pendingDeliveries.length, 1);
+    t.mock.timers.tick(1);
+    assert.equal(bridge.pendingDeliveries.length, 0);
+    assert.deepEqual(events(sent, "remote_message_unknown").map(e => e.cid), ["clock"]);
+    assert.deepEqual(events(sent, "remote_message_failed"), []);
+  } finally { quiet(bridge); }
+});
+
+for (const expired of [false, true]) {
+  test(`a wall clock correction cannot ${expired ? "revive an expired" : "expire a fresh"} queued command`, async t => {
+    const { bridge, sent } = wired();
+    const gate = Promise.withResolvers();
+    let wall = 2_000_000_000_000, elapsed = 0;
+    t.mock.method(Date, "now", () => wall);
+    t.mock.method(performance, "now", () => elapsed);
+    const calls = [];
+    try {
+      bridge.cmdQueue = gate.promise;
+      bridge.executeCommand = async command => { calls.push(command); return { ok: true }; };
+      bridge.runCommand({ id: "clock", room: bridge.roomId, command: "set_session_name", args: { name: "Later" }, timeoutMs: 2500 });
+      elapsed = expired ? 1001 : 100;
+      wall += expired ? -3600_000 : 3600_000;
+      gate.resolve();
+      await bridge.cmdQueue;
+      await new Promise(resolve => setImmediate(resolve));
+      const reply = sent.find(frame => frame.type === "command_result" && frame.id === "clock");
+      assert.deepEqual(calls, expired ? [] : ["set_session_name"]);
+      assert.equal(reply.ok, !expired);
+      if (expired) assert.equal(reply.code, "queue_timeout");
+    } finally { gate.resolve(); quiet(bridge); }
+  });
+}
+
 test("canceling send-now does not strand a same-room follow-up when Pi settles before abort returns", async () => {
   const { bridge, delivered, sent, setIdle } = wiredBusy();
   const gate = Promise.withResolvers();
@@ -1861,6 +1936,7 @@ test("canceling send-now while Pi remains busy preserves the next normal deliver
 
 test("abort barrier prevents concurrent injection and reports a host that never became idle", async t=>{
   t.mock.timers.enable({apis:["Date","setTimeout"]});
+  t.mock.method(performance, "now", () => Date.now());
   const {bridge,delivered}=wiredBusy();
   try {
     const queued=await bridge.cmdSendLike("follow_up",{message:"queued",cid:"queued"});

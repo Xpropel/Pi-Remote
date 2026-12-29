@@ -55,7 +55,7 @@ export function bridgeRunCommand(bridge: any, msg: any) {
   }
   // Finish 1.5s before relay's waiter so the host reports a clear timeout reason instead of a generic relay timeout
   const budget = Number(msg.timeoutMs) > 0 ? Math.max(1000, Number(msg.timeoutMs) - 1500) : 60000;
-  const deadline = Date.now() + budget;
+  const deadline = performance.now() + budget;
   const access = bridge.shareGeneration || 0;
   const socket = bridge.ws;
   // Return two promises: reply races with timeout (for viewer result);
@@ -63,7 +63,7 @@ export function bridgeRunCommand(bridge: any, msg: any) {
   // They must stay separate: remote bash caps at 120s while the channel budget is ~58.5s, so advancing the serial queue
   // on reply would interleave subsequent write commands with a still-running command.
   const run = (queued: boolean): { reply: Promise<any>; settled: Promise<any> } => {
-    const left = deadline - Date.now();
+    const left = deadline - performance.now();
     // Never-executed branch: reply rejects normally; settled swallows rejection so one error never poisons the next queued command
     const rejectBoth = (e: RemoteError) => {
       const r = Promise.reject(e);

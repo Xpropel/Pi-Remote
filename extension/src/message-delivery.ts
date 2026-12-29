@@ -11,7 +11,7 @@ import { remoteEchoMatchesText } from "./crypto";
 type InputLane = "direct" | "steer" | "followUp";
 type MessageShape = { text: string; images: string; count: number };
 export type DeliveryWatch = {
-  text: string; at: number; timer?: ReturnType<typeof setTimeout>;
+  text: string; timer?: ReturnType<typeof setTimeout>;
   room: string | null; cid: string | null; queueId: string | null;
 };
 type Attempt = { token: symbol; state: DeliveryState; shape: MessageShape; expanded: boolean; deferred: boolean; observed: boolean };

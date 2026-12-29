@@ -875,7 +875,7 @@ export function deliveryMatches(pendingKey: string, seenKey: string): boolean {
 /** Delivery confirmation window when pi is idle before failing a pending message. */
 export const DELIVERY_TIMEOUT_MS = 15000;
 
-/** Max wait after going idle before failing delivery. While busy, wait indefinitely (queued messages may wait behind long tools). */
+/** First delivery check. A busy Pi gets more time. An idle Pi without a matching message reports an unknown outcome. */
 export const DELIVERY_MAX_WAIT_MS = 10 * 60 * 1000;
 
 /** Remote bash caps: command length / output tail returned / output tail added to model context. */

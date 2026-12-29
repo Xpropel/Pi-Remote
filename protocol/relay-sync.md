@@ -238,7 +238,16 @@ The following table describes an ordinary request without the lookup flag.
 - When the computer hands a command to an extension handler that has no completion callback, `expanded:true` and `disposition:"dispatched"` indicate handoff only. The viewer should not create a waiting chat bubble for that command.
 - A successful host queue cancellation sends a content-free `remote_message_canceled` event with the original
   `cid`. The relay includes `disposition: "canceled"` in snapshot `finalFrames`. Clients remove that pending
-  bubble and outbox entry. Canceling a queued run does not stop future occurrences of an interval.
+  bubble and outbox entry. Canceling a single queued run before the confirmation deadline
+  keeps future occurrences of an active interval. A late cancellation leaves the timer stopped.
+- During a remote stop, the extension only restores the pre-stop terminal draft when every
+  returned item matches its original remote submission and the editor contents still agree.
+  Local and ambiguous entries stay in the editor. A delivery that settled during the stop
+  cannot transfer its outcome to another request with the same text.
+- `queue_send` with interruption waits up to ten seconds for the stop response and idle state
+  together. A busy result leaves the entry pending for the next normal queue boundary.
+  A late response to that interrupt cannot inject the item. Waiting for a user message during
+  an ongoing Pi turn does not impose a time limit on that turn.
 - `dedupeKey` belongs to the **command channel**: it applies only to `type:"command"`. Idempotency for message commands relies on `cid`
   plus the extension-side pending queue; do not mix the two.
 - Without a `dedupeKey`, a retry cannot retrieve the previous command result. Message IDs are checked independently.
