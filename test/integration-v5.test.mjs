@@ -216,6 +216,52 @@ test("two identical texts: one fails by cid, the other is replaced by pi user me
   fresh.ws.close();
 });
 
+test("queue receipts stay small and only a list read may shorten text under a 32 KiB viewer cap", async t => {
+  const wasIdle = ctx.isIdle, before = relay.cfg.viewerMaxBufferBytes;
+  relay.cfg.viewerMaxBufferBytes = 32 * 1024;
+  ctx.isIdle = () => false;
+  const v = viewer();
+  t.after(() => {
+    v.ws.terminate();
+    for (const entry of [...bridge.remoteQueue]) bridge.cmdQueueCancel({ id: entry.id });
+    ctx.isIdle = wasIdle;
+    relay.cfg.viewerMaxBufferBytes = before;
+  });
+  await v.opened;
+  v.send({ type: "auth", role: "viewer", token: "vt", proto: 5, caps: ["err.v5"] });
+  await v.take(frame => frame.type === "auth_result" && frame.ok, "auth");
+  v.send({ type: "subscribe", room: ROOM });
+  await v.take(frame => frame.type === "subscribed", "subscription");
+  const request = (id, command, args) => {
+    v.send({ type: "command", id, room: ROOM, command, args, dedupeKey: id });
+    return v.take(frame => frame.type === "ack" && frame.id === id, id);
+  };
+  const prompts = Array.from({ length: 6 }, (_, i) => i + "提🧭醒".repeat(1001));
+  const ids = [];
+  for (const [i, message] of prompts.entries()) {
+    const ack = await request("append-" + i, "steer", { message, cid: "long-" + i });
+    assert.ok(ack.ok, ack.code);
+    assert.deepEqual(ack.data, { disposition: "queued", queueId: ack.data.queueId });
+    assert.ok(Buffer.byteLength(JSON.stringify(ack)) < 1024);
+    ids.push(ack.data.queueId);
+  }
+  const live = await v.take(frame => frame.event?.type === "remote_queue_state" && frame.event.items.length === 6, "complete queue");
+  const list = await request("refresh", "queue_get", {});
+  assert.ok(list.ok, list.code);
+  assert.deepEqual(list.data.items.map(item => item.id), ids);
+  assert.deepEqual(list.data.items.map(item => item.textHash), live.event.items.map(item => item.textHash));
+  assert.ok(list.data.items.every((item, i) => item.truncated && item.textLen === prompts[i].length && item.text.isWellFormed()));
+  const first = await request("edit-first", "queue_get", { id: ids[0], full: true });
+  assert.equal(first.data.item.text, prompts[0]);
+  assert.equal(first.data.item.truncated, false);
+  // An existing host entry can predate this viewer's smaller limit.
+  const extra = "提🧭醒".repeat(5000);
+  const item = bridge.enqueueRemoteMessage("follow_up", extra, [], "existing");
+  const last = await request("edit-last", "queue_get", { id: item.id, full: true });
+  assert.deepEqual([last.ok, last.code, last.data], [false, "payload_too_large", undefined]);
+  assert.deepEqual(bridge.remoteQueue.map(item => item.text), [...prompts, extra]);
+});
+
 test("pairing flow: a real computer enrolls once, verifies its device binding and stops on revocation", async t => {
   const attach = require("../deploy/attach.cjs");
   const v = viewer();

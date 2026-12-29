@@ -601,6 +601,7 @@ test("message retries with the same cid survive socket replacement without dupli
     bridge.connected = bridge.authed = true;
     const retry = await bridge.cmdSendLike("follow_up", args);
     assert.equal(retry.queueId, first.queueId);
+    assert.deepEqual(retry, { disposition: "queued", queueId: first.queueId });
     assert.equal((await bridge.cmdSendLike("prompt", args)).queueId, first.queueId);
     assert.equal(bridge.remoteQueue.length, 1);
     assert.equal(bridge.remoteQueueRev, 1);
@@ -2096,7 +2097,8 @@ test("conditional prompts require confirmed model, provider, reasoning and tools
     bridge.ctx.isIdle = () => false;
     const queued = await bridge.cmdSendLike("follow_up", { message: "waiting", expectedSelection: choice, cid: "expected" });
     assert.equal(queued.disposition, "queued");
-    assert.ok(!JSON.stringify(queued.queue).includes("expectedSelection"));
+    assert.deepEqual(Object.keys(queued).sort(), ["disposition", "queueId"]);
+    assert.ok(!JSON.stringify(bridge.remoteQueueSnapshot()).includes("expectedSelection"));
     bridge.pi.getActiveTools = () => ["read", "write"];
     let aborted = false;
     bridge.ctx.abort = () => { aborted = true };

@@ -4,6 +4,7 @@ const { changedSchedules } = require("./api/schedules");
 const { scheduleUpdate } = require("./api/contract.mjs");
 const crypto = require("node:crypto");
 const livePreview = require("./livePreview");
+const { remoteQueueFrame } = require("./queueFrames");
 const { SessionChanges } = require("./sessionChanges");
 const { RosterPublisher } = require("./roster");
 const { turnTransition } = require("./turn");
@@ -592,11 +593,6 @@ function sendCachedAgentState(socket, room, config) {
   send(socket, frame, config);
 }
 
-/** UTF-16 slice like the bridge but never cut an emoji in half. */
-function queuePreview(text, limit) {
-  return text.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "");
-}
-
 /** Replay the latest remote_queue_state while online (empty items array is valid; no seq/rev). */
 function sendCachedRemoteQueue(socket, room, config) {
   // Do not replay stale remote queues on offline rooms
@@ -609,30 +605,11 @@ function sendCachedRemoteQueue(socket, room, config) {
     }, config);
     return;
   }
-  const event = { type: "remote_queue_state", rev: cached.rev, items: cached.items };
-  if (typeof cached.at === "number" && Number.isFinite(cached.at)) event.at = cached.at;
-  let frame;
   try {
-    frame = JSON.stringify({ type: "room_event", room: room.id, event });
+    send(socket, remoteQueueFrame(room.id, cached, config).frame, config);
   } catch (serializeError) {
     log("remote_queue catch-up serialization failed; skipping:", room.id, serializeError.message);
-    return;
   }
-  const limit = (config && config.maxPayloadBytes) || 256 * 1024;
-  // A queue of 30 full previews can exceed the replay budget in UTF-8.
-  // Reduce only the preview, leaving version, status and all IDs intact.
-  for (let n = 2048; Buffer.byteLength(frame) > limit; n = Math.floor(n / 2)) {
-    event.items = cached.items.map(item => !item.text || item.text.length <= n ? item : {
-      ...item, text: queuePreview(item.text, n), truncated: true, textLen: item.textLen ?? item.text.length,
-    });
-    frame = JSON.stringify({ type: "room_event", room: room.id, event });
-    if (!n) break;
-  }
-  if (Buffer.byteLength(frame) > limit) {
-    log("remote_queue metadata exceeds replay budget:", room.id, Buffer.byteLength(frame));
-    return;
-  }
-  send(socket, frame, config);
 }
 
 /* ---------------- E1: recent delivery finals per room ----------------
@@ -2260,4 +2237,4 @@ function clearSessionState(room, { keepSchedules = false, scheduleTarget = room 
   return hadTurnEnd;
 }
 
-module.exports = { inspectLiveHistory, queuePreview, cancelResend, sendCachedAssistant, sendCachedAutoRetry, sendCachedUiPrompt, sendCachedDialogs, sendCachedExtStatus, requestExtStatus, EXT_STATUS_REQUEST_MIN_MS, sendCachedCompaction, sendCachedTools, sendCachedToolEnds, toolEndMetaEntry, broadcastToolEndMeta, sendCachedTaskList, sendCachedAgentState, sendCachedRemoteQueue, resendFallbackBody, restartResend, Rooms, DROPPABLE_LOCAL_EVENTS, shrinkImagesDeep, IMAGE_MAX_CHARS, IMAGE_TOTAL_MAX_CHARS, ownRoom, clearSessionState, pushDialogGate, observeRoomTurnEvent, broadcastRoomAttention, waitingOf, broadcastRoomWaiting, roomListCapKey, roomsViewFor, devicesViewFor, encReasonOf, inboxViewFor, recordFinalFrame, finalFramesOf, snapshotBodyWithFinalFrames, FINAL_FRAMES_TTL_MS, FINAL_FRAMES_MAX_PER_ROOM };
+module.exports = { inspectLiveHistory, cancelResend, sendCachedAssistant, sendCachedAutoRetry, sendCachedUiPrompt, sendCachedDialogs, sendCachedExtStatus, requestExtStatus, EXT_STATUS_REQUEST_MIN_MS, sendCachedCompaction, sendCachedTools, sendCachedToolEnds, toolEndMetaEntry, broadcastToolEndMeta, sendCachedTaskList, sendCachedAgentState, sendCachedRemoteQueue, resendFallbackBody, restartResend, Rooms, DROPPABLE_LOCAL_EVENTS, shrinkImagesDeep, IMAGE_MAX_CHARS, IMAGE_TOTAL_MAX_CHARS, ownRoom, clearSessionState, pushDialogGate, observeRoomTurnEvent, broadcastRoomAttention, waitingOf, broadcastRoomWaiting, roomListCapKey, roomsViewFor, devicesViewFor, encReasonOf, inboxViewFor, recordFinalFrame, finalFramesOf, snapshotBodyWithFinalFrames, FINAL_FRAMES_TTL_MS, FINAL_FRAMES_MAX_PER_ROOM };

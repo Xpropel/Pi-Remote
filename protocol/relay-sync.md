@@ -181,6 +181,11 @@ The following table describes an ordinary request without the lookup flag.
   A repeated command for a pending message returns the existing queue item. Other known repeats return `result_unknown`
   because acceptance alone does not confirm delivery.
   A deliberate new send uses a fresh `cid`, even for identical text. Preflight failures do not consume a `cid`.
+- An editable message queued on the computer returns `{ disposition: "queued", queueId }`. Obtain the
+  list from `remote_queue_state` or `queue_get`. Plaintext listings and replay can shorten previews to fit
+  the viewer connection. Item IDs, order, status, original `textLen` and edit versions survive this step.
+  Fetch a truncated entry with `queue_get { id, full: true }` before editing. A full-text read that exceeds
+  the connection limit returns `payload_too_large` and leaves the original entry intact.
 - Every protocol 5 viewer receives terminal receipts for its subscriptions, including `delivery_receipts` when the relay recovers a previously unavailable report. A viewer does not need to negotiate an extra flag for message IDs.
 - A computer can identify the exact remote command behind a user `message_end`. In this case it adds `event.cid`. In an encrypted room it also attaches `event.delivery` with `enc:1` and a ciphertext of up to 2,048 base64 characters. The sealed object is at most 1,024 bytes and contains `type:"message.delivery"`, `room`, `cid` and `bodyHash`. The last field is the lowercase hexadecimal SHA-256 digest of the ASCII string `event.message.ct`. Verify every field before using the association.
 - A user `message_start` and its matching `message_end` represent a single delivery. The extension

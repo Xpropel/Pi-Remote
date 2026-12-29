@@ -176,9 +176,11 @@ test("busy steer and follow-up support retry, protected edits, conflict detectio
   const repeated = await execute({ ...msg, id: token() })
   assert.equal(repeated.queueId, first.queueId)
   const other = await execute(request("follow_up", { cid: "pending2", message: marker + " later" }))
-  assert.equal(other.queue.items.length, 2)
+  for (const ack of [first, repeated, other]) assert.deepEqual(Object.keys(ack).sort(), ["disposition", "queueId"])
+  const list = await execute(request("queue_get", {}))
+  assert.deepEqual(list.items.map(row => row.id), [first.queueId, other.queueId])
   const id = first.queueId
-  const baseHash = first.queue.items[0].textHash
+  const baseHash = list.items[0].textHash
   const text = marker + " edit"
   await execute(request("queue_edit", { id, baseHash, text }))
   await reject(request("queue_edit", { id, baseHash, text: "wrong" }), "queue_conflict")

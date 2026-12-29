@@ -60,6 +60,7 @@ promptArgs.js
 protectedPayload.js
 protocol.json
 purge.js
+queueFrames.js
 readiness.js
 receipts.js
 retention.js

@@ -3022,6 +3022,80 @@ test("sendCachedRemoteQueue: skips offline rooms, replays online with cached tim
 });
 
 
+for (const viewerMaxBufferBytes of [32 * 1024, 1024 * 1024]) {
+  test(`editable queue previews stay identical for a late join with a ${viewerMaxBufferBytes} byte send limit`, async t => {
+    const maxPayloadBytes = 256 * 1024;
+    const limit = Math.min(maxPayloadBytes, viewerMaxBufferBytes);
+    const relay = await boot(tmpDir(), { maxPayloadBytes, viewerMaxBufferBytes });
+    t.after(() => relay.close());
+    const { c } = await local(relay);
+    t.after(() => c.close());
+    const { v } = await viewer(relay);
+    t.after(() => v.close());
+    const join = async peer => { peer.send({ type: "subscribe", room: ROOM }); await peer.type("snapshot"); };
+    const read = async (peer, type) => {
+      const frame = await peer.wait(f => f.code === "payload_too_large" || f.event?.type === type);
+      assert.equal(frame.type, "room_event", frame.code);
+      const wire = { type: frame.type, room: frame.room, event: frame.event };
+      assert.ok(Buffer.byteLength(JSON.stringify(wire)) <= limit, type + " exceeds preview budget");
+      return frame.event;
+    };
+    await join(v);
+    const text = "提🧭醒\n".repeat(800);
+    const items = Array.from({ length: 30 }, (_, i) => ({
+      id: "rq_" + i, cid: "c-" + i, segment: i % 2 ? "steer" : "follow_up",
+      text: i ? text : "short", images: [{ mimeType: "image/png", bytes: 123 }], at: 10 + i,
+      status: i < 20 ? "pending" : "injected", textHash: "version-" + i,
+      ...(i % 2 ? { truncated: true, textLen: 50_000 } : {}),
+    }));
+    c.send({ type: "event", room: ROOM, event: { type: "remote_queue_state", rev: 41, items } });
+    const live = await read(v, "remote_queue_state");
+    assert.equal(live.rev, 41);
+    assert.equal(live.items.length, items.length);
+    for (const [i, row] of live.items.entries()) {
+      const original = items[i];
+      assert.equal(row.id, original.id);
+      assert.equal(row.cid, original.cid);
+      assert.equal(row.segment, original.segment);
+      assert.equal(row.status, original.status);
+      assert.equal(row.textHash, original.textHash);
+      assert.deepEqual(row.images, original.images);
+      assert.ok(row.text.isWellFormed() && original.text.startsWith(row.text));
+      if (i) {
+        assert.ok(row.text.length && row.truncated);
+        assert.equal(row.textLen, original.textLen ?? text.length);
+      } else assert.equal(row.text, "short");
+    }
+    c.send({ type: "event", room: ROOM, event: {
+      type: "queue_update", steering: items.slice(0, 12).map(row => ({ role: "user", content: row.text })), followUp: [],
+    } });
+    const terminal = await read(v, "queue_update");
+    assert.equal(terminal.steering.length, 12);
+    const { v: late } = await viewer(relay);
+    t.after(() => late.close());
+    await join(late);
+    assert.deepEqual((await read(late, "queue_update")).steering, terminal.steering);
+    assert.deepEqual((await read(late, "remote_queue_state")).items, live.items);
+  });
+}
+
+test("a budget too small for queue metadata reports an error without clearing pending work", () => {
+  const { queueReadResult, remoteQueueFrame } = require("../relay/queueFrames");
+  const config = { viewerMaxBufferBytes: 1024 };
+  const items = Array.from({ length: 20 }, (_, n) => ({
+    id: "rq_" + n, cid: "c" + n, segment: "steer", status: "pending", text: "Message " + n, textHash: "hash-" + n,
+  }));
+  const view = remoteQueueFrame("room", { items, rev: 1 }, config);
+  const error = JSON.parse(view.frame);
+  assert.deepEqual([error.type, error.code, error.room], ["error", "payload_too_large", "room"]);
+  assert.ok(Buffer.byteLength(view.frame) <= config.viewerMaxBufferBytes);
+  assert.deepEqual(view.event.items.map(item => item.cid), items.map(item => item.cid));
+  const entry = { room: { id: "room" }, waiters: [{ origId: "pending" }] };
+  const result = queueReadResult(entry, { rev: 1, items }, config);
+  assert.deepEqual(result, { ok: false, code: "payload_too_large" });
+  assert.equal(items[0].text, "Message 0");
+});
+
 test("remote_queue_state: caches full state per room, replays to new viewers, clears on room_closed without persisting", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());

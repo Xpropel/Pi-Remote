@@ -26,7 +26,8 @@ const { attachCommon, keepalive } = require("./conn");
 const { PAIR_CODES_MAX, sha256hex, newPairCode, formatPairCode, normalizePairCode, pairCheckDigits, pairCheckDigitsV2, b64buf, verifyEd25519, cleanPubKeys, cleanPairKeys, popPayload, authPayload, keyUpdatePayload, pairSourceBlocked, notePairFailure, requestSource, checkDeviceToken } = require("./pairing");
 const { REMOTE_MESSAGE_EVENTS, finishWaiter, hostDisconnected, rememberCommandResult, settleEntry } = require("./commands");
 const { MAX_DEVICE_NAME, normalizePlatform, canonicalCwd, cleanProjects, blankDevice, boundAccount } = require("./devices");
-const { inspectLiveHistory, queuePreview, cancelResend, restartResend, sendCachedAssistant, sendCachedAutoRetry, sendCachedUiPrompt, sendCachedDialogs, sendCachedExtStatus, sendCachedCompaction, sendCachedTools, sendCachedToolEnds, broadcastToolEndMeta, sendCachedTaskList, sendCachedAgentState, DROPPABLE_LOCAL_EVENTS, shrinkImagesDeep, ownRoom, clearSessionState, pushDialogGate, observeRoomTurnEvent, broadcastRoomAttention, broadcastRoomWaiting, snapshotBodyWithFinalFrames } = require("./rooms");
+const { queuePreview, queueBudget, remoteQueueFrame, queueReadResult } = require("./queueFrames");
+const { inspectLiveHistory, cancelResend, restartResend, sendCachedAssistant, sendCachedAutoRetry, sendCachedUiPrompt, sendCachedDialogs, sendCachedExtStatus, sendCachedCompaction, sendCachedTools, sendCachedToolEnds, broadcastToolEndMeta, sendCachedTaskList, sendCachedAgentState, DROPPABLE_LOCAL_EVENTS, shrinkImagesDeep, ownRoom, clearSessionState, pushDialogGate, observeRoomTurnEvent, broadcastRoomAttention, broadcastRoomWaiting, snapshotBodyWithFinalFrames } = require("./rooms");
 const { ackTrackerOf } = require("./acktrack");
 const { createNotifier } = require("./notify");
 const { receiveArchive, refreshPreviews } = require("./sessionArchive");
@@ -84,7 +85,7 @@ function terminalQueue(room, event, config) {
   const steering = event.steering.slice(0, ROOM_STATE_CACHE_MAX_ITEMS);
   const followUp = event.followUp.slice(0, ROOM_STATE_CACHE_MAX_ITEMS);
   const at = Date.now();
-  const budget = Math.min(ROOM_STATE_CACHE_MAX_BYTES, config.maxPayloadBytes || ROOM_STATE_CACHE_MAX_BYTES);
+  const budget = queueBudget(config);
   for (let limit = 8000; limit > 0; limit = Math.floor(limit / 2)) {
     const preview = ({ content }) => ({
       role: "user", content: content.length <= limit ? content : queuePreview(content, limit - 1) + "…",
@@ -162,21 +163,22 @@ function cleanRemoteQueueItem(raw) {
   for (const key of ["updatedAt", "injectedAt"]) {
     if (typeof raw[key] === "number" && Number.isFinite(raw[key])) item[key] = raw[key];
   }
-  if (typeof raw.error === "string" && raw.error) item.error = raw.error.slice(0, 500);
+  if (typeof raw.error === "string" && raw.error) item.error = queuePreview(raw.error, 500);
   if (typeof raw.code === "string" && raw.code) item.code = raw.code.slice(0, 64);
   return item;
 }
 
 /** Replace remote_queue_state wholesale; ignore malformed frames. */
-function rememberRemoteQueue(room, event) {
-  if (!room || !event || !Array.isArray(event.items)) return;
+function rememberRemoteQueue(room, event, config) {
   const items = [];
   for (const raw of event.items.slice(0, REMOTE_QUEUE_CACHE_MAX)) {
     const item = cleanRemoteQueueItem(raw);
     if (item) items.push(item);
   }
   const rev = typeof event.rev === "number" && Number.isFinite(event.rev) && event.rev >= 0 ? Math.floor(event.rev) : 0;
-  room.remoteQueue = { rev, items, at: Date.now() };
+  const view = remoteQueueFrame(room.id, { rev, items, at: Date.now() }, config);
+  room.remoteQueue = { rev, items: view.event.items, at: view.event.at };
+  return view;
 }
 
 /** Publish exactly the snapshot a late subscriber can replay. Keep a
@@ -1302,7 +1304,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     if (ack) send(socket, ack, config);
   }
 
-  function publishEvent(socket, room, event, { terminal, replay = false }) {
+  function publishEvent(socket, room, event, { terminal, replay = false, queueFrame = undefined }) {
     const type = String(event.type || "");
     let toolEnd = null;
     const storesToolEnd = type === "tool_execution_end" && store && typeof store.recordToolEnd === "function";
@@ -1344,7 +1346,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
       // Serialize once and broadcast: persisted events carry seq/rev; streaming events omit them.
       const roomEventFrame = assignedSeq
         ? `{"type":"room_event","room":${JSON.stringify(room.id)},"seq":${assignedSeq},"rev":${JSON.stringify(store.info(room.id).rev)},"event":${JSON.stringify(event)}}`
-        : `{"type":"room_event","room":${JSON.stringify(room.id)},"event":${JSON.stringify(event)}}`;
+        : queueFrame ?? `{"type":"room_event","room":${JSON.stringify(room.id)},"event":${JSON.stringify(event)}}`;
       if (type === "dialog_open" && (event.answerable === true || hasSealedDialogFields(event))) {
         // A-6: gate answerable by viewer cap; (b+) sealed frames (crypto.dialog) also downgrade incapable viewers
         broadcastDialogOpen(room, roomEventFrame, config);
@@ -1952,15 +1954,16 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               try { frame.event = rememberQueue(room, frame.event, config) ?? frame.event; }
               catch (queueCacheError) { log("queue cache error:", queueCacheError.message); }
             }
+            let queueFrame;
             if (type === "remote_queue_state") {
               if (roomEncMeta) {
                 const { rev, ct } = frame.event;
                 room.remoteQueue = { rev, ct, enc: 1, at: Date.now() };
               } else {
                 if (!Array.isArray(frame.event.items) || frame.event.enc === 1) return;
-                rememberRemoteQueue(room, frame.event);
-                // Publish exactly the version cached for a late join.
-                frame.event = { type, rev: room.remoteQueue.rev, items: room.remoteQueue.items };
+                const view = rememberRemoteQueue(room, frame.event, config);
+                frame.event = view.event;
+                queueFrame = view.frame;
               }
             }
             if (type === "task_list_state") {
@@ -2047,7 +2050,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
                 return;
               }
             }
-            publishEvent(socket, room, frame.event, { terminal });
+            publishEvent(socket, room, frame.event, { terminal, queueFrame });
             break;
           }
           case "migration_cancel": {
@@ -2262,6 +2265,8 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             let result = commandReply(entry, frame, store, config);
             if (result) {
               // Already validated and projected. Never copy sibling fields.
+            } else if (entry.command === "queue_get" && frame.ok && !entry.encrypted) {
+              result = queueReadResult(entry, frame.data, config);
             } else if (entry.fileGrant) {
               result = fileReply(entry, frame, entry.waiters[0]?.ws, { devices, store, config });
             } else if (entry.command === "get_mcp_runtime") {

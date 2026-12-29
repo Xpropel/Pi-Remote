@@ -801,10 +801,12 @@ export async function bridgeCmdSendLike(bridge: any, kind: string, args: any) {
   const images = (args.images || []).map((image: any) => ({ type: "image", data: image.data, mimeType: image.mimeType }));
   // An outbox retry can carry a different command or dedupeKey after a reconnect.
   // Reuse a still-pending item, but never infer successful delivery from an old cid.
+  // The state event already carries all rows. A command receipt must fit
+  // independently of how many other messages are waiting.
   const cid = args.cid;
   if (alreadyAcceptedCid(bridge, cid)) {
     const pending = bridge.remoteQueue.find((item) => item.cid === cid && item.status === "pending");
-    if (pending) return { disposition: "queued", queueId: pending.id, queue: bridge.remoteQueueSnapshot() };
+    if (pending) return { disposition: "queued", queueId: pending.id };
     throw new RemoteError("result_unknown");
   }
   const selectionError = promptSelectionError(bridge, args?.expectedSelection, images);
@@ -835,7 +837,7 @@ export async function bridgeCmdSendLike(bridge: any, kind: string, args: any) {
     const blocked = bridge.cannotPrompt();
     if (blocked) throw blocked;
     const item = bridge.enqueueRemoteMessage(behavior === "followUp" ? "follow_up" : "steer", text, images, cid, args?.expectedSelection);
-    return { disposition: "queued", queueId: item.id, queue: bridge.remoteQueueSnapshot() };
+    return { disposition: "queued", queueId: item.id };
   }
   // Idle with pending items: flush them in order first so the new prompt doesn't cut ahead.
   if (idle && hasPending) bridge.flushRemoteQueue("idle");
