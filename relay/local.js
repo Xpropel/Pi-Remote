@@ -51,9 +51,8 @@ function cloneQueueSide(value) {
   }
 }
 
-/** Size defense for room-level "last state" caches (R-3, matching remote_queue caps):
- *  item cap matches remote_queue (120); byte cap uses default maxPayloadBytes (256KB --
- *  resend skips oversized frames anyway). Oversized frames are ignored, keeping the previous cache. */
+/** Bound room state even when the viewer accepts larger frames.
+ *  Known text previews can be shortened before the room caches them. */
 const ROOM_STATE_CACHE_MAX_ITEMS = 120;
 const ROOM_STATE_CACHE_MAX_BYTES = 256 * 1024;
 
@@ -78,8 +77,35 @@ function cloneWithinBytes(value, maxBytes) {
   }
 }
 
-/** Cache queue_update steering/followUp on the room (size-guarded, R-3: truncate sides to item cap, then check bytes). */
-function rememberQueue(room, event) {
+// Pi's two native lanes are read-only previews. Size the actual viewer
+// envelope (including escaped characters and the timestamp) once here.
+// A subscriber joining later must receive the same rows as a live viewer.
+function terminalQueue(room, event, config) {
+  const steering = event.steering.slice(0, ROOM_STATE_CACHE_MAX_ITEMS);
+  const followUp = event.followUp.slice(0, ROOM_STATE_CACHE_MAX_ITEMS);
+  const at = Date.now();
+  const budget = Math.min(ROOM_STATE_CACHE_MAX_BYTES, config.maxPayloadBytes || ROOM_STATE_CACHE_MAX_BYTES);
+  for (let limit = 8000; limit > 0; limit = Math.floor(limit / 2)) {
+    const preview = ({ content }) => ({
+      role: "user", content: content.length <= limit ? content : queuePreview(content, limit - 1) + "…",
+    });
+    const queue = { steering: steering.map(preview), followUp: followUp.map(preview), at };
+    const frame = { type: "queue_update", ...queue };
+    if (serializedBytes({ type: "room_event", room: room.id, event: frame }) <= budget) {
+      room.queue = queue;
+      return frame;
+    }
+  }
+  // A custom frame limit may not even fit the row metadata. Clear any
+  // previous preview instead of replaying work that has left the queue.
+  room.queue = null;
+  return { type: "queue_update", steering: [], followUp: [] };
+}
+
+function rememberQueue(room, event, config) {
+  const native = lane => Array.isArray(lane) && lane.every(row => row?.role === "user" && typeof row.content === "string");
+  if (native(event.steering) && native(event.followUp)) return terminalQueue(room, event, config);
+  // Other event shapes have no known text field we can safely shorten.
   const queue = {};
   if (event && Object.prototype.hasOwnProperty.call(event, "steering")) {
     queue.steering = cloneQueueSide(Array.isArray(event.steering) ? event.steering.slice(0, ROOM_STATE_CACHE_MAX_ITEMS) : event.steering);
@@ -1923,7 +1949,8 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             }
             if (type === "remote_message" && rooms.hasFinal(room, frame.event.cid)) return;
             if (type === "queue_update") {
-              try { rememberQueue(room, frame.event); } catch (queueCacheError) { log("queue cache error:", queueCacheError.message); }
+              try { frame.event = rememberQueue(room, frame.event, config) ?? frame.event; }
+              catch (queueCacheError) { log("queue cache error:", queueCacheError.message); }
             }
             if (type === "remote_queue_state") {
               if (roomEncMeta) {

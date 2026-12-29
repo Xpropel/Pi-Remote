@@ -427,6 +427,50 @@ test("B-4 read-only device commands: reach device directly without an active ses
   assertCoded(denied, "bad_args");
 });
 
+for (const maxPayloadBytes of [256 * 1024, 16 * 1024]) {
+  test(`terminal queue catch-up keeps the current lanes within ${maxPayloadBytes} bytes on a late join`, async t => {
+    const relay = await boot(tmpDir(), { maxPayloadBytes });
+    t.after(() => relay.close());
+    const { c } = await local(relay);
+    t.after(() => c.close());
+    const { v } = await viewer(relay);
+    t.after(() => v.close());
+    v.send({ type: "subscribe", room: ROOM });
+    await v.type("snapshot");
+    const row = content => ({ role: "user", content });
+    const publish = async (steering, followUp) => {
+      c.send({ type: "event", room: ROOM, event: { type: "queue_update", steering, followUp } });
+      return (await v.type("room_event", f => f.event.type === "queue_update")).event;
+    };
+    await publish([row("obsolete")], []);
+    const steering = Array.from({ length: 18 }, (_, i) => row("current-" + i + " " + "排🧭\n".repeat(1950)));
+    const followUp = [row("short"), row("follow " + "测试".repeat(3900))];
+    const live = await publish(steering, followUp);
+    const { v: late } = await viewer(relay);
+    t.after(() => late.close());
+    late.send({ type: "subscribe", room: ROOM });
+    await late.type("snapshot");
+    const cached = (await late.type("room_event", f => f.event.type === "queue_update")).event;
+    for (const [lane, expected] of [["steering", steering], ["followUp", followUp]]) {
+      assert.equal(cached[lane].length, expected.length);
+      assert.deepEqual(cached[lane], live[lane]);
+      for (const [i, item] of cached[lane].entries()) {
+        assert.equal(item.role, "user");
+        assert.ok(item.content.length > 0 && item.content.isWellFormed());
+        assert.ok(expected[i].content.startsWith(item.content.replace(/…$/, "")));
+      }
+    }
+    assert.equal(cached.followUp[0].content, "short");
+    assert.match(cached.steering[0].content, /^current-0 /);
+    for (const event of [live, cached]) {
+      assert.ok(Buffer.byteLength(JSON.stringify({ type: "room_event", room: ROOM, event })) <= maxPayloadBytes);
+    }
+    assert.ok(Number.isSafeInteger(cached.at));
+    await publish([], []);
+    assert.deepEqual(relay.rooms.peek(ROOM).queue.steering, []);
+  });
+}
+
 test("B-7 abrupt host disconnect: cached queue/task replay carries timestamp, disconnect synthesizes prompt close and clears caches", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
