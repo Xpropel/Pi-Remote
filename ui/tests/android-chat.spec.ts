@@ -268,6 +268,48 @@ test("a delayed original cannot fill the same image slot on a new branch", async
   expect(host.sends).toEqual([])
 })
 
+for (const native of [true, false]) {
+  test(`${native ? "Android" : "web"} terminal keeps a reader's line and follows again at the end`, async ({ page }) => {
+    const host = await openConversation(page, "light", native)
+    const card = page.locator('[data-pi-part="transcript"] [data-pi-part="terminal-card"]').last()
+    const panel = card.locator('[data-pi-part="terminal-output"]')
+    const send = (delta: string) => host.event({ type: "bash_execution_update", delta })
+    const bottom = () => panel.evaluate(el => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop))
+    const text = Array.from({ length: 1200 }, (_, i) => "Step " + (i + 1) + " 🍵").join("\n") + "\n"
+    send(text)
+    const toggle = card.locator("button[aria-expanded]").first()
+    await expect(toggle).toHaveAttribute("aria-expanded", "false")
+    await toggle.click()
+    await expect(panel).toContainText("Step 1200")
+    await expect.poll(bottom).toBeLessThanOrEqual(1)
+    const read = await panel.evaluate(async el => {
+      el.scrollTop = 240
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      return el.scrollTop
+    })
+    expect(read).toBeGreaterThan(0)
+    send("Still reading\n")
+    await expect(panel).toContainText("Still reading")
+    expect(await panel.evaluate(el => el.scrollTop)).toBe(read)
+    expect(await panel.locator("*").count()).toBeLessThan(32)
+    expect(await panel.innerText()).toBe(text + "Still reading")
+    await panel.evaluate(async el => {
+      el.scrollTop = el.scrollHeight
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    })
+    send("Following again\n")
+    await expect(panel).toContainText("Following again")
+    await expect.poll(bottom).toBeLessThanOrEqual(1)
+    await toggle.click()
+    await expect(panel).toHaveCount(0)
+    send("After closing\n")
+    await toggle.click()
+    await expect(panel).toContainText("After closing")
+    await expect.poll(bottom).toBeLessThanOrEqual(1)
+    expect(host.sends).toEqual([])
+  })
+}
+
 test("returning to the command log catches up a running timer and a finished result stays fixed", async ({ page }) => {
   const base = Date.now()
   await page.clock.setFixedTime(base)

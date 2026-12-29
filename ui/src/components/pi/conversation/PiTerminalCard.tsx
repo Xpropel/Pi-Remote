@@ -1,11 +1,13 @@
 import {
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
   type RefObject,
 } from "react"
+import { terminalOutputRuns } from "./terminalOutput"
 import { PiSpinner } from "@/components/pi/shared/PiSpinner"
 import { PiTerminalIcon } from "../shared/icons"
 import { KitIcon } from "@/components/kit/icons"
@@ -147,20 +149,19 @@ export function PiTerminalCard({
   const pointerDownScrollLeft = useRef(0)
   const [dragging, setDragging] = useState(false)
   const dragCleanup = useRef<(() => void) | null>(null)
-  const outLines = output ? output.replace(/\n$/, "").split("\n") : []
-  const errLines = stderr ? stderr.replace(/\n$/, "").split("\n") : []
-  const rawLines = [...outLines.map((t) => ({ t, err: false })), ...errLines.map((t) => ({ t, err: true }))]
-  const lines = tailLines != null && rawLines.length > tailLines ? rawLines.slice(-tailLines) : rawLines
-  const lineOffset = rawLines.length - lines.length
-  const hasOutput = lines.length > 0
+  const hasOutput = !!(output || stderr)
+  const followOutput = useRef(true)
+  const runs = useMemo(() => open ? terminalOutputRuns(output, stderr, tailLines, lineNumbers) : [],
+    [open, output, stderr, tailLines, lineNumbers])
 
   useLayoutEffect(() => () => dragCleanup.current?.(), [])
 
-  // Stick to bottom synchronously so screenshots capture the bottom (stage must not rely on timers)
+  // Open at the newest line and follow it until the reader scrolls up.
   useLayoutEffect(() => {
     const el = scroller.current
-    if (open && el) el.scrollTop = el.scrollHeight
-  }, [open, output, stderr])
+    if (!el) followOutput.current = true
+    else if (followOutput.current) el.scrollTop = el.scrollHeight
+  }, [open, runs, outputMaxHeight, wrap])
 
   const trailing = trailingText(status, exitCode, timeoutSec, elapsed)
   const thumb = useCmdScrollThumb(
@@ -290,6 +291,10 @@ export function PiTerminalCard({
       {open && hasOutput && (
         <div
           ref={scroller}
+          onScroll={event => {
+            const el = event.currentTarget
+            followOutput.current = el.scrollHeight - el.clientHeight - el.scrollTop <= 2
+          }}
           data-pi-part="terminal-output"
           className={cn(
             "border-t border-(--cw-divider) bg-(--cw-code-chip-bg) px-2.5 py-1.5 font-(family-name:--cw-font-mono) text-(length:--cw-text-code) leading-[18px] text-(--cw-text-2)",
@@ -298,20 +303,22 @@ export function PiTerminalCard({
           style={{ maxHeight: outputMaxHeight }}
         >
           {truncated && <div className={cn("pb-1 font-(family-name:--cw-font-sans)", T_SECONDARY)}>Showing last 200 lines</div>}
-          {lines.map((l, i) => (
+          {runs.map((run, i) => (
             <div
               key={i}
               className={cn(
                 "flex min-h-[18px]",
                 wrap ? "break-all whitespace-pre-wrap" : "w-max min-w-full whitespace-pre",
-                l.err && T_ERROR,
+                run.error && T_ERROR,
               )}
             >
               {/* Line numbers share the diff line-number token (N1: light --cw-text-3 is only 3.11 on --cw-code-chip-bg) */}
-              {lineNumbers && (
-                <span className="mr-3 min-w-6 shrink-0 text-right text-(--cw-diff-lineno) select-none">{lineOffset + i + 1}</span>
+              {run.line !== undefined && (
+                <span className="mr-3 min-w-6 shrink-0 text-right text-(--cw-diff-lineno) select-none">{run.line}</span>
               )}
-              <span className="min-w-0 flex-1">{l.t || " "}</span>
+              <span className="min-w-0 flex-1">
+                {run.text}{(!run.text || run.text.endsWith("\n")) && " "}
+              </span>
             </div>
           ))}
         </div>

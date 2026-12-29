@@ -21,6 +21,7 @@ import {
   TRANSCRIPT_MAX_BYTES,
   TRANSCRIPT_MAX_ITEMS,
 } from "../ui/src/relay/transcript.ts"
+import { terminalOutputRuns } from "../ui/src/components/pi/conversation/terminalOutput.ts"
 import { createTranscriptBatch } from "../ui/src/relay/transcriptBatch.ts"
 import { TRANSCRIPT_DELTA_FLUSH_MS, TRANSCRIPT_DELTA_MAX_PENDING } from "../ui/src/relay/relayTypes.ts"
 import { PI_TRANSCRIPT_WINDOW, TRANSCRIPT_OVERLAP } from "../ui/src/pi/model/transcriptWindow.ts"
@@ -158,6 +159,31 @@ test("a large pending snapshot and a late content index keep the visible timelin
   }
 })
 const bashItems = (state) => state.items.filter((item) => item.kind === "bash")
+
+test("terminal text runs preserve blank lines, errors and the exact tail across both streams", () => {
+  const samples = ["", "\n", "a", "\na\n", "first\n\nlast\n\n", "🍵\r\nok\r\n", "长".repeat(4095) + "🍵\n\nend\n"]
+  const lines = (text, error) => text ? text.replace(/\n$/, "").split("\n").map(text => ({ text, error })) : []
+  for (const out of samples) for (const err of samples) for (const n of [undefined, 1, 2, 4, 10]) {
+    const rows = [...lines(out, false), ...lines(err, true)]
+    const window = n ? rows.slice(-n) : rows
+    const runs = terminalOutputRuns(out, err, n)
+    assert.deepEqual(runs.flatMap(({ text, error }) => text.split("\n").map(text => ({ text, error }))), window)
+    assert.deepEqual(terminalOutputRuns(out, err, n, true),
+      window.map((row, i) => ({ ...row, line: rows.length - window.length + i + 1 })))
+  }
+})
+
+test("long terminal logs use stable whole-line groups without losing the start or the latest output", () => {
+  const text = "🍵 first\n" + "x\n".repeat(95_000) + "last"
+  const runs = terminalOutputRuns(text)
+  assert.ok(runs.length < 50)
+  assert.equal(runs.map(run => run.text).join("\n"), text)
+  const extended = terminalOutputRuns(text + " line\n")
+  assert.deepEqual(extended.slice(0, -1), runs.slice(0, -1))
+  assert.deepEqual(terminalOutputRuns(text, "done\n", 4), [
+    { text: "x\nx\nlast", error: false }, { text: "done", error: true },
+  ])
+})
 
 describe("medium-3: per-item bash output cap (keeps tail) + batch action", () => {
   test("bashOutputTail: returns short strings verbatim and caps long output to tail", () => {
