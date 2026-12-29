@@ -210,8 +210,11 @@ test("liveness checks keep the process alive without an expiry timer and the exi
   }
 });
 
-test("sends device_register after auth succeeds with platform windows, projects and no expiry", () => {
+test("sends device_register after auth succeeds with platform windows, projects and no expiry", t => {
   const { ctl, frames } = makeCtl({ dirs: ["D:\\work\\app"] });
+  // This socket only records frames. Leaving the catalog alive after the
+  // assertions lets its missing receipt start a real reconnect on slow runs.
+  t.after(() => ctl.shutdown());
   let boots = 0;
   ctl.bootDirs = async () => {
     boots += 1;
