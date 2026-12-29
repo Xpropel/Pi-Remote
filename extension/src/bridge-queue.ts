@@ -316,11 +316,15 @@ export function bridgeClearQueueIfIdle(bridge: any) {
  *  Mirror holds full text; this frame clips each content item to the first 8000 chars. */
 export function bridgePublishQueue(bridge: any) {
   if (!bridge.roomId) return;
-  const sig = JSON.stringify(bridge.steeringQueue) + "\n" + JSON.stringify(bridge.followUpQueue);
+  // Compare only the previews. Large drafts must not be copied into the
+  // signature on each turn boundary or kept there after the input changes.
+  const steeringText: string[] = bridge.steeringQueue.map(clipQueueBody);
+  const followUpText: string[] = bridge.followUpQueue.map(clipQueueBody);
+  const sig = JSON.stringify(steeringText) + "\n" + JSON.stringify(followUpText);
   if (sig === bridge.queueSig) return;
   bridge.queueSig = sig;
-  const steering = bridge.steeringQueue.map((content) => ({ role: "user", content: clipQueueBody(content) }));
-  const followUp = bridge.followUpQueue.map((content) => ({ role: "user", content: clipQueueBody(content) }));
+  const steering = steeringText.map(content => ({ role: "user", content }));
+  const followUp = followUpText.map(content => ({ role: "user", content }));
   bridge.forward({ type: "queue_update", steering, followUp }, false);
 }
 
@@ -412,6 +416,7 @@ export function bridgeEnqueueRemoteMessage(bridge: any, segment: RemoteQueueSegm
     segment,
     source: REMOTE_QUEUE_SOURCE,
     text,
+    textHash: remoteQueueTextHash(text),
     images: Array.isArray(images) ? images.slice() : [],
     status: "pending",
     ...(expectedSelection ? { expectedSelection } : {}),
@@ -487,10 +492,11 @@ export function bridgeCmdQueueEdit(bridge: any, args: any) {
   if (!item) throw new RemoteError("not_found", "Pending message not found or already removed: " + id);
   if (item.status !== "pending") throw new RemoteError("queue_locked", "This message has already been injected into pi and cannot be edited or canceled");
   const baseHash = typeof args?.baseHash === "string" ? args.baseHash : "";
-  if (baseHash && baseHash !== remoteQueueTextHash(item.text)) {
+  if (baseHash && baseHash !== item.textHash) {
     throw new RemoteError("queue_conflict", "This pending message has been modified by another client. Reload the full text before editing.");
   }
   item.text = text;
+  item.textHash = remoteQueueTextHash(text);
   item.updatedAt = Date.now();
   bridge.touchRemoteQueue();
   return { ok: true, rev: bridge.remoteQueueRev, item: projectRemoteQueueItem(item) };

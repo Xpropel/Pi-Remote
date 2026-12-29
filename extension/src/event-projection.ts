@@ -751,9 +751,13 @@ export function queueBody(text: any, images: any): string | null {
   return null;
 }
 
+function queuePreviewText(body: string, limit: number) {
+  return body.length > limit ? body.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "") : body;
+}
+
 /** Clip one queue_update body entry without mutating the full mirrored text. */
 export function clipQueueBody(body: string): string {
-  return body.length > QUEUE_BODY_MAX ? body.slice(0, QUEUE_BODY_MAX) : body;
+  return queuePreviewText(body, QUEUE_BODY_MAX);
 }
 
 /* ---------- Extension-managed remote pending buffer (P1 §6) ----------
@@ -770,6 +774,8 @@ export type RemoteQueueItem = {
   segment: RemoteQueueSegment;
   source: string;
   text: string;
+  /** Computed once per version of the complete editable text. */
+  textHash: string;
   /** pi image blocks (full base64); wire projection exposes only mimeType/bytes. */
   images: any[];
   status: RemoteQueueStatus;
@@ -815,7 +821,7 @@ function remoteQueueImageMeta(images: any[]): { mimeType: string; bytes: number 
   for (const img of Array.isArray(images) ? images : []) {
     if (!img || typeof img !== "object" || typeof img.data !== "string") continue;
     const mimeType = typeof img.mimeType === "string" && img.mimeType ? img.mimeType : "image/png";
-    out.push({ mimeType, bytes: Math.floor((img.data.length * 3) / 4) });
+    out.push({ mimeType, bytes: Buffer.byteLength(img.data, "base64") });
   }
   return out;
 }
@@ -839,8 +845,8 @@ export function projectRemoteQueueItem(item: RemoteQueueItem): any {
     id: item.id,
     segment: item.segment,
     source: item.source,
-    text: truncated ? item.text.slice(0, REMOTE_QUEUE_WIRE_TEXT_MAX).replace(/[\uD800-\uDBFF]$/, "") : item.text,
-    textHash: remoteQueueTextHash(item.text),
+    text: queuePreviewText(item.text, REMOTE_QUEUE_WIRE_TEXT_MAX),
+    textHash: item.textHash,
     images: remoteQueueImageMeta(item.images),
     status: item.status,
     at: item.at,

@@ -888,6 +888,45 @@ test("remote queue: state frame caps text at 4000 chars and pending limit at 20 
   }
 });
 
+test("queue previews preserve code points and only compare the text visible on the wire", () => {
+  const { bridge, sent } = wired();
+  try {
+    const prefix = "a".repeat(7999);
+    const body = prefix + "🧭" + "hidden tail".repeat(10000);
+    bridge.noteQueuedInput({ text: body, source: "interactive", streamingBehavior: "steer" });
+    assert.equal(events(sent, "queue_update")[0].steering[0].content, prefix);
+    assert.equal(bridge.steeringQueue[0], body);
+    assert.ok(!bridge.queueSig.includes("hidden tail"));
+    bridge.steeringQueue[0] = prefix + "📝changed";
+    bridge.publishQueue();
+    assert.equal(events(sent, "queue_update").length, 1, "an identical preview needs no new frame");
+    bridge.steeringQueue[0] = "visible";
+    bridge.publishQueue();
+    assert.equal(events(sent, "queue_update").at(-1).steering[0].content, "visible");
+  } finally { quiet(bridge); }
+});
+
+test("queue snapshots keep exact image byte counts and refresh the full edit version on hidden changes", async () => {
+  const { bridge } = wiredBusy();
+  try {
+    const prefix = "a".repeat(3999) + "🧭";
+    const { queueId } = await bridge.cmdSendLike("steer", {
+      message: prefix + "one", cid: "image-bytes",
+      images: ["YQ==", "YWI=", "YWJj"].map(data => ({ data, mimeType: "image/png" })),
+    });
+    const read = () => bridge.remoteQueueSnapshot().items[0];
+    const first = read();
+    assert.deepEqual(first.images.map(image => image.bytes), [1, 2, 3]);
+    assert.equal(first.text, "a".repeat(3999));
+    const update = bridge.cmdQueueEdit({ id: queueId, baseHash: first.textHash, text: prefix + "two" });
+    assert.equal(first.text, update.item.text);
+    assert.notEqual(first.textHash, update.item.textHash);
+    assert.deepEqual(read(), update.item);
+    assert.equal(bridge.cmdQueueGet({ id: queueId, full: true }).item.text, prefix + "two");
+    assert.throws(() => bridge.cmdQueueEdit({ id: queueId, baseHash: first.textHash, text: "lost" }), { code: "queue_conflict" });
+  } finally { quiet(bridge); }
+});
+
 test("remote queue (R3-3 truncation): truncated projection sets truncated/textLen; short items omit them", async () => {
   const { bridge, sent } = wiredBusy();
   try {
