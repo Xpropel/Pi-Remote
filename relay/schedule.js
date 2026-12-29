@@ -591,11 +591,10 @@ class ScheduleEngine {
           this._retire(entry, "expired", now, batch.writes);
         }
         if (now >= deadline) {
-          // Never fire while a recovery read or buffered replay is outstanding.
-          // An on-time receipt may already exist. Only the bounded startup
-          // retry window or a pending batch may defer this timeout.
-          if (entry.state === "armed" && (entry._checkReceiptUntil ||
-              this.host.replayPending?.(entry, scheduleCid(entry, entry.firedCount)))) continue;
+          // Even a stopped timer can have an on-time receipt waiting.
+          // Defer the warning only during the bounded startup retry
+          // window or while this run's replay is buffered.
+          if (entry._checkReceiptUntil || this.host.replayPending?.(entry, scheduleCid(entry, entry.firedCount))) continue;
           this._fail(entry, now, UNCONFIRMED, entry.firedCount, batch);
         }
         continue;

@@ -963,13 +963,50 @@ for (const verdict of ["delivered", "canceled"]) {
   }
 }
 
-test("an unreadable receipt pauses a restored interval only for the bounded recovery window", () => {
+test("a replay already waiting at the deadline cannot raise a false alarm for a stopped timer", () => {
+  const w = makeWorld(), room = w.addRoom("r");
+  const closed = w.addRoom("closed");
+  const once = createOnce(w, room.id, T0 + 60_000);
+  const every = createEvery(w, room.id, 60_000, { expireAt: T0 + 65_000 });
+  const ended = createEvery(w, closed.id, 60_000);
+  w.advance(60_000);
+  w.engine.tick();
+  for (const run of w.deliveries) run.done({ ok: true, pending: true });
+  w.engine.retireRoom(closed.id);
+  const [notice] = w.inboxEntries();
+  assert.match(notice.title, /session ended.*check/i);
+  const alerts = [];
+  w.inbox.onTransition(change => alerts.push(change.type));
+  w.advance(599_999);
+  const receivedAt = w.now();
+  const replay = new Set(w.deliveries.map(run => scheduleCid(run.entry, run.fireNo)));
+  w.engine.host.replayPending = (_entry, cid) => replay.has(cid);
+  w.advance(1);
+  w.engine.tick();
+  assert.deepEqual(w.inboxEntries(), [notice]);
+  for (const run of w.deliveries) {
+    w.engine.noteRemoteDelivered(scheduleCid(run.entry, run.fireNo), w.now(), run.room, receivedAt);
+  }
+  replay.clear();
+  w.engine.tick();
+  assert.deepEqual(alerts, ["updated"]);
+  assert.match(w.inboxEntries()[0].title, /session ended.*Pi received/i);
+  const saved = new ScheduleStore(w.accountsDir, { now: w.now });
+  assert.equal(saved.get(ACCT, ended.id).retireReason, "session_ended");
+  const outcomes = new Map(saved.listRoom(ACCT, room.id).map(row => [row.id, [row.retireReason, row.lastDelivery]]));
+  assert.deepEqual(outcomes.get(once.id), ["max_fires", "delivered"]);
+  assert.deepEqual(outcomes.get(every.id), ["expired", "delivered"]);
+  assert.equal(w.deliveries.length, 3);
+});
+
+test("an unreadable receipt defers active and final timeouts only for the bounded recovery window", () => {
   const w = makeWorld();
   const room = w.addRoom("r");
   const task = createEvery(w, room.id, 60_000);
+  const once = createOnce(w, room.id, T0 + 60_000);
   w.advance(60_000);
   w.engine.tick();
-  w.deliveries[0].done({ ok: true, pending: true });
+  for (const run of w.deliveries) run.done({ ok: true, pending: true });
   w.advance(650_000);
   const store = new ScheduleStore(w.accountsDir, { now: w.now });
   store.primeAll();
@@ -979,17 +1016,21 @@ test("an unreadable receipt pauses a restored interval only for the bounded reco
   w.advance(599_999);
   engine.tick();
   assert.equal(store.get(ACCT, task.id).deliveryPending, true);
+  assert.equal(store.get(ACCT, once.id).deliveryPending, true);
   assert.equal(w.inboxEntries().length, 0);
   w.advance(1);
   engine.tick();
-  assert.equal(store.listRoom(ACCT, room.id)[0].deliveryUnknown, true);
-  assert.equal(w.inboxEntries().length, 1);
+  const saved = new ScheduleStore(w.accountsDir, { now: w.now });
+  assert.deepEqual(saved.listRoom(ACCT, room.id).map(row => row.deliveryUnknown), [true, true]);
+  assert.equal(w.inboxEntries().length, 2);
   engine.noteRemoteDelivered(scheduleCid(task, 1), w.now(), room);
+  engine.noteRemoteDelivered(scheduleCid(once, 1), w.now(), room);
   assert.equal(store.get(ACCT, task.id).retireReason, "confirmed_late");
+  assert.equal(store.get(ACCT, once.id).retireReason, "max_fires");
   assert.equal(w.inboxEntries().length, 0);
   w.advance(60_000);
   engine.tick();
-  assert.equal(w.deliveries.length, 1);
+  assert.equal(w.deliveries.length, 2);
 });
 
 test("recurring pending run stops on timeout with no automatic restart after a late injection", () => {
