@@ -11241,6 +11241,10 @@ export function validPromptArgs(command: unknown, args: unknown): boolean {
  * that context alone to decide who submitted a user message. */
 type InputLane = "direct" | "steer" | "followUp";
 type MessageShape = { text: string; images: string; count: number };
+export type DeliveryWatch = {
+  text: string; at: number; timer?: ReturnType<typeof setTimeout>;
+  room: string | null; cid: string | null; queueId: string | null;
+};
 type Attempt = { token: symbol; state: DeliveryState; shape: MessageShape; expanded: boolean; deferred: boolean; observed: boolean };
 type Origin = {
   token?: symbol; lane: InputLane; at: number; shape: MessageShape;
@@ -11305,6 +11309,57 @@ export function submitUserInput(bridge: any, watch: any, text: string, images: a
   state.active++;
   const context = state.context ??= new AsyncLocalStorage<symbol>();
   return context.run(token, submit);
+}
+
+// Only non-expanded, queued input hooks have a visible row in Pi's
+// queue mirror. Direct submissions can have identical text but do not
+// belong to either lane. Build these lists only for aborts and failures.
+function mirroredOrigins(state: DeliveryState, lane: "steer" | "followUp") {
+  return state.sources.filter(item => item.lane === lane && !item.expanded);
+}
+
+export function queuedInputWatches(bridge: any): DeliveryWatch[] | null {
+  const state = deliveryState(bridge);
+  if (!state.active || state.overflow) return null;
+  const steer = mirroredOrigins(state, "steer");
+  const follow = mirroredOrigins(state, "followUp");
+  if (steer.length !== bridge.steeringQueue.length || follow.length !== bridge.followUpQueue.length) return null;
+  const watches = new Map<symbol, DeliveryWatch>();
+  for (const watch of bridge.pendingDeliveries) {
+    const attempt = attempts.get(watch);
+    if (watch.room === bridge.roomId && attempt?.state === state) watches.set(attempt.token, watch);
+  }
+  const hits: DeliveryWatch[] = [];
+  for (const item of [...steer, ...follow]) {
+    const watch = item.token && watches.get(item.token);
+    if (!watch) return null;
+    hits.push(watch);
+  }
+  return hits;
+}
+
+// A definite rejection can follow the input hook. Retire only its own
+// place, even if the adjacent prompt has exactly the same body. Unknown
+// outcomes keep their place until the host finishes processing the queue.
+export function discardRejectedInput(bridge: any, watch: DeliveryWatch) {
+  const attempt = attempts.get(watch);
+  if (!attempt || !attempt.observed || attempt.state !== deliveryState(bridge)) return false;
+  const { state, token } = attempt;
+  const index = state.sources.findIndex(item => item.token === token);
+  if (index < 0) return false;
+  const source = state.sources[index];
+  let changed = false;
+  if (source.lane !== "direct" && !source.expanded) {
+    const queue = source.lane === "steer" ? bridge.steeringQueue : bridge.followUpQueue;
+    const lane = mirroredOrigins(state, source.lane);
+    const position = lane.indexOf(source);
+    if (lane.length === queue.length && queue[position] === (watch.text || IMAGE_QUEUE_BODY)) {
+      queue.splice(position, 1);
+      changed = true;
+    }
+  }
+  state.sources.splice(index, 1);
+  return changed;
 }
 
 /** Disable Node's async tracking once there is nothing to correlate.
@@ -11471,7 +11526,11 @@ export function bridgeTrackDelivery(bridge: any, event: any): string | undefined
         for (const item of state.sources) {
           if (!item.token || item.lane === "direct") continue;
           const watch = bridge.pendingDeliveries.find((p: any) => attempts.get(p)?.token === item.token);
-          if (watch && bridge.dropDeliveryEntry(watch)) unknownDelivery(bridge, watch);
+          if (!watch) continue;
+          // abort() may settle synchronously, before the editor can be
+          // compared with the captured queue. Let the stop resolve first.
+          if (bridge.pendingStop) bridge.pendingStop.add(watch);
+          else if (bridge.dropDeliveryEntry(watch)) unknownDelivery(bridge, watch);
         }
       }
       state.sources.length = 0;
@@ -11653,14 +11712,14 @@ export function bridgeDeliverText(bridge: any, text: string, behavior: string, i
     if (r && typeof r.catch === "function") {
       r.catch((e: any) => {
         bridge.markRemoteQueueFailed(queueId, String(e?.message || e), remoteErrorCode(e));
-        if (watch && bridge.dropDeliveryEntry(watch)) bridge.failRemote(watch.text, String(e?.message || e), null, cid, remoteErrorCode(e));
+        if (watch && rejectDelivery(bridge, watch)) bridge.failRemote(watch.text, String(e?.message || e), null, cid, remoteErrorCode(e));
         // Expanded injections have no pending echo bubble, so failures can only be logged; sync errors still become command_result via the throw below.
         else if (expand) log("Expanded command injection failed:", remoteErrorCode(e));
       });
     }
     return dispatch;
   } catch (e: any) {
-    if (watch) bridge.dropDeliveryEntry(watch);
+    if (watch) rejectDelivery(bridge, watch);
     const m = String(e?.message || e);
     const err = /stale/i.test(m) ? new RemoteError("session_switched", "pi reference is stale (session switched or reloaded); message was not delivered") : new RemoteError(remoteErrorCode(e), m);
     // Echo was already emitted: mark it failed here so callers don't report it twice.
@@ -11669,6 +11728,13 @@ export function bridgeDeliverText(bridge: any, text: string, behavior: string, i
     if (!expand) bridge.failRemote(text, err.message, null, cid, err.code);
     throw err;
   }
+}
+
+function rejectDelivery(bridge: any, watch: DeliveryWatch) {
+  const changed = discardRejectedInput(bridge, watch);
+  const removed = bridge.dropDeliveryEntry(watch);
+  if (changed) bridge.publishQueue();
+  return removed;
 }
 
 /** Remove the exact entry returned by watchDelivery (avoids removing another in-flight message with identical text). */
@@ -11690,8 +11756,8 @@ export function bridgeDropDelivery(bridge: any, text: string): boolean {
   return true;
 }
 
-export function bridgeWatchDelivery(bridge: any, text: string, cid?: string, queueId?: string): any {
-  const entry: any = { text, at: Date.now(), timer: null, room: bridge.roomId, cid: cid || null, queueId: queueId || null };
+export function bridgeWatchDelivery(bridge: any, text: string, cid?: string, queueId?: string): DeliveryWatch {
+  const entry: DeliveryWatch = { text, at: Date.now(), room: bridge.roomId, cid: cid || null, queueId: queueId || null };
   const check = () => {
     if (!bridge.pendingDeliveries.includes(entry)) return;
     // Still busy: queued messages wait until the current tool/turn ends, so **keep waiting unconditionally**.
@@ -12363,27 +12429,19 @@ export function bridgeTuiJoinedQueue(bridge: any, queued: string[], currentText:
   return [queuedText, currentText].filter((t) => t.trim()).join("\n\n");
 }
 
-/** Snapshot queue copy and pre-abort editor draft because abort mutates both. */
-export function bridgeCaptureAbortQueue(bridge: any): { pending: boolean | null; queued: string[]; beforeText: string | null; editor: { get: () => string | null; set: (text: string) => void } | null } {
-  const editor = bridge.editorTextApi();
-  return {
-    pending: bridge.pendingMessagesNow(),
-    queued: bridge.steeringQueue.concat(bridge.followUpQueue),
-    beforeText: editor ? editor.get() : null,
-    editor,
-  };
+/** Capture the exact owners before abort can settle a watch or change the queue. */
+export function bridgeCaptureAbortQueue(bridge: any) {
+  const editor: ReturnType<typeof bridgeEditorTextApi> = bridge.editorTextApi();
+  const pending: boolean | null = bridge.pendingMessagesNow();
+  const queued: string[] = bridge.steeringQueue.concat(bridge.followUpQueue);
+  const hits: DeliveryWatch[] | null = editor && pending && queued.length ? bridge.matchQueueDeliveries(queued) : null;
+  return { pending, queued, hits, beforeText: editor ? editor.get() : null, editor };
 }
 
-/** Each queued entry must map uniquely to one pending remote delivery; abort the whole batch if any fails to match. */
-export function bridgeMatchQueueDeliveries(bridge: any, queued: string[]): any[] | null {
-  const used = new Set<any>();
-  const hits: any[] = [];
-  for (const body of queued) {
-    const hit = bridge.pendingDeliveries.find((p) => !used.has(p) && (p.room == null || p.room === bridge.roomId) && matchesDeliveryText(p.text, body));
-    if (!hit) return null;
-    used.add(hit);
-    hits.push(hit);
-  }
+/** A text match alone cannot distinguish a local draft from a remote submission. */
+export function bridgeMatchQueueDeliveries(bridge: any, queued: string[]): DeliveryWatch[] | null {
+  const hits = queuedInputWatches(bridge);
+  if (!hits || hits.length !== queued.length || !hits.every((hit, i) => matchesDeliveryText(hit.text, queued[i]))) return null;
   return hits;
 }
 
@@ -12394,23 +12452,22 @@ export function bridgeMatchQueueDeliveries(bridge: any, queued: string[]): any[]
  * Copies hold full text (never compare against the 8000-char preview sent to web clients).
  * Leave the editor untouched if messages remain pending, there is no UI, or text doesn't match.
  */
-export function bridgeHandBackAbortedQueue(bridge: any, snap: { pending: boolean | null; queued: string[]; beforeText: string | null; editor: { get: () => string | null; set: (text: string) => void } | null }): void {
+export function bridgeHandBackAbortedQueue(bridge: any, snap: ReturnType<typeof bridgeCaptureAbortQueue>): void {
   try {
     if (snap.pending !== true) return;
     if (bridge.pendingMessagesNow() !== false) return;
     const editor = snap.editor;
     if (!editor || snap.beforeText === null) return;
-    const hits = bridge.matchQueueDeliveries(snap.queued);
-    if (!hits) return;
+    const { hits } = snap;
+    if (!hits || !hits.every(hit => bridge.pendingDeliveries.includes(hit))) return;
     const afterText = editor.get();
     if (afterText === null || afterText !== bridge.tuiJoinedQueue(snap.queued, snap.beforeText)) return;
     editor.set(snap.beforeText);
     for (const hit of hits) {
-      bridge.dropDeliveryEntry(hit);
+      discardRejectedInput(bridge, hit);
+      if (!bridge.dropDeliveryEntry(hit)) continue;
       bridge.failRemote(hit.text, "Stopped; this queued message was not delivered to the session", hit.room, hit.cid, "aborted");
     }
-    bridge.steeringQueue.length = 0;
-    bridge.followUpQueue.length = 0;
     bridge.publishQueue();
   } catch (e: any) {
     log("Failed to hand back aborted remote queue:", remoteErrorCode(e));
@@ -12427,7 +12484,7 @@ export async function bridgeCmdAbort(bridge: any) {
   if (bridge.pendingStop) throw new RemoteError("busy", STOP_IN_PROGRESS);
   const room = bridge.roomId;
   const session = bridge.sessionRevision;
-  const stop = Symbol();
+  const stop = new Set<DeliveryWatch>();
   const deadline = Date.now() + 10000;
   const current = () => bridge.pendingStop === stop && bridge.roomId === room &&
     session === bridge.sessionRevision && checkSessionBinding(bridge);
@@ -12454,7 +12511,15 @@ export async function bridgeCmdAbort(bridge: any) {
     if (current() && !bridge.isIdleNow()) bridge.turnStopped = false;
     throw error;
   } finally {
-    if (bridge.pendingStop === stop) bridge.pendingStop = null;
+    if (bridge.pendingStop === stop) {
+      const sameSession = current();
+      bridge.pendingStop = null;
+      // A matched handback removed its own watches. Never turn an
+      // unrecognized editor change or a failed stop into a rejection.
+      if (sameSession) for (const watch of stop) {
+        if (bridge.dropDeliveryEntry(watch)) unknownDelivery(bridge, watch);
+      }
+    }
   }
 }
 
@@ -16259,7 +16324,7 @@ export class Bridge {
   private remoteQueueFlushing = false;
 
   /** Explicit stop is scoped to one session and excludes new injections until idle. */
-  private pendingStop: symbol | null = null;
+  private pendingStop: Set<DeliveryWatch> | null = null;
 
   /** A send-now interrupt belongs to the room that requested it. */
   private retireQueueInterrupt: (() => void) | null = null;
@@ -16326,7 +16391,7 @@ export class Bridge {
   relayAuth: string | null = null;
 
 
-  private pendingDeliveries: { text: string; at: number; timer: any; room: string | null; cid: string | null; queueId: string | null }[] = [];
+  private pendingDeliveries: DeliveryWatch[] = [];
 
 
 
@@ -16510,7 +16575,7 @@ export class Bridge {
   deliverText(text: string, behavior: string, images?: any[], cid?: string, options?: { expandPromptTemplates?: boolean; queueId?: string }) { return bridgeDeliverText(this, text, behavior, images, cid, options); }
   dropDeliveryEntry(entry: any): boolean { return bridgeDropDeliveryEntry(this, entry); }
   dropDelivery(text: string): boolean { return bridgeDropDelivery(this, text); }
-  watchDelivery(text: string, cid?: string, queueId?: string): any { return bridgeWatchDelivery(this, text, cid, queueId); }
+  watchDelivery(text: string, cid?: string, queueId?: string): DeliveryWatch { return bridgeWatchDelivery(this, text, cid, queueId); }
   abandonDeliveries(error: string) { return bridgeAbandonDeliveries(this, error); }
   trackDelivery(event: any) { return bridgeTrackDelivery(this, event); }
   noteQueuedInput(event: any) { return bridgeNoteQueuedInput(this, event); }
@@ -16542,9 +16607,9 @@ export class Bridge {
   private pendingMessagesNow(): boolean | null { return bridgePendingMessagesNow(this); }
   private editorTextApi(): { get: () => string | null; set: (text: string) => void } | null { return bridgeEditorTextApi(this); }
   private tuiJoinedQueue(queued: string[], currentText: string): string { return bridgeTuiJoinedQueue(this, queued, currentText); }
-  private captureAbortQueue(): { pending: boolean | null; queued: string[]; beforeText: string | null; editor: { get: () => string | null; set: (text: string) => void } | null } { return bridgeCaptureAbortQueue(this); }
-  private matchQueueDeliveries(queued: string[]): any[] | null { return bridgeMatchQueueDeliveries(this, queued); }
-  private handBackAbortedQueue(snap: { pending: boolean | null; queued: string[]; beforeText: string | null; editor: { get: () => string | null; set: (text: string) => void } | null }): void { return bridgeHandBackAbortedQueue(this, snap); }
+  private captureAbortQueue() { return bridgeCaptureAbortQueue(this); }
+  private matchQueueDeliveries(queued: string[]): DeliveryWatch[] | null { return bridgeMatchQueueDeliveries(this, queued); }
+  private handBackAbortedQueue(snap: ReturnType<typeof bridgeCaptureAbortQueue>) { return bridgeHandBackAbortedQueue(this, snap); }
   async cmdAbort() { return bridgeCmdAbort(this); }
 
   // --- Delegated to bridge-commands.ts ---

@@ -311,13 +311,118 @@ function armAbortEditor(bridge, { before, after, pendingBefore = true, pendingAf
   return { editor, sets };
 }
 
+function queueInPi(bridge, text, cid, behavior = "steer") {
+  bridge.pi.sendUserMessage = (content, options) => bridge.noteQueuedInput({
+    type: "input", source: "extension", text: content, streamingBehavior: options.deliverAs,
+  });
+  bridge.deliverText(text, behavior, undefined, cid);
+}
+
+test("stopping Pi keeps local queue text even if a direct remote watch has the identical body", async () => {
+  const { bridge, sent } = wired();
+  try {
+    await bridge.executeCommand("prompt", { message: "same", cid: "remote" });
+    bridge.noteQueuedInput({ type: "input", source: "interactive", text: "same", streamingBehavior: "steer" });
+    const { editor, sets } = armAbortEditor(bridge, { before: "draft", after: "same\n\ndraft" });
+    await bridge.executeCommand("abort", {});
+    assert.deepEqual(sets, []);
+    assert.equal(editor.text, "same\n\ndraft");
+    assert.deepEqual(events(sent, "remote_message_failed"), []);
+    assert.deepEqual(bridge.pendingDeliveries.map(p => p.cid), ["remote"]);
+  } finally { quiet(bridge); }
+});
+
+test("stopping Pi returns only the queued submission when a direct watch has the same text", async () => {
+  const { bridge, sent } = wired();
+  try {
+    await bridge.executeCommand("prompt", { message: "same", cid: "direct" });
+    queueInPi(bridge, "same", "queued", "followUp");
+    const { editor } = armAbortEditor(bridge, { before: "draft", after: "same\n\ndraft" });
+    await bridge.executeCommand("abort", {});
+    assert.equal(editor.text, "draft");
+    assert.deepEqual(events(sent, "remote_message_failed").map(e => e.cid), ["queued"]);
+    assert.deepEqual(bridge.pendingDeliveries.map(p => p.cid), ["direct"]);
+  } finally { quiet(bridge); }
+});
+
+test("a stop cannot transfer ownership if the captured queue entry settles during abort", async () => {
+  const { bridge, sent } = wired();
+  try {
+    queueInPi(bridge, "same", "queued");
+    bridge.pi.sendUserMessage = content => acceptedInput(bridge, content);
+    await bridge.executeCommand("prompt", { message: "same", cid: "next" });
+    const { editor, sets } = armAbortEditor(bridge, { before: "draft", after: "same\n\ndraft" });
+    const abort = bridge.ctx.abort;
+    bridge.ctx.abort = async () => {
+      abort();
+      bridge.trackDelivery({ type: "message_start", message: { role: "user", content: "same" } });
+    };
+    await bridge.executeCommand("abort", {});
+    assert.equal(editor.text, "same\n\ndraft");
+    assert.deepEqual(sets, []);
+    assert.deepEqual(events(sent, "remote_message_delivered").map(e => e.cid), ["queued"]);
+    assert.deepEqual(events(sent, "remote_message_failed"), []);
+    assert.deepEqual(bridge.pendingDeliveries.map(p => p.cid), ["next"]);
+  } finally { quiet(bridge); }
+});
+
+for (const mode of ["sync", "async", "stop"]) {
+  test(`a stale queued origin cannot absorb the next prompt after ${mode} rejection`, async () => {
+    const { bridge, sent } = wired();
+    try {
+      if (mode === "stop") {
+        queueInPi(bridge, "same", "first");
+        armAbortEditor(bridge, { before: "draft", after: "same\n\ndraft" });
+        await bridge.executeCommand("abort", {});
+      } else {
+        bridge.pi.sendUserMessage = content => {
+          bridge.noteQueuedInput({ source: "extension", text: content, streamingBehavior: "steer" });
+          if (mode === "sync") throw new Error("not queued");
+          return Promise.reject(new Error("not queued"));
+        };
+        const send = () => bridge.deliverText("same", "steer", undefined, "first");
+        if (mode === "sync") assert.throws(send, /not queued/);
+        else { send(); await Promise.resolve(); }
+      }
+      assert.deepEqual(bridge.steeringQueue, [], "the rejected input must leave the mirror");
+      bridge.pi.sendUserMessage = content => acceptedInput(bridge, content);
+      await bridge.executeCommand("prompt", { message: "same", cid: "second" });
+      bridge.trackDelivery({ type: "message_start", message: { role: "user", content: "same", timestamp: Date.now() } });
+      assert.deepEqual(events(sent, "remote_message_failed").map(e => e.cid), ["first"]);
+      assert.deepEqual(events(sent, "remote_message_delivered").map(e => e.cid), ["second"]);
+      assert.equal(bridge.pendingDeliveries.length, 0);
+    } finally { quiet(bridge); }
+  });
+}
+
+for (const returned of [true, false]) {
+  test(`an immediate settle during stop reconciles both Pi lanes when the editor ${returned ? "matches" : "changed"}`, async () => {
+    const { bridge, sent } = wired();
+    try {
+      queueInPi(bridge, "next", "follow", "followUp");
+      queueInPi(bridge, "same", "steer1");
+      queueInPi(bridge, "same", "steer2");
+      const after = returned ? "same\n\nsame\n\nnext\n\ndraft" : "still editing";
+      const { editor } = armAbortEditor(bridge, { before: "draft", after });
+      const abort = bridge.ctx.abort;
+      bridge.ctx.abort = () => { abort(); bridge.forward({ type: "agent_settled", aborted: true }); };
+      await bridge.cmdAbort();
+      assert.equal(editor.text, returned ? "draft" : after);
+      const ids = type => events(sent, type).map(e => e.cid).sort();
+      const all = ["follow", "steer1", "steer2"];
+      assert.deepEqual(ids("remote_message_failed"), returned ? all : []);
+      assert.deepEqual(ids("remote_message_unknown"), returned ? [] : all);
+      assert.equal(bridge.pendingDeliveries.length, 0);
+    } finally { quiet(bridge); }
+  });
+}
+
 test("queued message >8000 chars is returned in full on abort while queue_update stays capped at 8000 chars", async () => {
   const { bridge, sent } = wired();
   try {
     const full = "a".repeat(8000) + "Z";
     assert.equal(full.length, 8001);
-    bridge.watchDelivery(full, "long-1");
-    bridge.noteQueuedInput({ text: full, streamingBehavior: "steer" });
+    queueInPi(bridge, full, "long-1");
     assert.equal(bridge.steeringQueue[0], full, "pending mirror keeps full text");
     const queued = events(sent, "queue_update");
     assert.equal(queued.length, 1);
@@ -350,8 +455,7 @@ test("queued message <=8000 chars returns unchanged on abort", async () => {
   const { bridge, sent } = wired();
   try {
     const full = "b".repeat(8000);
-    bridge.watchDelivery(full, "edge-8k");
-    bridge.noteQueuedInput({ text: full, streamingBehavior: "steer" });
+    queueInPi(bridge, full, "edge-8k");
     assert.equal(events(sent, "queue_update")[0].steering[0].content, full);
     const { sets } = armAbortEditor(bridge, { before: "draft", after: full + "\n\ndraft" });
     await bridge.executeCommand("abort", {});
@@ -372,8 +476,7 @@ test("abort handback leaves editor untouched and emits no extra failures on mism
 
   const prefix = wired();
   try {
-    prefix.bridge.watchDelivery(full, "pre-1");
-    prefix.bridge.noteQueuedInput({ text: full, streamingBehavior: "steer" });
+    queueInPi(prefix.bridge, full, "pre-1");
     const { sets } = armAbortEditor(prefix.bridge, { before: "", after: full.slice(0, 8000) });
     await prefix.bridge.executeCommand("abort", {});
     assert.deepEqual(sets, [], "no handback when editor holds only first 8000 chars");
@@ -385,8 +488,7 @@ test("abort handback leaves editor untouched and emits no extra failures on mism
 
   const still = wired();
   try {
-    still.bridge.watchDelivery(full, "still-1");
-    still.bridge.noteQueuedInput({ text: full, streamingBehavior: "steer" });
+    queueInPi(still.bridge, full, "still-1");
     const { sets } = armAbortEditor(still.bridge, { before: "", after: full, pendingAfter: true });
     await still.bridge.executeCommand("abort", {});
     assert.deepEqual(sets, []);
@@ -397,8 +499,7 @@ test("abort handback leaves editor untouched and emits no extra failures on mism
 
   const noUi = wired();
   try {
-    noUi.bridge.watchDelivery(full, "noui-1");
-    noUi.bridge.noteQueuedInput({ text: full, streamingBehavior: "steer" });
+    queueInPi(noUi.bridge, full, "noui-1");
     const { sets } = armAbortEditor(noUi.bridge, { before: "", after: full, hasUI: false });
     await noUi.bridge.executeCommand("abort", {});
     assert.deepEqual(sets, []);
@@ -409,8 +510,7 @@ test("abort handback leaves editor untouched and emits no extra failures on mism
 
   const none = wired();
   try {
-    none.bridge.watchDelivery("short", "none-1");
-    none.bridge.noteQueuedInput({ text: "short", streamingBehavior: "steer" });
+    queueInPi(none.bridge, "short", "none-1");
     const queues = events(none.sent, "queue_update").length;
     const failed = events(none.sent, "remote_message_failed").length;
     const { sets } = armAbortEditor(none.bridge, { before: "", after: "short", pendingBefore: false, pendingAfter: false });
@@ -1615,7 +1715,7 @@ test("delivery identity: messages with a shared long prefix, image hints and abo
     const prefix = "weekly report. ".repeat(150);
     const a = prefix + "one", b = prefix + "two";
     await bridge.executeCommand("prompt", { message: a, cid: "one" });
-    await bridge.executeCommand("prompt", { message: b, cid: "two" });
+    queueInPi(bridge, b, "two");
     assert.equal(bridge.matchQueueDeliveries([b])[0].cid, "two");
     bridge.trackDelivery({ type: "message_start", message: { role: "user", content: b + "\n\n[Image: original 100x100]" } });
     assert.deepEqual(events(sent, "remote_message_delivered").map(e => e.cid), ["two"]);
@@ -1672,8 +1772,7 @@ test("abort barrier belongs to its original session and never clears a later roo
 test("a stop response during a manager handoff cannot replace the new editor's draft", async () => {
   const { bridge, sent } = wired();
   try {
-    bridge.watchDelivery("waiting", "stop-handoff");
-    bridge.noteQueuedInput({ text: "waiting", streamingBehavior: "steer" });
+    queueInPi(bridge, "waiting", "stop-handoff");
     const { editor, sets } = armAbortEditor(bridge, { before: "draft", after: "waiting\n\ndraft" });
     let active = bridge.roomId;
     bridge.ctx.sessionManager = { getSessionId: () => active };

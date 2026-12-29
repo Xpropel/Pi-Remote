@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as crypto from "node:crypto";
 import { validCid } from "./constants";
-import { DELIVERY_TIMEOUT_MS, msgText } from "./event-projection";
+import { DELIVERY_TIMEOUT_MS, IMAGE_QUEUE_BODY, msgText } from "./event-projection";
 import { remoteEchoMatchesText } from "./crypto";
 
 /** Pi's sendUserMessage has no result. For a direct submission the
@@ -10,6 +10,10 @@ import { remoteEchoMatchesText } from "./crypto";
  * that context alone to decide who submitted a user message. */
 type InputLane = "direct" | "steer" | "followUp";
 type MessageShape = { text: string; images: string; count: number };
+export type DeliveryWatch = {
+  text: string; at: number; timer?: ReturnType<typeof setTimeout>;
+  room: string | null; cid: string | null; queueId: string | null;
+};
 type Attempt = { token: symbol; state: DeliveryState; shape: MessageShape; expanded: boolean; deferred: boolean; observed: boolean };
 type Origin = {
   token?: symbol; lane: InputLane; at: number; shape: MessageShape;
@@ -74,6 +78,57 @@ export function submitUserInput(bridge: any, watch: any, text: string, images: a
   state.active++;
   const context = state.context ??= new AsyncLocalStorage<symbol>();
   return context.run(token, submit);
+}
+
+// Only non-expanded, queued input hooks have a visible row in Pi's
+// queue mirror. Direct submissions can have identical text but do not
+// belong to either lane. Build these lists only for aborts and failures.
+function mirroredOrigins(state: DeliveryState, lane: "steer" | "followUp") {
+  return state.sources.filter(item => item.lane === lane && !item.expanded);
+}
+
+export function queuedInputWatches(bridge: any): DeliveryWatch[] | null {
+  const state = deliveryState(bridge);
+  if (!state.active || state.overflow) return null;
+  const steer = mirroredOrigins(state, "steer");
+  const follow = mirroredOrigins(state, "followUp");
+  if (steer.length !== bridge.steeringQueue.length || follow.length !== bridge.followUpQueue.length) return null;
+  const watches = new Map<symbol, DeliveryWatch>();
+  for (const watch of bridge.pendingDeliveries) {
+    const attempt = attempts.get(watch);
+    if (watch.room === bridge.roomId && attempt?.state === state) watches.set(attempt.token, watch);
+  }
+  const hits: DeliveryWatch[] = [];
+  for (const item of [...steer, ...follow]) {
+    const watch = item.token && watches.get(item.token);
+    if (!watch) return null;
+    hits.push(watch);
+  }
+  return hits;
+}
+
+// A definite rejection can follow the input hook. Retire only its own
+// place, even if the adjacent prompt has exactly the same body. Unknown
+// outcomes keep their place until the host finishes processing the queue.
+export function discardRejectedInput(bridge: any, watch: DeliveryWatch) {
+  const attempt = attempts.get(watch);
+  if (!attempt || !attempt.observed || attempt.state !== deliveryState(bridge)) return false;
+  const { state, token } = attempt;
+  const index = state.sources.findIndex(item => item.token === token);
+  if (index < 0) return false;
+  const source = state.sources[index];
+  let changed = false;
+  if (source.lane !== "direct" && !source.expanded) {
+    const queue = source.lane === "steer" ? bridge.steeringQueue : bridge.followUpQueue;
+    const lane = mirroredOrigins(state, source.lane);
+    const position = lane.indexOf(source);
+    if (lane.length === queue.length && queue[position] === (watch.text || IMAGE_QUEUE_BODY)) {
+      queue.splice(position, 1);
+      changed = true;
+    }
+  }
+  state.sources.splice(index, 1);
+  return changed;
 }
 
 /** Disable Node's async tracking once there is nothing to correlate.
@@ -240,7 +295,11 @@ export function bridgeTrackDelivery(bridge: any, event: any): string | undefined
         for (const item of state.sources) {
           if (!item.token || item.lane === "direct") continue;
           const watch = bridge.pendingDeliveries.find((p: any) => attempts.get(p)?.token === item.token);
-          if (watch && bridge.dropDeliveryEntry(watch)) unknownDelivery(bridge, watch);
+          if (!watch) continue;
+          // abort() may settle synchronously, before the editor can be
+          // compared with the captured queue. Let the stop resolve first.
+          if (bridge.pendingStop) bridge.pendingStop.add(watch);
+          else if (bridge.dropDeliveryEntry(watch)) unknownDelivery(bridge, watch);
         }
       }
       state.sources.length = 0;

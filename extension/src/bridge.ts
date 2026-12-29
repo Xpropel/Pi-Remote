@@ -1,3 +1,4 @@
+import type { DeliveryWatch } from "./message-delivery";
 import { bridgeTrackDelivery } from "./message-delivery";
 import type { MigrationSource } from "./room-migration";
 import type { HistoryAnchor } from "./room-history";
@@ -414,7 +415,7 @@ export class Bridge {
   private remoteQueueFlushing = false;
 
   /** Explicit stop is scoped to one session and excludes new injections until idle. */
-  private pendingStop: symbol | null = null;
+  private pendingStop: Set<DeliveryWatch> | null = null;
 
   /** A send-now interrupt belongs to the room that requested it. */
   private retireQueueInterrupt: (() => void) | null = null;
@@ -481,7 +482,7 @@ export class Bridge {
   relayAuth: string | null = null;
 
 
-  private pendingDeliveries: { text: string; at: number; timer: any; room: string | null; cid: string | null; queueId: string | null }[] = [];
+  private pendingDeliveries: DeliveryWatch[] = [];
 
 
 
@@ -665,7 +666,7 @@ export class Bridge {
   deliverText(text: string, behavior: string, images?: any[], cid?: string, options?: { expandPromptTemplates?: boolean; queueId?: string }) { return bridgeDeliverText(this, text, behavior, images, cid, options); }
   dropDeliveryEntry(entry: any): boolean { return bridgeDropDeliveryEntry(this, entry); }
   dropDelivery(text: string): boolean { return bridgeDropDelivery(this, text); }
-  watchDelivery(text: string, cid?: string, queueId?: string): any { return bridgeWatchDelivery(this, text, cid, queueId); }
+  watchDelivery(text: string, cid?: string, queueId?: string): DeliveryWatch { return bridgeWatchDelivery(this, text, cid, queueId); }
   abandonDeliveries(error: string) { return bridgeAbandonDeliveries(this, error); }
   trackDelivery(event: any) { return bridgeTrackDelivery(this, event); }
   noteQueuedInput(event: any) { return bridgeNoteQueuedInput(this, event); }
@@ -697,9 +698,9 @@ export class Bridge {
   private pendingMessagesNow(): boolean | null { return bridgePendingMessagesNow(this); }
   private editorTextApi(): { get: () => string | null; set: (text: string) => void } | null { return bridgeEditorTextApi(this); }
   private tuiJoinedQueue(queued: string[], currentText: string): string { return bridgeTuiJoinedQueue(this, queued, currentText); }
-  private captureAbortQueue(): { pending: boolean | null; queued: string[]; beforeText: string | null; editor: { get: () => string | null; set: (text: string) => void } | null } { return bridgeCaptureAbortQueue(this); }
-  private matchQueueDeliveries(queued: string[]): any[] | null { return bridgeMatchQueueDeliveries(this, queued); }
-  private handBackAbortedQueue(snap: { pending: boolean | null; queued: string[]; beforeText: string | null; editor: { get: () => string | null; set: (text: string) => void } | null }): void { return bridgeHandBackAbortedQueue(this, snap); }
+  private captureAbortQueue() { return bridgeCaptureAbortQueue(this); }
+  private matchQueueDeliveries(queued: string[]): DeliveryWatch[] | null { return bridgeMatchQueueDeliveries(this, queued); }
+  private handBackAbortedQueue(snap: ReturnType<typeof bridgeCaptureAbortQueue>) { return bridgeHandBackAbortedQueue(this, snap); }
   async cmdAbort() { return bridgeCmdAbort(this); }
 
   // --- Delegated to bridge-commands.ts ---
