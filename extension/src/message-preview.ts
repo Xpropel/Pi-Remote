@@ -43,19 +43,27 @@ export function fitsHistoryBody(value: any, budget: number = HISTORY_BODY_BYTES,
     (json.length * 3 <= budget || new TextEncoder().encode(json).byteLength <= budget);
 }
 
-function historyPrefix(text: string, n: number): string {
+// A short V8 substring may retain its entire source, even after the message
+// is discarded. Copy when that would keep at least twice the visible text.
+// A nearly full terminal tail can slide on each delta without an extra copy.
+function retainedSlice(text: string, start: number, end: number): string {
+  const part = text.slice(start, end);
+  return part.length && text.length >= 2 * part.length ? (" " + part).slice(1) : part;
+}
+
+export function historyPrefix(text: string, n: number): string {
   if (n <= 0) return "";
   if (n >= text.length) return text;
   const c = text.charCodeAt(n - 1);
-  return text.slice(0, c >= 0xd800 && c <= 0xdbff ? n - 1 : n);
+  return retainedSlice(text, 0, c >= 0xd800 && c <= 0xdbff ? n - 1 : n);
 }
 
-function historySuffix(text: string, n: number): string {
+export function historySuffix(text: string, n: number): string {
   if (n <= 0) return "";
   if (n >= text.length) return text;
   const start = text.length - n;
   const c = text.charCodeAt(start);
-  return text.slice(c >= 0xdc00 && c <= 0xdfff ? start + 1 : start);
+  return retainedSlice(text, c >= 0xdc00 && c <= 0xdfff ? start + 1 : start, text.length);
 }
 
 export function historyExcerpt(text: string, budget: number = HISTORY_TEXT_CHARS): string {

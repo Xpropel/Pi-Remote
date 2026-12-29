@@ -78,6 +78,26 @@ for (const slots of [1, 80]) {
   })
 }
 
+test("a large assistant message keeps whole emoji on both sides of live and completed excerpts", () => {
+  const first = "h".repeat(192 * 1024 - 1)
+  const last = "t".repeat(64 * 1024 - 1)
+  const text = first + "🌿" + "省".repeat(4 * 1024 * 1024) + "🎋" + last
+  const message = { role: "assistant", timestamp: stamp(), content: [], stopReason: "pending" }
+  const initial = reduceTranscript(emptyTranscript(), { type: "message-start", message })
+  const live = reduceTranscript(initial, { type: "message-update", event: { type: "text_delta", contentIndex: 0, delta: text } })
+  const end = { ...message, stopReason: "stop", content: [{ type: "text", text }] }
+  const settled = reduceTranscript(live, { type: "message-end", message: end })
+  const snapshot = reduceTranscript(emptyTranscript(), { type: "snapshot", messages: [end] })
+  for (const state of [live, settled, snapshot]) {
+    const item = state.items[0]
+    assert.equal(item.truncated, true)
+    const value = item.blocks[0].text
+    assert.equal(value.length, first.length + last.length + 3)
+    assert.equal(value, first + "\n…\n" + last)
+    assert.ok(value.isWellFormed())
+  }
+})
+
 test("batched updates keep intermediate trimming, slot order and immutable earlier blocks", () => {
   const state = reduceTranscript(emptyTranscript(), { type: "message-start", message: {
     role: "assistant", content: [

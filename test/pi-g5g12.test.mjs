@@ -64,6 +64,22 @@ test("transcript: patch over 200k chars truncates at line boundary and sets patc
   assert.equal(toolOf(stateOf("edit", { patch: fits })).patchTruncated, undefined)
 })
 
+test("single-line tool previews never stop halfway through an emoji", () => {
+  const head = "x".repeat(TOOL_PATCH_MAX_CHARS - 1)
+  const short = "y".repeat(159)
+  const block = toolOf(stateOf("edit", { patch: head + "🧭 more", note: short + "🧭 more" }))
+  assert.equal(block.patchTruncated, true)
+  assert.equal(block.patch.length, head.length)
+  assert.equal(block.patch, head)
+  assert.equal(block.detailEntries[0].value, short + "…")
+  const fits = "x".repeat(TOOL_PATCH_MAX_CHARS - 2) + "🧭"
+  const value = "y".repeat(158) + "🧭"
+  const exact = toolOf(stateOf("edit", { patch: fits + "more", note: value + "more" }))
+  assert.equal(exact.patch.length, TOOL_PATCH_MAX_CHARS)
+  assert.equal(exact.patch, fits)
+  assert.equal(exact.detailEntries[0].value, value + "…")
+})
+
 test("transcript: size estimate includes patch", () => {
   const withPatch = stateOf("edit", { patch: PATCH })
   const without = stateOf("edit", {})

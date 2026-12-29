@@ -1,6 +1,6 @@
 import { isCid } from "./protocol.ts"
 import type { PromptSelection, PromptIntent } from "./initialPrompt.ts"
-import { previewHistoryMessage } from "./messagePreview.generated.ts"
+import { historyPrefix, historySuffix, previewHistoryMessage } from "./messagePreview.generated.ts"
 import type { RemoteQueueItem } from "./remoteQueue"
 import { toolRenderConfigFor } from "../chat/tools/toolConfigs.ts"
 import { t, tpl } from "../i18n/index.ts"
@@ -491,13 +491,7 @@ export const BASH_OUTPUT_MAX_CHARS = 200_000
 
 /** Keep only the tail (newest lines) of bash output, bounded to BASH_OUTPUT_MAX_CHARS */
 export function bashOutputTail(output: string): string {
-  if (output.length <= BASH_OUTPUT_MAX_CHARS) return output
-  const start = textBoundary(output, output.length - BASH_OUTPUT_MAX_CHARS, 1)
-  const tail = output.slice(start)
-  // V8 may back a small slice with the entire original log. Re-slice a
-  // tail-sized string for large inputs only, avoiding an extra copy on
-  // every ordinary append to a full terminal.
-  return output.length >= 2 * BASH_OUTPUT_MAX_CHARS ? (" " + tail).slice(1) : tail
+  return historySuffix(output, BASH_OUTPUT_MAX_CHARS)
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -569,7 +563,7 @@ function toolTasksOf(candidates: Record<string, unknown>[]): ToolTaskEntry[] | u
 
 /** Short human-readable summary for generic details values; objects/arrays report size only without expanding. */
 function detailValueSummary(value: unknown): string {
-  if (typeof value === "string") return value.length > DETAIL_VALUE_LIMIT ? `${value.slice(0, DETAIL_VALUE_LIMIT)}…` : value
+  if (typeof value === "string") return value.length > DETAIL_VALUE_LIMIT ? `${historyPrefix(value, DETAIL_VALUE_LIMIT)}…` : value
   if (typeof value === "number" || typeof value === "boolean") return String(value)
   if (value === null) return "null"
   if (Array.isArray(value)) return tpl`${value.length} items total`
@@ -677,9 +671,8 @@ function toolDisplayFieldsOf(message: AgentMessage, outputText: string): ToolDis
       if (typeof patch !== "string" || !patch) continue
       if (patch.length > TOOL_PATCH_MAX_CHARS) {
         // Cut after the last complete newline so no partial line renders as code
-        const cut = patch.slice(0, TOOL_PATCH_MAX_CHARS)
-        const end = cut.lastIndexOf("\n")
-        fields.patch = end > 0 ? cut.slice(0, end + 1) : cut
+        const end = patch.lastIndexOf("\n", TOOL_PATCH_MAX_CHARS - 1)
+        fields.patch = historyPrefix(patch, end > 0 ? end + 1 : TOOL_PATCH_MAX_CHARS)
         fields.patchTruncated = true
       } else {
         fields.patch = patch
@@ -883,13 +876,6 @@ function draftOf(state: Transcript): Draft {
   return d
 }
 
-function textBoundary(text: string, index: number, direction: 1 | -1) {
-  if (index <= 0) return 0
-  if (index >= text.length) return text.length
-  const code = text.charCodeAt(index)
-  return code >= 0xdc00 && code <= 0xdfff ? index + direction : index
-}
-
 /** Preserve each slot, including empty ones, for later contentIndex updates.
  * Trim across the whole draft so many medium blocks cannot evade the cap. */
 function boundDraft(item: Item): Item {
@@ -911,10 +897,10 @@ function boundLive(item: Extract<Item, { kind: "assistant" }>, size = liveChars(
     const start = offset
     offset += block.text.length
     if (offset <= LIVE_HEAD || start >= tail) return block
-    const first = textBoundary(block.text, LIVE_HEAD - start, -1)
-    const last = textBoundary(block.text, tail - start, 1)
+    const first = historyPrefix(block.text, LIVE_HEAD - start)
+    const last = historySuffix(block.text, offset - tail)
     const marker = start <= LIVE_HEAD ? "\n…\n" : ""
-    return { ...block, text: block.text.slice(0, first) + marker + block.text.slice(last) }
+    return { ...block, text: first + marker + last }
   })
   return { ...item, blocks, truncated: true as const }
 }
