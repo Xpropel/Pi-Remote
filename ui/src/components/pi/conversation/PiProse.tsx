@@ -623,9 +623,16 @@ const MarkdownBlock = memo(function MarkdownBlock({ content, lineOffset = 0 }: {
  * The active tail closes open constructs (closeOpenMarkdown): unclosed inline code / bold / strikethrough / links, separator row for partial tables,
  * and hiding marker-only trailing lines so structure renders cleanly without flashing stray `, **, [, |.
  */
-function StreamingMarkdown({ text, lineOffset = 0 }: { text: string; lineOffset?: number }) {
+function StreamingMarkdown({ text, lineOffset = 0, settledList }: {
+  text: string
+  lineOffset?: number
+  settledList?: ReturnType<typeof streamingListGroups>
+}) {
   const look = useContext(LookContext)
-  const split = useMemo(() => splitStreamingMarkdown(text), [text])
+  // A confirmed single list can keep its original nodes. Use the final
+  // source directly so any correction replaces its group and unfinished
+  // markup is never artificially closed in a completed answer.
+  const split = useMemo(() => settledList ? { prefix: "", tail: "" } : splitStreamingMarkdown(text), [text, settledList])
   const chunks = useMemo(() => stableChunksOf(split.prefix), [split.prefix])
   // marked omits whitespace tokens and normalizes line endings. Match
   // chunks in order, including repeated blocks with identical contents.
@@ -660,7 +667,7 @@ function StreamingMarkdown({ text, lineOffset = 0 }: { text: string; lineOffset?
     }
     return { head: closeOpenMarkdown(split.tail), open: null, lang: "plain" }
   }, [split.tail])
-  const list = look === REPLY_LOOK && tail.open === null && streamingListGroups(tail.head)
+  const list = settledList ?? (look === REPLY_LOOK && tail.open === null && streamingListGroups(tail.head))
   return (
     <>
       {chunks.map((chunk, index) => {
@@ -781,11 +788,15 @@ function PiFold({
 /** Assistant prose (D05 / D06; compose from kit: AgentProse, CodeChip, FileChip, InlineLink). No caret bar while streaming. */
 export function PiProse({ nodes, markdown, lineOffset = 0, streaming, cut, fold, className }: PiProseProps) {
   const list = markdown && !cut ? plainList(markdown, streaming) : null
+  // A history opened at rest has no live rows to reuse. Parsing its
+  // entire list once is cheaper than mounting multiple Markdown trees.
+  const [startedLive] = useState(!!streaming)
+  const settledList = startedLive && !streaming && markdown && !cut && !list ? streamingListGroups(markdown) : null
   const prose = (
     <AgentProse>
       {list ? <PlainReplyList {...list} /> : markdown != null ? (
-        streaming ? (
-          <StreamingMarkdown text={markdown} lineOffset={lineOffset} />
+        streaming || settledList ? (
+          <StreamingMarkdown text={markdown} lineOffset={lineOffset} settledList={settledList} />
         ) : (
           <MarkdownBlock content={cut ? closeOpenMarkdown(markdown) : markdown} lineOffset={lineOffset} />
         )

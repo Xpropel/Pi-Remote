@@ -2138,6 +2138,28 @@ for (const action of ["reflow", "scroll"] as const) {
   })
 }
 
+test("confirming a long list keeps unchanged rows and shows corrections and literal final markers", async ({ page }) => {
+  const host = await openConversation(page, "dark", true)
+  const reply = streamReply(host)
+  const list = page.locator(scroller + " ol")
+  const items = list.locator(":scope > li")
+  const rows = Array.from({ length: 96 }, (_, i) => (7 + i) + ". **Step " + i + "** Review _pending_ updates in the project report.")
+  reply.append(rows.join("\n"))
+  await expect(items).toHaveCount(rows.length)
+  const first = await items.first().elementHandle()
+  const middle = await items.nth(70).elementHandle()
+  rows[40] = rows[40].replace("Step 40", "Confirmed 40")
+  rows[95] += " Keep **literal"
+  reply.finish(rows.join("\n"))
+  await expect(list).toHaveAttribute("start", "7")
+  await expect(items.nth(40).locator("strong")).toHaveText("Confirmed 40")
+  await expect(items.last()).toContainText("Keep **literal")
+  await expect(items).toHaveCount(rows.length)
+  expect(await first.evaluate(node => node.isConnected)).toBe(true)
+  expect(await middle.evaluate(node => node.isConnected)).toBe(true)
+  expect(host.sends).toEqual([])
+})
+
 test("a streaming list keeps numbering and the draft across a large indented gap", async ({ page }) => {
   const host = await openConversation(page, "dark", true)
   const editor = page.locator('[data-cw-id="pi-composer-input"]:visible').first()
