@@ -328,3 +328,12 @@ test("malformed nested lists and name collisions cannot silently replace models 
     assert.equal(fs.readFileSync(mcp, "utf8"), original);
   }
 });
+
+test("builtin provider defaults stay identical across attach and extension, including atlascloud", () => {
+  assert.deepEqual(extBridge.BUILTIN_PROVIDER_DEFAULTS, deployBridge.ATTACH_BUILTIN_PROVIDER_DEFAULTS);
+  assert.deepEqual(extBridge.BUILTIN_PROVIDER_DEFAULTS.atlascloud, {
+    baseUrl: "https://api.atlascloud.ai/v1",
+    api: "openai-completions",
+    envVars: ["ATLASCLOUD_API_KEY"],
+  });
+});

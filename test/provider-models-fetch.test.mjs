@@ -411,3 +411,33 @@ test("model lists use the stored Pi key first and never forward it to another or
     assert.equal(calls,0);
   }
 });
+
+test("fetch_provider_models parity: builtin atlascloud defaults resolve base URL and ATLASCLOUD_API_KEY", async (t) => {
+  const { dirA, dirB } = mkPairDirs(t);
+  const env = { PI_CODING_AGENT_DIR: dirB, ATLASCLOUD_API_KEY: "sk-atlas-secret-123" };
+
+  assert.deepEqual(deployBridge.ATTACH_BUILTIN_PROVIDER_DEFAULTS.atlascloud, {
+    baseUrl: "https://api.atlascloud.ai/v1",
+    api: "openai-completions",
+    envVars: ["ATLASCLOUD_API_KEY"],
+  });
+  assert.deepEqual(extBridge.BUILTIN_PROVIDER_DEFAULTS.atlascloud, deployBridge.ATTACH_BUILTIN_PROVIDER_DEFAULTS.atlascloud);
+
+  const callsA = [];
+  const callsB = [];
+  const makeMockFetch = (calls) => async (url, init) => {
+    calls.push(url);
+    assert.equal(url, "https://api.atlascloud.ai/v1/models");
+    assert.equal(init.headers.Authorization, "Bearer sk-atlas-secret-123");
+    return makeJsonResponse({ object: "list", data: [{ id: "deepseek-ai/deepseek-v4.1-flash" }] });
+  };
+
+  const resA = await deployBridge.attachFetchProviderModels(dirA, { provider: "atlascloud" }, { fetch: makeMockFetch(callsA), env });
+  const resB = await extBridge.fetchProviderModelsConfig({ provider: "atlascloud" }, env, dirB, fs, { fetch: makeMockFetch(callsB) });
+
+  assert.deepEqual(resA, resB);
+  assert.deepEqual(callsA, ["https://api.atlascloud.ai/v1/models"]);
+  assert.equal(resA.protocol, "openai-compatible");
+  assert.deepEqual(resA.models, [{ id: "deepseek-ai/deepseek-v4.1-flash" }]);
+  assert.ok(!JSON.stringify(resA).includes("sk-atlas-secret-123"), "raw API key must never appear in response");
+});

@@ -641,6 +641,7 @@ export const BUILTIN_PROVIDER_DEFAULTS: Record<string, { baseUrl: string; api: s
   fireworks: { baseUrl: "https://api.fireworks.ai/inference/v1", api: "openai-completions", envVars: ["FIREWORKS_API_KEY"] },
   siliconflow: { baseUrl: "https://api.siliconflow.cn/v1", api: "openai-completions", envVars: ["SILICONFLOW_API_KEY"] },
   moonshot: { baseUrl: "https://api.moonshot.cn/v1", api: "openai-completions", envVars: ["MOONSHOT_API_KEY"] },
+  atlascloud: { baseUrl: "https://api.atlascloud.ai/v1", api: "openai-completions", envVars: ["ATLASCLOUD_API_KEY"] },
   ollama: { baseUrl: "http://127.0.0.1:11434/v1", api: "openai-completions", envVars: [] },
 };
 
