@@ -47,7 +47,7 @@
     "use-stick-to-bottom": "^1.1.6"
   },
   "devDependencies": {
-    "@capacitor/android": "^7.6.11",
+    "@capacitor/android": "^9.2.1",
     "@capacitor/cli": "^7.6.11",
     "@capacitor/ios": "^7.6.11",
     "@playwright/test": "^1.65.1",
